@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::RgbaImage;
@@ -246,7 +247,7 @@ fn read_entry(entry: &Path) -> Option<RgbaImage> {
     }
     let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
     let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
-    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
+    let expected = validated_raster_len(width, height, file.metadata().ok()?.len())?;
     // Read the raster directly into its final allocation: reading the whole file and then
     // draining the header shifted every pixel once.
     let mut bytes = vec![0u8; expected];
@@ -259,6 +260,15 @@ fn read_entry(entry: &Path) -> Option<RgbaImage> {
     let image = RgbaImage::from_rgba8(width, height, bytes)?;
     touch(entry);
     Some(image)
+}
+
+fn validated_raster_len(width: u32, height: u32, file_len: u64) -> Option<usize> {
+    crate::check_size_limits(width, height).ok()?;
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if file_len != expected + HEADER_LEN as u64 {
+        return None;
+    }
+    usize::try_from(expected).ok()
 }
 
 /// Marks `entry` as recently used for LRU eviction. Failure only leaves the old order in place.
@@ -279,9 +289,14 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
     header[..8].copy_from_slice(&MAGIC[..]);
     header[8..12].copy_from_slice(&image.width.to_le_bytes());
     header[12..16].copy_from_slice(&image.height.to_le_bytes());
-    // Write to a per-process temp name, then rename, so readers never see a partial entry.
-    let temp = entry.with_extension(format!("rgba.{}.tmp", std::process::id()));
-    let Ok(mut file) = fs::File::create(&temp) else {
+    // Write to a unique temp name, then rename, so readers never see a partial entry.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp = entry.with_extension(format!(
+        "rgba.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let Ok(mut file) = fs::OpenOptions::new().write(true).create_new(true).open(&temp) else {
         return;
     };
     let written = file
@@ -295,9 +310,21 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
     prune(dir, entry, MAX_CACHE_BYTES);
 }
 
-/// Removes `<source path>` siblings of `keep` (same name prefix, older key) and then evicts the
-/// least recently used files until the directory holds at most `max_bytes`. `keep` is never
-/// removed. Best effort: unreadable entries are skipped.
+fn obsolete_source_identity(name: &str, keep: &str) -> bool {
+    fn identity(name: &str) -> Option<(&str, &str)> {
+        let stem = name.strip_suffix(".rgba")?;
+        let (owner, rest) = stem.split_once('-')?;
+        let key = rest.split('-').next()?;
+        if owner.is_empty() || key.is_empty() {
+            return None;
+        }
+        Some((owner, key))
+    }
+    matches!((identity(name), identity(keep)), (Some((owner, key)), Some((keep_owner, keep_key))) if owner == keep_owner && key != keep_key)
+}
+
+/// Removes obsolete identities for the source, then evicts least recently used files until the
+/// directory holds at most `max_bytes`. `keep` is never removed. Unreadable entries are skipped.
 fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
     let Some(keep_name) = keep
         .file_name()
@@ -305,9 +332,6 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
     else {
         return;
     };
-    let owner = keep_name
-        .split_once('-')
-        .map(|(owner, _)| format!("{owner}-"));
     let Ok(read) = fs::read_dir(dir) else { return };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for item in read.flatten() {
@@ -317,13 +341,10 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
         }
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
-        let stale = name != keep_name
-            && name.ends_with(".rgba")
-            && owner
-                .as_deref()
-                .is_some_and(|owner| name.starts_with(owner));
-        if stale {
-            let _ = fs::remove_file(&path);
+        if name.ends_with(".tmp") {
+            continue;
+        }
+        if obsolete_source_identity(&name, &keep_name) && fs::remove_file(&path).is_ok() {
             continue;
         }
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
@@ -424,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn composed_entry_stays_bounded_by_owner_prefix() {
+    fn composed_entry_preserves_current_variants() {
         let dir = scratch("composed-owner");
         let base = dir.join("abcd-1234.rgba");
         let old = composed_entry(&base, 800, 600, WallpaperFit::Fill);
@@ -432,8 +453,28 @@ mod tests {
         let image = RgbaImage::from_rgba8(1, 1, vec![1, 2, 3, 4]).unwrap();
         write_entry(&old, &image);
         write_entry(&new, &image);
-        assert_eq!(names(&dir).len(), 1, "older output variant was not bounded");
+        assert_eq!(names(&dir).len(), 2, "current variants should be retained");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_raster_dimensions_and_exact_length() {
+        assert_eq!(validated_raster_len(2, 1, 24), Some(8));
+        assert_eq!(validated_raster_len(0, 1, 16), None);
+        assert_eq!(validated_raster_len(u32::MAX, u32::MAX, 16), None);
+        assert_eq!(validated_raster_len(2, 1, 23), None);
+        assert_eq!(validated_raster_len(2, 1, 25), None);
+    }
+
+    #[test]
+    fn obsolete_identity_preserves_variants_and_other_sources() {
+        let keep = "aaaa-2222-1920x1080-0.rgba";
+        assert!(obsolete_source_identity("aaaa-1111.rgba", keep));
+        assert!(obsolete_source_identity("aaaa-1111-800x600-1.rgba", keep));
+        assert!(!obsolete_source_identity("aaaa-2222.rgba", keep));
+        assert!(!obsolete_source_identity("aaaa-2222-800x600-1.rgba", keep));
+        assert!(!obsolete_source_identity("bbbb-1111.rgba", keep));
+        assert!(!obsolete_source_identity("aaaa-1111.tmp", keep));
     }
 
     #[test]

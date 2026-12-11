@@ -489,7 +489,11 @@ pub(crate) fn fullscreen_top_on<'a>(
         walk_front_to_back_on(state, output, |item| emit(item).then_some(()));
     })?;
     let window = state.model.get(id)?;
-    (window.mode == Mode::Fullscreen).then_some(FullscreenTop {
+    // Only a requested fullscreen is a scanout candidate. A borderless (implied-cover) placement keeps
+    // the fullscreen layout but is never handed to direct scanout.
+    (window.mode == Mode::Fullscreen
+        && window.fullscreen_intent == crate::model::FullscreenIntent::Requested)
+        .then_some(FullscreenTop {
         id,
         window,
         occluded,

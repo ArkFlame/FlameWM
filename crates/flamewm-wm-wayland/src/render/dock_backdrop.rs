@@ -20,6 +20,14 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Instant;
 
+thread_local! {
+    static RELOCATED: RefCell<Vec<RelocateRenderElement<Elem>>> = const { RefCell::new(Vec::new()) };
+    static UNMANAGED_POSITIONS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static MANAGED_POSITIONS: RefCell<HashMap<WindowId, usize>> = RefCell::new(HashMap::new());
+}
+
+const MAX_POSITION_CAPACITY: usize = 256;
+
 /// Dock `opacity` and `blur` percents, as the shared settings resolve them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DockMaterial {
@@ -364,21 +372,25 @@ fn stamp_matches(
 /// Physical damage an element committed since `cached`, in output coordinates. A commit that
 /// changed no pixels reports [`StampDamage::None`]; a commit smithay can no longer resolve
 /// reports the element's whole geometry, which intersects the region and recaptures.
-fn stamp_damage(element: &Elem, scale: f64, cached: CommitCounter) -> StampDamage {
+fn stamp_damage(
+    element: &Elem,
+    scale: f64,
+    cached: CommitCounter,
+    region: Rectangle<i32, Physical>,
+) -> StampDamage {
     let geometry = element.geometry(Scale::from(scale));
-    let damage = element.damage_since(Scale::from(scale), Some(cached));
-    if damage.is_empty() {
-        return StampDamage::None;
+    if element
+        .damage_since(Scale::from(scale), Some(cached))
+        .into_iter()
+        .any(|mut rect| {
+            rect.loc += geometry.loc;
+            region.overlaps(rect)
+        })
+    {
+        StampDamage::Unknown
+    } else {
+        StampDamage::None
     }
-    StampDamage::Rects(
-        damage
-            .into_iter()
-            .map(|mut rect| {
-                rect.loc += geometry.loc;
-                rect
-            })
-            .collect(),
-    )
 }
 
 static CAPTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -393,7 +405,7 @@ pub(crate) fn backdrop_captures() -> u64 {
 fn capture_dock(
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
-    elements: Vec<Elem>,
+    mut elements: Vec<Elem>,
     key: BackdropKey,
     region: Rectangle<i32, Physical>,
 ) -> Result<DockBacking, Box<dyn Error>> {
@@ -402,31 +414,50 @@ fn capture_dock(
     let mut clock = PhaseClock::start();
     let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
     let target_size = Size::<i32, Physical>::from((dims.0 as i32, dims.1 as i32));
-    let mut texture: GlesTexture = match take_scratch(&mut decorations.dock_scratch, dims) {
+    let texture = match take_scratch(&mut decorations.dock_scratch, dims) {
         Some(texture) => texture,
-        None => renderer.create_buffer(
+        None => match renderer.create_buffer(
             Fourcc::Abgr8888,
             Size::<i32, Buffer>::from((dims.0 as i32, dims.1 as i32)),
-        )?,
+        ) {
+            Ok(texture) => texture,
+            Err(error) => {
+                give_scene_buffer(elements);
+                return Err(error.into());
+            }
+        },
     };
+    let mut texture: GlesTexture = texture;
     clock.split("texture");
     // The scene is positioned in output space; shift it so the Dock region starts at the origin.
-    let shifted: Vec<RelocateRenderElement<Elem>> = elements
-        .into_iter()
+    let mut shifted = RELOCATED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    shifted.extend(elements
+        .drain(..)
         .map(|element| {
             RelocateRenderElement::from_element(
                 element,
                 (-region.loc.x, -region.loc.y),
                 Relocate::Relative,
             )
-        })
-        .collect();
-    {
+        }));
+    give_scene_buffer(elements);
+    let rendered = (|| -> Result<(), Box<dyn Error>> {
         let mut target = renderer.bind(&mut texture)?;
         let mut tracker = OutputDamageTracker::new(target_size, 1.0, Transform::Normal);
         let rendered = tracker.render_output(renderer, &mut target, 0, &shifted, CLEAR)?;
         clock.gpu_wait(&rendered.sync);
+        Ok(())
+    })();
+    shifted.clear();
+    if shifted.capacity() <= MAX_SCENE_BUFFER_CAPACITY {
+        RELOCATED.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if shifted.capacity() > slot.capacity() {
+                *slot = shifted;
+            }
+        });
     }
+    rendered?;
     clock.split("render");
     let stored = read_reduced(renderer, &mut texture, dims, &mut clock)?;
     decorations.dock_scratch = Some((dims, texture));
@@ -530,26 +561,27 @@ pub(crate) fn refresh_dock_backdrops(
     };
     // Position of each scene item, built on first use: the scans below otherwise walked the
     // whole scene once per site and once per translucent window (O(sites * scene)).
-    let mut unmanaged_positions: Option<HashMap<usize, usize>> = None;
+    let mut unmanaged_positions = UNMANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if !sites.is_empty() {
+        unmanaged_positions.extend(scene_order.iter().enumerate().filter_map(|(position, item)| match item {
+            crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
+            _ => None,
+        }));
+    }
     for site in &mut sites {
-        let positions = unmanaged_positions.get_or_insert_with(|| {
-            scene_order
-                .iter()
-                .enumerate()
-                .filter_map(|(position, item)| match item {
-                    crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
-                    _ => None,
-                })
-                .collect()
-        });
-        if let Some(position) = positions.get(&site.index) {
+        if let Some(position) = unmanaged_positions.get(&site.index) {
             site.index = *position;
         }
+    }
+    unmanaged_positions.clear();
+    if unmanaged_positions.capacity() <= MAX_POSITION_CAPACITY {
+        UNMANAGED_POSITIONS.with(|cell| *cell.borrow_mut() = unmanaged_positions);
     }
     if !glass_flat() {
         let scale = state.output_scale();
         let visible = client_backdrop_rect(state.output_rect(), scale);
-        let mut managed_positions: Option<HashMap<WindowId, usize>> = None;
+        let mut managed_positions = MANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut positions_built = false;
         // Reused by every window: only one window's occluders are examined at a time.
         let mut occluders = Vec::with_capacity(MAX_OCCLUDERS);
         for id in state.model.visible_top_first_iter() {
@@ -569,17 +601,17 @@ pub(crate) fn refresh_dock_backdrops(
             {
                 continue;
             }
-            let positions = managed_positions.get_or_insert_with(|| {
-                scene_order
+            if !positions_built {
+                managed_positions.extend(scene_order
                     .iter()
                     .enumerate()
                     .filter_map(|(position, item)| match item {
                         crate::scene::SceneItem::Managed(id) => Some((*id, position)),
                         _ => None,
-                    })
-                    .collect()
-            });
-            let Some(index) = positions.get(&id).copied() else {
+                    }));
+                positions_built = true;
+            }
+            let Some(index) = managed_positions.get(&id).copied() else {
                 continue;
             };
             let client = client_backdrop_rect(managed.rect, scale);
@@ -618,6 +650,10 @@ pub(crate) fn refresh_dock_backdrops(
                 radius: u32::from(window_radii.iter().copied().max().unwrap_or(0)),
                 window_radii,
             });
+        }
+        managed_positions.clear();
+        if managed_positions.capacity() <= MAX_POSITION_CAPACITY {
+            MANAGED_POSITIONS.with(|cell| *cell.borrow_mut() = managed_positions);
         }
     }
     // Flat (`reduceTransparency`) material is opaque and an opaque Dock hides the scene beneath it.
@@ -679,7 +715,7 @@ pub(crate) fn refresh_dock_backdrops(
                             element.current_commit(),
                         )
                     }),
-                    |index, cached| stamp_damage(&elements[index], scale, cached),
+                    |index, cached| stamp_damage(&elements[index], scale, cached, region),
                 )
                 .is_some();
             }
@@ -711,6 +747,8 @@ pub(crate) fn refresh_dock_backdrops(
         ) {
             let backing = capture_dock(renderer, &mut decorations, elements, key, region)?;
             decorations.docks.insert(site.site, backing);
+        } else {
+            give_scene_buffer(elements);
         }
         live.push(site.site);
     }

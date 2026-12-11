@@ -79,6 +79,23 @@ pub fn encode_message(
     body: &[u8],
     n_fds: u32,
 ) -> Result<Vec<u8>, FrameError> {
+    let mut out = Vec::new();
+    encode_message_into(&mut out, id, opcode, seq, body, n_fds)?;
+    Ok(out)
+}
+
+/// Encodes a complete message into `out`, reusing its allocation.
+///
+/// `out` is cleared and refilled; its capacity is retained across calls. On
+/// error (an oversized body) `out` is left untouched.
+pub fn encode_message_into(
+    out: &mut Vec<u8>,
+    id: u32,
+    opcode: u8,
+    seq: u32,
+    body: &[u8],
+    n_fds: u32,
+) -> Result<(), FrameError> {
     let header = Header {
         id,
         opcode,
@@ -87,10 +104,11 @@ pub fn encode_message(
         n_fds,
     }
     .encode()?;
-    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+    out.clear();
+    out.reserve(HEADER_LEN + body.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(body);
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

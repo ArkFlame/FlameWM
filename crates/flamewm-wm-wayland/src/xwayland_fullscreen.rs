@@ -33,6 +33,13 @@ impl Intent {
     pub const fn is_fullscreen(self) -> bool {
         !matches!(self, Self::None | Self::Left)
     }
+
+    /// Fullscreen placement implied by geometry alone, with no client or user request. Such a
+    /// window keeps the fullscreen placement (no decorations) but must not be a scanout candidate.
+    #[must_use]
+    pub const fn is_inferred(self) -> bool {
+        matches!(self, Self::CoversOutput)
+    }
 }
 
 /// Everything the classifier reads about one window. Built by the caller from X properties.
@@ -75,8 +82,9 @@ pub fn transition(previous: Intent, evidence: Evidence, output_size: Option<(i32
         return Intent::Explicit;
     }
     if previous == Intent::Explicit {
-        // The client explicitly left fullscreen. An output-sized windowed size must not re-enter.
-        return Intent::None;
+        // The client explicitly left fullscreen. Keep the leave latched: an output-sized windowed
+        // size observed later must not re-enter through the implied cover.
+        return Intent::Left;
     }
     let Some(output) = output_size else {
         return Intent::None;
@@ -298,14 +306,36 @@ mod tests {
         // Wine/SDL: alt+enter drops _NET_WM_STATE_FULLSCREEN but the windowed client still covers
         // the output. classify alone would re-derive CoversOutput; transition must not.
         let was_fs = Intent::Explicit;
-        assert_eq!(transition(was_fs, managed(FHD), Some(FHD)), Intent::None);
+        assert_eq!(transition(was_fs, managed(FHD), Some(FHD)), Intent::Left);
         assert_eq!(classify(managed(FHD), Some(FHD)), Intent::CoversOutput);
+    }
+
+    #[test]
+    fn dropped_state_stays_left_across_unchanged_output_sized_observations() {
+        // Explicit -> dropped at output size -> Left; later unchanged output-sized configures must
+        // not re-enter, and only a size change ends the latch (then a true cover is a new Enter).
+        let dropped = observed_step(Intent::Explicit, managed(FHD), Some(FHD), false);
+        assert_eq!((dropped.intent, dropped.edge), (Intent::Left, Edge::Leave));
+        let again = observed_step(dropped.intent, managed(FHD), Some(FHD), false);
+        assert_eq!((again.intent, again.edge), (Intent::Left, Edge::None));
+        let other = observed_step(again.intent, managed((1280, 720)), Some(FHD), true);
+        assert_eq!((other.intent, other.edge), (Intent::None, Edge::None));
+        let cover = observed_step(other.intent, managed(FHD), Some(FHD), true);
+        assert_eq!((cover.intent, cover.edge), (Intent::CoversOutput, Edge::Enter));
+    }
+
+    #[test]
+    fn inferred_cover_is_not_explicit_and_explicit_is_not_inferred() {
+        assert!(Intent::CoversOutput.is_inferred());
+        assert!(!Intent::Explicit.is_inferred());
+        assert!(!Intent::Left.is_inferred());
+        assert!(!Intent::None.is_inferred());
     }
 
     #[test]
     fn reenter_after_leave_is_explicit_again() {
         let left = transition(Intent::Explicit, managed(FHD), Some(FHD));
-        assert_eq!(left, Intent::None);
+        assert_eq!(left, Intent::Left);
         let mut ev = managed((800, 600));
         ev.explicit_state = true;
         assert_eq!(transition(left, ev, Some(FHD)), Intent::Explicit);
@@ -462,7 +492,7 @@ mod tests {
     fn wine_client_drop_stays_windowed_at_output_size_until_size_changes() {
         // Wine/SDL: explicit state dropped while covering the output, observed via configure.
         let dropped = observed_step(Intent::Explicit, managed(FHD), Some(FHD), false);
-        assert_eq!((dropped.intent, dropped.edge), (Intent::None, Edge::Leave));
+        assert_eq!((dropped.intent, dropped.edge), (Intent::Left, Edge::Leave));
     }
 
     #[test]

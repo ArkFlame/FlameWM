@@ -1702,12 +1702,19 @@ impl State {
             let output = self.output_rect_of(id);
             // Per-output ownership (G05): the X11 window is fullscreen on the output it sits on.
             let owner = self.window_output_name(id).to_owned();
+            // An implied cover (no state set, only output-sized) is borderless placement: it keeps the
+            // fullscreen layout but is not a scanout candidate. Only an explicit state is `Requested`.
+            let model_intent = if intent.is_inferred() {
+                crate::model::FullscreenIntent::Borderless
+            } else {
+                crate::model::FullscreenIntent::Requested
+            };
             self.model.set_fullscreen_on(
                 id,
                 Some(owner.as_str()),
                 output,
                 true,
-                crate::model::FullscreenIntent::Requested,
+                model_intent,
             );
             // The model now holds the output rect, but the X window still sits where the client
             // left it. Place it on the output origin before the first input: XWayland derives X

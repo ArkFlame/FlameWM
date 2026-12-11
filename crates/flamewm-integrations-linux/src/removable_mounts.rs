@@ -13,9 +13,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::background;
 use crate::device_watch::DeviceWatch;
@@ -263,9 +263,6 @@ pub fn udisks_args(action: &str, device: &str) -> Result<Vec<String>, String> {
 /// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, but a
 /// remount pass holds the shared state mutex, so a hung child must not stall the worker forever.
 pub const UDISKS_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often the bounded wait checks whether the child has exited.
-const WAIT_POLL: Duration = Duration::from_millis(50);
-
 fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buffer = Vec::new();
@@ -286,18 +283,30 @@ fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Outp
         .map_err(|error| format!("udisksctl unavailable: {error}"))?;
     let stdout = child.stdout.take().map(drain_pipe);
     let stderr = child.stderr.take().map(drain_pipe);
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{program} timed out after {} s", timeout.as_secs()));
-            }
-            Ok(None) => thread::sleep(WAIT_POLL),
-            Err(error) => return Err(format!("{program} wait failed: {error}")),
+    let pidfd = match rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::PidfdFlags::empty(),
+    ) {
+        Ok(pidfd) => pidfd,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{program} wait failed: {error}"));
         }
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(child.wait());
+    });
+    let status = match receiver.recv_timeout(timeout) {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => return Err(format!("{program} wait failed: {error}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+            let _ = receiver.recv();
+            return Err(format!("{program} timed out after {} s", timeout.as_secs()));
+        }
+        Err(error) => return Err(format!("{program} wait failed: {error}")),
     };
     let collect = |handle: Option<thread::JoinHandle<Vec<u8>>>| {
         handle

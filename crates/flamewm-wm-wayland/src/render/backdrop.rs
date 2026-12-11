@@ -284,26 +284,29 @@ fn desktop_damage(
     entry: &DesktopStampEntry,
     cached: CommitCounter,
     output_scale: f64,
+    regions: &[Rectangle<i32, Physical>],
 ) -> StampDamage {
     let Some(damage) = entry.damage.damage_since(Some(cached)) else {
         return StampDamage::Unknown;
     };
-    StampDamage::Rects(
-        damage
-            .iter()
-            .filter_map(|rect| {
-                map_surface_damage(
-                    *rect,
-                    entry.buffer_size,
-                    entry.buffer_scale,
-                    entry.buffer_transform,
-                    entry.view,
-                    entry.location,
-                    output_scale,
-                )
-            })
-            .collect(),
-    )
+    let mut ignored = Vec::new();
+    for rect in damage.iter().filter_map(|rect| {
+        map_surface_damage(
+            *rect,
+            entry.buffer_size,
+            entry.buffer_scale,
+            entry.buffer_transform,
+            entry.view,
+            entry.location,
+            output_scale,
+        )
+    }) {
+        if regions.iter().any(|region| region.overlaps(rect)) {
+            return StampDamage::Unknown;
+        }
+        ignored.push(rect);
+    }
+    StampDamage::Rects(ignored)
 }
 
 /// The blurred desktop is kept at 1/`DESKTOP_SCALE` linear size. It only shows as a soft tint under
@@ -498,6 +501,8 @@ struct CropScratch {
 }
 
 thread_local! {
+    static DESKTOP_CONSUMERS: std::cell::RefCell<Vec<Rectangle<i32, Physical>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static CROP_SCRATCH: std::cell::RefCell<CropScratch> =
         std::cell::RefCell::new(CropScratch::default());
 }
@@ -1143,9 +1148,8 @@ thread_local! {
 /// titlebar and frame backdrop use the whole window rect, conservatively) and every unmanaged
 /// surface above the desktop (Dock bar, translucent popup). A desktop commit outside all of
 /// them changes no pixel any consumer shows.
-fn desktop_consumer_regions(state: &State) -> Vec<Rectangle<i32, Physical>> {
+fn desktop_consumer_regions(state: &State, regions: &mut Vec<Rectangle<i32, Physical>>) {
     let scale = state.output_scale();
-    let mut regions = Vec::with_capacity(state.unmanaged.len() + 4);
     for id in state.model.visible_top_first_iter() {
         if let Some(managed) = state.model.get(id) {
             regions.push(client_backdrop_rect(managed.rect, scale));
@@ -1161,7 +1165,6 @@ fn desktop_consumer_regions(state: &State) -> Vec<Rectangle<i32, Physical>> {
             scale,
         ));
     }
-    regions
 }
 
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
@@ -1187,12 +1190,7 @@ pub(crate) fn refresh_desktop_backdrop(
     // covered; the first frame after the game ends recaptures.
     let covered =
         !state.session_locked && !glass_flat() && crate::scene::backdrop_hidden_by_cover(state);
-    let consumer_regions = if desktop_capture_allowed(state.session_locked, glass_flat(), covered) {
-        desktop_consumer_regions(state)
-    } else {
-        Vec::new()
-    };
-    if consumer_regions.is_empty() {
+    if !desktop_capture_allowed(state.session_locked, glass_flat(), covered) {
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     }
@@ -1201,40 +1199,58 @@ pub(crate) fn refresh_desktop_backdrop(
     let scale = state.output_scale();
     // The cache check comes first: building elements imports textures and allocates, and a
     // steady frame only needs to compare a stamp.
-    let cached = DESKTOP_STAMP.with(|slot| {
-        let mut stamp = slot.borrow_mut();
-        stamp.clear();
-        collect_desktop_stamp(state, &mut stamp);
-        let mut decorations = state.decorations.borrow_mut();
-        let Some(desktop) = decorations.desktop.as_mut() else {
-            return false;
-        };
-        if (desktop.width, desktop.height) != dims {
-            return false;
-        }
-        match stamp_matches_damage(
-            &consumer_regions,
-            &mut desktop.commits,
-            stamp.iter().map(|entry| (entry.rect, entry.commit)),
-            |index, cached| desktop_damage(&stamp[index], cached, scale),
-        ) {
-            Some(matched) => {
-                for damage in matched.ignored {
-                    desktop.pending_damage = Some(match desktop.pending_damage {
-                        Some(pending) => union_rect(pending, damage),
-                        None => damage,
-                    });
+    let cached = DESKTOP_CONSUMERS.with(|consumers| {
+        let mut consumer_regions = consumers.borrow_mut();
+        consumer_regions.clear();
+        desktop_consumer_regions(state, &mut consumer_regions);
+        let cached = if consumer_regions.is_empty() {
+            None
+        } else {
+            Some(DESKTOP_STAMP.with(|slot| {
+                let mut stamp = slot.borrow_mut();
+                stamp.clear();
+                collect_desktop_stamp(state, &mut stamp);
+                let mut decorations = state.decorations.borrow_mut();
+                let Some(desktop) = decorations.desktop.as_mut() else {
+                    return false;
+                };
+                if (desktop.width, desktop.height) != dims {
+                    return false;
                 }
-                // A consumer region that now covers ignored damage needs fresh pixels.
-                !desktop.pending_damage.is_some_and(|pending| {
-                    consumer_regions
-                        .iter()
-                        .any(|region| region.overlaps(pending))
-                })
-            }
-            None => false,
+                match stamp_matches_damage(
+                    &consumer_regions,
+                    &mut desktop.commits,
+                    stamp.iter().map(|entry| (entry.rect, entry.commit)),
+                    |index, cached| desktop_damage(&stamp[index], cached, scale, &consumer_regions),
+                ) {
+                    Some(matched) => {
+                        for damage in matched.ignored {
+                            desktop.pending_damage = Some(match desktop.pending_damage {
+                                Some(pending) => union_rect(pending, damage),
+                                None => damage,
+                            });
+                        }
+                        // A consumer region that now covers ignored damage needs fresh pixels.
+                        !desktop.pending_damage.is_some_and(|pending| {
+                            consumer_regions
+                                .iter()
+                                .any(|region| region.overlaps(pending))
+                        })
+                    }
+                    None => false,
+                }
+            }))
+        };
+        consumer_regions.clear();
+        if consumer_regions.capacity() > 4096 {
+            consumer_regions.shrink_to(4096);
         }
+        cached
     });
+    let Some(cached) = cached else {
+        state.decorations.borrow_mut().drop_desktop();
+        return Ok(());
+    };
     clock.split("commits");
     if cached {
         return Ok(());

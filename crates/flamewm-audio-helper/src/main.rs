@@ -5,35 +5,141 @@
 
 mod session;
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_api::FlameResult;
-use flamewm_api::system::{AudioMuteAction, AudioSnapshot, AudioVolumeAction, ServiceAvailability};
-use flamewm_integrations_linux::audio_protocol::encode_snapshot;
+use flamewm_api::system::{
+    AudioMuteAction, AudioSnapshot, AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
+};
+use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
 use flamewm_integrations_linux::pulse::PulseAdapter;
 
-use session::{Backend, READY_WAIT, serve};
+use session::{Backend, READY_WAIT, Requests, serve};
 
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 
 type Stdout = Arc<Mutex<io::Stdout>>;
 
-impl Backend for PulseAdapter {
+struct AudioBackend {
+    adapter: PulseAdapter,
+    wake: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl Backend for AudioBackend {
     fn snapshot(&self) -> AudioSnapshot {
-        PulseAdapter::snapshot(self)
+        self.adapter.snapshot()
     }
 
     fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
-        PulseAdapter::set_volume(self, action)
+        self.adapter.set_volume(action)
     }
 
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()> {
-        PulseAdapter::set_mute(self, action)
+        self.adapter.set_mute(action)
+    }
+
+    fn wait_until_ready(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let (lock, wake) = &*self.wake;
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if self.snapshot().availability == ServiceAvailability::Available {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = wake.wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|error| error.into_inner()).0;
+        }
+    }
+}
+
+const REQUEST_CAPACITY: usize = 256;
+
+#[derive(Default)]
+struct QueueState {
+    lines: VecDeque<String>,
+    closed: bool,
+    receiver_closed: bool,
+}
+
+#[derive(Default)]
+struct RequestQueue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+fn same_write(left: &str, right: &str) -> bool {
+    match (parse_request(left), parse_request(right)) {
+        (Ok(AudioRequest::Volume(a)), Ok(AudioRequest::Volume(b))) => {
+            a.percent <= MAX_VOLUME_PERCENT && b.percent <= MAX_VOLUME_PERCENT
+                && a.target == b.target && a.generation == b.generation
+                && a.server_generation == b.server_generation
+        }
+        (Ok(AudioRequest::Mute(a)), Ok(AudioRequest::Mute(b))) => {
+            a.target == b.target && a.generation == b.generation
+                && a.server_generation == b.server_generation
+        }
+        _ => false,
+    }
+}
+
+impl RequestQueue {
+    fn push(&self, line: String) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.lines.len() == REQUEST_CAPACITY && !state.receiver_closed {
+            if let Some(index) = state.lines.iter().rposition(|pending| same_write(pending, &line)) {
+                state.lines.remove(index);
+                break;
+            }
+            state = self.changed.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        if state.receiver_closed {
+            return false;
+        }
+        state.lines.push_back(line);
+        self.changed.notify_one();
+        true
+    }
+
+    fn close(&self, receiver: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if receiver {
+            state.receiver_closed = true;
+        } else {
+            state.closed = true;
+        }
+        self.changed.notify_all();
+    }
+}
+
+impl Requests for RequestQueue {
+    fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(line) = state.lines.pop_front() {
+                self.changed.notify_one();
+                return Ok(line);
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            state = self.changed.wait_timeout(state, deadline - now)
+                .unwrap_or_else(|error| error.into_inner()).0;
+        }
     }
 }
 
@@ -47,7 +153,15 @@ fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
 fn main() -> ExitCode {
     let stdout: Stdout = Arc::new(Mutex::new(io::stdout()));
     let publisher = Arc::clone(&stdout);
-    let adapter = match PulseAdapter::connect(move |snapshot| publish(&publisher, &snapshot)) {
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
+    let callback_wake = Arc::clone(&wake);
+    let adapter = match PulseAdapter::connect(move |snapshot| {
+        {
+            let _guard = callback_wake.0.lock().unwrap_or_else(|error| error.into_inner());
+            callback_wake.1.notify_all();
+        }
+        publish(&publisher, &snapshot);
+    }) {
         Ok(adapter) => adapter,
         Err(error) => {
             eprintln!("flamewm-audio-helper: PulseAudio unavailable: {error}");
@@ -62,24 +176,69 @@ fn main() -> ExitCode {
         }
     };
 
-    let (lines, requests) = mpsc::channel::<String>();
+    let adapter = AudioBackend { adapter, wake };
+    let requests = Arc::new(RequestQueue::default());
+    let lines = Arc::clone(&requests);
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else {
                 break;
             };
-            if lines.send(line).is_err() {
+            if !lines.push(line) {
                 break;
             }
         }
+        lines.close(false);
     });
 
     serve(
         &adapter,
-        &requests,
+        &*requests,
         &|snapshot| publish(&stdout, snapshot),
         IDLE_EXIT,
         READY_WAIT,
     );
+    requests.close(true);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_queue_coalesces_only_matching_target_and_generation() {
+        let queue = RequestQueue::default();
+        assert!(queue.push("volume sink:1 10 1 1".into()));
+        for _ in 1..REQUEST_CAPACITY {
+            assert!(queue.push("get".into()));
+        }
+        assert!(queue.push("volume sink:1 90 1 1".into()));
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.lines.len(), REQUEST_CAPACITY);
+        assert_eq!(state.lines.back().unwrap(), "volume sink:1 90 1 1");
+        assert!(!state.lines.iter().any(|line| line == "volume sink:1 10 1 1"));
+        assert!(!same_write("volume sink:1 10 1 1", "volume sink:2 90 1 1"));
+        assert!(!same_write("volume sink:1 10 1 2", "volume sink:1 90 1 1"));
+        assert!(!same_write("volume sink:1 10 1 1", "mute sink:1 1 1 1"));
+        assert!(same_write("mute sink:1 0 1 1", "mute sink:1 1 1 1"));
+    }
+
+    #[test]
+    fn full_queue_preserves_distinct_writes_and_wakes_producer() {
+        let queue = Arc::new(RequestQueue::default());
+        for _ in 0..REQUEST_CAPACITY {
+            assert!(queue.push("volume sink:1 10 1 1".into()));
+        }
+        let producer = Arc::clone(&queue);
+        let thread = thread::spawn(move || producer.push("mute sink:1 1 1 1".into()));
+        assert_eq!(
+            queue.recv_timeout(Duration::ZERO).unwrap(),
+            "volume sink:1 10 1 1"
+        );
+        assert!(thread.join().unwrap());
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.lines.len(), REQUEST_CAPACITY);
+        assert_eq!(state.lines.back().unwrap(), "mute sink:1 1 1 1");
+    }
 }

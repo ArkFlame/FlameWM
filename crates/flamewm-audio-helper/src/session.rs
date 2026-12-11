@@ -23,10 +23,13 @@ pub trait Backend {
     fn snapshot(&self) -> AudioSnapshot;
     fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()>;
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()>;
+    fn wait_until_ready(&self, limit: Duration) -> bool {
+        wait_until_ready(self, limit)
+    }
 }
 
 /// Wait until the backend reports ready, for at most `limit`. Returns whether it became ready.
-pub fn wait_until_ready(backend: &impl Backend, limit: Duration) -> bool {
+pub fn wait_until_ready(backend: &(impl Backend + ?Sized), limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     let mut delay = READY_POLL_START;
     loop {
@@ -46,9 +49,19 @@ pub fn wait_until_ready(backend: &impl Backend, limit: Duration) -> bool {
 ///
 /// The first request of the process waits up to `ready_wait` for the backend to become ready, so a
 /// request sent right after spawn is applied instead of rejected. Later requests do not wait.
+pub trait Requests {
+    fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError>;
+}
+
+impl Requests for Receiver<String> {
+    fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
+        Receiver::recv_timeout(self, timeout)
+    }
+}
+
 pub fn serve(
     backend: &impl Backend,
-    requests: &Receiver<String>,
+    requests: &impl Requests,
     publish: &dyn Fn(&AudioSnapshot),
     idle: Duration,
     ready_wait: Duration,
@@ -59,7 +72,7 @@ pub fn serve(
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         };
-        if std::mem::take(&mut first) && !wait_until_ready(backend, ready_wait) {
+        if std::mem::take(&mut first) && !backend.wait_until_ready(ready_wait) {
             eprintln!("flamewm-audio-helper: PulseAudio not ready after {ready_wait:?}");
             // Record the absent backend immediately so the shell degrades its volume controls
             // even when the first request is not a `get` and no write is ever attempted.

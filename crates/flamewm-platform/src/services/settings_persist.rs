@@ -10,6 +10,7 @@
 //! always supersedes any older pending text and a stale debounced write can never land last.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,7 +38,7 @@ type Sink = Box<dyn FnMut(PersistPayload) -> FlameResult<()> + Send>;
 
 enum Command {
     /// Newest live state; written after the debounce window unless superseded.
-    Schedule(PersistPayload),
+    Schedule(Arc<Mutex<Option<PersistPayload>>>),
     /// Write this state now (superseding pending state) and reply with the outcome.
     WriteNow(PersistPayload, Sender<FlameResult<()>>),
     /// Write pending text now and reply with the outcome of that write or of an earlier
@@ -48,6 +49,7 @@ enum Command {
 /// Owns the settings-writer thread. Dropping it flushes pending text and joins the thread.
 pub struct SettingsWriter {
     tx: Option<Sender<Command>>,
+    scheduled: Mutex<Option<Arc<Mutex<Option<PersistPayload>>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -97,19 +99,20 @@ impl SettingsWriter {
             .expect("settings writer thread must start");
         Self {
             tx: Some(tx),
+            scheduled: Mutex::new(None),
             thread: Some(thread),
         }
     }
 
     /// Queues serialized `text` for a debounced write. Never blocks on disk.
     pub fn schedule(&self, text: String) {
-        self.send(Command::Schedule(PersistPayload::Text(text)));
+        self.schedule_payload(PersistPayload::Text(text));
     }
 
     /// Queues an already-parsed snapshot for a debounced write. The text form is never built,
     /// so the writer skips both the parse and the second serialization on this path.
     pub fn schedule_snapshot(&self, snapshot: ProductSettings) {
-        self.send(Command::Schedule(PersistPayload::Snapshot(snapshot)));
+        self.schedule_payload(PersistPayload::Snapshot(snapshot));
     }
 
     /// Writes serialized `text` before returning. Any pending older state is discarded.
@@ -128,10 +131,19 @@ impl SettingsWriter {
         self.request(Command::Flush)
     }
 
-    fn send(&self, command: Command) {
+    fn schedule_payload(&self, payload: PersistPayload) {
         if let Some(tx) = &self.tx {
-            // A dead writer thread has already flushed or lost its text; the next request reports it.
-            let _ = tx.send(command);
+            let mut scheduled = self.scheduled.lock().expect("settings schedule lock");
+            if let Some(slot) = scheduled.as_ref() {
+                let mut pending = slot.lock().expect("settings slot lock");
+                if pending.is_some() {
+                    *pending = Some(payload);
+                    return;
+                }
+            }
+            let slot = Arc::new(Mutex::new(Some(payload)));
+            let _ = tx.send(Command::Schedule(Arc::clone(&slot)));
+            *scheduled = Some(slot);
         }
     }
 
@@ -140,7 +152,12 @@ impl SettingsWriter {
             return Ok(());
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(build(reply_tx)).is_err() {
+        let sent = {
+            let mut scheduled = self.scheduled.lock().expect("settings schedule lock");
+            *scheduled = None;
+            tx.send(build(reply_tx))
+        };
+        if sent.is_err() {
             return Err(FlameError::new(
                 ErrorCode::IoFailure,
                 "settings writer thread is not running",
@@ -206,7 +223,10 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
         };
 
         match command {
-            Command::Schedule(payload) => {
+            Command::Schedule(slot) => {
+                let Some(payload) = slot.lock().expect("settings slot lock").take() else {
+                    continue;
+                };
                 // A repeat of the pending state carries no new information. Keeping the original
                 // deadline avoids resetting a debounce that is already running, so a burst of
                 // identical republishes cannot defer the write or churn the writer thread.
@@ -266,6 +286,63 @@ mod tests {
 
     fn failing_sink() -> Sink {
         Box::new(|_| Err(FlameError::new(ErrorCode::IoFailure, "disk full")))
+    }
+
+    #[test]
+    fn queued_schedules_use_one_latest_value_slot() {
+        let (tx, rx) = mpsc::channel();
+        let writer = SettingsWriter {
+            tx: Some(tx),
+            scheduled: Mutex::new(None),
+            thread: None,
+        };
+        for step in 0..1000 {
+            writer.schedule(format!("v{step}"));
+        }
+        let Command::Schedule(slot) = rx.try_recv().expect("scheduled command") else {
+            panic!("expected schedule");
+        };
+        assert_eq!(
+            slot.lock().expect("slot").take(),
+            Some(PersistPayload::Text("v999".to_owned()))
+        );
+        assert!(rx.try_recv().is_err());
+        writer.schedule("next".to_owned());
+        assert!(matches!(rx.try_recv(), Ok(Command::Schedule(_))));
+    }
+
+    #[test]
+    fn flush_barrier_separates_schedule_slots_in_submission_order() {
+        let (tx, rx) = mpsc::channel();
+        let writer = SettingsWriter {
+            tx: Some(tx),
+            scheduled: Mutex::new(None),
+            thread: None,
+        };
+        writer.schedule("before".to_owned());
+        std::thread::scope(|scope| {
+            let flush = scope.spawn(|| writer.flush());
+            let Command::Schedule(before) = rx.recv().expect("schedule") else {
+                panic!("expected schedule");
+            };
+            let Command::Flush(reply) = rx.recv().expect("flush") else {
+                panic!("expected flush");
+            };
+            writer.schedule("after".to_owned());
+            assert_eq!(
+                before.lock().expect("slot").take(),
+                Some(PersistPayload::Text("before".to_owned()))
+            );
+            reply.send(Ok(())).expect("flush reply");
+            flush.join().expect("flush thread").expect("flush result");
+            let Command::Schedule(after) = rx.recv().expect("schedule") else {
+                panic!("expected schedule");
+            };
+            assert_eq!(
+                after.lock().expect("slot").take(),
+                Some(PersistPayload::Text("after".to_owned()))
+            );
+        });
     }
 
     #[test]

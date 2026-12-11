@@ -98,8 +98,7 @@ pub fn fit_into(rect: Rect, area: Rect, min_extent: i32) -> Rect {
 }
 
 /// Snap detection for a pointer on an output whose work area may be reserved by docks.
-/// Left/top zones are measured from the work area; right/bottom zones extend to the
-/// output edge so a pointer over a bottom/right dock band still reaches the physical corner.
+/// Zones extend across top, bottom, and right dock bands to the output edge.
 #[must_use]
 pub fn snap_target_in_output(pointer: Point, output: Rect, work_area: Rect) -> SnapTarget {
     snap_target_in_output_with(pointer, output, work_area, EDGE_THRESHOLD)
@@ -120,7 +119,8 @@ pub fn snap_target_in_output_with(
     let left = pointer.x >= work_area.x && pointer.x < work_area.x.saturating_add(edge);
     let right = pointer.x >= work_area.right().saturating_sub(edge)
         && pointer.x < work_area.right().max(output.right());
-    let top = pointer.y >= work_area.y && pointer.y < work_area.y.saturating_add(corner);
+    let top = pointer.y >= work_area.y.min(output.y)
+        && pointer.y < work_area.y.saturating_add(corner);
     let bottom = pointer.y >= work_area.bottom().saturating_sub(corner)
         && pointer.y < work_area.bottom().max(output.bottom());
     match (left, right, top, bottom) {
@@ -286,6 +286,40 @@ mod tests {
         assert_eq!(
             snap_geometry(SnapTarget::BottomLeftQuarter, work, Size::new(800, 600)),
             Rect::new(0, 376, 640, 376)
+        );
+    }
+
+    #[test]
+    fn top_dock_band_snaps_within_work_area() {
+        let output = Rect::new(0, 0, 1280, 800);
+        let work = Rect::new(0, 48, 1280, 752);
+        for (point, target) in [
+            (Point::new(640, 0), SnapTarget::Maximize),
+            (Point::new(640, 24), SnapTarget::Maximize),
+            (Point::new(0, 0), SnapTarget::TopLeftQuarter),
+            (Point::new(1279, 0), SnapTarget::TopRightQuarter),
+            (Point::new(640, 48), SnapTarget::Maximize),
+            (Point::new(640, 80), SnapTarget::None),
+            (Point::new(640, 400), SnapTarget::None),
+            (Point::new(640, -1), SnapTarget::None),
+        ] {
+            assert_eq!(snap_target_in_output(point, output, work), target);
+        }
+        assert_eq!(
+            snap_geometry(SnapTarget::Maximize, work, Size::new(800, 600)),
+            work
+        );
+        assert_eq!(
+            snap_geometry(SnapTarget::TopLeftQuarter, work, Size::new(800, 600)),
+            Rect::new(0, 48, 640, 376)
+        );
+        assert_eq!(
+            snap_target_in_output(Point::new(640, 0), output, output),
+            SnapTarget::Maximize
+        );
+        assert_eq!(
+            snap_target_in_output(Point::new(640, 32), output, output),
+            SnapTarget::None
         );
     }
 

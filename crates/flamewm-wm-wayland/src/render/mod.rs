@@ -526,7 +526,8 @@ fn client_backdrop(
     rect: Rect,
     scale: f64,
     radii: [u8; 4],
-) -> Vec<SolidColorRenderElement> {
+    out: &mut Vec<Elem>,
+) {
     let rgb = current_titlebar_material() & 0x00ff_ffff;
     let channel = |shift: u32| f32::from(((rgb >> shift) & 0xff) as u8) / 255.0;
     let color = [channel(16), channel(8), channel(0), 1.0];
@@ -540,27 +541,25 @@ fn client_backdrop(
             ((full.size.w - left - right).max(0), h).into(),
         )
     };
-    let mut out = Vec::with_capacity(3);
-    out.push(stable_solid(
+    out.push(Elem::Solid(stable_solid(
         SolidKey::Backdrop(id),
         strip(top, full.size.h - top - bottom, 0, 0),
         color,
-    ));
+    )));
     if top > 0 {
-        out.push(stable_solid(
+        out.push(Elem::Solid(stable_solid(
             SolidKey::BackdropTop(id),
             strip(0, top, tl, tr),
             color,
-        ));
+        )));
     }
     if bottom > 0 {
-        out.push(stable_solid(
+        out.push(Elem::Solid(stable_solid(
             SolidKey::BackdropBottom(id),
             strip(full.size.h - bottom, bottom, bl, br),
             color,
-        ));
+        )));
     }
-    out
 }
 fn surface_elements(
     renderer: &mut GlowRenderer,
@@ -1804,11 +1803,7 @@ fn scene_elements_with(
                             // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
                             // Pushed after the surface, so it sits below the client and the titlebar.
                             if !window_backdrop {
-                                out.extend(
-                                    client_backdrop(id, managed.rect, scale, radii)
-                                        .into_iter()
-                                        .map(Elem::Solid),
-                                );
+                                client_backdrop(id, managed.rect, scale, radii, out);
                             }
                             let focused = state.focused == Some(id);
                             let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
