@@ -208,6 +208,8 @@ impl ShellLoop {
             };
             if projected.is_ok() {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
+                // The list content changed: the stored slot cursor no longer names the same app.
+                self.start_selection.reset();
                 // A changed application set changes the row count: keep the popup fitted.
                 self.refit_start_surface(runtime);
                 // The rail projection repaints the open-category fill unconditionally; the

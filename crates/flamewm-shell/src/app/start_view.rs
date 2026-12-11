@@ -513,6 +513,11 @@ impl ShellLoop {
             .start_selection
             .highlighted()
             .filter(|index| *index < visible_count);
+        // The row list shrank under the cursor: drop the stale cursor too, so the next arrow key
+        // starts from the top and Enter falls back to the default row instead of a missing one.
+        if highlighted.is_none() && self.start_selection.highlighted().is_some() {
+            self.start_selection.reset();
+        }
         let previous = self.start_highlight;
         // The highlighted rows live where the list is drawn: the rail during search,
         // the flyout for category and All Programs lists. The old row is cleared on the
