@@ -755,6 +755,11 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("scan finishes");
         // The result was taken and the worker is gone: nothing more arrives, and no fake "pending".
+        // The worker drops its sender just after sending, so allow it a moment to disconnect.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while job.poll().is_ok() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert!(job.poll().is_err());
     }
 
