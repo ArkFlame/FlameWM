@@ -186,12 +186,12 @@ fn inhibited_press_forwards(inhibited: bool, escape_key: bool) -> bool {
 
 impl State {
     /// Whether the keyboard focus holds an active shortcuts-inhibitor. Activation is kept in step
-    /// with focus by [`State::sync_shortcuts_inhibitor`], so this reads the focused surface only.
+    /// with focus by [`State::sync_shortcuts_inhibitor`] (run on every `focus_changed`, on
+    /// `new_inhibitor`, and cleared by `inhibitor_destroyed`), so the cached handle is the focused
+    /// surface's active inhibitor and no per-key surface lookup is needed.
     pub(crate) fn keyboard_shortcuts_inhibited_for_focus(&self) -> bool {
-        self.seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface))
+        self.active_shortcuts_inhibitor
+            .as_ref()
             .is_some_and(|inhibitor| inhibitor.is_active())
     }
 

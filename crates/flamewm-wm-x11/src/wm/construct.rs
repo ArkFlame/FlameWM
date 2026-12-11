@@ -416,6 +416,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             switcher: switcher::Switcher::default(),
             kbd_grab: None,
             kbd_pending: None,
+            keymap: keyboard_grab::KeymapCache::default(),
             mru: switcher::Mru::default(),
             switcher_signal: None,
             switcher_thumbs: Default::default(),

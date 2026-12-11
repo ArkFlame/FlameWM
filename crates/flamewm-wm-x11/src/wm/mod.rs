@@ -544,6 +544,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     switcher: switcher::Switcher,
     kbd_grab: Option<keyboard_grab::ActiveKeyboardGrab>,
     kbd_pending: Option<flamewm_window_core::keyboard_move_resize::Mode>,
+    /// Keysym table for `keyboard_grab_key`; dropped on every `MappingNotify`.
+    keymap: keyboard_grab::KeymapCache,
     mru: switcher::Mru,
     /// Overlay snapshot queued for the next reactor flush.
     switcher_signal: Option<flamewm_control_wire::ControlSignal>,

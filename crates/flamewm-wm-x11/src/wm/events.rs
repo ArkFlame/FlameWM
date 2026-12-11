@@ -79,6 +79,7 @@ impl<C: Connection> Wm<'_, C> {
                 result?;
             }
             Event::KeyRelease(event) => self.handle_key_release(event)?,
+            Event::MappingNotify(_) => self.keymap.invalidate(),
             Event::FocusOut(event) => {
                 self.super_tap.focus_lost();
                 // A client took focus while the switcher was open. Only focus landing outside the

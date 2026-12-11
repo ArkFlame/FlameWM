@@ -14,6 +14,88 @@ pub(super) struct ActiveKeyboardGrab {
     grab: KeyboardGrab,
 }
 
+/// The server's keysym table, fetched once for the whole keycode range.
+#[derive(Default)]
+pub(super) struct KeymapCache {
+    table: Option<KeysymTable>,
+}
+
+struct KeysymTable {
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: Vec<u32>,
+}
+
+/// First keysym of `keycode`'s row in a table starting at `min_keycode`; `None` when the row
+/// lies outside the table or the table holds no entry for it.
+fn table_first_keysym(
+    min_keycode: u8,
+    per_keycode: u8,
+    keysyms: &[u32],
+    keycode: u8,
+) -> Option<u32> {
+    let row = usize::from(keycode.checked_sub(min_keycode)?);
+    keysyms.get(row.checked_mul(usize::from(per_keycode))?).copied()
+}
+
+impl KeymapCache {
+    /// Drops the table; the next key press refetches it. Called on every `MappingNotify`.
+    pub(super) fn invalidate(&mut self) {
+        self.table = None;
+    }
+
+    /// Returns the first keysym of `keycode`, as `get_keyboard_mapping(keycode, 1)` did. The
+    /// whole range is fetched with one request on first use.
+    fn first_keysym<C: Connection>(&mut self, conn: &C, keycode: u8) -> Result<u32, ReplyError> {
+        if self.table.is_none() {
+            let setup = conn.setup();
+            let (min, max) = (setup.min_keycode, setup.max_keycode);
+            let count = max.saturating_sub(min).saturating_add(1);
+            let reply = conn.get_keyboard_mapping(min, count)?.reply()?;
+            self.table = Some(KeysymTable {
+                min_keycode: min,
+                keysyms_per_keycode: reply.keysyms_per_keycode,
+                keysyms: reply.keysyms,
+            });
+        }
+        let cached = self.table.as_ref().and_then(|table| {
+            table_first_keysym(
+                table.min_keycode,
+                table.keysyms_per_keycode,
+                &table.keysyms,
+                keycode,
+            )
+        });
+        if let Some(keysym) = cached {
+            return Ok(keysym);
+        }
+        // Outside the fetched range: ask the server for this single keycode, as before.
+        let reply = conn.get_keyboard_mapping(keycode, 1)?.reply()?;
+        Ok(reply.keysyms.first().copied().unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_first_keysym;
+
+    #[test]
+    fn first_keysym_reads_each_row_start() {
+        // Rows 8 and 9 hold two keysyms each; the first of each row is the answer.
+        let keysyms = [0x61, 0x41, 0x62, 0x42];
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 8), Some(0x61));
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 9), Some(0x62));
+    }
+
+    #[test]
+    fn first_keysym_is_none_outside_the_table() {
+        let keysyms = [0x61, 0x41, 0x62, 0x42];
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 7), None);
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 10), None);
+        assert_eq!(table_first_keysym(8, 2, &[], 8), None);
+    }
+}
+
 fn core_rect(rect: Rect) -> flamewm_api::Rect {
     flamewm_api::Rect::new(rect.x, rect.y, rect.width as i32, rect.height as i32)
 }
@@ -87,8 +169,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Routes a `KeyPress` while the grab is open. Arrows step, Return commits, Escape cancels.
     pub(super) fn keyboard_grab_key(&mut self, keycode: u8) -> Result<(), ReplyError> {
-        let mapping = self.conn.get_keyboard_mapping(keycode, 1)?.reply()?;
-        let keysym = mapping.keysyms.first().copied().unwrap_or(0);
+        let keysym = self.keymap.first_keysym(self.conn, keycode)?;
         let Some(key) = key_for_keysym(keysym) else {
             return Ok(());
         };
