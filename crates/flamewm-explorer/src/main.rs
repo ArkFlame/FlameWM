@@ -436,6 +436,8 @@ fn run()->Result<(),String>{
     let (chooser_tx,chooser_jobs)=mpsc::channel();
     let (mut reader,writer)=UnixStream::pair().map_err(|e|e.to_string())?;
     reader.set_nonblocking(true).map_err(|e|e.to_string())?;
+    // Every clone shares this open file description, so one call makes all wake writers non-blocking.
+    writer.set_nonblocking(true).map_err(|e|e.to_string())?;
     let scan_wake=writer.try_clone().map_err(|e|e.to_string())?;
     let chooser_wake=writer.try_clone().map_err(|e|e.to_string())?;
     let chooser_results=result_tx.clone();
@@ -451,8 +453,14 @@ fn run()->Result<(),String>{
     std::thread::Builder::new().name("flamewm-explorer-thumbs".into()).spawn(move||{flamewm_integrations_linux::background::lower_current_thread();thumb_worker(thumb_jobs,thumb_results,thumb_wake)}).map_err(|e|e.to_string())?;
     // Background threads (search, watcher, recursive size) wake the UI through the same socket.
     let app_events=(result_tx.clone(),writer.try_clone().map_err(|e|e.to_string())?);
+    // At most one SearchTick is queued: the search worker's wake passes through this flag, and the UI
+    // clears it when it drains the tick, before it reads the search results.
+    let search_tick_pending=Arc::new(AtomicBool::new(false));
+    let tick_flag=Arc::clone(&search_tick_pending);
     let (search_tx,search_wake)=(result_tx.clone(),writer.try_clone().map_err(|e|e.to_string())?);
-    let search=SearchWorker::spawn(move||{if search_tx.send(WorkerResult::SearchTick).is_ok() {let _=(&search_wake).write_all(&[1]);}}).map_err(|e|e.to_string())?;
+    let search=SearchWorker::spawn(move||{
+        if workers::claim_tick(&tick_flag) && search_tx.send(WorkerResult::SearchTick).is_ok() {workers::wake_byte(&search_wake);}
+    }).map_err(|e|e.to_string())?;
     let settings_wake=writer.try_clone().map_err(|e|e.to_string())?;
     std::thread::Builder::new().name("flamewm-explorer-io".into()).spawn(move||worker(jobs,result_tx,writer)).map_err(|e|e.to_string())?;
     // The session-bus settings round trip (up to its full timeout when the control service is
@@ -507,6 +515,7 @@ fn run()->Result<(),String>{
             }).is_ok(){UiWakeDrain::Keep}else{UiWakeDrain::Retire}
         }) as Box<dyn FnMut()->UiWakeDrain>)
     });
+    let tick_clear=Arc::clone(&search_tick_pending);
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         doc,
         UiWindowConfig{width:window_w,height:window_h,x:80,y:window_y,title:"FlameWM Explorer".into(),identity:Some(flamewm_ui_x11::X11WindowIdentity{
@@ -592,7 +601,11 @@ fn run()->Result<(),String>{
             // Every X wake (a pure window move included) lands here. Project only when something this
             // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
             let mut changed=snapshot_changed;
-            while let Ok(message)=results.try_recv(){app.wake(message);changed=true;}
+            while let Ok(message)=results.try_recv(){
+                // Clear before the app reads search results, so a tick claimed after this point is sent again.
+                if matches!(message,WorkerResult::SearchTick) {tick_clear.store(false,Ordering::Release);}
+                app.wake(message);changed=true;
+            }
             for rx in std::mem::take(&mut app.ark_extracts) {
                 match rx.try_recv() {
                     Ok(Ok(report)) => {

@@ -320,16 +320,23 @@ impl SessionPort for WaylandDesktop {
                 };
                 // Never block the single-threaded compositor while logind authorizes the action:
                 // a successful spawn reports dispatch, not completion of the power transition.
-                std::process::Command::new(program)
+                let mut child = std::process::Command::new(program)
                     .arg(verb)
                     .spawn()
-                    .map(|_| ())
                     .map_err(|error| {
                         FlameError::new(
                             ErrorCode::IoFailure,
                             format!("session action launch failed: {error}"),
                         )
-                    })
+                    })?;
+                // Reap the child on a detached thread so no zombie outlives the action. A refused
+                // thread only leaves that zombie behind, which does not fail the action.
+                let _ = std::thread::Builder::new()
+                    .name("flamewm-power-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                Ok(())
             }
             SessionAction::Lock
             | SessionAction::LockPreview

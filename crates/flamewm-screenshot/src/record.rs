@@ -109,14 +109,18 @@ where
             let mut next = start;
             let (mut captured, mut dropped) = (0u64, 0u64);
             loop {
-                if Instant::now() >= deadline || pipeline_stop.load(Ordering::Relaxed) {
+                // The user's stop flag ends the worker too: its sender drop is what wakes the writer.
+                if Instant::now() >= deadline
+                    || stop.load(Ordering::Relaxed)
+                    || pipeline_stop.load(Ordering::Relaxed)
+                {
                     break;
                 }
                 while let Ok(used) = return_rx.try_recv() {
                     source.recycle(used);
                 }
                 if let Some(guard) = PermitGuard::take(&worker_permits) {
-                    let Some(frame) = source.next_frame_until(pipeline_stop)? else {
+                    let Some(frame) = source.next_frame_until(stop)? else {
                         break;
                     };
                     captured += 1;
@@ -134,7 +138,7 @@ where
                 let now = Instant::now();
                 if next > now {
                     let wake = next.min(deadline);
-                    while !pipeline_stop.load(Ordering::Relaxed) {
+                    while !pipeline_stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                         let remaining = wake.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
                             break;
@@ -158,10 +162,10 @@ where
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let frame = match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(frame) => frame,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // No poll: the worker owns the only sender and drops it when the stop flag, the deadline
+            // or a finished source ends it, so this blocking receive wakes exactly once per event.
+            let Ok(frame) = rx.recv() else {
+                break;
             };
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -697,6 +701,49 @@ mod tests {
         .expect("recording");
         assert!(stats.written >= 3, "{stats:?}");
         assert_eq!(stats.captured, stats.written, "{stats:?}");
+        assert_eq!(stats.written as usize, sink.seen.len());
+    }
+
+    #[test]
+    fn stop_set_mid_recording_ends_it_by_disconnect() {
+        struct StopAfter<'a> {
+            stop: &'a AtomicBool,
+            left: u8,
+        }
+        impl FrameSource for StopAfter<'_> {
+            fn next_frame(&mut self) -> Result<Image, String> {
+                self.left -= 1;
+                if self.left == 0 {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                Ok(Image {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![self.left, 0, 0, 255],
+                })
+            }
+        }
+        let mut sink = Recorder {
+            seen: Vec::new(),
+            pause: Duration::ZERO,
+        };
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let stats = run(
+            || {
+                Ok(StopAfter {
+                    stop: &stop,
+                    left: 3,
+                })
+            },
+            &mut sink,
+            100,
+            Duration::from_secs(30),
+            &stop,
+        )
+        .expect("recording");
+        assert!(started.elapsed() < Duration::from_secs(5), "{stats:?}");
+        assert!(stats.written >= 1 && stats.written <= 3, "{stats:?}");
         assert_eq!(stats.written as usize, sink.seen.len());
     }
 

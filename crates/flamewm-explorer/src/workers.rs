@@ -66,7 +66,7 @@ pub(crate) fn remote_pool()->&'static JobPool {
 
 /// Decodes queued image keys one at a time, oldest first; the UI reads results from the cache, never waits on this thread.
 /// A decode whose row scrolled away is abandoned at the next stage check and its result is never cached.
-pub(crate) fn thumb_worker(queue:Arc<thumbs::ThumbQueue>, result:Sender<WorkerResult>, mut wake:UnixStream) {
+pub(crate) fn thumb_worker(queue:Arc<thumbs::ThumbQueue>, result:Sender<WorkerResult>, wake:UnixStream) {
     let mut last_wake:Option<Instant>=None;
     loop {
         let key=queue.pop();
@@ -84,13 +84,36 @@ pub(crate) fn thumb_worker(queue:Arc<thumbs::ThumbQueue>, result:Sender<WorkerRe
         }
         let due=last_wake.is_none_or(|at|at.elapsed()>=THUMB_WAKE_INTERVAL);
         if queue.is_empty() || due {
-            let _=wake.write_all(&[1]);
+            wake_byte(&wake);
             last_wake=Some(Instant::now());
         }
     }
 }
+
+/// Whether one wake write counts as delivered. The wake socket is non-blocking, so `WouldBlock` means
+/// the buffer already holds unread wake bytes and the UI is due to drain them: that is success too.
+/// Any other error stays silent as before; a dead UI ends the workers on their next result send.
+pub(crate) fn wake_result(result:&std::io::Result<()>)->bool {
+    match result {
+        Ok(())=>true,
+        Err(error)=>error.kind()==std::io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Writes one wake byte without ever blocking the worker (see `wake_result`).
+pub(crate) fn wake_byte(wake:&UnixStream) {
+    let mut writer=wake;
+    let _delivered=wake_result(&writer.write_all(&[1]));
+}
+
+/// Claims the single in-flight search tick: true only when no tick was pending, so the caller sends it.
+/// The UI clears the flag before it drains the results, so a claim that lost the race is always drained.
+pub(crate) fn claim_tick(pending:&std::sync::atomic::AtomicBool)->bool {
+    !pending.swap(true,std::sync::atomic::Ordering::AcqRel)
+}
+
 pub(crate) fn send_wake(wake:&mut UnixStream, result:&Sender<WorkerResult>, message:WorkerResult) {
-    if result.send(message).is_ok() {let _=wake.write_all(&[1]);}
+    if result.send(message).is_ok() {wake_byte(wake);}
 }
 
 /// Where the reporter's accepted snapshots go: the UI result channel plus the wake byte.
@@ -98,7 +121,41 @@ pub(crate) fn snapshot_sink(result:&Sender<WorkerResult>, wake:&UnixStream)->imp
     let (result,wake)=(result.clone(),wake.try_clone().ok());
     move |snapshot:Snapshot|{
         if result.send(WorkerResult::Progress(Box::new(snapshot))).is_ok()
-            && let Some(mut wake)=wake.as_ref() {let _=wake.write_all(&[1]);}
+            && let Some(wake)=wake.as_ref() {wake_byte(wake);}
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+
+    #[test]
+    fn would_block_counts_as_delivered_and_real_errors_do_not() {
+        assert!(wake_result(&Ok(())));
+        assert!(wake_result(&Err(std::io::Error::from(ErrorKind::WouldBlock))));
+        assert!(!wake_result(&Err(std::io::Error::from(ErrorKind::BrokenPipe))));
+    }
+
+    #[test]
+    fn wake_byte_returns_on_a_full_non_blocking_socket() {
+        let (writer, _reader) = UnixStream::pair().expect("socketpair");
+        writer.set_nonblocking(true).expect("nonblocking");
+        let mut queued = 0usize;
+        while (&writer).write(&[1]).is_ok() {
+            queued += 1;
+        }
+        assert!(queued > 0);
+        wake_byte(&writer);
+    }
+
+    #[test]
+    fn claim_tick_lets_one_tick_through_until_the_ui_clears_it() {
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_tick(&pending));
+        assert!(!claim_tick(&pending));
+        pending.store(false, std::sync::atomic::Ordering::Release);
+        assert!(claim_tick(&pending));
     }
 }
 
