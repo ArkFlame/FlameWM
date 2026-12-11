@@ -146,14 +146,11 @@ pub(crate) fn capture_wanted(
     enabled && keyboard_owned && (constrained || hidden)
 }
 
-/// Whether the open Alt+Tab switcher turns off a constraint on `focus_gated` surfaces. Only managed
-/// windows: layers and popups keep the protocol rule. Kill switch off keeps the old behaviour.
-pub(crate) const fn constraint_blocked_by_switcher(
-    switcher_active: bool,
-    clamp: bool,
-    focus_gated: bool,
-) -> bool {
-    switcher_active && clamp && focus_gated
+/// Whether the open Alt+Tab switcher turns off a pointer constraint. Every surface is blocked, layers
+/// and unmanaged owners included, matching `compute_capture` which returns no capture while the
+/// switcher is open. Kill switch off keeps the old behaviour.
+pub(crate) const fn constraint_blocked_by_switcher(switcher_active: bool, clamp: bool) -> bool {
+    switcher_active && clamp
 }
 
 /// A session lock holds the pointer while it is active or any lock surface exists. No window is
@@ -211,8 +208,7 @@ impl State {
     /// window to hold keyboard focus.
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
-        let focus_gated = surface_is_focus_gated(self, surface);
-        if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled(), focus_gated) {
+        if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled()) {
             return false;
         }
         !clamp_enabled()
@@ -645,17 +641,10 @@ mod tests {
     }
 
     #[test]
-    fn switcher_blocks_only_managed_window_constraints_while_clamp_is_on() {
-        assert!(constraint_blocked_by_switcher(true, true, true));
-        assert!(
-            !constraint_blocked_by_switcher(true, true, false),
-            "layers keep the protocol rule"
-        );
-        assert!(!constraint_blocked_by_switcher(false, true, true), "no switcher open");
-        assert!(
-            !constraint_blocked_by_switcher(true, false, true),
-            "kill switch off: old behaviour"
-        );
+    fn switcher_blocks_every_constraint_while_clamp_is_on() {
+        assert!(constraint_blocked_by_switcher(true, true), "managed, layer and unmanaged owners");
+        assert!(!constraint_blocked_by_switcher(false, true), "no switcher open");
+        assert!(!constraint_blocked_by_switcher(true, false), "kill switch off: old behaviour");
     }
 
     #[test]

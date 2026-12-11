@@ -1632,6 +1632,15 @@ impl State {
         self.geometry_txn.is_waiting()
     }
 
+    /// True when `surface` belongs to the window whose geometry configure is still awaited. Other
+    /// surfaces (layers, popups, other windows) must not settle that transaction.
+    pub(crate) fn geometry_awaits_surface(&self, surface: &WlSurface) -> bool {
+        let Some(waiting) = self.geometry_txn.waiting_id() else {
+            return false;
+        };
+        self.window_for_surface(surface) == Some(waiting)
+    }
+
     /// Records the one configure that is now outstanding and arms its bounded recovery timer.
     fn note_geometry_configure(&mut self, id: WindowId, key: GeometryKey, serial: Serial) {
         self.geometry_txn
@@ -1699,7 +1708,7 @@ impl State {
 
     /// Completes a geometry transaction on ack, surface destruction or the bounded deadline.
     /// Final model state is already installed; only the deferred repaint happens here.
-    fn settle_geometry_transaction(&mut self, now: Instant) {
+    pub(crate) fn settle_geometry_transaction(&mut self, now: Instant) {
         let Some(id) = self.geometry_txn.waiting_id() else {
             return;
         };

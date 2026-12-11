@@ -461,6 +461,11 @@ impl CompositorHandler for State {
         // A client can change the active constraint's region and commit with no pointer motion.
         // Re-apply capture on a changed region so the pointer is re-clamped now, not on the next motion.
         self.recheck_constraint_region(surface);
+        // An ack that arrived before this pixel commit settles its geometry transaction now, not on the
+        // next paint. Only the awaited window's own surface counts; settle never flushes, so no re-entry.
+        if self.geometry_awaits_surface(surface) {
+            self.settle_geometry_transaction(std::time::Instant::now());
+        }
         // A commit that carries no new buffer, no damage and no frame request changes nothing on
         // screen. Repainting for it is the idle wake storm this gate removes. Everything else is
         // classified before invalidation: content-only commits rebuild the scene but leave the
