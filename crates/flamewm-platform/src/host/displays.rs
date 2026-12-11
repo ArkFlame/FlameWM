@@ -149,6 +149,12 @@ impl<E: EnginePorts> PlatformHost<E> {
     pub fn cached_display_snapshot(&self) -> Option<DisplaySnapshot> {
         self.displays.cached().cloned()
     }
+
+    /// Revision of the cached display snapshot. Moves exactly when that snapshot changes.
+    #[must_use]
+    pub fn displays_revision(&self) -> u64 {
+        self.displays.revision()
+    }
 }
 
 /// Writes `percent` under every key in order. A failed write restores the keys already written:

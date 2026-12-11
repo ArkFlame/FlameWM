@@ -40,6 +40,7 @@ impl DisplayService {
         }
         selected.shell_scale_percent = scale_percent;
         snapshot.generation = snapshot.generation.saturating_add(1);
+        self.revision = self.revision.max(1).saturating_add(1);
         Ok(true)
     }
 }

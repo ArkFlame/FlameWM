@@ -677,7 +677,9 @@ fn run_session(
             // Capture the old state BEFORE processing RandR events. Previously the
             // "before" snapshot was taken after refresh, so monitor rearrangements
             // compared equal and emitted neither the display nor panel update.
-            let display_before = host.cached_display_snapshot();
+            // Displays state is compared by revision: the cached snapshot is replaced only through
+            // `DisplayService::replace_cached`, which bumps the revision exactly on a change.
+            let displays_revision_before = host.displays_revision();
             // Panels state is compared by revision: every mutator bumps it on a real change, and the
             // snapshot is built only from revision-covered state, so an equal revision is an equal
             // snapshot. This keeps the per-turn check free of a full panels clone.
@@ -706,9 +708,8 @@ fn run_session(
             if let Err(error) = host.tick_display_transactions(now_ms) {
                 eprintln!("flamewm: display mode transaction: {error}");
             }
-            let display_after = host.cached_display_snapshot();
-            if display_after != display_before
-                && let Some(snapshot) = display_after
+            if host.displays_revision() != displays_revision_before
+                && let Some(snapshot) = host.cached_display_snapshot()
             {
                 // A timeout-driven mode revert can change geometry without an
                 // already-consumed RandR dirty event. Reconcile panels before

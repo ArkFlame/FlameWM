@@ -114,9 +114,9 @@ impl DisplayService {
                 let _ = self.coordinator.revert(transaction);
                 if let Ok(mut snapshot) = port.display_snapshot() {
                     snapshot.pending = None;
-                    self.cached = Some(snapshot);
-                } else if let Some(cached) = self.cached.as_mut() {
-                    cached.pending = None;
+                    self.replace_cached(snapshot);
+                } else {
+                    self.clear_cached_pending();
                 }
                 return Err(error);
             }
@@ -125,7 +125,7 @@ impl DisplayService {
         restore_shell_scales(&mut post, &scale_by_output);
         post.generation = product_generation.saturating_add(1).max(1);
         post.pending = self.coordinator.pending().map(to_api_pending);
-        self.cached = Some(post);
+        self.replace_cached(post);
         Ok(transaction)
     }
 }

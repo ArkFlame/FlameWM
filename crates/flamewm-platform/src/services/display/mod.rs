@@ -17,6 +17,34 @@ pub struct DisplayService {
     engine_generation: u64,
     /// Last shell scale set per output ID, kept across unplug so a re-plugged output keeps it.
     scale_memory: BTreeMap<OutputId, u16>,
+    /// Bumped exactly when the cached snapshot changes (same contract as `PanelService::revision`).
+    revision: u64,
+}
+
+impl DisplayService {
+    /// Monotonic revision of the cached snapshot. Equal revisions mean an equal snapshot.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.max(1)
+    }
+
+    /// Replaces the cached snapshot and bumps the revision only when the value differs.
+    fn replace_cached(&mut self, next: DisplaySnapshot) {
+        if self.cached.as_ref() != Some(&next) {
+            self.revision = self.revision().saturating_add(1);
+        }
+        self.cached = Some(next);
+    }
+
+    /// Clears a pending transaction on the cached snapshot, bumping the revision on a real change.
+    fn clear_cached_pending(&mut self) {
+        if let Some(cached) = self.cached.as_mut()
+            && cached.pending.is_some()
+        {
+            cached.pending = None;
+            self.revision = self.revision.max(1).saturating_add(1);
+        }
+    }
 }
 
 use refresh::require_generation;
@@ -35,5 +63,7 @@ mod tests_five;
 mod tests_mode;
 #[cfg(test)]
 mod tests_output;
+#[cfg(test)]
+mod tests_revision;
 #[cfg(test)]
 mod tests_topology;

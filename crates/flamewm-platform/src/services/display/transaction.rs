@@ -23,7 +23,7 @@ impl DisplayService {
         restore_shell_scales(&mut fresh, &scales);
         fresh.generation = product_generation;
         fresh.pending = None;
-        self.cached = Some(fresh);
+        self.replace_cached(fresh);
         Ok(())
     }
 
@@ -43,9 +43,7 @@ impl DisplayService {
         let mut fresh = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                if let Some(cached) = self.cached.as_mut() {
-                    cached.pending = None;
-                }
+                self.clear_cached_pending();
                 return Err(revert_result.err().unwrap_or(error));
             }
         };
@@ -53,7 +51,7 @@ impl DisplayService {
         restore_shell_scales(&mut fresh, &scales);
         fresh.generation = product_generation.saturating_add(1).max(1);
         fresh.pending = None;
-        self.cached = Some(fresh);
+        self.replace_cached(fresh);
         revert_result
     }
 
@@ -88,9 +86,7 @@ impl DisplayService {
     ) -> FlameError {
         // The transaction was just observed pending, so retiring it cannot fail.
         let _ = self.coordinator.revert(transaction);
-        if let Some(cached) = self.cached.as_mut() {
-            cached.pending = None;
-        }
+        self.clear_cached_pending();
         let rollback = port.revert_mode(transaction);
         rollback.err().unwrap_or(read_error)
     }

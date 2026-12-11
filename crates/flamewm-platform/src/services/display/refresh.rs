@@ -59,7 +59,7 @@ impl DisplayService {
         fresh.generation = next_product_generation;
         fresh.pending = self.coordinator.pending().map(to_api_pending);
         self.engine_generation = raw_generation;
-        self.cached = Some(fresh);
+        self.replace_cached(fresh);
         if let Some(error) = surfaced {
             return Err(error);
         }
