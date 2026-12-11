@@ -6,7 +6,7 @@
 //! - `Buffers`: after the format is fixed, the producer states buffer count, plane count and
 //!   which memory types it accepts (`1 << SPA_DATA_*` mask), so the consumer can allocate.
 
-use crate::pod::{CHOICE_ENUM, CHOICE_FLAGS, CHOICE_RANGE, PodBuilder};
+use crate::pod::{CHOICE_ENUM, CHOICE_FLAGS, CHOICE_RANGE, Pod, PodBuilder};
 
 /// `SPA_PARAM_EnumFormat`, `SPA_PARAM_Format`, `SPA_PARAM_Buffers` ids.
 pub const SPA_PARAM_ENUM_FORMAT: u32 = 3;
@@ -23,6 +23,12 @@ pub const FORMAT_MEDIA_SUBTYPE: u32 = 0x2;
 pub const FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 pub const FORMAT_VIDEO_MODIFIER: u32 = 0x20002;
 pub const FORMAT_VIDEO_SIZE: u32 = 0x20003;
+/// `SPA_FORMAT_VIDEO_framerate` and `SPA_FORMAT_VIDEO_maxFramerate` (Fraction values).
+pub const FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
+pub const FORMAT_VIDEO_MAX_FRAMERATE: u32 = 0x20005;
+
+/// Frame rate offered as the default, and the cap when the output refresh is unknown.
+pub const DEFAULT_FRAMERATE: u32 = 60;
 
 /// `SPA_MEDIA_TYPE_video` and `SPA_MEDIA_SUBTYPE_raw`.
 pub const MEDIA_TYPE_VIDEO: u32 = 2;
@@ -62,10 +68,18 @@ pub struct VideoEnumFormat {
     pub format: u32,
     pub modifiers: Vec<u64>,
     pub size: SizeRange,
+    /// Highest frame rate offered, in whole fps (the output refresh). 0 means unknown and
+    /// offers `DEFAULT_FRAMERATE`.
+    pub max_framerate: u32,
 }
 
 /// Encodes the `EnumFormat` object as a single pod.
 pub fn video_enum_format(spec: &VideoEnumFormat) -> Vec<u8> {
+    let max_fps = match spec.max_framerate {
+        0 => DEFAULT_FRAMERATE,
+        n => n,
+    };
+    let default_fps = DEFAULT_FRAMERATE.min(max_fps);
     let mut b = PodBuilder::new();
     b.object(OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |o| {
         o.property(FORMAT_MEDIA_TYPE, 0, |v| v.id(MEDIA_TYPE_VIDEO));
@@ -87,8 +101,50 @@ pub fn video_enum_format(spec: &VideoEnumFormat) -> Vec<u8> {
                 &[spec.size.min, spec.size.max],
             );
         });
+        // A range from 0 (variable) up to the output refresh, defaulting to 60 fps. 0/1 is
+        // the portal convention for "frames when the screen changes", so it stays legal.
+        o.property(FORMAT_VIDEO_FRAMERATE, 0, |v| {
+            v.choice_fraction(
+                CHOICE_RANGE,
+                (default_fps as i32, 1),
+                &[(0, 1), (max_fps as i32, 1)],
+            );
+        });
     });
     b.finish()
+}
+
+/// The frame rate a consumer fixated in its `Format` object, in whole fps rounded to nearest.
+/// Reads `framerate`; a 0 or absent value (variable rate) falls back to `maxFramerate`. A range
+/// or choice counts as its default (first value). `None` when no positive rate was sent, which
+/// the caller reports as 0 and the pacer treats as the 60 fps default.
+pub fn negotiated_fps(format: &Pod) -> Option<u32> {
+    let Pod::Object { properties, .. } = format else {
+        return None;
+    };
+    let rate = |key: u32| {
+        properties
+            .iter()
+            .find(|p| p.key == key)
+            .and_then(|p| fraction_fps(&p.value))
+    };
+    rate(FORMAT_VIDEO_FRAMERATE).or_else(|| rate(FORMAT_VIDEO_MAX_FRAMERATE))
+}
+
+fn fraction_fps(value: &Pod) -> Option<u32> {
+    let first = match value {
+        Pod::Choice { values, .. } => values.first()?,
+        other => other,
+    };
+    let Pod::Fraction(num, denom) = *first else {
+        return None;
+    };
+    if num <= 0 || denom <= 0 {
+        return None;
+    }
+    let (num, denom) = (u64::from(num as u32), u64::from(denom as u32));
+    let fps = (2 * num + denom) / (2 * denom);
+    u32::try_from(fps).ok().filter(|&f| f > 0)
 }
 
 /// Encodes the `Buffers` parameter object. `data_types` is a list of `DATA_*` ids; they
@@ -120,6 +176,7 @@ mod tests {
                 min: (1, 1),
                 max: (16384, 16384),
             },
+            max_framerate: 144,
         }
     }
 
@@ -154,6 +211,7 @@ mod tests {
                 FORMAT_VIDEO_FORMAT,
                 FORMAT_VIDEO_MODIFIER,
                 FORMAT_VIDEO_SIZE,
+                FORMAT_VIDEO_FRAMERATE,
             ]
         );
         assert_eq!(p[0].2, Pod::Id(MEDIA_TYPE_VIDEO));
@@ -189,7 +247,89 @@ mod tests {
         spec.modifiers.clear();
         let (_, _, p) = props(&video_enum_format(&spec));
         assert!(p.iter().all(|x| x.0 != FORMAT_VIDEO_MODIFIER));
-        assert_eq!(p.len(), 4);
+        assert_eq!(p.len(), 5);
+    }
+
+    #[test]
+    fn framerate_offer_is_60_default_up_to_output_refresh() {
+        let (_, _, p) = props(&video_enum_format(&sample()));
+        let (_, flags, value) = p.last().expect("framerate property");
+        assert_eq!(*flags, 0);
+        assert_eq!(
+            *value,
+            Pod::Choice {
+                kind: CHOICE_RANGE,
+                flags: 0,
+                values: vec![
+                    Pod::Fraction(60, 1),
+                    Pod::Fraction(0, 1),
+                    Pod::Fraction(144, 1)
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_refresh_offers_default_60_as_the_cap() {
+        let mut spec = sample();
+        spec.max_framerate = 0;
+        let (_, _, p) = props(&video_enum_format(&spec));
+        let (_, _, value) = p.last().expect("framerate property");
+        assert_eq!(
+            *value,
+            Pod::Choice {
+                kind: CHOICE_RANGE,
+                flags: 0,
+                values: vec![
+                    Pod::Fraction(60, 1),
+                    Pod::Fraction(0, 1),
+                    Pod::Fraction(60, 1)
+                ],
+            }
+        );
+    }
+
+    fn format_object(framerate: Option<(i32, i32)>, max: Option<(i32, i32)>) -> Pod {
+        let mut b = PodBuilder::new();
+        b.object(OBJECT_FORMAT, SPA_PARAM_FORMAT, |o| {
+            if let Some((n, d)) = framerate {
+                o.property(FORMAT_VIDEO_FRAMERATE, 0, |v| v.fraction(n, d));
+            }
+            if let Some((n, d)) = max {
+                o.property(FORMAT_VIDEO_MAX_FRAMERATE, 0, |v| v.fraction(n, d));
+            }
+        });
+        parse(&b.finish()).expect("parse").0
+    }
+
+    #[test]
+    fn negotiated_framerate_rounds_to_nearest_whole_fps() {
+        assert_eq!(
+            negotiated_fps(&format_object(Some((30000, 1001)), None)),
+            Some(30)
+        );
+        assert_eq!(
+            negotiated_fps(&format_object(Some((60000, 1001)), None)),
+            Some(60)
+        );
+        assert_eq!(
+            negotiated_fps(&format_object(Some((30, 1)), None)),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn variable_framerate_falls_back_to_max_framerate() {
+        let fmt = format_object(Some((0, 1)), Some((144, 1)));
+        assert_eq!(negotiated_fps(&fmt), Some(144));
+    }
+
+    #[test]
+    fn absent_or_unusable_rate_is_none() {
+        assert_eq!(negotiated_fps(&format_object(None, None)), None);
+        assert_eq!(negotiated_fps(&format_object(Some((0, 1)), None)), None);
+        assert_eq!(negotiated_fps(&format_object(Some((30, 0)), None)), None);
+        assert_eq!(negotiated_fps(&Pod::Int(1)), None);
     }
 
     #[test]

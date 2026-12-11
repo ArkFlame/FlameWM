@@ -523,6 +523,28 @@ impl Backend {
         ended
     }
 
+    /// Paces `session` for its consumer's negotiated framerate. `requested_fps` is 0 when the
+    /// consumer sent none (paced at 60); `output_refresh_hz` is the cap, 0 when unknown. Only the
+    /// session's owner may change it, and only while the session is started and the screen is
+    /// unlocked; otherwise the stream keeps its current pacing.
+    pub fn set_consumer_framerate(
+        &mut self,
+        session: &str,
+        owner: &str,
+        requested_fps: u32,
+        output_refresh_hz: u32,
+    ) -> Result<(), Refusal> {
+        self.table.delivery_allowed(session, owner, &self.lock)?;
+        if self
+            .streams
+            .set_framerate(session, requested_fps, output_refresh_hz)
+        {
+            Ok(())
+        } else {
+            Err(Refusal::UnknownSession)
+        }
+    }
+
     /// Feeds a bus signal to the backend. A `NameOwnerChanged` that reports a unique name gone
     /// ends that caller's sessions; a screensaver `ActiveChanged` drives the capture lock; every
     /// other message is ignored here.

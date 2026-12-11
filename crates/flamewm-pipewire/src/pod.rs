@@ -234,6 +234,17 @@ impl PodBuilder {
         }
         self.choice_raw(kind, 0, TYPE_RECTANGLE, 8, &bodies);
     }
+
+    /// Choice of fractions (`TYPE_FRACTION`, `(numerator, denominator)`). For a range, `first`
+    /// is the default and `rest` holds the minimum then the maximum.
+    pub fn choice_fraction(&mut self, kind: u32, first: (i32, i32), rest: &[(i32, i32)]) {
+        let mut bodies = Vec::with_capacity(8 * (1 + rest.len()));
+        for (num, denom) in std::iter::once(&first).chain(rest) {
+            bodies.extend_from_slice(&num.to_ne_bytes());
+            bodies.extend_from_slice(&denom.to_ne_bytes());
+        }
+        self.choice_raw(kind, 0, TYPE_FRACTION, 8, &bodies);
+    }
 }
 
 /// A decoded pod value. Unsupported types are kept as [`Pod::Unsupported`] so a
