@@ -419,8 +419,9 @@ fn name_owner_lost(message: &Message) -> Option<String> {
 
 /// Payloads already written on this bus connection, per signal family.
 ///
-/// Panels, topology, system and weather carry a revision that moves exactly when their content
-/// changes, so a repeated revision is dropped before encoding. Window, workspace and display
+/// Panels, topology, system, weather and shortcuts carry a revision that moves exactly when their
+/// content changes, so a repeated revision is dropped before encoding. A no-op shortcut mutation
+/// commits nothing and keeps its revision, so it publishes nothing. Window, workspace and display
 /// snapshots are compared structurally against the last payload written: their revisions do not
 /// cover the whole content (window snapshots carry a max `state_generation`, workspace occupancy is
 /// derived from cached windows), so an equal revision can still mean new content. The full
@@ -436,6 +437,7 @@ struct PublishedState {
     topology: Option<u64>,
     system: Option<u64>,
     weather: Option<u64>,
+    shortcuts: Option<u64>,
     windows: Option<ControlSignal>,
     workspaces: Option<ControlSignal>,
     displays: Option<ControlSignal>,
@@ -455,6 +457,7 @@ impl PublishedState {
             ControlSignal::WeatherFeedChanged { snapshot } => {
                 self.weather == Some(snapshot.revision)
             }
+            ControlSignal::ShortcutsChanged { revision } => self.shortcuts == Some(*revision),
             ControlSignal::WindowsSnapshotChanged { .. } => self.windows.as_ref() == Some(signal),
             ControlSignal::WorkspacesSnapshotChanged { .. } => {
                 self.workspaces.as_ref() == Some(signal)
@@ -477,6 +480,7 @@ impl PublishedState {
             ControlSignal::WeatherFeedChanged { snapshot } => {
                 self.weather = Some(snapshot.revision);
             }
+            ControlSignal::ShortcutsChanged { revision } => self.shortcuts = Some(*revision),
             ControlSignal::WindowsSnapshotChanged { .. } => self.windows = Some(signal.clone()),
             ControlSignal::WorkspacesSnapshotChanged { .. } => {
                 self.workspaces = Some(signal.clone());
