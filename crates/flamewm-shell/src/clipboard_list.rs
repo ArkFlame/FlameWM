@@ -1,6 +1,7 @@
 //! Pure state for the clipboard history popup: the listed entries, the selected row and the
 //! visible window. Entries arrive from the control bus as ids and single-line previews only.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use flamewm_api::clipboard::ClipboardHistoryEntry;
@@ -70,9 +71,13 @@ impl ClipboardList {
             (self.selected - self.first.min(self.selected)) as i32 * CLIPBOARD_ROW_HEIGHT;
         document.position("clipboard-highlight", 0.0, highlight_y as f32)?;
         document.attribute("clipboard-list", "role", "listbox")?;
+        // Node ids are fixed per row: reuse two buffers instead of two `format!` strings per row.
+        let (mut row, mut label) = (String::new(), String::new());
         for slot in 0..CLIPBOARD_ROWS {
-            let row = format!("clipboard-row-{}", slot + 1);
-            let label = format!("{row}-label");
+            row.clear();
+            let _ = write!(row, "clipboard-row-{}", slot + 1);
+            label.clear();
+            let _ = write!(label, "{row}-label");
             let index = window.start + slot;
             let entry = (index < window.end).then(|| &self.entries[index]);
             let selected = entry.is_some() && index == self.selected;

@@ -20,6 +20,41 @@ fn toggle_audio_raise(
     }
 }
 
+/// Audio drag write gate: sends the pointer value when the last write is at least
+/// [`AUDIO_DRAG_WRITE_INTERVAL`] old, otherwise holds it as the newest pending value. The
+/// mutation queue never sees more than one drag write per interval.
+fn audio_drag_write(
+    snapshot: &mut QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+    request: Option<ControlRequest>,
+) {
+    let Some(request) = request else {
+        return;
+    };
+    let due = snapshot
+        .audio_drag_sent_at
+        .is_none_or(|sent| sent.elapsed() >= AUDIO_DRAG_WRITE_INTERVAL);
+    if due {
+        snapshot.audio_drag_pending = None;
+        snapshot.audio_drag_sent_at = Some(std::time::Instant::now());
+        crate::control_actions::enqueue_action(dispatcher, request);
+    } else {
+        snapshot.audio_drag_pending = Some(request);
+    }
+}
+
+/// Sends the held drag value, if any. Runs on release, on every path that ends the drag or
+/// closes the audio popup, so the final pointer value always reaches the backend.
+pub(crate) fn audio_drag_flush(
+    snapshot: &mut QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+) {
+    if let Some(request) = snapshot.audio_drag_pending.take() {
+        snapshot.audio_drag_sent_at = Some(std::time::Instant::now());
+        crate::control_actions::enqueue_action(dispatcher, request);
+    }
+}
+
 /// Route one helper surface event: Escape/outside closes the helper popup,
 /// typed audio/network actions forward via the existing dispatcher
 /// contract. Events inside the active popup or its submodules are kept;
@@ -37,6 +72,7 @@ pub fn route_helper_event(
     if surfaces.open != Some(QuickControlKind::Audio) {
         snapshot.audio_focus_slot = None;
         snapshot.audio_key_base = None;
+        audio_drag_flush(snapshot, dispatcher);
     }
     if surfaces.open != Some(QuickControlKind::Battery) {
         snapshot.power_focus = None;
@@ -63,6 +99,9 @@ pub fn route_helper_event(
     if action == "keyboard.input" && event.action.phase == ActionPhase::Release {
         if let Some(text) = event.action.text.as_deref() {
             if text == "\u{1b}" {
+                // Escape ends the popup mid-drag too: send the held value now, not on some later event.
+                audio_drag_flush(snapshot, dispatcher);
+                snapshot.audio_drag_slot = None;
                 surfaces.close(runtime);
                 return true;
             }
@@ -155,6 +194,7 @@ pub fn route_helper_event(
     let outside = event.action.phase == ActionPhase::Release
         && (action == OUTSIDE_RELEASE_ACTION || (surfaces.open.is_some() && !inside_active));
     if outside {
+        audio_drag_flush(snapshot, dispatcher);
         snapshot.audio_drag_slot = None;
         surfaces.close(runtime);
         return true;
@@ -224,19 +264,20 @@ pub fn route_helper_event(
         ActionPhase::Press => {
             if let Some((slot, "set")) = audio_slot_command(action) {
                 snapshot.audio_drag_slot = Some(slot);
-                if let Some(request) = audio_pointer_request(snapshot, slot, event.action.x) {
-                    crate::control_actions::enqueue_action(dispatcher, request);
-                }
+                let request = audio_pointer_request(snapshot, slot, event.action.x);
+                audio_drag_write(snapshot, dispatcher, request);
             }
         }
         ActionPhase::Motion => {
             if let Some(slot) = snapshot.audio_drag_slot {
-                if let Some(request) = audio_pointer_request(snapshot, slot, event.action.x) {
-                    crate::control_actions::enqueue_action(dispatcher, request);
-                }
+                let request = audio_pointer_request(snapshot, slot, event.action.x);
+                audio_drag_write(snapshot, dispatcher, request);
             }
         }
-        ActionPhase::Release => snapshot.audio_drag_slot = None,
+        ActionPhase::Release => {
+            audio_drag_flush(snapshot, dispatcher);
+            snapshot.audio_drag_slot = None;
+        }
         ActionPhase::Hover => {}
     }
     if event.action.phase == ActionPhase::Release && event.action.inside {

@@ -58,6 +58,9 @@ impl ExplorerApp {
     /// timer lane is reused for every hidden period, so no thread is spawned per event and no poll
     /// wake is added while the window is covered.
     pub(crate) fn visibility(&mut self,obscured:bool) {
+        // Only a covered transition arms the grace timer: a repeated "still obscured" event would
+        // otherwise queue one more 30 s sleep and one more wake, each of which finds nothing new.
+        let was_hidden=self.hidden.is_hidden();
         self.hidden.set_hidden(obscured,Instant::now());
         if !obscured {
             // Relist once for every directory change deferred while covered, not once per burst.
@@ -74,6 +77,7 @@ impl ExplorerApp {
                 true
             }));
         }
+        if was_hidden {return;}
         if let Some(timer)=self.hidden_timer.as_ref() {let _=timer.send(());}
     }
 

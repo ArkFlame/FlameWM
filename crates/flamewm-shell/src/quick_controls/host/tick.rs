@@ -1,5 +1,12 @@
 use super::*;
 
+/// Sends any audio drag value held by the write gate before the popup state it belongs to ends.
+fn flush_audio_drag(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
+    let mut guard = state.borrow_mut();
+    let guard = &mut *guard;
+    audio_drag_flush(&mut guard.snapshot, guard.dispatcher.as_ref());
+}
+
 /// Tick: drain queued parent commands; OPEN closes the current helper
 /// popup then projects/fits/shows/grabs; CLOSE closes; SHUTDOWN stops.
 pub(crate) fn tick_host(
@@ -22,16 +29,20 @@ pub(crate) fn tick_host(
             Command::Shutdown => {
                 // Leave the open surface for the owning shutdown transaction
                 // below so close/ungrab/unmap/flush failures are observable.
+                flush_audio_drag(state);
                 state.borrow_mut().shutdown = true;
             }
             Command::Close => {
+                flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 guard.surfaces.close(runtime);
                 guard.active_sequence = None;
             }
             Command::CloseSession(sequence) => {
-                let mut guard = state.borrow_mut();
-                if close_matches_active(guard.active_sequence, sequence) {
+                let matches = close_matches_active(state.borrow().active_sequence, sequence);
+                if matches {
+                    flush_audio_drag(state);
+                    let mut guard = state.borrow_mut();
                     guard.surfaces.close(runtime);
                     guard.active_sequence = None;
                 }
@@ -54,6 +65,8 @@ pub(crate) fn tick_host(
                 // Live settings arrive on the signal FD as full snapshot payloads; opening
                 // consumes the already-applied snapshot and never waits on a control call.
                 let settings_refresh = Duration::ZERO;
+                // The previous popup's held drag value goes out before it closes.
+                flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
                 // One helper popup at a time: close the current one first,

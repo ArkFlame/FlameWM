@@ -1,12 +1,14 @@
 use super::*;
 use flamewm_api::clipboard::ClipboardHistoryEntry;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Last encoded `SettingsSnapshotChanged` dict. The key is the full snapshot content: derived keys
 /// can change without a revision bump, so `revision` alone is not a valid cache key. One entry
-/// keeps the hot path bounded to consecutive applies of the same content.
+/// keeps the hot path bounded to consecutive applies of the same content. The dict is shared, so
+/// a hit hands out an `Arc` clone instead of a deep copy of the map.
 struct SettingsDictCache {
-    entry: Option<(SettingsSnapshot, WireDict)>,
+    entry: Option<(SettingsSnapshot, Arc<WireDict>)>,
     misses: usize,
 }
 
@@ -24,20 +26,29 @@ fn build_settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
     out
 }
 
+/// Shared form of the settings dict. A cache hit is an `Arc` clone (no map copy). Use this for
+/// read-only consumers.
 #[must_use]
-pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
+pub fn settings_dict_shared(snapshot: &SettingsSnapshot) -> Arc<WireDict> {
     SETTINGS_DICT_CACHE.with(|slot| {
         let mut cache = slot.borrow_mut();
         if let Some((cached, dict)) = cache.entry.as_ref()
             && cached == snapshot
         {
-            return dict.clone();
+            return Arc::clone(dict);
         }
-        let dict = build_settings_dict(snapshot);
-        cache.entry = Some((snapshot.clone(), dict.clone()));
+        let dict = Arc::new(build_settings_dict(snapshot));
+        cache.entry = Some((snapshot.clone(), Arc::clone(&dict)));
         cache.misses += 1;
         dict
     })
+}
+
+/// Owned form, required by `WireValue::Dict(WireDict)`. The cache keeps one handle, so
+/// `Arc::try_unwrap` cannot take the map; the fallback clone is the owned copy the variant needs.
+#[must_use]
+pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
+    Arc::try_unwrap(settings_dict_shared(snapshot)).unwrap_or_else(|shared| (*shared).clone())
 }
 
 #[cfg(test)]
@@ -762,13 +773,17 @@ mod settings_dict_cache_tests {
         snapshot
             .values
             .insert("Dark".to_owned(), SettingValue::Boolean(true));
-        let first = settings_dict(&snapshot);
+        let first = settings_dict_shared(&snapshot);
         assert_eq!(settings_dict_cache_misses(), 1);
-        let second = settings_dict(&snapshot);
+        let second = settings_dict_shared(&snapshot);
         assert_eq!(
             settings_dict_cache_misses(),
             1,
             "identical content must be a cache hit"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a cache hit must hand out the shared map, not a copy"
         );
         assert_eq!(first, second);
         assert_eq!(
@@ -779,6 +794,12 @@ mod settings_dict_cache_tests {
             ],
             "D-Bus wire order, types and values must be unchanged on reuse"
         );
+        assert_eq!(
+            settings_dict(&snapshot),
+            *second,
+            "owned wrapper must match the shared map"
+        );
+        assert_eq!(settings_dict_cache_misses(), 1);
     }
 
     #[test]

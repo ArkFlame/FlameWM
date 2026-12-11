@@ -129,7 +129,15 @@ fn icon_poll_deadline(requested_at: Instant, now: Instant) -> Instant {
     } else {
         ICON_SLOW_POLL
     };
-    (now + step).min(limit.max(now + ICON_FAST_POLL))
+    // Clamp to the limit first. The strictly-future guard only applies when the limit is already
+    // behind `now`; `.max(now + step)` after the clamp let the final wake land up to one step past
+    // the limit, so the expiry check ran late.
+    let next = (now + step).min(limit);
+    if next > now {
+        next
+    } else {
+        now + ICON_FAST_POLL
+    }
 }
 
 /// True when leaving game mode owes one flush: the host skipped work while suspended. Pure so the
@@ -197,6 +205,9 @@ mod icon_wait_tests {
         }
         assert_eq!(now, start + ICON_WAIT_LIMIT);
         assert!(wakes <= 50, "fast then coarse steps; got {wakes} wakes");
+        // A coarse step that would overshoot the limit lands exactly on it, never past it.
+        let near = start + Duration::from_millis(1990);
+        assert_eq!(icon_poll_deadline(start, near), start + ICON_WAIT_LIMIT);
     }
 }
 /// Append one diagnostics failure record when the notification daemon cannot start. Notifications

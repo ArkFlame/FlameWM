@@ -204,8 +204,10 @@ Source: `git log` and `git status` at this pass, plus the user's slice list. Mec
 - Start menu ghost (section 3c).
 - wm-x11 switcher: damage watches kept alive while the switcher is closed.
 - `region_covers`: compare surface size, not only position.
-- `settings_dict`: deep-clone API.
-- BOM handling in `.desktop` parsing.
+- `settings_dict`: shared dict path landed (section 12, slice 10) but gives no production win; needs the WireValue::Dict Arc change below.
+- WireValue::Dict Arc change across `wire.rs`, `decode.rs`, `call.rs` and control-dbus. Not started.
+- Explorer motion coalescing depends on the ui-x11 motion batch hook (section 12). Not started.
+- Quick-control drag trailing value has no timer: the last drag value can wait for the next event.
 - WindowsSnapshot consumers: list and check each one.
 
 ## 11. Segment 4 slices (UNBUILT, UNTESTED)
@@ -241,3 +243,27 @@ Open items carried into this segment:
 - x11 switcher damage keepalive design is in `docs/fusion/V19-x11-switcher-damage.md`.
 - `encode.rs` `settings_dict` double clone remains.
 - Explorer rubber-band per-frame coalescing needs a controller change.
+
+## 12. Segment 5 slices (UNBUILT, UNTESTED)
+
+Source: `git log abfa81f2c..HEAD` (only 3a660eb30 is newer), `git status` at this pass, and the user's slice list. Mechanisms are summaries from the slice names, not line-verified; file lists marked "not in status list" are unconfirmed. Every slice is UNBUILT and UNTESTED. No compile review has been reported by any slice owner, so every row reads "Not reviewed".
+
+| slice | files | mechanism | risk | review |
+|---|---|---|---|---|
+| Shell tray key, weather_feed retry, game-mode deadline gating (uncommitted) | shell `async_projection/task_slots.rs`, `projection/weather.rs`, `app/timers.rs`, `app/usage.rs` (inferred from status list) | Keys tray slots; retries the weather feed on failure; gates deadline work while game mode is active. | Stale tray slot if the key misses a change; weather retry too frequent if backoff is wrong; deadline work skipped while game mode holds. | Not reviewed. |
+| Quick-controls audio drag 30 ms gate (uncommitted) | shell `quick_controls/host/tick.rs`, `helper_events.rs`, `consts.rs`, `snapshot.rs` | Limits audio drag updates to one per 30 ms. | Final drag value can wait for the next event: no trailing timer (section 10). | Not reviewed. |
+| Clipboard row buffers (uncommitted) | shell `clipboard_list.rs` | Reuses row buffers instead of rebuilding them per update. | Stale row text if a reused buffer is not fully rewritten. | Not reviewed. |
+| Task-manager folded query (uncommitted) | task-manager `app.rs` | Folds the query into one pass per update. | Stale filter if the fold does not see the latest query. | Not reviewed. |
+| Terminal `focus_lost` bool (uncommitted) | terminal `app/keyboard.rs`, `main.rs` | Stores focus loss as a bool instead of re-deriving it. | Keys sent or dropped around a focus change if the bool is not set on every focus event. | Not reviewed. |
+| Explorer `band_update` early return (uncommitted) | explorer `lib.rs` | Returns early from band update when the band is unchanged. | Missed repaint if the unchanged check ignores a size change. | Not reviewed. |
+| Widgets split borrows (committed 3a660eb30) | desktop `widgets/render.rs`, `widgets/sync.rs` | Splits the card cache borrow so card sync does not hold one borrow over all cards. | Stale card after a node is reused under the same id (see segment 4). | Not reviewed. |
+| Terminal screen generation caches (committed 3a660eb30) | terminal `screen.rs`, `app/overlay.rs` | A generation counter keys the find and screen caches. | Stale cache if a mutation does not bump the generation. | Not reviewed. |
+| Screencopy live-copy veto (committed 3a660eb30) | wm-wayland `screencopy.rs` | Skips live-copy work when `live_copies` is empty. | A needed copy skipped if `live_copies` is wrong. | Not reviewed. |
+| `settings_dict_shared` (uncommitted) | control-wire `encode.rs` | Shares the settings dict through the encode path. | No production win: the clone remains until `WireValue::Dict` is an Arc (section 10). | Not reviewed. |
+| Cursor offset audit (untracked doc) | `docs/fusion/V19-cursor-offset.md` | Audit only: reads the cursor path, finds no defect; plane move is opt-in. | No runtime check; the roughly 20 px offset is unproven (section 5, item 5). | Not reviewed (author audit doc). |
+| Covered-callback re-arm (in progress) | wm-wayland `drm/events.rs`, `drm/mod.rs` | Adds a re-arm timer so throttled callbacks to covered layers still fire on an idle output. | Callback starvation if the timer is missing; extra wakes if it is too frequent. | Not reviewed; in progress. |
+| Switcher damage keepalive (in progress) | wm-x11 `wm/switcher.rs`, `switcher_thumb_provider.rs`, `switcher_thumb_x11.rs` | Keeps damage watches alive while the switcher is closed (design: `docs/fusion/V19-x11-switcher-damage.md`). | Leaked watches, or stale thumbnails on reopen. | Not reviewed; in progress. |
+| Notification host audit (in progress) | file not in status list | Audit of the notification host path. | Outcome unknown until the audit lands. | Not reviewed; in progress. |
+| Terminal resize coalescing (in progress) | terminal, file not in status list | Coalesces resize events so only the last size is applied. | Final size lost or late if the last event is not applied. | Not reviewed; in progress. |
+| ui-x11 motion batch hook (in progress) | ui-x11 crate, file not in status list | Batches pointer motion before dispatch. Explorer motion coalescing depends on it. | Lost or delayed hover if the batch is not flushed. | Not reviewed; in progress. |
+| `image_rgba8_shared` Arc (in progress) | imageviewer decode path, file not in status list | Shares RGBA8 image buffers via Arc. | Stale image if the cache key ignores content. | Not reviewed; in progress. |

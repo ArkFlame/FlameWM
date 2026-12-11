@@ -478,6 +478,12 @@ impl Tab {
             a.scroll == start && a.revision == self.revision && a.search == self.search && a.selected_len == self.selected_paths.len()
         });
         let previous = drag.applied.as_ref().and_then(|a| a.rows);
+        // Same rows on a valid basis: no row flips, and the recorded basis already matches the live state.
+        // Returning here skips the per-motion `BandApplied` rebuild and search-string clone.
+        if valid && previous == wanted {
+            self.band = Some(drag);
+            return false;
+        }
         let changed = !valid || previous != wanted;
         if valid {
             let mut leave = Vec::new();

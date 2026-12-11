@@ -71,7 +71,39 @@ dirty or expired windows are captured.
 
 ## Decision
 
-Not implemented in this pass. The change spans three owned files and rewrites the invalidation
-tests, and it cannot be compiled or exercised without cargo, which this task forbids. The design
-above is the proposed next unit. Its correctness rests on the ordering rule (arm before read),
-the clean-only serve rule, and the TTL backstop.
+Implemented by reading, source only (no cargo, nothing compiled or run). Files:
+`wm/switcher_thumb_provider.rs`, `wm/switcher_thumb_x11.rs`, `wm/switcher.rs`. The Arc<Vec<u8>>
+rgba path in `switcher.rs` is untouched.
+
+As landed:
+
+- `ThumbSource::arm(window) -> bool` (default `false`). `pump` calls it right before `capture`.
+  `X11ThumbSource` gets an `arm_damage` closure; `pump_switcher_thumbs` builds it over
+  `switcher_damage` and issues `damage::subtract`.
+- A stored capture is clean (`clean: HashMap<window, captured_at_ms>`) only when its arm returned
+  `true`. Any failed or unarmed capture removes the clean mark.
+- `request(key, now_ms)` serves a hit only if the window is not dirty AND (clean and younger than
+  `CLEAN_TTL_MS = 10_000`, OR hidden at session start). `begin_session` no longer invalidates
+  visible windows; it records the hidden set.
+- `switcher_damaged` marks dirty and no longer subtracts. The next arm clears the region.
+- The watches live across sessions. `release_switcher_damage` (drain at session end) is removed.
+  `release_switcher_damage_for` (unmanage, `manage.rs:740`) still destroys one, and
+  `forget` (`manage.rs:739`) drops its cache, clean and hidden entries.
+- Tests: `visible_window_is_recaptured_on_a_new_session` became
+  `visible_clean_window_is_served_across_sessions_within_ttl`. New: `arm_precedes_capture`,
+  `clean_window_expires_at_the_ttl`, `hidden_window_keeps_last_frame_even_past_the_ttl`,
+  `dirty_while_closed_is_not_served_at_reopen`, `failed_arm_is_never_clean_for_a_visible_window`,
+  `unarmed_recapture_clears_the_clean_mark`. `request` now takes the clock, so every provider
+  test call changed. The ignored Xvfb test uses `monotonic_ms()` and the armed closure.
+
+Open gap (not wired, recorded instead of guessed): reparent and resize do not drop the cache entry
+or the watch. Those handlers live outside the owned files. Resize is still safe because the cache
+key includes the source size, so a new size misses. Reparent is bounded only by the 10 s TTL. The
+next unit is to call `switcher_thumbs.forget(window)` and `release_switcher_damage_for(window)` from
+the reparent and configure paths in `manage.rs` or `events.rs`.
+
+Proof status: every type and borrow was checked by reading. `arm_damage` borrows
+`self.switcher_damage` while `switcher_thumbs` and `switcher_budget` are borrowed mutably. These are
+disjoint fields, so the borrow is legal. The `Result` from `damage::subtract` is only tested with
+`is_ok`, the same as the existing unchecked sends. Nothing has been compiled, so the first
+`cargo test -p flamewm-wm-x11` is the real check.

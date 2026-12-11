@@ -83,6 +83,10 @@ pub(super) struct Application {
     /// query changes, so a repaint for hover, a click or a scroll never re-sorts the whole table.
     hits: Vec<usize>,
     hits_dirty: bool,
+    /// Lowercased copy of `query`, and the query text it was folded from. Refolded only when the
+    /// query text changes, so a sample taken while a search is active copies no string.
+    folded_query: String,
+    folded_source: String,
     /// Two ping-pong raster buffers per graph card: `image_rgba8_shared` keeps the last raster
     /// alive, so the next sample draws into the uniquely-owned alternate instead of a new `Vec`.
     graph_rasters: [[Arc<Vec<u8>>; 2]; 3],
@@ -121,6 +125,8 @@ impl Application {
             row_text: (0..ROWS).map(|_| RowText::default()).collect(),
             hits: Vec::new(),
             hits_dirty: true,
+            folded_query: String::new(),
+            folded_source: String::new(),
             graph_rasters: [
                 [Arc::default(), Arc::default()],
                 [Arc::default(), Arc::default()],
@@ -162,20 +168,25 @@ impl Application {
         }
         self.hits_dirty = false;
         // A folded copy is only needed for a real query: `process_matches` short-circuits on `""`.
-        let query = if self.query.is_empty() {
-            String::new()
-        } else {
-            self.query.to_lowercase()
-        };
+        // It is rebuilt only when the query text moved, not on every sample.
+        if self.folded_source != self.query {
+            self.folded_source.clone_from(&self.query);
+            self.folded_query = if self.query.is_empty() {
+                String::new()
+            } else {
+                self.query.to_lowercase()
+            };
+        }
         let sort = self.sort;
         let descending = self.descending;
         let processes = &self.snapshot.processes;
+        let query = self.folded_query.as_str();
         self.hits.clear();
         self.hits.extend(
             processes
                 .iter()
                 .enumerate()
-                .filter(|(_, process)| process_matches(process, &query))
+                .filter(|(_, process)| process_matches(process, query))
                 .map(|(index, _)| index),
         );
         // The sampler hands processes over in ascending pid order. If that order already satisfies
