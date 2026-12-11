@@ -373,7 +373,12 @@ impl Organizer {
                 }
             }
             // A result from an older generation cannot reach here: start and stop replace the slot.
-            Ok(_) => false,
+            // The baseline is still pending, so the past `next_check` must not stay in the wake slot:
+            // re-arm the retry floor, otherwise the reactor zero-waits for one more turn.
+            Ok(_) => {
+                self.arm_wake(now + BASELINE_RETRY_MIN);
+                false
+            }
             Err(mpsc::TryRecvError::Empty) => {
                 let next = now + pending.retry;
                 pending.next_check = next;
