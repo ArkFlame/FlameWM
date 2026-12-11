@@ -248,13 +248,28 @@ pub enum CursorPlan {
 /// Every plan here is cursor-only: none asks for a scene rebuild, so pointer motion (including under
 /// pointer lock, where `next.visible` is false) never rebuilds the scene.
 pub fn plan_update(path: CursorPath, prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
-    if prev.path.is_some_and(|shown| shown != path) {
-        return plan_path_switch(prev, next);
+    let plan = if prev.path.is_some_and(|shown| shown != path) {
+        plan_path_switch(prev, next)
+    } else {
+        match path {
+            CursorPath::Hardware => plan_hardware(prev, next),
+            CursorPath::Software => plan_software(prev, next),
+        }
+    };
+    if crate::cursor::debug_cursor_enabled() {
+        static PLAN: crate::cursor::DebugSlot = crate::cursor::DebugSlot::new();
+        PLAN.emit(format!(
+            "plane path={} plan={plan:?} next_origin_physical={:?} next_image_wh_scale_milli={:?} \
+             next_visible={} plane_move_opt_in={}",
+            path.label(),
+            next.origin,
+            next.image
+                .map(|image| (image.width, image.height, image.scale_milli)),
+            next.visible,
+            plane_move_opt_in(),
+        ));
     }
-    match path {
-        CursorPath::Hardware => plan_hardware(prev, next),
-        CursorPath::Software => plan_software(prev, next),
-    }
+    plan
 }
 
 /// A pointer that changes between hardware and software on one output. The old representation is

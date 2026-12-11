@@ -175,3 +175,58 @@ from one run.
 
 Not traced: `render/mod.rs` layer and popup origin math, and `layer_shell` anchoring. They are outside
 the owned files and were not in the V19 diff at the lines searched.
+
+## Fourth pass: one-run diagnostic (source only, not built, not run)
+
+Added, all behind `FLAMEWM_DEBUG_CURSOR=1` (default off; read once through a `OnceLock`; a disabled
+site costs one cached bool test and formats nothing). Owned files only:
+
+- `crates/flamewm-wm-wayland/src/cursor.rs`: `DEBUG_CURSOR_ENV`, `debug_cursor_enabled()`,
+  `DebugSlot` (the rate limiter). Log sites: `cursor_origin` (line prefix `origin in`), `Cursors::elements`
+  surface branch (`image kind=client-surface`) and named branch (`image kind=named:<icon>`).
+- `crates/flamewm-wm-wayland/src/drm/cursor_plane.rs`: `plan_update` (line prefix `plane path=`). Every
+  plane or software decision goes through it, so it reports the path, the plan (`PlaneMove`,
+  `PlaneReload`, `PlaneHide`, `SoftwareDamage`), the origin it writes and the image size.
+- `crates/flamewm-wm-wayland/src/input/pointer.rs`: `pointer_target`, before the `hit_on_layout` gate
+  (line prefix `hit `). It prints the global logical pointer, the owning output index, the output-local
+  point, `hit_on_layout`, and every layout rect as `(x, y, w, h)`.
+
+Rate limit: each site has its own slot. A line prints only when its text differs from that slot's
+last printed line and at least 1 s has passed since that print. A change inside that second is dropped,
+so the final value of a fast motion may be missing. Every line starts with `flamewm-cursor-debug:`.
+
+### Run recipe
+
+1. Build with the normal flow once authorized (the flag adds no build inputs).
+2. Start the session with `FLAMEWM_DEBUG_CURSOR=1` in the environment of the compositor process
+   (`flamewm-wm` and everything it spawns, so `XWayland` inherits it). Keep the default
+   `FLAMEWM_CURSOR_PLANE_MOVE` unset for the first run.
+3. Stand the pointer on one known point, away from edges, on the primary output at scale 1. Take a
+   screenshot. Move to a second known point. Take a second screenshot. Note the time of each capture.
+4. Collect stderr: `grep flamewm-cursor-debug: <log>`. Keep the last `origin in`, `image kind=`,
+   `plane path=` and `hit ` line from before each capture.
+5. Repeat with the scale set to the V19 value (1.25 or 1.5) on the same points.
+
+### Interpretation
+
+Let P be `pointer_logical`, H the hotspot, s the scale. The correct tip pixel is round(P * s), because
+the image top-left is `physical_origin = (P - H) * s` and the hotspot pixel sits `H * s` inside it.
+
+- Measure the tip pixel in the screenshot and subtract round(P * s). A constant (dx, dy) across points
+  and scales means the drawn image is displaced from `physical_origin`.
+- If `physical_origin` equals round((P - H) * s) from the `origin in` line, the arithmetic is correct and
+  the displacement comes from the image. Compare `size_logical` or `size_px` with `theme_size`
+  (48 from `flamewm-wm/src/main.rs:632`) and with `hotspot_logical`. A hotspot that does not match the
+  image size shifts the tip by the mismatch.
+- For the plane path, `plan=PlaneMove { origin }` or `PlaneReload { origin, .. }` must equal the
+  `physical_origin` of the matching `origin in` line. A mismatch means the plane write differs from the
+  arithmetic. If only `plan=SoftwareDamage` lines appear, the pointer is drawn by the render path and the
+  plane lines do not apply.
+- If the tip is correct but the click lands 20 px away, compare the `hit` line. `pointer_global_logical`
+  must equal the pointer the cursor used. If `hit_on_layout=false` at a point on screen, or
+  `output_local_logical` is off by the output's origin, the fault is in the hit point, not the drawn cursor.
+- No `plane path=` lines at all means `plan_update` was not reached in this run, not that the plane is
+  correct. Record that and check which path `drm/mod.rs` took.
+
+Record the chosen numbers as a table (point, scale, P, H, physical_origin, expected tip, measured tip,
+offset) in this file. One run is enough to decide between image displacement, plane write, and hit point.

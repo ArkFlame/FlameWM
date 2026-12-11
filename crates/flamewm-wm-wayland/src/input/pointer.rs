@@ -1440,6 +1440,29 @@ impl State {
             };
         }
 
+        if crate::cursor::debug_cursor_enabled() {
+            static HIT: crate::cursor::DebugSlot = crate::cursor::DebugSlot::new();
+            let index =
+                crate::output_layout::output_at(&self.pointer_layout, location.x, location.y);
+            let local = index.and_then(|i| self.pointer_layout.get(i)).map(|rect| {
+                (
+                    location.x - f64::from(rect.x),
+                    location.y - f64::from(rect.y),
+                )
+            });
+            let layout: Vec<(i32, i32, i32, i32)> = self
+                .pointer_layout
+                .iter()
+                .map(|rect| (rect.x, rect.y, rect.w, rect.h))
+                .collect();
+            HIT.emit(format!(
+                "hit pointer_global_logical=({:.3},{:.3}) output_index={index:?} \
+                 output_local_logical={local:?} hit_on_layout={} layout_xywh={layout:?}",
+                location.x,
+                location.y,
+                crate::output_layout::hit_on_layout(&self.pointer_layout, location.x, location.y),
+            ));
+        }
         // Hit lookups resolve against the placed row the pointer is clamped to: a point on no
         // output (a gap or past the row) has no scene owner. Single output keeps the open lookup.
         if !crate::output_layout::hit_on_layout(&self.pointer_layout, location.x, location.y) {

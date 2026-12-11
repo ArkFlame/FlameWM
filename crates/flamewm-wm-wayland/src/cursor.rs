@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
@@ -18,11 +20,49 @@ use smithay::backend::renderer::element::memory::{
 };
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::glow::GlowRenderer;
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::utils::{IsAlive, Logical, Physical, Point, Transform};
 use smithay::wayland::compositor::with_states;
 
 use crate::render::Elem;
+
+/// Env switch for the one-run cursor diagnostic (`FLAMEWM_DEBUG_CURSOR=1`). Default off.
+pub(crate) const DEBUG_CURSOR_ENV: &str = "FLAMEWM_DEBUG_CURSOR";
+
+/// Whether the cursor diagnostic is on. Read once from the environment. Every log site tests this
+/// first, so with the flag off nothing is formatted and only one cached bool is read.
+pub(crate) fn debug_cursor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(DEBUG_CURSOR_ENV).is_ok_and(|v| v == "1"))
+}
+
+/// One rate-limited diagnostic stream. Each call site owns its own `static` slot, so streams do not
+/// suppress each other. A line prints only when its text differs from the last line this slot printed
+/// and at least one second has passed since that print. A change inside that second is dropped, so
+/// the last value of a fast motion burst may be missing until the next change.
+pub(crate) struct DebugSlot(Mutex<Option<(Instant, String)>>);
+
+impl DebugSlot {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Prints `line` to stderr under the `flamewm-cursor-debug:` prefix, subject to the rules above.
+    pub(crate) fn emit(&self, line: String) {
+        let Ok(mut last) = self.0.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some((printed_at, previous)) = last.as_ref() {
+            if *previous == line || now.duration_since(*printed_at) < Duration::from_secs(1) {
+                return;
+            }
+        }
+        eprintln!("flamewm-cursor-debug: {line}");
+        *last = Some((now, line));
+    }
+}
 
 /// Physical top-left of a cursor image whose hotspot sits at `pointer`. The pointer keeps its
 /// sub-logical fraction and is scaled once, so at a fractional scale (1.25, 1.5) the image lands on
@@ -36,6 +76,14 @@ pub(crate) fn cursor_origin(
 ) -> Point<i32, Physical> {
     let x = ((pointer.x - f64::from(hotspot.x)) * scale).round() as i32;
     let y = ((pointer.y - f64::from(hotspot.y)) * scale).round() as i32;
+    if debug_cursor_enabled() {
+        static ORIGIN: DebugSlot = DebugSlot::new();
+        ORIGIN.emit(format!(
+            "origin in pointer_logical=({:.3},{:.3}) hotspot_logical=({},{}) scale={:.4} \
+             out physical_origin=({x},{y})",
+            pointer.x, pointer.y, hotspot.x, hotspot.y, scale
+        ));
+    }
     (x, y).into()
 }
 
@@ -301,6 +349,19 @@ impl Cursors {
                         .unwrap_or_default()
                 });
                 let origin = cursor_origin(pointer, hotspot, scale);
+                if debug_cursor_enabled() {
+                    static SURFACE: DebugSlot = DebugSlot::new();
+                    let size = with_renderer_surface_state(surface, |state| state.surface_size())
+                        .flatten();
+                    SURFACE.emit(format!(
+                        "image kind=client-surface size_logical={:?} hotspot_logical=({},{}) \
+                         theme_size={}",
+                        size.map(|s| (s.w, s.h)),
+                        hotspot.x,
+                        hotspot.y,
+                        self.size
+                    ));
+                }
                 return render_elements_from_surface_tree(
                     renderer, surface, origin, scale, 1.0, self.kind,
                 )
@@ -312,8 +373,21 @@ impl Cursors {
             CursorImageStatus::Named(icon) => *icon,
         };
         let kind = self.kind;
+        let theme_size = self.size;
         let named = self.named(icon);
         let origin: Point<f64, Physical> = cursor_origin(pointer, named.hotspot, scale).to_f64();
+        if debug_cursor_enabled() {
+            static NAMED: DebugSlot = DebugSlot::new();
+            let image = named.buffer.size();
+            NAMED.emit(format!(
+                "image kind=named:{} size_px=({},{}) hotspot_logical=({},{}) theme_size={theme_size}",
+                icon.name(),
+                image.w,
+                image.h,
+                named.hotspot.x,
+                named.hotspot.y
+            ));
+        }
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             origin,
