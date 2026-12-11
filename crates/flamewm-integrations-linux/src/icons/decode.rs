@@ -106,10 +106,10 @@ pub(crate) fn builtin_glyph(side: u32) -> Rgba8Raster {
         }
     }
     Rgba8Raster {
-        source: String::from("builtin-glyph"),
+        source: std::sync::Arc::from("builtin-glyph"),
         width: side,
         height: side,
-        pixels,
+        pixels: pixels.into(),
         origin: IconOrigin::PackagedFallback,
         fallback_reason: None,
     }
@@ -121,10 +121,10 @@ fn raster_from_image(
     origin: IconOrigin,
 ) -> Rgb8Raster {
     Rgba8Raster {
-        source: path.to_string_lossy().into_owned(),
+        source: path.to_string_lossy().into_owned().into(),
         width: image.width,
         height: image.height,
-        pixels: image.pixels,
+        pixels: image.pixels.into(),
         origin,
         fallback_reason: None,
     }

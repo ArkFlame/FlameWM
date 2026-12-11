@@ -8,7 +8,9 @@
 //! The pass is skipped entirely for `ColourFilter::None`, so the default path is unchanged.
 
 use std::borrow::BorrowMut;
+use std::cell::RefCell;
 use std::error::Error;
+use std::thread::LocalKey;
 
 use crate::render::CLEAR;
 use smithay::backend::allocator::Fourcc;
@@ -18,7 +20,7 @@ use smithay::backend::renderer::gles::{
     UniformType, UniformValue,
 };
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::backend::renderer::{Bind, ExportMem, Frame, Offscreen, Renderer};
+use smithay::backend::renderer::{Bind, ErasedContextId, ExportMem, Frame, Offscreen, Renderer};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
 
@@ -99,6 +101,68 @@ pub fn source_rect(view: Viewport, frame_h: f64) -> Rectangle<f64, Buffer> {
     Rectangle::new(Point::from((view.x, y)), Size::from((view.w, view.h)))
 }
 
+/// One cached full-output texture and the key it was created for.
+type TextureSlot = RefCell<Option<(TargetKey, GlesTexture)>>;
+
+thread_local! {
+    /// The intermediate texture the composite pass draws the frame into, reused across frames.
+    static SCRATCH: TextureSlot = const { RefCell::new(None) };
+    /// The readback target of `composite_pixels`, reused across dumps.
+    static OUTPUT: TextureSlot = const { RefCell::new(None) };
+}
+
+/// Identity of a reusable full-output texture. A cached texture is reused only when every field
+/// matches. The context is the renderer's `ContextId`: smithay keeps one per EGL display, and a
+/// texture belongs to the display that created it, so a rebuilt display gets a fresh key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetKey {
+    size: (i32, i32),
+    format: Fourcc,
+    context: ErasedContextId,
+}
+
+impl TargetKey {
+    /// The key a texture of `size` and `format` made by `renderer` would carry.
+    pub(crate) fn new(renderer: &GlowRenderer, size: Size<i32, Physical>, format: Fourcc) -> Self {
+        Self {
+            size: (size.w, size.h),
+            format,
+            context: Renderer::context_id(renderer).erased(),
+        }
+    }
+}
+
+/// Whether a cached target may serve `wanted`. Pure, so the keying rule is tested without GL: a
+/// missing entry, a size or format change, or another renderer context all force a new texture.
+pub(crate) fn may_reuse(cached: Option<&TargetKey>, wanted: &TargetKey) -> bool {
+    cached == Some(wanted)
+}
+
+/// Takes a full-output texture from `slot` when its key matches, else allocates one. Taking the
+/// texture out leaves the slot empty while it is in use, so no borrow is held across GL calls.
+/// Age 0 drawing repaints every pixel, so a reused texture never shows stale content.
+fn take_texture(
+    renderer: &mut GlowRenderer,
+    slot: &'static LocalKey<TextureSlot>,
+    size: Size<i32, Physical>,
+) -> Result<(TargetKey, GlesTexture), Box<dyn Error>> {
+    let key = TargetKey::new(renderer, size, Fourcc::Abgr8888);
+    let cached = slot.with(|cell| cell.borrow_mut().take());
+    if let Some((cached_key, texture)) = cached {
+        if may_reuse(Some(&cached_key), &key) {
+            return Ok((key, texture));
+        }
+    }
+    let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
+    let texture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
+    Ok((key, texture))
+}
+
+/// Stores `texture` back in `slot` for the next frame.
+fn give_back(slot: &'static LocalKey<TextureSlot>, key: TargetKey, texture: GlesTexture) {
+    slot.with(|cell| *cell.borrow_mut() = Some((key, texture)));
+}
+
 /// Readback of the composited frame: `elements` go to an offscreen texture, which is drawn through
 /// the filter program into a second offscreen texture and read back as RGBA rows, the same byte
 /// layout as `offscreen_pixels`. Used by PPM dumps so they show what the filter produces.
@@ -112,13 +176,13 @@ pub fn composite_pixels(
     size: Size<i32, Physical>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let mut source_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
+    let (source_key, mut source_tex) = take_texture(renderer, &SCRATCH, size)?;
     let mut tracker = OutputDamageTracker::from_output(output);
     {
         let mut target = renderer.bind(&mut source_tex)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
-    let mut out_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
+    let (out_key, mut out_tex) = take_texture(renderer, &OUTPUT, size)?;
     {
         let mut target = renderer.bind(&mut out_tex)?;
         let full: Rectangle<i32, Physical> = Rectangle::from_size(size);
@@ -141,10 +205,18 @@ pub fn composite_pixels(
         }
         let _sync = frame.finish()?;
     }
-    let target = renderer.bind(&mut out_tex)?;
-    let mapping =
-        renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Abgr8888)?;
-    Ok(renderer.map_texture(&mapping)?.to_vec())
+    let pixels = {
+        let target = renderer.bind(&mut out_tex)?;
+        let mapping = renderer.copy_framebuffer(
+            &target,
+            Rectangle::from_size(buffer_size),
+            Fourcc::Abgr8888,
+        )?;
+        renderer.map_texture(&mapping)?.to_vec()
+    };
+    give_back(&SCRATCH, source_key, source_tex);
+    give_back(&OUTPUT, out_key, out_tex);
+    Ok(pixels)
 }
 
 /// Renders `elements` into an offscreen texture the size of the output, then draws that texture
@@ -160,8 +232,7 @@ pub fn draw_composite(
     size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn Error>> {
     let (renderer, mut framebuffer) = backend.bind()?;
-    let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let mut texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
+    let (key, mut texture) = take_texture(renderer, &SCRATCH, size)?;
     {
         let mut target = renderer.bind(&mut texture)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
@@ -186,6 +257,7 @@ pub fn draw_composite(
     }
     // The swap in `submit` orders the GL work, so the sync point needs no separate wait here.
     let _sync = frame.finish()?;
+    give_back(&SCRATCH, key, texture);
     Ok(())
 }
 
@@ -193,6 +265,7 @@ pub fn draw_composite(
 mod tests {
     use super::*;
     use crate::colour_filter::ColourFilter;
+    use smithay::backend::renderer::ContextId;
 
     #[test]
     fn source_rect_flips_the_top_left_viewport_into_gl_row_order() {
@@ -236,4 +309,29 @@ mod tests {
             other => panic!("expected a 4x4 matrix, got {other:?}"),
         }
     }
+
+    fn key(w: i32, h: i32, format: Fourcc, context: &ErasedContextId) -> TargetKey {
+        TargetKey {
+            size: (w, h),
+            format,
+            context: context.clone(),
+        }
+    }
+
+    #[test]
+    fn target_is_reused_only_for_the_same_size_format_and_renderer_context() {
+        let context = ContextId::<GlesTexture>::new().erased();
+        let other_display = ContextId::<GlesTexture>::new().erased();
+        let base = key(1920, 1080, Fourcc::Abgr8888, &context);
+        assert!(may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &context)));
+        assert!(!may_reuse(None, &base), "an empty slot allocates");
+        assert!(!may_reuse(Some(&base), &key(1280, 1080, Fourcc::Abgr8888, &context)));
+        assert!(!may_reuse(Some(&base), &key(1920, 1081, Fourcc::Abgr8888, &context)));
+        assert!(!may_reuse(Some(&base), &key(1920, 1080, Fourcc::Xbgr8888, &context)));
+        assert!(
+            !may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &other_display)),
+            "a rebuilt display must not reuse textures of the old one"
+        );
+    }
+
 }

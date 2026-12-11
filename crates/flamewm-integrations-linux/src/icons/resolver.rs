@@ -50,6 +50,7 @@ impl IconResolver {
             theme_generation,
             palette_generation: 0,
             cache: HashMap::new(),
+            request_clock: 0,
             max_entries: 128,
             theme_caches: ThemeLookupCaches::default(),
             path_listings: PathListingCache::default(),
@@ -170,19 +171,40 @@ impl IconResolver {
             + self.request_bytes()
     }
 
+    /// Evicts the least recently used request (smallest stamp) while over bound.
+    /// The scan is O(max_entries) and runs only after a miss overflowed the bound.
     fn enforce_request_bound(&mut self) {
         while self.cache.len() > self.max_entries {
-            let Some(first) = self.cache.keys().next().cloned() else {
+            let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map(|(key, _)| key.clone())
+            else {
                 break;
             };
-            self.cache.remove(&first);
+            self.cache.remove(&oldest);
         }
+    }
+
+    /// Hit path: refreshes the stamp in place, no key clone.
+    fn cache_get(&mut self, key: &CacheKey) -> Option<Result<Rgba8Raster, IconError>> {
+        self.request_clock = self.request_clock.wrapping_add(1);
+        let entry = self.cache.get_mut(key)?;
+        entry.stamp = self.request_clock;
+        Some(entry.result.clone())
+    }
+
+    fn cache_put(&mut self, key: CacheKey, result: Result<Rgba8Raster, IconError>) {
+        self.request_clock = self.request_clock.wrapping_add(1);
+        let stamp = self.request_clock;
+        self.cache.insert(key, RequestEntry { result, stamp });
     }
 
     fn request_bytes(&self) -> usize {
         self.cache
             .iter()
-            .map(|(k, r)| key_memory(k) + result_memory(r) + 96)
+            .map(|(k, entry)| key_memory(k) + result_memory(&entry.result) + 96)
             .sum()
     }
 }
@@ -235,7 +257,7 @@ impl IconResolver {
                 IconRequest::Path(path.clone()),
                 size,
             );
-            if let Some(hit) = self.cache.get(&key).cloned() {
+            if let Some(hit) = self.cache_get(&key) {
                 return hit;
             }
             if !self.path_exists(&path) {
@@ -321,8 +343,8 @@ impl IconResolver {
         size: IconSize,
         resolve: impl FnOnce(&mut Self) -> Result<Rgba8Raster, IconError>,
     ) -> Result<Rgba8Raster, IconError> {
-        if let Some(result) = self.cache.get(&key) {
-            return result.clone();
+        if let Some(result) = self.cache_get(&key) {
+            return result;
         }
         let result = if size.physical == 0 {
             Err(IconError::InvalidSize {
@@ -336,7 +358,7 @@ impl IconResolver {
         // no FS probe or decode even before the request-level entry is hit.
         if let Ok(raster) = &result {
             let raster_key = RasterKey {
-                path: PathBuf::from(&raster.source),
+                path: PathBuf::from(&*raster.source),
                 physical: raster.height.max(raster.width),
                 origin: raster.origin,
             };
@@ -348,7 +370,7 @@ impl IconResolver {
                 }),
             );
         }
-        self.cache.insert(key, result.clone());
+        self.cache_put(key, result.clone());
         self.enforce_request_bound();
         result
     }
@@ -558,7 +580,7 @@ impl IconResolver {
                     );
                 }
                 let mut raster = builtin_glyph(size.physical.max(1));
-                raster.source = fallback.to_string_lossy().into_owned();
+                raster.source = fallback.to_string_lossy().into_owned().into();
                 raster.fallback_reason = Some(fallback_error);
                 Ok(raster)
             }
@@ -602,9 +624,9 @@ impl IconResolver {
         }
         self.shared_index
             .candidates(name, size.physical)
-            .into_iter()
+            .iter()
             .map(|path| Candidate {
-                path,
+                path: path.clone(),
                 origin: IconOrigin::SystemTheme,
             })
             .collect()

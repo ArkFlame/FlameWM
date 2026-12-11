@@ -129,17 +129,24 @@ impl IconThemeCaches {
 /// borrow `&str` (no per-call `String` key); `len` counts `(name, physical)` pairs.
 #[derive(Debug, Default)]
 pub(super) struct NameMemo {
-    pub(super) by_name: HashMap<String, HashMap<u32, Vec<PathBuf>>>,
+    /// Values are shared (`Arc<[PathBuf]>`): a hit hands out a refcount bump.
+    pub(super) by_name: HashMap<String, HashMap<u32, std::sync::Arc<[PathBuf]>>>,
     pub(super) len: usize,
 }
 
 impl NameMemo {
-    pub(super) fn get(&self, name: &str, physical: u32) -> Option<&Vec<PathBuf>> {
+    pub(super) fn get(&self, name: &str, physical: u32) -> Option<&std::sync::Arc<[PathBuf]>> {
         self.by_name.get(name)?.get(&physical)
     }
 
     /// Same policy as `bound_insert`: at capacity, drop one arbitrary pair first.
-    pub(super) fn insert(&mut self, name: &str, physical: u32, paths: Vec<PathBuf>, cap: usize) {
+    pub(super) fn insert(
+        &mut self,
+        name: &str,
+        physical: u32,
+        paths: std::sync::Arc<[PathBuf]>,
+        cap: usize,
+    ) {
         if let Some(slot) = self
             .by_name
             .get_mut(name)

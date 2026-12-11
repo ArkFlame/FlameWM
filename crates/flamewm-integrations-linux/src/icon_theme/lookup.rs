@@ -493,7 +493,8 @@ impl IconLookupIndex {
         self.memo.lock().map_or(0, |m| m.len)
     }
 
-    pub(super) fn memo_get(&self, name: &str, physical: u32) -> Option<Vec<PathBuf>> {
+    /// Hit: an `Arc` refcount bump, no `Vec<PathBuf>` copy.
+    pub(super) fn memo_get(&self, name: &str, physical: u32) -> Option<std::sync::Arc<[PathBuf]>> {
         let hit = self.memo.lock().ok()?.get(name, physical).cloned();
         if hit.is_some() {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -504,7 +505,7 @@ impl IconLookupIndex {
         hit
     }
 
-    pub(super) fn memo_store(&self, name: &str, physical: u32, paths: Vec<PathBuf>) {
+    pub(super) fn memo_store(&self, name: &str, physical: u32, paths: std::sync::Arc<[PathBuf]>) {
         if let Ok(mut memo) = self.memo.lock() {
             memo.insert(name, physical, paths, self.memo_cap);
         }
@@ -516,12 +517,13 @@ impl IconLookupIndex {
     /// matches first in chain order, then per-theme best, then pixmaps
     /// recorded at build. No FS walk, no probe cap.
     #[must_use]
-    pub fn candidates(&self, name: &str, physical: u32) -> Vec<PathBuf> {
+    pub fn candidates(&self, name: &str, physical: u32) -> std::sync::Arc<[PathBuf]> {
         if let Some(hit) = self.memo_get(name, physical) {
             return hit;
         }
         let (ordered, _) = self.lookup(name, physical);
-        self.memo_store(name, physical, ordered.clone());
-        ordered
+        let shared: std::sync::Arc<[PathBuf]> = std::sync::Arc::from(ordered);
+        self.memo_store(name, physical, std::sync::Arc::clone(&shared));
+        shared
     }
 }

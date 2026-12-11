@@ -97,12 +97,14 @@ pub enum IconOrigin {
 /// Canonical alpha-bearing icon raster: straight (non-premultiplied) RGBA8
 /// in row-major order. PNG/SVG sources preserve tiny-skia alpha via
 /// un-premultiplication; opaque PPM sources convert to alpha=255 at decode.
+/// `source` and `pixels` are shared (`Arc`), so `Clone` on a cache hit is two
+/// refcount bumps instead of a deep copy of the decoded bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rgba8Raster {
-    pub source: String,
+    pub source: std::sync::Arc<str>,
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: std::sync::Arc<[u8]>,
     pub origin: IconOrigin,
     /// Set when an earlier candidate failed, while packaged fallback succeeded.
     pub fallback_reason: Option<RasterError>,
@@ -118,7 +120,12 @@ pub type Rgb8Raster = Rgba8Raster;
 /// Straight RGBA8 pixels map 1:1 into the runtime image.
 impl From<Rgba8Raster> for flamewm_ui_document::RuntimeImage {
     fn from(raster: Rgba8Raster) -> Self {
-        Self::new(raster.source, raster.width, raster.height, raster.pixels)
+        Self::new(
+            raster.source.to_string(),
+            raster.width,
+            raster.height,
+            raster.pixels.to_vec(),
+        )
     }
 }
 
@@ -252,6 +259,13 @@ struct CacheKey {
     palette_generation: u64,
 }
 
+/// Request-level cache slot. `stamp` is the recency tick of the last hit or insert.
+#[derive(Clone, Debug)]
+struct RequestEntry {
+    result: Result<Rgba8Raster, IconError>,
+    stamp: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Candidate {
     path: PathBuf,
@@ -301,7 +315,9 @@ pub struct IconResolver {
     data_dirs: Vec<PathBuf>,
     theme_generation: u64,
     palette_generation: u64,
-    cache: HashMap<CacheKey, Result<Rgba8Raster, IconError>>,
+    cache: HashMap<CacheKey, RequestEntry>,
+    /// Monotonic recency clock for `cache` (LRU stamp source).
+    request_clock: u64,
     max_entries: usize,
     theme_caches: ThemeLookupCaches,
     path_listings: PathListingCache,
@@ -421,12 +437,24 @@ impl PathListingCache {
 
 /// Bounded decoded-raster LRU keyed by path + physical size + origin.
 /// Budget defaults to 8 MiB of pixel bytes.
+/// Recency is lazy: `order` holds `(key, stamp)` records, and a record is live only
+/// while its stamp equals the entry's stamp. A hit refreshes the stamp in place and
+/// shares the key through `Arc`, so it clones no `PathBuf` and scans nothing.
+/// Stale records are dropped once they outnumber live entries (amortized O(1)).
 #[derive(Clone, Debug)]
 struct RasterCache {
     budget_bytes: usize,
     used_bytes: usize,
-    entries: HashMap<RasterKey, Result<Rgba8Raster, RasterError>>,
-    order: std::collections::VecDeque<RasterKey>,
+    clock: u64,
+    entries: HashMap<std::sync::Arc<RasterKey>, RasterEntry>,
+    order: std::collections::VecDeque<(std::sync::Arc<RasterKey>, u64)>,
+}
+
+#[derive(Clone, Debug)]
+struct RasterEntry {
+    key: std::sync::Arc<RasterKey>,
+    result: Result<Rgba8Raster, RasterError>,
+    stamp: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -441,6 +469,7 @@ impl Default for RasterCache {
         Self {
             budget_bytes: 8 * 1024 * 1024,
             used_bytes: 0,
+            clock: 0,
             entries: HashMap::new(),
             order: std::collections::VecDeque::new(),
         }
@@ -455,12 +484,19 @@ impl RasterCache {
         }
     }
 
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
     fn get(&mut self, key: &RasterKey) -> Option<Result<Rgba8Raster, RasterError>> {
-        let hit = self.entries.get(key)?.clone();
-        if let Some(position) = self.order.iter().position(|entry| entry == key) {
-            self.order.remove(position);
-            self.order.push_back(key.clone());
-        }
+        let stamp = self.next_stamp();
+        let entry = self.entries.get_mut(key)?;
+        entry.stamp = stamp;
+        let shared = std::sync::Arc::clone(&entry.key);
+        let hit = entry.result.clone();
+        self.order.push_back((shared, stamp));
+        self.compact();
         Some(hit)
     }
 
@@ -475,16 +511,49 @@ impl RasterCache {
             return;
         }
         while !self.entries.is_empty() && self.used_bytes + cost > self.budget_bytes {
-            let Some(old) = self.order.pop_front() else {
+            let Some(removed) = self.evict_oldest() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&old) {
-                self.used_bytes = self.used_bytes.saturating_sub(Self::raster_bytes(&removed));
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(Self::raster_bytes(&removed.result));
+        }
+        let stamp = self.next_stamp();
+        let shared = std::sync::Arc::new(key);
+        self.order.push_back((std::sync::Arc::clone(&shared), stamp));
+        self.used_bytes += cost;
+        self.entries.insert(
+            std::sync::Arc::clone(&shared),
+            RasterEntry {
+                key: shared,
+                result,
+                stamp,
+            },
+        );
+        self.compact();
+    }
+
+    /// Removes the least recently used live entry, skipping stale records.
+    fn evict_oldest(&mut self) -> Option<RasterEntry> {
+        while let Some((key, stamp)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                return self.entries.remove(&key);
             }
         }
-        self.order.push_back(key.clone());
-        self.used_bytes += cost;
-        self.entries.insert(key, result);
+        None
+    }
+
+    fn compact(&mut self) {
+        if self.order.len() <= 2 * self.entries.len() + 16 {
+            return;
+        }
+        let entries = &self.entries;
+        self.order
+            .retain(|(key, stamp)| entries.get(key).is_some_and(|entry| entry.stamp == *stamp));
     }
 
     fn memory_estimate_bytes(&self) -> usize {

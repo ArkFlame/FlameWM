@@ -2288,17 +2288,57 @@ pub fn offscreen_pixels(
     elements: &[Elem],
     size: Size<i32, Physical>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    // The texture and tracker survive between calls (screencopy runs every frame while a client
+    // waits). The slot is keyed by the texture target and by the output's scale and transform, so a
+    // rebuilt renderer or a changed output never reuses them. Rendering is at age 0: full repaint.
+    type Slot = Option<(
+        crate::colour_pass::TargetKey,
+        dock_backdrop::TrackerKey,
+        GlesTexture,
+        OutputDamageTracker,
+    )>;
+    thread_local! {
+        static OFFSCREEN: RefCell<Slot> = const { RefCell::new(None) };
+    }
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let mut texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
-    let mut tracker = OutputDamageTracker::from_output(output);
+    let key = crate::colour_pass::TargetKey::new(renderer, size, Fourcc::Abgr8888);
+    let tracker_key = dock_backdrop::tracker_key(
+        (size.w, size.h),
+        output.current_scale().fractional_scale(),
+        output.current_transform(),
+    );
+    let cached = OFFSCREEN.with(|slot| slot.borrow_mut().take());
+    let reusable = match &cached {
+        Some((cached_key, cached_tracker_key, _, _)) => {
+            crate::colour_pass::may_reuse(Some(cached_key), &key)
+                && *cached_tracker_key == tracker_key
+        }
+        None => false,
+    };
+    let (mut texture, mut tracker) = match cached {
+        Some((_, _, texture, tracker)) if reusable => (texture, tracker),
+        _ => (
+            renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
+            OutputDamageTracker::from_output(output),
+        ),
+    };
     {
         let mut target = renderer.bind(&mut texture)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
-    let target = renderer.bind(&mut texture)?;
-    let mapping =
-        renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Abgr8888)?;
-    Ok(renderer.map_texture(&mapping)?.to_vec())
+    let pixels = {
+        let target = renderer.bind(&mut texture)?;
+        let mapping = renderer.copy_framebuffer(
+            &target,
+            Rectangle::from_size(buffer_size),
+            Fourcc::Abgr8888,
+        )?;
+        renderer.map_texture(&mapping)?.to_vec()
+    };
+    OFFSCREEN.with(|slot| {
+        *slot.borrow_mut() = Some((key, tracker_key, texture, tracker));
+    });
+    Ok(pixels)
 }
 
 pub fn dump_offscreen(
