@@ -45,7 +45,21 @@ thread_local! {
     static HIDDEN_CURSOR: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
     /// The hidden-cursor owner that lost the keyboard. Its pointer focus is suppressed (see
     /// `pointer_hit_suppressed`) so relative motion stops reaching it, until it holds the keyboard again.
-    static RELEASED_OWNER: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
+    static RELEASED_OWNER: RefCell<Option<ReleasedOwner>> = const { RefCell::new(None) };
+}
+
+/// A hidden-cursor owner that lost the keyboard. `was_hidden` remembers whether its cursor was hidden
+/// at release, so a return to the surface restores the hidden cursor and its capture.
+#[derive(Clone)]
+struct ReleasedOwner {
+    surface: WlSurface,
+    was_hidden: bool,
+}
+
+/// Whether a released owner regains its hidden cursor on return: it was hidden at release and its
+/// hidden cursor still qualifies (`hidden_capture_allowed`).
+pub(crate) const fn released_owner_restores_hidden(was_hidden: bool, allowed: bool) -> bool {
+    was_hidden && allowed
 }
 
 /// Whether a hidden-cursor owner loses its capture: it owns the cursor and the keyboard is not on its
@@ -131,6 +145,16 @@ pub(crate) fn capture_wanted(
     enabled && keyboard_owned && (constrained || hidden)
 }
 
+/// Whether the open Alt+Tab switcher turns off a constraint on `focus_gated` surfaces. Only managed
+/// windows: layers and popups keep the protocol rule. Kill switch off keeps the old behaviour.
+pub(crate) const fn constraint_blocked_by_switcher(
+    switcher_active: bool,
+    clamp: bool,
+    focus_gated: bool,
+) -> bool {
+    switcher_active && clamp && focus_gated
+}
+
 /// A session lock holds the pointer while it is active or any lock surface exists. No window is
 /// captured then: windows behind the lock are unreachable and their pointer state must not leak.
 pub(crate) fn lock_blocks_capture(session_locked: bool, lock_surface_live: bool) -> bool {
@@ -186,6 +210,10 @@ impl State {
     /// window to hold keyboard focus.
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
+        let focus_gated = surface_is_focus_gated(self, surface);
+        if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled(), focus_gated) {
+            return false;
+        }
         !clamp_enabled()
             || !surface_is_focus_gated(self, surface)
             || (self.window_for_surface(surface) == self.focused && self.keyboard_on(surface))
@@ -239,10 +267,17 @@ impl State {
 
     /// Forgets the captured window and the hidden-cursor owner. Called when a session lock starts,
     /// so no pre-lock capture or cursor ownership survives behind the lock screen.
-    pub(crate) fn clear_pointer_capture(&self) {
+    /// Drops only the cached capture rect (VT pause): the hidden owner and released owner stay recorded.
+    pub(crate) fn clear_captured_rect(&mut self) {
+        CAPTURED.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    pub(crate) fn clear_pointer_capture(&mut self) {
         CAPTURED.with(|cell| *cell.borrow_mut() = None);
         HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
         RELEASED_OWNER.with(|cell| *cell.borrow_mut() = None);
+        // The lock cancels an open switcher (`cancel_switcher` has no State), so its flag ends here too.
+        self.switcher_active = false;
     }
 
     /// Ends the capture of a hidden-cursor owner that no longer holds the keyboard. Its constraint is
@@ -253,26 +288,46 @@ impl State {
         let keyboard_on = |this: &Self, surface: &WlSurface| this.keyboard_on(surface);
         let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
         if let Some(owner) = owner.filter(|owner| hidden_owner_unfocused(true, keyboard_on(self, owner))) {
+            let was_hidden = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
             if let Some(pointer) = self.seat.get_pointer() {
                 self.release_constraint(&owner, &pointer);
             }
             HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
-            RELEASED_OWNER.with(|cell| *cell.borrow_mut() = Some(owner));
-            if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
+            RELEASED_OWNER.with(|cell| {
+                *cell.borrow_mut() = Some(ReleasedOwner {
+                    surface: owner,
+                    was_hidden,
+                });
+            });
+            if was_hidden {
                 self.client_cursor_status = CursorImageStatus::default_named();
                 self.refresh_cursor_status();
             }
         }
-        let back = RELEASED_OWNER.with(|cell| cell.borrow().clone()).filter(|s| keyboard_on(self, s));
-        if back.is_some() {
+        let back = RELEASED_OWNER
+            .with(|cell| cell.borrow().clone())
+            .filter(|released| keyboard_on(self, &released.surface));
+        if let Some(back) = back {
             RELEASED_OWNER.with(|cell| *cell.borrow_mut() = None);
+            let id = self.window_for_surface(&back.surface);
+            let allowed = id.is_some_and(|id| self.hidden_capture_ok(id));
+            if released_owner_restores_hidden(back.was_hidden, allowed) {
+                // The game kept its hidden cursor while away: the owner and its cursor come back.
+                HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = Some(back.surface));
+                self.client_cursor_status = CursorImageStatus::Hidden;
+                self.refresh_cursor_status();
+            }
         }
     }
 
     /// Whether the window's hover hit must yield to the desktop: its surface is the released owner and
     /// no longer holds the keyboard. Read by the managed-window pointer hit (`pointer_target`).
     pub(crate) fn pointer_hit_suppressed(&self, surface: &WlSurface) -> bool {
-        let released = RELEASED_OWNER.with(|cell| cell.borrow().as_ref() == Some(surface));
+        let released = RELEASED_OWNER.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|released| &released.surface == surface)
+        });
         pointer_hit_suppressed_for(released, self.keyboard_on(surface))
     }
 
@@ -291,7 +346,8 @@ impl State {
     }
 
     fn compute_capture(&self) -> Option<Captured> {
-        if lock_blocks_capture(self.session_locked, self.lock_surface().is_some()) {
+        let locked = lock_blocks_capture(self.session_locked, self.lock_surface().is_some());
+        if self.switcher_active || locked {
             return None;
         }
         let id = self.focused?;
@@ -375,8 +431,11 @@ impl State {
     /// capture-owner generation is dropped, except for a hidden cursor, which is re-stamped so the
     /// next turn re-adopts it. A fresh cursor image after the return to the game also re-arms the sync.
     pub(crate) fn drain_capture_resync(&mut self) -> bool {
+        // Escape closes the switcher through `cancel_open_switcher`, which has no State. Its close is
+        // seen here, on the next turn, and the owner transition restores the capture.
+        let switcher_changed = self.sync_switcher_active();
         let Some(stamp) = self.capture_resync_pending.take() else {
-            return false;
+            return switcher_changed;
         };
         let current = capture_owner_generation();
         if !resync_applies(stamp, current) {
@@ -402,15 +461,42 @@ impl State {
         true
     }
 
+    /// Brings `switcher_active` in line with the Service's switcher, and runs the owner transition when
+    /// it changed. True when it changed, so the caller repaints. Cheap when nothing changed: one flag
+    /// read and one borrow of the switcher slot.
+    fn sync_switcher_active(&mut self) -> bool {
+        let open = self
+            .control
+            .as_ref()
+            .is_some_and(|service| service.switcher_open());
+        if open == self.switcher_active {
+            return false;
+        }
+        self.switcher_active = open;
+        self.capture_owner_transition();
+        true
+    }
+
     /// Starts or re-syncs a capture at once: a pointer outside the captured rect is warped to its
     /// nearest inside point, then constraint sync runs for the pointer's current surface.
     pub(crate) fn apply_pointer_capture(&mut self) {
+        self.apply_pointer_capture_policy(true);
+    }
+
+    /// `apply_pointer_capture` with the clamp chosen by the caller. Focus-change callers pass `false`:
+    /// a returning game keeps the cursor where it is, not pulled to the window edge. Region and
+    /// drain callers keep the clamp.
+    pub(crate) fn apply_pointer_capture_policy(&mut self, clamp: bool) {
         if !clamp_enabled() {
             return;
         }
         if let Some(rect) = self.refresh_capture() {
-            let (x, y) = clamp_to_capture_rect(self.pointer.x, self.pointer.y, rect);
-            let inside = Point::from((x, y));
+            let inside = if clamp {
+                let (x, y) = clamp_to_capture_rect(self.pointer.x, self.pointer.y, rect);
+                Point::from((x, y))
+            } else {
+                self.pointer
+            };
             if inside != self.pointer {
                 self.pointer = inside;
                 self.raw_pointer = inside;
@@ -446,7 +532,8 @@ impl State {
             }
         }
         // Re-syncs the pointer target, which runs `sync_pointer_constraints` for the pointer's surface.
-        self.apply_pointer_capture();
+        // Focus change: no clamp, so a returning game keeps its cursor position.
+        self.apply_pointer_capture_policy(false);
     }
 
     /// The one keyboard-focus path for every caller that moves focus (layers, popups, X11). When the
@@ -538,6 +625,21 @@ mod tests {
         assert!(pointer_hit_suppressed_for(true, false));
         assert!(!pointer_hit_suppressed_for(true, true));
         assert!(!pointer_hit_suppressed_for(false, false), "never-owner hover is untouched");
+    }
+
+    #[test]
+    fn switcher_blocks_only_managed_window_constraints_while_clamp_is_on() {
+        assert!(constraint_blocked_by_switcher(true, true, true));
+        assert!(!constraint_blocked_by_switcher(true, true, false), "layers keep the protocol rule");
+        assert!(!constraint_blocked_by_switcher(false, true, true), "no switcher open");
+        assert!(!constraint_blocked_by_switcher(true, false, true), "kill switch off: old behaviour");
+    }
+
+    #[test]
+    fn a_hidden_owner_returning_regains_its_cursor_only_if_it_was_hidden_and_still_qualifies() {
+        assert!(released_owner_restores_hidden(true, true));
+        assert!(!released_owner_restores_hidden(false, true), "visible cursor at release: nothing to restore");
+        assert!(!released_owner_restores_hidden(true, false), "left fullscreen while away: desktop cursor");
     }
 
     #[test]

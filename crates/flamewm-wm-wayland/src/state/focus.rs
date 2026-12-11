@@ -167,8 +167,9 @@ impl State {
         let (interactivity, kind) = layer_keyboard_state(&layer);
         match layer_keyboard_on_commit(interactivity, kind, holds) {
             LayerKeyboard::Grant => {
-                keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
-                self.apply_pointer_capture();
+                // Through the release path: the window the keyboard left drops its lock or confine,
+                // and the capture re-syncs (`on_keyboard_focus_changed`).
+                self.set_keyboard_focus_released(Some(surface.clone()), SERIAL_COUNTER.next_serial());
             }
             LayerKeyboard::Release => self.release_layer_keyboard(surface),
             LayerKeyboard::Keep => {}
@@ -234,8 +235,8 @@ impl State {
         let x11 = self.focused.and_then(|id| self.x11_window(id)).cloned();
         // An X11 window restored after a layer leaves needs X input focus too, not only seat focus.
         self.set_keyboard_focus_with_x11(previous, x11);
-        // The window owns the keyboard again: its capture policy is read afresh.
-        self.apply_pointer_capture();
+        // The window owns the keyboard again: its capture policy is read afresh, without a clamp.
+        self.apply_pointer_capture_policy(false);
     }
 
     /// Single focus authority: raises the window, activates it and moves keyboard focus.

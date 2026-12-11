@@ -408,6 +408,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
 fn drop_capture_for_pause(state: &mut State) {
     // The pointer's lock or confine ends with the seat: release it; the hidden owner stays recorded.
     state.release_pointer_constraint_for_pause();
+    state.clear_captured_rect();
     state.capture_resync_pending = None;
     state.lock_hint = None;
     state.client_cursor_status = smithay::input::pointer::CursorImageStatus::default_named();

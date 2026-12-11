@@ -367,6 +367,7 @@ impl Service {
         }
         let mut slot = self.switcher.borrow_mut();
         let mut thumbs = self.thumbs.borrow_mut();
+        let mut opened_now = false;
         let immediate = match slot.as_mut() {
             Some(switcher) => {
                 prune_gone(switcher, |id| {
@@ -394,6 +395,9 @@ impl Service {
                 };
                 opened.queue_highlight(&thumbs, Instant::now());
                 *slot = Some(opened);
+                // Pointer capture and constraints on managed windows are off while the switcher is up.
+                state.switcher_active = true;
+                opened_now = true;
                 // The render path captures the queued previews on the next frame.
                 state.request_redraw();
                 // First open shows the title/icon card at once; previews arrive later.
@@ -413,6 +417,10 @@ impl Service {
         let view: Option<SwitcherView> = slot.as_ref().map(|switcher| switcher.view(&mut thumbs));
         drop(slot);
         drop(thumbs);
+        if opened_now {
+            // The owner transition re-syncs capture now that the switcher is open (it reads the flag).
+            state.capture_owner_transition();
+        }
         self.emit_switcher(view, immediate);
     }
 
@@ -592,6 +600,8 @@ impl Service {
         self.emit_switcher(None, false);
         // The overlay is gone: the next frame must return to scanout / the window beneath it.
         state.request_redraw();
+        // Cleared before the pick, so the focus change below re-reads capture policy with the switcher shut.
+        state.switcher_active = false;
         match switcher.order.get(switcher.selected).copied() {
             Some(DESKTOP_ENTRY) => reveal_desktop(state),
             Some(id) => {
@@ -601,6 +611,8 @@ impl Service {
             }
             None => {}
         }
+        // Same-window return: focus does not move, so set_focus would not re-sync. Explicit transition.
+        state.capture_owner_transition();
     }
 
     /// Publishes the switcher state to the shell. `immediate` asks the shell to show the card without

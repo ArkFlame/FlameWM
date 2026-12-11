@@ -623,6 +623,9 @@ pub struct State {
     /// `Some(gen)` carries the capture-owner generation it was queued under; a drain under a newer
     /// generation drops it instead of re-applying an owner that has since changed.
     pub capture_resync_pending: Option<u64>,
+    /// True while the Alt+Tab switcher is open. Pointer capture and constraints on managed windows
+    /// are off meanwhile (`input::capture`); set on open, cleared on close and on lock.
+    pub switcher_active: bool,
     /// `zwlr_screencopy` copies waiting for the next render's readback.
     pub screencopy_pending: Vec<crate::screencopy::PendingCopy>,
     pub xdg_shell: XdgShellState,
@@ -948,6 +951,7 @@ impl State {
             session_locked: false,
             gesture_open: Default::default(),
             capture_resync_pending: None,
+            switcher_active: false,
             screencopy_pending: Vec::new(),
             display,
             loop_signal,
