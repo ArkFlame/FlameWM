@@ -32,7 +32,7 @@ pub(super) fn spawn_shortcut_reporting(
 }
 
 impl ShellLoop {
-    /// Applies finished shortcut copies on the shell tick and reports each failure once.
+    /// Reports finished shortcut copies on the shell tick; each failure is logged once.
     pub(crate) fn drain_shortcut_results(&mut self) {
         while let Ok((app_id, result)) = self.shortcut_results.1.try_recv() {
             if let Some(line) = shortcut_failure_line(&app_id, &result) {
