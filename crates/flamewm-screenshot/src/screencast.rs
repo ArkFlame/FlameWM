@@ -128,6 +128,9 @@ pub struct Backend {
     /// When the server loop must wake to sweep, or `None` while no session is live. Armed from
     /// the latest session activity, so an idle process wakes once and expires its sessions.
     expiry: Option<Instant>,
+    /// Refresh of the output the screencast reads, in whole Hz. 0 = unknown, which caps nothing
+    /// and keeps the 60 fps default. Set by `set_output_refresh_hz` where the output is known.
+    output_refresh_hz: u32,
 }
 
 impl Default for Backend {
@@ -146,7 +149,14 @@ impl Backend {
             streams: StreamTable::new(Box::new(NoConnection)),
             requests: HashMap::new(),
             expiry: None,
+            output_refresh_hz: 0,
         }
+    }
+
+    /// Records the refresh of the output being captured, in whole Hz (0 = unknown). Streams opened
+    /// after this are paced at `consumer_fps(0, hz)`, and a consumer call passing 0 falls back to it.
+    pub fn set_output_refresh_hz(&mut self, hz: u32) {
+        self.output_refresh_hz = hz;
     }
 
     /// A backend with a consent source and a stream owner wired in.
@@ -474,6 +484,7 @@ impl Backend {
     /// stream. Returns the node id of the opened stream; the session is `Started` with that stream
     /// until it ends. A failed stream open leaves no session behind.
     fn start_session(&mut self, owner: &str, session: &str) -> Result<u32, Refusal> {
+        let refresh = self.output_refresh_hz;
         let opened = {
             let Self {
                 table,
@@ -496,6 +507,9 @@ impl Backend {
                 None => table.start(session, owner, &FailClosed)?,
             };
             if let Ok(node) = streams.open(session, opts) {
+                // A new ring starts at the 60 fps default; pace it from the stored refresh instead
+                // (`consumer_fps(0, refresh)`, which is 60 when refresh is 0).
+                streams.set_framerate(session, 0, refresh);
                 Ok(node)
             } else {
                 table.close(session, owner);
@@ -524,7 +538,8 @@ impl Backend {
     }
 
     /// Paces `session` for its consumer's negotiated framerate. `requested_fps` is 0 when the
-    /// consumer sent none (paced at 60); `output_refresh_hz` is the cap, 0 when unknown. Only the
+    /// consumer sent none (paced at 60); `output_refresh_hz` is the cap, and 0 falls back to the
+    /// refresh stored by `set_output_refresh_hz` (still 0 when that is unknown too). Only the
     /// session's owner may change it, and only while the session is started and the screen is
     /// unlocked; otherwise the stream keeps its current pacing.
     pub fn set_consumer_framerate(
@@ -535,10 +550,11 @@ impl Backend {
         output_refresh_hz: u32,
     ) -> Result<(), Refusal> {
         self.table.delivery_allowed(session, owner, &self.lock)?;
-        if self
-            .streams
-            .set_framerate(session, requested_fps, output_refresh_hz)
-        {
+        let refresh = match output_refresh_hz {
+            0 => self.output_refresh_hz,
+            explicit => explicit,
+        };
+        if self.streams.set_framerate(session, requested_fps, refresh) {
             Ok(())
         } else {
             Err(Refusal::UnknownSession)

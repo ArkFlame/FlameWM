@@ -416,8 +416,9 @@ pub fn refresh_hz_from_millihz(millihz: i32) -> u32 {
 
 impl Backend {
     /// Paces `session` from the consumer's negotiated `Format` pod: the fixated framerate (or
-    /// `maxFramerate`) capped at `output_refresh_hz` (0 = unknown). A pod with no positive rate
-    /// is passed as 0, which paces at the 60 fps default. Owner and lock rules are those of
+    /// `maxFramerate`) capped at `output_refresh_hz` (0 = unknown, so the Backend's stored refresh
+    /// applies via `set_consumer_framerate`). A pod with no positive rate is passed as 0, which paces
+    /// at the 60 fps default when no refresh is stored. Owner and lock rules are those of
     /// `set_consumer_framerate`.
     pub fn apply_negotiated_format(
         &mut self,
