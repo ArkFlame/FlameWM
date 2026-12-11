@@ -399,7 +399,7 @@ impl<C: Connection> Wm<'_, C> {
                     .randr_get_output_info(output, resources.config_timestamp)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Sent before any reply is read so outputs, CRTCs and the root geometry share one round trip.
+        // Sent before any reply is read: outputs, CRTCs and root geometry share one round trip.
         let crtc_cookies = resources
             .crtcs
             .iter()
