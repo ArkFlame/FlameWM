@@ -219,6 +219,14 @@ pub(super) fn usage_probe_deadline(
     probed_at?.checked_add(period)
 }
 
+/// True when the open card is due a reprojection: never projected, or one reproject interval since
+/// the last stamp. This is the same instant `timers.rs` arms as the deadline
+/// (`stamp + USAGE_REPROJECT_INTERVAL`), so a due card never has a deadline in the past.
+#[must_use]
+fn reproject_due(projected_at: Option<Instant>, now: Instant) -> bool {
+    projected_at.is_none_or(|at| now.duration_since(at) >= USAGE_REPROJECT_INTERVAL)
+}
+
 impl ShellLoop {
     /// Usage tick: applies settings, polls the fetch worker, starts a due fetch, and reprojects the
     /// open card on fresh snapshots or once a minute.
@@ -257,13 +265,16 @@ impl ShellLoop {
         // advances the cadence; the card is written on a fetch change, on the first projection
         // after opening, or when the minute changed what is shown.
         let first = self.usage_projected_at.is_none();
-        let minute_due = self
-            .usage_projected_at
-            .is_none_or(|at| now.duration_since(at) >= USAGE_REPROJECT_INTERVAL);
+        let minute_due = reproject_due(self.usage_projected_at, now);
         let text_changed = minute_due
             && !card_text_unchanged(&self.usage.snapshots, chrono::Utc::now().timestamp());
         if changed || first || text_changed {
             if let Err(error) = self.project_usage_card(runtime) {
+                // project_usage_card returns before its own stamp on error. Stamp the attempt here:
+                // timers.rs arms `usage_projected_at + USAGE_REPROJECT_INTERVAL`, so a stale stamp
+                // would leave a past deadline that spins the loop. The stamp also means the retry waits
+                // for the next minute (or a fetch change), which caps this log line at about one per minute.
+                self.usage_projected_at = Some(Instant::now());
                 eprintln!("flamewm-shell: usage card projection failed (nonfatal): {error:?}");
             }
         } else if minute_due {
@@ -598,5 +609,18 @@ mod tests {
             credential_files(home, Some(""), Some(""), &[UsageProvider::Claude]),
             vec![PathBuf::from("/h/.claude/.credentials.json")]
         );
+    }
+
+    #[test]
+    fn failed_projection_stamp_arms_a_future_retry() {
+        let stamp = Instant::now();
+        // Never projected: due at once.
+        assert!(reproject_due(None, stamp));
+        // A failed attempt stamps `now` (the error path in tick_usage): not due for a full interval,
+        // and the timers.rs deadline `stamp + USAGE_REPROJECT_INTERVAL` is strictly after `now`.
+        assert!(!reproject_due(Some(stamp), stamp + Duration::from_secs(1)));
+        assert!(stamp + USAGE_REPROJECT_INTERVAL > stamp + Duration::from_secs(1));
+        // At the deadline the retry is due, so the loop wakes once per interval, not per tick.
+        assert!(reproject_due(Some(stamp), stamp + USAGE_REPROJECT_INTERVAL));
     }
 }
