@@ -169,7 +169,10 @@ impl State {
             LayerKeyboard::Grant => {
                 // Through the release path: the window the keyboard left drops its lock or confine,
                 // and the capture re-syncs (`on_keyboard_focus_changed`).
-                self.set_keyboard_focus_released(Some(surface.clone()), SERIAL_COUNTER.next_serial());
+                self.set_keyboard_focus_released(
+                    Some(surface.clone()),
+                    SERIAL_COUNTER.next_serial(),
+                );
             }
             LayerKeyboard::Release => self.release_layer_keyboard(surface),
             LayerKeyboard::Keep => {}

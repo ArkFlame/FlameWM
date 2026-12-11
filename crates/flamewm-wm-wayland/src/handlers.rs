@@ -1202,6 +1202,7 @@ impl XdgShellHandler for State {
             self.focused = None;
             self.refocus();
             // set_focus(None) saw no change, so it did not release the hidden-cursor owner.
+            self.release_unfocused_capture_owner();
             self.on_keyboard_focus_changed(prev);
             self.capture_owner_transition();
         }

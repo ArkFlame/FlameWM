@@ -359,6 +359,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 return;
             }
             resume_device(state, drm, major, minor, fd);
+            state.drop_dead_hidden_cursor();
             state.refresh_capture();
             // Re-applies the pointer target without motion, so a game's pointer constraint reactivates
             // (sync_pointer_constraints) and a desktop pointer is restored at its current position.
@@ -383,6 +384,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             };
             if resumed {
                 stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
+                state.drop_dead_hidden_cursor();
                 state.refresh_capture();
                 state.apply_pointer_capture();
                 finish_activation(state, drm);

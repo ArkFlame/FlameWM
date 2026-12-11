@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use smithay::input::pointer::CursorImageStatus;
+use smithay::utils::IsAlive;
 use smithay::wayland::pointer_constraints::with_pointer_constraint;
 
 use super::hit_cache::invalidate_managed_hit;
@@ -258,6 +259,22 @@ impl State {
         };
         let owned = HIDDEN_CURSOR.with(|cell| cell.borrow().as_ref() == Some(&surface));
         if !hidden_owner_released(owned, self.hidden_capture_ok(id)) {
+            return;
+        }
+        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
+        self.client_cursor_status = CursorImageStatus::default_named();
+        self.refresh_cursor_status();
+    }
+
+    /// On resume, drops the hidden-cursor owner when its surface died while the seat was away. The
+    /// desktop cursor is restored; a live owner keeps its hidden cursor and capture.
+    pub(crate) fn drop_dead_hidden_cursor(&mut self) {
+        let dead = HIDDEN_CURSOR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|surface| !surface.alive())
+        });
+        if !dead {
             return;
         }
         HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
@@ -630,16 +647,28 @@ mod tests {
     #[test]
     fn switcher_blocks_only_managed_window_constraints_while_clamp_is_on() {
         assert!(constraint_blocked_by_switcher(true, true, true));
-        assert!(!constraint_blocked_by_switcher(true, true, false), "layers keep the protocol rule");
+        assert!(
+            !constraint_blocked_by_switcher(true, true, false),
+            "layers keep the protocol rule"
+        );
         assert!(!constraint_blocked_by_switcher(false, true, true), "no switcher open");
-        assert!(!constraint_blocked_by_switcher(true, false, true), "kill switch off: old behaviour");
+        assert!(
+            !constraint_blocked_by_switcher(true, false, true),
+            "kill switch off: old behaviour"
+        );
     }
 
     #[test]
     fn a_hidden_owner_returning_regains_its_cursor_only_if_it_was_hidden_and_still_qualifies() {
         assert!(released_owner_restores_hidden(true, true));
-        assert!(!released_owner_restores_hidden(false, true), "visible cursor at release: nothing to restore");
-        assert!(!released_owner_restores_hidden(true, false), "left fullscreen while away: desktop cursor");
+        assert!(
+            !released_owner_restores_hidden(false, true),
+            "visible cursor at release: nothing to restore"
+        );
+        assert!(
+            !released_owner_restores_hidden(true, false),
+            "left fullscreen while away: desktop cursor"
+        );
     }
 
     #[test]

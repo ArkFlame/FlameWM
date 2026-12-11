@@ -810,7 +810,9 @@ fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::Scanout
     })?;
     let rect = state.output_rect_on(&output.name());
     Some(failed_scanout::ScanoutKey {
-        surface: u64::from(smithay::reexports::wayland_server::Resource::id(&surface).protocol_id()),
+        surface: u64::from(
+            smithay::reexports::wayland_server::Resource::id(&surface).protocol_id(),
+        ),
         buffer,
         plane: 0,
         geometry: (rect.x, rect.y, rect.w, rect.h),
@@ -3135,7 +3137,8 @@ impl Drm {
                                             );
                                             out.frames.queue();
                                             out.flip_queued_at = Some(Instant::now());
-                                            let queued_ns = flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
+                                            let queued_ns =
+                                                flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
                                             out.pending_frames.note_queued(queued_ns);
                                             cadence_diag::on_queued();
                                             out.flip_generation = Some(out.generation);

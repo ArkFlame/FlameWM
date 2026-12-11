@@ -583,7 +583,9 @@ fn logind_bus_watch_state(
         return BusWatchState::Terminal(error);
     }
     match session.bus_fd() {
-        Some(fd) if fd == installed_fd && session.reconnect_generation() == installed_generation => {
+        Some(fd)
+            if fd == installed_fd && session.reconnect_generation() == installed_generation =>
+        {
             BusWatchState::Live
         }
         Some(_) => BusWatchState::Reinstall(Duration::ZERO),
@@ -658,21 +660,33 @@ fn arm_logind_bus_timer(
             match session.bus_fd() {
                 Some(fd) => {
                     let generation = session.reconnect_generation();
-                    match install_logind_bus_watch(&timer_handle, &timer_drm, fd, generation, &timer_shared) {
-                    Ok(()) => {
-                        eprintln!("flamewm-wayland: logind bus watch reinstalled detail=bus_reconnected");
-                        smithay::reexports::calloop::timer::TimeoutAction::Drop
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "flamewm-wayland: logind bus watch reinstall failed: {error} detail=reinstall_retry"
-                        );
-                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(BUS_RECONNECT_TICK)
-                    }
+                    match install_logind_bus_watch(
+                        &timer_handle,
+                        &timer_drm,
+                        fd,
+                        generation,
+                        &timer_shared,
+                    ) {
+                        Ok(()) => {
+                            eprintln!(
+                                "flamewm-wayland: logind bus watch reinstalled detail=bus_reconnected"
+                            );
+                            smithay::reexports::calloop::timer::TimeoutAction::Drop
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "flamewm-wayland: logind bus watch reinstall failed: {error} detail=reinstall_retry"
+                            );
+                            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                                BUS_RECONNECT_TICK,
+                            )
+                        }
                     }
                 }
                 None => match session.next_reconnect_wait() {
-                    Some(wait) => smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait),
+                    Some(wait) => {
+                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait)
+                    }
                     None => {
                         eprintln!("flamewm-wayland: logind bus watch removed detail=bus_no_descriptor");
                         smithay::reexports::calloop::timer::TimeoutAction::Drop

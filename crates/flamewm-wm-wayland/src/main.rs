@@ -986,8 +986,6 @@ mod tests {
         assert!(!line.contains("status=ok"), "{line}");
     }
 
-    /// The wrapper's exit watchdog reads `stage=ready` with `code=6`: the field order and the trailing
-    /// `t=<ms>ms` timestamp must stay exactly this, or a failure report silently loses its evidence.
     #[test]
     fn take_attempt_stops_exactly_at_the_budget() {
         use super::take_attempt;
@@ -1003,6 +1001,8 @@ mod tests {
         assert!(!take_attempt(&mut zero, 0));
     }
 
+    /// The wrapper's exit watchdog reads `stage=ready` with `code=6`: the field order and the trailing
+    /// `t=<ms>ms` timestamp must stay exactly this, or a failure report silently loses its evidence.
     #[test]
     fn stage_text_keeps_the_documented_field_order_and_the_timestamp() {
         let line = stage_text(Stage::Socket, StageStatus::Ok, "wayland-flame");

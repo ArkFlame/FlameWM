@@ -51,6 +51,12 @@ pub(crate) struct FailedScanoutCache {
     budgets: Vec<SurfaceBudget>,
 }
 
+/// Budget to drop at capacity: the oldest surface that is not backed off, or the oldest one when every
+/// tracked surface is backed off. A backed-off surface keeps its backoff until the cache is cleared.
+fn eviction_index(budgets: &[SurfaceBudget]) -> usize {
+    budgets.iter().position(|b| !b.backed_off).unwrap_or(0)
+}
+
 impl FailedScanoutCache {
     /// Remembers that the kernel refused this candidate at `now`. Recording the same buffer twice
     /// keeps one entry and counts one failure. A new buffer on a surface counts toward its budget.
@@ -67,7 +73,8 @@ impl FailedScanoutCache {
             Some(index) => index,
             None => {
                 if self.budgets.len() == CAPACITY {
-                    self.budgets.remove(0);
+                    let evict = eviction_index(&self.budgets);
+                    self.budgets.remove(evict);
                 }
                 self.budgets.push(SurfaceBudget {
                     surface: key.surface,
@@ -198,6 +205,29 @@ mod tests {
         assert!(!cache.contains(&key(5)), "window restarted at 3 s");
         cache.record(key(5), at(base, 3_800));
         assert!(cache.contains(&key(6)), "three inside the new window");
+    }
+
+    #[test]
+    fn capacity_evicts_an_unbacked_surface_before_a_backed_off_one() {
+        let base = Instant::now();
+        let mut cache = FailedScanoutCache::default();
+        for buffer in 1..=3 {
+            cache.record(key_on(1, buffer), at(base, buffer * 10));
+        }
+        assert!(cache.contains(&key_on(1, 99)), "surface 1 is backed off");
+        for surface in 2..=CAPACITY as u64 {
+            cache.record(key_on(surface, 1), base);
+        }
+        cache.record(key_on(CAPACITY as u64 + 1, 1), base);
+        assert!(
+            cache.budgets.iter().any(|b| b.surface == 1 && b.backed_off),
+            "the backed-off surface survives eviction"
+        );
+        assert!(
+            !cache.budgets.iter().any(|b| b.surface == 2),
+            "the oldest unbacked surface is evicted"
+        );
+        assert!(cache.contains(&key_on(1, 99)), "the backoff still applies");
     }
 
     #[test]
