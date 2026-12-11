@@ -564,6 +564,7 @@ mod tests {
             cpu: CpuSampler::default(),
             menu_open: false,
             started: false,
+            revision: 0,
         }
     }
 

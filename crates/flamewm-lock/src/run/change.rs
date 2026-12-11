@@ -28,7 +28,7 @@ pub(super) fn latest_control_snapshots(
     Option<DisplaySnapshot>,
 ) {
     let mut settings = None;
-    let mut displays = None;
+    let mut displays: Option<DisplaySnapshot> = None;
     for signal in signals {
         match signal {
             ControlSignal::SettingsSnapshotChanged { snapshot } => settings = Some(snapshot),

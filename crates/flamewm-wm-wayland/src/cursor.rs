@@ -236,6 +236,7 @@ const PREWARM_SHAPES: &[CursorIcon] = &[
 struct Named {
     buffer: MemoryRenderBuffer,
     hotspot: Point<i32, Logical>,
+    size: (i32, i32),
 }
 
 /// The session xcursor theme (then the system `default` theme) and the cursors decoded so far.
@@ -378,12 +379,12 @@ impl Cursors {
         let origin: Point<f64, Physical> = cursor_origin(pointer, named.hotspot, scale).to_f64();
         if debug_cursor_enabled() {
             static NAMED: DebugSlot = DebugSlot::new();
-            let image = named.buffer.size();
+            let image = named.size;
             NAMED.emit(format!(
                 "image kind=named:{} size_px=({},{}) hotspot_logical=({},{}) theme_size={theme_size}",
                 icon.name(),
-                image.w,
-                image.h,
+                image.0,
+                image.1,
                 named.hotspot.x,
                 named.hotspot.y
             ));
@@ -460,6 +461,7 @@ fn load(theme: &xcursor::CursorTheme, icon: CursorIcon, size: u32) -> Option<Nam
             None,
         ),
         hotspot: frame.hotspot,
+        size: (frame.width, frame.height),
     })
 }
 
@@ -536,6 +538,7 @@ fn fallback_arrow() -> Named {
             None,
         ),
         hotspot: Point::from((0, 0)),
+        size: (width, height),
     }
 }
 

@@ -1087,7 +1087,7 @@ mod tests {
         assert!(client.begin_capture(id.clone()));
         assert!(client.accepts(&id));
         client.frame = Frame {
-            format: Some((4, 4, 16)),
+            format: Some((4, 4, 16, Format::Xrgb8888)),
             buffer_seen: true,
             buffer_done: true,
             y_invert: true,

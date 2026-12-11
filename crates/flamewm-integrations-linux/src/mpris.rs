@@ -972,6 +972,8 @@ mod tests {
             pending: BTreeMap::new(),
             state: MprisProviderState::Disconnected,
             changed_pending: false,
+            revision: 0,
+            snapshot_cache: RefCell::new(None),
         }
     }
 

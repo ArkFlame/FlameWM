@@ -1,6 +1,5 @@
 use super::super::window_backdrop::configure_requires_refresh;
 use super::*;
-use std::fmt::Write as _;
 
 const PROPERTY_NOTIFY: c_int = 28;
 

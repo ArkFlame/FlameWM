@@ -787,8 +787,8 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
             });
             return result;
         }
-        WireValue::Dict(entries) => append_dict_rows(out, entries),
-        WireValue::SharedDict(entries) => append_dict_rows(out, entries),
+        WireValue::Dict(entries) => return append_dict_rows(out, entries),
+        WireValue::SharedDict(entries) => return append_dict_rows(out, entries),
     }
     Ok(())
 }
@@ -1033,7 +1033,7 @@ mod tests {
         };
         assert!(publish_with(&published, &panels(3), || Ok(())).is_ok());
         let calls = RefCell::new(0);
-        let mut send = || {
+        let send = || {
             *calls.borrow_mut() += 1;
             if *calls.borrow() == 1 {
                 Err(FlameError::unavailable("bus write failed"))

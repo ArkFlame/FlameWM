@@ -369,8 +369,8 @@ impl SurfaceController {
             reactor
                 .dispatch(self.motion_frame_timeout())
                 .map_err(|error| error.to_string())?;
-            let drained = self.pump_events(|event, _document| {
-                events.push(event.clone());
+            let drained = self.pump_events_owned(|event, _document| {
+                events.push(event);
                 Ok(())
             })?;
             self.advance_motion(Instant::now());

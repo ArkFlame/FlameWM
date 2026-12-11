@@ -1,9 +1,18 @@
 use super::*;
 
 impl SurfaceController {
+    /// Borrowing form for external callers; delegates to [`Self::pump_events_owned`].
     pub fn pump_events<F>(&mut self, mut on_action: F) -> Result<usize, String>
     where
         F: FnMut(&SurfaceControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        self.pump_events_owned(|event, document| on_action(&event, document))
+    }
+
+    /// Hands each event by value so owning callers (the reactor step) keep it without a clone.
+    pub(super) fn pump_events_owned<F>(&mut self, mut on_action: F) -> Result<usize, String>
+    where
+        F: FnMut(SurfaceControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
     {
         let mut handled = 0;
         loop {
@@ -60,7 +69,7 @@ impl SurfaceController {
                 let instance = self.instance_mut(id)?;
                 let mut callback = |event: &ActionEvent, document: &mut RuntimeDocument| {
                     on_action(
-                        &SurfaceControllerEvent {
+                        SurfaceControllerEvent {
                             surface: id,
                             event: event.clone(),
                         },

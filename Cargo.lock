@@ -1295,6 +1295,7 @@ version = "0.2.47"
 dependencies = [
  "flamewm-api",
  "flamewm-control-core",
+ "flamewm-control-dbus",
  "flamewm-dbus-reactor",
  "flamewm-integrations-linux",
  "flamewm-reactor",

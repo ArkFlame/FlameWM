@@ -40,3 +40,65 @@ impl BackgroundService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use flamewm_api::background::WallpaperFit;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CountingPort {
+        projected: usize,
+        reloaded: usize,
+    }
+
+    impl BackgroundPort for CountingPort {
+        fn project_background(&mut self, _: &BackgroundState) -> FlameResult<()> {
+            self.projected += 1;
+            Ok(())
+        }
+        fn reload_background(&mut self) -> FlameResult<()> {
+            self.reloaded += 1;
+            Ok(())
+        }
+    }
+
+    fn state(path: &str) -> BackgroundState {
+        BackgroundState {
+            wallpaper_path: path.to_owned(),
+            fit: WallpaperFit::Fill,
+            show_flamewm_mark: false,
+        }
+    }
+
+    #[test]
+    fn revision_moves_only_when_the_applied_state_changes() {
+        let mut service = BackgroundService::default();
+        let mut port = CountingPort::default();
+        service.apply(&mut port, state("/a.png")).expect("apply");
+        assert_eq!(service.revision(), 1);
+        service
+            .apply(&mut port, state("/a.png"))
+            .expect("same state");
+        assert_eq!(service.revision(), 1, "an identical state is not a change");
+        assert_eq!(
+            (port.projected, port.reloaded),
+            (1, 1),
+            "no port work on a no-op"
+        );
+        service
+            .apply(&mut port, state("/b.png"))
+            .expect("new state");
+        assert_eq!(service.revision(), 2);
+    }
+
+    #[test]
+    fn empty_wallpaper_is_rejected_without_revision_or_port_work() {
+        let mut service = BackgroundService::default();
+        let mut port = CountingPort::default();
+        assert!(service.apply(&mut port, state("   ")).is_err());
+        assert_eq!(service.revision(), 0);
+        assert_eq!((port.projected, port.reloaded), (0, 0));
+    }
+}

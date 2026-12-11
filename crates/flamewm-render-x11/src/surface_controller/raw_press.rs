@@ -283,7 +283,7 @@ impl SurfaceController {
     pub(super) fn dismiss_on_raw_press(
         &mut self,
         event: &XEvent,
-        on_action: &mut impl FnMut(&SurfaceControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
+        on_action: &mut impl FnMut(SurfaceControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
     ) -> Result<(), String> {
         let display = self.display;
         // SAFETY: `event` is a GenericEvent per the caller's `GENERIC_EVENT` check.
@@ -362,7 +362,7 @@ impl SurfaceController {
             return Ok(());
         };
         let instance = self.instance_mut(id)?;
-        on_action(&outside, &mut instance.document)
+        on_action(outside, &mut instance.document)
     }
 
     /// Observe root presses (no grab, no replay) while quick popups are open.

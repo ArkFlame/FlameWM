@@ -10,6 +10,13 @@ pub struct WeatherFeedService {
 }
 
 impl WeatherFeedService {
+    /// Current feed revision without cloning the payload. Per-turn readers compare this first and
+    /// call `snapshot()` only when it moved.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> WeatherFeedSnapshot {
         self.snapshot.clone()
@@ -44,6 +51,18 @@ mod tests {
         let snapshot = service.snapshot();
         assert_eq!(snapshot.revision, 1);
         assert_eq!(snapshot.payload, "a");
+    }
+
+    #[test]
+    fn revision_accessor_matches_snapshot_without_cloning_payload() {
+        let mut service = WeatherFeedService::default();
+        assert_eq!(service.revision(), 0);
+        service.publish("a".to_owned()).unwrap();
+        assert_eq!(service.revision(), service.snapshot().revision);
+        service.publish("a".to_owned()).unwrap();
+        assert_eq!(service.revision(), 1, "an equal payload keeps the revision");
+        service.publish("b".to_owned()).unwrap();
+        assert_eq!(service.revision(), 2);
     }
 
     #[test]

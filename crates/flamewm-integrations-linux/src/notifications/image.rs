@@ -605,7 +605,7 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(MAX_IMAGE_PATH_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
