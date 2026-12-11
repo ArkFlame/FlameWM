@@ -382,9 +382,10 @@ fn snapshot_already_applied<T>(seen: Option<&std::sync::Weak<T>>, current: &Arc<
 
 /// Applies the feedback snapshot for the output the surface is shown on (`output_name`; `None` when
 /// unknown, which gives the global slot) to a surface that requested feedback; surfaces without it
-/// stay on the global default. Per-commit feedback publish. Smithay's `set_feedback` rebuilds and resends the table, so it runs
-/// only when the snapshot changed since this surface last got it. A surface without a feedback
-/// object is skipped and records nothing, so a later object still receives the current snapshot.
+/// stay on the global default. Per-commit feedback publish. Smithay's `set_feedback` rebuilds and
+/// resends the table, so it runs only when the snapshot changed since this surface last got it. A
+/// surface without a feedback object is skipped and records nothing, so a later object still
+/// receives the current snapshot.
 pub fn publish_surface_feedback(surface: &WlSurface, output_name: Option<&str>) {
     let Some(snapshot) = current_feedback_snapshot_for(output_name) else {
         return;
@@ -644,7 +645,8 @@ impl FeedbackState {
         if self.holds.len() <= MAX_HOLD_OUTPUTS {
             return;
         }
-        // The announced hint's output is never evicted: losing its hold would silently drop the hint.
+        // The announced hint's output is never evicted: losing its hold would silently drop the
+        // hint.
         let hint = self.hint_output;
         let mut oldest: Vec<_> = self
             .holds
@@ -680,7 +682,8 @@ impl FeedbackState {
     }
 
     /// A changed identity of the hinted connector (modeset, rotation) invalidates its hint. Other
-    /// connectors keep their hints and holds, so switching the primary output no longer clears them.
+    /// connectors keep their hints and holds, so switching the primary output no longer clears
+    /// them.
     fn retire_stale_identity(&mut self, output: ScanoutOutput) {
         if let Some(hint) = self.hint_output {
             if hint.id == output.id && hint != output {
@@ -690,8 +693,8 @@ impl FeedbackState {
         self.clear_stale_holds(output);
     }
 
-    /// Withdraws `output`'s announced hint and slot. The global hint is cleared only when it belongs
-    /// to this connector; a sibling output's hint is left alone.
+    /// Withdraws `output`'s announced hint and slot. The global hint is cleared only when it
+    /// belongs to this connector; a sibling output's hint is left alone.
     fn withdraw(&mut self, output: ScanoutOutput) {
         if self.hint_output.is_some_and(|hint| hint.id == output.id) {
             self.clear_hint();
@@ -727,8 +730,9 @@ impl FeedbackState {
         self.touch_hold(output, hold);
     }
 
-    /// Installs `feedback` as `output`'s slot while its hold is active. The global slot follows only
-    /// when `output` is the primary one; other outputs keep their own slot without displacing it.
+    /// Installs `feedback` as `output`'s slot while its hold is active. The global slot follows
+    /// only when `output` is the primary one; other outputs keep their own slot without displacing
+    /// it.
     fn install(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
         if !self.hold_active(output) {
             return false;

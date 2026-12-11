@@ -841,7 +841,7 @@ pub(super) fn build_output(
     let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
-    // Surfaces resolve their output by name (`State::output_name_of`); bind it to this connector's slot.
+    // Surfaces resolve their output by name (`State::output_name_of`): bind it to this slot.
     crate::dmabuf::bind_output_name(&output.name(), identity);
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
         Ok(true) => {}
@@ -988,8 +988,8 @@ pub(super) fn scanout_identity(
 /// and again after resume, before any client commits against the new render node.
 pub(super) fn refresh_scanout_feedback(d: &Drm) {
     // Each output installs from its own planes and its own rung, in surface order. With one output
-    // this is the same single pass as before. The snapshot slot is still shared (one hint at a time),
-    // so the last output in the loop is what clients see until the per-output hint lands.
+    // this is the same single pass as before. Each install writes that output's own slot (V16-077);
+    // the global snapshot is the primary output's slot and is the default for unbound surfaces.
     let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
     for out in &d.surfaces {
         let Some(rung) = out.scanout_rung else {
@@ -1004,7 +1004,8 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
             u32::try_from(mode.size.w).unwrap_or(0),
             u32::try_from(mode.size.h).unwrap_or(0),
         );
-        // Same intersection as the startup path (audit S4): planes AND renderer, then the rung filter.
+        // Same intersection as the startup path (audit S4): planes AND renderer, then the rung
+        // filter.
         let plane_formats: Vec<Format> = out
             .compositor
             .surface()
@@ -1021,11 +1022,12 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
             scanout,
             identity,
         ) {
-            Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
+            // `false` keeps the default feedback until debounce completes.
+            Ok(true) | Ok(false) => {}
             Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
         }
-        // Offload uses the same single slot, so it is installed per output right after its scanout
-        // snapshot, the order the single-output path always used.
+        // Offload writes the same per-output slot, so it is installed right after this output's
+        // scanout snapshot, the order the single-output path always used.
         #[cfg(feature = "multi-gpu")]
         install_offload_feedback(d, out, identity);
     }

@@ -378,7 +378,7 @@ impl CompositorHandler for State {
         // Publish the current DMA-BUF feedback once per surface commit, never from
         // `dmabuf_imported` (that hook is per buffer-params and would churn the memfd).
         // The accessor is a no-op before `dmabuf::init` or after a failed refresh.
-        // Skipped per commit when the global snapshot is the one this surface already holds.
+        // Skipped per commit when this surface already holds the snapshot for its output.
         // The snapshot is the slot of the output the surface sits on (primary when unmapped).
         let shown_on = self.output_name_of(surface);
         crate::dmabuf::publish_surface_feedback(surface, Some(shown_on.as_str()));

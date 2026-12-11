@@ -83,7 +83,7 @@ pub use start::{
     start_selectable_window, start_visible_categories, start_visible_results, view_after_back,
     ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
 };
-pub use usage::{project_usage, project_usage_focus};
+pub use usage::{project_usage, project_usage_focus, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};
 
 #[must_use]

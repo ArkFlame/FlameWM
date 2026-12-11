@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use flamewm_usage::{commandcode_token, UsageProvider};
+use flamewm_usage::{commandcode_token, ProviderSnapshot, ProviderState, UsageProvider};
 
 use super::*;
 
@@ -18,14 +18,22 @@ pub(super) const USAGE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// judged against the clock, not the file, so an unchanged file is still re-read at this period.
 pub(super) const USAGE_PROBE_BACKSTOP: Duration = Duration::from_secs(600);
 
-/// What the widget probe depends on: the enabled providers, each credential file's mtime
-/// (`None` when missing) and whether `COMMAND_CODE_API_KEY` yields a usable token. Equal keys mean
-/// the probe would read the same credentials. The env var is keyed as presence, the only part the
-/// probe reads, so the key never holds the secret itself.
+/// One credential file's `stat`: its mtime and byte length. Either one changing means the file was
+/// rewritten, so a cheap stat stands in for reading the contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+/// What the widget probe depends on: the enabled providers, each credential file's stat (`None`
+/// when missing or without an mtime) and whether `COMMAND_CODE_API_KEY` yields a usable token.
+/// Equal keys mean the probe would read the same credentials. The env var is keyed as presence,
+/// the only part the probe reads, so the key never holds the secret itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProbeKey {
     providers: Vec<UsageProvider>,
-    files: Vec<(PathBuf, Option<SystemTime>)>,
+    files: Vec<(PathBuf, Option<FileStamp>)>,
     command_code_token: bool,
 }
 
@@ -81,8 +89,8 @@ pub(super) fn credential_files(
         .collect()
 }
 
-/// Stats each file once; the mtime is the only thing read on a cache check. The stat runs on the UI
-/// thread: one `metadata` call per credential file (at most two), bounded and acceptable.
+/// Stats each file once; the mtime and length are the only things read on a cache check, never the
+/// contents. The stat runs on the UI thread: one `metadata` call per credential file (at most two).
 fn probe_key(
     providers: &[UsageProvider],
     files: Vec<PathBuf>,
@@ -91,8 +99,13 @@ fn probe_key(
     let files = files
         .into_iter()
         .map(|path| {
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            (path, mtime)
+            let stamp = std::fs::metadata(&path).ok().and_then(|meta| {
+                meta.modified().ok().map(|mtime| FileStamp {
+                    mtime,
+                    len: meta.len(),
+                })
+            });
+            (path, stamp)
         })
         .collect();
     ProbeKey {
@@ -102,9 +115,10 @@ fn probe_key(
     }
 }
 
-/// Widget visibility, re-probed only when the key changed or the backstop expired. A hit reads no
-/// credential contents; a miss runs the same probe as before and stores its result.
-fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant) -> bool {
+/// Widget visibility, re-probed when the key changed, the backstop expired, or `force` is set (a
+/// settings change). A hit reads no credential contents; a miss runs the same probe as before and
+/// stores its result. The first call has no cache entry, so it always probes.
+fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant, force: bool) -> bool {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
@@ -116,8 +130,10 @@ fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant) -> boo
         commandcode_token(std::env::var("COMMAND_CODE_API_KEY").ok().as_deref()).is_some();
     let key = probe_key(providers, files, command_code_token);
     let mut slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(visible) = cached_visibility(slot.as_ref(), &key, now) {
-        return visible;
+    if !force {
+        if let Some(visible) = cached_visibility(slot.as_ref(), &key, now) {
+            return visible;
+        }
     }
     let visible = flamewm_shell::usage_host::probe_widget_visible(providers);
     *slot = Some(ProbeCache {
@@ -126,6 +142,48 @@ fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant) -> boo
         visible,
     });
     visible
+}
+
+/// The text the open card shows: per provider `(shown, percent bits, caption)`, the footer's newest
+/// update stamp, and whether any snapshot exists (it picks the title). Equal keys mean a
+/// reprojection would write the same document, so the minute tick can skip it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CardTextKey {
+    rows: Vec<(bool, Option<u64>, String)>,
+    updated: Option<i64>,
+    any_snapshot: bool,
+}
+
+/// Text key of the last card projection; `None` until the first one.
+static CARD_TEXT: Mutex<Option<CardTextKey>> = Mutex::new(None);
+
+/// Builds the card text key the projection renders at `now`, using the same row rules.
+#[must_use]
+pub(super) fn card_text_key(snapshots: &[ProviderSnapshot], now: i64) -> CardTextKey {
+    let rows = UsageProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            let state = snapshots
+                .iter()
+                .find(|snapshot| snapshot.provider == provider)
+                .map(|snapshot| &snapshot.state);
+            let shown = matches!(state, Some(s) if !matches!(s, ProviderState::NotConfigured));
+            let (percent, caption) = projection::row_values(state, now);
+            (shown, percent.map(f64::to_bits), caption)
+        })
+        .collect();
+    CardTextKey {
+        rows,
+        updated: snapshots.iter().filter_map(|snapshot| snapshot.updated_at).max(),
+        any_snapshot: !snapshots.is_empty(),
+    }
+}
+
+/// True when the popup already shows exactly the text `snapshots` render at `now`.
+fn card_text_unchanged(snapshots: &[ProviderSnapshot], now: i64) -> bool {
+    let key = card_text_key(snapshots, now);
+    let slot = CARD_TEXT.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_ref() == Some(&key)
 }
 
 /// Next credentials-probe deadline. Armed only while the widget is visible: a hidden widget has
@@ -168,13 +226,21 @@ impl ShellLoop {
             self.usage_focus = None;
             return;
         }
+        // The minute cadence exists for reset captions. A minute with unchanged rendered text only
+        // advances the cadence; the card is written on a fetch change, on the first projection
+        // after opening, or when the minute changed what is shown.
+        let first = self.usage_projected_at.is_none();
         let minute_due = self
             .usage_projected_at
             .is_none_or(|at| now.duration_since(at) >= USAGE_REPROJECT_INTERVAL);
-        if changed || minute_due {
+        let text_changed = minute_due
+            && !card_text_unchanged(&self.usage.snapshots, chrono::Utc::now().timestamp());
+        if changed || first || text_changed {
             if let Err(error) = self.project_usage_card(runtime) {
                 eprintln!("flamewm-shell: usage card projection failed (nonfatal): {error:?}");
             }
+        } else if minute_due {
+            self.usage_projected_at = Some(now);
         }
     }
 
@@ -203,7 +269,7 @@ impl ShellLoop {
         self.usage_probed_at = Some(now);
         let (providers, _) =
             crate::entry::settings_projection::usage::usage_settings(self.settings_cache.as_ref());
-        let visible = probe_widget_visible_cached(&providers, now);
+        let visible = probe_widget_visible_cached(&providers, now, settings_changed);
         if !crate::entry::settings_projection::set_usage_widget_visible(visible) {
             return;
         }
@@ -223,11 +289,13 @@ impl ShellLoop {
         let now = chrono::Utc::now().timestamp();
         let snapshots = &self.usage.snapshots;
         let focused = self.usage_focus.is_some();
+        let key = card_text_key(snapshots, now);
         runtime.with_document(self.surfaces.usage, |document| {
             projection::project_usage(document, snapshots, now)?;
             projection::project_usage_focus(document, focused)
         })?;
         runtime.redraw(self.surfaces.usage)?;
+        *CARD_TEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.usage_projected_at = Some(Instant::now());
         Ok(())
     }
@@ -259,9 +327,66 @@ mod tests {
     fn key(providers: &[UsageProvider], mtime: Option<SystemTime>) -> ProbeKey {
         ProbeKey {
             providers: providers.to_vec(),
-            files: vec![(PathBuf::from("/h/.claude/.credentials.json"), mtime)],
+            files: vec![(
+                PathBuf::from("/h/.claude/.credentials.json"),
+                mtime.map(|mtime| FileStamp { mtime, len: 0 }),
+            )],
             command_code_token: false,
         }
+    }
+
+    #[test]
+    fn same_mtime_with_a_new_length_forces_a_reprobe() {
+        let providers = [UsageProvider::Claude];
+        let now = Instant::now();
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let cache = ProbeCache {
+            key: key(&providers, Some(mtime)),
+            at: now,
+            visible: true,
+        };
+        let mut resized = key(&providers, Some(mtime));
+        resized.files[0].1 = Some(FileStamp { mtime, len: 9 });
+        assert_eq!(cached_visibility(Some(&cache), &resized, now), None);
+    }
+
+    fn ready_claude(used_percent: f64, updated_at: i64) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider: UsageProvider::Claude,
+            state: ProviderState::Ready(vec![flamewm_usage::UsageWindow {
+                used_percent,
+                window_seconds: Some(5 * 3600),
+                resets_at: Some(10_000),
+            }]),
+            updated_at: Some(updated_at),
+        }
+    }
+
+    #[test]
+    fn card_text_key_changes_only_when_the_rendered_text_does() {
+        let base = vec![ready_claude(40.0, 100)];
+        assert_eq!(card_text_key(&base, 1_000), card_text_key(&base, 1_000));
+        // A countdown step changes the reset caption; a percent or a new fetch does too.
+        assert_ne!(card_text_key(&base, 1_000), card_text_key(&base, 9_000));
+        assert_ne!(
+            card_text_key(&base, 1_000),
+            card_text_key(&[ready_claude(41.0, 100)], 1_000)
+        );
+        assert_ne!(
+            card_text_key(&base, 1_000),
+            card_text_key(&[ready_claude(40.0, 200)], 1_000)
+        );
+        assert_ne!(card_text_key(&base, 1_000), card_text_key(&[], 1_000));
+    }
+
+    #[test]
+    fn card_text_key_ignores_now_when_no_caption_depends_on_it() {
+        let failed = vec![ProviderSnapshot {
+            provider: UsageProvider::Claude,
+            state: ProviderState::Failed("HTTP 500"),
+            updated_at: Some(100),
+        }];
+        assert_eq!(card_text_key(&failed, 1_000), card_text_key(&failed, 99_000));
     }
 
     #[test]

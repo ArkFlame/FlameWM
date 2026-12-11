@@ -3,6 +3,13 @@
 use super::control::active_output_target;
 use super::*;
 
+thread_local! {
+    /// Clock presentation keyed by `(settings_revision, settings loaded)`.
+    /// See `clock_display_cached`.
+    static CLOCK_DISPLAY_CACHE: std::cell::Cell<Option<((u64, bool), projection::ClockDisplay)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl ShellLoop {
     /// Makes the reactor return from dispatch immediately so the next tick runs.
     pub(super) fn request_tick(&self) {
@@ -256,15 +263,33 @@ impl ShellLoop {
         self.wake = Some(wake);
     }
 
+    /// The clock presentation for the current settings. The value only changes with the settings
+    /// revision (the same key `tick_usage` and the dock use), so it is computed once per revision
+    /// instead of once per seconds-mode tick. `taskbar_items` is not cached: its usage-widget
+    /// bit is a live atomic outside the settings revision.
+    fn clock_display_cached(&self) -> projection::ClockDisplay {
+        let key = (self.settings_revision, self.settings_cache.is_some());
+        CLOCK_DISPLAY_CACHE.with(|cache| {
+            if let Some((cached_key, display)) = cache.get() {
+                if cached_key == key {
+                    return display;
+                }
+            }
+            let display = self
+                .settings_cache
+                .as_ref()
+                .map(crate::entry::settings_projection::clock_display)
+                .unwrap_or_default();
+            cache.set(Some((key, display)));
+            display
+        })
+    }
+
     /// Re-arms the panel clock cadence from the current settings: every second when
     /// `taskbarShowSeconds` is on, otherwise every minute. A hidden taskbar clock re-arms to
     /// `None`, so it costs neither wakeups nor panel repaints.
     pub(super) fn rearm_clock(&mut self, _now: Instant) {
-        let display = self
-            .settings_cache
-            .as_ref()
-            .map(crate::entry::settings_projection::clock_display)
-            .unwrap_or_default();
+        let display = self.clock_display_cached();
         // A disabled taskbar hides every panel surface (`apply_taskbar_enabled`), so no clock
         // deadline or panel repaint is armed while the panel is hidden. `taskbar.enabled` is a
         // settings key, so re-enabling bumps `settings_revision` and re-arms on the next tick.

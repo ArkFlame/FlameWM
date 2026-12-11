@@ -96,19 +96,27 @@ fn icon_wait_expired(requested_at: Instant, now: Instant) -> bool {
 }
 
 /// Fine check step while a named icon is young: a quick loader answer shows within one step.
-const ICON_FAST_POLL: Duration = Duration::from_millis(15);
+const ICON_FAST_POLL: Duration = Duration::from_millis(25);
 /// Length of the fine-step window measured from the request.
 const ICON_FAST_WINDOW: Duration = Duration::from_millis(100);
-/// Coarse check step once the fast window has passed; bounds the wakes of a stuck request.
-const ICON_SLOW_POLL: Duration = Duration::from_millis(50);
+/// Middle check step for the window after the fine one; the loader is slow but not stuck.
+const ICON_MID_POLL: Duration = Duration::from_millis(100);
+/// End of the middle-step window, measured from the request.
+const ICON_MID_WINDOW: Duration = Duration::from_millis(500);
+/// Coarse check step once the middle window has passed; bounds the wakes of a stuck request.
+const ICON_SLOW_POLL: Duration = Duration::from_millis(250);
 
 /// Next instant to check an unregistered icon loader, strictly after `now` and never past the
-/// expiry limit, so the wait clears on schedule. Replaces a fixed 15 ms poll for the whole wait.
+/// expiry limit, so the wait clears on schedule. The step backs off (25, 100, then 250 ms), so a
+/// slow loader costs about a dozen wakes over the whole wait. A finished loader is collected by
+/// the drain on the next wake, not by waiting out the step.
 fn icon_poll_deadline(requested_at: Instant, now: Instant) -> Instant {
     let limit = requested_at + ICON_WAIT_LIMIT;
     let elapsed = now.saturating_duration_since(requested_at);
     let step = if elapsed < ICON_FAST_WINDOW {
         ICON_FAST_POLL
+    } else if elapsed < ICON_MID_WINDOW {
+        ICON_MID_POLL
     } else {
         ICON_SLOW_POLL
     };
@@ -160,11 +168,13 @@ mod icon_wait_tests {
     #[test]
     fn icon_poll_steps_are_fine_then_coarse_and_end_at_the_limit() {
         let start = Instant::now();
-        // Quick answers keep the 15 ms step: the first check lands inside the fast window.
+        // Quick answers keep the 25 ms step: the first check lands inside the fast window.
         assert_eq!(icon_poll_deadline(start, start), start + ICON_FAST_POLL);
-        // Past the fast window the step widens to 50 ms.
+        // Past the fast window the step widens to 100 ms, then 250 ms after the middle window.
         let later = start + Duration::from_millis(200);
-        assert_eq!(icon_poll_deadline(start, later), later + ICON_SLOW_POLL);
+        assert_eq!(icon_poll_deadline(start, later), later + ICON_MID_POLL);
+        let late = start + Duration::from_millis(600);
+        assert_eq!(icon_poll_deadline(start, late), late + ICON_SLOW_POLL);
         // Simulated wait: wakes stay bounded and the last one is the expiry limit.
         let mut now = start;
         let mut wakes = 0;
