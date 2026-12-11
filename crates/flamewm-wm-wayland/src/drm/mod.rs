@@ -745,14 +745,25 @@ fn pointer_locked(state: &State) -> bool {
         .is_some_and(|(_, constraint)| format!("{constraint:?}") == "Locked")
 }
 
-/// Identity of the direct-scanout candidate on `output`: the fullscreen window's buffer surface on
-/// plane 0, over the output rectangle. `None` when no window is a scanout candidate.
+/// Identity of the direct-scanout candidate on `output`: the fullscreen window's surface and the
+/// wl_buffer it currently holds, on plane 0, over the output rectangle. `None` when no window is a
+/// scanout candidate or its surface has no buffer attached.
 fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::ScanoutKey> {
     let top = crate::scene::fullscreen_top_on(state, output)?;
     let surface = state.window_wl_surface(top.id)?;
+    let buffer = with_states(&surface, |states| {
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        match &guard.current().buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => Some(u64::from(
+                smithay::reexports::wayland_server::Resource::id(buffer).protocol_id(),
+            )),
+            _ => None,
+        }
+    })?;
     let rect = state.output_rect_on(&output.name());
     Some(failed_scanout::ScanoutKey {
-        buffer: u64::from(smithay::reexports::wayland_server::Resource::id(&surface).protocol_id()),
+        surface: u64::from(smithay::reexports::wayland_server::Resource::id(&surface).protocol_id()),
+        buffer,
         plane: 0,
         geometry: (rect.x, rect.y, rect.w, rect.h),
     })
@@ -3117,9 +3128,10 @@ impl Drm {
                                 test_failed = true;
                                 if scanout {
                                     note_rejection("atomic_test_failed");
-                                    // Remember the refused candidate so the next frame does not offer it again.
+                                    // Remember the refused buffer so the next frame does not offer it again. A new
+                                    // buffer on the same surface is retried until the surface's budget runs out.
                                     if let Some(key) = candidate_key {
-                                        out.failed_scanout.record(key);
+                                        out.failed_scanout.record(key, now);
                                     }
                                 }
                                 eprintln!(
