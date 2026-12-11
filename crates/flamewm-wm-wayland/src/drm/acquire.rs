@@ -18,23 +18,33 @@ const EBUSY: i32 = 16;
 /// How long and how often to retry a transient acquisition failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RetryPolicy {
-    pub(super) interval: Duration,
+    /// The first wait between attempts. Each later wait doubles the one before it.
+    pub(super) first_interval: Duration,
+    /// Total time spent waiting. The last wait is trimmed so the sum never exceeds this.
     pub(super) budget: Duration,
 }
 
 impl RetryPolicy {
-    /// 100 ms steps for up to 5 s: 50 retries after the first attempt.
+    /// 20 ms first, then doubling, up to 5 s of waiting. Most handovers clear within a few tens of
+    /// milliseconds, so the first retry comes early; the doubling tail still covers a slow release.
     pub(super) const KWIN_LIKE: Self = Self {
-        interval: Duration::from_millis(100),
+        first_interval: Duration::from_millis(20),
         budget: Duration::from_secs(5),
     };
 
-    /// Retries allowed after the first attempt.
-    pub(super) fn max_retries(self) -> u32 {
-        if self.interval.is_zero() {
-            return 0;
+    /// The waits between attempts, in order. Empty when the first interval is zero, so the loop
+    /// never spins without sleeping.
+    pub(super) fn schedule(self) -> Vec<Duration> {
+        let mut waits = Vec::new();
+        let mut slept = Duration::ZERO;
+        let mut next = self.first_interval;
+        while slept < self.budget && !next.is_zero() {
+            let wait = next.min(self.budget - slept);
+            waits.push(wait);
+            slept += wait;
+            next = next.saturating_mul(2);
         }
-        u32::try_from(self.budget.as_millis() / self.interval.as_millis()).unwrap_or(u32::MAX)
+        waits
     }
 }
 
@@ -123,7 +133,7 @@ pub(super) fn retry<T, E>(
     is_transient: impl Fn(&E) -> bool,
     mut operation: impl FnMut() -> Result<T, E>,
 ) -> Attempts<T, E> {
-    let max_retries = policy.max_retries();
+    let waits = policy.schedule();
     let mut tries = 0;
     loop {
         tries += 1;
@@ -134,7 +144,9 @@ pub(super) fn retry<T, E>(
                     tries,
                 };
             }
-            Err(error) if is_transient(&error) && tries <= max_retries => sleep(policy.interval),
+            Err(error) if is_transient(&error) && (tries as usize) <= waits.len() => {
+                sleep(waits[tries as usize - 1]);
+            }
             Err(error) => {
                 return Attempts {
                     result: Err(error),
@@ -174,13 +186,27 @@ mod tests {
         (attempts, slept.get())
     }
 
-    /// G03: a transient EBUSY that clears is retried at the policy interval and then succeeds.
+    /// G03: a transient EBUSY that clears is retried on the schedule (20 ms, 40 ms, 80 ms) and then succeeds.
     #[test]
     fn transient_busy_is_retried_until_it_clears() {
         let (attempts, slept) = run(&[EBUSY, EBUSY, EACCES], RetryPolicy::KWIN_LIKE);
         assert_eq!(attempts.result.expect("opens"), 42);
         assert_eq!(attempts.tries, 4);
-        assert_eq!(slept, Duration::from_millis(300));
+        assert_eq!(slept, Duration::from_millis(140));
+    }
+
+    /// The KWIN_LIKE schedule doubles from 20 ms, is non-decreasing, and sums to exactly the 5 s budget.
+    #[test]
+    fn schedule_doubles_from_twenty_ms_within_the_budget() {
+        let waits = RetryPolicy::KWIN_LIKE.schedule();
+        assert_eq!(waits.len(), 8);
+        assert_eq!(waits[0], Duration::from_millis(20));
+        assert_eq!(waits[6], Duration::from_millis(1280));
+        assert_eq!(waits[7], Duration::from_millis(2460));
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        let total: Duration = waits.iter().sum();
+        assert!(total <= RetryPolicy::KWIN_LIKE.budget);
+        assert_eq!(total, Duration::from_secs(5));
     }
 
     /// G03: a permanent error (ENODEV, ENOENT, EINVAL) is reported at once, with no sleep.
@@ -200,7 +226,7 @@ mod tests {
         let (attempts, slept) = run(&[EBUSY; 1000], RetryPolicy::KWIN_LIKE);
         let error = attempts.result.expect_err("still busy");
         assert_eq!(errno_of(error.as_ref()), Some(EBUSY));
-        assert_eq!(attempts.tries, 51);
+        assert_eq!(attempts.tries, 9);
         assert_eq!(slept, Duration::from_secs(5));
     }
 
@@ -217,7 +243,7 @@ mod tests {
     #[test]
     fn zero_interval_never_loops() {
         let policy = RetryPolicy {
-            interval: Duration::ZERO,
+            first_interval: Duration::ZERO,
             budget: Duration::from_secs(5),
         };
         let (attempts, _) = run(&[EBUSY; 10], policy);

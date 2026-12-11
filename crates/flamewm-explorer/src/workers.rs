@@ -199,6 +199,8 @@ fn visible_fact_window()->std::ops::Range<usize> {
 /// A newer queued scan abandons the current one while reading, including hidden-only directories.
 pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wake:UnixStream) {
     let mut next:Option<WorkerJob>=None;
+    // Facts of the last complete listing this thread filled; a live refresh of the same folder reuses them.
+    let mut cache:Option<flamewm_explorer::refresh::FactCache>=None;
     loop {
         let mut job=match next.take() {
             Some(job)=>job,
@@ -234,15 +236,21 @@ pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, m
                 // row's facts before the listing is final. A name listing ships its rows now and fills the rest.
                 let eager=!stream||matches!(sort.column,Column::Size|Column::Modified);
                 if eager {
+                    // A live refresh copies the facts the cache can vouch for; only new names and the
+                    // rotating restat window are lstat'ed. The first listing of a folder has no cache.
+                    if let Some(known)=cache.as_ref().filter(|_|!stream) { known.carry_into(&path,&mut all); }
                     if !fill_entry_facts_cancellable(&mut all,||0..usize::MAX,|_|true,&mut newer_job) { continue; }
+                    cache=Some(flamewm_explorer::refresh::FactCache::after_listing(cache.as_ref(),&path,&all));
                     send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Ok(all),path});
                 } else {
                     send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Ok(all.clone()),path:path.clone()});
                     // Visible-first: the window the UI last projected fills before the rest of the folder.
-                    fill_entry_facts_cancellable(&mut all,visible_fact_window,|facts|{
+                    let filled=fill_entry_facts_cancellable(&mut all,visible_fact_window,|facts|{
                         send_wake(&mut wake,&result,WorkerResult::Facts{generation,path:path.clone(),entries:facts});
                         true
                     },&mut newer_job);
+                    // A finished fill is a complete, current listing: the next refresh can build on it.
+                    if filled { cache=Some(flamewm_explorer::refresh::FactCache::after_listing(cache.as_ref(),&path,&all)); }
                 }
             }
             Err(error)=>send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Err(error),path}),

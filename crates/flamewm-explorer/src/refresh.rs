@@ -3,8 +3,10 @@
 //! drained batch, so a burst (archive extraction, large copy) flushes its final event instead of
 //! firing once per `QUIET` mid-burst. A burst that never goes quiet (continuous `MODIFY` events)
 //! still repaints once per `MAX_WAIT` so the listing never freezes behind it.
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::Entry;
 use flamewm_desktop_core::watcher::{WatchEvent, WatchEventKind, reduce};
 use flamewm_integrations_linux::device_watch::stop_and_join;
 use inotify::{Inotify, WatchMask};
@@ -162,6 +165,99 @@ fn poll_timeout_ms(
         .chain(burst_start.map(|since| since + MAX_WAIT))
         .min()?;
     Some(next.saturating_duration_since(now).as_millis() as i64 + 1)
+}
+
+/// Listings up to this many rows are fully re-statted by every live refresh: the cost is small and a
+/// size or time change under an unchanged name shows at once.
+pub const FULL_RESTAT_ROWS: usize = 500;
+/// Above `FULL_RESTAT_ROWS`, a refresh re-stats this many rows past a rotating cursor. The cursor
+/// advances one window per refresh, so every row is re-statted within one lap (about
+/// `rows / ROTATING_RESTAT_ROWS + 1` refreshes): a stale fact is bounded, never kept for good.
+pub const ROTATING_RESTAT_ROWS: usize = 200;
+
+/// Sorted-listing indexes that a live refresh must lstat even when a cached fact exists.
+#[must_use]
+pub fn restat_window(total: usize, rotation: usize) -> Range<usize> {
+    if total <= FULL_RESTAT_ROWS {
+        return 0..total;
+    }
+    let start = rotation % total;
+    start..(start + ROTATING_RESTAT_ROWS).min(total)
+}
+
+/// Cursor for the next refresh. Small listings keep no cursor.
+#[must_use]
+pub fn next_rotation(total: usize, rotation: usize) -> usize {
+    if total <= FULL_RESTAT_ROWS {
+        0
+    } else {
+        (rotation + ROTATING_RESTAT_ROWS) % total
+    }
+}
+
+/// A cached row may supply facts only when the fresh readdir row has the same kind. Symlinks always
+/// re-stat: a link's target folder-ness can change while the link itself does not.
+#[must_use]
+pub fn reusable(fresh: &Entry, known: &Entry) -> bool {
+    !fresh.symlink && !known.symlink && !known.facts_pending && fresh.directory == known.directory
+}
+
+/// Facts of the last complete listing of one folder, kept by the scan worker. A live refresh lists
+/// names again (cheap readdir) and copies the cached size, time and lock state onto rows whose name
+/// and kind are unchanged. Only new names and the rotating window are lstat'ed. The watcher event
+/// carries no names to the UI, so the window is what bounds staleness of an unchanged name.
+#[derive(Debug, Default)]
+pub struct FactCache {
+    path: PathBuf,
+    rows: HashMap<PathBuf, Entry>,
+    rotation: usize,
+}
+
+impl FactCache {
+    /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. Rows inside
+    /// the restat window keep their pending state. Returns how many rows were carried.
+    pub fn carry_into(&self, dir: &Path, listing: &mut [Entry]) -> usize {
+        if self.path != dir {
+            return 0;
+        }
+        let window = restat_window(listing.len(), self.rotation);
+        let mut carried = 0;
+        for (index, row) in listing.iter_mut().enumerate() {
+            if window.contains(&index) {
+                continue;
+            }
+            let Some(known) = self.rows.get(&row.path) else {
+                continue;
+            };
+            if !reusable(row, known) {
+                continue;
+            }
+            row.size = known.size;
+            row.modified = known.modified;
+            row.locked = known.locked;
+            row.facts_pending = false;
+            carried += 1;
+        }
+        carried
+    }
+
+    /// Caches a fully filled `listing` of `dir`. The rotation of `previous` advances when it is the
+    /// same folder; any other folder starts again at the top.
+    #[must_use]
+    pub fn after_listing(previous: Option<&Self>, dir: &Path, listing: &[Entry]) -> Self {
+        let rotation = match previous {
+            Some(known) if known.path == dir => next_rotation(listing.len(), known.rotation),
+            _ => 0,
+        };
+        Self {
+            path: dir.to_path_buf(),
+            rows: listing
+                .iter()
+                .map(|row| (row.path.clone(), row.clone()))
+                .collect(),
+            rotation,
+        }
+    }
 }
 
 /// Owns the watch thread. The thread blocks in `poll` on the inotify fd and a stop pipe, so an idle
@@ -535,5 +631,135 @@ mod tests {
             plan_refresh(&pending),
             RefreshPlan::Touched(vec![PathBuf::from("unrelated.txt"), from, to,])
         );
+    }
+}
+
+#[cfg(test)]
+mod fact_cache_tests {
+    use super::*;
+
+    /// A readdir-only row: facts pending, as the lister returns it.
+    fn pending(name: &str, directory: bool) -> Entry {
+        Entry::new(PathBuf::from("/d").join(name), name.into(), directory, false, 0, None)
+    }
+
+    /// A row whose facts were filled by a stat.
+    fn filled(name: &str, size: u64) -> Entry {
+        let mut entry = pending(name, false);
+        entry.size = size;
+        entry.facts_pending = false;
+        entry
+    }
+
+    fn folder(count: usize) -> Vec<Entry> {
+        (0..count).map(|i| filled(&format!("f{i}"), i as u64)).collect()
+    }
+
+    fn readdir(count: usize) -> Vec<Entry> {
+        (0..count).map(|i| pending(&format!("f{i}"), false)).collect()
+    }
+
+    #[test]
+    fn small_listings_restat_every_row() {
+        assert_eq!(restat_window(FULL_RESTAT_ROWS, 0), 0..FULL_RESTAT_ROWS);
+        assert_eq!(restat_window(3, 2), 0..3);
+        assert_eq!(next_rotation(FULL_RESTAT_ROWS, 300), 0);
+    }
+
+    #[test]
+    fn large_listings_restat_a_rotating_slice() {
+        assert_eq!(restat_window(10_000, 0), 0..200);
+        assert_eq!(restat_window(10_000, 200), 200..400);
+        assert_eq!(restat_window(10_000, 9_900), 9_900..10_000);
+        assert_eq!(next_rotation(10_000, 9_900), 100);
+        assert_eq!(restat_window(10_000, 10_100), 100..300);
+    }
+
+    #[test]
+    fn every_row_is_restatted_within_one_lap() {
+        let total = 1_037;
+        let mut rotation = 0;
+        let mut seen = vec![false; total];
+        for _ in 0..(total / ROTATING_RESTAT_ROWS + 2) {
+            for index in restat_window(total, rotation) {
+                seen[index] = true;
+            }
+            rotation = next_rotation(total, rotation);
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn reuse_needs_the_same_kind_and_a_filled_known_row() {
+        assert!(reusable(&pending("a", false), &filled("a", 1)));
+        // The name is now a folder: the cached file facts do not apply.
+        assert!(!reusable(&pending("a", true), &filled("a", 1)));
+        let mut link = filled("l", 1);
+        link.symlink = true;
+        assert!(!reusable(&pending("l", false), &link));
+        let mut fresh_link = pending("l", false);
+        fresh_link.symlink = true;
+        assert!(!reusable(&fresh_link, &filled("l", 1)));
+    }
+
+    #[test]
+    fn small_listings_and_other_folders_carry_nothing() {
+        let cache = FactCache::after_listing(None, Path::new("/d"), &folder(3));
+        let mut fresh = readdir(3);
+        assert_eq!(cache.carry_into(Path::new("/d"), &mut fresh), 0);
+        assert!(fresh.iter().all(|row| row.facts_pending));
+        let mut big = readdir(600);
+        assert_eq!(cache.carry_into(Path::new("/other"), &mut big), 0);
+    }
+
+    #[test]
+    fn large_refresh_carries_everything_outside_the_window() {
+        let dir = Path::new("/d");
+        let cache = FactCache::after_listing(None, dir, &folder(600));
+        let mut fresh = readdir(600);
+        assert_eq!(cache.carry_into(dir, &mut fresh), 400);
+        assert!(fresh[0].facts_pending);
+        assert!(fresh[199].facts_pending);
+        assert!(!fresh[200].facts_pending);
+        assert_eq!(fresh[300].size, 300);
+    }
+
+    #[test]
+    fn a_changed_size_is_picked_up_when_its_row_enters_the_window() {
+        let dir = Path::new("/d");
+        let mut cache = FactCache::after_listing(None, dir, &folder(600));
+        for refresh in 0..3 {
+            let mut fresh = readdir(600);
+            cache.carry_into(dir, &mut fresh);
+            // The disk now holds 42 bytes for f450. A pending row is what the fill would stat.
+            for row in fresh.iter_mut().filter(|row| row.facts_pending) {
+                row.size = if row.name == "f450" { 42 } else { 1 };
+                row.facts_pending = false;
+            }
+            let seen = fresh[450].size;
+            if refresh < 2 {
+                assert_eq!(seen, 450);
+            } else {
+                assert_eq!(seen, 42);
+            }
+            cache = FactCache::after_listing(Some(&cache), dir, &fresh);
+        }
+    }
+
+    #[test]
+    fn a_renamed_or_deleted_name_is_never_carried() {
+        let dir = Path::new("/d");
+        let cache = FactCache::after_listing(None, dir, &folder(600));
+        // f5 was renamed to g5 and f6 deleted. The renamed row is new (pending) and sits inside the
+        // window; the 599 rows left minus the 200-row window are carried by name.
+        let mut fresh = readdir(600);
+        fresh[5].name = "g5".into();
+        fresh[5].path = PathBuf::from("/d/g5");
+        fresh.remove(6);
+        let carried = cache.carry_into(dir, &mut fresh);
+        assert_eq!(carried, 399);
+        assert!(fresh[5].facts_pending);
+        assert!(fresh.iter().all(|row| row.name != "f6"));
+        assert!(!fresh[300].facts_pending);
     }
 }

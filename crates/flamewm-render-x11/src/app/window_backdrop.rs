@@ -55,6 +55,28 @@ pub(crate) struct WindowBackdropState {
     pub(crate) generation: u64,
     /// Live backdrop of the windows behind; `None` until tried, `Some(None)` when unavailable.
     live: Option<Option<LiveScene>>,
+    /// When the last non-live recapture ran; a moving window recaptures at most every
+    /// [`MOVE_BACKDROP_INTERVAL`].
+    last_capture: Option<std::time::Instant>,
+    /// Spare word buffer: the displaced snapshot's allocation, reused by the next full crop.
+    scratch: Vec<u32>,
+}
+
+/// Non-live recaptures run at most this often while the window moves (the live path keeps
+/// [`LIVE_INTERVAL`]). Motion that stops leaves a pending deadline, which recaptures the final
+/// position.
+const MOVE_BACKDROP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// A strip a moved crop exposed: its `(x, y, width, height)` in window pixels and its words.
+pub(crate) type MovedStrip = ((u32, u32, u32, u32), Vec<u32>);
+
+/// When the next recapture at `interval` after `last` is due, if it is still ahead of `now`.
+pub(crate) fn cadence_due(
+    last: Option<std::time::Instant>,
+    interval: std::time::Duration,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    last.map(|at| at + interval).filter(|due| *due > now)
 }
 
 /// Cropped ARGB snapshot as uploaded, with the root position of its top-left pixel.
@@ -129,8 +151,75 @@ pub(crate) fn shift_patches(
     Some(patches)
 }
 
+/// Moves the overlap of a `size` snapshot in place by `delta` (new root minus old root): the new
+/// pixel at `(x, y)` becomes the old pixel at `(x - dx, y - dy)`. Pixels without an old source
+/// keep their values; the caller pastes the exposed strips over them (see [`shift_patches`]).
+pub(crate) fn shift_words_in_place(words: &mut [u32], size: (u32, u32), delta: (i64, i64)) {
+    let (w, h) = (i64::from(size.0), i64::from(size.1));
+    let (dx, dy) = delta;
+    if words.len() != size.0 as usize * size.1 as usize || dx.abs() >= w || dy.abs() >= h {
+        return;
+    }
+    let stride = size.0 as usize;
+    // Destination columns and rows that have an old source inside the snapshot.
+    let (x0, x1) = (dx.max(0), (w + dx).min(w));
+    let (y0, y1) = (dy.max(0), (h + dy).min(h));
+    let mut copy_row = |y: i64| {
+        let dst = y as usize * stride + x0 as usize;
+        let src = (y - dy) as usize * stride + (x0 - dx) as usize;
+        words.copy_within(src..src + (x1 - x0) as usize, dst);
+    };
+    // A row reads its source from a row behind the move, so walk away from that side: no source
+    // row is overwritten before it is read.
+    if dy > 0 {
+        (y0..y1).rev().for_each(&mut copy_row);
+    } else {
+        (y0..y1).for_each(&mut copy_row);
+    }
+}
+
+/// Writes `pixels`, a block of `rect` = `(x, y, width, height)`, into a `stride`-wide snapshot.
+pub(crate) fn paste_words(
+    dst: &mut [u32],
+    stride: u32,
+    rect: (u32, u32, u32, u32),
+    pixels: &[u32],
+) {
+    let (x, y, w, h) = rect;
+    let (stride, w) = (stride as usize, w as usize);
+    for (row, words) in pixels.chunks_exact(w).take(h as usize).enumerate() {
+        let start = (y as usize + row) * stride + x as usize;
+        dst[start..start + w].copy_from_slice(words);
+    }
+}
+
+/// The strips a retained snapshot must be patched with to show the canvas crop at `new_root`,
+/// cropped straight from `canvas`. `None` when the snapshot cannot be shifted (other size, a
+/// jump of a whole window, or no move): the caller then crops the whole window.
+pub(crate) fn moved_strips(
+    canvas: &BlurredCanvas,
+    old: &CapturedSnapshot,
+    new_root: (i32, i32),
+    size: (u32, u32),
+) -> Option<Vec<MovedStrip>> {
+    if (old.width, old.height) != size || old.words.len() != size.0 as usize * size.1 as usize {
+        return None;
+    }
+    let patches = shift_patches(old.root, new_root, size)?;
+    Some(
+        patches
+            .into_iter()
+            .map(|rect| {
+                let (x, y, w, h) = rect;
+                let origin = (new_root.0 + x as i32, new_root.1 + y as i32);
+                (rect, canvas.crop(origin, (w, h)))
+            })
+            .collect(),
+    )
+}
+
 /// Copies one `(x, y, width, height)` sub-rect of `width`-wide words.
-#[must_use]
+#[cfg(test)]
 pub(crate) fn crop_words(src: &[u32], src_width: u32, rect: (u32, u32, u32, u32)) -> Vec<u32> {
     let (x, y, w, h) = rect;
     let mut out = Vec::with_capacity(w as usize * h as usize);
@@ -185,6 +274,21 @@ impl WindowBackdropState {
             mirror: None,
             generation: 0,
             live: None,
+            last_capture: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// When the next recapture may run, if it is not due yet: a live refresh paces by
+    /// [`LIVE_INTERVAL`], a non-live recapture by [`MOVE_BACKDROP_INTERVAL`].
+    pub(crate) fn recapture_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let live_at = self
+            .live
+            .as_ref()
+            .and_then(|live| live.as_ref()?.last_refresh);
+        match live_at {
+            Some(at) => cadence_due(Some(at), LIVE_INTERVAL, now),
+            None => cadence_due(self.last_capture, MOVE_BACKDROP_INTERVAL, now),
         }
     }
 }
@@ -269,20 +373,20 @@ impl X11App {
             self.backdrop_deadline = deferred_recapture_deadline(self.backdrop_deadline, now);
             return;
         }
-        let last_live = self
+        let now = std::time::Instant::now();
+        if let Some(due) = self
             .window_backdrop
             .as_ref()
-            .and_then(|state| state.live.as_ref()?.as_ref()?.last_refresh);
-        if let Some(due) = last_live
-            .map(|at| at + LIVE_INTERVAL)
-            .filter(|due| *due > std::time::Instant::now())
+            .and_then(|state| state.recapture_due(now))
         {
-            // A live refresh ran moments ago: keep the current backdrop and wake when it is due.
+            // A recapture ran moments ago: keep the current backdrop and wake when it is due. The
+            // wake-up is the trailing recapture that lands the final position once motion stops.
             self.backdrop_deadline = Some(self.backdrop_deadline.map_or(due, |at| at.min(due)));
             return;
         }
         if let Some(state) = self.window_backdrop.as_mut() {
             state.stale = false;
+            state.last_capture = Some(now);
         }
         if let Err(error) = unsafe { self.capture_window_backdrop() } {
             eprintln!("FLAMEWM_WINDOW_BACKDROP degraded reason={error}");
@@ -360,37 +464,44 @@ impl X11App {
                 }
                 let (_, canvas) = state.canvas.as_ref().ok_or("window backdrop: no canvas")?;
                 let _crop_span = flamewm_profiler::start("render.backdrop.crop");
-                // A moved window shows the same canvas shifted: reuse the overlap of the last crop.
-                let words = match state.captured.as_ref().filter(|old| {
-                    old.canvas_epoch == Some(epoch) && (old.width, old.height) == (width, height)
-                }) {
-                    Some(old) => canvas.recrop(&old.words, old.root, (rx, ry), (width, height)),
-                    None => canvas.crop((rx, ry), (width, height)),
-                };
+                // A moved window shows the same canvas shifted: crop only the exposed strips and
+                // shift the retained words in place.
+                let moved = state
+                    .captured
+                    .as_ref()
+                    .filter(|old| {
+                        pixmap_fits
+                            && old.canvas_epoch == Some(epoch)
+                            && (old.width, old.height) == (width, height)
+                    })
+                    .and_then(|old| moved_strips(canvas, old, (rx, ry), (width, height)));
+                if let Some(strips) = moved {
+                    // SAFETY: forwarded from this function's own contract.
+                    return unsafe { self.patch_moved_window_backdrop(&strips, (rx, ry), epoch) };
+                }
+                // Full crop into the scratch buffer, which keeps the last snapshot's allocation.
+                let mut words = std::mem::take(&mut state.scratch);
+                canvas.crop_into((rx, ry), (width, height), &mut words);
                 (words, Some(epoch))
             }
         };
         if words.len() != width as usize * height as usize {
             return Err("window backdrop: snapshot size mismatch".to_string());
         }
-        // Identical pixels at the same root and size: the uploaded snapshot already holds them.
-        let unchanged = self
-            .window_backdrop_pixmap
-            .as_ref()
-            .is_some_and(|old| (old.width, old.height) == (width, height))
+        // Identical pixels at the same root and size: the uploaded snapshot already holds them. A
+        // canvas crop is keyed by (root, epoch, size), which the early return above has already
+        // compared, so only a live composition needs the pixel compare.
+        let unchanged = canvas_epoch.is_none()
+            && self
+                .window_backdrop_pixmap
+                .as_ref()
+                .is_some_and(|old| (old.width, old.height) == (width, height))
             && self
                 .window_backdrop
                 .as_ref()
                 .and_then(|state| state.captured.as_ref())
                 .is_some_and(|old| snapshot_unchanged(old, &words, (width, height), (rx, ry)));
         if unchanged {
-            return Ok(());
-        }
-        // A moved window re-crops the same canvas: upload only the strips the shift exposed
-        // instead of the whole snapshot, since the retained pixmap already holds the overlap.
-        if let Some(epoch) = canvas_epoch
-            && unsafe { self.patch_moved_window_backdrop(&words, (rx, ry), epoch)? }
-        {
             return Ok(());
         }
         self.drop_mirror_fill();
@@ -408,20 +519,23 @@ impl X11App {
         drop(upload_span);
         if let Some(state) = self.window_backdrop.as_mut() {
             let changed = state.captured.as_ref().is_none_or(|old| {
-                old.words != words
+                old.canvas_epoch != canvas_epoch
                     || (old.width, old.height) != (width, height)
                     || old.root != (rx, ry)
+                    || (canvas_epoch.is_none() && old.words != words)
             });
             if changed {
                 state.generation += 1;
             }
-            state.captured = Some(CapturedSnapshot {
+            let previous = state.captured.replace(CapturedSnapshot {
                 words,
                 width,
                 height,
                 root: (rx, ry),
                 canvas_epoch,
             });
+            // The displaced snapshot's allocation serves as the next full crop's scratch buffer.
+            state.scratch = previous.map(|old| old.words).unwrap_or_default();
         }
         if let Some(pixmap) = upload?
             && let Some(old) =
@@ -438,55 +552,35 @@ impl X11App {
         Ok(())
     }
 
-    /// A same-size crop that moved on the canvas: uploads only the strips the shift exposed and
-    /// keeps the retained pixmap for the overlap, so a drag repaints no full-window snapshot.
+    /// A same-size crop that moved on the canvas: uploads only the `strips` the shift exposed and
+    /// shifts the retained snapshot in place, so a drag neither crops nor uploads the whole window.
     ///
-    /// Returns whether the retained snapshot was patched; `false` sends the caller through the
-    /// full upload (a shrink, a jump of a whole window, or no matching retained pixmap).
+    /// `strips` come from [`moved_strips`] for the retained snapshot, which the caller checked
+    /// holds the canvas crop of the same size and epoch.
     ///
     /// # Safety
     ///
     /// Must run on the app's display thread, before the scene is cleared for a paint.
     pub(crate) unsafe fn patch_moved_window_backdrop(
         &mut self,
-        words: &[u32],
+        strips: &[MovedStrip],
         root: (i32, i32),
         epoch: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let (width, height) = (self.width, self.height);
-        if words.len() != width as usize * height as usize {
-            return Ok(false);
-        }
-        let Some(pixmap) = self
+        let pixmap = self
             .window_backdrop_pixmap
             .as_ref()
             .filter(|backdrop| (backdrop.width, backdrop.height) == (width, height))
             .map(|backdrop| backdrop.pixmap)
-        else {
-            return Ok(false);
-        };
-        let Some(old_root) = self
-            .window_backdrop
-            .as_ref()
-            .and_then(|state| state.captured.as_ref())
-            .filter(|old| {
-                old.canvas_epoch == Some(epoch) && (old.width, old.height) == (width, height)
-            })
-            .map(|old| old.root)
-        else {
-            return Ok(false);
-        };
-        let Some(patches) = shift_patches(old_root, root, (width, height)) else {
-            return Ok(false);
-        };
+            .ok_or("window backdrop: no snapshot pixmap")?;
         let visual = self.backdrop_argb_visual()?;
-        for (x, y, w, h) in &patches {
-            let strip = crop_words(words, width, (*x, *y, *w, *h));
+        for ((x, y, w, h), pixels) in strips {
             unsafe {
                 self.upload_argb32_words_at(
                     pixmap,
                     visual,
-                    &strip,
+                    pixels,
                     *w,
                     *h,
                     (*x as i32, *y as i32),
@@ -498,15 +592,20 @@ impl X11App {
             // The pixels at a moved root position differ, so the backbuffer no longer holds this
             // backdrop.
             state.generation += 1;
-            state.captured = Some(CapturedSnapshot {
-                words: words.to_vec(),
-                width,
-                height,
-                root,
-                canvas_epoch: Some(epoch),
-            });
+            if let Some(captured) = state.captured.as_mut() {
+                let delta = (
+                    i64::from(root.0) - i64::from(captured.root.0),
+                    i64::from(root.1) - i64::from(captured.root.1),
+                );
+                shift_words_in_place(&mut captured.words, (width, height), delta);
+                for ((x, y, w, h), pixels) in strips {
+                    paste_words(&mut captured.words, width, (*x, *y, *w, *h), pixels);
+                }
+                captured.root = root;
+                captured.canvas_epoch = Some(epoch);
+            }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// What lies behind the window at root `rect`, composed live from the desktop and the frames
@@ -552,12 +651,7 @@ impl X11App {
             // Game mode: no deadline and no repaint; the stale flag holds until exit.
             return;
         }
-        let due = state
-            .live
-            .as_ref()
-            .and_then(|live| live.as_ref()?.last_refresh)
-            .map(|at| at + LIVE_INTERVAL)
-            .filter(|due| *due > std::time::Instant::now());
+        let due = state.recapture_due(std::time::Instant::now());
         match due {
             Some(due) => {
                 self.backdrop_deadline = Some(self.backdrop_deadline.map_or(due, |at| at.min(due)));
@@ -700,6 +794,66 @@ mod tests {
         assert_eq!(crop_words(&new, 3, (2, 1, 1, 1)), [new[5]]);
     }
 
+    /// Unblurred canvas whose every pixel is distinct, so any misplaced word shows.
+    fn ramp_canvas(width: u32, height: u32) -> BlurredCanvas {
+        let pixels = (0..width * height)
+            .flat_map(|value| {
+                let v = value as u8;
+                [v, v, v, 0xff]
+            })
+            .collect();
+        BlurredCanvas::new(width, height, pixels, 0, 0)
+    }
+
+    #[test]
+    fn a_moved_snapshot_patched_in_place_equals_a_fresh_crop() {
+        let canvas = ramp_canvas(9, 7);
+        let size = (4, 3);
+        let moves = [
+            ((0, 0), (1, 0)),
+            ((0, 0), (0, 2)),
+            ((2, 1), (0, 0)),
+            ((3, 3), (1, 5)),
+            ((1, 1), (-2, 0)),
+            ((0, 0), (-1, -1)),
+            ((2, 2), (5, 4)),
+        ];
+        for (old, new) in moves {
+            let mut words = canvas.crop(old, size);
+            let retained = CapturedSnapshot {
+                words: words.clone(),
+                width: size.0,
+                height: size.1,
+                root: old,
+                canvas_epoch: Some(1),
+            };
+            let strips = moved_strips(&canvas, &retained, new, size).expect("an overlap");
+            let delta = (
+                i64::from(new.0) - i64::from(old.0),
+                i64::from(new.1) - i64::from(old.1),
+            );
+            shift_words_in_place(&mut words, size, delta);
+            for (rect, pixels) in &strips {
+                paste_words(&mut words, size.0, *rect, pixels);
+            }
+            assert_eq!(words, canvas.crop(new, size), "move {old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_whole_window_jump_has_no_strip_patch() {
+        let canvas = ramp_canvas(9, 7);
+        let retained = CapturedSnapshot {
+            words: canvas.crop((0, 0), (4, 3)),
+            width: 4,
+            height: 3,
+            root: (0, 0),
+            canvas_epoch: Some(1),
+        };
+        assert!(moved_strips(&canvas, &retained, (4, 0), (4, 3)).is_none());
+        assert!(moved_strips(&canvas, &retained, (0, 0), (4, 3)).is_none());
+    }
+
     #[test]
     fn mirror_capacity_covers_the_window_it_was_chosen_for() {
         for size in [(1, 1), (80, 40), (900, 700), (3840, 2160)] {
@@ -736,6 +890,24 @@ mod deferred_recapture_tests {
         );
         let later = now + Duration::from_millis(40);
         assert_eq!(deferred_recapture_deadline(Some(later), now), Some(now));
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_recapture_waits_out_its_interval_and_no_longer() {
+        let now = Instant::now();
+        assert_eq!(cadence_due(None, MOVE_BACKDROP_INTERVAL, now), None);
+        let elapsed = now - MOVE_BACKDROP_INTERVAL;
+        assert_eq!(cadence_due(Some(elapsed), MOVE_BACKDROP_INTERVAL, now), None);
+        assert_eq!(
+            cadence_due(Some(now), MOVE_BACKDROP_INTERVAL, now),
+            Some(now + Duration::from_millis(16))
+        );
     }
 }
 
