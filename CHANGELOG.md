@@ -25,6 +25,8 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 
 ## 0.2.35-unreleased — post-tag corrections
 
+- Cursor: local smithay patch `DrmCompositor::move_cursor_plane` (opt-in via `FLAMEWM_CURSOR_PLANE_MOVE=1`, default off) writes only the cursor plane position for a hardware `PlaneMove`, skipping the scene repaint. Wired in `drm/mod.rs` cursor-only plan site; `Ok(false)`/`Err` fall back to the render path. UNBUILT, not runtime-verified. Risks: cursor damage clips are not re-sent, element states re-diff on the next render, and the commit uses ALLOW_MODESET.
+
 - Correction to 0.2.34: the polkit cancel-after-submit reap was UI-path only until `3dc4bef13`; the bus-dismiss path now reaps too (unit tests only).
 - Commits after the `v0.2.34` tag (`50f46ee21`) and absent from its deb: `ecb6a661f` (manifest/changelog repair), `3dc4bef13` (DRM stall token, `ActivateSession` re-arm, retry flag, `dispatch_scene` label, mutation worker reconnect), `19e3b635f` (matched-latency validity gates). The stall-token and dispatch-label lines of 0.2.34 describe this post-tag work.
 - Lock: single-holder enforced through a smithay patch (`70a66e43b`).
