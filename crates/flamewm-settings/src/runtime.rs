@@ -93,11 +93,15 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
                 application.report_error(document, message);
             }
             // Actions and keys see authoritative state, as they always did. The uncover event
-            // flushes while still obscured, so the settle below projects fresh data.
-            if let Err(message) =
-                application.flush_deferred_scopes(&mut *event_deferred.borrow_mut(), document)
-            {
-                application.report_error(document, message);
+            // flushes while still obscured, so the settle below projects fresh data. A hidden
+            // window defers every other event's flush to that one catch-up read.
+            let uncover = matches!(event, UiControllerEvent::Visibility { obscured: false });
+            if uncover || !application.is_obscured() {
+                if let Err(message) =
+                    application.flush_deferred_scopes(&mut *event_deferred.borrow_mut(), document)
+                {
+                    application.report_error(document, message);
+                }
             }
             let result = match event {
                 UiControllerEvent::Action(action) => application.handle_action(action, document),
