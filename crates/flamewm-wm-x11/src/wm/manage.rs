@@ -286,9 +286,34 @@ impl<C: Connection> Wm<'_, C> {
         let (icon, icon_fallback) = self.read_native_frame_icon(window);
         let transient_for = self.read_transient_for(window)?;
         // Focus-on-map hints: `_NET_WM_USER_TIME` veto and the startup-notification launch time.
-        let user_time = self.read_first_cardinal(window, self.atoms.net_wm_user_time);
-        let startup_time = self
-            .read_startup_id(window)
+        // Both reads are sent before either reply is awaited. Each keeps the semantics of its
+        // helper (`read_first_cardinal`, `read_startup_id`): a failed request reads as absent, and
+        // a startup id must be format 8 and UTF-8.
+        let user_time_cookie = self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_wm_user_time,
+            AtomEnum::ANY,
+            0,
+            1,
+        );
+        let startup_id_cookie = self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_startup_id,
+            AtomEnum::ANY,
+            0,
+            256,
+        );
+        let user_time = user_time_cookie
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
+        let startup_time = startup_id_cookie
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| reply.format == 8)
+            .and_then(|reply| String::from_utf8(reply.value).ok())
             .and_then(|id| focus_guard::startup_id_time(&id));
         // A transient normal window centres over its parent instead of the pointer/cascade policy.
         let centre_over = transient_for

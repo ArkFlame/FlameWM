@@ -5,6 +5,8 @@
 //! contents, so `NameWindowPixmap` + `GetImage` returns what the client drew even when another
 //! window covers it. Root readback is the fallback and returns cover pixels for occluded windows.
 
+use std::cell::RefCell;
+
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::render::{
@@ -56,8 +58,19 @@ fn locked_value(value: u32) -> bool {
     value == 1
 }
 
+/// RENDER picture formats of one X connection. They do not change while the connection lives,
+/// so the owner keeps one `RenderCache` per connection and the query is paid once, not per turn.
+/// Only the owner of the connection may share it: a cache must never serve another server.
+#[derive(Default)]
+pub(crate) struct RenderCache {
+    /// `None` until the first successful query (RENDER 0.11 negotiated and formats listed).
+    formats: RefCell<Option<Vec<Pictforminfo>>>,
+}
+
 pub(crate) struct X11ThumbSource<'a, C: Connection> {
     pub(crate) conn: &'a C,
+    /// Per-connection RENDER facts, borrowed from the owner that outlives each capture turn.
+    pub(crate) render: &'a RenderCache,
     /// Pre-interned by `Atoms`; no InternAtom round trip per lock observation.
     pub(crate) lock_atom: Atom,
     /// DISPLAY-selected screen's root, where the supervisor publishes the lock property.
@@ -93,17 +106,36 @@ impl<C: Connection> ThumbSource for X11ThumbSource<'_, C> {
     }
 
     fn capture(&mut self, window: u32) -> Option<Capture> {
-        let geom = self.conn.get_geometry(window).ok()?.reply().ok()?;
+        let frame = (self.redirected_frame)(window);
+        // Both geometry requests leave before either reply is read. The frame's depth is what the
+        // RENDER path needs, so it costs no extra round trip.
+        let geom_cookie = self.conn.get_geometry(window).ok()?;
+        let frame_cookie = frame.and_then(|frame| self.conn.get_geometry(frame).ok());
+        let geom = geom_cookie.reply().ok()?;
         if geom.width == 0 || geom.height == 0 {
             return None;
         }
-        match (self.redirected_frame)(window) {
+        match frame {
             // The client's geometry is relative to its frame, so the frame's pixmap is cropped to it.
-            Some(frame) => self
-                .capture_redirected_scaled(frame, geom.x, geom.y, geom.width, geom.height)
-                .or_else(|| {
-                    self.capture_redirected(frame, geom.x, geom.y, geom.width, geom.height)
-                }),
+            Some(frame) => {
+                let depth = frame_cookie
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|frame_geom| frame_geom.depth);
+                depth
+                    .and_then(|depth| {
+                        self.capture_redirected_scaled(
+                            frame,
+                            depth,
+                            geom.x,
+                            geom.y,
+                            geom.width,
+                            geom.height,
+                        )
+                    })
+                    .or_else(|| {
+                        self.capture_redirected(frame, geom.x, geom.y, geom.width, geom.height)
+                    })
+            }
             None => self.capture_drawable(window, 0, 0, geom.width, geom.height),
         }
     }
@@ -114,15 +146,20 @@ impl<C: Connection> X11ThumbSource<'_, C> {
     /// so only the thumbnail crosses the wire. Returns the thumbnail-sized capture, which
     /// `capture_to_thumb` keeps as is. `None` on any failure, and the caller falls back to
     /// `capture_redirected`. Every scratch object is freed on every exit.
-    fn capture_redirected_scaled(&self, frame: u32, x: i16, y: i16, w: u16, h: u16) -> Option<Capture> {
+    fn capture_redirected_scaled(
+        &self,
+        frame: u32,
+        depth: u8,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+    ) -> Option<Capture> {
         let (dw, dh) = thumb_size(u32::from(w), u32::from(h))?;
         let (dw, dh) = (u16::try_from(dw).ok()?, u16::try_from(dh).ok()?);
         let matrix = scale_matrix(x, y, w, h, dw, dh)?;
+        let format = self.render_format(depth)?;
         let conn = self.conn;
-        conn.render_query_version(0, 11).ok()?.reply().ok()?;
-        let formats = conn.render_query_pict_formats().ok()?.reply().ok()?;
-        let depth = conn.get_geometry(frame).ok()?.reply().ok()?.depth;
-        let format = direct_format(&formats.formats, depth)?;
         let mut scratch = Vec::with_capacity(4);
         let capture = self.scaled_into(frame, format, depth, matrix, (dw, dh), &mut scratch);
         for object in scratch.into_iter().rev() {
@@ -135,8 +172,29 @@ impl<C: Connection> X11ThumbSource<'_, C> {
         capture
     }
 
+    /// Direct picture format for `depth`. The first call on a connection sends the RENDER version
+    /// query and the format list together and reads both replies; later calls read the cache and
+    /// send nothing.
+    fn render_format(&self, depth: u8) -> Option<Pictformat> {
+        if self.render.formats.borrow().is_none() {
+            let version = self.conn.render_query_version(0, 11).ok()?;
+            let formats = self.conn.render_query_pict_formats().ok()?;
+            version.reply().ok()?;
+            let formats = formats.reply().ok()?;
+            *self.render.formats.borrow_mut() = Some(formats.formats);
+        }
+        let cache = self.render.formats.borrow();
+        direct_format(cache.as_ref()?, depth)
+    }
+
     /// Body of `capture_redirected_scaled`: every object it creates is recorded in `scratch`
     /// before its request goes out, so the caller can free it whatever happens here.
+    ///
+    /// Every request is sent before the first reply is read, and the only blocking wait is the
+    /// `GetImage` reply. X executes requests in order, so that reply proves the earlier requests
+    /// ran. Their errors are then read from the stream that reply completed, so each `check` is
+    /// local. A failure anywhere (for example a window unmapped between the geometry read and this
+    /// batch) fails the capture and the caller falls back to `capture_redirected`.
     fn scaled_into(
         &self,
         frame: u32,
@@ -149,27 +207,21 @@ impl<C: Connection> X11ThumbSource<'_, C> {
         let conn = self.conn;
         let named = conn.generate_id().ok()?;
         scratch.push(Scratch::Pixmap(named));
-        conn.composite_name_window_pixmap(frame, named)
-            .ok()?
-            .check()
-            .ok()?;
+        let name = conn.composite_name_window_pixmap(frame, named).ok()?;
         let src = conn.generate_id().ok()?;
         scratch.push(Scratch::Picture(src));
-        conn.render_create_picture(src, named, format, &CreatePictureAux::new())
-            .ok()?
-            .check()
+        let create_src = conn
+            .render_create_picture(src, named, format, &CreatePictureAux::new())
             .ok()?;
         let dst_pixmap = conn.generate_id().ok()?;
         scratch.push(Scratch::Pixmap(dst_pixmap));
-        conn.create_pixmap(depth, dst_pixmap, self.root, dw, dh)
-            .ok()?
-            .check()
+        let create_dst_pixmap = conn
+            .create_pixmap(depth, dst_pixmap, self.root, dw, dh)
             .ok()?;
         let dst = conn.generate_id().ok()?;
         scratch.push(Scratch::Picture(dst));
-        conn.render_create_picture(dst, dst_pixmap, format, &CreatePictureAux::new())
-            .ok()?
-            .check()
+        let create_dst = conn
+            .render_create_picture(dst, dst_pixmap, format, &CreatePictureAux::new())
             .ok()?;
         // Destination pixel (dx, dy) samples the source at matrix * (dx, dy, 1); the source
         // offset is folded into the transform, so the composite starts at zero.
@@ -184,23 +236,29 @@ impl<C: Connection> X11ThumbSource<'_, C> {
             matrix32: 0,
             matrix33: 1 << 16,
         };
-        conn.render_set_picture_transform(src, transform)
-            .ok()?
-            .check()
+        let set_transform = conn.render_set_picture_transform(src, transform).ok()?;
+        let set_filter = conn.render_set_picture_filter(src, b"good", &[]).ok()?;
+        let composite = conn
+            .render_composite(PictOp::SRC, src, x11rb::NONE, dst, 0, 0, 0, 0, 0, 0, dw, dh)
             .ok()?;
-        conn.render_set_picture_filter(src, b"good", &[])
-            .ok()?
-            .check()
-            .ok()?;
-        conn.render_composite(PictOp::SRC, src, x11rb::NONE, dst, 0, 0, 0, 0, 0, 0, dw, dh)
-            .ok()?
-            .check()
-            .ok()?;
-        let image = conn
+        let get = conn
             .get_image(ImageFormat::Z_PIXMAP, dst_pixmap, 0, 0, dw, dh, !0)
-            .ok()?
-            .reply()
             .ok()?;
+        let image = get.reply().ok()?;
+        // Attribution: each request's error is read back now, after the reply. A failed name or
+        // picture makes the composite fail, and the `GetImage` of a never-drawn destination must not
+        // be returned as a thumbnail.
+        for request in [
+            name,
+            create_src,
+            create_dst_pixmap,
+            create_dst,
+            set_transform,
+            set_filter,
+            composite,
+        ] {
+            request.check().ok()?;
+        }
         capture_from_image(image, dw, dh)
     }
 
@@ -344,8 +402,10 @@ mod tests {
 
         let iconic = |_: u32| false;
         let redirected = |w: u32| (w == client).then_some(frame);
+        let render = RenderCache::default();
         let mut source = X11ThumbSource {
             conn: &conn,
+            render: &render,
             lock_atom: lock_atom(&conn),
             root: screen.root,
             iconic: &iconic,
@@ -434,15 +494,17 @@ mod tests {
 
         let iconic = |_: u32| false;
         let redirected = |w: u32| (w == client).then_some(frame);
+        let render = RenderCache::default();
         let source = X11ThumbSource {
             conn: &conn,
+            render: &render,
             lock_atom: lock_atom(&conn),
             root: screen.root,
             iconic: &iconic,
             redirected_frame: &redirected,
         };
         let cap = source
-            .capture_redirected_scaled(frame, 40, 30, 200, 120)
+            .capture_redirected_scaled(frame, screen.root_depth, 40, 30, 200, 120)
             .expect("RENDER scaled capture");
         assert_eq!((cap.width, cap.height), (160, 96));
         // Inner pixels, away from the one-pixel filter fringe at the client edge.
@@ -539,10 +601,12 @@ mod tests {
         };
         let mut provider = ThumbProvider::default();
         let mut budget = CaptureBudget::new(4);
+        let render = RenderCache::default();
         let pump = |provider: &mut ThumbProvider, budget: &mut CaptureBudget| {
             budget.begin_turn();
             let mut source = X11ThumbSource {
                 conn: &conn,
+                render: &render,
                 lock_atom: lock_atom(&conn),
                 root: screen.root,
                 iconic: &iconic,

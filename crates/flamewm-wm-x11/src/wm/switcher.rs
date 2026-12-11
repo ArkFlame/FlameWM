@@ -793,6 +793,7 @@ impl<C: Connection> Wm<'_, C> {
                 .map(|state| state.frame)
         };
         let mut source = X11ThumbSource {
+            render: &self.switcher_render,
             conn: self.conn,
             lock_atom: self.atoms.session_locked,
             root: self.conn.setup().roots[self.screen_num].root,

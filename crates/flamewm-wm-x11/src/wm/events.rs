@@ -468,12 +468,26 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_client_list()?;
             return Ok(());
         }
-        let override_redirect = self
-            .conn
-            .get_window_attributes(event.window)?
+        // Attributes, window types and geometry leave together, then all three replies are
+        // collected before any branch runs, so no cookie borrows `self` across a `&mut self` call.
+        // Reply errors are raised in the old order (attributes, then types, then geometry), so a
+        // destroyed-window race still classifies as one (see `handle_event`).
+        let attrs_cookie = self.conn.get_window_attributes(event.window)?;
+        let types_cookie = self.conn.get_property(
+            false,
+            event.window,
+            self.atoms.net_wm_window_type,
+            AtomEnum::ATOM,
+            0,
+            16,
+        )?;
+        let geometry_cookie = self.conn.get_geometry(event.window)?;
+        let override_redirect = attrs_cookie.reply()?.override_redirect;
+        let types: Vec<Atom> = types_cookie
             .reply()?
-            .override_redirect;
-        let types = self.window_types(event.window)?;
+            .value32()
+            .map_or_else(Vec::new, Iterator::collect);
+        let geometry = geometry_cookie.reply()?;
         let kind = classify(&self.atoms, &types, override_redirect);
         match kind {
             WindowKind::Popup => {
@@ -489,7 +503,6 @@ impl<C: Connection> Wm<'_, C> {
             WindowKind::Dock => return self.map_dock(event.window),
             WindowKind::Normal | WindowKind::Utility => {}
         }
-        let geometry = self.conn.get_geometry(event.window)?.reply()?;
         self.manage(event.window, &geometry, false, kind)
     }
 
@@ -859,28 +872,6 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn read_first_cardinal(&self, window: Window, atom: Atom) -> Option<u32> {
         self.read_cardinals(window, atom, 1)
             .and_then(|values| values.first().copied())
-    }
-
-    /// `_NET_STARTUP_ID` of a window, as the raw UTF-8 string. Non-8-bit or non-UTF-8 values are
-    /// ignored.
-    pub(super) fn read_startup_id(&self, window: Window) -> Option<String> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.net_startup_id,
-                AtomEnum::ANY,
-                0,
-                256,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-        if reply.format != 8 {
-            return None;
-        }
-        String::from_utf8(reply.value).ok()
     }
 
     /// Lock-flag read with the thumbnail source's CARDINAL type check: a format-32

@@ -419,6 +419,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             mru: switcher::Mru::default(),
             switcher_signal: None,
             switcher_thumbs: Default::default(),
+            switcher_render: Default::default(),
             switcher_previews: switcher::PreviewLedger::default(),
             switcher_damage: HashMap::new(),
             switcher_budget: switcher_thumb_provider::CaptureBudget::new(
