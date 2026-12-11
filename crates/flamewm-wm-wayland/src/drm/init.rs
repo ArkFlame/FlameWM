@@ -393,10 +393,13 @@ pub(super) fn init_backend(
                 // settle window runs again (V16-063 item 10).
                 let scanned = match settle_drm.try_borrow_mut() {
                     Ok(mut d) => {
+                        #[cfg(feature = "multi-gpu")]
                         if settle_pool_dirty.replace(false) {
                             d.gpu.invalidate();
                             d.render_nodes.clear();
                         }
+                        #[cfg(not(feature = "multi-gpu"))]
+                        let _ = settle_pool_dirty.replace(false);
                         scan_connectors(&mut d, state)
                     }
                     Err(_) => return TimeoutAction::ToDuration(hotplug::HOTPLUG_SETTLE),
