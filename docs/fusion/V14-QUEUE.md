@@ -330,3 +330,6 @@ xwayland.rs fullscreen_request stores windowed size only on Edge::Enter via pure
 
 ## drop_outputs timers + fullscreen reset (a0486226f81e585f6) UNBUILT
 outputs.rs drop_outputs removes first_frame_deadline + retry_token, clears retry_scheduled; after sync_pointer_layout resets fullscreen (reapply_fullscreen_on(id,None,false)) and drop_hidden_cursor_if_not_allowed for windows whose fullscreen_owner was a removed output; pure owned_by_removed + removed_owner_tests. on_motion with empty layout falls back to primary output_rect (output_layout.rs:119): sane. REGRESSION RISK: drop_outputs runs on every device reset/re-acquire and rebuild does not restore fullscreen => secondary fullscreen windows would drop to windowed each reset; narrowing writer dispatched.
+
+## Legacy wait cap, opt-in (a180f13f0f79a36ee) UNBUILT
+sync.rs: FLAMEWM_LEGACY_WAIT_CAP=1 (OnceLock) + pure legacy_wait_budget(capped, estimate, floor, until_flip, _vblank); render_budget legacy branch uses it; flag off byte-identical (sync_wait_budget(estimate).max(floor)); 6 tests; module doc = A/B note with FLAMEWM_EARLY_CALLBACK. Spec note: when until_flip-2ms < floor the deadline wins. BLOCKER (dispatched): drm/mod.rs ~2927 computes until_flip only under early_callback_enabled(); must also compute it under legacy_wait_cap_enabled().
