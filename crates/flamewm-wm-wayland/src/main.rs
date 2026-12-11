@@ -288,6 +288,23 @@ fn guard_startup<T>(subsystem: &'static str, operation: impl FnOnce() -> T) -> O
     }
 }
 
+/// Attempt budget for the env-gated dump timer (`FLAMEWM_WAYLAND_DUMP`). It re-arms every 250 ms until
+/// a frame is written; 240 attempts is about one minute, then it gives up instead of re-arming forever.
+const DUMP_MAX_ATTEMPTS: u32 = 240;
+/// Tick budget for the env-gated pointer-move timer (`FLAMEWM_WAYLAND_SCRIPT_MOVE`), which otherwise
+/// re-arms for the life of the process. At 1 ms per step this is 20 s of motion.
+const SCRIPT_MOVE_MAX_TICKS: u32 = 20_000;
+
+/// Consumes one attempt from a bounded budget. Returns `false` once the budget is spent, so a timer
+/// callback can stop re-arming itself. Pure: no clock, no I/O.
+fn take_attempt(used: &mut u32, max: u32) -> bool {
+    if *used >= max {
+        return false;
+    }
+    *used += 1;
+    true
+}
+
 /// Runs the compositor and returns its exit code.
 fn run() -> Result<i32, Box<dyn Error>> {
     // Before any thread or child exists: XWayland, the session clients and the compositor's own
@@ -548,11 +565,19 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?))
                 });
         // Re-armed until the frame is written: a redraw request is only honoured once the host
-        // delivers a frame callback, so a single shot can be lost.
+        // delivers a frame callback, so a single shot can be lost. Bounded by DUMP_MAX_ATTEMPTS so a
+        // frame that never lands cannot keep this timer alive for the life of the process.
+        let mut attempts = 0_u32;
         handle.insert_source(
             Timer::from_duration(Duration::from_millis(after)),
             move |_, (), state| {
                 if state.dumped {
+                    return TimeoutAction::Drop;
+                }
+                if !take_attempt(&mut attempts, DUMP_MAX_ATTEMPTS) {
+                    eprintln!(
+                        "FLAMEWM_WAYLAND_DUMP: no frame written after {DUMP_MAX_ATTEMPTS} attempts; giving up"
+                    );
                     return TimeoutAction::Drop;
                 }
                 if let Some((x, y)) = place_pointer.take() {
@@ -639,9 +664,14 @@ fn run() -> Result<i32, Box<dyn Error>> {
         let steps = spec[4].max(1.0) as u32;
         let (start, step_ms) = (spec[5] as u64, (spec[6] as u64).max(1));
         let mut tick = 0_u32;
+        let mut budget = 0_u32;
         handle.insert_source(
             Timer::from_duration(Duration::from_millis(start)),
             move |_, (), state| {
+                if !take_attempt(&mut budget, SCRIPT_MOVE_MAX_TICKS) {
+                    eprintln!("SCRIPT_MOVE done ticks={SCRIPT_MOVE_MAX_TICKS} (budget spent)");
+                    return TimeoutAction::Drop;
+                }
                 let leg = tick / steps;
                 let t = f64::from(tick % steps) / f64::from(steps);
                 let (a, b) = if leg % 2 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -689,6 +719,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
     stage_line(Stage::Ready, StageStatus::Ok, "backend_init");
     // Freeze recovery: an idle loop with no sources still beats once a second, so only a loop that
     // stops dispatching goes stale. The per-iteration beat below carries the normal liveness signal.
+    // Kept on purpose: `event_loop.run(None, ..)` blocks in poll when no source is armed, so this timer
+    // is what wakes the loop to refresh the heartbeat. The watchdog thread only reads the heartbeat
+    // (it does not inspect /proc/<tid>/syscall to decide), so dropping this timer would make an idle,
+    // healthy session look frozen after the limit and abort it. Wakes are 1/s; do not weaken.
     handle.insert_source(
         Timer::from_duration(watchdog::CHECK_INTERVAL),
         |_, (), _state| {
@@ -954,6 +988,21 @@ mod tests {
 
     /// The wrapper's exit watchdog reads `stage=ready` with `code=6`: the field order and the trailing
     /// `t=<ms>ms` timestamp must stay exactly this, or a failure report silently loses its evidence.
+    #[test]
+    fn take_attempt_stops_exactly_at_the_budget() {
+        use super::take_attempt;
+        let mut used = 0_u32;
+        for _ in 0..3 {
+            assert!(take_attempt(&mut used, 3));
+        }
+        assert_eq!(used, 3);
+        assert!(!take_attempt(&mut used, 3));
+        assert!(!take_attempt(&mut used, 3));
+        assert_eq!(used, 3, "a spent budget must not count further");
+        let mut zero = 0_u32;
+        assert!(!take_attempt(&mut zero, 0));
+    }
+
     #[test]
     fn stage_text_keeps_the_documented_field_order_and_the_timestamp() {
         let line = stage_text(Stage::Socket, StageStatus::Ok, "wayland-flame");
