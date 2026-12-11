@@ -17,16 +17,18 @@ pub fn blurred_argb_words(
     blur_percent: u8,
 ) -> Vec<u32> {
     let radius = blur_radius_px(opacity_percent, blur_percent);
-    if radius > 0.0 && crate::accel::gpu_blur_rgba(&mut rgba, width, height, radius) {
-        return opaque_argb_words(&rgba);
-    }
     if radius >= 2.0 * BLUR_DOWNSCALE as f32 {
+        // Large radii blur the shrunk snapshot on either painter. `blur_in_place_slice` offers the
+        // small image to the GPU first, so the GPU moves a 1/16-size image, not the full one.
         let (mut small, small_w, small_h) = box_downscale(&rgba, width, height, BLUR_DOWNSCALE);
         // The original full-resolution input is no longer needed. Release it
         // before the costly blur/upsample rather than keeping both alive.
         drop(rgba);
         blur_in_place_slice(&mut small, small_w, small_h, radius / BLUR_DOWNSCALE as f32);
         return bilinear_argb_words(&small, small_w, small_h, width, height);
+    }
+    if radius > 0.0 && crate::accel::gpu_blur_rgba(&mut rgba, width, height, radius) {
+        return opaque_argb_words(&rgba);
     }
     if radius > 0.0 {
         blur_in_place_slice(&mut rgba, width, height, radius);
