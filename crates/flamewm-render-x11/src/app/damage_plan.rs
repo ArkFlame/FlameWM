@@ -234,6 +234,15 @@ fn device_grown(rect: Rect, scale: f32, reach: f32) -> Rect {
     }
 }
 
+/// Device pixels above a text run's baseline-minus-`size` top edge that its ink may still reach.
+/// The rasterizer's em is `round(size).clamp(6, 96)`; ink up to 1.25 em plus one pixel of rounding is
+/// covered (stacked accents, CJK and fallback faces with ascenders above 1.0 em). Widening a bound only
+/// repaints more, so this is pixel-safe.
+fn text_top_pad(size: f32) -> f32 {
+    let em = size.clamp(6.0, 96.0).round();
+    (0.25 * em).ceil() + 1.0
+}
+
 /// Conservative device pixels a supported command may write when drawn at `scale`. Each arm mirrors
 /// the device geometry `paint` uses: origins and sizes scaled, radii and widths in device pixels,
 /// image boxes scaled before the one-pixel pad, and the text shadow blur clamped in device space.
@@ -250,14 +259,16 @@ pub(crate) fn command_bounds_at(
         return device_pixel_region(*rect, scale, viewport);
     }
     if let PaintCommand::Text { x, y, size, .. } = command {
-        // `paint` scales the origin and size. Glyph ink lies between the ascent (about `size` above
-        // the baseline) and the descent; a run may extend to the window's right edge.
+        // `paint` scales the origin and size. Glyph ink lies between the ascent and the descent; a run
+        // may extend to the window's right edge. The top edge also grows by `text_top_pad`, since ink
+        // can rise above one em.
         let (x, y, size) = (x * scale, y * scale, size * scale);
+        let top = text_top_pad(size);
         let rect = Rect {
             x: x - size,
-            y: y - size,
+            y: y - size - top,
             width: viewport.0 as f32 + size,
-            height: 3.0 * size,
+            height: 3.0 * size + top,
         };
         return pixel_region(rect, viewport);
     }
@@ -289,11 +300,13 @@ pub(crate) fn command_bounds_at(
         let (x, y, size) = (x * scale, y * scale, size * scale);
         let radius = (blur_radius * scale).clamp(0.0, 8.0);
         let pad = (radius * 3.0).ceil() + 8.0;
+        // The shadow's glyphs rise above one em like plain text: grow the top only where its pad is short.
+        let top_extra = (text_top_pad(size) - pad).max(0.0);
         let rect = Rect {
             x: x - size - pad,
-            y: y - size - pad,
+            y: y - size - pad - top_extra,
             width: viewport.0 as f32 + size + 2.0 * pad,
-            height: 4.0 * size + 2.0 * pad,
+            height: 4.0 * size + 2.0 * pad + top_extra,
         };
         return pixel_region(rect, viewport);
     }
@@ -1819,11 +1832,12 @@ mod device_bounds_tests {
             text: "xyz".into(),
             family: None,
         };
-        // 1.25: origin (12.5, 62.5), size 12.5 -> top 50, height 37.5 -> bottom 88; the run runs to
-        // the right edge of the 200 px window.
+        // 1.25: origin (12.5, 62.5), size 12.5 -> top 50, height 37.5 -> bottom 88. The top grows by
+        // `text_top_pad` (em 13: ceil(3.25) + 1 = 5) to 45, so the height is 43; the run runs to the
+        // right edge of the 200 px window.
         assert_eq!(
             command_bounds_at(&run, VIEW, 1.25),
-            Some(region(0, 50, 200, 38))
+            Some(region(0, 45, 200, 43))
         );
     }
 
@@ -2709,9 +2723,37 @@ mod region_tests {
             family: None,
         };
         let bounds = command_bounds(&run, VIEW).expect("opaque text is bounded");
-        assert_eq!((bounds.x, bounds.y), (0, 40));
+        // Top: 50 - size 10 - top pad 4 (em 10: ceil(2.5) + 1) = 36.
+        assert_eq!((bounds.x, bounds.y), (0, 36));
         assert_eq!(bounds.x + bounds.width as i32, 200);
         assert_eq!(bounds.y + bounds.height as i32, 70);
+    }
+
+    #[test]
+    fn text_bounds_cover_ink_above_one_em() {
+        let run = PaintCommand::Text {
+            x: 10.0,
+            y: 50.0,
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            size: 20.0,
+            weight: 400,
+            text: "Ag".into(),
+            family: None,
+        };
+        // Ink up to 1.25 em (25 px) above the baseline at y = 50 must fall inside the bound. The top
+        // is 50 - 20 - 6 (ceil(0.25 * 20) + 1) = 24.
+        let bounds = command_bounds(&run, VIEW).expect("opaque text is bounded");
+        assert!(
+            bounds.y <= 50 - 25,
+            "top row {} misses 1.25 em ink",
+            bounds.y
+        );
+        assert_eq!(bounds.y, 24);
     }
 
     #[test]

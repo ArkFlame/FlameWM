@@ -16,6 +16,9 @@ const MAX_FALLBACK_FACES: usize = 32;
 /// Resolved (size, weight, codepoint) answers kept before the table is cleared.
 const MAX_FALLBACK_RESOLUTIONS: usize = 4096;
 
+/// Largest run buffer (in runs) kept in the scratch slot between calls; bigger buffers are freed on drop.
+const MAX_RETAINED_RUNS: usize = 4096;
+
 /// A contiguous run of one face inside a text string, as byte offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FaceRun {
@@ -53,7 +56,13 @@ impl<'a> IntoIterator for &'a FaceRuns {
 
 impl Drop for FaceRuns {
     fn drop(&mut self) {
-        let runs = std::mem::take(&mut self.0);
+        let mut runs = std::mem::take(&mut self.0);
+        // An outlier string grew the buffer past the retained cap: free it rather than pin the memory.
+        if runs.capacity() > MAX_RETAINED_RUNS {
+            return;
+        }
+        // Cleared on return so no stale runs sit in the slot; `face_runs` clears again on acquire.
+        runs.clear();
         // `try_with` so a drop during thread teardown cannot panic; the buffer is then just freed.
         let _ = FACE_RUN_SCRATCH.try_with(|slot| slot.set(runs));
     }
