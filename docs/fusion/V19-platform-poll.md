@@ -41,5 +41,7 @@ Pulse subscription when the display is off. Those consumers live outside the own
 ## Next units
 
 1. Pulse absent-server retry: gate `next_slow_retry_delay_ms` on an audio subscriber (`flamewm-integrations-core`, needs its owner).
+   Helper added in `integrations-core/src/backoff.rs`: `InterestGatedRetry` (`set_interest`, `on_connected`, `next_delay_ms`), host-tested, not yet wired; `next_delay_ms` returns `None` while parked, so no reactor wake is armed, and the first interest yields `Some(0)`.
+   Consumer signal: the interest is the WM's audio request on the helper stdin (`flamewm-audio-helper/src/session.rs` `serve`, `recv_timeout`), and the helper already exits after `IDLE_EXIT` 60 s without requests (`main.rs:25`). Needed hook, outside owned paths: `PulseAdapter::set_interest(bool)` in `integrations-linux/src/pulse.rs` that calls `set_interest(true)` plus a timer restart to `now` (immediate attempt via `restart_timer`) on the first request, and `set_interest(false)` once the request queue has been idle. The call site in `session.rs` must invoke it per request. Until then the retry schedule is unchanged and no output differs.
 2. Notification image worker: replace the 16 ms poll with an eventfd wake (`notifications/image.rs`, `notifications.rs:523-535`).
 3. Audio helper absent-binary backoff: decide whether a helper with no subscriber should stop retrying.
