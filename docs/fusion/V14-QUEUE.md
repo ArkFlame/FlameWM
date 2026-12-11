@@ -260,3 +260,6 @@ FINDINGS: (1) gpu_select DiscreteOverIntegrated default-on -> gating behind FLAM
 
 ## Opt-in gates after full-diff review (afac59010bb0f37ba / a0bd4f98543b36052) UNBUILT
 gpu_select.rs: DiscreteOverIntegrated gated by SelectionInput.prefer_discrete (FLAMEWM_GPU_PREFER_DISCRETE=1, default off = old pick); tests split flag-off/on. device.rs literals need the new field (dispatched). dock.rs/usage.rs: slide-backdrop reuse behind FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE=1 and env var in ProbeKey (writer a0bd4f98543b36052 completed; result text not relayed, verify by diff).
+
+## device.rs prefer_discrete wiring (a247ca005a45af531) UNBUILT
+Both production SelectionInput literals (plan ~391, recover ~431) now pass gpu_select::prefer_discrete_enabled(); test literals already false/true. Open note: the tie-break key min_by_key(Reverse(scanout), integrated, dev_id) now uses the real sysfs integrated bit even with the flag off; verify against the old internal-panel proxy if hybrid default pick must be bit-identical to .44.
