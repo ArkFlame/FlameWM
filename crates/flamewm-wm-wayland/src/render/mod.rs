@@ -2289,7 +2289,7 @@ type OffscreenSlot = Option<(
 )>;
 
 thread_local! {
-    /// The texture and tracker `offscreen_pixels` reuses between calls.
+    /// The texture and tracker `with_offscreen_pixels` reuses between calls.
     static OFFSCREEN: RefCell<OffscreenSlot> = const { RefCell::new(None) };
 }
 
@@ -2298,14 +2298,17 @@ pub(crate) fn drop_offscreen_cache() {
     let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().take());
 }
 
-/// Renders `elements` into an offscreen texture and reads it back as RGBA rows (`Abgr8888`
-/// bytes, memory order R, G, B, A). The one readback path shared by PPM dumps and screencopy.
-pub fn offscreen_pixels(
+/// Renders `elements` into an offscreen texture and hands its readback to `read` as RGBA rows
+/// (`Abgr8888` bytes, memory order R, G, B, A). The one readback path shared by PPM dumps and
+/// screencopy. The bytes are borrowed from the GPU mapping, not copied: `read` runs while the
+/// mapping is alive, so it must not keep the slice past its return.
+pub fn with_offscreen_pixels<R>(
     renderer: &mut GlowRenderer,
     output: &smithay::output::Output,
     elements: &[Elem],
     size: Size<i32, Physical>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, Box<dyn Error>> {
     // The texture and tracker survive between calls (screencopy runs every frame while a client
     // waits). The slot is keyed by the texture target and by the output's scale and transform, so a
     // rebuilt renderer or a changed output never reuses them. Rendering is at age 0: full repaint.
@@ -2339,20 +2342,23 @@ pub fn offscreen_pixels(
         crate::colour_pass::clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
-    let pixels = {
+    // The mapping borrows the GPU readback buffer and is dropped at the end of this block, before
+    // the texture goes back into the slot. `read` gets the mapped slice directly: no copy.
+    let out = {
         let target = renderer.bind(&mut texture)?;
         let mapping = renderer.copy_framebuffer(
             &target,
             Rectangle::from_size(buffer_size),
             Fourcc::Abgr8888,
         )?;
-        renderer.map_texture(&mapping)?.to_vec()
+        let pixels: &[u8] = renderer.map_texture(&mapping)?;
+        read(pixels)
     };
     // A slot that cannot be reached drops the texture, so the next call allocates.
     let _ = OFFSCREEN.try_with(|slot| {
         *slot.borrow_mut() = Some((key, tracker_key, texture, tracker));
     });
-    Ok(pixels)
+    Ok(out)
 }
 
 pub fn dump_offscreen(
@@ -2362,8 +2368,10 @@ pub fn dump_offscreen(
     size: Size<i32, Physical>,
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let pixels = offscreen_pixels(renderer, output, elements, size)?;
-    write_ppm(path, size, &pixels, readback_is_flipped(output))
+    let flipped = readback_is_flipped(output);
+    with_offscreen_pixels(renderer, output, elements, size, |pixels| {
+        write_ppm(path, size, pixels, flipped)
+    })?
 }
 
 /// Whether a readback of `output` must reverse its rows (flipped transforms).
@@ -2419,21 +2427,25 @@ pub fn serve_screencopy_frame(
         Vec<crate::screencopy::PendingCopy>,
         Vec<crate::screencopy::PendingCopy>,
     ) = mine.into_iter().partition(|copy| copy.overlay_cursor);
+    let flipped = readback_is_flipped(&state.output);
+    let width = size.w.max(0) as u32;
+    let height = size.h.max(0) as u32;
     for (overlay_cursor, group) in [(true, with_cursor), (false, without_cursor)] {
         if group.is_empty() {
             continue;
         }
         let draw = readback_elements(elements, cursor_len, overlay_cursor);
-        match offscreen_pixels(renderer, &state.output, draw, size) {
-            Ok(rgba) => crate::screencopy::serve(
-                group,
-                size.w.max(0) as u32,
-                size.h.max(0) as u32,
-                &rgba,
-                readback_is_flipped(&state.output),
-            ),
-            Err(error) => {
-                eprintln!("flamewm-wayland: screencopy readback failed: {error}");
+        // The copies move into the closure only when the readback reaches it. A readback that
+        // fails earlier leaves them in `waiting`, so they can still be failed below.
+        let mut waiting = Some(group);
+        let readback = with_offscreen_pixels(renderer, &state.output, draw, size, |rgba| {
+            if let Some(group) = waiting.take() {
+                crate::screencopy::serve(group, width, height, rgba, flipped);
+            }
+        });
+        if let Err(error) = readback {
+            eprintln!("flamewm-wayland: screencopy readback failed: {error}");
+            if let Some(group) = waiting.take() {
                 crate::screencopy::fail(group);
             }
         }

@@ -196,7 +196,7 @@ pub(crate) fn drop_cached_targets() {
 
 /// Readback of the composited frame: `elements` go to an offscreen texture, which is drawn through
 /// the filter program into a second offscreen texture and read back as RGBA rows, the same byte
-/// layout as `offscreen_pixels`. Used by PPM dumps so they show what the filter produces.
+/// layout as `with_offscreen_pixels`. Used by PPM dumps so they show what the filter produces.
 pub fn composite_pixels(
     renderer: &mut GlowRenderer,
     program: &GlesTexProgram,

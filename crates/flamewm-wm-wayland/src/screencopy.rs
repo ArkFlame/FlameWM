@@ -7,7 +7,7 @@
 //!
 //! Capture is asynchronous. A `copy` request queues a [`PendingCopy`] and asks for a redraw; the
 //! render path already owns the renderer, so it reads the frame back once through the shared
-//! offscreen path (`render::offscreen_pixels`) and hands the bytes to [`serve`].
+//! offscreen path (`render::with_offscreen_pixels`) and hands the bytes to [`serve`].
 
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom};

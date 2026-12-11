@@ -5,7 +5,7 @@
 //! Precedent: `.vendor/vela-main` `shell/src/windowcapture.cpp:251-385` (capture starts only when the
 //! Alt-Tab UI asks, and the stored thumbnail is downscaled). The per-frame budget follows the X11 path
 //! (`SWITCHER_CAPTURES_PER_TURN`, docs/backlog/alttab.md section 7). Screencopy precedent:
-//! `screencopy.rs` (`PendingCopy`, `render::offscreen_pixels`).
+//! `screencopy.rs` (`PendingCopy`, `render::with_offscreen_pixels`).
 
 use super::*;
 use flamewm_api::switcher::SwitcherThumb;
