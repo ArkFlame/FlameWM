@@ -1103,29 +1103,36 @@ mod direct_access_tests {
 
     #[test]
     fn one_pass_window_equals_the_per_slot_lookup_for_every_window() {
-        let model = catalog();
         let categories = [
             StartCategory::All,
+            StartCategory::Favorites,
+            StartCategory::Power,
             StartCategory::Games,
             StartCategory::Utilities,
             StartCategory::Development,
         ];
-        for category in categories {
-            for query in ["", "chess", "ar"] {
-                let total = start_program_row_count(&model, category, query);
-                for first in 0..=total + 1 {
-                    for count in 0..=total + 1 {
-                        let expected: Vec<bool> = (first..first.saturating_add(count).min(total))
-                            .filter_map(|index| {
-                                start_program_row_at(&model, category, query, index)
-                            })
-                            .map(|row| row.is_selectable())
-                            .collect();
-                        assert_eq!(
-                            start_selectable_window(&model, category, query, first, count),
-                            expected,
-                            "query {query:?} window {first}+{count}"
-                        );
+        for view in [StartView::Categories, StartView::AllPrograms] {
+            let mut model = catalog();
+            model.set_favorites(vec!["org.example.chess".into(), "org.example.gimp".into()]);
+            model.view = view;
+            for category in categories {
+                for query in ["", "chess", "ar"] {
+                    let total = start_program_row_count(&model, category, query);
+                    for first in 0..=total + 1 {
+                        for count in 0..=total + 1 {
+                            let expected: Vec<bool> =
+                                (first..first.saturating_add(count).min(total))
+                                    .filter_map(|index| {
+                                        start_program_row_at(&model, category, query, index)
+                                    })
+                                    .map(|row| row.is_selectable())
+                                    .collect();
+                            assert_eq!(
+                                start_selectable_window(&model, category, query, first, count),
+                                expected,
+                                "view {view:?} query {query:?} window {first}+{count}"
+                            );
+                        }
                     }
                 }
             }

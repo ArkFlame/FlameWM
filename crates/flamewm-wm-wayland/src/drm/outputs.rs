@@ -5,6 +5,8 @@ use smithay::backend::allocator::Modifier;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
+use super::gamma::{ColorLut, gamma_lut_enabled, pack_lut};
+
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
 /// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
 pub(super) fn power_capability(
@@ -53,6 +55,34 @@ pub(super) fn scan_power_props(
         dpms: find_property(device, conn, "DPMS"),
         active: find_property(device, crtc, "ACTIVE"),
         mode_id: find_property(device, crtc, "MODE_ID"),
+    }
+}
+
+/// CRTC `GAMMA_LUT` handle and `GAMMA_LUT_SIZE` value, looked up once per scan (V16-121 stage 2).
+/// Empty when the path is off (`FLAMEWM_GAMMA_LUT` unset) or the CRTC lacks either property, so
+/// no output can reach the hardware table by accident.
+#[cfg_attr(not(test), allow(dead_code))] // stage 2: the stage 3 writer stores this per output
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GammaProps {
+    /// CRTC `GAMMA_LUT`; `None` when the CRTC has no hardware table.
+    lut: Option<property::Handle>,
+    /// CRTC `GAMMA_LUT_SIZE` entries; a table is only sent when it matches this exactly.
+    size: u32,
+}
+
+/// Looks up the hardware gamma handles of a freshly scanned CRTC.
+#[cfg_attr(not(test), allow(dead_code))] // stage 2: no call site until stage 3
+pub(super) fn scan_gamma_props(device: &DrmDevice, crtc: crtc::Handle) -> GammaProps {
+    if !gamma_lut_enabled() {
+        return GammaProps::default();
+    }
+    let lut = find_property(device, crtc, "GAMMA_LUT");
+    let size = property_and_value(device, crtc, "GAMMA_LUT_SIZE")
+        .and_then(|(_, value)| u32::try_from(value).ok())
+        .unwrap_or(0);
+    GammaProps {
+        lut,
+        size: if lut.is_some() { size } else { 0 },
     }
 }
 
@@ -155,6 +185,77 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
         }
     };
     device.atomic_commit(flags, req).is_ok()
+}
+
+/// Creates a kernel blob holding `entries` as an array of `drm_color_lut`. drm-rs 0.14 only takes
+/// sized types for `create_property_blob`, so each supported table length has its own arm. The
+/// kernel needs the blob to match `GAMMA_LUT_SIZE` exactly, so other lengths return `None`.
+#[cfg_attr(not(test), allow(dead_code))] // stage 2: reached only through gamma_commit
+fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
+    fn blob<const N: usize>(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
+        let fixed: &[ColorLut; N] = entries.try_into().ok()?;
+        match device.create_property_blob(fixed).ok()? {
+            property::Value::Blob(id) => Some(id),
+            _ => None,
+        }
+    }
+    match entries.len() {
+        256 => blob::<256>(device, entries),
+        512 => blob::<512>(device, entries),
+        1024 => blob::<1024>(device, entries),
+        2048 => blob::<2048>(device, entries),
+        4096 => blob::<4096>(device, entries),
+        _ => None,
+    }
+}
+
+/// Writes the hardware gamma table of one CRTC (V16-121 stage 2). `lut: None` clears it with
+/// blob 0. A TEST_ONLY commit runs first; only if it passes is the real non-blocking commit sent,
+/// with no `ALLOW_MODESET`. The blob is destroyed after either commit: the kernel keeps its own
+/// reference once the state is checked, and a failure never leaves a blob behind. Returns the
+/// failing step as a reason string.
+#[cfg_attr(not(test), allow(dead_code))] // stage 2: stage 3 is the first caller
+pub(super) fn gamma_commit(
+    device: &DrmDevice,
+    crtc: crtc::Handle,
+    props: GammaProps,
+    lut: Option<&[Vec<u16>; 3]>,
+) -> Result<(), &'static str> {
+    if !gamma_lut_enabled() {
+        return Err("disabled");
+    }
+    let prop = props.lut.ok_or("no-gamma-lut-property")?;
+    let (blob_id, owned) = match lut {
+        None => (0, None),
+        Some(curves) => {
+            if props.size < 2 {
+                return Err("gamma-lut-size");
+            }
+            let entries = pack_lut(curves).ok_or("lut-shape")?;
+            if entries.len() != props.size as usize {
+                return Err("lut-size-mismatch");
+            }
+            let id = create_lut_blob(device, &entries).ok_or("blob")?;
+            (id, Some(id))
+        }
+    };
+    let request = || {
+        let mut req = atomic::AtomicModeReq::new();
+        req.add_property(crtc, prop, property::Value::Blob(blob_id));
+        req
+    };
+    let result = device
+        .atomic_commit(AtomicCommitFlags::TEST_ONLY, request())
+        .map_err(|_| "test-only")
+        .and_then(|()| {
+            device
+                .atomic_commit(AtomicCommitFlags::NONBLOCK, request())
+                .map_err(|_| "commit")
+        });
+    if let Some(id) = owned {
+        let _ = device.destroy_property_blob(id);
+    }
+    result
 }
 
 /// Whether power writes may touch the device now. False while the seat is paused or the session

@@ -162,6 +162,7 @@ pub(crate) mod sync;
 use sync::*;
 pub(crate) mod lease;
 mod outputs;
+mod gamma;
 pub(crate) mod pacing;
 pub(crate) mod cadence_diag;
 mod rollback;
