@@ -1770,17 +1770,16 @@ impl State {
                 let _ = window.set_fullscreen(fullscreen);
             }
             let current = window.geometry();
-            // A fullscreen client keeps its own mode size; the output rect only places it and the
+            // Entering fullscreen sizes the window to the whole output: a window that was maximized
+            // keeps its work-area size otherwise and leaves the taskbar strip and a right edge gap
+            // uncovered. After entry a client that picks its own mode keeps that size, and the
             // stretch fills the output. Every other X11 window takes the managed rect.
-            let size = if fullscreen {
-                if current.size.w > 0 && current.size.h > 0 {
-                    (current.size.w, current.size.h)
-                } else {
-                    (managed.rect.w, managed.rect.h)
-                }
-            } else {
-                (managed.rect.w, managed.rect.h)
-            };
+            let size = x11_target_size(
+                fullscreen,
+                managed.fullscreen_phase == crate::model::FullscreenPhase::Pending,
+                (current.size.w, current.size.h),
+                (managed.rect.w, managed.rect.h),
+            );
             let target = Rectangle::<i32, Logical>::new(
                 Point::from((managed.rect.x, managed.rect.y)),
                 Size::from(size),
@@ -2137,6 +2136,56 @@ mod dock_work_area_tests {
         assert_eq!(
             changed_work_areas(&previous, &current),
             vec![("B".to_owned(), secondary, secondary_with_panel)]
+        );
+    }
+}
+
+/// Client size an X11 window is configured to. Entering fullscreen (`entering`) takes the whole
+/// managed rect so a window that was maximized does not keep its work-area size; once fullscreen, a
+/// client that set its own mode keeps it (the stretch fills the output). A window with no size yet
+/// and every non-fullscreen window take the managed rect.
+fn x11_target_size(
+    fullscreen: bool,
+    entering: bool,
+    current: (i32, i32),
+    rect: (i32, i32),
+) -> (i32, i32) {
+    if fullscreen && !entering && current.0 > 0 && current.1 > 0 {
+        current
+    } else {
+        rect
+    }
+}
+
+#[cfg(test)]
+mod x11_target_size_tests {
+    use super::x11_target_size;
+
+    #[test]
+    fn entering_fullscreen_covers_the_output_not_the_old_work_area() {
+        assert_eq!(
+            x11_target_size(true, true, (1920, 1040), (1920, 1080)),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_client_keeps_its_own_mode_after_entry() {
+        assert_eq!(
+            x11_target_size(true, false, (800, 600), (1920, 1080)),
+            (800, 600)
+        );
+        assert_eq!(
+            x11_target_size(true, false, (0, 0), (1920, 1080)),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn windowed_x11_takes_the_managed_rect() {
+        assert_eq!(
+            x11_target_size(false, false, (800, 600), (640, 480)),
+            (640, 480)
         );
     }
 }
