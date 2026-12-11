@@ -316,7 +316,8 @@ pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
     // source and runs at the poll's own deadline.
     let uevents_live = match flamewm_integrations_linux::device_watch::open_kernel_uevents() {
         Ok(uevents) => {
-            state.loop_handle.insert_source(
+            // A failed registration must not fail the whole install: it falls back to the timer.
+            let registered = state.loop_handle.insert_source(
                 Generic::new(uevents, Interest::READ, Mode::Level),
                 |readiness, socket, state| {
                     if readiness.error {
@@ -336,11 +337,18 @@ pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
                     }
                     Ok(PostAction::Continue)
                 },
-            )?;
-            if let Some(service) = state.control.clone() {
-                service.power_sysfs.borrow_mut().set_event_driven(true);
+            );
+            match registered {
+                Ok(_) => {
+                    if let Some(service) = state.control.clone() {
+                        service.power_sysfs.borrow_mut().set_event_driven(true);
+                    }
+                    true
+                }
+                // The socket was moved into the failed insert and is dropped with it, so the timer
+                // below is the only battery source.
+                Err(_) => false,
             }
-            true
         }
         Err(_) => false,
     };
