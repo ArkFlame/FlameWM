@@ -474,7 +474,7 @@ fn red_grab_refusal_rolls_back_the_post_map_open() {
         "grab refusal must have an explicit rollback branch"
     );
     assert!(
-        after_grab.contains("close_helper(runtime, surface, None)"),
+        after_grab.contains("close_helper(runtime, surface)"),
         "grab refusal must hide/unmap through the existing close owner"
     );
     assert!(

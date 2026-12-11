@@ -666,19 +666,22 @@ fn managed_client_elements(
             (legacy.x, legacy.y)
         });
     let location: smithay::utils::Point<i32, smithay::utils::Physical> = (ox, oy).into();
-    let mut elements = letterbox_elements(state, id, scale);
-    elements.extend(
-        render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlowRenderer>>(
-            renderer,
-            surface,
-            location,
-            smithay::utils::Scale::from((scale * sx, scale * sy)),
-            1.0,
-            Kind::Unspecified,
-        )
-        .into_iter()
-        .map(Elem::Surface),
+    let bars = letterbox_elements(state, id, scale);
+    let tree = render_elements_from_surface_tree::<_, Elem>(
+        renderer,
+        surface,
+        location,
+        smithay::utils::Scale::from((scale * sx, scale * sy)),
+        1.0,
+        Kind::Unspecified,
     );
+    // An unfitted or stretch-only window has no bars: the tree's Vec is the answer. Extending an empty
+    // bar Vec would allocate a second buffer and copy every element into it, for the same sequence.
+    if bars.is_empty() {
+        return tree;
+    }
+    let mut elements = bars;
+    elements.extend(tree);
     elements
 }
 
@@ -1622,20 +1625,16 @@ fn scene_elements_with(
                             // stretched once (same rule as `managed_client_elements`).
                             let geometry = entry.placed_geometry();
                             let elements = match entry.placed_stretch() {
-                                Some((sx, sy)) => render_elements_from_surface_tree::<
-                                    _,
-                                    WaylandSurfaceRenderElement<GlowRenderer>,
-                                >(
+                                // Straight into `Elem` (the same `From` that `surface_elements` uses), so the
+                                // stretched game path builds one Vec instead of a tree Vec plus a mapped copy.
+                                Some((sx, sy)) => render_elements_from_surface_tree::<_, Elem>(
                                     renderer,
                                     &surface,
                                     physical_point(geometry.loc.x, geometry.loc.y, scale),
                                     smithay::utils::Scale::from((scale * sx, scale * sy)),
                                     1.0,
                                     Kind::Unspecified,
-                                )
-                                .into_iter()
-                                .map(Elem::Surface)
-                                .collect(),
+                                ),
                                 None => surface_elements(
                                     renderer,
                                     &surface,

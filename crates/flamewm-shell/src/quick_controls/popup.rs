@@ -126,12 +126,8 @@ pub fn arm_slide(
 }
 
 /// Shared close transaction over the existing single-turn close owner. Always closes through
-/// `hide`; `_slide` is kept only so existing callers compile and is no longer read.
-pub fn close_helper(
-    runtime: &mut SurfaceRuntime,
-    popup: SurfaceHandle,
-    _slide: Option<SlideConfig>,
-) -> Result<(), PopupError> {
+/// `hide`; the slide that `hide` plays is the one configured on the popup, not a parameter.
+pub fn close_helper(runtime: &mut SurfaceRuntime, popup: SurfaceHandle) -> Result<(), PopupError> {
     popup_controller::close_popup(runtime, popup)
 }
 

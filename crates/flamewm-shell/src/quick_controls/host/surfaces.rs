@@ -81,12 +81,13 @@ impl HelperSurfaces {
     }
 
     pub fn close(&mut self, runtime: &mut SurfaceRuntime) {
-        let slide = self.slide.take();
+        // Disarm the slide for the next open; the close itself plays no slide arg.
+        self.slide = None;
         let Some(surface) = self.close_handle() else {
             return;
         };
         let _span = crate::runtime::shell_span("shell.quick.close/ungrab/unmap").start();
-        let _ = close_helper(runtime, surface, slide);
+        let _ = close_helper(runtime, surface);
     }
 
     /// Shutdown path: close the open surface (the shared close owner performs
@@ -96,7 +97,7 @@ impl HelperSurfaces {
         let mut first_error = None;
         if let Some(surface) = self.close_handle() {
             let _span = crate::runtime::shell_span("shell.quick.close/ungrab/unmap").start();
-            if let Err(error) = close_helper(runtime, surface, None) {
+            if let Err(error) = close_helper(runtime, surface) {
                 eprintln!("flamewm-quick-control: popup close during shutdown failed: {error}");
                 first_error = Some(UiBackendError::Renderer(error.to_string()));
             }

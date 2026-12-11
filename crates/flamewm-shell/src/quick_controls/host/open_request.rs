@@ -85,7 +85,7 @@ pub(crate) fn open_request(
     let grab_result = grab(runtime, surface).map_err(|error| error.to_string());
     if let Err(error) = grab_result {
         drop(_grab);
-        let rolled_back = match close_helper(runtime, surface, None) {
+        let rolled_back = match close_helper(runtime, surface) {
             Ok(()) => true,
             Err(close_error) => {
                 eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");

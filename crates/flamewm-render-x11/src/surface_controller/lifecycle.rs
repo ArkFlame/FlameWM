@@ -234,6 +234,10 @@ impl SurfaceController {
         unsafe { instance.app.refresh_shape_mask(&instance.document) };
         // Immediate close drops any Fade/Lamp overlay without playing it.
         instance.overlay = None;
+        // A close mid-flight never reaches the overlay landing that consumes `grab_pending`
+        // (the overlay and slide flight are dropped here), so clear it or the next open
+        // grabs unasked.
+        instance.grab_pending = false;
         self.slides.cancel(id.get());
         Ok(())
     }

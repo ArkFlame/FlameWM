@@ -1113,6 +1113,22 @@ mod slide_exit_shape_regression {
             "hide_now must clear grab_pending so a closed popup cannot grab on its next open"
         );
     }
+
+    #[test]
+    fn close_surface_clears_grab_pending() {
+        let lifecycle = include_str!("../surface_controller/lifecycle.rs");
+        let close_surface = lifecycle
+            .split_once("pub fn close_surface(")
+            .expect("close_surface owner")
+            .1
+            .split_once("\n    }\n")
+            .expect("close_surface body end")
+            .0;
+        assert!(
+            close_surface.contains("instance.grab_pending = false"),
+            "close_surface must clear grab_pending so a closed popup cannot grab on its next open"
+        );
+    }
 }
 
 mod raise_targets_tests {
