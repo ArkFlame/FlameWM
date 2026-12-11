@@ -712,7 +712,7 @@ impl Props {
     }
 
     /// Everything `manage_x11` needs from a mapped window, in one pipelined batch: fullscreen
-    /// state, GTK frame extents, window material and both title properties. Five requests are
+    /// state, GTK frame extents, window material and both title properties. Six requests are
     /// queued before the first reply is awaited, so a managed map costs one round trip, not four.
     fn map_properties(&self, window: X11Window) -> MapProperties {
         READ32_MANY_GROUPS.hit();
