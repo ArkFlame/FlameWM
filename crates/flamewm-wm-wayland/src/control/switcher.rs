@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// (`crates/flamewm-wm-x11/src/wm/switcher_thumbs.rs`).
 const THUMB_CAP: usize = 24;
 
+/// Previews captured eagerly at open. Every other window is captured lazily, when it becomes the
+/// highlighted entry, so a long list costs no readbacks it never shows.
+const EAGER_CAPTURES: usize = 4;
+
 /// Sentinel entry for the virtual Desktop row. It is appended after every real window, has no
 /// preview and no capture, and selecting it reveals the desktop (`reveal_desktop`) instead of
 /// focusing a window. `WindowId::MAX` is never a model id.
@@ -125,22 +129,38 @@ pub(super) struct Switcher {
     selected: usize,
     /// Windows whose preview the render path still has to capture, in switcher order.
     pending: VecDeque<WindowId>,
-    /// Listed windows that repainted while open. Each is re-queued once `MIN_REFRESH` has passed.
+    /// Listed windows that repainted while open. Only the highlighted one is kept; it is re-queued
+    /// once `MIN_REFRESH` has passed.
     dirty: Vec<WindowId>,
+    /// The window focused when the switcher opened. Its preview is never captured or refreshed here.
+    origin: Option<WindowId>,
+    /// A preview was stored since the last publish; `flush_switcher_thumbs` emits once per frame.
+    emit_due: bool,
 }
 
 /// What `emit_switcher` publishes: window order, highlighted index, and one optional preview per entry.
 type SwitcherView = (Vec<WindowId>, usize, Vec<Option<SwitcherThumb>>);
 
-/// Previews queued for one open: the first `THUMB_CAP` visible windows in switcher order. A hidden
-/// window (minimised or on another workspace) keeps the frame it had when last visible.
-fn capture_queue(order: &[WindowId], hidden: impl Fn(WindowId) -> bool) -> VecDeque<WindowId> {
+/// Eager previews queued at open: the first `EAGER_CAPTURES` visible windows in switcher order,
+/// skipping the Desktop row, the window focused at open and hidden windows (minimised or on another
+/// workspace, which keep the frame they had when last visible).
+fn capture_queue(
+    order: &[WindowId],
+    origin: Option<WindowId>,
+    hidden: impl Fn(WindowId) -> bool,
+) -> VecDeque<WindowId> {
     order
         .iter()
         .copied()
-        .filter(|id| *id != DESKTOP_ENTRY && !hidden(*id))
-        .take(THUMB_CAP)
+        .filter(|id| *id != DESKTOP_ENTRY && Some(*id) != origin && !hidden(*id))
+        .take(EAGER_CAPTURES)
         .collect()
+}
+
+/// Pure rule: a capture is wanted for `id` when it is a real window other than the origin and its
+/// preview is missing or due (`refresh_due`, see `ThumbCache::refresh_due`).
+fn capture_wanted(id: WindowId, origin: Option<WindowId>, refresh_due: bool) -> bool {
+    id != DESKTOP_ENTRY && Some(id) != origin && refresh_due
 }
 
 impl Switcher {
@@ -149,15 +169,36 @@ impl Switcher {
         let thumbs = self.order.iter().map(|id| cache.wire(*id)).collect();
         (self.order.clone(), self.selected, thumbs)
     }
+
+    /// Queues a capture for the highlighted entry when it has none fresh. A queued highlight moves to
+    /// the front, so the window under the highlight is captured before the eager backlog.
+    fn queue_highlight(&mut self, cache: &ThumbCache, now: Instant) {
+        let Some(id) = self.order.get(self.selected).copied() else {
+            return;
+        };
+        if !capture_wanted(id, self.origin, cache.refresh_due(id, now)) {
+            return;
+        }
+        self.pending.retain(|queued| *queued != id);
+        self.pending.push_front(id);
+    }
 }
 
 /// Shows the desktop by hiding the visible windows through the show-desktop toggle, which keeps
 /// the hidden set so a later pick restores exactly those windows. Nothing is closed. A desktop
 /// that is already shown stays shown.
 fn reveal_desktop(state: &mut State) {
+    // A visible fullscreen window is minimised like any other. Minimising sets only `minimized`, so
+    // its `mode` stays Fullscreen and restore brings it back fullscreen with no mode change. The
+    // refocus and capture transition below release the game's keyboard focus and pointer capture.
     if !state.model.show_desktop_shown() {
         state.model.toggle_show_desktop();
     }
+    // The hidden windows leave the stack, so the focused one (minimised by the toggle) must lose the
+    // keyboard too: otherwise the old window keeps its lock, its capture and the hidden cursor.
+    // Same order as the show-desktop shortcut (toggle, then refocus), plus the capture transition.
+    state.refocus();
+    state.capture_owner_transition();
     state.request_redraw();
 }
 
@@ -214,6 +255,107 @@ fn switcher_has_window(order: &[WindowId]) -> bool {
     order.iter().any(|id| *id != DESKTOP_ENTRY)
 }
 
+impl State {
+    /// Output-sized bound `(x, y, w, h)` of the Alt+Tab card, in layout coordinates. The shell places
+    /// the card on the focused fullscreen window's output (`fullscreen_focus_output`), clamped inside
+    /// it, so that output's rect contains the card. `None` when no focused fullscreen window exists:
+    /// the shell then uses the panel output, which the WM does not know, and the veto must hold.
+    /// Outputs never overlap, so a bound on another output cannot paint over this output's scanout.
+    #[cfg(feature = "drm")]
+    pub(crate) fn switcher_card_bound(&self) -> Option<(i32, i32, i32, i32)> {
+        let focused = self.focused?;
+        let window = self.model.get(focused)?;
+        // Same output list the veto's `output_rect_on` reads: the placed row, or the single output.
+        // An empty `layout_outputs` falls back to `[output_rect()]`; only an empty `pointer_layout` yields no bound.
+        let single = [self.output_rect()];
+        let outputs: &[crate::model::Rect] = if self.layout_outputs.is_empty() {
+            &single
+        } else {
+            &self.pointer_layout
+        };
+        card_bound_for_focus(
+            window.mode == crate::model::Mode::Fullscreen,
+            window.rect,
+            outputs,
+        )
+    }
+}
+
+/// Pure core of [`State::switcher_card_bound`]. A fullscreen focus yields the rect of the output the
+/// focused window overlaps most (the card's output), so the card and the veto share one rect. Anything
+/// else, or a focus that overlaps no listed output (missing from the snapshot), yields `None`: the
+/// card may be anywhere, so the veto must hold.
+#[cfg(feature = "drm")]
+fn card_bound_for_focus(
+    focused_fullscreen: bool,
+    focus_rect: crate::model::Rect,
+    outputs: &[crate::model::Rect],
+) -> Option<(i32, i32, i32, i32)> {
+    if !focused_fullscreen {
+        return None;
+    }
+    let index = crate::output_layout::output_for_rect(outputs, focus_rect)?;
+    let output = outputs[index];
+    Some((output.x, output.y, output.w, output.h))
+}
+
+#[cfg(all(test, feature = "drm"))]
+mod card_bound_tests {
+    use super::card_bound_for_focus;
+    use crate::model::Rect;
+    use crate::scanout_overlay_veto::switcher_card_overlaps;
+
+    const LEFT: Rect = Rect::new(0, 0, 1920, 1080);
+    const RIGHT: Rect = Rect::new(1920, 0, 1920, 1080);
+
+    #[test]
+    fn non_fullscreen_focus_has_no_card_bound() {
+        assert_eq!(card_bound_for_focus(false, RIGHT, &[LEFT, RIGHT]), None);
+    }
+
+    #[test]
+    fn fullscreen_focus_bounds_the_card_to_its_output_rect() {
+        assert_eq!(
+            card_bound_for_focus(true, RIGHT, &[LEFT, RIGHT]),
+            Some((1920, 0, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn card_output_is_the_only_vetoed_output() {
+        let outputs = [LEFT, RIGHT];
+        let bound = card_bound_for_focus(true, RIGHT, &outputs);
+        assert!(switcher_card_overlaps(bound, (1920, 0, 1920, 1080)));
+        assert!(!switcher_card_overlaps(bound, (0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn focus_missing_from_snapshot_fails_safe() {
+        // Focus sits on no listed output: no bound, so the veto holds on every output.
+        let bound = card_bound_for_focus(true, Rect::new(5000, 0, 10, 10), &[LEFT, RIGHT]);
+        assert_eq!(bound, None);
+        assert!(switcher_card_overlaps(bound, (0, 0, 1920, 1080)));
+        assert_eq!(card_bound_for_focus(true, RIGHT, &[]), None);
+    }
+
+    #[test]
+    fn straddling_rect_picks_the_output_with_larger_overlap() {
+        // 120 px on LEFT, 280 px on RIGHT: RIGHT wins.
+        let straddle = Rect::new(1800, 0, 400, 100);
+        assert_eq!(
+            card_bound_for_focus(true, straddle, &[LEFT, RIGHT]),
+            Some((1920, 0, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn focus_lag_fullscreen_model_still_vetoes_its_output() {
+        // Shell snapshot may still say non-fullscreen; the WM model (fullscreen) decides the veto.
+        let bound = card_bound_for_focus(true, LEFT, &[LEFT, RIGHT]);
+        assert!(switcher_card_overlaps(bound, (0, 0, 1920, 1080)));
+    }
+}
+
 impl Service {
     /// Alt+Tab (`reverse` for Alt+Shift+Tab): the first press opens the switcher on the visible
     /// windows; each further press advances the highlight, and a further press shows the card at
@@ -232,6 +374,7 @@ impl Service {
                 });
                 switcher.selected =
                     advance_selection(switcher.selected, switcher.order.len(), reverse);
+                switcher.queue_highlight(&thumbs, Instant::now());
                 true
             }
             None => {
@@ -240,12 +383,17 @@ impl Service {
                     return;
                 }
                 thumbs.begin_open();
-                *slot = Some(Switcher {
-                    pending: capture_queue(&order, |id| state.model.is_hidden(id)),
+                let origin = state.focused;
+                let mut opened = Switcher {
+                    pending: capture_queue(&order, origin, |id| state.model.is_hidden(id)),
                     selected: open_selection(order.len(), reverse),
                     order,
                     dirty: Vec::new(),
-                });
+                    origin,
+                    emit_due: false,
+                };
+                opened.queue_highlight(&thumbs, Instant::now());
+                *slot = Some(opened);
                 // The render path captures the queued previews on the next frame.
                 state.request_redraw();
                 // First open shows the title/icon card at once; previews arrive later.
@@ -317,18 +465,33 @@ impl Service {
 
     /// Keeps a rendered preview for the open switcher and republishes the list. With no open
     /// switcher, or a preview the cache refuses, nothing is published.
+    /// The publish is deferred to `flush_switcher_thumbs`, so one frame's captures share one emit.
     pub(crate) fn store_switcher_thumb(&self, id: WindowId, thumb: SwitcherThumb) {
         let mut thumbs = self.thumbs.borrow_mut();
-        let slot = self.switcher.borrow();
-        let Some(switcher) = slot.as_ref() else {
+        let mut slot = self.switcher.borrow_mut();
+        let Some(switcher) = slot.as_mut() else {
             return;
         };
         if !thumbs.store(id, thumb) {
             return;
         }
+        switcher.emit_due = true;
+    }
+
+    /// Publishes the switcher once when previews were stored since the last publish. Called once per
+    /// render pass after its captures, so N captures cost one signal.
+    pub(crate) fn flush_switcher_thumbs(&self) {
+        let mut slot = self.switcher.borrow_mut();
+        let Some(switcher) = slot.as_mut() else {
+            return;
+        };
+        if !std::mem::take(&mut switcher.emit_due) {
+            return;
+        }
+        let mut thumbs = self.thumbs.borrow_mut();
         let view = switcher.view(&mut thumbs);
-        drop(slot);
         drop(thumbs);
+        drop(slot);
         self.emit_switcher(Some(view), false);
     }
 
@@ -340,7 +503,9 @@ impl Service {
         let Some(switcher) = slot.as_mut() else {
             return false;
         };
-        if !switcher.order.contains(&id) || switcher.pending.contains(&id) {
+        // Only the highlighted window is refreshed; the origin keeps its preview from earlier opens.
+        let highlighted = switcher.order.get(switcher.selected).copied();
+        if highlighted != Some(id) || switcher.origin == Some(id) || switcher.pending.contains(&id) {
             return false;
         }
         if !switcher.dirty.contains(&id) {
@@ -357,7 +522,12 @@ impl Service {
             return false;
         };
         let thumbs = self.thumbs.borrow();
+        let highlighted = switcher.order.get(switcher.selected).copied();
         for id in std::mem::take(&mut switcher.dirty) {
+            // A window that is no longer highlighted drops its refresh; highlight queues it again.
+            if Some(id) != highlighted {
+                continue;
+            }
             if !thumbs.refresh_due(id, now) {
                 switcher.dirty.push(id);
             } else if !switcher.pending.contains(&id) {
@@ -590,13 +760,15 @@ mod desktop_row_tests {
 
     #[test]
     fn desktop_row_never_gets_a_capture_and_survives_pruning() {
-        let queue = capture_queue(&[1, DESKTOP_ENTRY, 3], |_| false);
+        let queue = capture_queue(&[1, DESKTOP_ENTRY, 3], None, |_| false);
         assert_eq!(queue, VecDeque::from([1, 3]));
         let mut switcher = Switcher {
             order: vec![10, DESKTOP_ENTRY],
             selected: 1,
             pending: VecDeque::from([10]),
             dirty: vec![10],
+            origin: None,
+            emit_due: false,
         };
         prune_gone(&mut switcher, |id| id == DESKTOP_ENTRY);
         assert_eq!(switcher.order, vec![DESKTOP_ENTRY]);
@@ -708,18 +880,29 @@ mod thumb_tests {
     }
 
     #[test]
-    fn capture_queue_is_capped_in_switcher_order() {
+    fn capture_queue_is_eager_capped_in_switcher_order() {
         let order: Vec<WindowId> = (0..THUMB_CAP as WindowId + 5).collect();
-        let queue = capture_queue(&order, |_| false);
-        assert_eq!(queue.len(), THUMB_CAP);
+        let queue = capture_queue(&order, None, |_| false);
+        assert_eq!(queue.len(), EAGER_CAPTURES);
         assert_eq!(queue.front(), Some(&0));
-        assert_eq!(queue.back(), Some(&(THUMB_CAP as WindowId - 1)));
+        assert_eq!(queue.back(), Some(&(EAGER_CAPTURES as WindowId - 1)));
     }
 
     #[test]
     fn capture_queue_skips_hidden_windows() {
-        let queue = capture_queue(&[1, 2, 3], |id| id == 2);
+        let queue = capture_queue(&[1, 2, 3], None, |id| id == 2);
         assert_eq!(queue, VecDeque::from([1, 3]));
+    }
+
+    #[test]
+    fn capture_queue_and_refresh_never_touch_the_origin() {
+        // The window focused at open is not captured at open, nor refreshed as the highlight.
+        let queue = capture_queue(&[1, 2, 3], Some(1), |_| false);
+        assert_eq!(queue, VecDeque::from([2, 3]));
+        assert!(!capture_wanted(1, Some(1), true));
+        assert!(!capture_wanted(DESKTOP_ENTRY, None, true));
+        assert!(capture_wanted(2, Some(1), true));
+        assert!(!capture_wanted(2, Some(1), false));
     }
 
     fn switcher_over(order: &[WindowId], selected: usize) -> Switcher {
@@ -728,6 +911,8 @@ mod thumb_tests {
             selected,
             pending: order.iter().copied().collect(),
             dirty: order.to_vec(),
+            origin: None,
+            emit_due: false,
         }
     }
 

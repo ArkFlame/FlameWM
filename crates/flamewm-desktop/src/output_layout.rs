@@ -2,6 +2,7 @@
 //! pointer-to-output mapping and panel subtraction. Moved verbatim from `main.rs`.
 
 use super::*;
+use flamewm_api::panels::{PanelEdge, PanelsSnapshot};
 
 /// Root geometry comes from the actual X root through the X11 runtime owner.
 /// The root-sized surface paints wallpaper under panels; per-output grids subtract panel geometry.
@@ -287,17 +288,45 @@ pub(super) fn projected_cells(state: &DesktopState) -> Vec<(OutputId, Cell)> {
         .collect()
 }
 
+/// Layout-relevant projection of a panels snapshot: each visible panel's output, edge and bar
+/// rect. Task entries, pins and revisions are absent, so task-strip churn leaves it unchanged.
+pub(super) fn panel_layout_key(snapshot: &PanelsSnapshot) -> Vec<(OutputId, PanelEdge, Rect)> {
+    snapshot
+        .panels
+        .iter()
+        .filter(|panel| panel.visible)
+        .map(|panel| (panel.output.clone(), panel.edge, panel.geometry))
+        .collect()
+}
+
+/// Remembers the last panel layout key seen on the signal path. The UI thread re-resolves the
+/// output layout only when a snapshot changes that key, or when none has been seen yet.
+#[derive(Default)]
+pub(super) struct PanelLayoutGate {
+    last: Option<Vec<(OutputId, PanelEdge, Rect)>>,
+}
+
+impl PanelLayoutGate {
+    /// True when the snapshot changes the layout key (or is the first one seen).
+    pub(super) fn observe(&mut self, snapshot: &PanelsSnapshot) -> bool {
+        let key = panel_layout_key(snapshot);
+        if self.last.as_ref() == Some(&key) {
+            return false;
+        }
+        self.last = Some(key);
+        true
+    }
+}
+
 fn panel_geometries() -> Result<Vec<(OutputId, Rect)>, String> {
     let client = ControlClient::connect(BusKind::Session).map_err(|error| format!("{error:?}"))?;
     match client.call_with_timeout(
         &ControlRequest::GetPanels,
         std::time::Duration::from_secs(2),
     ) {
-        Ok(ControlResponse::Panels(snapshot)) => Ok(snapshot
-            .panels
+        Ok(ControlResponse::Panels(snapshot)) => Ok(panel_layout_key(&snapshot)
             .into_iter()
-            .filter(|panel| panel.visible)
-            .map(|panel| (panel.output, panel.geometry))
+            .map(|(output, _, geometry)| (output, geometry))
             .collect()),
         Ok(response) => Err(format!("GetPanels returned {response:?}")),
         Err(error) => Err(error.message.clone()),
@@ -340,4 +369,67 @@ pub(super) fn subtract_panel_strip(mut area: Rect, panel: Rect) -> Rect {
         }
     }
     area
+}
+
+#[cfg(test)]
+mod panel_gate_tests {
+    use super::*;
+    use flamewm_api::panels::{PanelSnapshot, PanelsSnapshot, TaskEntry, TaskEntryKind};
+    use flamewm_api::{DesktopAppId, TaskEntryId};
+
+    fn panel(edge: PanelEdge) -> PanelSnapshot {
+        PanelSnapshot {
+            output: OutputId::new("DP-1"),
+            edge,
+            logical_size: 40,
+            visible: true,
+            geometry: Rect::new(0, 1040, 1920, 40),
+            window: Rect::new(0, 1040, 1920, 40),
+        }
+    }
+
+    fn snapshot(edge: PanelEdge, tasks: usize) -> PanelsSnapshot {
+        PanelsSnapshot {
+            revision: tasks as u64,
+            panels: vec![panel(edge)],
+            tasks: (0..tasks)
+                .map(|index| TaskEntry {
+                    id: TaskEntryId::new(format!("task-{index}")),
+                    app_id: DesktopAppId::new("app"),
+                    kind: TaskEntryKind::PinnedSlot { window: None },
+                    order_index: index,
+                })
+                .collect(),
+            pinned_apps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn first_snapshot_always_opens_the_gate() {
+        let mut gate = PanelLayoutGate::default();
+        assert!(gate.observe(&snapshot(PanelEdge::Bottom, 0)));
+    }
+
+    #[test]
+    fn tasks_only_change_keeps_gate_closed() {
+        let mut gate = PanelLayoutGate::default();
+        assert!(gate.observe(&snapshot(PanelEdge::Bottom, 0)));
+        assert!(!gate.observe(&snapshot(PanelEdge::Bottom, 3)));
+        assert!(!gate.observe(&snapshot(PanelEdge::Bottom, 1)));
+    }
+
+    #[test]
+    fn edge_change_opens_gate() {
+        let mut gate = PanelLayoutGate::default();
+        assert!(gate.observe(&snapshot(PanelEdge::Bottom, 2)));
+        assert!(gate.observe(&snapshot(PanelEdge::Top, 2)));
+        assert!(!gate.observe(&snapshot(PanelEdge::Top, 2)));
+    }
+
+    #[test]
+    fn hidden_panel_is_excluded_from_key() {
+        let mut hidden = snapshot(PanelEdge::Bottom, 0);
+        hidden.panels[0].visible = false;
+        assert!(panel_layout_key(&hidden).is_empty());
+    }
 }

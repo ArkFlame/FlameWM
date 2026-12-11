@@ -612,8 +612,10 @@ pub struct State {
     /// A captured-cursor owner changed inside smithay's pointer dispatch (`cursor_image` fires
     /// while `PointerHandle` holds its inner mutex). The capture re-sync must not re-enter the
     /// pointer from that callback: it locks the same mutex and deadlocks the main thread (the
-    /// watchdog caught exactly that, `futex_do_wait`). The flag defers it to `drain_capture_resync`.
-    pub capture_resync_pending: bool,
+    /// watchdog caught exactly that, `futex_do_wait`). The request defers it to `drain_capture_resync`.
+    /// `Some(gen)` carries the capture-owner generation it was queued under; a drain under a newer
+    /// generation drops it instead of re-applying an owner that has since changed.
+    pub capture_resync_pending: Option<u64>,
     /// `zwlr_screencopy` copies waiting for the next render's readback.
     pub screencopy_pending: Vec<crate::screencopy::PendingCopy>,
     pub xdg_shell: XdgShellState,
@@ -633,6 +635,13 @@ pub struct State {
     pub data_device: DataDeviceState,
     /// Primary selection, xdg-activation and idle-inhibit state (see `compat`).
     pub compat: crate::compat::CompatState,
+    /// `zwp_keyboard_shortcuts_inhibit_manager_v1` global. Policy in `input::keyboard`.
+    pub(crate) keyboard_shortcuts_inhibit:
+        smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+    /// The inhibitor currently activated for the keyboard focus (at most one). Kept so focus
+    /// changes can deactivate it; smithay offers no list of activated inhibitors.
+    pub(crate) active_shortcuts_inhibitor:
+        Option<smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor>,
     pub popups: PopupManager,
     /// Explicit xdg popup grab in force (keyboard capture and outside-press dismissal), if any.
     pub popup_grab: Option<crate::popup_grab::PopupGrabState>,
@@ -878,6 +887,10 @@ impl State {
         let mut seat_state = SeatState::new();
         let data_device = DataDeviceState::new::<State>(&display);
         let compat = crate::compat::CompatState::new(&display);
+        let keyboard_shortcuts_inhibit =
+            smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<State>(
+                &display,
+            );
         let _viewporter = ViewporterState::new::<State>(&display);
         let idle_notify = crate::idle_notify::init(&display, loop_handle.clone());
         let tearing_global = Some(crate::handlers::init_tearing_global(&display));
@@ -927,7 +940,7 @@ impl State {
             lock_cover: crate::lock_cover::LockCover::default(),
             session_locked: false,
             gesture_open: Default::default(),
-            capture_resync_pending: false,
+            capture_resync_pending: None,
             screencopy_pending: Vec::new(),
             display,
             loop_signal,
@@ -944,6 +957,8 @@ impl State {
             seat_state,
             data_device,
             compat,
+            keyboard_shortcuts_inhibit,
+            active_shortcuts_inhibitor: None,
             popups: PopupManager::default(),
             popup_grab: None,
             seat,
@@ -1456,7 +1471,8 @@ impl State {
         // full rect (G05). Only the windows suspended on that output are touched.
         for name in &names {
             for id in self.model.suspended_fullscreen_on(name) {
-                self.set_fullscreen_requested(id, Some(name.as_str()), true);
+                // Compositor re-request, not a client ask: must not set `fullscreen_requested`.
+                self.reapply_fullscreen_on(id, Some(name.as_str()), true);
             }
         }
         let changed = changed_work_areas(&self.cached_work_areas, &current);

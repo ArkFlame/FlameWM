@@ -14,7 +14,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use flamewm_frame_source::{
     DamageRect, DmabufFrame, DmabufFrameSource, FrameFormat, LeaseError, SlotBook,
@@ -22,6 +22,7 @@ use flamewm_frame_source::{
 };
 
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::utils::{Clock, Monotonic};
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -45,10 +46,14 @@ const BPP: usize = 4;
 
 /// A frame whose `copy` request is waiting for the next render. `with_damage` records a
 /// `copy_with_damage` request so `serve` can send the required damage event before `ready`.
+/// `output` is the exact name of the output the client's `wl_output` resolved to; the readback
+/// must serve that output only. `overlay_cursor` is the client's cursor request.
 pub struct PendingCopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
     pub with_damage: bool,
+    pub output: String,
+    pub overlay_cursor: bool,
 }
 
 /// One output's export ring: the slot book plus the dmabuf published into each slot, with the
@@ -318,6 +323,19 @@ pub struct FrameData {
     failed: AtomicBool,
     width: u32,
     height: u32,
+    output: String,
+    overlay_cursor: bool,
+}
+
+/// Decides which output a capture may serve. `requested` is the name the client's `wl_output`
+/// resolved to (`None` when it is unknown); `live` is the output the renderer exports. Only an
+/// exact match is served: an unknown `wl_output` or another monitor is refused, never substituted.
+#[must_use]
+pub fn capture_output_name(requested: Option<&str>, live: &str) -> Option<String> {
+    match requested {
+        Some(name) if !live.is_empty() && name == live => Some(name.to_owned()),
+        _ => None,
+    }
 }
 
 /// What a `copy` request is allowed to do with a frame.
@@ -341,6 +359,23 @@ impl FrameData {
             failed: AtomicBool::new(refused),
             width,
             height,
+            output: String::new(),
+            overlay_cursor: false,
+        }
+    }
+
+    /// A frame bound to the resolved `output`. `refused` must be set when the output is unknown.
+    fn for_output(
+        width: u32,
+        height: u32,
+        refused: bool,
+        output: String,
+        overlay_cursor: bool,
+    ) -> Self {
+        Self {
+            output,
+            overlay_cursor,
+            ..Self::new(width, height, refused)
         }
     }
 
@@ -391,13 +426,18 @@ pub fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Optio
     Some(out)
 }
 
-/// Seconds and nanoseconds since the Unix epoch, split the way `ready` expects.
+/// `CLOCK_MONOTONIC` now, split the way `ready` expects. Same clock domain as the
+/// `wp_presentation` feedback and frame-callback stamps elsewhere in this crate.
 fn timestamp() -> (u32, u32, u32) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    ((secs >> 32) as u32, secs as u32, now.subsec_nanos())
+    let now: Duration = Clock::<Monotonic>::new().now().into();
+    split_timestamp_nanos(now.as_nanos() as u64)
+}
+
+/// Splits nanoseconds into `(tv_sec_hi, tv_sec_lo, tv_nsec)` for `zwlr_screencopy_frame_v1.ready`.
+fn split_timestamp_nanos(nanos: u64) -> (u32, u32, u32) {
+    let secs = nanos / 1_000_000_000;
+    let nsec = (nanos % 1_000_000_000) as u32;
+    ((secs >> 32) as u32, secs as u32, nsec)
 }
 
 /// Writes `xrgb` (stride `width * 4`) into a client `wl_shm` buffer.
@@ -523,12 +563,26 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            zwlr_screencopy_manager_v1::Request::CaptureOutput { frame, .. } => {
+            zwlr_screencopy_manager_v1::Request::CaptureOutput {
+                frame,
+                overlay_cursor,
+                output,
+            } => {
                 let size = state.screencopy_output_size();
                 let locked = state.session_locked;
-                let data = FrameData::new(size.0, size.1, locked);
+                let requested = smithay::output::Output::from_resource(&output).map(|o| o.name());
+                let target = capture_output_name(requested.as_deref(), &state.output.name());
+                // An unknown wl_output (or one that is not the exported output) is refused.
+                let refused = locked || target.is_none();
+                let data = FrameData::for_output(
+                    size.0,
+                    size.1,
+                    refused,
+                    target.unwrap_or_default(),
+                    overlay_cursor != 0,
+                );
                 let frame = data_init.init(frame, data);
-                announce(&frame, size, locked);
+                announce(&frame, size, refused);
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion { frame, .. } => {
                 // Region capture is not implemented: refuse, the client falls back to full output.
@@ -589,6 +643,8 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
                     frame: resource.clone(),
                     buffer,
                     with_damage,
+                    output: data.output.clone(),
+                    overlay_cursor: data.overlay_cursor,
                 });
                 state.request_redraw();
             }
@@ -601,6 +657,15 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_split_carries_high_seconds_and_nanos() {
+        assert_eq!(split_timestamp_nanos(0), (0, 0, 0));
+        assert_eq!(split_timestamp_nanos(1_500_000_000), (0, 1, 500_000_000));
+        // 2^32 whole seconds plus 7 ns: the high word is 1, the low word 0.
+        let nanos = (1u64 << 32) * 1_000_000_000 + 7;
+        assert_eq!(split_timestamp_nanos(nanos), (1, 0, 7));
+    }
 
     #[test]
     fn rgba_readback_becomes_xrgb_rows_with_opaque_alpha() {
@@ -654,6 +719,20 @@ mod tests {
         assert!(data.mark_failed());
         assert!(!data.mark_failed());
         assert_eq!(data.copy_action(true), CopyAction::AlreadyUsed);
+    }
+
+    #[test]
+    fn capture_serves_only_the_exported_output() {
+        assert_eq!(
+            capture_output_name(Some("DP-1"), "DP-1"),
+            Some("DP-1".to_owned())
+        );
+        // Another monitor is refused, never substituted with the exported one.
+        assert_eq!(capture_output_name(Some("DP-2"), "DP-1"), None);
+        // An unknown wl_output is refused.
+        assert_eq!(capture_output_name(None, "DP-1"), None);
+        // No exported output name means nothing can match.
+        assert_eq!(capture_output_name(Some(""), ""), None);
     }
 
     #[test]

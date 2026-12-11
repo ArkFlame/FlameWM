@@ -23,17 +23,23 @@ use crate::audio_protocol::{AudioRequest, SnapshotDecoder, encode_request};
 /// Executable name of the helper, installed next to the WM binary.
 pub const HELPER_BINARY: &str = "flamewm-audio-helper";
 
-/// A helper that cannot start retries on a doubling schedule, never a fixed short tick.
-const RETRY_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
-const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(8);
+/// A helper that cannot start retries on a doubling schedule (1, 2, 4, 8, 16, then capped at 30 s),
+/// never a fixed short tick.
+const RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
+const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Delay before the next spawn after `failures` consecutive failures. Pure: 1 failure waits 1 s,
+/// 2 wait 2 s, 3 wait 4 s, 4 wait 8 s, 5 wait 16 s, and 6 or more wait the 30 s cap.
+fn backoff_delay(failures: u8) -> std::time::Duration {
+    let shift = u32::from(failures.saturating_sub(1).min(5));
+    RETRY_FLOOR.saturating_mul(1_u32 << shift).min(RETRY_CAP)
+}
 
 /// Arm the bounded retry window after a failed spawn or a crashed helper, so an absent backend
 /// is not respawned in a tight loop on every subsequent request.
 fn schedule_retry(process: &mut Process) {
     process.failures = process.failures.saturating_add(1);
-    let shift = u32::from(process.failures.min(7));
-    let delay = RETRY_FLOOR.saturating_mul(1_u32 << shift).min(RETRY_CAP);
-    process.retry_at = Some(std::time::Instant::now() + delay);
+    process.retry_at = Some(std::time::Instant::now() + backoff_delay(process.failures));
 }
 
 type SnapshotCallback = Box<dyn FnMut(AudioSnapshot) + Send>;
@@ -198,11 +204,12 @@ impl Core {
             let Some(session) = process.session.as_mut() else {
                 break;
             };
+            // An accepted write proves nothing: a helper that dies at connect still takes the line
+            // into its pipe. The failure count resets only when a helper reports it is available.
             if writeln!(session.stdin, "{line}")
                 .and_then(|()| session.stdin.flush())
                 .is_ok()
             {
-                process.failures = 0;
                 return Ok(());
             }
             if let Some(session) = process.session.take() {
@@ -290,6 +297,10 @@ fn read_events(
                     let mut state = lock(process);
                     state.last_generation = snapshot.generation;
                     state.last_server_generation = snapshot.server_generation;
+                    // Only a helper that connected to its backend clears the backoff.
+                    if snapshot.availability == ServiceAvailability::Available {
+                        state.failures = 0;
+                    }
                 }
                 if let Ok(mut emit) = callback.lock() {
                     emit(snapshot);
@@ -595,5 +606,15 @@ mod tests {
         };
         assert_eq!(failures, 1);
         assert!(retry_at.is_some());
+    }
+
+    // REGRESSION: a helper that exits at PulseAudio connect still accepts the write, so the old
+    // reset-on-write kept failures at 0 and the delay stuck at 600 ms. Backoff must grow 1,2,4,8,16,30 s.
+    #[test]
+    fn backoff_doubles_from_one_second_to_thirty_second_cap() {
+        let delays: Vec<u64> = (1..=7).map(|n| backoff_delay(n).as_secs()).collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(backoff_delay(0).as_secs(), 1);
+        assert_eq!(backoff_delay(u8::MAX), RETRY_CAP);
     }
 }

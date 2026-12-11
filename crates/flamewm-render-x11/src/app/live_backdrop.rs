@@ -75,6 +75,18 @@ struct XPropertyEventFields {
     state: c_int,
 }
 
+/// The fields of `XDamageNotifyEvent` this module reads: the common prefix, then `drawable`, the
+/// damaged frame (Xlib's `damage.h` layout; the damaged area is relative to that frame).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XDamageNotifyFields {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: crate::xlib::Bool,
+    display: *mut Display,
+    drawable: c_ulong,
+}
+
 type NameWindowPixmapFn = unsafe extern "C" fn(*mut Display, Window) -> Pixmap;
 type DamageQueryExtensionFn = unsafe extern "C" fn(*mut Display, *mut c_int, *mut c_int) -> Bool;
 type DamageCreateFn = unsafe extern "C" fn(*mut Display, Drawable, c_int) -> c_ulong;
@@ -310,11 +322,19 @@ pub(crate) enum LiveFrame {
     Pixels(Vec<u32>),
 }
 
-/// FNV-1a over the sampled pixel bytes. Collisions only cost one stale frame.
+/// FNV-1a over the sampled pixel bytes, folding 8 bytes per step (the trailing bytes one at a
+/// time). The value is only compared within one run, never persisted. Collisions only cost one
+/// stale frame.
 fn hash_pixels(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut chunks = bytes.chunks_exact(8);
+    let tail = chunks.remainder();
+    let hash = chunks.fold(0xcbf2_9ce4_8422_2325_u64, |hash, chunk| {
+        let word = u64::from_le_bytes(chunk.try_into().expect("chunks_exact yields 8 bytes"));
+        (hash ^ word).wrapping_mul(PRIME)
+    });
+    tail.iter()
+        .fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(PRIME))
 }
 
 /// Records `key` as the composed image and reports whether it equalled the previous one, so the
@@ -392,6 +412,16 @@ fn overlaps(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
     i64::from(a.0) < bx1 && i64::from(b.0) < ax1 && i64::from(a.1) < by1 && i64::from(b.1) < ay1
 }
 
+/// Whether a damage report on a frame whose cached root rect is `frame` can change the backdrop
+/// composed over `backdrop`. A frame with no cached rect (unknown, or not composited) stays
+/// relevant: only a known rect that misses the backdrop is skipped.
+fn damage_relevant(frame: Option<Option<FrameRect>>, backdrop: FrameRect) -> bool {
+    match frame {
+        Some(Some(rect)) => overlaps(rect, backdrop),
+        _ => true,
+    }
+}
+
 /// Small-target rect `(x, y, w, h)` covering the part of root rect `area` inside `rect`, at
 /// `factor` root pixels per target pixel. `None` when they do not overlap.
 fn target_rect(
@@ -442,8 +472,13 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
     // SAFETY: type_ is the common discriminator at the start of every XEvent variant.
     let kind = unsafe { event.type_ };
     if kind == ctx.damage_event_base {
-        ctx.cache.note_damage();
-        return (true, true);
+        // SAFETY: the discriminator is the damage notify type; the struct is its Xlib prefix.
+        let drawable = unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).drawable };
+        let relevant = damage_relevant(ctx.cache.attrs.get(&drawable).copied(), ctx.rect);
+        if relevant {
+            ctx.cache.note_damage();
+        }
+        return (true, relevant);
     }
     // SAFETY: xany is the common prefix of every event.
     if unsafe { event.xany.window } != ctx.root {
@@ -719,11 +754,13 @@ impl LiveScene {
         self.last_refresh = Some(Instant::now());
         // SAFETY: every picture below lives on `display`; solid fills are freed after use.
         unsafe { self.paint_base(display, target, rect, factor, size) };
-        let behind = if covers_allowed(locked) {
-            unsafe { self.frames_behind(display, window, frames.as_ref(), rect) }
-        } else {
-            Vec::new()
-        };
+        // The previous refresh's list is taken, cleared and refilled, so its allocation is reused.
+        // `self.behind` stays empty until the assignment below; nothing between reads it.
+        let mut behind = std::mem::take(&mut self.behind);
+        behind.clear();
+        if covers_allowed(locked) {
+            unsafe { self.frames_behind(display, window, frames.as_ref(), rect, &mut behind) };
+        }
         for frame in &behind {
             unsafe { self.compose_frame(display, target, *frame, rect, factor, size) };
         }
@@ -969,15 +1006,16 @@ impl LiveScene {
     }
 
     /// Viewable redirected frames stacked below `window`'s top-level ancestor that overlap
-    /// `rect`, bottom first. The root tree and each frame's attributes are only re-queried after
-    /// an event that can change them.
+    /// `rect`, bottom first, pushed into `behind` (cleared by the caller). The root tree and each
+    /// frame's attributes are only re-queried after an event that can change them.
     unsafe fn frames_behind(
         &mut self,
         display: *mut Display,
         window: Window,
         frames: &[Window],
         rect: (i32, i32, u32, u32),
-    ) -> Vec<Behind> {
+        behind: &mut Vec<Behind>,
+    ) {
         let stack = match cached_stack(&self.cache) {
             Some(stack) => stack,
             None => {
@@ -996,9 +1034,8 @@ impl LiveScene {
             }
         }
         let Some(position) = stack.iter().position(|w| *w == self.own_top) else {
-            return Vec::new();
+            return;
         };
-        let mut behind = Vec::new();
         for &candidate in stack[..position].iter().filter(|w| frames.contains(w)) {
             let Some(outer) = (unsafe { self.frame_rect(display, candidate) }) else {
                 continue;
@@ -1010,7 +1047,6 @@ impl LiveScene {
                 });
             }
         }
-        behind
     }
 
     unsafe fn compose_frame(
@@ -1411,6 +1447,16 @@ mod tests {
     }
 
     #[test]
+    fn damage_relevant_skips_only_frames_known_to_miss_the_backdrop() {
+        let backdrop = (100, 100, 200, 200);
+        assert!(!damage_relevant(Some(Some((0, 0, 50, 50))), backdrop));
+        assert!(damage_relevant(Some(Some((250, 150, 50, 50))), backdrop));
+        assert!(damage_relevant(Some(Some((50, 50, 60, 60))), backdrop));
+        assert!(damage_relevant(Some(None), backdrop));
+        assert!(damage_relevant(None, backdrop));
+    }
+
+    #[test]
     fn no_op_refresh_needs_same_geometry_and_no_invalidation() {
         let clean = CleanKey {
             rect: (0, 0, 100, 80),
@@ -1526,6 +1572,22 @@ mod tests {
         changed[255] ^= 1;
         assert_eq!(hash_pixels(&base), hash_pixels(&base.clone()));
         assert_ne!(hash_pixels(&base), hash_pixels(&changed));
+    }
+
+    #[test]
+    fn hash_covers_every_byte_including_the_word_tail() {
+        // 8-byte folding: lengths that are not multiples of 8 must still hash their tail bytes,
+        // and a byte inside a full word must change the hash.
+        for len in [0_usize, 1, 7, 8, 9, 13, 16, 31] {
+            let base = (0..len).map(|i| i as u8).collect::<Vec<u8>>();
+            assert_eq!(hash_pixels(&base), hash_pixels(&base.clone()), "len {len}");
+            for at in 0..len {
+                let mut changed = base.clone();
+                changed[at] ^= 0x80;
+                assert_ne!(hash_pixels(&base), hash_pixels(&changed), "len {len} byte {at}");
+            }
+        }
+        assert_ne!(hash_pixels(&[0; 8]), hash_pixels(&[0; 9]));
     }
 
     /// The frames slice `compose` borrows after a frame change: only the invalidated list is

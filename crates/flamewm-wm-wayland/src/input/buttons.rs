@@ -96,6 +96,15 @@ impl State {
         let mut consumed = ends_grab;
 
         if !pressed {
+            // A Super grab of a fullscreen window that never passed the drag threshold moves nothing:
+            // drop it here. A grab past the threshold detaches and is rebased before the commit below.
+            if let Some(grab) = self.grab {
+                let location = self.pointer;
+                if self.settle_fullscreen_grab(grab, location).is_none() {
+                    self.grab = None;
+                    self.last_title_click = None;
+                }
+            }
             if let Some(Grab::Move {
                 id,
                 pointer,
@@ -195,6 +204,8 @@ impl State {
                 if button == BTN_LEFT {
                     self.refresh_dock_struts();
                 }
+                // A fullscreen window grabbed by Super is detached lazily, on the first motion past the
+                // drag threshold (`settle_fullscreen_grab`); a bare click leaves it fullscreen.
                 if let Some(managed) = self.model.get(id).cloned() {
                     consumed = true;
                     self.grab = Some(if button == BTN_LEFT {

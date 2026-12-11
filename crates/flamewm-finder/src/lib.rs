@@ -109,6 +109,8 @@ enum Item {
 
 /// What the background worker sends the window: the application list first, then the file index.
 enum Loaded {
+    /// The live appearance settings, once the control service answers (defaults until then).
+    Settings(SettingsSnapshot),
     Apps(Vec<DesktopApplication>),
     /// Whether the session allows the log out action.
     Session(bool),
@@ -328,7 +330,9 @@ fn placeholder_due(now: Instant, due: Instant) -> Option<Instant> {
 }
 
 fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), String> {
-    let theme = initial_settings();
+    // Defaults for the first paint (the same value `initial_settings` falls back to); the live
+    // snapshot arrives on the worker below and is applied from the wake pipe.
+    let theme = SettingsSnapshot::new(0);
     let backdrop = window_backdrop(&theme);
     let mut document = decode_document(UI)?.with_window_backdrop(backdrop);
     let shared = Shared::default();
@@ -370,6 +374,19 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     // its own thread, so the UI thread never waits on the file before the first paint.
     let docs_rx = recent_docs::path(env::var_os("XDG_DATA_HOME"), env::var_os("HOME"))
         .map(recent_docs::load_later);
+    // The control-bus settings round trip runs here, never on the UI thread; its answer joins the
+    // loaded-data channel and wakes the window like the index does.
+    let settings_sender = sender.clone();
+    let mut settings_wake = index_writer.try_clone().map_err(|error| error.to_string())?;
+    std::thread::Builder::new()
+        .name("flamewm-finder-settings".into())
+        .spawn(move || {
+            let snapshot = initial_settings();
+            if settings_sender.send(Loaded::Settings(snapshot)).is_ok() {
+                let _ = settings_wake.write(&[1]);
+            }
+        })
+        .map_err(|error| error.to_string())?;
     std::thread::spawn(move || {
         // Background priority: the file walk must never compete with the UI thread.
         flamewm_integrations_linux::background::lower_current_thread();
@@ -514,6 +531,10 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             let mut changed = false;
             while let Ok(message) = wake_incoming.borrow().try_recv() {
                 match message {
+                    Loaded::Settings(snapshot) => {
+                        doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                        app.accept_settings(snapshot);
+                    }
                     Loaded::Apps(apps) => app.accept_apps(apps),
                     Loaded::Session(logout) => app.accept_session(logout),
                     Loaded::Frecency(frecency) => app.accept_frecency(frecency),

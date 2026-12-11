@@ -1,5 +1,21 @@
 use super::*;
 
+/// Root pointer state from one `QueryPointer` in `tick_edge_drag`, reused by the second tick of
+/// the same loop turn. `pending_since` ties it to one pending edge dwell.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EdgeSample {
+    pending_since: std::time::Instant,
+    same_screen: bool,
+    button1: bool,
+    pointer: RootPoint,
+}
+
+/// Whether the second edge tick must query the server. A held sample on the same edge is reused
+/// only when no event was drained since it was taken: any pointer change would have arrived as one.
+pub(super) fn edge_tick_needs_query(drained_events: usize, edge_active: bool) -> bool {
+    drained_events > 0 || !edge_active
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_enter(&mut self, event: EnterNotifyEvent) -> Result<(), ReplyError> {
         let source = resolve_frame_event_source(&self.registry, event.event, event.child);
@@ -515,9 +531,16 @@ impl<C: Connection> Wm<'_, C> {
     /// The reactor calls this at a pending edge deadline, even when the user
     /// holds the pointer completely stationary. Verify its current root
     /// position; never switch solely on an obsolete earlier event.
-    pub(super) fn tick_edge_drag(&mut self) -> Result<(), ReplyError> {
+    /// `cached` is the sample the first tick of this loop turn took; `drained_events` counts the
+    /// events read since then. A sample is reused only on the same pending edge and only when
+    /// nothing was drained, so the server would have reported any pointer change.
+    pub(super) fn tick_edge_drag(
+        &mut self,
+        cached: Option<EdgeSample>,
+        drained_events: usize,
+    ) -> Result<Option<EdgeSample>, ReplyError> {
         let Some(pending) = self.edge_drag else {
-            return Ok(());
+            return Ok(None);
         };
         let now = std::time::Instant::now();
         if now.saturating_duration_since(pending.since)
@@ -527,25 +550,33 @@ impl<C: Connection> Wm<'_, C> {
                 .remaining(pending.side.axis(), now)
                 .is_zero()
         {
-            return Ok(());
+            return Ok(None);
         }
-        let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
-        // A pointer on another X screen does not have root coordinates in
-        // this WM's screen. Cancel the dwell rather than interpreting them
-        // as a side-edge crossing on our root.
-        if !reply.same_screen {
+        let edge_active = cached.is_some_and(|sample| sample.pending_since == pending.since);
+        let sample = match cached {
+            Some(sample) if !edge_tick_needs_query(drained_events, edge_active) => sample,
+            _ => {
+                let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
+                EdgeSample {
+                    pending_since: pending.since,
+                    // A pointer on another X screen does not have root coordinates in
+                    // this WM's screen. Cancel the dwell rather than interpreting them
+                    // as a side-edge crossing on our root.
+                    same_screen: reply.same_screen,
+                    // A queued ButtonRelease may not have reached this loop yet. A stale
+                    // Move session alone is not proof that the mouse button is still down.
+                    // Never transfer a window after the physical drag has ended.
+                    button1: reply.mask.contains(KeyButMask::BUTTON1),
+                    pointer: RootPoint::new(i32::from(reply.root_x), i32::from(reply.root_y)),
+                }
+            }
+        };
+        if !sample.same_screen || !sample.button1 {
             self.edge_drag = None;
-            return Ok(());
+            return Ok(Some(sample));
         }
-        // A queued ButtonRelease may not have reached this loop yet. A stale
-        // Move session alone is not proof that the mouse button is still down.
-        // Never transfer a window after the physical drag has ended.
-        if !reply.mask.contains(KeyButMask::BUTTON1) {
-            self.edge_drag = None;
-            return Ok(());
-        }
-        let pointer = RootPoint::new(i32::from(reply.root_x), i32::from(reply.root_y));
-        self.evaluate_edge_drag(pending.client, pointer, now)
+        self.evaluate_edge_drag(pending.client, sample.pointer, now)?;
+        Ok(Some(sample))
     }
 
     pub(super) fn session_client(&self) -> Option<Window> {
@@ -644,5 +675,27 @@ mod tests {
             FrameRegion::Resize(ResizeEdges::right())
         );
         assert_eq!(pointer_hit_region(None), FrameRegion::Client);
+    }
+}
+
+#[cfg(test)]
+mod edge_tick_tests {
+    use super::edge_tick_needs_query;
+
+    #[test]
+    fn quiet_turn_on_same_edge_reuses_sample() {
+        assert!(!edge_tick_needs_query(0, true));
+    }
+
+    #[test]
+    fn drained_event_forces_query() {
+        assert!(edge_tick_needs_query(1, true));
+        assert!(edge_tick_needs_query(7, true));
+    }
+
+    #[test]
+    fn no_held_sample_always_queries() {
+        assert!(edge_tick_needs_query(0, false));
+        assert!(edge_tick_needs_query(3, false));
     }
 }

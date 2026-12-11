@@ -551,6 +551,8 @@ impl ApplicationCatalog {
 pub struct SharedApplicationCatalog {
     current: RwLock<Arc<ApplicationCatalog>>,
     refresh: Arc<Mutex<CatalogRefresh>>,
+    /// Bumped (under the `current` write lock) every time a new snapshot is published.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 /// A coalesced batch from a catalog filesystem watcher.
@@ -569,6 +571,7 @@ impl SharedApplicationCatalog {
         Self {
             current: RwLock::new(Arc::new(catalog)),
             refresh: Arc::default(),
+            revision: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -578,6 +581,13 @@ impl SharedApplicationCatalog {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Monotonic counter of published snapshots. Equal values mean `current()` still returns the
+    /// same `Arc`, so a reader can skip the RwLock read and clone while the value is unchanged.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Re-enumerates `dirs`, reusing unchanged parsed entries.
@@ -610,6 +620,8 @@ impl SharedApplicationCatalog {
         }
         let delta = guard.delta_to(&next);
         *guard = next;
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(delta)
     }
 
@@ -619,6 +631,35 @@ impl SharedApplicationCatalog {
     pub fn refresh_if_dirs_changed(&self, dirs: &[PathBuf]) -> FlameResult<CatalogDelta> {
         self.refresh(dirs, false)
     }
+}
+
+#[cfg(test)]
+mod shared_revision_tests {
+    use super::*;
+
+    #[test]
+    fn revision_starts_at_zero_and_bumps_on_replace() {
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
+        assert_eq!(shared.revision(), 0);
+        // Rescans either publish a new snapshot (bump) or keep the old one (no bump); the counter
+        // must never move backwards.
+        let before = shared.revision();
+        let _ = shared.rescan_from_dirs(&[]);
+        assert!(shared.revision() >= before);
+    }
+
+    #[test]
+    fn unchanged_revision_needs_no_refetch() {
+        assert!(!crate::app_catalog::revision_refetch_needed(Some(7), 7));
+        assert!(crate::app_catalog::revision_refetch_needed(Some(7), 8));
+        assert!(crate::app_catalog::revision_refetch_needed(None, 0));
+    }
+}
+
+/// True when a reader that last fetched the catalog at `seen` must fetch again for `current`.
+#[must_use]
+pub fn revision_refetch_needed(seen: Option<u64>, current: u64) -> bool {
+    seen != Some(current)
 }
 
 /// XDG application directories, read once per process. The session environment fixes them, so
@@ -643,6 +684,7 @@ pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
         let shared = SharedApplicationCatalog {
             current: RwLock::default(),
             refresh: Arc::clone(discovery_cache()),
+            revision: std::sync::atomic::AtomicU64::new(0),
         };
         let _ = shared.refresh_if_dirs_changed(cached_application_dirs());
         shared

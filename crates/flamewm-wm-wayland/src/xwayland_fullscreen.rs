@@ -22,12 +22,16 @@ pub enum Intent {
     Explicit,
     /// Fullscreen is implied by an exact output cover, with no state set.
     CoversOutput,
+    /// Fullscreen was left by a compositor or client request while the window still covers the
+    /// output. Windowed, but an output-sized configure must not re-enter fullscreen until the
+    /// client's size actually differs from the output (or fullscreen is requested again).
+    Left,
 }
 
 impl Intent {
     #[must_use]
     pub const fn is_fullscreen(self) -> bool {
-        !matches!(self, Self::None)
+        !matches!(self, Self::None | Self::Left)
     }
 }
 
@@ -80,6 +84,15 @@ pub fn transition(previous: Intent, evidence: Evidence, output_size: Option<(i32
     if output.0 <= 0 || output.1 <= 0 || evidence.size.0 <= 0 || evidence.size.1 <= 0 {
         return Intent::None;
     }
+    if previous == Intent::Left {
+        // User left while covering the output: stay windowed while the size still equals the
+        // output. Any other size means the client moved on, so the suppression ends.
+        return if evidence.size == output {
+            Intent::Left
+        } else {
+            Intent::None
+        };
+    }
     // An override-redirect window is only a candidate when its origin is exactly the output
     // origin; a managed window is placed there by us, so the origin test does not apply.
     if evidence.size == output && evidence.at_output_origin {
@@ -124,14 +137,26 @@ pub struct Step {
 }
 
 /// Step for an explicit request (`_NET_WM_STATE` add/remove/toggle, or a compositor toggle). An
-/// explicit `off` always lands on `None`: an implied output cover must not survive a client or user
-/// leave, even when the windowed size equals the output.
+/// explicit `off` always lands on `Left`: an implied output cover must not survive a client or user
+/// leave, even when the windowed size equals the output, so the cover cannot re-enter by itself.
 #[must_use]
 pub fn explicit_request(previous: Intent, on: bool) -> Step {
-    let intent = if on { Intent::Explicit } else { Intent::None };
+    let intent = if on { Intent::Explicit } else { Intent::Left };
     Step {
         intent,
         edge: edge(previous, intent, false),
+    }
+}
+
+/// Windowed size to remember after a step. Only `Enter` captures a size: on `Leave`, `None` or
+/// `Resize` the model already holds the fullscreen rect, so the stored windowed size is kept.
+/// `CoversOutput` -> `Explicit` (`None` edge) keeps it too: the model saved the restore rect when
+/// the implied cover was entered, and re-saving would store the output rect.
+#[must_use]
+pub fn remembered_size(edge: Edge, stored: Option<(i32, i32)>, current: (i32, i32)) -> (i32, i32) {
+    match (edge, stored) {
+        (Edge::Enter, _) | (_, None) => current,
+        (_, Some(size)) => size,
     }
 }
 
@@ -365,7 +390,7 @@ mod tests {
             edges,
             vec![Edge::Enter, Edge::Leave, Edge::Enter, Edge::Leave]
         );
-        assert_eq!(prev, Intent::None);
+        assert_eq!(prev, Intent::Left);
     }
 
     #[test]
@@ -381,8 +406,63 @@ mod tests {
     fn explicit_leave_from_implied_cover_is_a_leave_even_at_output_size() {
         // A user toggle off on a window sized to the output must restore, not stay implied.
         let step = explicit_request(Intent::CoversOutput, false);
-        assert_eq!(step.intent, Intent::None);
+        assert_eq!(step.intent, Intent::Left);
         assert_eq!(step.edge, Edge::Leave);
+    }
+
+    #[test]
+    fn alt_enter_leave_on_borderless_window_does_not_bounce_back() {
+        // Alt+Enter leave on an X11 borderless window whose restored rect equals the output.
+        let left = explicit_request(Intent::Explicit, false);
+        assert_eq!((left.intent, left.edge), (Intent::Left, Edge::Leave));
+        // Next configure at output size: stays windowed, no Enter, no placement.
+        let configure = observed_step(left.intent, managed(FHD), Some(FHD), false);
+        assert_eq!((configure.intent, configure.edge), (Intent::Left, Edge::None));
+        assert!(!configure.intent.is_fullscreen());
+        // Repeated configures keep suppressing.
+        let again = observed_step(configure.intent, managed(FHD), Some(FHD), false);
+        assert_eq!((again.intent, again.edge), (Intent::Left, Edge::None));
+    }
+
+    #[test]
+    fn left_suppression_ends_when_client_size_leaves_output() {
+        let left = Intent::Left;
+        let shrunk = observed_step(left, managed((1280, 720)), Some(FHD), true);
+        assert_eq!((shrunk.intent, shrunk.edge), (Intent::None, Edge::None));
+        // After the size changed, a later return to output size is a genuine new cover.
+        let back = observed_step(shrunk.intent, managed(FHD), Some(FHD), true);
+        assert_eq!((back.intent, back.edge), (Intent::CoversOutput, Edge::Enter));
+    }
+
+    #[test]
+    fn left_suppression_is_not_cleared_by_menus_or_missing_output() {
+        let mut menu = managed(FHD);
+        menu.menu_like = true;
+        assert_eq!(transition(Intent::Left, menu, Some(FHD)), Intent::None);
+        // No output known: nothing can imply a cover, so the record drops to None.
+        assert_eq!(transition(Intent::Left, managed(FHD), None), Intent::None);
+        // A zero-size configure is not a size change from the output, but it is not a cover either:
+        // it drops the record to None rather than keeping the suppression on invalid geometry.
+        assert_eq!(transition(Intent::Left, managed((0, 0)), Some(FHD)), Intent::None);
+    }
+
+    #[test]
+    fn explicit_client_request_is_honored_after_user_leave() {
+        // Re-request while suppressed: explicit state wins, one Enter, windowed size captured.
+        let left = Intent::Left;
+        let mut ev = managed(FHD);
+        ev.explicit_state = true;
+        assert_eq!(transition(left, ev, Some(FHD)), Intent::Explicit);
+        let step = explicit_request(left, true);
+        assert_eq!((step.intent, step.edge), (Intent::Explicit, Edge::Enter));
+        assert_eq!(remembered_size(step.edge, Some(FHD), (800, 600)), (800, 600));
+    }
+
+    #[test]
+    fn wine_client_drop_stays_windowed_at_output_size_until_size_changes() {
+        // Wine/SDL: explicit state dropped while covering the output, observed via configure.
+        let dropped = observed_step(Intent::Explicit, managed(FHD), Some(FHD), false);
+        assert_eq!((dropped.intent, dropped.edge), (Intent::None, Edge::Leave));
     }
 
     #[test]
@@ -415,6 +495,27 @@ mod tests {
         assert_eq!(step.edge, Edge::Resize);
         let same = observed_step(Intent::Explicit, ev, Some(FHD), false);
         assert_eq!(same.edge, Edge::None);
+    }
+
+    #[test]
+    fn remembered_size_table() {
+        // Enter captures the current windowed size, whatever was stored before.
+        assert_eq!(remembered_size(Edge::Enter, Some((800, 600)), FHD), FHD);
+        assert_eq!(remembered_size(Edge::Enter, None, (800, 600)), (800, 600));
+        // Leave, None and Resize keep the stored windowed size, never the fullscreen rect.
+        assert_eq!(remembered_size(Edge::Leave, Some((800, 600)), FHD), (800, 600));
+        assert_eq!(remembered_size(Edge::None, Some((800, 600)), FHD), (800, 600));
+        assert_eq!(remembered_size(Edge::Resize, Some((800, 600)), (1280, 720)), (800, 600));
+        // Nothing stored yet: the current size is the only candidate.
+        assert_eq!(remembered_size(Edge::Leave, None, (800, 600)), (800, 600));
+    }
+
+    #[test]
+    fn covers_to_explicit_keeps_stored_windowed_size() {
+        // Implied cover -> explicit: no edge, so the windowed size recorded at entry survives.
+        let step = explicit_request(Intent::CoversOutput, true);
+        assert_eq!(step.edge, Edge::None);
+        assert_eq!(remembered_size(step.edge, Some((800, 600)), FHD), (800, 600));
     }
 
     #[test]

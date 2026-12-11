@@ -2526,6 +2526,99 @@ where
         Ok(())
     }
 
+    /// Moves the hardware cursor plane of the current scan-out state to `location`
+    /// with a single atomic commit, without rendering or queueing a frame.
+    ///
+    /// Opt-in fast path. Returns `Ok(true)` only when CRTC_X/CRTC_Y of the cursor
+    /// plane were committed and the tracked state was updated. Returns `Ok(false)`
+    /// and changes nothing when a precondition fails or the driver rejects the test,
+    /// so the caller must fall back to `render_frame` / `queue_frame`.
+    ///
+    /// Preconditions (all must hold):
+    /// - the surface is atomic (`is_legacy() == false`) and active,
+    /// - no `next_frame`, `pending_frame` or `queued_frame` is in flight and no reset is pending,
+    /// - `DrmSurface::commit_pending()` is `false`,
+    /// - the cursor plane is assigned in the current frame state (config is `Some`),
+    ///   needs no test, and uses `Transform::Normal`,
+    /// - `location` differs from the plane's current destination.
+    ///
+    /// Only the destination location changes; the framebuffer, source and size are kept.
+    /// The cursor damage clips are not re-sent. Frame-level diffing stays consistent
+    /// because `current_frame` is updated to the new destination on success.
+    pub fn move_cursor_plane(
+        &mut self,
+        location: Point<i32, Physical>,
+    ) -> Result<bool, crate::backend::drm::error::Error> {
+        if self.surface.is_legacy()
+            || !self.surface.is_active()
+            || self.reset_pending
+            || self.next_frame.is_some()
+            || self.pending_frame.is_some()
+            || self.queued_frame.is_some()
+            || self.surface.commit_pending()
+        {
+            return Ok(false);
+        }
+
+        let Some(cursor_handle) = self
+            .planes
+            .cursor
+            .iter()
+            .map(|info| info.handle)
+            .find(|handle| {
+                self.current_frame
+                    .plane_state(*handle)
+                    .is_some_and(|state| state.config.is_some())
+            })
+        else {
+            return Ok(false);
+        };
+
+        let surface = self.surface.clone();
+        let plane = {
+            let Some(state) = self.current_frame.plane_state(cursor_handle) else {
+                return Ok(false);
+            };
+            if state.needs_test {
+                return Ok(false);
+            }
+            let Some(config) = state.config.as_ref() else {
+                return Ok(false);
+            };
+            if config.properties.transform != Transform::Normal || config.properties.dst.loc == location {
+                return Ok(false);
+            }
+            super::surface::PlaneState {
+                handle: cursor_handle,
+                config: Some(super::surface::PlaneConfig {
+                    src: config.properties.src,
+                    dst: Rectangle::new(location, config.properties.dst.size),
+                    alpha: config.properties.alpha,
+                    transform: config.properties.transform,
+                    damage_clips: None,
+                    fb: *config.buffer.as_ref(),
+                    fence: None,
+                }),
+            }
+        };
+
+        match surface.commit(std::iter::once(plane), false) {
+            Ok(()) => {}
+            Err(crate::backend::drm::error::Error::TestFailed(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+
+        if let Some(config) = self
+            .current_frame
+            .plane_state_mut(cursor_handle)
+            .and_then(|state| state.config.as_mut())
+        {
+            config.properties.dst.loc = location;
+        }
+
+        Ok(true)
+    }
+
     #[profiling::function]
     fn submit(&mut self) -> FrameResult<(), A, F> {
         let QueuedFrame {

@@ -192,6 +192,7 @@ fn unchanged_widget_state_repaints_nothing_and_a_changed_card_damages_only_itsel
     // leaves the memory card untouched.
     before = after;
     state.widgets.samples.cpu_percent = Some(73);
+    state.widgets.samples.commit();
     sync(&mut runtime, &mut state);
     after = layout_of(&runtime);
     let changed = damage(&mut runtime, &before, &after);

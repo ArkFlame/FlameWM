@@ -367,6 +367,8 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     }
                     attempt += 1;
                     eprintln!("flamewm-wayland: output setup retry detail={error}");
+                    // Held frames of the outputs already up die with the device reset below.
+                    d.cancel_all_fence_watches();
                     if let Err(error) = d.device.reset_state() {
                         skip_connector(&d.device, conn, &format!("reset {error}"));
                         break;
@@ -823,6 +825,7 @@ pub(super) fn build_output(
         realtime_offset_ns: None,
         failed_scanout: Default::default(),
         cursor_snapshot: None,
+        cursor_verdict,
         scanout_rung: Some(rung),
         scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,
@@ -972,6 +975,16 @@ fn install_offload_feedback(d: &Drm, out: &OutputSurface, identity: ScanoutOutpu
 /// the primary `Output` global alive. Each output's `wl_output` goes with its global, so its lock
 /// surface and cover entry are forgotten too (the same rule as a connector that disconnects).
 pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
+    // The startup deadline and the bounded retry belong to the surfaces being dropped. Remove both
+    // tokens (calloop 0.14 has no token Drop); a rebuild re-arms the deadline, which is a no-op while
+    // the old token is still stored, so a stale one would govern the new surfaces.
+    if let Some(token) = d.first_frame_deadline.take() {
+        d.handle.remove(token);
+    }
+    if let Some(token) = d.retry_token.take() {
+        d.handle.remove(token);
+    }
+    d.retry_scheduled = false;
     // Take the surfaces first: calloop 0.14 tokens have no Drop, so each dropped output's stall and
     // refresh timers must be removed from the loop before its CRTC can be reused by a new surface.
     let surfaces = std::mem::take(&mut d.surfaces);
@@ -985,7 +998,66 @@ pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
             state.display.remove_global::<State>(global);
         }
     }
+    // GS-3: streaks counted against the dropped surfaces must not carry into the rebuilt set, and a
+    // route downgraded under the old surfaces starts again from a clean count. The new generation is
+    // taken here so the next `note_cross_copy_failures` sees a mismatch and starts from zero.
+    #[cfg(feature = "multi-gpu")]
+    {
+        d.cross_failure_streaks.clear();
+        d.cross_failure_generation = d.next_surface_generation();
+    }
     sync_pointer_layout(d, state);
+    // No fullscreen reset here. drop_outputs also runs for a device reset that rebuilds the same
+    // connectors, and a fullscreen window on a connector that comes back must stay fullscreen.
+    // The caller that knows the live set calls reset_fullscreen_on_gone_outputs.
+}
+
+/// Leaves fullscreen for each window whose fullscreen owner is not in `live_names`. Call it with the
+/// names of the surfaces that exist after a rebuild re-enumerated connectors, or with an empty slice
+/// when the outputs are gone for good (primary card lost). A window on a connector that came back
+/// keeps its fullscreen record, mode lease and hidden-cursor owner.
+pub(crate) fn reset_fullscreen_on_gone_outputs(state: &mut State, live_names: &[String]) {
+    let stale: Vec<crate::model::WindowId> = state
+        .model
+        .managed()
+        .iter()
+        .filter(|w| owned_by_removed(w.fullscreen_owner.as_deref(), live_names))
+        .map(|w| w.id)
+        .collect();
+    for id in stale {
+        // Leave fullscreen through the normal path; reapply returns early when the model is already
+        // windowed, so the hidden-cursor owner is checked separately.
+        state.reapply_fullscreen_on(id, None, false);
+        state.drop_hidden_cursor_if_not_allowed(id);
+    }
+}
+
+/// Whether a window's fullscreen owner is absent from `live`, the outputs that exist now. A window
+/// without an owner is never selected. Pure so the rule is tested.
+fn owned_by_removed(owner: Option<&str>, live: &[String]) -> bool {
+    owner.is_some_and(|name| !live.iter().any(|alive| alive == name))
+}
+
+#[cfg(test)]
+mod removed_owner_tests {
+    use super::owned_by_removed;
+
+    #[test]
+    fn only_windows_whose_owner_is_not_live_are_selected() {
+        let live = vec!["DP-1".to_owned()];
+        assert!(owned_by_removed(Some("DP-2"), &live));
+        assert!(!owned_by_removed(Some("DP-1"), &live));
+        assert!(!owned_by_removed(None, &live));
+        // Empty live set (primary card lost): every owned window is selected.
+        assert!(owned_by_removed(Some("DP-1"), &[]));
+    }
+
+    #[test]
+    fn rebuild_keeps_fullscreen_on_a_connector_that_came_back() {
+        // Drop-then-rescan: DP-2 was a surface before the reset and is live again, so it is kept.
+        let live = vec!["DP-1".to_owned(), "DP-2".to_owned()];
+        assert!(!owned_by_removed(Some("DP-2"), &live));
+    }
 }
 
 /// Appends one output to the two rows that index each other: `layout_outputs[i]` names the output

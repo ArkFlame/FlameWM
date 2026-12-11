@@ -1,4 +1,5 @@
 use super::*;
+use super::super::window_backdrop::configure_requires_refresh;
 
 /// Delivers a hover change: `leave` gets `inside == false`, `enter` gets `inside == true`.
 /// Returns whether any owner handled one of the two notifications.
@@ -199,9 +200,19 @@ impl X11App {
                     });
                     let width = configure.width.max(1) as u32;
                     let height = configure.height.max(1) as u32;
-                    if self.window_backdrop.is_some() {
-                        self.mark_window_backdrop_stale();
-                        self.request_window_backdrop_refresh();
+                    if let Some(state) = self.window_backdrop.as_mut() {
+                        let key = (
+                            configure.x,
+                            configure.y,
+                            width,
+                            height,
+                            configure.above as u64,
+                        );
+                        if configure_requires_refresh(state.last_configure, key) {
+                            state.last_configure = Some(key);
+                            self.mark_window_backdrop_stale();
+                            self.request_window_backdrop_refresh();
+                        }
                     }
                     if width != self.width || height != self.height {
                         self.width = width;
@@ -296,6 +307,8 @@ impl X11App {
                             fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
                         reclaim_payload(&mut buffers, &mut event);
                         if fired {
+                            // Coverage of a fired slider action by a document revision or damage bump
+                            // cannot be proven from this path, so the input repaint is owed when it fired.
                             self.mark_input_repaint();
                             if self.single_event && !self.input_backlog() {
                                 unsafe { self.redraw_if_dirty(document)? };
@@ -317,9 +330,9 @@ impl X11App {
                             None,
                             motion.state,
                         );
-                        if fire_node(on_action, document, &mut buffers, index, &mut event)?
-                            || changed
-                        {
+                        // fire_node reports dispatch, not a visible change; see `motion_needs_repaint`.
+                        fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                        if motion_needs_repaint(changed) {
                             self.mark_input_repaint();
                         }
                     } else {
@@ -343,7 +356,9 @@ impl X11App {
                         // the same retained node. Dispatch on each motion and let semantic
                         // owners deduplicate unchanged state. Only changes of hovered node
                         // force a renderer redraw; actual document mutations carry damage.
-                        if let Some(index) = hover {
+                        if let Some(index) = hover.filter(|_| {
+                            hover_dispatch_needed(changed, HOVER_OWNERS_TRACK_POSITION)
+                        }) {
                             let mut event = action_event(
                                 document.ui_scale(),
                                 ActionPhase::Hover,
@@ -356,7 +371,7 @@ impl X11App {
                             );
                             fire_node(on_action, document, &mut buffers, index, &mut event)?;
                         }
-                        if changed {
+                        if motion_needs_repaint(changed) {
                             self.mark_input_repaint();
                         }
                     }
@@ -740,7 +755,13 @@ impl X11App {
                         );
                         fire_node(on_action, document, &mut buffers, index, &mut event)?;
                     }
-                    let hover = self.hit_test(document, button.x as f32, button.y as f32);
+                    // Only a dispatch can mutate the document before this point; without one the
+                    // first hit-test is still exact, so reuse it instead of testing again.
+                    let hover = if dispatch.is_some() {
+                        self.hit_test(document, button.x as f32, button.y as f32)
+                    } else {
+                        hit
+                    };
                     // A release that dispatched nothing, ended no press and kept the same hover
                     // cannot change a pixel; marking input would rebuild the whole scene for a
                     // frame the planner then skips.
@@ -827,6 +848,24 @@ pub(crate) fn crossing_tracks_hover(mode: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_UNGRAB
 }
 
+/// Whether a pointer motion owes the renderer an input repaint. Only a move of the hovered node
+/// does: a handler's dispatch is not proof of a visible change, and document edits already reach
+/// the planner through revision and damage (`redraw_if_dirty`).
+pub(crate) fn motion_needs_repaint(hover_changed: bool) -> bool {
+    hover_changed
+}
+
+/// Hover owners that need every pointer position (radial wheels, terminal pointer). No owner flag
+/// exists yet, so every hover dispatches; a position-insensitive owner can clear this to skip
+/// dispatch while the hovered node is unchanged.
+pub(crate) const HOVER_OWNERS_TRACK_POSITION: bool = true;
+
+/// Whether a motion over a node must dispatch a Hover action. A moved hover always dispatches;
+/// an unchanged hover only when its owner needs per-position updates.
+pub(crate) fn hover_dispatch_needed(hover_changed: bool, owner_tracks_position: bool) -> bool {
+    hover_changed || owner_tracks_position
+}
+
 /// Whether a FocusOut is a real loss of keyboard focus. Grab modes (NotifyGrab, NotifyWhileGrabbed)
 /// are temporary pointer/keyboard grabs, and NotifyInferior means focus went to a child window.
 pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
@@ -843,6 +882,32 @@ mod crossing_hover_tests {
         assert!(crossing_tracks_hover(3)); // NotifyWhileGrabbed: pointer is still over the window
         assert!(!crossing_tracks_hover(NOTIFY_GRAB));
         assert!(!crossing_tracks_hover(NOTIFY_UNGRAB));
+    }
+
+    #[test]
+    fn motion_repaints_only_when_the_hovered_node_moved() {
+        assert!(motion_needs_repaint(true));
+        assert!(!motion_needs_repaint(false));
+    }
+
+    #[test]
+    fn hover_dispatch_fires_on_change_and_for_position_owners_only() {
+        assert!(hover_dispatch_needed(true, false));
+        assert!(hover_dispatch_needed(true, true));
+        assert!(hover_dispatch_needed(false, true));
+        assert!(!hover_dispatch_needed(false, false));
+        // Current wiring keeps per-motion dispatch until owners declare they are position-insensitive.
+        assert!(HOVER_OWNERS_TRACK_POSITION);
+    }
+
+    #[test]
+    fn configure_refresh_requires_a_changed_key_or_first_event() {
+        let key = (10, 20, 300, 200, 7);
+        assert!(configure_requires_refresh(None, key));
+        assert!(!configure_requires_refresh(Some(key), key));
+        assert!(configure_requires_refresh(Some(key), (11, 20, 300, 200, 7)));
+        assert!(configure_requires_refresh(Some(key), (10, 20, 301, 200, 7)));
+        assert!(configure_requires_refresh(Some(key), (10, 20, 300, 200, 8)));
     }
 
     #[test]

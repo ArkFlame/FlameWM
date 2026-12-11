@@ -557,19 +557,26 @@ fn highlight_css(bar: Rect) -> (f32, f32, f32, f32) {
 /// Stable document node ids for the fixed dock slot count, built once. A
 /// projection then borrows `&'static str` instead of allocating three
 /// `format!` strings per slot (72 heap allocations per redraw).
-struct DockNodeIds {
+pub(crate) struct DockNodeIds {
     slot: [String; MAX_SLOTS],
-    icon: [String; MAX_SLOTS],
+    pub(crate) icon: [String; MAX_SLOTS],
     dot: [String; MAX_SLOTS],
 }
 
-fn dock_node_ids() -> &'static DockNodeIds {
+pub(crate) fn dock_node_ids() -> &'static DockNodeIds {
     static IDS: std::sync::OnceLock<DockNodeIds> = std::sync::OnceLock::new();
     IDS.get_or_init(|| DockNodeIds {
         slot: std::array::from_fn(|i| format!("dock-slot-{}", i + 1)),
         icon: std::array::from_fn(|i| format!("dock-slot-{}-icon", i + 1)),
         dot: std::array::from_fn(|i| format!("dock-slot-{}-dot", i + 1)),
     })
+}
+
+/// Cached `dock-slot-N-icon` id for a 0-based slot index, or `None` past `MAX_SLOTS`.
+/// Public because the shell binary (`app/dock.rs`) is a separate crate from this library.
+#[must_use]
+pub fn icon_node_id(index: usize) -> Option<&'static str> {
+    dock_node_ids().icon.get(index).map(String::as_str)
 }
 
 /// Writes one frame into `dock.html`. Hover labels are separate popups (`sync_dock_label`).

@@ -164,10 +164,26 @@ static BUSY_RUN: AtomicU32 = AtomicU32::new(0);
 /// Records the action taken for a failed commit.
 pub(crate) fn note_action(action: CommitAction) {
     if let Ok(mut state) = FENCE_STATE.lock() {
+        let before = *state;
         *state = state.after(action);
+        if let Some(line) = fence_transition_line(before, *state) {
+            eprintln!("flamewm-wayland: {line}");
+        }
     }
     let run = BUSY_RUN.load(Ordering::Relaxed);
     BUSY_RUN.store(busy_run_after(run, action), Ordering::Relaxed);
+}
+
+/// The log line for an in-fence state change, or `None` when the policy did not change. Only the
+/// transition into `disabled` is reported; no path clears `disabled`, so there is no re-enable line.
+#[must_use]
+pub(crate) fn fence_transition_line(before: FenceState, after: FenceState) -> Option<&'static str> {
+    match (before.disabled, after.disabled) {
+        (false, true) => {
+            Some("in-fence disabled after EPERM on fenced retry, in-fences off for this device")
+        }
+        _ => None,
+    }
 }
 
 /// Records a successful `queue_frame`.
@@ -206,6 +222,16 @@ mod tests {
         assert!(disabled.after_queued().disabled);
         assert_eq!(start.after(CommitAction::DropFrame), start);
         assert_eq!(start.after(CommitAction::DeviceLost), start);
+    }
+
+    #[test]
+    fn fence_disable_logs_only_on_the_transition() {
+        let retry = FenceState::default().after(CommitAction::RetryWithoutInFence);
+        let disabled = retry.after(CommitAction::DisableInFence);
+        assert!(fence_transition_line(retry, disabled).is_some());
+        let dropped = disabled.after(CommitAction::DropFrame);
+        assert!(fence_transition_line(disabled, dropped).is_none());
+        assert!(fence_transition_line(FenceState::default(), retry).is_none());
     }
 
     #[test]

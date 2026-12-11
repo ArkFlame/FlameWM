@@ -207,6 +207,8 @@ pub(super) fn on_primary_lost(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     if let Ok(mut d) = drm.try_borrow_mut() {
         drop_outputs(&mut d, state);
     }
+    // Every output is gone for good, so no live names: leave fullscreen on all of them.
+    reset_fullscreen_on_gone_outputs(state, &[]);
     // No scanout device means no timeline importer: retire the protocol global so clients fall
     // back to implicit sync instead of binding a global whose device is gone.
     state.disable_drm_syncobj();
@@ -345,6 +347,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 {
                     eprintln!("flamewm-wayland: pause ack {major}:{minor} failed: {error}");
                 }
+                drop_capture_for_pause(state);
                 if kind == PauseKind::Gone {
                     drop_outputs(&mut d, state);
                 }
@@ -355,6 +358,10 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 return;
             }
             resume_device(state, drm, major, minor, fd);
+            state.refresh_capture();
+            // Re-applies the pointer target without motion, so a game's pointer constraint reactivates
+            // (sync_pointer_constraints) and a desktop pointer is restored at its current position.
+            state.apply_pointer_capture();
             finish_activation(state, drm);
         }
         LogindEvent::ActivateSession => {
@@ -375,6 +382,8 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             };
             if resumed {
                 stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
+                state.refresh_capture();
+                state.apply_pointer_capture();
                 finish_activation(state, drm);
                 render_all(state, drm);
             } else {
@@ -385,6 +394,21 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             }
         }
     }
+}
+
+/// Ends the pointer capture when the seat pauses. Clears the captured window and the hidden-cursor
+/// owner, drops a queued lock hint and capture re-sync, and restores the desktop cursor image.
+/// Deliberately not `capture_owner_transition`: that re-captures and re-targets the pointer, which
+/// would send client pointer events on a seat we no longer own. Runs from the logind handler, never
+/// inside smithay pointer dispatch.
+fn drop_capture_for_pause(state: &mut State) {
+    // The pointer's lock or confine ends with the seat: release it, then forget the capture state.
+    state.release_pointer_constraint_for_pause();
+    state.clear_pointer_capture();
+    state.capture_resync_pending = None;
+    state.lock_hint = None;
+    state.client_cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+    state.refresh_cursor_status();
 }
 
 /// Kept-fd resume attempts per activation, the first one included.
@@ -681,6 +705,16 @@ thread_local! {
 /// The covered toplevels (managed and X11) that are throttled this pass, after the grace and the
 /// visibility exceptions. Updates the per-window streaks, so call it once per pass.
 fn covered_throttled_ids(state: &State, covered: &[WindowId]) -> Vec<WindowId> {
+    COVER_STREAKS.with(|cell| step_covered_streaks(state, covered, &mut cell.borrow_mut()))
+}
+
+/// The streak step behind [`covered_throttled_ids`], on an explicit map so a read-only caller can run it
+/// on a copy.
+fn step_covered_streaks(
+    state: &State,
+    covered: &[WindowId],
+    streaks: &mut HashMap<WindowId, u32>,
+) -> Vec<WindowId> {
     let popups_open = state.toplevels.iter().any(|(_, top)| {
         PopupManager::popups_for_surface(top.wl_surface())
             .next()
@@ -694,37 +728,34 @@ fn covered_throttled_ids(state: &State, covered: &[WindowId]) -> Vec<WindowId> {
         .collect();
     // Updated in place: no clone of the previous map per pass. Entries of windows that are gone drop out
     // first, then each visited window is rewritten (or removed when its streak ends).
-    COVER_STREAKS.with(|cell| {
-        let mut streaks = cell.borrow_mut();
-        streaks.retain(|id, _| ids.contains(id));
-        let mut throttled = Vec::new();
-        for id in ids {
-            let is_covered = covered.contains(&id);
-            let Some(window) = state.model.get(id) else {
-                streaks.remove(&id);
-                continue;
-            };
-            let facts = ThrottleFacts {
-                covered: is_covered,
-                fullscreen: window.mode == Mode::Fullscreen
-                    || window.fullscreen_phase != FullscreenPhase::Windowed,
-                focused: state.focused == Some(id),
-                overlay_above: is_covered
-                    && (popups_open || layer_overlaps_frame(state, window.frame())),
-            };
-            let streak = streaks.get(&id).copied().unwrap_or(0);
-            let (is_throttled, streak) = covered_throttle_step(facts, streak);
-            if streak > 0 {
-                streaks.insert(id, streak);
-            } else {
-                streaks.remove(&id);
-            }
-            if is_throttled {
-                throttled.push(id);
-            }
+    streaks.retain(|id, _| ids.contains(id));
+    let mut throttled = Vec::new();
+    for id in ids {
+        let is_covered = covered.contains(&id);
+        let Some(window) = state.model.get(id) else {
+            streaks.remove(&id);
+            continue;
+        };
+        let facts = ThrottleFacts {
+            covered: is_covered,
+            fullscreen: window.mode == Mode::Fullscreen
+                || window.fullscreen_phase != FullscreenPhase::Windowed,
+            focused: state.focused == Some(id),
+            overlay_above: is_covered
+                && (popups_open || layer_overlaps_frame(state, window.frame())),
+        };
+        let streak = streaks.get(&id).copied().unwrap_or(0);
+        let (is_throttled, streak) = covered_throttle_step(facts, streak);
+        if streak > 0 {
+            streaks.insert(id, streak);
+        } else {
+            streaks.remove(&id);
         }
-        throttled
-    })
+        if is_throttled {
+            throttled.push(id);
+        }
+    }
+    throttled
 }
 
 /// Whether a Top or Overlay layer surface on any layout output overlaps `frame` (layout coordinates).
@@ -938,9 +969,33 @@ fn output_callbacks_allowed(state: &State, name: &str) -> bool {
 /// (`pending_callback_frames` wakes it for exactly this). Layer surfaces and the cursor frame are per
 /// primary output and always answered.
 pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
-    let time = callback_time();
-    let output = &state.output;
     let throttled = covered_throttled_ids(state, covered);
+    send_frame_callbacks_with(state, &throttled, answer, callback_time());
+}
+
+/// FLAMEWM_EARLY_CALLBACK path: answers the callbacks owed by the outputs in `answer` at the vblank
+/// `time` (`None`: now), before that output's paint. The covered-streak map is only read here, on a
+/// copy, because the paint pass that follows is the one that advances it: a vblank must not count as a
+/// second pass. A callback sent here is consumed, so the paint pass cannot send it again.
+pub(super) fn send_frame_callbacks_at_vblank(
+    state: &State,
+    covered: &[WindowId],
+    answer: &[Rect],
+    time: Option<Duration>,
+) {
+    let mut streaks = COVER_STREAKS.with(|cell| cell.borrow().clone());
+    let throttled = step_covered_streaks(state, covered, &mut streaks);
+    send_frame_callbacks_with(state, &throttled, Some(answer), time.unwrap_or_else(callback_time));
+}
+
+fn send_frame_callbacks_with(
+    state: &State,
+    throttled: &[WindowId],
+    answer: Option<&[Rect]>,
+    time: Duration,
+) {
+    let output = &state.output;
+    cadence_diag::note_callback_send();
     // Each surface is answered against the output it is homed on, paced by that output's own
     // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
     // output passed in, so a secondary-output window must not be sent against the primary.
@@ -951,6 +1006,7 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
         let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
         let throttle = toplevel_throttle(hidden || throttled.contains(id), output_millihertz(&on));
+        cadence_diag::note_throttled(|| (hidden || throttled.contains(id)) && has_pending_frame_callback(surface));
         // Only a surface that owes a callback is visited: smithay stamps its throttle `last` on every
         // surface it walks, so an unowed visit would push back the next owed callback.
         if has_pending_frame_callback(surface) {

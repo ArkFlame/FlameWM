@@ -95,6 +95,7 @@ fn sample_key_compares_drawn_values_not_raw_counters() {
     });
     state.samples.net_rx_history = VecDeque::from([100u64, 200]);
     state.samples.net_tx_history = VecDeque::from([50u64, 25]);
+    state.samples.commit();
     let idle = state.sample_key();
 
     // Same percent, same formatted GiB text; raw KiB differs. Rates differ in absolute
@@ -105,6 +106,7 @@ fn sample_key_compares_drawn_values_not_raw_counters() {
     });
     state.samples.net_rx_history = VecDeque::from([200u64, 400]);
     state.samples.net_tx_history = VecDeque::from([100u64, 50]);
+    state.samples.commit();
     assert_eq!(
         idle,
         state.sample_key(),
@@ -115,6 +117,7 @@ fn sample_key_compares_drawn_values_not_raw_counters() {
         total_kib: 8 * 1_048_576,
         available_kib: 2 * 1_048_576,
     });
+    state.samples.commit();
     assert_ne!(idle, state.sample_key(), "changed memory text repaints");
 
     state.samples.memory = Some(MemoryUsage {
@@ -122,6 +125,7 @@ fn sample_key_compares_drawn_values_not_raw_counters() {
         available_kib: 4 * 1_048_576,
     });
     state.samples.net_rx_history = VecDeque::from([200u64, 100]);
+    state.samples.commit();
     assert_ne!(idle, state.sample_key(), "changed graph shape repaints");
 }
 
@@ -427,10 +431,8 @@ fn graph_image_is_rebuilt_only_when_its_inputs_change() {
         green: 9,
         blue: 9,
     };
-    let mut samples = Samples {
-        cpu_history: VecDeque::from(vec![10, 20, 30]),
-        ..Samples::default()
-    };
+    let mut samples = Samples::default();
+    samples.cpu_history = VecDeque::from(vec![10, 20, 30]);
     let mut graph = None;
     let mut doc = RecordingUiDoc::default();
     sync_history(&mut doc, &mut graph, &samples, accent, 0, &widget).expect("first");

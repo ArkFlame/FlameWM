@@ -288,6 +288,12 @@ pub(crate) fn region_supported_all(commands: &[PaintCommand], translucent: bool)
 /// True when every command is an unscaled rect fill or stroke, a text run, an image, a text shadow,
 /// or a clip push or pop. Node backdrops stay on the Full path. Translucent fills, translucent
 /// text, images and text shadows need `translucent` (a stable backdrop).
+///
+/// `scale != 1.0` stays Full on purpose. `command_bounds` and `pixel_region` treat logical
+/// coordinates as device pixels, and Xft text is cropped by hand. Outward rounding of `rect * scale`
+/// would bound the fills, but the text, image and shadow bounds (glyph size, 1 px image pad, blur
+/// pad) and the XRender clip paths would also need device-space proofs that are not written. Until
+/// those exist, a scaled frame repaints Full (it is still opt-in via `FLAMEWM_RENDER_REGION=1`).
 pub(crate) fn region_eligible(commands: &[PaintCommand], scale: f32, translucent: bool) -> bool {
     scale == 1.0 && !commands.is_empty() && region_supported_all(commands, translucent)
 }
@@ -945,6 +951,235 @@ pub(crate) fn plan_damage_paint(
         }
     };
     DamagePaintPlan::Regions(regions)
+}
+
+/// Label and selection outline slack around a changed tile, in device pixels.
+#[allow(dead_code)]
+pub(crate) const TILE_DAMAGE_MARGIN_PX: i32 = 24;
+
+/// A tile plan whose exact union covers more than this share of the viewport falls back to Full.
+#[allow(dead_code)]
+pub(crate) const TILE_DAMAGE_MAX_PERCENT: u64 = 50;
+
+/// Cap on `rows * cols` for the LCS over the non-trimmed middle of two command lists. Above it the
+/// planner gives up and the caller repaints Full.
+const TILE_LCS_CELL_CAP: usize = 1 << 20;
+
+/// Result of the Desktop tile-state plan.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TileDamage {
+    /// The rebuilt command list equals the backbuffer's: nothing to paint.
+    Empty,
+    /// Disjoint device-pixel rects covering every changed tile (plus margin), ready as region clips.
+    Strips(Vec<PixelRegion>),
+    Full,
+}
+
+/// `FLAMEWM_RENDER_TILE_DAMAGE=1` opts in. It only applies where the region path is already enabled
+/// (`region_paint_enabled`), so it never widens that gate. Off by default: the tile union is not
+/// proven pixel-equal for text and images, so the default stays on the existing planner.
+#[allow(dead_code)]
+pub(crate) fn tile_damage_enabled(region_enabled: bool, override_value: Option<&str>) -> bool {
+    region_enabled && override_value == Some("1")
+}
+
+/// Marks, for each list, the commands that are not matched by a longest common subsequence of equal
+/// commands. Matched commands appear in the same relative order in both lists, so any pixel outside
+/// the unmatched commands' bounds sees the same covering sequence in both. `None` when the middle
+/// product exceeds [`TILE_LCS_CELL_CAP`].
+#[allow(dead_code)]
+fn unmatched_command_flags(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+) -> Option<(Vec<bool>, Vec<bool>)> {
+    let mut pre = 0;
+    while pre < old.len() && pre < new.len() && old[pre] == new[pre] {
+        pre += 1;
+    }
+    let (mut old_end, mut new_end) = (old.len(), new.len());
+    while old_end > pre && new_end > pre && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let a = &old[pre..old_end];
+    let b = &new[pre..new_end];
+    let (rows, cols) = (a.len(), b.len());
+    if rows.saturating_mul(cols) > TILE_LCS_CELL_CAP {
+        return None;
+    }
+    let width = cols + 1;
+    // lcs[i * width + j]: longest common subsequence of a[i..] and b[j..].
+    let mut lcs = vec![0u32; (rows + 1) * width];
+    for i in (0..rows).rev() {
+        for j in (0..cols).rev() {
+            lcs[i * width + j] = if a[i] == b[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let mut old_changed = vec![true; old.len()];
+    let mut new_changed = vec![true; new.len()];
+    old_changed[..pre].fill(false);
+    new_changed[..pre].fill(false);
+    old_changed[old_end..].fill(false);
+    new_changed[new_end..].fill(false);
+    let (mut i, mut j) = (0, 0);
+    while i < rows && j < cols {
+        if a[i] == b[j] {
+            old_changed[pre + i] = false;
+            new_changed[pre + j] = false;
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some((old_changed, new_changed))
+}
+
+/// Grows `region` by `margin` on every side and clips it to the viewport.
+#[allow(dead_code)]
+fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option<PixelRegion> {
+    bounded_region(
+        PixelRegion {
+            x: region.x - margin,
+            y: region.y - margin,
+            width: (region.width as i32 + 2 * margin).max(0) as u32,
+            height: (region.height as i32 + 2 * margin).max(0) as u32,
+        },
+        viewport,
+    )
+}
+
+/// Repeatedly merges intersecting rects into their bounding box until the set is disjoint.
+#[allow(dead_code)]
+fn merge_overlapping(mut rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'scan: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                if rects[i].intersects(rects[j]) {
+                    rects[i] = merge_region(Some(rects[i]), rects[j]);
+                    rects.swap_remove(j);
+                    merged = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    rects
+}
+
+/// Exact union of the changed tiles: each changed command's bounds grown by
+/// [`TILE_DAMAGE_MARGIN_PX`], clipped to the viewport, with overlaps merged. `Some(vec![])` for equal
+/// lists. `None` when the diff is not expressible: a changed clip command, a command without bounds
+/// (unsupported or off-viewport), or an LCS over the cap.
+#[allow(dead_code)]
+pub(crate) fn changed_tile_strips(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+) -> Option<Vec<PixelRegion>> {
+    if old == new {
+        return Some(Vec::new());
+    }
+    let (old_changed, new_changed) = unmatched_command_flags(old, new)?;
+    let mut rects = Vec::new();
+    let changed = old
+        .iter()
+        .zip(&old_changed)
+        .chain(new.iter().zip(&new_changed))
+        .filter(|(_, changed)| **changed)
+        .map(|(command, _)| command);
+    for command in changed {
+        if matches!(
+            command,
+            PaintCommand::PushClip { .. } | PaintCommand::PopClip
+        ) {
+            return None;
+        }
+        let bounds = command_bounds(command, viewport)?;
+        rects.push(grow_region(bounds, TILE_DAMAGE_MARGIN_PX, viewport)?);
+    }
+    Some(merge_overlapping(rects))
+}
+
+/// Tile-state repaint plan for the Desktop role. Backdrop refresh forces Full (a backdrop samples
+/// beyond the tile). An exact union above `max_percent` of the viewport area forces Full, because
+/// the strips would cost about as much as the whole frame.
+#[allow(dead_code)]
+pub(crate) fn plan_tile_damage(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    backdrop_refresh: bool,
+    max_percent: u64,
+) -> TileDamage {
+    if backdrop_refresh {
+        return TileDamage::Full;
+    }
+    if old == new {
+        return TileDamage::Empty;
+    }
+    let Some(strips) = changed_tile_strips(old, new, viewport) else {
+        return TileDamage::Full;
+    };
+    if strips.is_empty() {
+        return TileDamage::Full;
+    }
+    let viewport_area = u64::from(viewport.0) * u64::from(viewport.1);
+    let area: u64 = strips.iter().map(|strip| strip.area()).sum();
+    if area * 100 > viewport_area * max_percent {
+        return TileDamage::Full;
+    }
+    TileDamage::Strips(strips)
+}
+
+/// `FLAMEWM_RENDER_TILE_DAMAGE`, read once. Only the exact value `1` opts in (see `tile_damage_enabled`).
+pub(crate) fn tile_damage_env_override() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("FLAMEWM_RENDER_TILE_DAMAGE").ok())
+        .as_deref()
+}
+
+/// Wiring decision for the region strips, called only after `plan_region_paint` returned `Region`.
+/// `None` keeps the caller's `stroke` strips unchanged. `Some` is the union of the exact changed-tile
+/// strips and `stroke`, merged so no two rects overlap (translucent pixels must not blend twice).
+///
+/// The tile plan is used only when `enabled`, an old list exists, and both lists are region-supported
+/// under `translucent`. That is the same support gate `plan_region_paint` already applied, so this never
+/// widens it. `plan_tile_damage` returns `None`-equivalent (`Full`) above its share cap, and then the
+/// caller keeps the bounding-box path. The strips it returns come from changed commands' bounds plus
+/// `TILE_DAMAGE_MARGIN_PX`, so no changed pixel lies outside them.
+pub(crate) fn tile_damage_strips(
+    enabled: bool,
+    old: Option<&[PaintCommand]>,
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    translucent: bool,
+    stroke: &[PixelRegion],
+) -> Option<Vec<PixelRegion>> {
+    if !enabled {
+        return None;
+    }
+    let old = old?;
+    if !(region_supported_all(old, translucent) && region_supported_all(new, translucent)) {
+        return None;
+    }
+    let TileDamage::Strips(tile) = plan_tile_damage(old, new, viewport, false, TILE_DAMAGE_MAX_PERCENT)
+    else {
+        return None;
+    };
+    let mut all = tile;
+    all.extend_from_slice(stroke);
+    Some(merge_overlapping(all))
 }
 
 /// Smallest region that covers both, for accumulating a damage plan.
@@ -2730,5 +2965,240 @@ mod tests {
         );
         assert!(region_paint_enabled(false, Some("1")));
         assert!(!region_paint_enabled(true, Some("0")), "the override wins");
+    }
+}
+
+#[cfg(test)]
+mod tile_damage_tests {
+    use super::*;
+    use flamewm_render_core::Color;
+
+    const VIEW: (u32, u32) = (1920, 1080);
+
+    fn tile(x: f32, y: f32, alpha: u8) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect {
+                x,
+                y,
+                width: 100.0,
+                height: 100.0,
+            },
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: alpha,
+            },
+            radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn changed_tile_union_is_its_rect_plus_margin() {
+        let old = [
+            tile(0.0, 0.0, 255),
+            tile(500.0, 0.0, 255),
+            tile(1000.0, 500.0, 255),
+        ];
+        let new = [tile(0.0, 0.0, 255), tile(500.0, 0.0, 128), tile(1000.0, 500.0, 255)];
+        // Bounds of the 100x100 tile at x=500 are {498,0,104,102}; margin 24 gives {474,0,152,126}.
+        assert_eq!(
+            plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
+            TileDamage::Strips(vec![PixelRegion {
+                x: 474,
+                y: 0,
+                width: 152,
+                height: 126,
+            }])
+        );
+    }
+
+    #[test]
+    fn two_distant_tiles_give_two_strips_not_the_bounding_box() {
+        let old = [tile(0.0, 0.0, 255), tile(1000.0, 500.0, 255)];
+        let new = [tile(0.0, 0.0, 128), tile(1000.0, 500.0, 128)];
+        let TileDamage::Strips(strips) =
+            plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT)
+        else {
+            panic!("two small tiles must plan strips");
+        };
+        assert_eq!(strips.len(), 2);
+        let area: u64 = strips.iter().map(|s| s.area()).sum();
+        assert!(area * 100 < 1920 * 1080 * 5);
+    }
+
+    #[test]
+    fn empty_change_plans_empty() {
+        let list = [tile(0.0, 0.0, 255), tile(500.0, 0.0, 255)];
+        assert_eq!(changed_tile_strips(&list, &list, VIEW), Some(Vec::new()));
+        assert_eq!(
+            plan_tile_damage(&list, &list, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
+            TileDamage::Empty
+        );
+    }
+
+    #[test]
+    fn overlapping_changed_tiles_merge_into_one_strip() {
+        // Tile at x=0 grows to {0,0,126,126}; tile at x=50 grows to {24,0,152,126}. They overlap,
+        // so the union is their bounding box {0,0,176,126}.
+        let old = [tile(0.0, 0.0, 255), tile(50.0, 0.0, 255)];
+        let new = [tile(0.0, 0.0, 128), tile(50.0, 0.0, 128)];
+        assert_eq!(
+            plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
+            TileDamage::Strips(vec![PixelRegion {
+                x: 0,
+                y: 0,
+                width: 176,
+                height: 126,
+            }])
+        );
+    }
+
+    #[test]
+    fn strips_above_percent_of_viewport_fall_back_to_full() {
+        // Small viewport: the clipped tile strip {0,0,126,100} is 12600 of 20000 px (63%).
+        let small = (200, 100);
+        let old = [tile(0.0, 0.0, 255)];
+        let new = [tile(0.0, 0.0, 128)];
+        assert_eq!(
+            plan_tile_damage(&old, &new, small, false, 50),
+            TileDamage::Full
+        );
+        assert!(matches!(
+            plan_tile_damage(&old, &new, small, false, 100),
+            TileDamage::Strips(_)
+        ));
+    }
+
+    #[test]
+    fn backdrop_refresh_forces_full() {
+        let old = [tile(0.0, 0.0, 255)];
+        let new = [tile(0.0, 0.0, 128)];
+        assert_eq!(
+            plan_tile_damage(&old, &new, VIEW, true, TILE_DAMAGE_MAX_PERCENT),
+            TileDamage::Full
+        );
+    }
+
+    #[test]
+    fn changed_clip_command_forces_full() {
+        let clip = PaintCommand::PushClip {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+            },
+        };
+        let old = [tile(0.0, 0.0, 255), clip, tile(500.0, 0.0, 255)];
+        let new = [tile(0.0, 0.0, 255), tile(500.0, 0.0, 255)];
+        assert_eq!(changed_tile_strips(&old, &new, VIEW), None);
+        assert_eq!(
+            plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
+            TileDamage::Full
+        );
+    }
+
+    #[test]
+    fn moved_unchanged_tile_is_matched_not_repainted() {
+        // Swapping two tiles leaves one of them in the common subsequence; only the other side
+        // of the swap is unmatched on each list.
+        let old = [tile(0.0, 0.0, 255), tile(1000.0, 500.0, 255), tile(500.0, 0.0, 255)];
+        let new = [tile(0.0, 0.0, 255), tile(500.0, 0.0, 255), tile(1000.0, 500.0, 255)];
+        let (old_flags, new_flags) = unmatched_command_flags(&old, &new).expect("small lists");
+        assert_eq!(old_flags.iter().filter(|f| **f).count(), 1);
+        assert_eq!(new_flags.iter().filter(|f| **f).count(), 1);
+    }
+
+    #[test]
+    fn tile_damage_flag_needs_region_and_explicit_one() {
+        assert!(tile_damage_enabled(true, Some("1")));
+        assert!(!tile_damage_enabled(true, None));
+        assert!(!tile_damage_enabled(true, Some("0")));
+        assert!(!tile_damage_enabled(false, Some("1")));
+    }
+
+}
+
+#[cfg(test)]
+mod tile_strip_wiring_tests {
+    use super::*;
+    use flamewm_render_core::Color;
+
+    const VIEW: (u32, u32) = (200, 100);
+
+    fn fill(x: f32, y: f32, w: f32, h: f32, a: u8) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a,
+            },
+            radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn tile_strips_off_by_default_and_never_without_flag() {
+        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let new = vec![fill(0.0, 0.0, 20.0, 20.0, 255), fill(150.0, 70.0, 20.0, 20.0, 255)];
+        assert_eq!(tile_damage_strips(false, Some(&old[..]), &new, VIEW, true, &[]), None);
+        assert_eq!(tile_damage_strips(true, None, &new, VIEW, true, &[]), None);
+    }
+
+    #[test]
+    fn tile_strips_cover_the_changed_tile_not_the_far_corner() {
+        // A toggled tile at the far corner; the region must not claim the untouched origin.
+        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let new = vec![fill(0.0, 0.0, 20.0, 20.0, 255), fill(150.0, 70.0, 20.0, 20.0, 255)];
+        let strips = tile_damage_strips(true, Some(&old[..]), &new, VIEW, true, &[])
+            .expect("exact tile strips");
+        assert!(strips.iter().any(|s| s.x <= 150 && s.x + s.width as i32 >= 170
+            && s.y <= 70 && s.y + s.height as i32 >= 90));
+        assert!(!strips.iter().any(|s| s.x <= 0 && s.y <= 0 && s.x + s.width as i32 > 0 && s.y + s.height as i32 > 0));
+    }
+
+    #[test]
+    fn tile_strips_refuse_unsupported_or_translucent_without_stable_backdrop() {
+        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let new = vec![fill(0.0, 0.0, 20.0, 20.0, 255), fill(150.0, 70.0, 20.0, 20.0, 128)];
+        // Translucent fill with no stable backdrop: keep the caller's strips.
+        assert_eq!(tile_damage_strips(true, Some(&old[..]), &new, VIEW, false, &[]), None);
+        // Clip push in the changed range: not expressible as tiles.
+        let clipped = vec![
+            fill(0.0, 0.0, 20.0, 20.0, 255),
+            PaintCommand::PushClip { rect: Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 } },
+        ];
+        assert_eq!(tile_damage_strips(true, Some(&old[..]), &clipped, VIEW, true, &[]), None);
+    }
+
+    #[test]
+    fn tile_strips_fall_back_when_union_exceeds_share_cap() {
+        let full = fill(0.0, 0.0, 200.0, 100.0, 255);
+        let old = vec![full.clone()];
+        let new = vec![full.clone(), full];
+        assert_eq!(tile_damage_strips(true, Some(&old[..]), &new, VIEW, true, &[]), None);
+    }
+
+    #[test]
+    fn tile_strips_keep_stroke_strips_merged_without_overlap() {
+        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let new = vec![fill(0.0, 0.0, 20.0, 20.0, 255), fill(150.0, 70.0, 20.0, 20.0, 255)];
+        let stroke = [PixelRegion { x: 2, y: 2, width: 4, height: 4 }];
+        let strips = tile_damage_strips(true, Some(&old[..]), &new, VIEW, true, &stroke)
+            .expect("tile strips");
+        assert!(strips.iter().any(|s| s.x <= 2 && s.y <= 2 && s.x + s.width as i32 >= 6));
+        for (i, a) in strips.iter().enumerate() {
+            for b in &strips[i + 1..] {
+                assert!(!a.intersects(*b), "strips must be disjoint");
+            }
+        }
     }
 }

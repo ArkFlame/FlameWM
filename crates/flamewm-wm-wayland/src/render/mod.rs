@@ -1245,6 +1245,54 @@ fn scene_elements(
     out
 }
 
+/// Largest element capacity kept in the pooled scene buffer; a bigger one is dropped on return so a
+/// one-off dense scene does not pin its allocation for the rest of the session.
+const MAX_SCENE_BUFFER_CAPACITY: usize = 256;
+
+thread_local! {
+    /// Pooled element buffer for dock backdrop builds. It is taken out while in use, so a nested
+    /// build finds it empty and allocates its own: no RefCell borrow is held across a build.
+    static SCENE_BUFFER: RefCell<Vec<Elem>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes the pooled element buffer, empty but with its retained capacity. Pair with
+/// [`give_scene_buffer`] so steady-state frames reuse one allocation.
+fn take_scene_buffer() -> Vec<Elem> {
+    SCENE_BUFFER.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// Returns a buffer taken by [`take_scene_buffer`]. The elements are dropped before the pool is
+/// borrowed, and the larger of the pooled and returned capacities is kept within the cap.
+fn give_scene_buffer(mut buffer: Vec<Elem>) {
+    buffer.clear();
+    if buffer.capacity() > MAX_SCENE_BUFFER_CAPACITY {
+        return;
+    }
+    SCENE_BUFFER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if buffer.capacity() > slot.capacity() {
+            *slot = buffer;
+        }
+    });
+}
+
+#[cfg(test)]
+mod scene_buffer_tests {
+    use super::{give_scene_buffer, take_scene_buffer};
+
+    #[test]
+    fn a_returned_scene_buffer_keeps_its_capacity_for_the_next_take() {
+        let mut buffer = take_scene_buffer();
+        assert!(buffer.is_empty());
+        buffer.reserve(32);
+        let capacity = buffer.capacity();
+        give_scene_buffer(buffer);
+        let again = take_scene_buffer();
+        assert!(again.is_empty());
+        assert!(again.capacity() >= capacity, "steady state reuses the allocation");
+    }
+}
+
 /// Whether `outer` fully contains `inner`, so every pixel of `inner` has an opaque `outer` pixel
 /// in front of it.
 fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
@@ -2038,7 +2086,10 @@ fn render_into(
             }
         };
     lap.mark(stage_timers::Stage::Elements);
-    serve_screencopy(state, backend.renderer(), &elements, size);
+    // Lock and blank frames have no cache key, so their cursor prefix is unknown and taken as 0:
+    // their copies keep every element, as before.
+    let cursor_prefix = cache_key.as_ref().map_or(0, |key| key.0);
+    serve_screencopy_frame(state, backend.renderer(), &elements, cursor_prefix, size);
     serve_switcher_thumbs(state, backend.renderer());
     lap.mark(stage_timers::Stage::Readbacks);
     // Partial repaint: when the driver reports a valid swapchain age, the damage tracker only
@@ -2247,30 +2298,89 @@ pub fn readback_is_flipped(output: &smithay::output::Output) -> bool {
     )
 }
 
-/// Answers queued screencopy requests from one readback of the frame about to be shown.
-/// Does nothing (no GPU work) when no client asked for a copy.
-pub fn serve_screencopy(
+/// The copies that name `output`, and the rest. Copies for another output cannot be read back
+/// from this output, so the caller fails the rest. Order is kept within each side.
+fn split_for_output<T>(
+    pending: Vec<T>,
+    output_of: impl Fn(&T) -> &str,
+    output: &str,
+) -> (Vec<T>, Vec<T>) {
+    pending.into_iter().partition(|item| output_of(item) == output)
+}
+
+/// The elements one readback draws. The first `cursor_len` entries are the cursor prefix (cursor,
+/// drag icon, snap ring); a copy that asks for the cursor gets the whole list, any other copy the
+/// list after that prefix.
+fn readback_elements<T>(elements: &[T], cursor_len: usize, overlay_cursor: bool) -> &[T] {
+    if overlay_cursor {
+        elements
+    } else {
+        elements.get(cursor_len..).unwrap_or(&[])
+    }
+}
+
+/// Answers queued screencopy requests from one readback of the frame about to be shown, for a frame
+/// whose elements start with `cursor_len` cursor entries. Does nothing (no GPU work) when no client
+/// asked for a copy. Copies
+/// for other outputs fail; the rest split by `overlay_cursor` into one readback each, so a frame
+/// with only cursor-carrying copies still takes one readback.
+pub fn serve_screencopy_frame(
     state: &mut State,
     renderer: &mut GlowRenderer,
     elements: &[Elem],
+    cursor_len: usize,
     size: Size<i32, Physical>,
 ) {
     if state.screencopy_pending.is_empty() {
         return;
     }
     let pending = std::mem::take(&mut state.screencopy_pending);
-    match offscreen_pixels(renderer, &state.output, elements, size) {
-        Ok(rgba) => crate::screencopy::serve(
-            pending,
-            size.w.max(0) as u32,
-            size.h.max(0) as u32,
-            &rgba,
-            readback_is_flipped(&state.output),
-        ),
-        Err(error) => {
-            eprintln!("flamewm-wayland: screencopy readback failed: {error}");
-            crate::screencopy::fail(pending);
+    let output = state.output.name();
+    let (mine, others) = split_for_output(pending, |copy| copy.output.as_str(), &output);
+    crate::screencopy::fail(others);
+    let (with_cursor, without_cursor): (
+        Vec<crate::screencopy::PendingCopy>,
+        Vec<crate::screencopy::PendingCopy>,
+    ) = mine.into_iter().partition(|copy| copy.overlay_cursor);
+    for (overlay_cursor, group) in [(true, with_cursor), (false, without_cursor)] {
+        if group.is_empty() {
+            continue;
         }
+        let draw = readback_elements(elements, cursor_len, overlay_cursor);
+        match offscreen_pixels(renderer, &state.output, draw, size) {
+            Ok(rgba) => crate::screencopy::serve(
+                group,
+                size.w.max(0) as u32,
+                size.h.max(0) as u32,
+                &rgba,
+                readback_is_flipped(&state.output),
+            ),
+            Err(error) => {
+                eprintln!("flamewm-wayland: screencopy readback failed: {error}");
+                crate::screencopy::fail(group);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod screencopy_routing_tests {
+    use super::{readback_elements, split_for_output};
+
+    #[test]
+    fn copies_for_other_outputs_are_split_off_in_order() {
+        let pending = vec![("DP-1", true), ("HDMI-A-1", false), ("DP-1", false)];
+        let (mine, others) = split_for_output(pending, |copy| copy.0, "DP-1");
+        assert_eq!(mine, vec![("DP-1", true), ("DP-1", false)]);
+        assert_eq!(others, vec![("HDMI-A-1", false)]);
+    }
+
+    #[test]
+    fn a_copy_without_the_cursor_reads_the_list_after_the_cursor_prefix() {
+        let elements = [1, 2, 3, 4, 5];
+        assert_eq!(readback_elements(&elements[..], 2, true), &elements[..]);
+        assert_eq!(readback_elements(&elements[..], 2, false), &[3, 4, 5][..]);
+        assert!(readback_elements(&elements[..], 9, false).is_empty());
     }
 }
 

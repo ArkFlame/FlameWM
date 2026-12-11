@@ -375,6 +375,22 @@ mod app {
 }
 
 
+/// A startup settings answer is applied only while no live snapshot has been applied; a live one is newer.
+fn startup_settings_apply(live_seen:bool)->bool{
+    !live_seen
+}
+
+#[cfg(test)]
+mod startup_settings_guard_tests{
+    use super::startup_settings_apply;
+
+    #[test]
+    fn late_startup_settings_are_dropped_after_a_live_snapshot(){
+        assert!(startup_settings_apply(false));
+        assert!(!startup_settings_apply(true));
+    }
+}
+
 /// Live settings at startup; `None` when the control service is unavailable (defaults apply).
 fn initial_settings()->Option<SettingsSnapshot> {
     let client=ControlClient::connect(BusKind::Session).ok()?;
@@ -479,6 +495,9 @@ fn run()->Result<(),String>{
     let fd=reader.as_raw_fd();
     let snapshots=Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let wake_snapshots=Rc::clone(&snapshots);
+    // Set once a live snapshot is applied; a late startup answer is then dropped.
+    let live_seen=Rc::new(std::cell::Cell::new(false));
+    let wake_live_seen=Rc::clone(&live_seen);
     let notifications=ControlSignalClient::connect_session().ok().map(|signals| {
         let fd=signals.watch().fd;
         let queue=Rc::clone(&snapshots);
@@ -557,14 +576,15 @@ fn run()->Result<(),String>{
             let root=flamewm_api::paths::workspace_packaged_root();
             // The startup answer arrives after the first frame; a live signal reuses this path.
             let mut snapshot_changed=match settings_rx.try_recv(){
-                Ok(snapshot)=>{
+                Ok(snapshot) if startup_settings_apply(wake_live_seen.get())=>{
                     app.theme=ExplorerTheme::from_snapshot(&snapshot);
                     document.request_window_backdrop(Some(theme::window_backdrop(&snapshot,&root)));
                     true
                 },
-                Err(_)=>false,
+                _=>false,
             };
             if let Some(snapshot)=wake_snapshots.borrow_mut().take(){
+                wake_live_seen.set(true);
                 app.theme=ExplorerTheme::from_snapshot(&snapshot);
                 document.request_window_backdrop(Some(theme::window_backdrop(&snapshot,&root)));
                 snapshot_changed=true;

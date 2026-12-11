@@ -17,7 +17,7 @@ pub(super) fn drain_pumped_events(
     wm: &mut Wm<'_, RustConnection>,
     pump: &mut WmEventPump,
     conn: &RustConnection,
-) -> Result<(), AnyError> {
+) -> Result<usize, AnyError> {
     let mut batch: usize = 0;
     while let Some(pumped) = pump.next(conn).map_err(any_conn_err)? {
         resize_counters().record_received(pumped.received as u64);
@@ -32,7 +32,7 @@ pub(super) fn drain_pumped_events(
     if batch > resize_counters().max_batch() {
         resize_counters().set_max_batch(batch);
     }
-    Ok(())
+    Ok(batch)
 }
 
 pub(crate) fn run_with_hook<F>(
@@ -116,7 +116,7 @@ where
         // Batch boundary: a bare-Super tap completes only after its autorepeat
         // partner (same timestamp) had the chance to cancel it.
         wm.commit_super_tap();
-        wm.tick_edge_drag()?;
+        let edge_sample = wm.tick_edge_drag(None, 0)?;
         wm.tick_hot_corner()?;
         wm.tick_shake_locate();
         // Drain once per reactor turn: semantic owners marked facets above;
@@ -132,9 +132,9 @@ where
         // INTERNAL: dev-only live outline tuning; remove or keep behind the env gate.
         wm.poll_outline_tune()?;
         let wait = hook(&mut wm, &conn, screen_num, changes)?;
-        drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
+        let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         wm.commit_super_tap();
-        wm.tick_edge_drag()?;
+        wm.tick_edge_drag(edge_sample, drained)?;
         // After the drain: an effect begun by a drained event (e.g. try_start_open) must cap the wait.
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);

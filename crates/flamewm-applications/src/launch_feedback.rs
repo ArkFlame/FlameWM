@@ -1,6 +1,6 @@
 //! Freedesktop startup notification: bounded wire parsing and Flame-launched sequences.
 //! Window readiness is observed by the shell, never inferred from a successful spawn.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,10 @@ use x11rb::protocol::xproto::{
 const MAX_MESSAGE: usize = 4096;
 const MAX_SEQUENCES: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Removed ids stay blocked this long; matches the pending-change merge window.
+const TOMBSTONE: Duration = Duration::from_secs(60);
+/// Backstop only: time-based pruning in `expire` keeps this far below the cap.
+const MAX_TOMBSTONES: usize = 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,7 +140,7 @@ pub struct Counters {
 #[derive(Default)]
 pub struct Sequences {
     active: BTreeMap<String, Sequence>,
-    completed: VecDeque<String>,
+    tombstones: BTreeMap<String, Instant>,
     pending_changes: BTreeMap<String, (Instant, BTreeMap<String, String>)>,
     pub counters: Counters,
 }
@@ -148,15 +152,19 @@ impl Sequences {
             if self.active.remove(&id).is_some() {
                 self.counters.completed += 1;
             }
-            if !self.completed.contains(&id) {
-                self.completed.push_back(id);
-                if self.completed.len() > 128 {
-                    self.completed.pop_front();
-                }
+            self.tombstones.insert(id, now);
+            if self.tombstones.len() > MAX_TOMBSTONES
+                && let Some(oldest) = self
+                    .tombstones
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(key, _)| key.clone())
+            {
+                self.tombstones.remove(&oldest);
             }
             return;
         }
-        if self.completed.contains(&id) {
+        if self.tombstoned(&id, now) {
             return;
         }
         if message.kind == MessageKind::Change && !self.active.contains_key(&id) {
@@ -244,6 +252,11 @@ impl Sequences {
         }
         match_id
     }
+    fn tombstoned(&self, id: &str, now: Instant) -> bool {
+        self.tombstones
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) <= TOMBSTONE)
+    }
     pub fn expire(&mut self, now: Instant) {
         let before = self.active.len();
         self.active
@@ -251,6 +264,8 @@ impl Sequences {
         self.counters.expired += (before - self.active.len()) as u64;
         self.pending_changes
             .retain(|_, (at, _)| now.saturating_duration_since(*at) <= Duration::from_secs(60));
+        self.tombstones
+            .retain(|_, at| now.saturating_duration_since(*at) <= TOMBSTONE);
     }
     #[must_use]
     pub fn visible(&self) -> Option<&Sequence> {
@@ -468,5 +483,46 @@ mod tests {
         model.complete_for_window(None, Some("Dolphin"));
         assert_eq!(model.counters.completed, 1);
         assert!(model.active());
+    }
+    #[test]
+    fn removed_id_stays_blocked_after_many_newer_removals() {
+        let now = Instant::now();
+        let mut model = Sequences::default();
+        model.accept(parse_message("remove: ID=old").unwrap(), now);
+        for i in 0..200 {
+            model.accept(parse_message(&format!("remove: ID=other{i}")).unwrap(), now);
+        }
+        let started = model.counters.started;
+        model.accept(
+            parse_message("new: ID=old ICON=stale").unwrap(),
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(model.counters.started, started);
+        assert!(!model.active.contains_key("old"));
+    }
+    #[test]
+    fn out_of_order_fresh_ids_are_both_admitted() {
+        let now = Instant::now();
+        let mut model = Sequences::default();
+        model.accept(parse_message("new: ID=b").unwrap(), now);
+        model.accept(parse_message("new: ID=a").unwrap(), now);
+        assert_eq!(model.counters.started, 2);
+        assert!(model.active.contains_key("a") && model.active.contains_key("b"));
+    }
+    #[test]
+    fn tombstone_expires_and_id_is_admitted_again() {
+        let now = Instant::now();
+        let mut model = Sequences::default();
+        model.accept(parse_message("remove: ID=old").unwrap(), now);
+        model.accept(
+            parse_message("new: ID=old").unwrap(),
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(model.counters.started, 0);
+        let later = now + Duration::from_secs(61);
+        model.expire(later);
+        model.accept(parse_message("new: ID=old").unwrap(), later);
+        assert_eq!(model.counters.started, 1);
+        assert!(model.active.contains_key("old"));
     }
 }

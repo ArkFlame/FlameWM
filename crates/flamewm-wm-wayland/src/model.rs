@@ -190,9 +190,29 @@ pub struct Managed {
     /// Name of the output whose full rect this window fills; `None` when it is not fullscreen or
     /// the request named no known output.
     pub fullscreen_owner: Option<String>,
+    /// A borderless window detached from fullscreen by a Super grab. It stays a floating `Normal`
+    /// placement without a server-side band; see [`Self::borderless_detached`]. Cleared when
+    /// fullscreen is requested again, or when the window is maximized or snapped, so the later
+    /// exit to `Normal` restores the decorated placement.
+    pub detached_borderless: bool,
+    /// The client has ever asked for fullscreen (xdg `set_fullscreen`, or X11
+    /// `_NET_WM_STATE_FULLSCREEN` add). Set only by client requests, never by a compositor toggle,
+    /// and cleared only when the window is removed on unmap. Alt+Return reads it to admit a windowed
+    /// window into fullscreen.
+    pub fullscreen_requested: bool,
 }
 
 impl Managed {
+    /// Whether the client ever asked for fullscreen; see [`Self::fullscreen_requested`].
+    pub const fn asked_fullscreen(&self) -> bool {
+        self.fullscreen_requested
+    }
+
+    /// Detached borderless floating window: no band is drawn while it stays `Normal`.
+    pub const fn borderless_detached(&self) -> bool {
+        self.detached_borderless && matches!(self.mode, Mode::Normal)
+    }
+
     /// Whether the client must be told it is fullscreen (xdg `fullscreen` state). A borderless
     /// placement covers the output without it, so the client keeps its own presentation rules.
     pub const fn fullscreen_advertised(&self) -> bool {
@@ -229,7 +249,10 @@ impl Managed {
     /// Server-side titlebar band present: `titlebars` is on, the client did not negotiate its own
     /// decoration, and the window is not fullscreen. Single predicate for every frame consumer.
     pub const fn decorated(&self) -> bool {
-        self.titlebars && !self.client_side && !matches!(self.mode, Mode::Fullscreen)
+        self.titlebars
+            && !self.client_side
+            && !matches!(self.mode, Mode::Fullscreen)
+            && !self.borderless_detached()
     }
 }
 
@@ -585,8 +608,17 @@ impl WindowModel {
             fullscreen_phase: FullscreenPhase::Windowed,
             fullscreen_intent: FullscreenIntent::Requested,
             fullscreen_owner: None,
+            detached_borderless: false,
+            fullscreen_requested: false,
         });
         self.bump_revision();
+    }
+
+    /// Records that a client asked for fullscreen. Sticky: nothing but removal clears it.
+    pub(crate) fn note_fullscreen_requested(&mut self, id: WindowId) {
+        if let Some(window) = self.get_mut(id) {
+            window.fullscreen_requested = true;
+        }
     }
 
     /// Records the client's decoration negotiation. Returns true when the frame changed, so the
@@ -999,6 +1031,7 @@ impl WindowModel {
             window.clear_fullscreen_state();
         }
         window.restore = restore;
+        window.detached_borderless = false;
         window.mode = Mode::Snapped(target);
         window.snap_frame = snapped_frame(target, work, restore);
         window.rect = snapped_client(target, work, restore, titlebars, margin);
@@ -1077,6 +1110,7 @@ impl WindowModel {
         window.restore = restore;
         window.maximize_restore_mode = Mode::Normal;
         window.maximize_restore_rect = restore;
+        window.detached_borderless = false;
         window.mode = Mode::Maximized;
         window.rect = maximized_client(work, titlebars, margin);
         self.bump_revision();
@@ -1117,6 +1151,7 @@ impl WindowModel {
                 if window.mode == Mode::Normal {
                     window.restore = window.rect;
                 }
+                window.detached_borderless = false;
                 window.mode = Mode::Maximized;
                 window.rect = maximized_client(work, titlebars, margin);
             }
@@ -1280,6 +1315,7 @@ impl WindowModel {
                 window.fullscreen_restore_mode = window.mode;
                 // Floating restore remains independent of the placement under fullscreen.
                 window.fullscreen_restore_rect = window.rect;
+                window.detached_borderless = false;
                 window.mode = Mode::Fullscreen;
                 window.rect = output;
                 window.fullscreen_phase = FullscreenPhase::Pending;
@@ -1313,6 +1349,55 @@ impl WindowModel {
             self.bump_revision();
         }
         changed
+    }
+
+    /// A Super grab of a fullscreen window detaches it: it becomes a floating `Normal` window with
+    /// the borderless flag, sized to its pre-fullscreen restore size and centred under `anchor`
+    /// (clamped into the output it filled). Fullscreen state is dropped, so no stretch or fullscreen
+    /// optimisation follows the window. Returns whether it detached; a non-fullscreen window is untouched.
+    pub fn detach_fullscreen_borderless(&mut self, id: WindowId, anchor: (i32, i32)) -> bool {
+        let Some(window) = self.get_mut(id) else {
+            return false;
+        };
+        if window.mode != Mode::Fullscreen {
+            return false;
+        }
+        let output = window.rect;
+        let size = window.fullscreen_restore_rect;
+        let (w, h) = if size.w > 0 && size.h > 0 {
+            (size.w, size.h)
+        } else {
+            (output.w, output.h)
+        };
+        let x = (anchor.0 - w / 2)
+            .max(output.x)
+            .min((output.x + output.w - w).max(output.x));
+        let y = (anchor.1 - h / 2)
+            .max(output.y)
+            .min((output.y + output.h - h).max(output.y));
+        let rect = Rect::new(x, y, w, h);
+        window.mode = Mode::Normal;
+        window.rect = rect;
+        window.restore = rect;
+        window.clear_fullscreen_state();
+        // The detached rect is the placement a later fullscreen exit must return to, not the
+        // stale entry rect that the cleared fullscreen state would otherwise leave behind.
+        window.fullscreen_restore_mode = Mode::Normal;
+        window.fullscreen_restore_rect = rect;
+        window.detached_borderless = true;
+        self.bump_revision();
+        true
+    }
+
+    /// Visible fullscreen windows on the current workspace, for the fast-path coverage check.
+    /// A minimised or other-workspace fullscreen window does not cover the screen and must not
+    /// block the game fast path.
+    pub fn fullscreen_windows(&self) -> impl Iterator<Item = &Managed> {
+        self.windows.iter().filter(|window| {
+            window.mode == Mode::Fullscreen
+                && window.workspace == self.current
+                && !window.minimized
+        })
     }
 
     /// Acknowledgement (or bounded-timeout settlement) of the outstanding geometry configure for
@@ -1374,6 +1459,35 @@ mod fullscreen_restore_tests {
         let window = model.get(1).expect("window");
         assert_eq!(window.mode, Mode::Normal);
         assert_eq!(window.rect, floating, "exit restores the entry placement");
+    }
+
+    #[test]
+    fn detached_borderless_rect_is_the_restore_target_for_a_later_fullscreen_exit() {
+        let output = Rect::new(0, 0, 1920, 1080);
+        let mut model = WindowModel::new(2);
+        model.add(1, Rect::new(0, 100, 600, 400), 0);
+        assert!(model.set_fullscreen(1, output, true));
+        assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+        let detached = model.get(1).expect("window").rect;
+        let window = model.get(1).expect("window");
+        assert_eq!(window.fullscreen_restore_rect, detached);
+        assert_eq!(window.fullscreen_restore_mode, Mode::Normal);
+        // Fullscreen again and out: the exit lands on the detached rect, not the original entry.
+        assert!(model.set_fullscreen(1, output, true));
+        assert!(model.set_fullscreen(1, output, false));
+        let window = model.get(1).expect("window");
+        assert_eq!(window.mode, Mode::Normal);
+        assert_eq!(window.rect, detached);
+    }
+
+    #[test]
+    fn fullscreen_refuses_zero_sized_output_and_keeps_the_placement() {
+        let mut model = WindowModel::new(2);
+        model.add(1, Rect::new(0, 100, 600, 400), 0);
+        assert!(!model.set_fullscreen(1, Rect::new(0, 0, 0, 1080), true));
+        let window = model.get(1).expect("window");
+        assert_eq!(window.mode, Mode::Normal);
+        assert_eq!(window.rect, Rect::new(0, 100, 600, 400));
     }
 }
 

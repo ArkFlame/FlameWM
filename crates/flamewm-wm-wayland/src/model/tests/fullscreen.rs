@@ -58,6 +58,19 @@ fn topmost_fullscreen_window_owns_a_shared_output() {
 }
 
 #[test]
+fn asked_fullscreen_is_sticky_and_not_set_by_the_model_alone() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    assert!(!model.get(1).unwrap().asked_fullscreen());
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(!model.get(1).unwrap().asked_fullscreen(), "only a client request marks it");
+    model.note_fullscreen_requested(1);
+    assert!(model.get(1).unwrap().asked_fullscreen());
+    model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested);
+    assert!(model.get(1).unwrap().asked_fullscreen(), "leaving fullscreen keeps the record");
+}
+
+#[test]
 fn unfullscreen_restores_the_exact_placement_it_left() {
     let mut model = WindowModel::new(1);
     model.configure(true, 2);
@@ -199,4 +212,118 @@ fn a_windowed_window_is_never_suspended_by_an_output_loss() {
         FullscreenPhase::Windowed
     );
     assert!(model.suspended_fullscreen_on(OUT_A).is_empty());
+}
+
+#[test]
+fn super_grab_detaches_fullscreen_into_a_centred_borderless_window() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    assert!(model.get(1).unwrap().decorated());
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+
+    assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert_eq!(window.rect, Rect::new(640, 330, 640, 420), "restore size under the cursor");
+    assert_eq!(window.restore, window.rect);
+    assert!(window.borderless_detached());
+    assert!(!window.decorated(), "no band while detached");
+    assert_eq!(window.frame(), window.rect, "no outline frame grows around it");
+    assert_eq!(window.fullscreen_phase, FullscreenPhase::Windowed);
+    assert_eq!(window.fullscreen_owner, None);
+    assert_eq!(window.fullscreen_intent, FullscreenIntent::Requested);
+    assert!(!window.fullscreen_advertised());
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), None);
+    assert_eq!(model.fullscreen_windows().count(), 0);
+}
+
+#[test]
+fn detached_window_is_clamped_into_the_output_it_left() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.detach_fullscreen_borderless(1, (5, 5)));
+    assert_eq!(model.get(1).unwrap().rect, Rect::new(0, 0, 640, 420));
+}
+
+#[test]
+fn detach_ignores_windows_that_are_not_fullscreen() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    let before = model.get(1).unwrap().clone();
+    assert!(!model.detach_fullscreen_borderless(1, (960, 540)));
+    assert_eq!(model.get(1), Some(&before));
+    assert!(!before.detached_borderless);
+}
+
+#[test]
+fn requesting_fullscreen_again_after_detach_restores_the_decorated_placement() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+    let detached = model.get(1).unwrap().rect;
+
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+    assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
+    assert!(!model.get(1).unwrap().borderless_detached());
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert_eq!(window.rect, detached, "exit restores the detached placement exactly");
+    assert!(window.decorated(), "a fullscreen round trip ends decorated, not borderless");
+}
+
+#[test]
+fn minimised_or_off_workspace_fullscreen_windows_do_not_cover_the_screen() {
+    let mut model = WindowModel::new(2);
+    model.add(1, floating(), 0);
+    model.add(2, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    model.set_fullscreen_on(2, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested);
+    assert_eq!(model.fullscreen_windows().count(), 2);
+
+    model.minimize(1);
+    assert_eq!(model.fullscreen_windows().map(|w| w.id).collect::<Vec<_>>(), vec![2]);
+
+    assert!(model.switch_workspace(1));
+    assert_eq!(model.fullscreen_windows().count(), 0, "other workspace is not visible");
+}
+
+#[test]
+fn maximize_and_snap_clear_the_detached_borderless_flag() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+
+    model.toggle_maximize(1, RECT_A);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Maximized);
+    assert!(!window.detached_borderless);
+
+    // Back to Normal: the window must come back decorated, not borderless.
+    model.toggle_maximize(1, RECT_A);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert!(!window.borderless_detached());
+    assert!(window.decorated());
+}
+
+#[test]
+fn snapping_a_detached_window_clears_the_borderless_flag() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+    let floating_rect = model.get(1).unwrap().rect;
+
+    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating_rect);
+    let window = model.get(1).unwrap();
+    assert!(!window.detached_borderless);
+    assert!(!window.borderless_detached());
 }

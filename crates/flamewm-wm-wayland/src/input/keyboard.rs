@@ -1,7 +1,10 @@
 //! Keyboard input: key dispatch, media keys, and XKB layout settings.
 
 use super::*;
+use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
+use smithay::input::keyboard::ModifiersState;
+use smithay::wayland::keyboard_shortcuts_inhibit::{KeyboardShortcutsInhibitorSeat, KeyboardShortcutsInhibitor};
 
 /// Keymap for the seat's one keyboard, from the saved `keyboardLayout`.
 ///
@@ -67,6 +70,158 @@ const KEYSYM_SUPER_L: u32 = 0xffeb;
 const KEYSYM_SUPER_R: u32 = 0xffec;
 /// X11 keysym code of `XK_Escape`.
 const KEYSYM_ESCAPE: u32 = 0xff1b;
+/// XK_Return and XK_KP_Enter: the Alt+Enter chord of the true fullscreen toggle.
+const KEYSYM_RETURN: u32 = 0xff0d;
+const KEYSYM_KP_ENTER: u32 = 0xff8d;
+
+/// Bare Alt+Return (no Ctrl, Shift or Super): true fullscreen toggle, not a registry grab.
+/// Takes plain flags so the chord rule stays testable without a smithay modifier state.
+fn is_alt_return(raw_code: Option<u32>, modified_code: u32, held: AltChordMods) -> bool {
+    let return_key = |code: u32| code == KEYSYM_RETURN || code == KEYSYM_KP_ENTER;
+    held.alt
+        && !held.ctrl
+        && !held.shift
+        && !held.logo
+        && (raw_code.is_some_and(return_key) || return_key(modified_code))
+}
+
+/// The modifier flags the Alt+Return chord reads from the seat.
+#[derive(Clone, Copy)]
+struct AltChordMods {
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    logo: bool,
+}
+
+impl AltChordMods {
+    fn of(mods: &ModifiersState) -> Self {
+        Self {
+            alt: mods.alt,
+            ctrl: mods.ctrl,
+            shift: mods.shift,
+            logo: mods.logo,
+        }
+    }
+}
+
+/// Facts the Alt+Return route reads from the focused window and the seat. Plain flags keep the rule
+/// testable without a `State`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AltReturnFocus {
+    /// The Alt+Tab switcher is open: it owns the chord, so Alt+Return passes through untouched.
+    switcher_open: bool,
+    /// The focused Wayland surface holds an active keyboard-shortcuts-inhibitor (see
+    /// [`State::keyboard_shortcuts_inhibited_for_focus`]).
+    shortcuts_inhibited: bool,
+    /// The focused window is fullscreen now, so Alt+Return may leave fullscreen.
+    fullscreen_now: bool,
+    /// The focused client has asked for fullscreen at some point (`Managed::fullscreen_requested`),
+    /// so Alt+Return may enter it from a windowed state.
+    asked_fullscreen: bool,
+    /// The focused window is borderless: a detached borderless placement, or a non-fullscreen
+    /// window that covers its output (the same 9/10 rule as `hidden_capture_allowed`). It may enter
+    /// true fullscreen without asking for it and without capturing the pointer.
+    borderless: bool,
+}
+
+/// Whether `client` covers at least 9/10 of `output`, the same integer rule as `covers_most_of`
+/// in `capture.rs`. Kept local so the Alt+Return route stays a pure function of its facts.
+fn covers_output(client: crate::model::Rect, output: crate::model::Rect) -> bool {
+    let output_area = i64::from(output.w.max(0)) * i64::from(output.h.max(0));
+    let client_area = i64::from(client.w.max(0)) * i64::from(client.h.max(0));
+    output_area > 0 && client_area * 10 >= output_area * 9
+}
+
+/// Outcome of a bare Alt+Return press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AltReturnRoute {
+    /// Forward to the client untouched: an open switcher owns the chord. No action, no swallow.
+    Forward,
+    /// Not a fullscreen case: fall through to the shortcut-registry lookup, so a user binding on
+    /// Alt+Return still runs. Unbound, the lookup forwards the press as usual.
+    Registry,
+    /// Consume the press and toggle true fullscreen.
+    Toggle,
+}
+
+/// Two-way Alt+Return toggle, independent of pointer capture. A window that is fullscreen now (game
+/// or X11 client included, so it toggles back out), borderless, or asked for fullscreen toggles.
+/// An open switcher or an active shortcut inhibitor keeps the key. Terminals, dialogs and other
+/// never-fullscreen windowed windows receive Alt+Return.
+fn alt_return_route(focus: AltReturnFocus) -> AltReturnRoute {
+    if focus.switcher_open || focus.shortcuts_inhibited {
+        return AltReturnRoute::Forward;
+    }
+    if focus.fullscreen_now || focus.asked_fullscreen || focus.borderless {
+        AltReturnRoute::Toggle
+    } else {
+        AltReturnRoute::Registry
+    }
+}
+
+/// Reads the Alt+Return facts from the live compositor state.
+fn alt_return_focus(state: &State) -> AltReturnFocus {
+    let focused = state.focused;
+    let focused_window = focused.and_then(|id| state.model.get(id));
+    let fullscreen_now = focused_window.is_some_and(|window| window.mode == Mode::Fullscreen);
+    let asked_fullscreen = focused_window.is_some_and(|window| window.asked_fullscreen());
+    let borderless = match (focused, focused_window) {
+        (Some(id), Some(window)) => {
+            window.mode == Mode::Normal
+                && (window.borderless_detached()
+                    || covers_output(window.rect, state.output_rect_of(id)))
+        }
+        _ => false,
+    };
+    AltReturnFocus {
+        borderless,
+        switcher_open: state
+            .control
+            .as_ref()
+            .is_some_and(|service| service.switcher_open()),
+        shortcuts_inhibited: state.keyboard_shortcuts_inhibited_for_focus(),
+        fullscreen_now,
+        asked_fullscreen,
+    }
+}
+
+/// Whether a key press goes straight to the focused client. While its shortcut inhibitor is active,
+/// every compositor chord (Alt+Return, Super tap, the shortcut registry) passes through, except the
+/// escape key: Escape keeps closing an open Alt+Tab switcher or Alt+F7/F8 grab, as before.
+fn inhibited_press_forwards(inhibited: bool, escape_key: bool) -> bool {
+    inhibited && !escape_key
+}
+
+impl State {
+    /// Whether the keyboard focus holds an active shortcuts-inhibitor. Activation is kept in step
+    /// with focus by [`State::sync_shortcuts_inhibitor`], so this reads the focused surface only.
+    pub(crate) fn keyboard_shortcuts_inhibited_for_focus(&self) -> bool {
+        self.seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface))
+            .is_some_and(|inhibitor| inhibitor.is_active())
+    }
+
+    /// Activates the inhibitor of `focus` (if it has one) and releases the previously activated one.
+    /// An inhibitor is active only while its surface holds keyboard focus.
+    pub(crate) fn sync_shortcuts_inhibitor(&mut self, focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>) {
+        let next: Option<KeyboardShortcutsInhibitor> = focus
+            .as_ref()
+            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(surface));
+        if self.active_shortcuts_inhibitor == next {
+            return;
+        }
+        if let Some(previous) = self.active_shortcuts_inhibitor.take() {
+            previous.inactivate();
+        }
+        if let Some(inhibitor) = next {
+            inhibitor.activate();
+            self.active_shortcuts_inhibitor = Some(inhibitor);
+        }
+    }
+}
 
 /// Whether a keysym code is a modifier Super key.
 fn is_super_keysym(code: u32) -> bool {
@@ -95,6 +250,18 @@ fn take_swallowed(swallowed: &mut Vec<u32>, keycode: u32) -> bool {
     }
 }
 
+/// On a fresh press (`held_before` false) drops a stale swallow for `keycode`, so its press is not eaten
+/// and its later release is forwarded. A repeat of a still-held key keeps its entry. Returns true when
+/// a stale entry was dropped.
+fn clear_stale_swallow(swallowed: &mut Vec<u32>, keycode: u32, held_before: bool) -> bool {
+    if held_before {
+        return false;
+    }
+    let before = swallowed.len();
+    swallowed.retain(|code| *code != keycode);
+    swallowed.len() != before
+}
+
 /// Drops every pending swallow. A release lost to a VT switch or session pause never arrives,
 /// so the entry would otherwise swallow the next press-and-release of that key.
 fn forget_swallowed(swallowed: &mut Vec<u32>) {
@@ -114,10 +281,12 @@ impl State {
     }
 
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
-        // Every input event, forwarded or not, is user activity for ext-idle-notify.
-        crate::idle_notify::note_activity(self);
-        #[cfg(feature = "drm")]
-        self.on_input_for_power();
+        // One shared activity call for every physical class that reaches here (keys, pointer
+        // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
+        // drm/input.rs `handle_input` and calls `note_input_activity` there, so it is never counted twice.
+        if super::activity::counts_as_activity_event(&event) {
+            self.note_input_activity();
+        }
         // Observation only: the clock is read and the boundary stored while profiling is enabled;
         // otherwise `phase_start` is `None` and no phase code below runs.
         let input_at = crate::profile::phase_start();
@@ -273,6 +442,11 @@ impl State {
             return false;
         }
         let shortcuts = std::mem::take(&mut self.shortcuts);
+        // Read before the input call: `pressed_keys` locks smithay's keyboard mutex, which the filter
+        // closure already holds. Only needed while a swallow is pending.
+        let held_before = key_state == KeyState::Pressed
+            && !self.swallowed_keys.is_empty()
+            && keyboard.pressed_keys().contains(&keycode);
 
         let action = keyboard.input::<Option<String>, _>(
             self,
@@ -290,6 +464,16 @@ impl State {
                 let is_super =
                     raw_code.is_some_and(is_super_keysym) || is_super_keysym(modified_code);
                 if key_state == KeyState::Pressed {
+                    // A fresh press (not a repeat of a held key) means the earlier release was lost:
+                    // drop the stale swallow so this press and its release run normally.
+                    clear_stale_swallow(&mut state.swallowed_keys, keycode.raw(), held_before);
+                    // A focused client with an active shortcuts-inhibitor owns every chord but Escape.
+                    let escape_key = raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE;
+                    if inhibited_press_forwards(state.keyboard_shortcuts_inhibited_for_focus(), escape_key) {
+                        // A bare Super press before the inhibitor must not open the menu on release.
+                        state.super_tap = false;
+                        return FilterResult::Forward;
+                    }
                     if is_super {
                         // Bare Super: decided on release, so Super+x chords never also toggle the menu.
                         state.super_tap = true;
@@ -312,6 +496,22 @@ impl State {
                     if state.kbd_grab.is_some() && state.keyboard_grab_key(modified_code) {
                         record_swallowed(&mut state.swallowed_keys, keycode.raw());
                         return FilterResult::Intercept(None);
+                    }
+                    if is_alt_return(raw_code, modified_code, AltChordMods::of(mods)) {
+                        match alt_return_route(alt_return_focus(state)) {
+                            AltReturnRoute::Forward => return FilterResult::Forward,
+                            // Not a fullscreen case: the registry lookup below decides (user bindings only).
+                            AltReturnRoute::Registry => {}
+                            AltReturnRoute::Toggle => {
+                                // A held key re-arrives with its keycode still swallowed: only the first press toggles.
+                                if state.swallowed_keys.contains(&keycode.raw()) {
+                                    return FilterResult::Intercept(None);
+                                }
+                                record_swallowed(&mut state.swallowed_keys, keycode.raw());
+                                let action = ACTION_WINDOW_TRUE_FULLSCREEN.to_owned();
+                                return FilterResult::Intercept(Some(action));
+                            }
+                        }
                     }
                     state.super_tap = false;
                     // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
@@ -358,10 +558,175 @@ impl State {
         );
         self.shortcuts = shortcuts;
         if let Some(Some(action)) = action {
+            // The press was consumed and its swallow recorded before dispatch. A focus change in the
+            // action clears every swallow (`set_focus`), which would forward this key's release to the
+            // new client that never saw the press. Re-insert the entry so that release stays consumed.
+            let swallowed_before = self.swallowed_keys.contains(&keycode.raw());
             self.dispatch_action(&action);
+            if swallowed_before && !self.swallowed_keys.contains(&keycode.raw()) {
+                record_swallowed(&mut self.swallowed_keys, keycode.raw());
+            }
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod alt_return_tests {
+    use super::{
+        AltChordMods, AltReturnFocus, AltReturnRoute, KEYSYM_KP_ENTER, KEYSYM_RETURN,
+        alt_return_route, inhibited_press_forwards, is_alt_return,
+    };
+
+    const ALT: AltChordMods = AltChordMods {
+        alt: true,
+        ctrl: false,
+        shift: false,
+        logo: false,
+    };
+
+    const IDLE: AltReturnFocus = AltReturnFocus {
+        switcher_open: false,
+        shortcuts_inhibited: false,
+        fullscreen_now: false,
+        asked_fullscreen: false,
+        borderless: false,
+    };
+
+    #[test]
+    fn windowed_focus_forwards_alt_return() {
+        assert_eq!(alt_return_route(IDLE), AltReturnRoute::Registry);
+    }
+
+    #[test]
+    fn borderless_window_enters_fullscreen_without_asking() {
+        let focus = AltReturnFocus { borderless: true, ..IDLE };
+        assert!(!focus.asked_fullscreen && !focus.fullscreen_now);
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn borderless_without_pointer_capture_still_toggles() {
+        // Capture is not an input to the route: a borderless window that holds no lock, confine or
+        // hidden-cursor capture is routed the same way.
+        let focus = AltReturnFocus { borderless: true, asked_fullscreen: false, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn inhibited_borderless_window_forwards_alt_return() {
+        let focus = AltReturnFocus {
+            borderless: true,
+            shortcuts_inhibited: true,
+            ..IDLE
+        };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
+    }
+
+    #[test]
+    fn open_switcher_over_borderless_window_forwards_alt_return() {
+        let focus = AltReturnFocus {
+            borderless: true,
+            switcher_open: true,
+            ..IDLE
+        };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
+    }
+
+    #[test]
+    fn covers_output_uses_the_nine_tenths_rule() {
+        use crate::model::Rect;
+        let out = Rect::new(0, 0, 1920, 1080);
+        assert!(super::covers_output(Rect::new(0, 0, 1920, 1080), out));
+        assert!(super::covers_output(Rect::new(0, 0, 1920, 972), out));
+        assert!(!super::covers_output(Rect::new(0, 0, 1920, 971), out));
+        assert!(!super::covers_output(Rect::new(100, 100, 640, 480), out));
+        assert!(!super::covers_output(Rect::new(0, 0, 1920, 1080), Rect::new(0, 0, 0, 1080)));
+    }
+
+    #[test]
+    fn fullscreen_window_toggles_back_out() {
+        let focus = AltReturnFocus { fullscreen_now: true, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn asked_fullscreen_toggles_in() {
+        let focus = AltReturnFocus { asked_fullscreen: true, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn x11_fullscreen_game_toggles_back_out() {
+        // An XWayland game that ignores Alt+Enter is toggled by the compositor, not forwarded.
+        let focus = AltReturnFocus {
+            fullscreen_now: true,
+            asked_fullscreen: true,
+            ..IDLE
+        };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn fullscreen_game_toggles_out_without_asking_or_capture() {
+        let focus = AltReturnFocus { fullscreen_now: true, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn windowed_asked_fullscreen_toggles_in_without_capture() {
+        let focus = AltReturnFocus { asked_fullscreen: true, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn open_switcher_passes_alt_return_through() {
+        let focus = AltReturnFocus {
+            switcher_open: true,
+            fullscreen_now: true,
+            asked_fullscreen: true,
+            ..IDLE
+        };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
+    }
+
+    #[test]
+    fn inhibited_press_forwards_everything_except_escape() {
+        assert!(inhibited_press_forwards(true, false));
+        assert!(!inhibited_press_forwards(true, true));
+        assert!(!inhibited_press_forwards(false, false));
+        assert!(!inhibited_press_forwards(false, true));
+    }
+
+    #[test]
+    fn active_shortcut_inhibitor_always_receives_the_key() {
+        let focus = AltReturnFocus {
+            shortcuts_inhibited: true,
+            fullscreen_now: true,
+            asked_fullscreen: true,
+            ..IDLE
+        };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
+    }
+
+    #[test]
+    fn bare_alt_return_and_keypad_enter_match_the_chord() {
+        assert!(is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, ALT));
+        assert!(is_alt_return(None, KEYSYM_KP_ENTER, ALT));
+    }
+
+    #[test]
+    fn extra_modifiers_or_no_alt_do_not_match() {
+        let with_ctrl = AltChordMods { ctrl: true, ..ALT };
+        let with_shift = AltChordMods { shift: true, ..ALT };
+        let with_super = AltChordMods { logo: true, ..ALT };
+        let no_alt = AltChordMods { alt: false, ..ALT };
+        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_ctrl));
+        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_shift));
+        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_super));
+        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, no_alt));
+        assert!(!is_alt_return(Some(0x61), 0x61, ALT), "Alt+a is not the chord");
     }
 }
 
@@ -433,7 +798,7 @@ mod swallow_tests {
 
 #[cfg(test)]
 mod fallback_tests {
-    use super::{default_xkb_config, xkb_config};
+    use super::{clear_stale_swallow, default_xkb_config, xkb_config};
     use flamewm_api::settings::{DEFAULT_KEYBOARD_LAYOUT, KEYBOARD_LAYOUTS};
 
     /// The fallback keymap is a layout the list supports, so an unsupported saved value always
@@ -453,5 +818,28 @@ mod fallback_tests {
             default_xkb_config().layout
         );
         assert_eq!(xkb_config("").layout, DEFAULT_KEYBOARD_LAYOUT);
+    }
+
+    #[test]
+    fn fresh_press_clears_stale_swallow() {
+        // Release lost, key no longer held: the stale entry goes and the press is processed.
+        let mut swallowed = vec![36, 50];
+        assert!(clear_stale_swallow(&mut swallowed, 36, false));
+        assert_eq!(swallowed, vec![50]);
+    }
+
+    #[test]
+    fn repeat_of_held_swallowed_key_keeps_entry() {
+        // Auto-repeat of a held key re-arrives while still pressed: the swallow stays and is eaten.
+        let mut swallowed = vec![36];
+        assert!(!clear_stale_swallow(&mut swallowed, 36, true));
+        assert_eq!(swallowed, vec![36]);
+    }
+
+    #[test]
+    fn fresh_press_without_swallow_is_noop() {
+        let mut swallowed = vec![50];
+        assert!(!clear_stale_swallow(&mut swallowed, 36, false));
+        assert_eq!(swallowed, vec![50]);
     }
 }

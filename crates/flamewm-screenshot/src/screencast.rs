@@ -305,11 +305,19 @@ impl Backend {
             eprintln!("flamewm-screenshot portal: ScreenCast {member} refused: no caller identity");
             return Some(Answer::Refused);
         };
-        Some(match member {
-            "CreateSession" => self.create(&owner, &items),
-            "SelectSources" => self.select(&owner, &items),
-            _ => self.start(&owner, &items),
-        })
+        Some(self.dispatch(member, &owner, &items))
+    }
+
+    /// Routes one ScreenCast member to its handler. Only the three served members reach a
+    /// handler; any other member gets the same refusal as a malformed call, with no session or
+    /// stream touched.
+    fn dispatch(&mut self, member: &str, owner: &str, items: &[MessageItem]) -> Answer {
+        match member {
+            "CreateSession" => self.create(owner, items),
+            "SelectSources" => self.select(owner, items),
+            "Start" => self.start(owner, items),
+            _ => refuse(member, "unknown member"),
+        }
     }
 
     /// `CreateSession(o handle, s app_id, a{sv} options)`.
@@ -932,11 +940,23 @@ fn refuse(member: &str, why: &str) -> Answer {
 /// is refused. `restore_token` and `persist_mode` are parsed for shape only: persisted consent is
 /// never honoured, so a restore token has no effect.
 fn select_opts(options: &MessageItemDict) -> Result<SelectOpts, Refusal> {
-    SelectOpts::parse(
+    let opts = SelectOpts::parse(
         option_u32(options, "types")?,
         option_u32(options, "cursor_mode")?,
         option_u32(options, "persist_mode")?,
-    )
+    )?;
+    Ok(opts
+        .with_output(option_u32(options, "output")?)
+        .with_restore_token_offered(option_present(options, "restore_token")))
+}
+
+/// True when `key` is a name in an `a{sv}` dictionary, whatever its value.
+fn option_present(options: &MessageItemDict, key: &'static str) -> bool {
+    options
+        .clone()
+        .into_vec()
+        .into_iter()
+        .any(|(name, _)| matches!(name, MessageItem::Str(n) if n == key))
 }
 
 /// The `u` value under `key` in an `a{sv}` dictionary, or `None` when the key is absent.
@@ -971,6 +991,35 @@ mod tests {
         for member in MEMBERS {
             assert!(is_call(INTERFACE, member), "{member} must be served");
         }
+    }
+
+    #[test]
+    fn unknown_member_is_refused_without_touching_state() {
+        let mut backend = Backend::new();
+        assert_eq!(
+            backend.dispatch("OpenPipeWireRemote", "caller", &[]),
+            Answer::Refused
+        );
+        assert!(backend.table.is_empty());
+        assert!(backend.requests.is_empty());
+        assert!(backend.streams.is_empty());
+    }
+
+    #[test]
+    fn output_and_restore_token_are_parsed_but_grant_nothing() {
+        let dict = options(vec![
+            ("output", MessageItem::UInt32(7)),
+            ("restore_token", MessageItem::Str("tok".into())),
+        ]);
+        let opts = select_opts(&dict).unwrap();
+        assert_eq!(opts.output, Some(7));
+        assert!(opts.restore_token_offered);
+        let plain = SelectOpts::parse(None, None, None).unwrap();
+        assert_eq!(opts.sources, plain.sources);
+        assert_eq!(opts.persist, plain.persist);
+        let bad = options(vec![("output", MessageItem::Str("x".into()))]);
+        assert!(select_opts(&bad).is_err());
+        assert!(!select_opts(&options(vec![])).unwrap().restore_token_offered);
     }
 
     #[test]

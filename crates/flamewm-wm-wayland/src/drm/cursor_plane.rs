@@ -14,7 +14,7 @@
 //! The caller (`drm/mod.rs`, see `docs/fusion/hunks/cursor-plane-hooks.md`) maps `PlaneMove`,
 //! `PlaneReload` and `PlaneHide` to plane programming, and `SoftwareDamage` to a cursor-only paint.
 
-#![allow(dead_code)] // `image_fits` and `Rect::union` have no caller yet; the rest is wired in drm/mod.rs.
+#![allow(dead_code)] // `Rect::union` is used by tests only so far.
 
 use crate::cursor::CursorPath;
 
@@ -238,6 +238,68 @@ pub fn plan_update(path: CursorPath, prev: &CursorSnapshot, next: &CursorSnapsho
     }
 }
 
+/// Opt-in switch for render-free hardware cursor moves. Off unless `FLAMEWM_CURSOR_PLANE_MOVE=1`.
+pub fn plane_move_opt_in() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").is_ok_and(|v| v == "1"))
+}
+
+/// Pure decision: may this plan skip the scene render and write only the cursor plane position?
+/// `false` always means the normal render path runs (and the dirty flag is left alone).
+pub fn plane_move_may_bypass(
+    opt_in: bool,
+    path: CursorPath,
+    plan: &CursorPlan,
+    identity_transform: bool,
+    frame_in_flight: bool,
+    vrr_changing: bool,
+) -> bool {
+    opt_in
+        && matches!(path, CursorPath::Hardware)
+        && matches!(plan, CursorPlan::PlaneMove { .. })
+        && identity_transform
+        && !frame_in_flight
+        && !vrr_changing
+}
+
+#[cfg(test)]
+mod plane_move_bypass_tests {
+    use super::*;
+
+    fn mv() -> CursorPlan {
+        CursorPlan::PlaneMove { origin: (5, 6) }
+    }
+
+    #[test]
+    fn bypass_only_when_every_guard_holds() {
+        assert!(plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, false, false));
+    }
+
+    #[test]
+    fn default_off_never_bypasses() {
+        assert!(!plane_move_may_bypass(false, CursorPath::Hardware, &mv(), true, false, false));
+    }
+
+    #[test]
+    fn software_path_never_bypasses() {
+        assert!(!plane_move_may_bypass(true, CursorPath::Software, &mv(), true, false, false));
+    }
+
+    #[test]
+    fn only_plane_move_bypasses() {
+        let reload = CursorPlan::PlaneHide;
+        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &reload, true, false, false));
+        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &CursorPlan::Idle, true, false, false));
+    }
+
+    #[test]
+    fn transform_inflight_and_vrr_block() {
+        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), false, false, false));
+        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, true, false));
+        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, false, true));
+    }
+}
+
 fn plan_hardware(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
     let next_shown = next.rect().is_some();
     let prev_shown = prev.rect().is_some();
@@ -294,6 +356,51 @@ pub fn image_fits(image: CursorImage, max_size: (u32, u32)) -> bool {
         && image.height > 0
         && i64::from(image.width) <= i64::from(max_size.0)
         && i64::from(image.height) <= i64::from(max_size.1)
+}
+
+/// The verdict for one pointer image. A hardware output whose cap cannot hold a non-empty image
+/// falls back to software with `oversize-cursor`; an empty image is hidden anyway, so it keeps the verdict.
+pub fn verdict_for_image(verdict: CursorPlaneVerdict, image: CursorImage) -> CursorPlaneVerdict {
+    match verdict {
+        CursorPlaneVerdict::Hardware { max_size }
+            if image.width > 0 && image.height > 0 && !image_fits(image, max_size) =>
+        {
+            CursorPlaneVerdict::Software {
+                reason: "oversize-cursor",
+            }
+        }
+        other => other,
+    }
+}
+
+/// (output, reason) pairs already written to the log, so a pair that repeats every frame is printed once.
+/// Keyed per output: the same reason on a second output still gets its own line.
+static LOGGED_REASONS: std::sync::Mutex<Vec<(String, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Prints `reason` for `output` on first sight and returns `true`; later calls for the same pair are silent.
+pub fn log_software_reason_once(output: &str, reason: &'static str) -> bool {
+    let Ok(mut seen) = LOGGED_REASONS.lock() else {
+        return false;
+    };
+    if seen.iter().any(|(o, r)| o == output && *r == reason) {
+        return false;
+    }
+    seen.push((output.to_owned(), reason));
+    eprintln!("flamewm-wayland: cursor output={output} software reason={reason}");
+    true
+}
+
+/// One-shot log for a failed opt-in `move_cursor_plane` call. The pass falls back to the render path.
+static PLANE_MOVE_ERROR_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs the first `move_cursor_plane` error only, process-wide. Returns `true` when it logged.
+pub fn log_plane_move_error_once(output: &str, error: &dyn std::fmt::Display) -> bool {
+    if PLANE_MOVE_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    eprintln!("flamewm-wayland: cursor output={output} plane-move error={error}; using render path");
+    true
 }
 
 #[cfg(test)]
@@ -388,6 +495,45 @@ mod tests {
             scale_milli: 1000,
         };
         assert!(!image_fits(empty, (256, 256)));
+    }
+
+    #[test]
+    fn oversize_image_falls_back_to_software() {
+        let hw = CursorPlaneVerdict::Hardware {
+            max_size: (256, 256),
+        };
+        let big = CursorImage {
+            id: 4,
+            width: 512,
+            height: 24,
+            scale_milli: 1000,
+        };
+        assert_eq!(
+            verdict_for_image(hw, big),
+            CursorPlaneVerdict::Software {
+                reason: "oversize-cursor"
+            }
+        );
+        assert_eq!(verdict_for_image(hw, image(1)), hw);
+        let empty = CursorImage {
+            width: 0,
+            ..image(5)
+        };
+        assert_eq!(verdict_for_image(hw, empty), hw);
+        let sw = CursorPlaneVerdict::Software {
+            reason: "no-cursor-plane",
+        };
+        assert_eq!(verdict_for_image(sw, big), sw);
+    }
+
+    #[test]
+    fn software_reason_is_logged_once_per_output_and_reason() {
+        assert!(log_software_reason_once("test-once-a", "oversize-cursor-test"));
+        assert!(!log_software_reason_once("test-once-a", "oversize-cursor-test"));
+        assert!(log_software_reason_once("test-once-a", "other-reason-test"));
+        // Same reason on another output is a distinct pair and must log.
+        assert!(log_software_reason_once("test-once-b", "oversize-cursor-test"));
+        assert!(!log_software_reason_once("test-once-b", "oversize-cursor-test"));
     }
 
     #[test]

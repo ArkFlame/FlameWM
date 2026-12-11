@@ -128,6 +128,12 @@ impl Finder {
         usize::from(self.answer.is_some()) + self.app_hits.len() + self.actions.len()
     }
 
+    /// Replaces the startup defaults with the live appearance; the next paint projects the colours.
+    pub(super) fn accept_settings(&mut self, theme: SettingsSnapshot) {
+        self.palette = Palette::for_theme(&theme);
+        self.theme = theme;
+    }
+
     pub(super) fn accept_session(&mut self, logout: bool) {
         self.logout = logout;
         self.rerank();

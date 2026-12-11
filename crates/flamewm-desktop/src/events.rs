@@ -292,6 +292,9 @@ pub(crate) fn handle_surface(
                 .set_rubber(normalized_selection_rect(start, start, bounds));
             state.rubber_items = rubber_snapshot(state);
             state.rubber_layout_key = Some(RubberLayoutKey::capture(state));
+            // Start the compositor band probe at press (worker thread, never awaited here). Cached, in
+            // flight or inside backoff, this returns at once; the answer is picked up on a later change.
+            state.marquee.ensure_capable();
             set_selection_overlay(document, state, None)?;
             sync_selection_visuals(document, state)?;
         }

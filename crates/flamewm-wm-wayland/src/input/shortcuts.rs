@@ -1,6 +1,7 @@
 //! Shortcut actions: dispatch table, media routing, maximize and focus cycling.
 
 use super::*;
+use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use flamewm_reactor::BorrowedRawFd;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -108,6 +109,7 @@ impl State {
                     self.set_fullscreen_id(id, on);
                 }
             }
+            ACTION_WINDOW_TRUE_FULLSCREEN => self.toggle_true_fullscreen(),
             // Floating fills the work area and back, the X11 `toggle_float`; leaving fullscreen
             // lands on the floating rect instead of the layout it was fullscreened over.
             ACTION_WINDOW_FLOAT => {
@@ -255,6 +257,24 @@ impl State {
             backlight.borrow().release_timer();
             eprintln!("flamewm-wayland: backlight timeout unavailable: {error}");
         }
+    }
+
+    /// Alt+Return: true fullscreen over the whole output, panel included, or back to the exact mode
+    /// and rect held at entry (`set_fullscreen_on` keeps both). A zero-sized output has no fullscreen
+    /// geometry, so nothing changes.
+    pub(super) fn toggle_true_fullscreen(&mut self) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        let output = self.output_rect();
+        if output.w <= 0 || output.h <= 0 {
+            return;
+        }
+        let on = self
+            .model
+            .get(id)
+            .is_some_and(|window| window.mode != Mode::Fullscreen);
+        self.set_fullscreen_id(id, on);
     }
 
     pub(super) fn toggle_maximize(&mut self, id: WindowId) {

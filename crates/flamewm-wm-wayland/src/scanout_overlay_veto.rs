@@ -14,6 +14,29 @@ pub fn layer_intersects_output(geometry: (i32, i32, i32, i32), out_w: i32, out_h
     w > 0 && h > 0 && out_w > 0 && out_h > 0 && x < out_w && y < out_h && x + w > 0 && y + h > 0
 }
 
+/// Whether the Alt+Tab card, given as `(x, y, w, h)`, paints over a scanned-out surface of the same
+/// shape. The shell centres the card on the fullscreen window's output, so for a game on that output
+/// the card lands inside the game rect and the veto must hold. `card == None` means the WM does not
+/// know where the card is, and that is treated as overlapping: an unknown card always vetoes.
+#[must_use]
+pub fn switcher_card_overlaps(
+    card: Option<(i32, i32, i32, i32)>,
+    surface: (i32, i32, i32, i32),
+) -> bool {
+    let Some((cx, cy, cw, ch)) = card else {
+        return true;
+    };
+    let (sx, sy, sw, sh) = surface;
+    cw > 0
+        && ch > 0
+        && sw > 0
+        && sh > 0
+        && cx < sx + sw
+        && cy < sy + sh
+        && cx + cw > sx
+        && cy + ch > sy
+}
+
 /// Overlay state on one output, gathered by the caller from shell, layer map and popups.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Overlays {
@@ -81,6 +104,50 @@ mod tests {
             ..Overlays::default()
         };
         assert_eq!(veto_reason(hidden_panel), None);
+    }
+
+    #[test]
+    fn switcher_card_only_vetoes_where_it_overlaps_the_surface() {
+        let output = (0, 0, 1920, 1080);
+        // Centred 420x300 card on the game's output: overlaps, so the veto holds.
+        assert!(switcher_card_overlaps(Some((750, 390, 420, 300)), output));
+        // Card on a second output to the right of the game surface: no overlap, no veto needed.
+        assert!(!switcher_card_overlaps(Some((1920, 390, 420, 300)), output));
+        // Zero-area card paints nothing.
+        assert!(!switcher_card_overlaps(Some((750, 390, 0, 300)), output));
+        // Unknown card geometry is treated as overlapping (safe default).
+        assert!(switcher_card_overlaps(None, output));
+    }
+
+    #[test]
+    fn unknown_card_bound_always_vetoes_scanout() {
+        let game = (0, 0, 1920, 1080);
+        assert!(switcher_card_overlaps(None, game));
+        assert!(switcher_card_overlaps(None, (1920, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn card_on_another_output_does_not_veto_the_game() {
+        // Game on the left output; the card sits fully on the right output at x = 2790.
+        let game = (0, 0, 1920, 1080);
+        assert!(!switcher_card_overlaps(Some((2790, 390, 420, 300)), game));
+    }
+
+    #[test]
+    fn card_touching_the_surface_edge_does_not_veto() {
+        let game = (0, 0, 1920, 1080);
+        // Right edge of the card meets the left edge of the game: zero-area overlap.
+        assert!(!switcher_card_overlaps(Some((-420, 390, 420, 300)), game));
+        // Bottom edge of the card meets the top edge of the game.
+        assert!(!switcher_card_overlaps(Some((750, -300, 420, 300)), game));
+        // One pixel of real overlap on the left edge must veto.
+        assert!(switcher_card_overlaps(Some((-419, 390, 420, 300)), game));
+    }
+
+    #[test]
+    fn same_output_overlap_vetoes_scanout() {
+        let game = (1920, 0, 1920, 1080);
+        assert!(switcher_card_overlaps(Some((2790, 390, 420, 300)), game));
     }
 
     #[test]

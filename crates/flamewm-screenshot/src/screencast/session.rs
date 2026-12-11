@@ -147,6 +147,12 @@ pub struct SelectOpts {
     pub sources: SourceTypes,
     pub cursor: CursorMode,
     pub persist: PersistMode,
+    /// Output (monitor) id the caller named, if any. Stored for the stream owner; it never widens
+    /// what consent covers.
+    pub output: Option<u32>,
+    /// The caller sent a `restore_token`. Presence only: persisted consent is never honoured, so
+    /// this flag never skips the consent gate.
+    pub restore_token_offered: bool,
 }
 
 impl SelectOpts {
@@ -159,7 +165,20 @@ impl SelectOpts {
             sources: SourceTypes::parse(types.unwrap_or(SOURCE_MONITOR))?,
             cursor: CursorMode::parse(cursor.unwrap_or(CURSOR_HIDDEN))?,
             persist: PersistMode::parse(persist.unwrap_or(0))?,
+            output: None,
+            restore_token_offered: false,
         })
+    }
+
+    pub fn with_output(self, output: Option<u32>) -> Self {
+        Self { output, ..self }
+    }
+
+    pub fn with_restore_token_offered(self, offered: bool) -> Self {
+        Self {
+            restore_token_offered: offered,
+            ..self
+        }
     }
 }
 

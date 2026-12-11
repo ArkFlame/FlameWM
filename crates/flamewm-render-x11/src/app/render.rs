@@ -28,7 +28,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_region_paint, planning_base_after_paint,
-    pointer_gesture_ended, region_translucent, stroke_coverage_xor,
+    pointer_gesture_ended, region_translucent, stroke_coverage_xor, tile_damage_enabled,
+    tile_damage_env_override, tile_damage_strips,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -353,6 +354,7 @@ impl X11App {
                 base_valid,
             };
             self.render_counters.note_plan_input(&plan_input);
+            let translucent = plan_input.translucent;
             plan = plan_region_paint(plan_input);
             if let RedrawPlan::Region(region) = plan {
                 if let Some(old) = previous.as_ref() {
@@ -364,6 +366,19 @@ impl X11App {
                         (self.width, self.height),
                     )
                     .unwrap_or_default();
+                }
+                // Desktop tile plan (`FLAMEWM_RENDER_TILE_DAMAGE=1`, default off): exact changed-tile
+                // strips replace the bounding box that `plan_damage_paint` measures when stroke strips
+                // are empty. Region is already enabled here (`plan_region_paint` returned Region).
+                if let Some(tile) = tile_damage_strips(
+                    tile_damage_enabled(true, tile_damage_env_override()),
+                    previous.as_ref().map(|cached| cached.commands.as_slice()),
+                    &fresh,
+                    (self.width, self.height),
+                    translucent,
+                    &strips,
+                ) {
+                    strips = tile;
                 }
             }
             // Real scene complexity for one command-replay pass, measured from the same rebuilt

@@ -23,6 +23,15 @@ pub(super) enum CanvasPixels {
     },
 }
 
+/// Reusable buffers for [`BlurredCanvas::crop_into_with`]: the horizontal taps and the two blended
+/// source lines of the scaled path. Contents are rewritten per call, so any scratch is valid.
+#[derive(Debug, Default)]
+pub(crate) struct CropScratch {
+    cols: Vec<(usize, usize, u32)>,
+    top: Vec<u32>,
+    bottom: Vec<u32>,
+}
+
 impl BlurredCanvas {
     /// Blurs a `width` x `height` RGBA image per [`blur_radius_px`].
     pub fn new(
@@ -95,13 +104,34 @@ impl BlurredCanvas {
     /// nearest edge.
     #[must_use]
     pub fn crop(&self, origin: (i32, i32), size: (u32, u32)) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.crop_into(origin, size, &mut out);
+        out
+    }
+
+    /// [`Self::crop`] written into `out`, which is cleared first and keeps its allocation when it
+    /// is already large enough. The result is identical to [`Self::crop`].
+    pub fn crop_into(&self, origin: (i32, i32), size: (u32, u32), out: &mut Vec<u32>) {
+        self.crop_into_with(origin, size, out, &mut CropScratch::default());
+    }
+
+    /// [`Self::crop_into`] that also reuses `scratch`'s taps and line buffers, so a caller cropping
+    /// on every repaint allocates nothing once they are warm. The result is identical.
+    pub(crate) fn crop_into_with(
+        &self,
+        origin: (i32, i32),
+        size: (u32, u32),
+        out: &mut Vec<u32>,
+        scratch: &mut CropScratch,
+    ) {
+        out.clear();
         if self.width == 0 || self.height == 0 {
-            return Vec::new();
+            return;
         }
         let clamp = |start: i32, offset: u32, len: u32| {
             (i64::from(start) + i64::from(offset)).clamp(0, i64::from(len) - 1) as usize
         };
-        let mut out = Vec::with_capacity(size.0 as usize * size.1 as usize);
+        out.reserve(size.0 as usize * size.1 as usize);
         match &self.pixels {
             CanvasPixels::Full(words) => {
                 for y in 0..size.1 {
@@ -117,37 +147,39 @@ impl BlurredCanvas {
             } => {
                 // Separable: each source row is blended horizontally once per crop, and every
                 // output row only blends two of those lines. Taps cover the crop, not the root.
-                let cols = (0..size.0)
-                    .map(|x| {
-                        bilinear_tap(*small_w, self.width, clamp(origin.0, x, self.width) as u32)
-                    })
-                    .collect::<Vec<_>>();
+                let CropScratch { cols, top, bottom } = scratch;
+                cols.clear();
+                cols.extend((0..size.0).map(|x| {
+                    bilinear_tap(*small_w, self.width, clamp(origin.0, x, self.width) as u32)
+                }));
                 let stride = *small_w as usize * 4;
                 let line_len = size.0 as usize * 3;
-                let mut top = (usize::MAX, vec![0u32; line_len]);
-                let mut bottom = (usize::MAX, vec![0u32; line_len]);
+                // Rows are tracked locally; the buffers are only read where a row was just filled.
+                top.resize(line_len, 0);
+                bottom.resize(line_len, 0);
+                let (mut top_row, mut bottom_row) = (usize::MAX, usize::MAX);
                 for y in 0..size.1 {
                     let (r0, r1, wy) = bilinear_tap(
                         *small_h,
                         self.height,
                         clamp(origin.1, y, self.height) as u32,
                     );
-                    if top.0 != r0 {
-                        if bottom.0 == r0 {
-                            std::mem::swap(&mut top, &mut bottom);
+                    if top_row != r0 {
+                        if bottom_row == r0 {
+                            std::mem::swap(top, bottom);
+                            std::mem::swap(&mut top_row, &mut bottom_row);
                         } else {
-                            horizontal_line(&small[r0 * stride..], &cols, &mut top.1);
-                            top.0 = r0;
+                            horizontal_line(&small[r0 * stride..], &cols[..], &mut top[..]);
+                            top_row = r0;
                         }
                     }
-                    if bottom.0 != r1 && r1 != r0 {
-                        horizontal_line(&small[r1 * stride..], &cols, &mut bottom.1);
-                        bottom.0 = r1;
+                    if bottom_row != r1 && r1 != r0 {
+                        horizontal_line(&small[r1 * stride..], &cols[..], &mut bottom[..]);
+                        bottom_row = r1;
                     }
-                    let lower = if r1 == r0 { &top.1 } else { &bottom.1 };
+                    let lower: &[u32] = if r1 == r0 { &top[..] } else { &bottom[..] };
                     out.extend(
-                        top.1
-                            .as_chunks::<3>()
+                        top.as_chunks::<3>()
                             .0
                             .iter()
                             .zip(lower.as_chunks::<3>().0.iter())
@@ -166,7 +198,6 @@ impl BlurredCanvas {
                 }
             }
         }
-        out
     }
 
     /// [`Self::crop`] at `origin`, reusing `previous`, the same-sized crop at `previous_origin`:
@@ -362,5 +393,62 @@ pub(super) fn store_canvas(file: &std::path::Path, root: (u32, u32), small: &[u8
     canvases.sort_by_key(|c| std::cmp::Reverse(c.0));
     for (_, stale) in canvases.into_iter().skip(CANVAS_CACHE_FILES) {
         let _ = std::fs::remove_file(stale);
+    }
+}
+
+#[cfg(test)]
+mod crop_into_tests {
+    use super::*;
+
+    /// One scratch reused across many differently sized and placed crops (including the taps from
+    /// earlier calls) must still equal a fresh `crop`.
+    #[test]
+    fn crop_into_with_reused_scratch_matches_crop() {
+        let (w, h) = (41u32, 27u32);
+        let small_w = w.div_ceil(BLUR_DOWNSCALE) as usize;
+        let small_h = h.div_ceil(BLUR_DOWNSCALE) as usize;
+        let small: Vec<u8> = (0..small_w * small_h * 4)
+            .map(|i| (i * 53 % 249) as u8)
+            .collect();
+        let scaled = BlurredCanvas::from_scaled(w, h, small).expect("sized bytes");
+        let mut scratch = CropScratch::default();
+        let mut out = Vec::new();
+        for origin in [(0, 0), (-7, 5), (12, -3), (30, 20), (3, 4), (-1, -1)] {
+            for size in [(17, 23), (1, 1), (9, 4), (w, h), (0, 5)] {
+                scaled.crop_into_with(origin, size, &mut out, &mut scratch);
+                assert_eq!(out, scaled.crop(origin, size), "origin {origin:?} size {size:?}");
+            }
+        }
+    }
+
+    /// `crop_into` must equal `crop` for every origin (including off-canvas) and reuse a buffer
+    /// that still holds an earlier, differently sized result.
+    #[test]
+    fn crop_into_matches_crop_for_both_pixel_kinds() {
+        let (w, h) = (41u32, 27u32);
+        let small_w = w.div_ceil(BLUR_DOWNSCALE) as usize;
+        let small_h = h.div_ceil(BLUR_DOWNSCALE) as usize;
+        let small: Vec<u8> = (0..small_w * small_h * 4)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let scaled = BlurredCanvas::from_scaled(w, h, small).expect("sized bytes");
+        let full_rgba: Vec<u8> = (0..4 * 3 * 4).map(|i| (i * 13 % 256) as u8).collect();
+        let full = BlurredCanvas::new(4, 3, full_rgba, 0, 0);
+
+        let origins = [(0, 0), (-7, 5), (12, -3), (30, 20), (-100, 200), (3, 4)];
+        let sizes = [(0, 0), (1, 1), (9, 4), (w, h), (17, 23)];
+        let mut buffer = vec![0xdead_beefu32; 3];
+        for canvas in [&scaled, &full] {
+            for &origin in &origins {
+                for &size in &sizes {
+                    canvas.crop_into(origin, size, &mut buffer);
+                    assert_eq!(
+                        buffer,
+                        canvas.crop(origin, size),
+                        "origin {origin:?} size {size:?}"
+                    );
+                }
+            }
+        }
     }
 }

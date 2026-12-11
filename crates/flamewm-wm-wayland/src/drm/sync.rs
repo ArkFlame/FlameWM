@@ -1,3 +1,12 @@
+//! Render-fence synchronisation and the per-frame fence budget.
+//!
+//! A/B candidate for the 30 FPS look, together with `FLAMEWM_EARLY_CALLBACK`. On the legacy
+//! wait branch (no exportable render fence) the GPU wait may block up to a full vblank before
+//! `queue_frame` and the frame callbacks go out, which can push every commit one vblank late.
+//! `FLAMEWM_LEGACY_WAIT_CAP=1` caps that wait at the next flip deadline minus 2 ms (opt-in, off by
+//! default, read once). Flag off keeps the 0.2.45 budget byte-for-byte. Flag on is UNBUILT and
+//! unproven on hardware; the early-callback flag is the other arm of the same A/B.
+
 use super::fence_tracker::{FencePoll, classify_readiness};
 use super::*;
 use calloop::generic::Generic;
@@ -11,7 +20,8 @@ use smithay::wayland::drm_syncobj::{
 };
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Watches an exported render-fence fd (`EGLFence::export`) on the loop without blocking it. The
 /// kernel-side wait is the atomic commit's `IN_FENCE_FD`; this source only learns when the fence is
@@ -148,13 +158,98 @@ pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: 
     }
 }
 
+/// Opt-in gate for the early frame callbacks and the flip-capped sync budget. `FLAMEWM_EARLY_CALLBACK=1`
+/// turns it on; it is read once. Unset or any other value keeps the 0.2.44 behaviour.
+pub(super) fn early_callback_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        early_flag_from_env(std::env::var("FLAMEWM_EARLY_CALLBACK").ok().as_deref())
+    })
+}
+
+/// Pure parse of the flag value: only the exact value `1` enables it.
+pub(super) fn early_flag_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Opt-in gate for the flip-capped legacy fence wait. `FLAMEWM_LEGACY_WAIT_CAP=1` turns it on; read
+/// once. Unset or any other value keeps the current legacy budget.
+pub(super) fn legacy_wait_cap_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        legacy_wait_cap_from_env(std::env::var("FLAMEWM_LEGACY_WAIT_CAP").ok().as_deref())
+    })
+}
+
+/// Pure parse of the legacy-cap flag value: only the exact value `1` enables it.
+pub(super) fn legacy_wait_cap_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Legacy-branch fence budget. Flag off (`capped == false`) is the unchanged
+/// `sync_wait_budget(estimate).max(floor)`. Flag on caps the wait at `until_flip - 2 ms` through
+/// [`flip_capped_budget`], applied to the same base the flag-off path uses, so the cap never
+/// shortens a wait below `floor` unless the deadline itself leaves less room. With no known deadline
+/// the result equals the flag-off value. `vblank` is accepted for the call-site shape; the floor
+/// already derives from it.
+pub(super) fn legacy_wait_budget(
+    capped: bool,
+    estimate: Option<Duration>,
+    floor: Duration,
+    until_flip: Option<Duration>,
+    _vblank: Duration,
+) -> Duration {
+    let base = sync_wait_budget(estimate).max(floor);
+    if capped {
+        flip_capped_budget(base, floor, until_flip)
+    } else {
+        base
+    }
+}
+
+/// Margin kept between the end of a legacy fence wait and the next flip deadline.
+const FLIP_WAIT_MARGIN: Duration = Duration::from_millis(2);
+/// Lowest fence budget, matching `frame_pacing::MIN_RENDER_ESTIMATE`.
+const FLIP_WAIT_FLOOR: Duration = Duration::from_millis(2);
+
+/// The legacy fence budget when the flag is on. With a known next-flip deadline the wait may run until
+/// `until_flip - margin` (never above `base`, never below 2 ms), so the frame still lands on that vblank.
+/// Without a deadline the old full-vblank floor is kept.
+pub(super) fn flip_capped_budget(
+    base: Duration,
+    vblank_floor: Duration,
+    until_flip: Option<Duration>,
+) -> Duration {
+    match until_flip {
+        None => base.max(vblank_floor),
+        Some(remaining) => base
+            .min(remaining.saturating_sub(FLIP_WAIT_MARGIN))
+            .max(FLIP_WAIT_FLOOR),
+    }
+}
+
+/// Counts early callback sends and reports every 600th one, so the log stays one line per ~10 s at 60 Hz.
+static EARLY_CALLBACK_SENDS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure log cadence: true for the first send and every 600th after it.
+pub(super) fn early_log_due(count: u64) -> bool {
+    count % 600 == 0
+}
+
+/// Bumps the early-callback counter and says whether this send should be logged.
+pub(super) fn early_callback_log_due() -> bool {
+    early_log_due(EARLY_CALLBACK_SENDS.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Records one successful paint in this output's journal and returns its bounded fence budget.
 /// A sub-millisecond vblank disables the estimate rather than letting `estimate` clamp an empty
-/// range; an empty journal keeps the fixed [`SYNC_WAIT_BUDGET`].
+/// range; an empty journal keeps the fixed [`SYNC_WAIT_BUDGET`]. `until_flip` is the time to the next
+/// flip deadline; it only matters when the early-callback flag is on.
 pub(super) fn render_budget(
     journal: &mut RenderTimeJournal,
     elapsed: Duration,
     vblank: Duration,
+    until_flip: Option<Duration>,
 ) -> Duration {
     journal.add(elapsed);
     let estimate = if vblank < Duration::from_millis(1) {
@@ -164,7 +259,14 @@ pub(super) fn render_budget(
     };
     // A GPU that needs up to one full refresh must be waited for (the frame then still makes this
     // vblank); deferring to a fixed 16 ms retry would miss it and halve the presented rate.
-    sync_wait_budget(estimate).max(vblank.min(Duration::from_millis(50)))
+    let floor = vblank.min(Duration::from_millis(50));
+    if early_callback_enabled() {
+        // G2: the wait may not run past the flip deadline, so the full-vblank floor only applies
+        // when no deadline is known.
+        flip_capped_budget(sync_wait_budget(estimate), floor, until_flip)
+    } else {
+        legacy_wait_budget(legacy_wait_cap_enabled(), estimate, floor, until_flip, vblank)
+    }
 }
 
 /// Returns the decision and the new cumulative wait.
@@ -223,6 +325,36 @@ pub(super) enum FenceGate {
     /// No exportable fence (no native fence support, or an unexpected fence type): the bounded
     /// legacy [`frame_sync_wait`] decides this frame only.
     Legacy,
+}
+
+/// How a watched frame's fence ended, as far as the frame it held is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readiness {
+    /// The fence signaled: the held frame is complete on the GPU.
+    Signaled,
+    /// The hung-fence guard fired first. The fence is still unsignaled, so the held frame must not be
+    /// queued (an atomic commit cannot be retracted once it carries an in-fence). The output repaints once.
+    Hung,
+    /// The fence errored or the device is gone: the held frame is never submitted.
+    Errored,
+}
+
+/// What a finished watch does with the frame it still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeldFrame {
+    /// Submit the held frame with `DrmCompositor::queue_frame`.
+    Queue,
+    /// Re-render through the planner. A re-render drops the held frame (smithay `render_frame`).
+    Repaint,
+}
+
+/// Pure decision for a finished watch. Only a signaled fence queues the held frame, and only when
+/// in-fences are allowed. Errored and hung fences, and in-fences refused by policy (`must_wait`), repaint.
+pub(super) const fn held_frame_action(readiness: Readiness, must_wait: bool) -> HeldFrame {
+    match (readiness, must_wait) {
+        (Readiness::Errored | Readiness::Hung, _) | (_, true) => HeldFrame::Repaint,
+        (Readiness::Signaled, false) => HeldFrame::Queue,
+    }
 }
 
 /// Opt-in switch for the loop-watched render fence (`FLAMEWM_ASYNC_FENCE=1`). Off by default.
@@ -338,7 +470,111 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockerState, SyncWait, has_pending, rescuable_state, sync_wait_outcome};
+    use super::{
+        BlockerState, HeldFrame, Readiness, SyncWait, has_pending, held_frame_action,
+        legacy_wait_budget, legacy_wait_cap_from_env, rescuable_state, sync_wait_budget,
+        sync_wait_outcome,
+    };
+    use std::time::Duration;
+
+    /// Legacy cap: flag off ignores `until_flip`; flag on never exceeds `until_flip - 2 ms` when that
+    /// is at least 2 ms, and never drops below the 2 ms floor.
+    #[test]
+    fn legacy_wait_cap_flag_parses_only_exact_one() {
+        assert!(legacy_wait_cap_from_env(Some("1")));
+        assert!(!legacy_wait_cap_from_env(Some("0")));
+        assert!(!legacy_wait_cap_from_env(Some("true")));
+        assert!(!legacy_wait_cap_from_env(None));
+    }
+
+    #[test]
+    fn legacy_wait_budget_flag_off_is_unchanged() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        for estimate in [None, Some(ms(0)), Some(ms(3)), Some(ms(12)), Some(ms(400))] {
+            for until in [None, Some(ms(0)), Some(ms(5)), Some(ms(40))] {
+                let expected = sync_wait_budget(estimate).max(floor);
+                assert_eq!(
+                    legacy_wait_budget(false, estimate, floor, until, vblank),
+                    expected,
+                    "estimate {estimate:?} until {until:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_wait_budget_flag_on_never_passes_the_deadline() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        for estimate in [None, Some(ms(3)), Some(ms(12)), Some(ms(400))] {
+            for until in [ms(2), ms(5), ms(10), ms(16), ms(40)] {
+                let got = legacy_wait_budget(true, estimate, floor, Some(until), vblank);
+                let cap = until.saturating_sub(ms(2)).max(ms(2));
+                assert!(got <= cap, "estimate {estimate:?} until {until:?} got {got:?}");
+                assert!(got >= ms(2));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_wait_budget_flag_on_keeps_floor_when_deadline_allows() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        // Estimate of 3 ms is raised to the 16 ms floor; a 40 ms deadline leaves room.
+        assert_eq!(legacy_wait_budget(true, Some(ms(3)), floor, Some(ms(40)), vblank), ms(16));
+        // Large estimate with a 40 ms deadline is capped at 38 ms.
+        assert_eq!(legacy_wait_budget(true, Some(ms(400)), floor, Some(ms(40)), vblank), ms(38));
+    }
+
+    #[test]
+    fn legacy_wait_budget_flag_on_without_deadline_matches_flag_off() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        for estimate in [None, Some(ms(3)), Some(ms(400))] {
+            assert_eq!(
+                legacy_wait_budget(true, estimate, floor, None, vblank),
+                legacy_wait_budget(false, estimate, floor, None, vblank)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_wait_budget_zero_deadline_takes_the_two_ms_floor() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(0)), vblank), ms(2));
+        assert_eq!(legacy_wait_budget(true, None, floor, Some(Duration::ZERO), vblank), ms(2));
+    }
+
+    #[test]
+    fn legacy_wait_budget_boundary_values() {
+        let ms = Duration::from_millis;
+        let vblank = ms(16);
+        let floor = vblank.min(ms(50));
+        // Exactly 2 ms deadline margin leaves a 2 ms wait; one ns more gives 2 ms plus the ns.
+        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(2)), vblank), ms(2));
+        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(4)), vblank), ms(2));
+        // A deadline exactly at the floor plus margin is honoured.
+        assert_eq!(legacy_wait_budget(true, Some(ms(40)), floor, Some(ms(18)), vblank), ms(16));
+    }
+
+    /// A watched frame is submitted only when its fence is signaled and in-fences are allowed.
+    /// A hung (still unsignaled) fence repaints: queuing it would break the in-fence contract.
+    #[test]
+    fn a_watched_frame_is_queued_only_when_in_fences_are_allowed() {
+        assert_eq!(held_frame_action(Readiness::Signaled, false), HeldFrame::Queue);
+        assert_eq!(held_frame_action(Readiness::Hung, false), HeldFrame::Repaint);
+        assert_eq!(held_frame_action(Readiness::Errored, false), HeldFrame::Repaint);
+        assert_eq!(held_frame_action(Readiness::Signaled, true), HeldFrame::Repaint);
+        assert_eq!(held_frame_action(Readiness::Hung, true), HeldFrame::Repaint);
+        assert_eq!(held_frame_action(Readiness::Errored, true), HeldFrame::Repaint);
+    }
 
     #[test]
     fn a_failed_or_timed_out_fence_wait_never_queues() {
@@ -373,5 +609,54 @@ mod tests {
             rescuable_state(true, BlockerState::Pending),
             BlockerState::Released
         );
+    }
+
+    #[test]
+    fn early_flag_is_on_only_for_exact_one() {
+        use super::early_flag_from_env;
+        assert!(early_flag_from_env(Some("1")));
+        assert!(!early_flag_from_env(None));
+        assert!(!early_flag_from_env(Some("0")));
+        assert!(!early_flag_from_env(Some("true")));
+        assert!(!early_flag_from_env(Some("")));
+    }
+
+    #[test]
+    fn flip_cap_bounds_the_wait_by_the_next_flip_and_keeps_the_floor_without_one() {
+        use super::flip_capped_budget;
+        use std::time::Duration;
+        let base = Duration::from_millis(40);
+        let vblank = Duration::from_micros(16_667);
+        // No deadline known: the old full-vblank floor still applies.
+        assert_eq!(flip_capped_budget(Duration::from_millis(1), vblank, None), vblank);
+        // Deadline 10 ms away: wait at most 8 ms (margin 2 ms), never above the base.
+        assert_eq!(
+            flip_capped_budget(base, vblank, Some(Duration::from_millis(10))),
+            Duration::from_millis(8)
+        );
+        // Deadline far away: the base budget wins.
+        assert_eq!(
+            flip_capped_budget(Duration::from_millis(5), vblank, Some(Duration::from_millis(12))),
+            Duration::from_millis(5)
+        );
+        // Deadline already passed or inside the margin: never below the 2 ms floor.
+        assert_eq!(
+            flip_capped_budget(base, vblank, Some(Duration::ZERO)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            flip_capped_budget(base, vblank, Some(Duration::from_millis(1))),
+            Duration::from_millis(2)
+        );
+    }
+
+    #[test]
+    fn early_log_fires_on_first_send_then_every_600th() {
+        use super::early_log_due;
+        assert!(early_log_due(0));
+        assert!(!early_log_due(1));
+        assert!(!early_log_due(599));
+        assert!(early_log_due(600));
+        assert!(early_log_due(1200));
     }
 }

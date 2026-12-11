@@ -849,10 +849,21 @@ impl<C: Connection> Wm<'_, C> {
             .into_iter()
             .filter(|&client| client != target)
             .collect();
+        // A fullscreen client that keeps the keyboard is stacked below the target, not taken out of
+        // fullscreen and iconified: leaving fullscreen on pick forces a configure storm on restore.
+        // Frames are root siblings, so each one lands directly under the target's frame. A BELOW with
+        // no sibling would drop it to the bottom of the whole stack, under the desktop and docks.
         if !others.is_empty() && self.keyboard_grabbed_by_other()? {
+            let anchor = self.clients.get(&target).map(|state| state.frame);
             for client in others {
-                self.set_fullscreen(client, false)?;
-                self.minimize(client)?;
+                let Some(frame) = self.clients.get(&client).map(|state| state.frame) else {
+                    continue;
+                };
+                let mut aux = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+                if let Some(anchor) = anchor {
+                    aux = aux.sibling(anchor);
+                }
+                self.conn.configure_window(frame, &aux)?;
             }
         }
         if self

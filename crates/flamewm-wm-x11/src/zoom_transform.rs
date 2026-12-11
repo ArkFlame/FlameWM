@@ -75,9 +75,29 @@ fn to_transform(m: [Fixed; 9]) -> Transform {
     }
 }
 
+/// The identity matrix: what the server holds after a reset and at level 1.0.
+const IDENTITY: [Fixed; 9] = [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE];
+
+fn is_identity(m: [Fixed; 9]) -> bool {
+    m == IDENTITY
+}
+
+/// Whether `apply` must talk to the server. Level 1.0 with identity already sent is a no-op, so the
+/// per-turn geometry and pointer round trips are skipped. `force` bypasses the check.
+pub(crate) fn needs_apply(level: f64, last_sent_identity: bool, force: bool) -> bool {
+    force || level != ZOOM_LEVEL_MIN || !last_sent_identity
+}
+
 /// Sends the viewport for `zoom` and the committed follow mode to every scanning crtc of `root`.
 /// A no-op when the resulting matrix is already on the server.
 pub(crate) fn apply(conn: &RustConnection, root: Window, zoom: f64) -> Result<bool, ReplyError> {
+    let sent_identity = SENT.with(Cell::get).is_some_and(is_identity);
+    if !needs_apply(zoom, sent_identity, false) {
+        // Identity is already on the server at 1.0; clearing LAST matches what a full pass would leave
+        // for any later zoom, since the zoom filter in `previous` would discard the 1.0 entry anyway.
+        LAST.with(|slot| slot.set(None));
+        return Ok(false);
+    }
     let geometry = conn.get_geometry(root)?.reply()?;
     let size = (f64::from(geometry.width), f64::from(geometry.height));
     // The pointer only steers a magnified view; at 1.0 the viewport is the whole output.
@@ -164,6 +184,42 @@ mod tests {
             magnify_matrix(whole, OUTPUT),
             [ONE, 0, 0, 0, ONE, 0, 0, 0, ONE]
         );
+    }
+
+    #[test]
+    fn needs_apply_skips_level_one_when_identity_is_sent() {
+        assert!(!needs_apply(ZOOM_LEVEL_MIN, true, false));
+    }
+
+    #[test]
+    fn needs_apply_sends_identity_once_when_nothing_is_known() {
+        assert!(needs_apply(ZOOM_LEVEL_MIN, false, false));
+    }
+
+    #[test]
+    fn needs_apply_restores_identity_after_a_magnified_send() {
+        assert!(needs_apply(ZOOM_LEVEL_MIN, false, false));
+        assert!(needs_apply(1.5, true, false));
+        assert!(needs_apply(2.0, true, false));
+    }
+
+    #[test]
+    fn needs_apply_honours_force_at_level_one() {
+        assert!(needs_apply(ZOOM_LEVEL_MIN, true, true));
+    }
+
+    #[test]
+    fn identity_detection_matches_the_whole_output_matrix() {
+        let whole = zoom::viewport(
+            zoom::FollowMode::Centred,
+            OUTPUT,
+            ZOOM_LEVEL_MIN,
+            (0.0, 0.0),
+            None,
+        );
+        assert!(is_identity(magnify_matrix(whole, OUTPUT)));
+        let magnified = zoom::viewport(zoom::FollowMode::Centred, OUTPUT, 2.0, (400.0, 300.0), None);
+        assert!(!is_identity(magnify_matrix(magnified, OUTPUT)));
     }
 
     /// `RandR` maps output -> framebuffer: the output centre must sample the pointer's source pixel.

@@ -189,6 +189,49 @@ fn reuse_while_resizing(cached: &DockBacking, wanted: &BackdropKey, now: Instant
             || cached.reused.get() < MAX_STALE_FRAMES)
 }
 
+/// Whether the cached key was built from the same rect, radii, scale and material as `wanted`. The
+/// exact scene-stamp and content-refresh paths only run when this holds.
+fn same_visual_fields(cached: &BackdropKey, wanted: &BackdropKey) -> bool {
+    cached.rect == wanted.rect
+        && cached.radius == wanted.radius
+        && cached.window_radii == wanted.window_radii
+        && cached.scale_milli == wanted.scale_milli
+        && cached.material == wanted.material
+}
+
+/// Outcome of the element-free reuse decision for one site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    /// The cached backdrop stands without the scene beneath: skip the element build entirely.
+    SkipBuild,
+    /// The scene beneath is needed: for the exact stamp, the content refresh or a fresh capture.
+    NeedElements,
+}
+
+/// Decides whether a site can reuse its cached backdrop using only its fields, never the scene.
+/// Only a window whose rect or size changed under a brief move (or resize grab) skips the build: the
+/// exact-stamp path mutates the stored commit counters and needs the elements, and so does a Dock.
+fn reuse_decision(
+    cached: Option<&DockBacking>,
+    wanted: &BackdropKey,
+    resizing: bool,
+    now: Instant,
+) -> Reuse {
+    let Some(backing) = cached else {
+        return Reuse::NeedElements;
+    };
+    if same_visual_fields(&backing.key, wanted) {
+        return Reuse::NeedElements;
+    }
+    let moving = reuse_while_moving(backing, wanted, now);
+    let resized = resizing && reuse_while_resizing(backing, wanted, now);
+    if moving || resized {
+        Reuse::SkipBuild
+    } else {
+        Reuse::NeedElements
+    }
+}
+
 /// A capture whose window did not move but whose scene beneath changed (a terminal printing, a
 /// video) is refreshed at most once per `CONTENT_REFRESH_FACTOR` x its own capture cost, so capture
 /// work stays under about a third of wall time at any speed (a CPU-blurred capture is the most
@@ -259,25 +302,29 @@ fn physical_rect(rect: RectKey, scale: f64) -> Rectangle<i32, Physical> {
     Rectangle::new(origin, size)
 }
 
-/// The scene beneath `site_index` that overlaps `region`, front to back. Built in capture mode, so
-/// no Dock or menu backdrop is produced inside another backdrop's scene.
+/// The scene elements that overlap `region`, built from `below`: the items beneath the site, front to
+/// back, as the caller sliced them from one `front_to_back` walk. Built in capture mode, so no Dock or
+/// menu backdrop is produced inside another backdrop's scene.
 fn scene_beneath(
     state: &State,
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
-    site_index: usize,
+    below: &[crate::scene::SceneItem],
     region: Rectangle<i32, Physical>,
     scale: f64,
 ) -> Vec<Elem> {
-    let below = crate::scene::front_to_back(state)
-        .into_iter()
-        .skip(site_index + 1);
-    let mut elements = Vec::new();
-    for element in scene_elements(state, renderer, decorations, below, true) {
-        if region.overlaps(element.geometry(Scale::from(scale))) {
-            elements.push(element);
-        }
-    }
+    // Built straight into a pooled buffer and filtered in place: same elements, same order, and no
+    // intermediate Vec. The caller hands the buffer back when the cached backdrop is reused.
+    let mut elements = take_scene_buffer();
+    scene_elements_into(
+        state,
+        renderer,
+        decorations,
+        below.iter().cloned(),
+        true,
+        &mut elements,
+    );
+    elements.retain(|element| region.overlaps(element.geometry(Scale::from(scale))));
     elements
 }
 
@@ -543,15 +590,18 @@ pub(crate) fn refresh_dock_backdrops(
                 above.iter().map(|item| occluder_bound(state, item, scale)),
                 client,
             ) {
-                let front = scene_elements(
+                let mut front = take_scene_buffer();
+                scene_elements_into(
                     state,
                     renderer,
                     &mut decorations,
                     above.iter().cloned(),
                     true,
+                    &mut front,
                 );
                 occluders.clear();
                 collect_occluders(&front, scale, &mut occluders);
+                give_scene_buffer(front);
                 if occluders.iter().any(|outer| covers(*outer, client)) {
                     continue;
                 }
@@ -577,24 +627,48 @@ pub(crate) fn refresh_dock_backdrops(
     }
     let scale = state.output_scale();
     let scale_milli = (scale * 1000.0).round() as u32;
+    let resizing = matches!(state.grab, Some(Grab::Resize { .. }));
+    let now = Instant::now();
     let mut live = Vec::with_capacity(sites.len());
     for site in sites {
         let region = physical_rect(site.rect, scale);
-        let elements = scene_beneath(state, renderer, &mut decorations, site.index, region, scale);
         let (window_radii, site_material) =
             site_parameters(state, site.site, material, site.window_radii);
+        // The reuse checks compare fields only, never the scene stamp: the stamp stays empty so no
+        // cached Vec is cloned on every moving frame.
+        let wanted = BackdropKey {
+            site: site.site,
+            rect: site.rect,
+            radius: site.radius,
+            window_radii,
+            scale_milli,
+            material: site_material,
+            scene: Vec::new(),
+        };
+        // Element-free decision first: a brief window move or resize reuses its capture without the
+        // scene beneath being built at all.
+        let cached = decorations.docks.get(&site.site);
+        if reuse_decision(cached, &wanted, resizing, now) == Reuse::SkipBuild {
+            if let Some(backing) = cached {
+                backing.reused.set(backing.reused.get().saturating_add(1));
+            }
+            // The window may stop moving or resizing now: guarantee a later frame that recaptures
+            // at the final rect once the reuse limit passes, instead of leaving a stale backdrop
+            // on screen.
+            state.request_redraw();
+            live.push(site.site);
+            continue;
+        }
+        // The stamp and refresh paths need the scene beneath. Front-to-back order is shared with the
+        // loop above: the site's own item is skipped, so only what lies beneath it is walked.
+        let below = scene_order.get(site.index + 1..).unwrap_or_default();
+        let elements = scene_beneath(state, renderer, &mut decorations, below, region, scale);
         let mut reused = false;
         if let Some(backing) = decorations.docks.get_mut(&site.site) {
-            let same_fields = backing.key.rect == site.rect
-                && backing.key.radius == site.radius
-                && backing.key.window_radii == window_radii
-                && backing.key.scale_milli == scale_milli
-                && backing.key.material == site_material;
+            let same_fields = same_visual_fields(&backing.key, &wanted);
             // Check the static exact-key path first. A commit whose damage misses the Dock
             // rect (the marquee line moving elsewhere under it) only advances the stored
-            // commit, so it no longer forces a recapture. A moving window may use its prior
-            // capture briefly if the scene beneath it still matches; Docks always retain the
-            // exact-key policy.
+            // commit, so it no longer forces a recapture.
             if same_fields {
                 let overlapping: Vec<&Elem> = elements
                     .iter()
@@ -621,47 +695,16 @@ pub(crate) fn refresh_dock_backdrops(
                 state.request_redraw();
                 reused = true;
             }
-            // The reuse checks below compare fields only, never the scene stamp: leave it empty
-            // instead of cloning the cached Vec on every moving frame.
-            let wanted = BackdropKey {
-                site: site.site,
-                rect: site.rect,
-                radius: site.radius,
-                window_radii,
-                scale_milli,
-                material: site_material,
-                scene: Vec::new(),
-            };
-            // Bounded staleness (50 ms or MAX_STALE_FRAMES) replaces the scene check here: a sliding
-            // window crosses new element edges every frame, which would defeat the reuse. An
-            // interactive resize changes the size too, so it gets the same bounded reuse while the
-            // grab is active; the forced redraw below lands a fresh capture at the final geometry.
-            if !reused
-                && matches!(site.site, BackdropSite::Window(_))
-                && (reuse_while_moving(backing, &wanted, Instant::now())
-                    || (matches!(state.grab, Some(Grab::Resize { .. }))
-                        && reuse_while_resizing(backing, &wanted, Instant::now())))
-            {
-                backing.reused.set(backing.reused.get().saturating_add(1));
-                // The window may stop moving or resizing now: guarantee a later frame that recaptures
-                // at the final rect once the reuse limit passes, instead of leaving a stale backdrop
-                // on screen.
-                state.request_redraw();
-                reused = true;
-            }
         }
         if reused {
+            // The cached backdrop stands, so the beneath scene is not needed: return its buffer.
+            give_scene_buffer(elements);
             live.push(site.site);
             continue;
         }
         let key = BackdropKey {
-            site: site.site,
-            rect: site.rect,
-            radius: site.radius,
-            window_radii,
-            scale_milli,
-            material: site_material,
             scene: scene_stamp(&elements, region, scale),
+            ..wanted
         };
         if needs_capture(
             &key,
@@ -1019,6 +1062,97 @@ mod tests {
         // Unlocked behavior is unchanged: only flat material blocks capture.
         assert!(!dock_backdrop_blocked(false, false));
         assert!(dock_backdrop_blocked(false, true));
+    }
+
+    fn backing_at(key: BackdropKey, captured_at: Instant) -> DockBacking {
+        DockBacking {
+            key,
+            reduced: (1, 1),
+            buffer: MemoryRenderBuffer::from_slice(
+                &[0, 0, 0, 0],
+                Fourcc::Argb8888,
+                (1, 1),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            captured_at,
+            cost: std::time::Duration::ZERO,
+            reused: std::cell::Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn reuse_decision_skips_the_build_only_for_brief_window_moves_and_resizes() {
+        let now = Instant::now();
+        let soon = now + std::time::Duration::from_millis(1);
+        let mut window = key((10, 20, 300, 40), 20, 80, 50, &[]);
+        window.site = BackdropSite::Window(1);
+        let backing = backing_at(window.clone(), now);
+
+        // No cached backdrop: the first frame always needs the scene.
+        let mut moved = window.clone();
+        moved.rect.0 += 1;
+        assert_eq!(
+            reuse_decision(None, &moved, false, soon),
+            Reuse::NeedElements
+        );
+        // A brief move reuses the capture without building the scene beneath.
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved, false, soon),
+            Reuse::SkipBuild
+        );
+        // An unchanged window runs the exact stamp, which needs the elements.
+        assert_eq!(
+            reuse_decision(Some(&backing), &window, false, soon),
+            Reuse::NeedElements
+        );
+        // A size change outside a resize grab recaptures at once.
+        let mut sized = window.clone();
+        sized.rect.2 += 8;
+        assert_eq!(
+            reuse_decision(Some(&backing), &sized, false, soon),
+            Reuse::NeedElements
+        );
+        // During a resize grab the same brief size change is reused.
+        assert_eq!(
+            reuse_decision(Some(&backing), &sized, true, soon),
+            Reuse::SkipBuild
+        );
+        // A visual parameter change under a move forces a real capture.
+        let mut blurred = moved.clone();
+        blurred.material.blur += 1;
+        assert_eq!(
+            reuse_decision(Some(&backing), &blurred, false, soon),
+            Reuse::NeedElements
+        );
+        // Once the staleness budget is spent, a slow move recaptures.
+        backing.reused.set(MAX_STALE_FRAMES);
+        let slow = now + std::time::Duration::from_millis(80);
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved, false, slow),
+            Reuse::NeedElements
+        );
+    }
+
+    #[test]
+    fn reuse_decision_never_skips_the_build_for_a_dock() {
+        let now = Instant::now();
+        let soon = now + std::time::Duration::from_millis(1);
+        let dock = key((10, 20, 300, 40), 20, 80, 50, &[]);
+        let backing = backing_at(dock.clone(), now);
+        // A Dock moved under the cache has no bounded-reuse path: it captures.
+        let mut moved = dock.clone();
+        moved.rect.0 += 1;
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved, true, soon),
+            Reuse::NeedElements
+        );
+        // An unchanged Dock runs the exact stamp or the content refresh, both of which need the scene.
+        assert_eq!(
+            reuse_decision(Some(&backing), &dock, false, soon),
+            Reuse::NeedElements
+        );
     }
 
     fn committed(times: usize) -> CommitCounter {

@@ -127,12 +127,19 @@ pub(super) fn handle_input(
     event: InputEvent<LibinputInputBackend>,
 ) {
     let is_motion = matches!(event, InputEvent::PointerMotion { .. });
+    // Classified on the whole event, before the match moves it, through the shared activity rule.
+    let counts_activity = crate::input::activity::counts_as_activity_event(&event);
     if must_flush_before(is_motion) {
         flush_pending_motion(state, drm);
     }
     match event {
         InputEvent::PointerMotion { event } => {
             crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
+            // Relative motion never reaches `process_input`, so the idle clocks and DPMS wake are noted
+            // here. Zero-delta reports are filtered by the shared classifier.
+            if counts_activity {
+                state.note_input_activity();
+            }
             let delta: smithay::utils::Point<f64, smithay::utils::Logical> =
                 (event.delta_x(), event.delta_y()).into();
             let unaccel: smithay::utils::Point<f64, smithay::utils::Logical> =
@@ -167,6 +174,8 @@ pub(super) fn handle_input(
         InputEvent::Keyboard { event } => {
             // Ctrl+Alt+Fn is consumed here: the session switches and the key never reaches clients.
             if let Some(vt) = vt_for_key(state, &event) {
+                // The VT-switch branch never reaches `process_input`, so note the key here.
+                state.note_input_activity();
                 if let Err(error) = drm.borrow_mut().session.change_vt(vt) {
                     eprintln!("flamewm-wayland: VT switch to {vt} failed: {error}");
                 }

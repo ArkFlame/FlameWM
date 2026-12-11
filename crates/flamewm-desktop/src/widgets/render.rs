@@ -168,24 +168,40 @@ pub(crate) fn sync_widgets(
             // The key proves every non-time input is unchanged on this path, so a calendar's
             // date-derived cells can only change on a day boundary, not on each seconds tick.
             let previous_time = key.time;
-            for slot in 0..MAX_WIDGETS {
-                let Some(widget) = state.widgets.store.widgets().get(slot) else {
-                    continue;
-                };
-                if !uses_wall_time(widget) {
-                    continue;
-                }
-                if widget.kind == WidgetKind::Calendar
-                    && previous_time.is_some_and(|before| {
-                        (before.year, before.month, before.day) == (time.year, time.month, time.day)
-                    })
-                {
-                    continue;
-                }
-                // Clone only the slot that is actually redrawn; the old loop cloned every
-                // widget on each seconds tick just to inspect its kind.
-                let widget = widget.clone();
+            sync_wall_time_slots(
+                document,
+                state,
+                previous_time,
+                time,
+                accent,
+                placeholders.as_ref(),
+            )?;
+            if let Some(key) = state.widgets.sync_key.as_mut() {
+                key.time = time_key;
+            }
+            return Ok(());
+        }
+        // Only sampled metrics changed (a sample tick or a graph's history). Chrome and every
+        // other card already match the document, so redraw the sample-reading slots and, when the
+        // clock moved too (a sample sync can coincide with a second tick), the wall-time slots.
+        if sync_key_inputs_match_except_samples(key, state, state.widgets.store.widgets()) {
+            let previous_time = key.time;
+            let accent = projection_accent(state);
+            let placeholders = widget_placeholders_if_used(state, time);
+            if needs_time && previous_time != time_key {
+                sync_wall_time_slots(
+                    document,
+                    state,
+                    previous_time,
+                    time,
+                    accent,
+                    placeholders.as_ref(),
+                )?;
+            }
+            for slot in sample_slots(state.widgets.store.widgets()).collect::<Vec<_>>() {
                 let id = widget_id(slot);
+                // Cloned because sync_card_content needs `&mut state` for graph and analog state.
+                let widget = state.widgets.store.widgets()[slot].clone();
                 let editing = editing_buffer(state, &widget);
                 sync_card_content(
                     document,
@@ -199,7 +215,9 @@ pub(crate) fn sync_widgets(
                     editing.as_deref(),
                 )?;
             }
+            let samples = state.widgets.sample_key();
             if let Some(key) = state.widgets.sync_key.as_mut() {
+                key.samples = samples;
                 key.time = time_key;
             }
             return Ok(());
@@ -398,6 +416,62 @@ pub(super) fn projection_accent(state: &DesktopState) -> Rgb {
 /// Field-wise equality between the last stored sync key and the live inputs. Equivalent to
 /// `SyncKey` equality, but compares borrowed state so an unchanged turn clones and formats
 /// nothing (the placeholder text is derived from these raw inputs).
+/// Redraws every wall-time slot after the clock moved from `previous_time`. The calendar is
+/// skipped while its date is unchanged, since its cells depend only on the day.
+fn sync_wall_time_slots(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+    previous_time: Option<WallTime>,
+    time: WallTime,
+    accent: Rgb,
+    placeholders: Option<&Placeholders>,
+) -> Result<(), String> {
+    for slot in 0..MAX_WIDGETS {
+        let Some(widget) = state.widgets.store.widgets().get(slot) else {
+            continue;
+        };
+        if !uses_wall_time(widget) {
+            continue;
+        }
+        if widget.kind == WidgetKind::Calendar
+            && previous_time.is_some_and(|before| {
+                (before.year, before.month, before.day) == (time.year, time.month, time.day)
+            })
+        {
+            continue;
+        }
+        let id = widget_id(slot);
+        // Clock and calendar only read `widget` and the time, so they draw from a borrow.
+        // Other slots need `&mut state`, so only those are cloned.
+        match widget.kind {
+            WidgetKind::Clock if !is_analog(widget) => {
+                sync_clock(document, id, widget, time, accent)?;
+            }
+            WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
+            _ => {
+                let widget = widget.clone();
+                let editing = if widget.kind == WidgetKind::Custom {
+                    editing_buffer(state, &widget)
+                } else {
+                    None
+                };
+                sync_card_content(
+                    document,
+                    state,
+                    slot,
+                    id,
+                    &widget,
+                    time,
+                    accent,
+                    placeholders,
+                    editing.as_deref(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_key_matches(
     key: &SyncKey,
     state: &DesktopState,
@@ -409,6 +483,17 @@ fn sync_key_matches(
 
 /// `sync_key_matches` without the wall clock: true when the only changed input is time.
 fn sync_key_inputs_match(key: &SyncKey, state: &DesktopState, widgets: &[Widget]) -> bool {
+    sync_key_inputs_match_except_samples(key, state, widgets)
+        && WidgetState::key_is_current(&key.samples, &state.widgets.samples)
+}
+
+/// Every sync input except the live samples: widgets, surface, accent, weather, media, editing
+/// buffer and host names. Used with `key_is_current` to classify what changed.
+fn sync_key_inputs_match_except_samples(
+    key: &SyncKey,
+    state: &DesktopState,
+    widgets: &[Widget],
+) -> bool {
     key.widgets.as_slice() == widgets
         && key.surface == surface_key(&state.settings)
         && key.accent == projection_accent(state)
@@ -425,5 +510,78 @@ fn sync_key_inputs_match(key: &SyncKey, state: &DesktopState, widgets: &[Widget]
                 .map(|edit| (edit.widget, edit.buffer.as_str()))
         && key.username == state.widgets.username
         && key.hostname == state.widgets.hostname
-        && WidgetState::key_is_current(&key.samples, &state.widgets.samples)
+}
+
+/// True when the card's drawn content reads a live sample: gauges, histories, network and
+/// custom templates naming `%cpu%`, `%memory%`/`%ram%` or `%uptime%`.
+fn reads_samples(widget: &Widget) -> bool {
+    match widget.kind {
+        WidgetKind::Cpu
+        | WidgetKind::Memory
+        | WidgetKind::Ring
+        | WidgetKind::History
+        | WidgetKind::Network => true,
+        WidgetKind::Custom => custom_needs(&widget.template).any_sample(),
+        _ => false,
+    }
+}
+
+/// Visible slot indices whose content reads a sample, in slot order.
+/// Proof obligation (unbuilt, no pure test yet): the samples-only path redraws exactly these
+/// slots, so every card that `sync_card_content` derives from `Samples` must satisfy
+/// `reads_samples`. Adding a sample-reading kind or placeholder requires updating `reads_samples`.
+fn sample_slots(widgets: &[Widget]) -> impl Iterator<Item = usize> + '_ {
+    widgets
+        .iter()
+        .take(MAX_WIDGETS)
+        .enumerate()
+        .filter(|(_, widget)| reads_samples(widget))
+        .map(|(slot, _)| slot)
+}
+
+#[cfg(test)]
+mod sample_sync_tests {
+    use super::*;
+
+    fn card(id: u32, kind: WidgetKind) -> Widget {
+        Widget::new(id, kind, Point::new(0, 0))
+    }
+
+    fn custom(id: u32, template: &str) -> Widget {
+        let mut widget = card(id, WidgetKind::Custom);
+        widget.template = template.to_owned();
+        widget
+    }
+
+    #[test]
+    fn sample_slots_pick_only_sample_readers_in_slot_order() {
+        let widgets = vec![
+            card(1, WidgetKind::Clock),
+            card(2, WidgetKind::Cpu),
+            card(3, WidgetKind::Calendar),
+            custom(4, "hello %username%"),
+            custom(5, "%ram% and %time%"),
+            card(6, WidgetKind::Network),
+            card(7, WidgetKind::History),
+        ];
+        assert_eq!(sample_slots(&widgets).collect::<Vec<_>>(), vec![1, 4, 5, 6]);
+    }
+
+    #[test]
+    fn sample_slots_ignore_widgets_past_the_slot_limit() {
+        let widgets: Vec<Widget> = (0..MAX_WIDGETS + 2)
+            .map(|index| card(index as u32 + 1, WidgetKind::Cpu))
+            .collect();
+        assert_eq!(
+            sample_slots(&widgets).collect::<Vec<_>>(),
+            (0..MAX_WIDGETS).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn clock_and_calendar_never_read_samples() {
+        assert!(!reads_samples(&card(1, WidgetKind::Clock)));
+        assert!(!reads_samples(&card(2, WidgetKind::Calendar)));
+        assert!(!reads_samples(&custom(3, "%time% %date%")));
+    }
 }

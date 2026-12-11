@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
-use smithay::input::pointer::{CursorIcon, PointerHandle, RelativeMotionEvent};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus, PointerHandle, RelativeMotionEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
@@ -105,6 +105,59 @@ fn prune_constraints(pointer: &PointerHandle<State>) {
             with_pointer_constraint(surface, pointer, |constraint| constraint.is_some())
         });
     });
+}
+
+thread_local! {
+    /// Bumped by every capture-owner transition (keyboard focus moved). Anything stamped with an older
+    /// value belongs to the previous owner and is stale.
+    static CAPTURE_OWNER_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The current capture-owner generation. Read by deferred work that must drop stale owners.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn capture_owner_generation() -> u64 {
+    CAPTURE_OWNER_GENERATION.with(Cell::get)
+}
+
+/// Starts a new owner generation and returns it. Wrapping keeps it total; equality is all that matters.
+fn bump_capture_owner_generation() -> u64 {
+    CAPTURE_OWNER_GENERATION.with(|cell| {
+        let next = next_generation(cell.get());
+        cell.set(next);
+        next
+    })
+}
+
+/// The generation after `current`. Pure so the wrap rule is testable.
+pub(crate) const fn next_generation(current: u64) -> u64 {
+    current.wrapping_add(1)
+}
+
+/// True when work stamped with `stamp` was queued under an owner that has since changed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn generation_is_stale(stamp: u64, current: u64) -> bool {
+    stamp != current
+}
+
+/// Relative motion goes to the pointer focus only when that focus is not a managed window that lost
+/// keyboard ownership. Unmanaged or layer surfaces are never focus-gated, so they keep their feed.
+pub(crate) const fn relative_focus_allowed(managed: bool, keyboard_owner: bool) -> bool {
+    !managed || keyboard_owner
+}
+
+/// Whether the client's hidden cursor must be replaced by the desktop cursor after an owner change:
+/// the cursor is hidden and its owner no longer holds the keyboard. The pointer's hover is not an input:
+/// a hover on the keyboard surface must not keep a hidden cursor that belongs to another surface.
+pub(crate) const fn cursor_reset_on_owner_change(
+    hidden: bool,
+    owner_keeps_keyboard: bool,
+) -> bool {
+    hidden && !owner_keeps_keyboard
+}
+
+/// A queued lock position hint survives an owner change only while its surface still holds the keyboard.
+pub(crate) fn hint_owner_current<T: PartialEq>(hint_owner: &T, keyboard: Option<&T>) -> bool {
+    keyboard == Some(hint_owner)
 }
 
 /// Pick the first owner that actually contains the point. The same helper makes front-to-back
@@ -257,7 +310,84 @@ pub(super) fn unmanaged_focus(
     tree_focus_at(&surface, location, origin)
 }
 
+/// Whether the pointer has moved far enough from a grab's press point to detach a fullscreen window.
+/// Uses the same threshold as a plain move activation.
+pub(super) fn grab_detach_due(pointer: (f64, f64), location: (f64, f64)) -> bool {
+    let (dx, dy) = grab_delta(pointer, location);
+    move_activated(dx, dy)
+}
+
+#[cfg(test)]
+mod grab_detach_tests {
+    use super::grab_detach_due;
+
+    #[test]
+    fn sub_threshold_motion_keeps_fullscreen_grab_pending() {
+        assert!(!grab_detach_due((100.0, 100.0), (100.0, 100.0)));
+        assert!(!grab_detach_due((100.0, 100.0), (103.0, 101.0)));
+        assert!(!grab_detach_due((100.0, 100.0), (97.0, 97.0)));
+    }
+
+    #[test]
+    fn threshold_motion_on_either_axis_detaches() {
+        assert!(grab_detach_due((100.0, 100.0), (104.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (96.0, 100.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 104.0)));
+        assert!(grab_detach_due((100.0, 100.0), (100.0, 96.0)));
+    }
+}
+
 impl State {
+    /// A Super grab of a fullscreen window detaches it (`Model::detach_fullscreen_borderless`) only
+    /// once the pointer passes the drag threshold, then rebases the grab on the detached rect: the
+    /// start rect, restore, anchors and resize edge are recomputed from it. Returns the grab to run
+    /// for this motion or release, or `None` while the window is still fullscreen and below the
+    /// threshold, when nothing may move. A grab on any other window is returned unchanged.
+    pub(super) fn settle_fullscreen_grab(
+        &mut self,
+        grab: Grab,
+        location: Point<f64, Logical>,
+    ) -> Option<Grab> {
+        let (id, pointer, titlebar) = match grab {
+            Grab::Move {
+                id,
+                pointer,
+                titlebar,
+                ..
+            } => (id, pointer, titlebar),
+            Grab::Resize { id, pointer, .. } => (id, pointer, false),
+        };
+        if self
+            .model
+            .get(id)
+            .is_none_or(|window| window.mode != Mode::Fullscreen)
+        {
+            return Some(grab);
+        }
+        if !grab_detach_due(pointer, (location.x, location.y)) {
+            return None;
+        }
+        let anchor = (pointer.0.round() as i32, pointer.1.round() as i32);
+        if !self.model.detach_fullscreen_borderless(id, anchor) {
+            return None;
+        }
+        self.apply_geometry(id);
+        self.refresh_window_outputs();
+        self.request_paint();
+        let managed = self.model.get(id)?;
+        let rebased = match grab {
+            Grab::Move { .. } => Grab::move_window(id, pointer, managed, titlebar),
+            Grab::Resize { .. } => Grab::Resize {
+                id,
+                pointer,
+                start: managed.rect,
+                edge: ResizeEdge::quadrant(managed.rect, pointer.0, pointer.1),
+            },
+        };
+        self.grab = Some(rebased);
+        Some(rebased)
+    }
+
     /// Nested measurement only (`FLAMEWM_WAYLAND_SCRIPT_DRAG`): starts a titlebar move at `(x, y)`
     /// as a left press there would. Returns whether a titlebar was under the point.
     pub(crate) fn script_drag_begin(&mut self, x: f64, y: f64) -> bool {
@@ -347,7 +477,13 @@ impl State {
         // Set when a move grab moved a cursor-slice ring without changing the scene: the common tail
         // then repaints the cursor alone (paced), never a full scene rebuild.
         let mut ring_paint = false;
-        if let Some(grab) = self.grab
+        // A fullscreen window grabbed by Super is detached here, on the first motion past the drag
+        // threshold. Until then the grab is pending (`None`) and moves nothing.
+        let grab = match self.grab {
+            Some(grab) => self.settle_fullscreen_grab(grab, location),
+            None => None,
+        };
+        if let Some(grab) = grab
             && grab_motion_needs_work(grab_anchor(grab), previous, location)
         {
             match grab {
@@ -856,9 +992,12 @@ impl State {
         self.motion_constraint()
             .map(|(surface, _)| surface)
             .or_else(|| {
-                self.seat
-                    .get_pointer()
-                    .and_then(|pointer| pointer.current_focus())
+                let surface = self.seat.get_pointer()?.current_focus()?;
+                // A managed window that lost keyboard ownership (Alt+Tab to Desktop) gets no deltas
+                // while the pointer focus still lags behind; the focus transition re-syncs it.
+                let managed = self.window_for_surface(&surface).is_some();
+                let keyboard_owner = self.constraint_focus_allowed(&surface);
+                relative_focus_allowed(managed, keyboard_owner).then_some(surface)
             })
     }
 
@@ -1129,6 +1268,33 @@ impl State {
         self.raw_pointer = self.pointer;
     }
 
+    /// The one capture-owner transition, run after keyboard focus moved (window pick, Desktop, layer).
+    /// Order: bump the generation; drop a queued lock hint whose surface lost the keyboard; re-sync the
+    /// capture and pointer focus at the current global position (no motion, no warp); then, when the
+    /// client's hidden cursor is no longer under the keyboard owner, restore the desktop cursor.
+    /// The old lock or confine is released by `on_keyboard_focus_changed`, which runs first.
+    /// Never called from inside smithay's pointer dispatch (it re-enters the pointer through the sync).
+    pub(crate) fn capture_owner_transition(&mut self) {
+        bump_capture_owner_generation();
+        let keyboard = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        let stale_hint = matches!(
+            self.lock_hint.as_ref(),
+            Some((hint_surface, _)) if !hint_owner_current(hint_surface, keyboard.as_ref())
+        );
+        if stale_hint {
+            self.lock_hint = None;
+        }
+        self.apply_pointer_capture();
+        let hidden = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
+        if cursor_reset_on_owner_change(hidden, self.hidden_cursor_keeps_keyboard()) {
+            self.client_cursor_status = CursorImageStatus::default_named();
+            self.refresh_cursor_status();
+        }
+    }
+
     /// Applies a committed lock hint once its lock no longer exists. A lock that is merely inactive
     /// (pointer elsewhere) still exists and keeps the hint. A lock the client destroyed (its unlock,
     /// which has no callback in smithay) is found gone by the next pointer update, and the hint warps
@@ -1291,6 +1457,16 @@ impl State {
                         // A letterbox bar belongs to the desktop: the walk continues below this window.
                         if !self.on_client_area(id, (location.x, location.y)) {
                             return None;
+                        }
+                        // A released capture owner (lost the keyboard, see `release_unfocused_capture_owner`)
+                        // keeps its hit for click-to-focus but takes no pointer focus, so no relative motion.
+                        if self.pointer_hit_suppressed(&surface) {
+                            return Some(PointerTarget {
+                                focus: None,
+                                managed_hit: Some(hit),
+                                scene_hit: true,
+                                client_point: None,
+                            });
                         }
                         // A stretched client is hit-tested in its own coordinates. The mapping is
                         // computed once here and handed to dispatch as `client_point`.
@@ -2272,5 +2448,44 @@ mod forwarded_button_tests {
         PRESSED_BUTTONS.with(|held| assert_eq!(*held.borrow(), vec![272]));
         State::clear_forwarded_buttons();
         PRESSED_BUTTONS.with(|held| assert!(held.borrow().is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod capture_owner_tests {
+    use super::*;
+
+    #[test]
+    fn generation_advances_and_wraps() {
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(u64::MAX), 0);
+        assert!(generation_is_stale(3, 4));
+        assert!(!generation_is_stale(4, 4));
+    }
+
+    #[test]
+    fn managed_window_loses_relative_motion_when_keyboard_moves_away() {
+        // Alt+Tab to Desktop: the game is managed, no longer keyboard owner -> no deltas.
+        assert!(!relative_focus_allowed(true, false));
+        // Keyboard owner keeps its feed, and unmanaged or layer surfaces are never gated.
+        assert!(relative_focus_allowed(true, true));
+        assert!(relative_focus_allowed(false, false));
+    }
+
+    #[test]
+    fn hidden_cursor_is_restored_only_when_its_owner_keeps_the_keyboard() {
+        // Desktop or another window holds the keyboard, hover anywhere: desktop cursor.
+        assert!(cursor_reset_on_owner_change(true, false));
+        // Owner still holds the keyboard: the game keeps its hidden cursor.
+        assert!(!cursor_reset_on_owner_change(true, true));
+        // A visible image is never touched.
+        assert!(!cursor_reset_on_owner_change(false, false));
+    }
+
+    #[test]
+    fn lock_hint_survives_only_for_the_current_keyboard_owner() {
+        assert!(hint_owner_current(&7, Some(&7)));
+        assert!(!hint_owner_current(&7, Some(&8)));
+        assert!(!hint_owner_current(&7, None));
     }
 }

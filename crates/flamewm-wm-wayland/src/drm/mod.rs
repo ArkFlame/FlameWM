@@ -32,8 +32,11 @@
 //! on by the compositor thread (RENDER_PATH_V2 S3, `docs/fusion/hunks/async-fence.md` Mode A). An
 //! unsignaled `EGLFence` is exported as a sync_file (`EGLFence::export`) and watched by a calloop
 //! source (`sync::watch_render_fence`); the frame is **not** queued until the fence is ready, because
-//! an atomic commit cannot be retracted once it carries a fence. When the source fires, the output
-//! repaints through the planner at its FrameClock deadline. Only an unexportable fence keeps the
+//! an atomic commit cannot be retracted once it carries a fence. When the source fires, the held frame
+//! is queued as-is (`submit_held_frame`, same-frame submit, opt-in `FLAMEWM_ASYNC_FENCE=1`); only a
+//! refused or errored submit repaints through the planner at its FrameClock deadline. A hung guard
+//! (fence still unsignaled after `HUNG_FENCE_GUARD`) never queues: it repaints once, because the
+//! unsignaled fence must not be carried by a commit. Only an unexportable fence keeps the
 //! bounded legacy `EGLFence::client_wait` (`sync::frame_sync_wait`). Skipping the fence entirely is
 //! what produces the repeated buffer/IO errors that end in a wedged pipeline and a black screen.
 //! A late fence is not a device loss: nothing resets on lateness.
@@ -143,7 +146,7 @@ use smithay::reexports::drm::control::{
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
-use smithay::utils::{DeviceFd, Size, Transform};
+use smithay::utils::{DeviceFd, Physical, Point, Size, Transform};
 use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states};
 
 use crate::Stage;
@@ -160,6 +163,7 @@ use sync::*;
 pub(crate) mod lease;
 mod outputs;
 pub(crate) mod pacing;
+pub(crate) mod cadence_diag;
 mod rollback;
 mod scaling;
 use outputs::*;
@@ -167,7 +171,7 @@ mod allocator;
 mod events;
 use events::*;
 mod fence_tracker;
-use fence_tracker::{FencePoll, FenceToken, FenceTracker, is_terminal};
+use fence_tracker::{Decision, FencePoll, FenceToken, FenceTracker, is_terminal};
 mod commit_errno;
 mod edid;
 mod failed_scanout;
@@ -178,6 +182,8 @@ mod vrr;
 // mean the function say `sync::render_budget(...)`; the estimator is `render_budget::RenderBudget`.
 pub(crate) mod cursor_plane;
 mod frame_timing;
+#[cfg(feature = "multi-gpu")]
+mod gpu_failure;
 mod gpu_select;
 mod render_budget;
 mod resume;
@@ -385,17 +391,30 @@ struct ScanoutEligibility {
     overlay_veto: Option<&'static str>,
 }
 
+/// True when a pending screencopy copy vetoes direct scanout on `output`. `targets` holds one entry per
+/// pending copy: its output name, or `None` when the copy's output is unknown, which vetoes every output.
+fn screencopy_vetoes_output<'a>(
+    targets: impl IntoIterator<Item = Option<&'a str>>,
+    output: &str,
+) -> bool {
+    targets
+        .into_iter()
+        .any(|target| target.is_none_or(|name| name == output))
+}
+
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
 /// `DirectScanoutError` (`gfx_api.rs:1453-1483`). Each reason is counted by [`PresentationStats`].
 fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
+    // No fullscreen candidate means there is no topmost buffer and no opaque facts either, so this
+    // must be checked first or every non-fullscreen frame is miscounted as a buffer or translucency reject.
+    if !candidate.fullscreen {
+        return Err("not_fullscreen");
+    }
     if !candidate.topmost_is_buffer {
         return Err("topmost_not_buffer");
     }
     if !candidate.opaque {
         return Err("translucent");
-    }
-    if !candidate.fullscreen {
-        return Err("not_fullscreen");
     }
     if !candidate.covers_output {
         return Err("partial_coverage");
@@ -762,12 +781,19 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
             })
         })
     };
+    // The shell centres the card on the focused fullscreen window's output (see `switcher_card_bound`).
+    // `None` (no focused fullscreen window) keeps the veto; a bound on another output lets scanout stay.
+    let switcher_over_surface = state
+        .control
+        .as_ref()
+        .is_some_and(|control| control.switcher_open())
+        && crate::scanout_overlay_veto::switcher_card_overlaps(
+            state.switcher_card_bound(),
+            (output_rect.x, output_rect.y, output_rect.w, output_rect.h),
+        );
     let overlay_veto =
         crate::scanout_overlay_veto::veto_reason(crate::scanout_overlay_veto::Overlays {
-            switcher_open: state
-                .control
-                .as_ref()
-                .is_some_and(|control| control.switcher_open()),
+            switcher_open: switcher_over_surface,
             lock_cover_active: state.session_locked,
             top_layer_intersects,
             notification_or_osd: false,
@@ -792,13 +818,17 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         // Overlay layers, unmanaged menus/tooltips and popup trees are all included.
         unoccluded: top.as_ref().is_some_and(|top| !top.occluded),
         not_locked: !state.session_locked,
-        no_screencopy: state.screencopy_pending.is_empty(),
+        // Per output: a pending copy vetoes only the output it targets (its exact output name).
+        no_screencopy: !screencopy_vetoes_output(
+            state
+                .screencopy_pending
+                .iter()
+                .map(|c| Some(c.output.as_str())),
+            &output.name(),
+        ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
-        no_switcher_overlay: !state
-            .control
-            .as_ref()
-            .is_some_and(|control| control.switcher_open()),
+        no_switcher_overlay: !switcher_over_surface,
     }
 }
 
@@ -1023,15 +1053,16 @@ fn presented_cursor_change(state: CursorChange) -> CursorChange {
     }
 }
 
-/// Render flags for one paint. Plane scanout is granted only to an eligible fullscreen candidate:
-/// every other frame keeps the compositor's rounded corners, backdrops, decorations and colour
-/// processing in the primary framebuffer. The cursor bit follows the pointer path independently,
-/// so hardware cursors survive both fast and composited frames.
+/// Render flags for one paint. The primary-plane bit is granted only when `scanout` is true, which
+/// needs an eligible fullscreen candidate; every other frame keeps the compositor's rounded corners,
+/// backdrops, decorations and colour processing in the primary framebuffer. The overlay-plane bit is
+/// cleared on every frame, regardless of `scanout`: overlay-plane scanout is never requested. The cursor
+/// bit follows the pointer path independently, so hardware cursors survive both fast and composited frames.
 pub(super) fn frame_flags(path: crate::cursor::CursorPath, scanout: bool) -> FrameFlags {
     let mut flags = FrameFlags::DEFAULT;
     // COSMIC (`.vendor/cosmic-epoch/cosmic-comp/src/backend/kms/surface/mod.rs:1053-1055`) clears
-    // the overlay bit for fullscreen surfaces to save a KMS TEST_ONLY per frame; direct scanout
-    // needs no overlay fallback, and other frames keep the existing composited path.
+    // the overlay bit to save a KMS TEST_ONLY per frame. Here it is cleared unconditionally (not only
+    // for fullscreen frames); the primary bit below is the only scanout grant.
     flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
     if !scanout {
         flags.remove(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT);
@@ -1180,6 +1211,9 @@ struct OutputSurface {
     failed_scanout: failed_scanout::FailedScanoutCache,
     /// The pointer as this output last showed it; `cursor_plane::plan_update` diffs against it.
     cursor_snapshot: Option<cursor_plane::CursorSnapshot>,
+    /// The probe verdict for this CRTC's cursor plane (`outputs.rs`, device cursor size included).
+    /// The cursor-only plan site applies `verdict_for_image` to it per frame.
+    cursor_verdict: cursor_plane::CursorPlaneVerdict,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
@@ -1301,6 +1335,15 @@ pub struct Drm {
     /// Connector/CRTC set of the last pool generation. A modeset changes it and fences old frames.
     #[cfg(feature = "multi-gpu")]
     surface_signature: u64,
+    /// The startup render plan, kept so a runtime DMA-BUF copy failure can downgrade its route (GS-3).
+    #[cfg(feature = "multi-gpu")]
+    render_decision: Option<device::RenderDecision>,
+    /// Consecutive failing frames per DMA-BUF output connector (GS-3). Cleared by any clean frame.
+    #[cfg(feature = "multi-gpu")]
+    cross_failure_streaks: std::collections::HashMap<u64, u32>,
+    /// Surface generation the streaks were counted under; a new generation starts from zero.
+    #[cfg(feature = "multi-gpu")]
+    cross_failure_generation: u64,
 }
 
 /// Owns the running tty backend. `main` holds it for the whole run and hands it back to
@@ -1353,10 +1396,17 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
     }
     // A watched fence source owns its fd: removing it closes the fd exactly once. The tracker's
     // cancel makes any token still held by a caller stale.
-    if let Some(token) = out.render_watch.take() {
+    cancel_fence_watch(handle, out);
+    if let Some(token) = out.fence_repaint.take() {
         handle.remove(token);
     }
-    if let Some(token) = out.fence_repaint.take() {
+}
+
+/// Removes one output's render-fence watch and its guard. A cancelled watch's held frame is never
+/// submitted afterwards: the source is gone and the tracker token is stale. Used by every reset path
+/// that makes the held frame's atomic state invalid.
+pub(super) fn cancel_fence_watch(handle: &LoopHandle<'static, State>, out: &mut OutputSurface) {
+    if let Some(token) = out.render_watch.take() {
         handle.remove(token);
     }
     out.render_fence_deadline = None;
@@ -1417,21 +1467,105 @@ fn on_render_fence(
         return;
     };
     let d = &mut *guard;
-    let Some(out) = d
+    let Some(index) = d
         .surfaces
-        .iter_mut()
-        .find(|out| u32::from(out.crtc) == crtc && out.generation == generation)
+        .iter()
+        .position(|out| u32::from(out.crtc) == crtc && out.generation == generation)
     else {
         return;
     };
-    if !is_terminal(out.render_fence.on_fence_event(token, poll)) {
+    let decision = d.surfaces[index].render_fence.on_fence_event(token, poll);
+    if !is_terminal(decision) {
         return;
     }
-    out.render_watch = None;
-    // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
-    out.render_fence_deadline = None;
-    out.frames.wake();
-    arm_fence_repaint(&d.handle, drm, out);
+    {
+        let out = &mut d.surfaces[index];
+        out.render_watch = None;
+        // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
+        out.render_fence_deadline = None;
+        out.frames.wake();
+    }
+    let readiness = if decision == Decision::Present {
+        Readiness::Signaled
+    } else {
+        Readiness::Errored
+    };
+    resolve_held_frame(state, d, index, drm, readiness);
+}
+
+/// Decides what a finished watch does with the frame its output still holds: submit it or repaint.
+/// The caller has removed the watch source and cleared its deadline. A repaint is the fallback whenever
+/// the held frame cannot be submitted, so an output is never left owed nothing.
+fn resolve_held_frame(
+    state: &State,
+    d: &mut Drm,
+    index: usize,
+    drm: &Rc<RefCell<Drm>>,
+    readiness: Readiness,
+) {
+    let must_wait = commit_errno::fence_state().must_wait();
+    if held_frame_action(readiness, must_wait) == HeldFrame::Queue
+        && submit_held_frame(state, d, index, drm)
+    {
+        return;
+    }
+    arm_fence_repaint(&d.handle, drm, &mut d.surfaces[index]);
+}
+
+/// Same-frame submit: queues the frame that the watch held, without rendering again (a re-render would
+/// drop it, smithay `render_frame`). Mirrors the success arm of `draw_pass`. Returns `false` when smithay
+/// refused the commit or had no frame (`EmptyFrame`); the output is then owed a bounded retry and the
+/// caller repaints.
+fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool {
+    let ready = d.first_frame.ready();
+    let crtc = u32::from(d.surfaces[index].crtc);
+    let submitted = {
+        let out = &mut d.surfaces[index];
+        match out
+            .compositor
+            .queue_frame(Some(presentation_scale::collect_feedback(state, &out.output)))
+        {
+            Ok(()) => {
+                commit_errno::note_queued();
+                out.frames.queue();
+                // The held frame was rendered before its watch ended, so damage that arrived meanwhile is not
+                // in it. Keep the output owed a paint: the vblank that presents this frame paints the next one.
+                out.frames.dirty = true;
+                out.flip_queued_at = Some(Instant::now());
+                out.flip_generation = Some(out.generation);
+                crate::pointer_stats::bump(crate::pointer_stats::Event::FrameQueued);
+                // Same gate as the paint pass: the steady-state watchdog starts after the first frame.
+                if ready {
+                    arm_stall_watchdog(&d.handle, out, drm);
+                }
+                true
+            }
+            Err(error) => {
+                let errno = commit_errno::frame_errno(&error);
+                // The watched fence is this frame's in-fence, so the refusal is judged as an in-fence commit.
+                let action = commit_errno::decide(
+                    errno,
+                    true,
+                    commit_errno::fence_state().retry_pending,
+                );
+                commit_errno::note_action(action);
+                match action {
+                    // Device gone: a counted failure, so the bounded retry escalates.
+                    commit_errno::CommitAction::DeviceLost => out.frames.fail(),
+                    _ => out.frames.defer_sync(0),
+                }
+                eprintln!(
+                    "flamewm-wayland: held frame not queued on {} errno={errno:?} action={action:?}: {error}",
+                    out.output.name()
+                );
+                false
+            }
+        }
+    };
+    if submitted {
+        d.note_queued(crtc);
+    }
+    submitted
 }
 
 /// Bound on one watched render fence. A fence still unsignaled after this long is a stalled GPU job,
@@ -1494,23 +1628,24 @@ fn arm_hung_fence_guard(
     let again = Rc::clone(drm);
     match handle.insert_source(
         Timer::from_duration(HUNG_FENCE_GUARD),
-        move |_, (), _state| {
+        move |_, (), state| {
             let Ok(mut guard) = again.try_borrow_mut() else {
                 return TimeoutAction::ToDuration(Duration::from_millis(1));
             };
             let d = &mut *guard;
-            let Some(out) = d
+            let Some(index) = d
                 .surfaces
-                .iter_mut()
-                .find(|out| u32::from(out.crtc) == crtc && out.generation == generation)
+                .iter()
+                .position(|out| u32::from(out.crtc) == crtc && out.generation == generation)
             else {
                 return TimeoutAction::Drop;
             };
             let now = Instant::now();
-            match out.render_fence_deadline {
+            let deadline_now = d.surfaces[index].render_fence_deadline;
+            match deadline_now {
                 // Every watch resolved since the last arm: nothing left to guard.
                 None => {
-                    out.render_fence_guard = None;
+                    d.surfaces[index].render_fence_guard = None;
                     TimeoutAction::Drop
                 }
                 // A newer watch moved the deadline out: wait out the rest of its bound.
@@ -1519,18 +1654,20 @@ fn arm_hung_fence_guard(
                 }
                 Some(_) => {
                     // This source has fired: its token is spent.
+                    let out = &mut d.surfaces[index];
                     out.render_fence_guard = None;
                     out.render_fence_deadline = None;
                     if let Some(watch) = out.render_watch.take() {
                         d.handle.remove(watch);
                         out.render_fence.cancel();
                         eprintln!(
-                            "flamewm-wayland: render fence unsignaled after {}ms on {}; dropping the watch and repainting once (no device reset)",
+                            "flamewm-wayland: render fence unsignaled after {}ms on {}; repainting once, held frame dropped (no device reset)",
                             HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
                         );
                         out.frames.wake();
-                        arm_fence_repaint(&d.handle, &again, out);
+                        // Hung maps to Repaint: the fence is unsignaled, so queuing would break the in-fence contract.
+                        resolve_held_frame(&*state, d, index, &again, Readiness::Hung);
                     }
                     TimeoutAction::Drop
                 }
@@ -1621,6 +1758,48 @@ fn arm_stall_watchdog(
 /// so a black session can be localized from the log alone.
 ///
 impl Drm {
+    /// GS-3: attributes one frame's cross-GPU copy failures to every DMA-BUF output. A route whose
+    /// consecutive count reaches the threshold is downgraded to a CPU upload once, through
+    /// `recover_render`. A clean frame, or a new surface generation, resets every count.
+    #[cfg(feature = "multi-gpu")]
+    fn note_cross_copy_failures(&mut self, failures: u32) {
+        if self.cross_failure_generation != self.surface_generation || self.surfaces.is_empty() {
+            self.cross_failure_streaks.clear();
+            self.cross_failure_generation = self.surface_generation;
+        }
+        if failures == 0 {
+            self.cross_failure_streaks.clear();
+            return;
+        }
+        let connectors: Vec<u64> = match self.render_decision.as_ref() {
+            Some(decision) => decision
+                .plan
+                .routes
+                .iter()
+                .filter(|route| route.copy == gpu_select::CopyPath::DmaBuf)
+                .map(|route| route.connector)
+                .collect(),
+            None => return,
+        };
+        for connector in connectors {
+            let previous = self.cross_failure_streaks.get(&connector).copied().unwrap_or(0);
+            let consecutive = gpu_failure::next_consecutive(previous, failures);
+            let action =
+                gpu_failure::copy_failure_action(consecutive, gpu_select::CopyPath::DmaBuf);
+            if action == gpu_failure::CopyFailureAction::Downgrade {
+                self.cross_failure_streaks.remove(&connector);
+                if let Some(decision) = self.render_decision.as_mut() {
+                    device::recover_render(
+                        decision,
+                        gpu_select::Failure::DmaBufCopy { connector },
+                    );
+                }
+            } else {
+                self.cross_failure_streaks.insert(connector, consecutive);
+            }
+        }
+    }
+
     /// Claims a fresh generation for a surface built or fenced now.
     fn next_surface_generation(&mut self) -> u64 {
         self.surface_generation = next_generation(self.surface_generation);
@@ -1667,6 +1846,14 @@ impl Drm {
         self.retry_scheduled = false;
     }
 
+    /// Cancels the render-fence watch of every output. A device-level reset invalidates each held
+    /// frame's atomic state, so none of them may be submitted afterwards.
+    pub(super) fn cancel_all_fence_watches(&mut self) {
+        for out in &mut self.surfaces {
+            cancel_fence_watch(&self.handle, out);
+        }
+    }
+
     /// The bounded retry budget of one output is spent. Reset its atomic state and restore the last
     /// mode that actually presented, once for this generation, then leave the repaint to the caller.
     fn escalate_retry(&mut self, index: usize) {
@@ -1678,8 +1865,14 @@ impl Drm {
             self.surfaces[index].retry_attempts = 0;
             return;
         }
+        // The device reset disables every plane, so held frames of all outputs die with it.
+        self.cancel_all_fence_watches();
         if let Err(error) = self.device.reset_state() {
             eprintln!("flamewm-wayland: retry escalation device reset failed: {error}");
+        }
+        // Every watch is gone, so an output whose held frame died must be owed a fresh render.
+        for other in &mut self.surfaces {
+            other.frames.wake();
         }
         let out = &mut self.surfaces[index];
         out.escalated_generation = Some(generation);
@@ -1692,6 +1885,8 @@ impl Drm {
         if let Some(token) = out.stall_token.take() {
             self.handle.remove(token);
         }
+        // A watched frame of the reset state must never be submitted after the reset.
+        cancel_fence_watch(&self.handle, out);
         if let Err(error) = out.compositor.reset_state() {
             eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
         }
@@ -1736,6 +1931,10 @@ impl Drm {
         // A paused session is intentional: the freeze watchdog must not abort it.
         crate::watchdog::set_suspended(true);
         // Queued imports are failed at the paint gate, which owns `State`; quiesce has no State.
+        // Remove the timer too: clearing the flag alone lets a pre-pause retry fire after resume.
+        if let Some(token) = self.retry_token.take() {
+            self.handle.remove(token);
+        }
         self.retry_scheduled = false;
         self.scene = None;
         #[cfg(feature = "multi-gpu")]
@@ -1862,12 +2061,14 @@ impl Drm {
                 }
                 _ => None,
             };
-            let _cross_failures = crate::dmabuf::settle_pending_with_pool(
+            let cross_failures = crate::dmabuf::settle_pending_with_pool(
                 state,
                 &mut self.renderer,
                 pool.as_mut(),
                 anchor,
             );
+            drop(pool);
+            self.note_cross_copy_failures(cross_failures);
         }
         #[cfg(not(feature = "multi-gpu"))]
         crate::dmabuf::settle_pending(state, &mut self.renderer);
@@ -2040,6 +2241,7 @@ impl Drm {
             out.frames.keep_callback_for_vblank(decision, wanted);
             decisions.push(decision);
         }
+        cadence_diag::record_plans(&decisions);
         if !decisions.contains(&FrameDecision::Draw) {
             // Callback-only outputs are answered here: no scene build, no render, no queue, and no
             // presentation feedback is collected (none is owed without a flip). Deferred and idle
@@ -2131,6 +2333,14 @@ impl Drm {
                     w: rect.w,
                     h: rect.h,
                 });
+                // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
+                if let Some(image) = pointer_next.image {
+                    if let cursor_plane::CursorPlaneVerdict::Software { reason } =
+                        cursor_plane::verdict_for_image(out.cursor_verdict, image)
+                    {
+                        cursor_plane::log_software_reason_once(&out.output.name(), reason);
+                    }
+                }
                 // A flip still in flight owns the snapshot: it describes what is scanned out, not what was
                 // requested. Advancing it here and clearing `dirty` on the next idle compare would leave the
                 // screen on the old pointer position until another motion (V12 lost-demand bug).
@@ -2146,9 +2356,33 @@ impl Drm {
                     continue;
                 }
                 let plan = cursor_plane::plan_update(path, &previous, &here);
+                // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one atomic
+                // commit and needs no repaint. `false` or `Err` keeps the render path and the dirty flag.
+                let mut plane_moved = false;
+                if let cursor_plane::CursorPlan::PlaneMove { origin } = plan {
+                    let identity = out.output.current_transform() == Transform::Normal;
+                    // A pending VRR transition (wanted and accepted state differ) is a guard, not a fact to ignore.
+                    let vrr_changing = out.vrr_candidate != out.vrr_enabled;
+                    if cursor_plane::plane_move_may_bypass(
+                        cursor_plane::plane_move_opt_in(),
+                        path,
+                        &plan,
+                        identity,
+                        out.frames.queued,
+                        vrr_changing,
+                    ) {
+                        let location = Point::<i32, Physical>::from(origin);
+                        match out.compositor.move_cursor_plane(location) {
+                            Ok(moved) => plane_moved = moved,
+                            Err(error) => {
+                                cursor_plane::log_plane_move_error_once(&out.output.name(), &error);
+                            }
+                        }
+                    }
+                }
                 // An output still owed a callback or a retry keeps its paint: skipping it would stall the
                 // client waiting on that frame callback.
-                if plan == cursor_plane::CursorPlan::Idle
+                if (plan == cursor_plane::CursorPlan::Idle || plane_moved)
                     && !callbacks.get(index).copied().unwrap_or(true)
                     && !out.frames.needs_retry
                 {
@@ -2296,7 +2530,13 @@ impl Drm {
 
         // Screencopy readback shares the frame's elements; it runs before the dump so a dump
         // request and a capture of the same frame see identical pixels.
-        render::serve_screencopy(state, &mut self.renderer, elements, output_size);
+        render::serve_screencopy_frame(
+            state,
+            &mut self.renderer,
+            elements,
+            scene.cursor_len,
+            output_size,
+        );
         render::serve_switcher_thumbs(state, &mut self.renderer);
 
         // `FLAMEWM_WAYLAND_DUMP`: one readback of the primary output. Taking the path makes a set
@@ -2341,6 +2581,8 @@ impl Drm {
                         out.vrr_candidate = false;
                         // A modeset makes every earlier scanout refusal stale.
                         out.failed_scanout.clear();
+                        // A held fence frame belongs to the old atomic state: cancel its watch first.
+                        cancel_fence_watch(&self.handle, out);
                         if let Err(error) = out.compositor.reset_state() {
                             eprintln!(
                                 "flamewm-wayland: reset failed on {}: {error}",
@@ -2735,10 +2977,19 @@ impl Drm {
                                 let paint_elapsed = render_started.elapsed();
                                 // Feeds the per-output adaptive retry budget (the clock's render reserve).
                                 out.render_budget.record(paint_elapsed);
+                                // G2 / legacy wait cap: time to the next flip deadline, only read when either flag is on.
+                                let flip_now = Instant::now();
+                                let until_flip = if sync::early_callback_enabled() || sync::legacy_wait_cap_enabled() {
+                                    clock_next_vblank_at(out, flip_now)
+                                        .map(|at| at.saturating_duration_since(flip_now))
+                                } else {
+                                    None
+                                };
                                 let budget = sync::render_budget(
                                     &mut out.frames.render_times,
                                     paint_elapsed,
                                     refresh_interval(&out.output),
+                                    until_flip,
                                 );
                                 // Mode A: an unsignaled GPU fence is watched on the loop, never waited on. The
                                 // frame is not queued (an atomic commit cannot be retracted once it carries a
@@ -2774,6 +3025,7 @@ impl Drm {
                                 // only an unexportable fence still blocks, bounded by `budget`.
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
+                                cadence_diag::record_draw(paint_elapsed, waited.saturating_sub(already_waited), || refresh_interval(&out.output));
                                 match decision {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
@@ -2790,6 +3042,7 @@ impl Drm {
                                             );
                                             out.frames.queue();
                                             out.flip_queued_at = Some(Instant::now());
+                                            cadence_diag::on_queued();
                                             out.flip_generation = Some(out.generation);
                                             queued.push(u32::from(out.crtc));
                                             crate::pointer_stats::bump(
@@ -3128,6 +3381,7 @@ impl Drm {
         let Some(index) = self.surfaces.iter().position(|out| out.crtc == crtc) else {
             return;
         };
+        cadence_diag::on_vblank(vblank.map(|m| m.sequence));
         let (feedback, disposition) = {
             let out = &mut self.surfaces[index];
             match out.compositor.frame_submitted() {
@@ -3151,6 +3405,7 @@ impl Drm {
                         "flamewm-wayland: frame_submitted failed on {}: {error}",
                         out.output.name()
                     );
+                    cadence_diag::on_failed();
                     let disposition = apply_vblank(
                         &mut out.frames,
                         &mut out.flip_queued_at,
@@ -3162,8 +3417,27 @@ impl Drm {
                 }
             }
         };
+        // G1 (FLAMEWM_EARLY_CALLBACK): answer this output's owed frame callbacks at the vblank, before the
+        // paint of this pass, so the client gets the whole period to commit. Off by default.
+        if sync::early_callback_enabled() && matches!(disposition, VblankDisposition::Presented) {
+            let rect = state.output_rect_on(&self.surfaces[index].output.name());
+            let vblank_time = match vblank.map(|m| m.time) {
+                Some(DrmEventTime::Monotonic(time)) => Some(time),
+                _ => None,
+            };
+            let covered = self.occluded.as_deref().unwrap_or_default();
+            send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+            if sync::early_callback_log_due() {
+                eprintln!(
+                    "flamewm-wayland: early frame callbacks sent output={} rect_w={}",
+                    self.surfaces[index].output.name(),
+                    rect.w
+                );
+            }
+        }
         match disposition {
             VblankDisposition::Presented => {
+                cadence_diag::on_presented(vblank.map(|m| m.sequence));
                 let presented_ts =
                     feed_frame_clock(&mut self.surfaces[index], vblank, Instant::now());
                 // Only the flip that completed retires the watchdog and restarts the stall count.
@@ -3216,6 +3490,8 @@ impl Drm {
                 let generation = self.next_surface_generation();
                 let out = &mut self.surfaces[index];
                 out.generation = generation;
+                // The reset invalidates the held fence frame: cancel its watch before the reset.
+                cancel_fence_watch(&self.handle, out);
                 if let Err(error) = out.compositor.reset_state() {
                     eprintln!(
                         "flamewm-wayland: reset_state failed on {}: {error}",
@@ -3318,6 +3594,7 @@ mod tests {
         latch_cursor_change, marquee_touches, next_refresh_deadline, note_cursor_change,
         note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
         planned_target, present_not_before, presentation_line, presentation_stats,
+        screencopy_vetoes_output,
         presented_cursor_change, quiesce_drm_error, retry_delay_from, retry_owed_not_before,
         scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
         sync_wait_decision_with_budget, vrr_decision,
@@ -3515,10 +3792,36 @@ mod tests {
         for (candidate, reason) in cases {
             assert_eq!(scanout_eligible(candidate), Err(reason));
         }
+        // No fullscreen window: buffer and opacity facts are false too, and must not be blamed.
+        let no_top = ScanoutEligibility {
+            topmost_is_buffer: false,
+            opaque: false,
+            fullscreen: false,
+            covers_output: false,
+            ..eligible
+        };
+        assert_eq!(scanout_eligible(no_top), Err("not_fullscreen"));
         let flags = frame_flags(crate::cursor::CursorPath::Hardware, false);
         assert!(!flags.intersects(
             FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
         ));
+    }
+
+    /// A pending copy vetoes only the output it targets; an unknown target or any copy on the
+    /// queue reaching the output keeps the veto, and an empty queue vetoes nothing.
+    #[test]
+    fn screencopy_veto_is_per_output() {
+        let none: [Option<&str>; 0] = [];
+        assert!(!screencopy_vetoes_output(none, "DP-1"));
+        assert!(screencopy_vetoes_output([Some("DP-1")], "DP-1"));
+        assert!(!screencopy_vetoes_output([Some("DP-1")], "DP-2"));
+        assert!(screencopy_vetoes_output([Some("DP-2"), Some("DP-1")], "DP-1"));
+        // An unknown target (`None`) vetoes every output.
+        assert!(screencopy_vetoes_output([None], "DP-2"));
+        assert!(screencopy_vetoes_output([None], "DP-1"));
+        // Mixed queue: the targeted output stays vetoed, the other is not unless a `None` is present.
+        assert!(screencopy_vetoes_output([Some("DP-1"), Some("DP-2")], "DP-2"));
+        assert!(!screencopy_vetoes_output([Some("DP-1")], "DP-2"));
     }
 
     /// A translucent buffer or a backdrop/blur must never be granted plane flags, even when the

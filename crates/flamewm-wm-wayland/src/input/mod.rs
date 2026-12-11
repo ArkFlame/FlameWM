@@ -78,6 +78,7 @@ fn name_candidates<'a>(raw: &'a str, modified: &'a str) -> impl Iterator<Item = 
         .filter(|name| !name.is_empty())
 }
 
+pub(crate) mod activity;
 mod buttons;
 mod capture;
 pub(crate) mod gestures;

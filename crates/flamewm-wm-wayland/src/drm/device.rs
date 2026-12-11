@@ -57,7 +57,12 @@ pub(crate) struct GpuCaps {
     pub(crate) render_node: bool,
     pub(crate) scanout: bool,
     pub(crate) software: bool,
+    /// The card drives an internal panel (LVDS, eDP, DSI, DPI). Separate from `integrated`: a panel
+    /// can hang off a discrete card, and an iGPU can drive only external monitors.
     pub(crate) internal_panel: bool,
+    /// The card is an integrated GPU, from the sysfs PCI facts (`probe_integrated`). Probe failure
+    /// leaves this `false`, which is the discrete-safe default.
+    pub(crate) integrated: bool,
 }
 
 /// EGL-side facts for a card that already owns a display: does it have a render node, and is it a
@@ -103,6 +108,7 @@ pub(crate) fn enumerate_gpu_caps(
             scanout: is_output && output_probe.connected,
             software,
             internal_panel: is_output && output_probe.internal,
+            integrated: probe_integrated(dev_id),
         });
     }
     // A card that udev could not enumerate still owns the outputs we are about to scan out.
@@ -117,9 +123,75 @@ pub(crate) fn enumerate_gpu_caps(
             scanout: output_probe.connected,
             software,
             internal_panel: output_probe.internal,
+            integrated: probe_integrated(output),
         });
     }
     caps
+}
+
+/// `(major, minor)` of a Linux `dev_t` as the kernel encodes it (glibc `makedev` layout).
+pub(crate) fn dev_major_minor(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major as u32, minor as u32)
+}
+
+/// Pure iGPU decision from the card's PCI sysfs facts. Display class only, then a vendor rule:
+/// Intel sits on PCI bus 0 when integrated (Arc discrete cards sit behind a bridge); AMD APUs sit
+/// on bus 0 with a small carve-out VRAM (at most 2 GiB) and are not the firmware-secondary card.
+/// Any missing or unparseable fact answers `false`, the discrete-safe default.
+pub(crate) fn parse_igpu_hint(
+    boot_vga: Option<&str>,
+    pci_class: Option<&str>,
+    vendor: Option<&str>,
+    pci_addr: Option<&str>,
+    vram_total: Option<u64>,
+) -> bool {
+    const TWO_GIB: u64 = 2 << 30;
+    let is_display = pci_class.is_some_and(|class| class.starts_with("0x03"));
+    let bus0 = pci_addr
+        .and_then(|addr| addr.split(':').nth(1))
+        .and_then(|bus| u8::from_str_radix(bus, 16).ok())
+        .is_some_and(|bus| bus == 0);
+    if !is_display || !bus0 {
+        return false;
+    }
+    match vendor {
+        Some("0x8086") => true,
+        Some("0x1002") => {
+            boot_vga != Some("0") && vram_total.is_some_and(|total| total <= TWO_GIB)
+        }
+        _ => false,
+    }
+}
+
+/// Reads the card's PCI function from sysfs (`/sys/dev/char/M:m/device`) and applies
+/// `parse_igpu_hint`. Any failed read or canonicalize returns `false`.
+pub(crate) fn probe_integrated(dev: u64) -> bool {
+    let (major, minor) = dev_major_minor(dev);
+    let Ok(device) = std::fs::canonicalize(format!("/sys/dev/char/{major}:{minor}/device")) else {
+        return false;
+    };
+    let read = |name: &str| {
+        std::fs::read_to_string(device.join(name))
+            .ok()
+            .map(|text| text.trim().to_owned())
+    };
+    let pci_addr = device
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let boot_vga = read("boot_vga");
+    let pci_class = read("class");
+    let vendor = read("vendor");
+    let vram_total = read("mem_info_vram_total").and_then(|text| text.parse::<u64>().ok());
+    parse_igpu_hint(
+        boot_vga.as_deref(),
+        pci_class.as_deref(),
+        vendor.as_deref(),
+        pci_addr.as_deref(),
+        vram_total,
+    )
 }
 
 /// Explicit render-GPU override from `FLAMEWM_RENDER_DEVICE`, a DRM node path. Never authority:
@@ -267,8 +339,8 @@ pub(crate) fn render_api_preference() -> ApiPreference {
 
 /// Maps probed card facts to the planner's facts. Until a DMA-BUF probe exists, export and import
 /// both follow the render-node check. A card with no render node or a software rasterizer has no
-/// API at all. `integrated` uses the internal-panel flag as its proxy, since `GpuCaps` has no iGPU bit.
-fn gpu_facts(caps: &[GpuCaps]) -> Vec<GpuFacts> {
+/// API at all. `integrated` is the sysfs iGPU bit (`GpuCaps::integrated`), not the panel flag.
+fn gpu_facts(caps: &[GpuCaps], prefer_discrete: bool) -> Vec<GpuFacts> {
     caps.iter()
         .map(|cap| {
             let gles = cap.render_node && !cap.software;
@@ -280,7 +352,13 @@ fn gpu_facts(caps: &[GpuCaps]) -> Vec<GpuFacts> {
                     cpu: false,
                 },
                 software: cap.software,
-                integrated: cap.internal_panel,
+                // Flag off: the 0.2.44 proxy (`internal_panel`) keeps the tie-break bit-identical.
+                // Flag on: the sysfs iGPU bit feeds the discrete-over-integrated rule.
+                integrated: if prefer_discrete {
+                    cap.integrated
+                } else {
+                    cap.internal_panel
+                },
                 scanout_outputs: u32::from(cap.scanout),
                 dmabuf_export: gles,
                 dmabuf_import: gles,
@@ -308,7 +386,7 @@ impl RenderDecision {
         render_override: Option<u64>,
         api: ApiPreference,
     ) -> Self {
-        let gpus = gpu_facts(caps);
+        let gpus = gpu_facts(caps, gpu_select::prefer_discrete_enabled());
         let outputs = vec![OutputFacts {
             connector: output,
             card: output,
@@ -323,10 +401,16 @@ impl RenderDecision {
                 api,
                 compiled: COMPILED_APIS,
                 allow_cpu: false,
+                prefer_discrete: gpu_select::prefer_discrete_enabled(),
             },
             &excluded,
         );
-        let plan = planned.unwrap_or_else(|_| gpu_select::output_only(output));
+        let plan = planned.unwrap_or_else(|error| {
+            gpu_select::log_once(&format!(
+                "render plan failed error={error:?} connector={output:#x}, using output-only plan"
+            ));
+            gpu_select::output_only(output)
+        });
         Self {
             gpus,
             outputs,
@@ -358,6 +442,7 @@ impl RenderDecision {
             api: self.api,
             compiled: COMPILED_APIS,
             allow_cpu: false,
+            prefer_discrete: gpu_select::prefer_discrete_enabled(),
         };
         gpu_select::recover(&input, &mut self.excluded, &mut self.plan, failure)
     }
@@ -756,7 +841,44 @@ mod gpu_selection_tests {
             scanout,
             software,
             internal_panel: false,
+            integrated: false,
         }
+    }
+
+    /// Hybrid fixture where the 0.2.44 proxy (`internal_panel`) and the sysfs iGPU bit disagree:
+    /// card 10 is an iGPU driving only an external monitor, card 20 is a dGPU driving the laptop panel.
+    /// Flag off must feed the old proxy into the tie-break; flag on must feed the sysfs bit.
+    #[test]
+    fn flag_off_tie_break_uses_the_044_panel_proxy_on_a_hybrid_fixture() {
+        let caps = [
+            GpuCaps {
+                dev_id: 10,
+                render_node: true,
+                scanout: true,
+                software: false,
+                internal_panel: false,
+                integrated: true,
+            },
+            GpuCaps {
+                dev_id: 20,
+                render_node: true,
+                scanout: false,
+                software: false,
+                internal_panel: true,
+                integrated: false,
+            },
+        ];
+        let off = super::gpu_facts(&caps, false);
+        let on = super::gpu_facts(&caps, true);
+        assert_eq!(off.iter().map(|g| g.integrated).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(on.iter().map(|g| g.integrated).collect::<Vec<_>>(), [true, false]);
+        // Flag-off key (Reverse(scanout), integrated, dev_id) over the 0.2.44 proxy: card 10 has the
+        // output and wins on scanout_outputs, so the tie-break order itself is unchanged.
+        let pick = off
+            .iter()
+            .min_by_key(|g| (std::cmp::Reverse(g.scanout_outputs), g.integrated, g.dev_id))
+            .map(|g| g.dev_id);
+        assert_eq!(pick, Some(10));
     }
 
     /// The unchanged fast path: a capable output card renders for itself, even when another card is
@@ -850,6 +972,106 @@ mod gpu_selection_tests {
     }
 }
 
+#[cfg(test)]
+mod igpu_probe_tests {
+    use super::{dev_major_minor, parse_igpu_hint};
+
+    const DISPLAY: Option<&str> = Some("0x030000");
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn intel_on_bus_zero_is_integrated() {
+        assert!(parse_igpu_hint(
+            Some("1"),
+            DISPLAY,
+            Some("0x8086"),
+            Some("0000:00:02.0"),
+            None
+        ));
+    }
+
+    #[test]
+    fn intel_behind_a_bridge_is_discrete() {
+        assert!(!parse_igpu_hint(
+            Some("0"),
+            DISPLAY,
+            Some("0x8086"),
+            Some("0000:03:00.0"),
+            None
+        ));
+    }
+
+    #[test]
+    fn amd_apu_with_small_carveout_is_integrated() {
+        assert!(parse_igpu_hint(
+            Some("1"),
+            DISPLAY,
+            Some("0x1002"),
+            Some("0000:00:08.1"),
+            Some(512 << 20)
+        ));
+    }
+
+    #[test]
+    fn amd_on_bus_zero_with_large_vram_is_discrete() {
+        assert!(!parse_igpu_hint(
+            Some("1"),
+            DISPLAY,
+            Some("0x1002"),
+            Some("0000:00:01.0"),
+            Some(16 * GIB)
+        ));
+    }
+
+    #[test]
+    fn amd_without_vram_fact_is_discrete_safe() {
+        assert!(!parse_igpu_hint(
+            Some("1"),
+            DISPLAY,
+            Some("0x1002"),
+            Some("0000:00:08.1"),
+            None
+        ));
+    }
+
+    #[test]
+    fn nvidia_and_non_display_classes_are_never_integrated() {
+        assert!(!parse_igpu_hint(
+            Some("1"),
+            DISPLAY,
+            Some("0x10de"),
+            Some("0000:00:02.0"),
+            None
+        ));
+        assert!(!parse_igpu_hint(
+            None,
+            Some("0x040300"),
+            Some("0x8086"),
+            Some("0000:00:02.0"),
+            None
+        ));
+    }
+
+    #[test]
+    fn missing_or_garbled_facts_are_discrete_safe() {
+        assert!(!parse_igpu_hint(None, None, None, None, None));
+        assert!(!parse_igpu_hint(
+            None,
+            DISPLAY,
+            Some("0x8086"),
+            Some("not-a-pci-addr"),
+            None
+        ));
+    }
+
+    #[test]
+    fn dev_t_decodes_to_major_and_minor() {
+        // makedev(226, 128) and makedev(8, 16) in the glibc layout.
+        assert_eq!(dev_major_minor(0xE280), (226, 128));
+        assert_eq!(dev_major_minor(0x0810), (8, 16));
+    }
+}
+
 #[cfg(all(test, feature = "multi-gpu"))]
 mod pool_tests {
     use super::{GpuCaps, RenderGpuSelection, has_pool_candidates, pool_event_affects};
@@ -868,6 +1090,7 @@ mod pool_tests {
                 render_node: true,
                 software: false,
                 internal_panel: true,
+                integrated: false,
             },
             GpuCaps {
                 dev_id: 20,
@@ -875,6 +1098,7 @@ mod pool_tests {
                 render_node: true,
                 software: false,
                 internal_panel: false,
+                integrated: false,
             },
         ];
         assert!(has_pool_candidates(&caps, offload));
@@ -922,6 +1146,7 @@ mod render_decision_tests {
             scanout,
             software,
             internal_panel: false,
+            integrated: false,
         }
     }
 

@@ -21,6 +21,17 @@ use flamewm_render_core::RuntimeDocument;
 type OutputRect = (i32, i32, u32, u32);
 
 /// Per-window state: the spec, the desktop canvas and the uploaded snapshot.
+/// Window geometry a ConfigureNotify reports: `(x, y, width, height, above_sibling)`. The backdrop
+/// snapshot is cropped from the root at this origin and stacking position, so any change to it
+/// must refresh the snapshot.
+pub(crate) type ConfigureKey = (i32, i32, u32, u32, u64);
+
+/// Whether a ConfigureNotify must mark the window backdrop stale. Only a different key does:
+/// a drag step that leaves origin, size and stacking alone cannot change the cropped snapshot.
+pub(crate) fn configure_requires_refresh(prev: Option<ConfigureKey>, new: ConfigureKey) -> bool {
+    prev != Some(new)
+}
+
 #[derive(Debug)]
 pub(crate) struct WindowBackdropState {
     pub(crate) spec: WindowBackdrop,
@@ -31,6 +42,9 @@ pub(crate) struct WindowBackdropState {
     canvas_epoch: u64,
     /// The window moved or resized since the snapshot was cropped.
     pub(crate) stale: bool,
+    /// Geometry from the last ConfigureNotify that marked this backdrop stale; `None` until the
+    /// first one, so the first configure always refreshes.
+    pub(crate) last_configure: Option<ConfigureKey>,
     /// Last cropped snapshot and the root origin it was cropped at. A resized window mirror-extends
     /// it into the grown area until the settled crop replaces it.
     pub(crate) captured: Option<CapturedSnapshot>,
@@ -166,6 +180,7 @@ impl WindowBackdropState {
             canvas: None,
             canvas_epoch: 0,
             stale: true,
+            last_configure: None,
             captured: None,
             mirror: None,
             generation: 0,

@@ -785,6 +785,9 @@ pub(super) fn execute() -> Result<(), String> {
                 }
                 let badge_result = observer.as_ref().map(|observer| {
                     let state = tick_state.borrow();
+                    observer
+                        .borrow_mut()
+                        .observe_focused_fullscreen(state.game_mode.active());
                     observer.borrow_mut().tick(
                         runtime,
                         &state.shell.snapshot().displays,

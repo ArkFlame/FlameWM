@@ -9,7 +9,7 @@ mod view;
 use std::cell::RefCell;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -101,6 +101,11 @@ fn siblings(path: &Path) -> Vec<PathBuf> {
     images
 }
 
+/// A startup settings answer is applied only while no live snapshot has been applied; a live one is newer.
+fn startup_settings_apply(live_seen: bool) -> bool {
+    !live_seen
+}
+
 /// Sequence, placed origin and stage size of one shown frame.
 type ShownFrame = (u64, (u32, u32), (u32, u32));
 
@@ -129,6 +134,8 @@ struct App {
     shown: Option<ShownFrame>,
     drag: Option<(f32, f32)>,
     message: String,
+    /// Set once a live settings snapshot is applied; a late startup answer is then dropped.
+    live_settings_seen: bool,
 }
 
 impl App {
@@ -151,6 +158,7 @@ impl App {
             shown: None,
             drag: None,
             message: HELP.into(),
+            live_settings_seen: false,
         };
         if let Some(path) = path {
             // The folder scan runs on the decode worker; the window starts with the opened file alone.
@@ -486,7 +494,9 @@ pub fn run() -> Result<(), String> {
         .nth(1)
         .map(PathBuf::from)
         .map(|path| fs::canonicalize(&path).unwrap_or(path));
-    let theme = initial_settings();
+    // Defaults for the first paint, identical to what `initial_settings` returns when the control
+    // service is down; the live snapshot is applied from the wake socket once the worker answers.
+    let theme = SettingsSnapshot::new(0);
     let backdrop = window_backdrop(&theme);
     let mut document = decode_document(UI)?.with_window_backdrop(backdrop);
     let (job_tx, job_rx) = mpsc::channel::<Job>();
@@ -497,6 +507,18 @@ pub fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     writer
         .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    // The control-bus settings round trip (up to its timeout) runs on a worker, never on the UI thread.
+    let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    let mut settings_wake = writer.try_clone().map_err(|error| error.to_string())?;
+    std::thread::Builder::new()
+        .name("flamewm-imageviewer-settings".into())
+        .spawn(move || {
+            let snapshot = initial_settings();
+            if settings_tx.try_send(snapshot).is_ok() {
+                let _ = settings_wake.write(&[1]);
+            }
+        })
         .map_err(|error| error.to_string())?;
     std::thread::Builder::new()
         .name("flamewm-imageviewer-decode".into())
@@ -575,7 +597,14 @@ pub fn run() -> Result<(), String> {
         },
         move |doc| {
             let mut app = wake_window.borrow_mut();
+            if let Ok(snapshot) = settings_rx.try_recv() {
+                if startup_settings_apply(app.live_settings_seen) {
+                    doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                    app.set_theme(snapshot, doc)?;
+                }
+            }
             if let Some(theme) = incoming.borrow_mut().take() {
+                app.live_settings_seen = true;
                 app.set_theme(theme, doc)?;
             }
             loop {
@@ -593,6 +622,12 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_startup_settings_are_dropped_after_a_live_snapshot() {
+        assert!(startup_settings_apply(false));
+        assert!(!startup_settings_apply(true));
+    }
 
     #[test]
     fn siblings_are_image_files_sorted_by_name() {

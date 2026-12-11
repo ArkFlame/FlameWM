@@ -66,6 +66,8 @@ pub(crate) struct DockStage {
     /// Backdrop inputs last installed; a recapture happens only when content,
     /// material, live-source mode or sampled rect changes.
     backdrop: flamewm_shell::effect_deps::BackdropCache,
+    /// Whether the previous placement was mid-slide; the first still frame after one recomposes.
+    backdrop_moving: bool,
     /// Hover label popup, created on first hover and hidden otherwise.
     pub(crate) label: Option<flamewm_ui_x11::SurfaceHandle>,
     /// Text and root position the label popup last showed; `None` while hidden. A tick with the
@@ -74,6 +76,106 @@ pub(crate) struct DockStage {
     /// Set when a pointer hold changed the auto-hide model since the last rebuild. Only then may an
     /// auto-hide dock skip the idle early-out; an unchanged hold leaves the applied state current.
     autohide_dirty: bool,
+    /// `(surface, inside)` of the last pointer hold `dock_pointer` applied.
+    pointer_last: Option<(PointerSurface, bool)>,
+    /// Shared catalog snapshot the pinned-app fallback was built from. A different `Arc` from
+    /// `SharedApplicationCatalog::current()` means a refresh published new entries.
+    pub(crate) catalog_source: Option<std::sync::Arc<flamewm_applications::ApplicationCatalog>>,
+    /// `SharedApplicationCatalog::revision()` read before `catalog_source` was last taken. While
+    /// the shared revision still equals this, the catalog snapshot cannot have changed.
+    pub(crate) catalog_revision: Option<u64>,
+}
+
+/// Pure decision for the pinned-app fallback on a pointer-idle test. Returns `true` when the
+/// dock must be rebuilt. The shared catalog is only fetched (RwLock read + `Arc` clone) when its
+/// revision moved since the snapshot the dock was built from.
+pub(crate) fn catalog_idle_stale(
+    built_source: bool,
+    built_revision: Option<u64>,
+    ready: bool,
+    shared_revision: Option<u64>,
+) -> Option<bool> {
+    match (ready, shared_revision) {
+        // Not ready: stale only if the dock still holds a snapshot.
+        (false, _) => Some(built_source),
+        (true, Some(rev)) if built_source && built_revision == Some(rev) => Some(false),
+        // Revision moved (or unknown): caller must fetch and compare by `Arc` identity.
+        _ => None,
+    }
+}
+
+/// A slide is in progress when the eased offset is strictly between shown (0) and hidden (1).
+pub(crate) fn dock_offset_moving(offset: f32) -> bool {
+    offset > 0.0 && offset < 1.0
+}
+
+/// `FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE=1` opts into reusing one composition for a whole slide.
+/// Read once per process; off by default.
+fn slide_backdrop_reuse() -> bool {
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| {
+        std::env::var("FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE").is_ok_and(|v| v == "1")
+    })
+}
+
+/// Rect the dock backdrop is keyed and captured on: the rect the dock occupies this tick (`moved`).
+/// With `reuse` on and a slide in progress, the resting rect (`placed`) instead, so the key stays
+/// put and a tick reuses the composition; the settle frame then recomposes at the exact rect.
+pub(crate) fn backdrop_key_rect(
+    reuse: bool,
+    moving: bool,
+    placed: (i32, i32, u32, u32),
+    moved: (i32, i32, u32, u32),
+) -> (i32, i32, u32, u32) {
+    if reuse && moving {
+        placed
+    } else {
+        moved
+    }
+}
+
+/// True on the first still frame after a slide: the composition made during motion is dropped.
+pub(crate) fn backdrop_settles(was_moving: bool, moving: bool) -> bool {
+    was_moving && !moving
+}
+
+/// True when the pinned-app fallback must be rebuilt: the shared catalog published a different
+/// snapshot (compared by `Arc` identity, no content read), or it became ready or unready.
+pub(crate) fn catalog_snapshot_stale<T: ?Sized>(
+    built: Option<&std::sync::Arc<T>>,
+    current: Option<&std::sync::Arc<T>>,
+) -> bool {
+    match (built, current) {
+        (Some(built), Some(current)) => !std::sync::Arc::ptr_eq(built, current),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Dock fallback rows for one catalog snapshot: id, name and icon of each application.
+fn catalog_entries(catalog: &flamewm_applications::ApplicationCatalog) -> Vec<CatalogEntry> {
+    catalog
+        .all()
+        .into_iter()
+        .map(|app| CatalogEntry {
+            id: app.id.as_str().to_owned(),
+            name: app.name,
+            icon_name: app.icon_name,
+        })
+        .collect()
+}
+
+/// Whether a pointer hold must be applied to the dock: the surface or its inside state differs
+/// from the last one applied (an enter, leave or surface switch), or the auto-hide model moved.
+/// A repeated hold on the same surface with an unchanged model changes nothing.
+pub(crate) fn pointer_state_changed(
+    previous: Option<(PointerSurface, bool)>,
+    surface: PointerSurface,
+    inside: bool,
+    model_before: Option<AutoHide>,
+    model_after: Option<AutoHide>,
+) -> bool {
+    previous != Some((surface, inside)) || model_before != model_after
 }
 
 /// Inputs to one placement pass, grouped to keep the call readable.
@@ -125,6 +227,40 @@ pub(crate) fn dock_slot_label(app_name: Option<&str>, desktop_id: &str, is_trash
     }
 }
 
+/// Document id of the icon node for 0-based slot `index` (`dock-slot-{index+1}-icon`). The ids
+/// are built once; a slot past the table falls back to formatting, so the result never changes.
+fn dock_icon_node_id(index: usize) -> std::borrow::Cow<'static, str> {
+    match dock::icon_node_id(index) {
+        Some(id) => std::borrow::Cow::Borrowed(id),
+        None => std::borrow::Cow::Owned(format!("dock-slot-{}-icon", index + 1)),
+    }
+}
+
+#[cfg(test)]
+mod dock_icon_node_id_tests {
+    use super::{catalog_idle_stale, dock_icon_node_id};
+
+    #[test]
+    fn icon_ids_match_the_slot_format_for_table_and_overflow() {
+        assert_eq!(dock_icon_node_id(0), "dock-slot-1-icon");
+        assert_eq!(dock_icon_node_id(31), "dock-slot-32-icon");
+        assert_eq!(dock_icon_node_id(32), "dock-slot-33-icon");
+    }
+
+    #[test]
+    fn unchanged_catalog_revision_skips_the_fetch() {
+        // Same revision as the snapshot the dock was built from: no refetch, not stale.
+        assert_eq!(catalog_idle_stale(true, Some(4), true, Some(4)), Some(false));
+        // Revision moved: the caller must fetch and compare.
+        assert_eq!(catalog_idle_stale(true, Some(4), true, Some(5)), None);
+        // Never built from a catalog yet: must fetch.
+        assert_eq!(catalog_idle_stale(false, None, true, Some(0)), None);
+        // Catalog became unready while the dock still holds a snapshot: stale, no fetch needed.
+        assert_eq!(catalog_idle_stale(true, Some(4), false, None), Some(true));
+        assert_eq!(catalog_idle_stale(false, None, false, None), Some(false));
+    }
+}
+
 /// Writes `aria-label` on `dock-slot-N` (1-based) for each slot label, in slot order.
 pub(crate) fn set_slot_labels(
     labels: &[String],
@@ -137,6 +273,57 @@ pub(crate) fn set_slot_labels(
 }
 
 impl ShellLoop {
+    /// True when `sync_dock` would return without rebuilding: the last projection is current for
+    /// the given domains and settings, and no slide, drag, menu or bounce is running.
+    fn dock_idle(
+        &self,
+        changed: flamewm_shell::runtime::ChangedDomains,
+        force: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        // A slide still in progress (for example auto-hide just turned off) must keep stepping.
+        let stage_settled = self
+            .dock_stage
+            .autohide
+            .is_none_or(|model| model.deadline(now).is_none());
+        // Peek the one flag the idle test needs; the full settings (which allocate the pinned
+        // app list) are built only for a real rebuild.
+        let auto_hide = dock::dock_auto_hide(self.settings_cache.as_ref());
+        // A catalog refresh changes pinned-app names and icons without any shell domain change.
+        // The shared catalog read (Arc/RwLock) is the last term, so unchanged motion stays cheap.
+        !force
+            && self.dock_last.is_some()
+            && !changed.windows
+            && !changed.workspaces
+            && !changed.panels
+            && self.dock_settings_key
+                == Some((self.settings_revision, self.settings_cache.is_some()))
+            && (!auto_hide || !self.dock_stage.autohide_dirty)
+            && stage_settled
+            && self.dock_drag.is_none()
+            && self.dock_menu_slot.is_none()
+            && self.dock_bounce.is_none()
+            && {
+                let shared = flamewm_applications::ready_shared_application_catalog();
+                match catalog_idle_stale(
+                    self.dock_stage.catalog_source.is_some(),
+                    self.dock_stage.catalog_revision,
+                    shared.is_some(),
+                    shared.map(flamewm_applications::SharedApplicationCatalog::revision),
+                ) {
+                    Some(stale) => !stale,
+                    None => {
+                        let current_catalog =
+                            shared.map(flamewm_applications::SharedApplicationCatalog::current);
+                        !catalog_snapshot_stale(
+                            self.dock_stage.catalog_source.as_ref(),
+                            current_catalog.as_ref(),
+                        )
+                    }
+                }
+            }
+    }
+
     /// Creates, moves, projects, or destroys the dock surface to match the settings and windows.
     /// Auto-hide slides the dock toward its edge; once fully hidden, only the reveal strip is mapped.
     pub(crate) fn sync_dock(
@@ -161,27 +348,7 @@ impl ShellLoop {
         // Pointer motion is the bulk of the event stream; only a domain change, a settings
         // revision change, or an owned animation (auto-hide, drag, menu) needs a rebuild.
         let now = std::time::Instant::now();
-        // A slide still in progress (for example auto-hide just turned off) must keep stepping.
-        let stage_settled = self
-            .dock_stage
-            .autohide
-            .is_none_or(|model| model.deadline(now).is_none());
-        // Peek the one flag the idle test needs; the full settings (which allocate the pinned
-        // app list) are built only for a real rebuild.
-        let auto_hide = dock::dock_auto_hide(self.settings_cache.as_ref());
-        let idle = !force
-            && self.dock_last.is_some()
-            && !changed.windows
-            && !changed.workspaces
-            && !changed.panels
-            && self.dock_settings_key
-                == Some((self.settings_revision, self.settings_cache.is_some()))
-            && (!auto_hide || !self.dock_stage.autohide_dirty)
-            && stage_settled
-            && self.dock_drag.is_none()
-            && self.dock_menu_slot.is_none()
-            && self.dock_bounce.is_none();
-        if idle {
+        if self.dock_idle(changed, force, now) {
             return;
         }
         let settings: DockSettings = dock::dock_settings(self.settings_cache.as_ref());
@@ -203,23 +370,27 @@ impl ShellLoop {
             return;
         };
         let layout = dock::layout_for(&settings, &snapshot.windows);
-        // Pinned apps missing from the shell snapshot fall back to the same desktop catalog the launcher uses.
-        if self.dock_catalog.is_none() {
+        // Pinned apps missing from the shell snapshot fall back to the shared launcher catalog. It is
+        // read, never re-discovered on the UI thread; until it is ready the fallback is empty and the
+        // next dock pass after it lands rebuilds from it.
+        // Revision is read before the snapshot: a refresh in between only causes one extra refetch.
+        let shared = flamewm_applications::ready_shared_application_catalog();
+        let shared_revision = shared.map(flamewm_applications::SharedApplicationCatalog::revision);
+        let shared_catalog = shared.map(flamewm_applications::SharedApplicationCatalog::current);
+        if self.dock_catalog.is_none()
+            || catalog_snapshot_stale(
+                self.dock_stage.catalog_source.as_ref(),
+                shared_catalog.as_ref(),
+            )
+        {
             self.dock_catalog = Some(
-                flamewm_applications::ApplicationCatalog::discover()
-                    .map(|catalog| {
-                        catalog
-                            .all()
-                            .into_iter()
-                            .map(|app| CatalogEntry {
-                                id: app.id.as_str().to_owned(),
-                                name: app.name,
-                                icon_name: app.icon_name,
-                            })
-                            .collect()
-                    })
+                shared_catalog
+                    .as_deref()
+                    .map(catalog_entries)
                     .unwrap_or_default(),
             );
+            self.dock_stage.catalog_source = shared_catalog.clone();
+            self.dock_stage.catalog_revision = shared_revision;
         }
         let catalog: &[CatalogEntry] = self.dock_catalog.as_deref().unwrap_or(&[]);
         let lookup = |id: &str| -> Option<(&str, &str)> {
@@ -560,9 +731,18 @@ impl ShellLoop {
             let _ = runtime.move_resize(surface, moved.0, moved.1, moved.2, moved.3);
             self.dock_stage.placed = Some(moved);
         }
+        // Default: each slide tick keys and captures on the rect the dock occupies. Opt-in reuse
+        // (FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE=1) keys on the resting rect; the first still frame after
+        // a slide drops the cache and recomposes once at the exact rect.
+        let moving = dock_offset_moving(model.offset());
+        if backdrop_settles(self.dock_stage.backdrop_moving, moving) {
+            self.dock_stage.backdrop.clear();
+        }
+        self.dock_stage.backdrop_moving = moving;
         // Only a shown dock samples the desktop under its pill; hidden, it does no capture work.
         if shown && !model.is_hidden() {
-            self.apply_dock_backdrop(runtime, surface, moved);
+            let key_rect = backdrop_key_rect(slide_backdrop_reuse(), moving, placed, moved);
+            self.apply_dock_backdrop(runtime, surface, key_rect);
         } else {
             self.dock_stage.backdrop.clear();
         }
@@ -710,22 +890,29 @@ impl ShellLoop {
         inside: bool,
     ) {
         let now = std::time::Instant::now();
+        let before = self.dock_stage.autohide;
         if let Some(mut model) = self.dock_stage.autohide {
-            let before = model;
             model.set_pointer(surface, inside, now);
             // A repeated hold state (the usual case for motion inside the bar) leaves the model
             // equal, so the sync below stays idle instead of rebuilding the whole dock.
-            self.dock_stage.autohide_dirty |= model != before;
+            self.dock_stage.autohide_dirty |= Some(model) != before;
             self.dock_stage.autohide = Some(model);
         }
-        // Not forced: `sync_dock` is idle unless the auto-hide hold actually changed, or with
-        // auto-hide off the pointer state does not move the dock at all; either way every motion
-        // over the bar no longer rebuilds the whole dock document (settings, layout, frame, placement).
-        self.sync_dock(
-            runtime,
-            flamewm_shell::runtime::ChangedDomains::default(),
-            false,
+        let changed = pointer_state_changed(
+            self.dock_stage.pointer_last,
+            surface,
+            inside,
+            before,
+            self.dock_stage.autohide,
         );
+        self.dock_stage.pointer_last = Some((surface, inside));
+        // A repeated hold with nothing else pending skips the sync entirely: it would return
+        // from its idle test anyway, so every motion over the bar costs no call into the dock.
+        // Any other case (edge, model move, drag, menu, stale projection) runs the sync unforced.
+        let domains = flamewm_shell::runtime::ChangedDomains::default();
+        if changed || !self.dock_idle(domains, false, now) {
+            self.sync_dock(runtime, domains, false);
+        }
         self.publish_wake(now);
     }
 
@@ -986,7 +1173,9 @@ impl ShellLoop {
         else {
             return;
         };
-        let mut writes = Vec::new();
+        // At most two writes (previous and hovered icon): a stack array, no per-hover Vec.
+        let mut writes: [Option<(usize, (i32, i32, u32, u32))>; 2] = [None; 2];
+        let mut count = 0;
         for (index, scaled) in [(self.dock_hover, false), (hovered, true)] {
             let Some(i) = index else { continue };
             let (Some(slot), Some(icon)) = (frame.slots.get(i), frame.icons.get(i)) else {
@@ -998,15 +1187,17 @@ impl ShellLoop {
             } else {
                 base
             };
-            writes.push((format!("dock-slot-{}-icon", i + 1), rect));
+            writes[count] = Some((i, rect));
+            count += 1;
         }
-        if writes.is_empty() {
+        if count == 0 {
             return;
         }
         let result = runtime.with_document(surface, |document| {
-            for (id, (x, y, w, h)) in &writes {
-                document.position(id, *x, *y)?;
-                document.size(id, *w, *h)?;
+            for (i, (x, y, w, h)) in writes.iter().flatten() {
+                let id = dock_icon_node_id(*i);
+                document.position(&id, *x, *y)?;
+                document.size(&id, *w, *h)?;
             }
             Ok::<(), String>(())
         });
@@ -1046,7 +1237,7 @@ impl ShellLoop {
         };
         let (x, y) = (icon.x - slot.x, icon.y - slot.y);
         let lifted = lift.map_or(0.0_f32, |lift| lift as f32);
-        let id = format!("dock-slot-{}-icon", index + 1);
+        let id = dock_icon_node_id(index);
         let result =
             runtime.with_document(surface, |document| document.position(&id, x, y - lifted));
         if let Err(error) = result {
@@ -1355,5 +1546,233 @@ mod autohide_idle_tests {
             model != held,
             "leaving the reveal strip must change the model"
         );
+    }
+
+    #[test]
+    fn repeated_hold_on_same_surface_is_not_a_change() {
+        let t0 = Instant::now();
+        let mut model = AutoHide::new(true, t0);
+        model.set_pointer(PointerSurface::Dock, true, t0);
+        let before = Some(model);
+        model.set_pointer(PointerSurface::Dock, true, t0 + Duration::from_millis(5));
+        assert!(!super::pointer_state_changed(
+            Some((PointerSurface::Dock, true)),
+            PointerSurface::Dock,
+            true,
+            before,
+            Some(model),
+        ));
+    }
+
+    #[test]
+    fn first_hover_with_no_previous_state_is_a_change() {
+        let t0 = Instant::now();
+        let model = AutoHide::new(true, t0);
+        assert!(super::pointer_state_changed(
+            None,
+            PointerSurface::Dock,
+            true,
+            Some(model),
+            Some(model),
+        ));
+    }
+
+    #[test]
+    fn enter_and_leave_edges_are_changes_even_without_a_model() {
+        // Auto-hide off: no model, so only the surface and inside state can show the edge.
+        assert!(super::pointer_state_changed(
+            Some((PointerSurface::Dock, false)),
+            PointerSurface::Dock,
+            true,
+            None,
+            None,
+        ));
+        assert!(super::pointer_state_changed(
+            Some((PointerSurface::Dock, true)),
+            PointerSurface::Dock,
+            false,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn switching_surface_while_inside_is_a_change() {
+        assert!(super::pointer_state_changed(
+            Some((PointerSurface::Dock, true)),
+            PointerSurface::Reveal,
+            true,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn model_move_with_same_pointer_state_is_a_change() {
+        let t0 = Instant::now();
+        let before = AutoHide::new(true, t0);
+        let mut after = before;
+        after.set_pinned_open(true, t0);
+        assert!(super::pointer_state_changed(
+            Some((PointerSurface::Dock, true)),
+            PointerSurface::Dock,
+            true,
+            Some(before),
+            Some(after),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod catalog_snapshot_tests {
+    use super::catalog_snapshot_stale;
+    use std::sync::Arc;
+
+    #[test]
+    fn same_catalog_snapshot_is_not_stale() {
+        let snapshot = Arc::new(7_u32);
+        assert!(!catalog_snapshot_stale(Some(&snapshot), Some(&snapshot.clone())));
+    }
+
+    #[test]
+    fn refreshed_catalog_snapshot_is_stale_even_when_equal_in_content() {
+        let built = Arc::new(7_u32);
+        let refreshed = Arc::new(7_u32);
+        assert!(catalog_snapshot_stale(Some(&built), Some(&refreshed)));
+    }
+
+    #[test]
+    fn catalog_becoming_ready_or_unready_is_stale() {
+        let snapshot = Arc::new(7_u32);
+        assert!(catalog_snapshot_stale(None, Some(&snapshot)));
+        assert!(catalog_snapshot_stale(Some(&snapshot), None));
+        assert!(!catalog_snapshot_stale::<u32>(None, None));
+    }
+}
+
+#[cfg(test)]
+mod backdrop_motion_tests {
+    use super::{backdrop_key_rect, backdrop_settles, dock_offset_moving};
+    use flamewm_shell::effect_deps::{BackdropCache, BackdropKey};
+
+    const PLACED: (i32, i32, u32, u32) = (100, 900, 400, 64);
+    const MOVED: (i32, i32, u32, u32) = (100, 960, 400, 64);
+
+    fn key(rect: (i32, i32, u32, u32), opacity: u8, blur: u8) -> BackdropKey {
+        BackdropKey {
+            rect,
+            opacity,
+            blur,
+            generation: 0,
+            live: false,
+        }
+    }
+
+    #[test]
+    fn offset_is_moving_only_strictly_between_shown_and_hidden() {
+        assert!(!dock_offset_moving(0.0));
+        assert!(!dock_offset_moving(1.0));
+        assert!(dock_offset_moving(0.001));
+        assert!(dock_offset_moving(0.5));
+        assert!(dock_offset_moving(0.999));
+    }
+
+    #[test]
+    fn default_keys_every_tick_on_the_occupied_rect() {
+        // Reuse off: a moving tick keys on the rect the dock occupies, never the resting rect.
+        assert_eq!(backdrop_key_rect(false, true, PLACED, MOVED), MOVED);
+        assert_eq!(backdrop_key_rect(false, false, PLACED, MOVED), MOVED);
+        assert_eq!(backdrop_key_rect(false, false, PLACED, PLACED), PLACED);
+    }
+
+    #[test]
+    fn reuse_keys_moving_frames_on_resting_rect_and_still_frames_on_moved_rect() {
+        assert_eq!(backdrop_key_rect(true, true, PLACED, MOVED), PLACED);
+        assert_eq!(backdrop_key_rect(true, false, PLACED, MOVED), MOVED);
+        // Fully shown: moved equals placed, so the key is the same either way.
+        assert_eq!(backdrop_key_rect(true, false, PLACED, PLACED), PLACED);
+    }
+
+    #[test]
+    fn default_slide_ticks_recapture_each_tick_then_settle_once() {
+        let mut cache = BackdropCache::default();
+        let mut was_moving = false;
+        let mut recomposes = 0;
+        // Shown, three slide ticks at distinct offsets, then settled at the shown rect.
+        let frames = [
+            (false, PLACED),
+            (true, (100, 920, 400, 64)),
+            (true, (100, 940, 400, 64)),
+            (true, (100, 960, 400, 64)),
+            (false, PLACED),
+        ];
+        for (moving, moved) in frames {
+            if backdrop_settles(was_moving, moving) {
+                cache.clear();
+            }
+            was_moving = moving;
+            let k = key(backdrop_key_rect(false, moving, PLACED, moved), 80, 50);
+            if cache.needs_recompose(k) {
+                recomposes += 1;
+                cache.mark(k);
+            }
+        }
+        // Every tick samples the rect it occupies: one per frame, the settle lands on PLACED.
+        assert_eq!(recomposes, 5);
+    }
+
+    #[test]
+    fn reuse_slide_ticks_share_one_composition_then_settle_recomposes_once() {
+        let mut cache = BackdropCache::default();
+        let mut was_moving = false;
+        let mut recomposes = 0;
+        // Shown, three slide ticks, then settled at the shown rect.
+        let frames = [
+            (false, PLACED),
+            (true, PLACED),
+            (true, PLACED),
+            (true, PLACED),
+            (false, PLACED),
+        ];
+        for (moving, moved) in frames {
+            if backdrop_settles(was_moving, moving) {
+                cache.clear();
+            }
+            was_moving = moving;
+            let k = key(backdrop_key_rect(true, moving, PLACED, moved), 80, 50);
+            if cache.needs_recompose(k) {
+                recomposes += 1;
+                cache.mark(k);
+            }
+        }
+        // One compose at the first frame, none while sliding, one exact recompose on settle.
+        assert_eq!(recomposes, 2);
+    }
+
+    #[test]
+    fn settle_clears_only_on_the_transition_frame() {
+        assert!(backdrop_settles(true, false));
+        assert!(!backdrop_settles(false, false));
+        assert!(!backdrop_settles(false, true));
+        assert!(!backdrop_settles(true, true));
+    }
+
+    #[test]
+    fn resize_during_or_after_motion_forces_recompose() {
+        let mut cache = BackdropCache::default();
+        cache.mark(key(PLACED, 80, 50));
+        let resized = (PLACED.0, PLACED.1, 480, PLACED.3);
+        // Reuse on: the resized resting rect is the key during motion, so it still recomposes.
+        assert!(cache.needs_recompose(key(backdrop_key_rect(true, true, resized, resized), 80, 50)));
+    }
+
+    #[test]
+    fn opacity_or_blur_change_during_motion_forces_recompose() {
+        let mut cache = BackdropCache::default();
+        cache.mark(key(backdrop_key_rect(true, true, PLACED, MOVED), 80, 50));
+        let during = backdrop_key_rect(true, true, PLACED, MOVED);
+        assert!(!cache.needs_recompose(key(during, 80, 50)));
+        assert!(cache.needs_recompose(key(during, 60, 50)));
+        assert!(cache.needs_recompose(key(during, 80, 70)));
     }
 }

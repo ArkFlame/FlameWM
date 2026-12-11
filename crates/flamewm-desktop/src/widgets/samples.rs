@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Default)]
 pub(super) struct Samples {
@@ -12,6 +14,10 @@ pub(super) struct Samples {
     pub(super) net_previous: Option<(u64, u64, Instant)>,
     pub(super) net_rx_history: VecDeque<u64>,
     pub(super) net_tx_history: VecDeque<u64>,
+    /// Hash of the drawn values recorded by the last `commit`.
+    drawn: u64,
+    /// Bumped by `commit` only when the drawn values differ from `drawn`.
+    pub(super) generation: u64,
 }
 
 /// Sums non-loopback received and transmitted bytes from `/proc/net/dev`.
@@ -65,6 +71,40 @@ pub(super) fn push_history(history: &mut VecDeque<u8>, value: Option<u8>) {
 }
 
 impl Samples {
+    /// Records a new generation when the drawn values changed. Every refresh ends here; tests
+    /// call it after editing fields directly.
+    pub(super) fn commit(&mut self) {
+        let drawn = self.drawn_fingerprint();
+        if drawn != self.drawn {
+            self.drawn = drawn;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Hash of exactly what the UI draws: percent, GiB text, uptime and graph points. Histories
+    /// hash as drawn; network rates hash after `scale_rates`, the same function sync draws with.
+    /// Hash collisions could suppress a repaint; at 64 bits this is accepted.
+    fn drawn_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.cpu_percent.hash(&mut hasher);
+        self.cpu_count.hash(&mut hasher);
+        self.memory
+            .map(|memory| {
+                (
+                    memory.percent(),
+                    format_gib(memory.used_kib()),
+                    format_gib(memory.total_kib),
+                )
+            })
+            .hash(&mut hasher);
+        self.uptime_seconds.hash(&mut hasher);
+        self.cpu_history.hash(&mut hasher);
+        self.memory_history.hash(&mut hasher);
+        scale_rates(&self.net_rx_history).hash(&mut hasher);
+        scale_rates(&self.net_tx_history).hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Pushes download and upload byte rates since the previous refresh.
     pub(super) fn refresh_network(&mut self, now: Instant) {
         let Some(totals) = fs::read_to_string("/proc/net/dev")
@@ -91,7 +131,10 @@ impl Samples {
                 self.cpu_percent = cpu_percent(previous, current).or(self.cpu_percent);
             }
             self.cpu_previous = current.or(self.cpu_previous);
-            self.cpu_count = count_cpus(&stat);
+            // The core count does not change while the session runs, so parse it once.
+            if self.cpu_count == 0 {
+                self.cpu_count = count_cpus(&stat);
+            }
             push_history(&mut self.cpu_history, self.cpu_percent);
         }
         if memory {
@@ -115,5 +158,63 @@ impl Samples {
                     .map(|seconds| seconds as u64)
             });
         }
+        self.commit();
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn memory(total_kib: u64, available_kib: u64) -> Option<MemoryUsage> {
+        Some(MemoryUsage {
+            total_kib,
+            available_kib,
+        })
+    }
+
+    #[test]
+    fn equal_samples_keep_the_generation() {
+        let mut samples = Samples::default();
+        samples.commit();
+        let first = samples.generation;
+        samples.commit();
+        assert_eq!(samples.generation, first, "unchanged samples must not repaint");
+    }
+
+    #[test]
+    fn one_pushed_graph_point_bumps_the_generation() {
+        let mut samples = Samples::default();
+        samples.commit();
+        let before = samples.generation;
+        push_history(&mut samples.cpu_history, Some(42));
+        samples.commit();
+        assert_ne!(samples.generation, before, "a new graph point repaints");
+    }
+
+    #[test]
+    fn quantized_identical_values_keep_the_generation() {
+        let mut samples = Samples::default();
+        samples.memory = memory(8 * 1_048_576, 4 * 1_048_576);
+        samples.net_rx_history = VecDeque::from([100u64, 200]);
+        samples.commit();
+        let before = samples.generation;
+        // One KiB more total and used renders the same percent and GiB text.
+        samples.memory = memory(8 * 1_048_576 + 1, 4 * 1_048_576 + 1);
+        // Rates change in bytes but scale to the same graph points.
+        samples.net_rx_history = VecDeque::from([200u64, 400]);
+        samples.commit();
+        assert_eq!(samples.generation, before);
+    }
+
+    #[test]
+    fn drawn_memory_text_bumps_the_generation() {
+        let mut samples = Samples::default();
+        samples.memory = memory(8 * 1_048_576, 4 * 1_048_576);
+        samples.commit();
+        let before = samples.generation;
+        samples.memory = memory(8 * 1_048_576, 2 * 1_048_576);
+        samples.commit();
+        assert_ne!(samples.generation, before);
     }
 }

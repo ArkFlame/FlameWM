@@ -1191,6 +1191,9 @@ impl XdgShellHandler for State {
         if self.focused == Some(id) {
             self.focused = None;
             self.refocus();
+            // set_focus(None) saw no change, so it did not release the hidden-cursor owner.
+            self.release_unfocused_capture_owner();
+            self.capture_owner_transition();
         }
     }
 }
@@ -1229,17 +1232,38 @@ impl State {
 
     /// Fullscreen on or off for `id` on the output the window sits on (keyboard and shortcut paths).
     pub fn set_fullscreen_id(&mut self, id: crate::model::WindowId, on: bool) {
+        // A compositor toggle is not a client request: the sticky `fullscreen_requested` flag that
+        // `set_fullscreen_requested` may set on the shared path is put back as it was.
+        let asked_before = self.model.get(id).map(|window| window.fullscreen_requested);
         if self.x11_window(id).is_some() {
             self.x11_fullscreen_request(id, on);
-            return;
+        } else {
+            self.set_fullscreen_requested(id, None, on);
         }
-        self.set_fullscreen_requested(id, None, on);
+        if let (Some(asked), Some(window)) = (asked_before, self.model.get_mut(id)) {
+            window.fullscreen_requested = asked;
+        }
     }
 
     /// Fullscreen on or off for `id`, on the output `requested` names when it is a live output and
     /// on the window's own output otherwise. Fullscreen covers the whole output, panels and docks
     /// included (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
     pub fn set_fullscreen_requested(
+        &mut self,
+        id: crate::model::WindowId,
+        requested: Option<&str>,
+        on: bool,
+    ) {
+        if on {
+            self.model.note_fullscreen_requested(id);
+        }
+        self.reapply_fullscreen_on(id, requested, on);
+    }
+
+    /// Same as [`Self::set_fullscreen_requested`] without the sticky `fullscreen_requested` mark.
+    /// Use it for compositor-driven fullscreen (output return, toggles): only a client request
+    /// (xdg `set_fullscreen`, X11 `_NET_WM_STATE_FULLSCREEN`) may mark the window.
+    pub fn reapply_fullscreen_on(
         &mut self,
         id: crate::model::WindowId,
         requested: Option<&str>,
@@ -1266,6 +1290,10 @@ impl State {
             self.request_mode_lease(id, &owner);
         } else {
             self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Unfullscreen);
+            // Leaving fullscreen can end the hidden-cursor owner's capture rights: release it first,
+            // then the transition re-syncs capture and restores the desktop cursor.
+            self.drop_hidden_cursor_if_not_allowed(id);
+            self.capture_owner_transition();
         }
     }
 
@@ -1411,6 +1439,7 @@ impl SeatHandler for State {
         let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
         set_data_device_focus(&self.display, seat, client.clone());
         set_primary_focus(&self.display, seat, client);
+        self.sync_shortcuts_inhibitor(focused.cloned());
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -1422,6 +1451,28 @@ impl SeatHandler for State {
 }
 
 delegate_seat!(State);
+
+impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for State {
+    fn keyboard_shortcuts_inhibit_state(
+        &mut self,
+    ) -> &mut smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit
+    }
+
+    fn new_inhibitor(&mut self, _inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        // Activation is decided by the focus rule in `sync_shortcuts_inhibitor`, never by the client.
+        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        self.sync_shortcuts_inhibitor(focus);
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        if self.active_shortcuts_inhibitor.as_ref() == Some(&inhibitor) {
+            self.active_shortcuts_inhibitor = None;
+        }
+    }
+}
+
+smithay::delegate_keyboard_shortcuts_inhibit!(State);
 
 impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {

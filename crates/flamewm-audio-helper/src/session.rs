@@ -75,15 +75,21 @@ pub fn serve(
                 reconcile(backend, publish);
             }
             Ok(AudioRequest::Volume(action)) => {
-                if let Err(error) = backend.set_volume(action) {
-                    eprintln!("flamewm-audio-helper: volume rejected: {error}");
-                    reconcile(backend, publish);
+                match backend.set_volume(action) {
+                    Ok(()) => reconcile(backend, publish),
+                    Err(error) => {
+                        eprintln!("flamewm-audio-helper: volume rejected: {error}");
+                        reconcile(backend, publish);
+                    }
                 }
             }
             Ok(AudioRequest::Mute(action)) => {
-                if let Err(error) = backend.set_mute(action) {
-                    eprintln!("flamewm-audio-helper: mute rejected: {error}");
-                    reconcile(backend, publish);
+                match backend.set_mute(action) {
+                    Ok(()) => reconcile(backend, publish),
+                    Err(error) => {
+                        eprintln!("flamewm-audio-helper: mute rejected: {error}");
+                        reconcile(backend, publish);
+                    }
                 }
             }
             Err(error) => eprintln!("flamewm-audio-helper: {error}"),
@@ -91,8 +97,11 @@ pub fn serve(
     }
 }
 
-/// A rejected write left the sink as it was. Publish the true snapshot so the WM and the OSD
-/// observe the real level instead of the level the rejected key was meant to produce.
+/// Publish the backend's current snapshot after a write, accepted or rejected. An accepted write
+/// lets the OSD show the device level at once instead of waiting on the subscription; a rejected
+/// one shows the unchanged level instead of the one the key asked for. No dedupe: the subscription
+/// publishes outside this loop, so a comparison against the last snapshot seen here could be stale
+/// and suppress a needed update. A duplicate publish carries the same content and is harmless.
 fn reconcile(backend: &impl Backend, publish: &dyn Fn(&AudioSnapshot)) {
     publish(&backend.snapshot());
 }
@@ -315,19 +324,21 @@ mod tests {
     }
 
     #[test]
-    fn accepted_write_publishes_no_snapshot() {
+    fn accepted_write_publishes_the_new_device_level_once() {
         let backend = FakeBackend::default();
         backend.ready.store(true, Ordering::SeqCst);
-        let requests = feed(&[VOLUME_LINE]);
-        let published = RefCell::new(0_u32);
-        serve(
-            &backend,
-            &requests,
-            &|_| *published.borrow_mut() += 1,
-            Duration::from_secs(1),
-            READY_WAIT,
-        );
-        assert_eq!(*published.borrow(), 0);
+        backend.device_volume.set(40);
+        let levels = observed_levels(&backend, &[VOLUME_LINE], READY_WAIT);
+        assert_eq!(levels, vec![(ServiceAvailability::Available, 50)]);
+    }
+
+    #[test]
+    fn accepted_mute_write_publishes_the_snapshot() {
+        let backend = FakeBackend::default();
+        backend.ready.store(true, Ordering::SeqCst);
+        let levels = observed_levels(&backend, &["mute sink:1 1 1 1"], READY_WAIT);
+        assert_eq!(levels, vec![(ServiceAvailability::Available, 0)]);
+        assert_eq!(*backend.applied.borrow(), vec!["mute true".to_owned()]);
     }
 
     /// Runs `lines` through `serve`. Each published snapshot is encoded as the helper writes it and
@@ -369,7 +380,14 @@ mod tests {
         backend.ready.store(true, Ordering::SeqCst);
         backend.device_volume.set(40);
         let levels = observed_levels(&backend, &[VOLUME_LINE, "get"], READY_WAIT);
-        assert_eq!(levels, vec![(ServiceAvailability::Available, 50)]);
+        // The write publishes once and the explicit get publishes once more; both show 50.
+        assert_eq!(
+            levels,
+            vec![
+                (ServiceAvailability::Available, 50),
+                (ServiceAvailability::Available, 50),
+            ]
+        );
         assert_eq!(backend.device_volume.get(), 50);
     }
 

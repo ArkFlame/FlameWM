@@ -72,6 +72,8 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
             Err(error) => eprintln!("flamewm-wayland: switcher preview failed: {error}"),
         }
     }
+    // One publish for every preview stored in this pass.
+    service.flush_switcher_thumbs();
     if service.switcher_captures_pending() {
         // Queued captures drain one per frame; the frame itself is the work, not a poll.
         state.request_redraw();

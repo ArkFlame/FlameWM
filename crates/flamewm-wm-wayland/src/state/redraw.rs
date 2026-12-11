@@ -129,7 +129,7 @@ pub(crate) fn merge_scene_damage(current: Option<SceneDamage>, next: SceneDamage
 /// True when a paint with `damage` can change pixels of the output at `output` (`x, y, w, h`).
 /// `Full` reaches every output; a rect reaches the outputs it overlaps, with the same edge rules as
 /// [`wake_overlaps`].
-#[allow(dead_code)] // Used by `scene_damage_skips`; the tty hunk is the production caller.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // Used by `scene_damage_skips`, read by drm/mod.rs.
 pub(crate) fn output_reached_by(damage: SceneDamage, output: SceneRect) -> bool {
     match damage {
         SceneDamage::Full => true,
@@ -139,7 +139,7 @@ pub(crate) fn output_reached_by(damage: SceneDamage, output: SceneRect) -> bool 
 
 /// True when [`State::paint_scene_damage`] has a rect that leaves `output` untouched, so the tty path
 /// may skip that output for the scene part of this paint. Anything unknown answers false.
-#[allow(dead_code)] // Consumed by `frame_pacing::scene_owed_to_output` once the tty hunk lands.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // Consumed by `frame_pacing::scene_owed_to_output` in drm/mod.rs.
 pub(crate) fn scene_damage_skips(damage: Option<SceneDamage>, output: SceneRect) -> bool {
     match damage {
         Some(rect @ SceneDamage::Rect(_)) => !output_reached_by(rect, output),
@@ -210,18 +210,51 @@ impl State {
         // Scope and mirror decisions come from the `Copy` kind before the non-`Copy` record
         // (it owns a `String` target) moves into the coalescing slot, so no clone is needed.
         let (scope, refreshes_mirror, record) = prepare_invalidation(invalidation, revision);
+        // Read before the record moves into the coalescing slot. Flag off: always `Full`.
+        let damage = self.scoped_scene_damage(record.kind, &record.target);
         *self.last_invalidation.borrow_mut() = Some(record);
-        match scope {
-            RepaintScope::None => {}
-            RepaintScope::Cursor => self.request_cursor_paint(),
-            RepaintScope::Scene if refreshes_mirror => {
-                // Mirror-derived geometry/decoration changed: publish it before the paint.
-                self.request_full_redraw();
-            }
-            RepaintScope::Scene => self.request_paint(),
-            RepaintScope::Mirror => self.request_redraw(),
+        match (scope, damage) {
+            (RepaintScope::None, _) => {}
+            (RepaintScope::Cursor, _) => self.request_cursor_paint(),
+            (RepaintScope::Scene, damage) => match scene_paint_plan(refreshes_mirror, damage) {
+                ScenePaint::Rect(rect) => self.request_paint_in(rect),
+                ScenePaint::FullRedraw => self.request_full_redraw(),
+                ScenePaint::Full => self.request_paint(),
+            },
+            (RepaintScope::Mirror, _) => self.request_redraw(),
         }
         true
+    }
+
+    /// Damage the scene paint for `kind` on `target` may change. `Full` unless the opt-in flag is set and
+    /// the window is known; the window is the commit context for surface pixels, or the target itself.
+    fn scoped_scene_damage(&self, kind: InvalidationKind, target: &InvalidationTarget) -> SceneDamage {
+        if !scoped_pixel_paint_enabled() {
+            return SceneDamage::Full;
+        }
+        let window = match target {
+            InvalidationTarget::Window(id) => Some(*id),
+            InvalidationTarget::Surface(_) => SCENE_CONTEXT.with(std::cell::Cell::get),
+            InvalidationTarget::Output(_) | InvalidationTarget::Cursor | InvalidationTarget::Scene => {
+                None
+            }
+        };
+        let rect = window
+            .and_then(|id| self.model.get(id))
+            .map(|managed| (managed.rect.x, managed.rect.y, managed.rect.w, managed.rect.h));
+        scoped_pixel_damage(true, kind, rect, self.output_scale())
+    }
+
+    /// Ring rect of the desktop marquee as a plain tuple, `None` while hidden.
+    fn marquee_ring_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        self.desktop_marquee
+            .shown_rect()
+            .map(|rect| (rect.x, rect.y, rect.w, rect.h))
+    }
+
+    /// True when the marquee ring is the same rect the last scene paint drew.
+    fn marquee_ring_unchanged(&self) -> bool {
+        MARQUEE_PAINTED.with(std::cell::Cell::get) == self.marquee_ring_rect()
     }
 
     /// Asks for a complete repaint of the tty backend: sets the coalescing dirty flag and pings the
@@ -256,12 +289,14 @@ impl State {
         // the scene rebuild, so the sample covers action dispatch through that handoff.
         self.scene_dirty.set(true);
         note_scene_request();
+        #[cfg(feature = "drm")]
+        crate::drm::cadence_diag::record_request();
         self.request_cursor_paint();
     }
 
     /// Damage the paint that last took the scene flag may change. `Full` whenever any unscoped request
     /// was pending; `None` when that paint took no scene flag (cursor-only or idle).
-    #[allow(dead_code)] // Read by the tty paint once the hunk in docs/fusion/hunks/scene-damage.md lands.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))] // Read once per paint by drm/mod.rs (`scene_damage`).
     pub(crate) fn paint_scene_damage(&self) -> Option<SceneDamage> {
         PAINT_DAMAGE.with(std::cell::Cell::get)
     }
@@ -485,6 +520,8 @@ impl State {
         crate::profile::phase_finish("dispatch_scene", sample);
         if taken {
             self.last_invalidation.borrow_mut().take();
+            let ring = self.marquee_ring_rect();
+            MARQUEE_PAINTED.with(|slot| slot.set(ring));
         }
         taken
     }
@@ -835,6 +872,9 @@ pub(crate) struct FastPathFacts {
     pub sampled: bool,
     /// The cached scene has a client element range recorded for this window.
     pub element_range_known: bool,
+    /// Every fullscreen window fills exactly its owning output (mode Fullscreen AND rect == output
+    /// rect). A fullscreen window that is not exact, or has no owner, keeps the full build.
+    pub fullscreen_exact: bool,
 }
 
 /// True when the commit can reuse the cached scene. Any false precondition falls back to the
@@ -851,6 +891,7 @@ pub(crate) fn can_fast_path(facts: FastPathFacts) -> bool {
         && !facts.other_scene_owed
         && !facts.overlay_active
         && !facts.sampled
+        && facts.fullscreen_exact
 }
 
 /// Whether an output rect `(x, y, w, h)` overlaps any of the window bounds to wake. Bounds with
@@ -878,6 +919,163 @@ pub(crate) fn overflow_wake_bounds(rect: (i32, i32, i32, i32)) -> (i32, i32, i32
     }
     let m = CLIENT_OVERFLOW_MARGIN;
     (x - m, y - m, w + 2 * m, h + 2 * m)
+}
+
+/// Env gate for scoped pixel and decoration paints. Opt-in: only `FLAMEWM_SCOPED_PIXEL_PAINT=1` enables it.
+pub(crate) fn scoped_pixel_paint_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Process-wide read of [`scoped_pixel_paint_from_env`], cached on first use.
+pub(crate) fn scoped_pixel_paint_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        scoped_pixel_paint_from_env(std::env::var("FLAMEWM_SCOPED_PIXEL_PAINT").ok().as_deref())
+    })
+}
+
+/// Physical scene rect a window's client pixels may touch: its rect scaled to physical px and grown by
+/// [`CLIENT_OVERFLOW_MARGIN`] on every side, so shadows and blur halos fall inside it.
+pub(crate) fn scoped_window_rect((x, y, w, h): (i32, i32, i32, i32), scale: f64) -> SceneRect {
+    let x0 = (f64::from(x) * scale).round() as i32;
+    let y0 = (f64::from(y) * scale).round() as i32;
+    let x1 = (f64::from(x + w) * scale).round() as i32;
+    let y1 = (f64::from(y + h) * scale).round() as i32;
+    let m = CLIENT_OVERFLOW_MARGIN;
+    (x0 - m, y0 - m, (x1 - x0) + 2 * m, (y1 - y0) + 2 * m)
+}
+
+/// Damage for one scene invalidation. Only `SurfaceLocalPixels` and `Decoration` of a window with area may
+/// scope, and only when `enabled`. Every other case answers `Full`, the always-safe answer.
+pub(crate) fn scoped_pixel_damage(
+    enabled: bool,
+    kind: InvalidationKind,
+    window: Option<(i32, i32, i32, i32)>,
+    scale: f64,
+) -> SceneDamage {
+    if !enabled || !matches!(kind, InvalidationKind::SurfaceLocalPixels | InvalidationKind::Decoration) {
+        return SceneDamage::Full;
+    }
+    match window {
+        Some((x, y, w, h)) if w > 0 && h > 0 => rect_damage(scoped_window_rect((x, y, w, h), scale)),
+        _ => SceneDamage::Full,
+    }
+}
+
+/// The paint a scene invalidation gets. A scoped `Rect` is only safe when the change does not
+/// refresh the mirror: `Decoration` refreshes it, and its mirror-derived geometry is not proven to
+/// stay inside the window rect plus halo, so a mirror refresh always takes the full redraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScenePaint {
+    Rect(SceneRect),
+    FullRedraw,
+    Full,
+}
+
+/// Picks the scene paint for one invalidation from its mirror flag and damage.
+pub(crate) const fn scene_paint_plan(refreshes_mirror: bool, damage: SceneDamage) -> ScenePaint {
+    match (refreshes_mirror, damage) {
+        (true, _) => ScenePaint::FullRedraw,
+        (false, SceneDamage::Rect(rect)) => ScenePaint::Rect(rect),
+        (false, SceneDamage::Full) => ScenePaint::Full,
+    }
+}
+
+#[cfg(test)]
+mod scene_paint_plan_tests {
+    use super::{SceneDamage, ScenePaint, scene_paint_plan};
+
+    const RECT: (i32, i32, i32, i32) = (1, 2, 3, 4);
+
+    #[test]
+    fn mirror_refresh_always_full_redraw_even_with_a_scoped_rect() {
+        assert_eq!(scene_paint_plan(true, SceneDamage::Rect(RECT)), ScenePaint::FullRedraw);
+        assert_eq!(scene_paint_plan(true, SceneDamage::Full), ScenePaint::FullRedraw);
+    }
+
+    #[test]
+    fn pixel_only_invalidation_keeps_scoped_rect_or_full_paint() {
+        assert_eq!(scene_paint_plan(false, SceneDamage::Rect(RECT)), ScenePaint::Rect(RECT));
+        assert_eq!(scene_paint_plan(false, SceneDamage::Full), ScenePaint::Full);
+    }
+}
+
+/// The marquee blocks the game fast path while visible, except when it is exempt: the scoped paint flag is on
+/// and its ring rect is the one already drawn, so the cached scene still carries it.
+pub(crate) const fn marquee_blocks_fast_path(visible: bool, ring_unchanged: bool, exempt_enabled: bool) -> bool {
+    visible && !(exempt_enabled && ring_unchanged)
+}
+
+#[cfg(test)]
+mod scoped_pixel_paint_tests {
+    use super::{
+        CLIENT_OVERFLOW_MARGIN, InvalidationKind, SceneDamage, marquee_blocks_fast_path,
+        scoped_pixel_damage, scoped_pixel_paint_from_env, scoped_window_rect,
+    };
+
+    const WINDOW: (i32, i32, i32, i32) = (100, 100, 200, 100);
+
+    #[test]
+    fn env_gate_is_on_only_for_an_explicit_one() {
+        assert!(!scoped_pixel_paint_from_env(None));
+        assert!(!scoped_pixel_paint_from_env(Some("0")));
+        assert!(!scoped_pixel_paint_from_env(Some("true")));
+        assert!(scoped_pixel_paint_from_env(Some("1")));
+    }
+
+    #[test]
+    fn decoration_invalidation_yields_a_rect_that_includes_the_shadow_halo() {
+        let rect = scoped_pixel_damage(true, InvalidationKind::Decoration, Some(WINDOW), 1.0);
+        let m = CLIENT_OVERFLOW_MARGIN;
+        assert_eq!(
+            rect,
+            SceneDamage::Rect((100 - m, 100 - m, 200 + 2 * m, 100 + 2 * m))
+        );
+        let SceneDamage::Rect((x, y, w, h)) = rect else {
+            unreachable!()
+        };
+        assert!(x <= 100 - m && y <= 100 - m, "halo reaches the top-left");
+        assert!(x + w >= 300 + m && y + h >= 200 + m, "halo reaches the bottom-right");
+    }
+
+    #[test]
+    fn scale_applies_before_the_margin() {
+        assert_eq!(
+            scoped_window_rect(WINDOW, 2.0),
+            (200 - CLIENT_OVERFLOW_MARGIN, 200 - CLIENT_OVERFLOW_MARGIN, 400 + 2 * CLIENT_OVERFLOW_MARGIN, 200 + 2 * CLIENT_OVERFLOW_MARGIN)
+        );
+    }
+
+    #[test]
+    fn flag_off_stays_full_for_every_kind() {
+        for kind in [InvalidationKind::SurfaceLocalPixels, InvalidationKind::Decoration] {
+            assert_eq!(scoped_pixel_damage(false, kind, Some(WINDOW), 1.0), SceneDamage::Full, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn geometry_output_and_structural_stay_full_even_with_the_flag_on() {
+        for kind in [InvalidationKind::Geometry, InvalidationKind::Output, InvalidationKind::StructuralScene] {
+            assert_eq!(scoped_pixel_damage(true, kind, Some(WINDOW), 1.0), SceneDamage::Full, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_empty_window_stays_full() {
+        assert_eq!(scoped_pixel_damage(true, InvalidationKind::SurfaceLocalPixels, None, 1.0), SceneDamage::Full);
+        assert_eq!(
+            scoped_pixel_damage(true, InvalidationKind::SurfaceLocalPixels, Some((0, 0, 0, 50)), 1.0),
+            SceneDamage::Full
+        );
+    }
+
+    #[test]
+    fn marquee_exempt_only_when_flag_on_and_ring_unchanged() {
+        assert!(!marquee_blocks_fast_path(true, true, true));
+        assert!(marquee_blocks_fast_path(true, false, true));
+        assert!(marquee_blocks_fast_path(true, true, false));
+        assert!(!marquee_blocks_fast_path(false, true, false));
+    }
 }
 
 /// Scrub interval: while the fast path runs, one full scene build is forced at least this often.
@@ -947,6 +1145,8 @@ thread_local! {
     static SCENE_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
     /// Damage of the paint that took the scene flag most recently. `None` when it took no scene flag.
     static PAINT_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
+    /// Marquee ring rect drawn by the last scene take. The fast path keeps the ring only while it matches.
+    static MARQUEE_PAINTED: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
 }
 
 fn note_scene_damage(damage: SceneDamage) {
@@ -1016,8 +1216,24 @@ impl State {
             && self.dump.is_none()
             && self.screencopy_pending.is_empty()
             && !self.snap_preview.is_visible()
-            && !self.desktop_marquee.is_visible()
+            && !marquee_blocks_fast_path(
+                self.desktop_marquee.is_visible(),
+                self.marquee_ring_unchanged(),
+                scoped_pixel_paint_enabled(),
+            )
             && !self.snap_preview.scrub_owed()
+    }
+
+    /// True when every fullscreen window fills exactly its owning output. The paint call site does not
+    /// name the window, so the check covers all fullscreen windows: any inexact one refuses the fast path.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn game_fullscreen_all_exact(&self) -> bool {
+        self.model.fullscreen_windows().all(|window| {
+            window
+                .fullscreen_owner
+                .as_deref()
+                .is_some_and(|owner| self.output_rect_on(owner) == window.rect)
+        })
     }
 
     /// True when a full scene build is owed to the fast path: never built, or one second since the last.
@@ -1054,6 +1270,7 @@ impl State {
             overlay_active: !self.game_fast_path_overlay_clear(),
             sampled,
             element_range_known: run_known,
+            fullscreen_exact: self.game_fullscreen_all_exact(),
         });
         if !eligible {
             return false;
@@ -1154,13 +1371,15 @@ mod game_fast_path_tests {
             overlay_active: false,
             sampled: false,
             element_range_known: true,
+            fullscreen_exact: true,
         }
     }
 
     #[test]
     fn fast_path_admits_only_pure_pixel_commits() {
         assert!(can_fast_path(ready()));
-        let cases: [fn(&mut FastPathFacts); 10] = [
+        let cases: [fn(&mut FastPathFacts); 11] = [
+            |f| f.fullscreen_exact = false,
             |f| f.enabled = false,
             |f| f.cached_scene = false,
             |f| f.pixels_only = false,
@@ -1270,6 +1489,16 @@ mod scene_damage_tests {
         assert!(!output_reached_by(hover, RIGHT));
         assert!(scene_damage_skips(Some(hover), RIGHT));
         assert!(!scene_damage_skips(Some(hover), LEFT));
+    }
+
+    #[test]
+    fn a_merged_two_output_damage_reaches_both_outputs() {
+        // Hover on the left and a pixel commit on the right merge into one bounding rect: neither output may skip.
+        let left = SceneDamage::Rect((100, 100, 200, 40));
+        let right = SceneDamage::Rect((2000, 100, 200, 40));
+        let merged = merge_scene_damage(Some(left), right);
+        assert!(!scene_damage_skips(Some(merged), LEFT));
+        assert!(!scene_damage_skips(Some(merged), RIGHT));
     }
 
     #[test]

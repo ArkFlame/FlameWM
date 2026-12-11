@@ -1323,7 +1323,7 @@ mod wake_invariant_tests {
 /// Whether one output must be drawn for the scene part of this paint. A scene paint that took the flag
 /// with a bounded [`SceneDamage::Rect`] owes nothing to an output the rect cannot reach; a clean flag,
 /// an unscoped (`Full`) change or an unknown record keeps every output owed, so no change is ever lost.
-#[allow(dead_code)] // Called by the tty per-output loop once docs/fusion/hunks/scene-damage.md lands.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) fn scene_owed_to_output(
     scene_dirty: bool,
     damage: Option<super::redraw::SceneDamage>,

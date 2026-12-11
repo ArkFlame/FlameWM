@@ -6,6 +6,10 @@
 //! session is locked the compositor paints those surfaces alone, so no other client content is
 //! reachable.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -181,6 +185,10 @@ impl SessionLockHandler for State {
         // The pre-lock pointer capture and hidden-cursor owner end with the session they belong to.
         // (Kept out of `enter_lock`: the capture state is private to `input::capture`.)
         self.clear_pointer_capture();
+        // Re-syncs the pointer onto the lock surface now: the session is locked, so no capture is
+        // computed, and the old owner's cursor image and lock hint are dropped. Runs from the lock
+        // protocol request, never inside smithay pointer dispatch.
+        self.capture_owner_transition();
         // A press held across the lock may lose its release to the lock; drop the implicit-grab mirror.
         State::clear_forwarded_buttons();
         // Copies queued before the lock must never be served once the screen is covered.
@@ -316,6 +324,206 @@ pub fn seed_cover(layout: &[String], primary: &str) -> LockCover {
     cover
 }
 
+/// Whether the compositor has a built-in lock launcher of its own. It does not: the lock UI is an
+/// external `ext-session-lock` client. Spawning is gated separately, in [`lock_launch_plan`]: a
+/// logind `Session.Lock` starts a client only when `FLAMEWM_LOCK_ON_LOGIND=1` is set AND a client
+/// resolves (`FLAMEWM_LOCK_CLIENT`, else `flamewm-lock` beside the binary) AND it is launchable.
+/// This constant only feeds [`lock_client_available`], which is false while no lock surface lives.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const COMPOSITOR_LOCK_LAUNCHER: bool = false;
+
+/// Whether a lock client can paint the lock screen now: one already holds a live lock surface, or the
+/// compositor can start one. `ext-session-lock` being advertised is not enough, because a client has
+/// to be running to unlock the session again. Pure, so the rule is tested without a Wayland client.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lock_client_available(live_surface: bool) -> bool {
+    live_surface || COMPOSITOR_LOCK_LAUNCHER
+}
+
+/// Environment variable naming the lock client: a program, then optional arguments. Setting it
+/// alone enables nothing; see [`LockPolicy`].
+#[cfg_attr(not(test), allow(dead_code))] // Unwired until the drm/init.rs hook lands.
+pub const LOCK_CLIENT_ENV: &str = "FLAMEWM_LOCK_CLIENT";
+
+/// The lock client shipped beside the compositor binary (`crates/flamewm-lock`), the default when
+/// [`LOCK_CLIENT_ENV`] is unset.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_LOCK_CLIENT: &str = "flamewm-lock";
+
+/// Which requests may start a lock client. Everything is off by default, so nothing changes until
+/// the caller opts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct LockPolicy {
+    /// Start the client on `PrepareForSleep` (`FLAMEWM_LOCK_ON_SLEEP`).
+    pub lock_on_sleep: bool,
+    /// Start the client on logind `Session.Lock` (`loginctl lock-session`).
+    pub honour_logind_lock: bool,
+}
+
+/// What asked for the session to be locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum LockTrigger {
+    LogindLock,
+    Sleep,
+}
+
+/// A lock client to start, in the shape `std::process::Command` takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct LockCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Decides whether a lock request starts a lock client, and which one. Pure: the caller supplies the
+/// env value, the default client and a launchability probe.
+///
+/// Returns `None` unless the trigger is enabled by `policy` AND a client resolves AND that client is
+/// launchable. A lock is never started without a client, because nothing could unlock the session.
+/// A set `env_client` takes precedence and is not replaced by the default when it cannot launch.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lock_launch_plan(
+    trigger: LockTrigger,
+    policy: LockPolicy,
+    env_client: Option<&str>,
+    default_client: Option<&str>,
+    launchable: impl Fn(&str) -> bool,
+) -> Option<LockCommand> {
+    let enabled = match trigger {
+        LockTrigger::LogindLock => policy.honour_logind_lock,
+        LockTrigger::Sleep => policy.lock_on_sleep,
+    };
+    if !enabled {
+        return None;
+    }
+    let spec = match env_client.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => spec,
+        None => default_client.map(str::trim).filter(|s| !s.is_empty())?,
+    };
+    let mut words = spec.split_whitespace();
+    let program = words.next()?.to_owned();
+    if !launchable(&program) {
+        return None;
+    }
+    Some(LockCommand {
+        program,
+        args: words.map(str::to_owned).collect(),
+    })
+}
+
+/// Whether `program` names something this process can execute: an absolute or relative path to an
+/// executable file, or a bare name found on `PATH`.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn program_is_launchable(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |path: &std::path::Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return is_exec(std::path::Path::new(program));
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(program)))
+    })
+}
+
+/// The `flamewm-lock` binary beside the running compositor, if it exists. Pass the result as
+/// `default_client` to [`lock_launch_plan`].
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn default_lock_client() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(DEFAULT_LOCK_CLIENT);
+    if !candidate.is_file() {
+        return None;
+    }
+    candidate.to_str().map(str::to_owned)
+}
+
+/// Set by the reaper thread once the locker exits or never starts. Poll [`take_exited`] from the
+/// event loop; a relaunch is then gated by [`relaunch_allowed`]. The compositor never unlocks here.
+///
+/// [`take_exited`]: LockSpawnHandle::take_exited
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct LockSpawnHandle {
+    exited: Arc<AtomicBool>,
+}
+
+impl LockSpawnHandle {
+    /// Returns `true` once after the client has exited or failed to start, then clears the flag.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_exited(&self) -> bool {
+        self.exited.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Starts `command` on its own thread, so the event loop never waits on fork or exec. The child is
+/// reaped on that thread too, so an exited locker leaves no zombie behind. The returned handle
+/// reports the exit; see [`LockSpawnHandle`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn spawn_lock_client_tracked(command: LockCommand) -> LockSpawnHandle {
+    let exited = Arc::new(AtomicBool::new(false));
+    let reaper_flag = Arc::clone(&exited);
+    let program = command.program.clone();
+    let spawned = std::thread::Builder::new()
+        .name("flamewm-lock-spawn".to_owned())
+        .spawn(move || {
+            match std::process::Command::new(&command.program)
+                .args(&command.args)
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let _ = child.wait();
+                }
+                Err(error) => {
+                    eprintln!(
+                        "flamewm-wayland: lock client {} did not start: {error}",
+                        command.program
+                    );
+                }
+            }
+            reaper_flag.store(true, Ordering::Release);
+        });
+    if let Err(error) = spawned {
+        eprintln!("flamewm-wayland: lock client thread for {program} not started: {error}");
+        // No reaper exists, so report the client as gone at once.
+        exited.store(true, Ordering::Release);
+    }
+    LockSpawnHandle { exited }
+}
+
+/// Fire-and-forget form of [`spawn_lock_client_tracked`] for callers that do not relaunch.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn spawn_lock_client(command: LockCommand) {
+    let _ = spawn_lock_client_tracked(command);
+}
+
+/// Most lock-client launches allowed inside [`RELAUNCH_WINDOW`]. Bounds a crash loop.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RELAUNCH_LIMIT: usize = 3;
+
+/// The sliding window [`relaunch_allowed`] counts launches over.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RELAUNCH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Whether another lock-client launch may happen at `now`, given the instants of earlier launches.
+/// Only launches strictly inside the window count, so old ones age out. Pure, so it is testable.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn relaunch_allowed(history: &[Instant], now: Instant) -> bool {
+    let recent = history
+        .iter()
+        .filter(|at| now.saturating_duration_since(**at) < RELAUNCH_WINDOW)
+        .count();
+    recent < RELAUNCH_LIMIT
+}
+
 /// A locker died: drop its surface and leave an opaque placeholder on its output instead. The
 /// session stays locked, so that output must never fall back to the desktop. Pure over names.
 pub fn cover_dead_locker(cover: &mut LockCover, output: &str) {
@@ -382,6 +590,165 @@ mod tests {
         let size: Size<u32, Logical> = Size::from((1920u32, 1080u32));
         assert_eq!(size.w, 1920);
         assert_eq!(size.h, 1080);
+    }
+
+    #[test]
+    fn no_live_surface_and_no_launcher_means_no_lock_client() {
+        // The advertised global alone must not count as a client: nothing could unlock the session.
+        assert!(!lock_client_available(false));
+        assert!(lock_client_available(true));
+    }
+
+    fn any_launchable(_: &str) -> bool {
+        true
+    }
+
+    const ON: LockPolicy = LockPolicy {
+        lock_on_sleep: true,
+        honour_logind_lock: true,
+    };
+
+    #[test]
+    fn lock_launch_is_disabled_by_default_for_every_trigger() {
+        let off = LockPolicy::default();
+        for trigger in [LockTrigger::LogindLock, LockTrigger::Sleep] {
+            assert_eq!(
+                lock_launch_plan(trigger, off, None, Some("flamewm-lock"), any_launchable),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn sleep_needs_lock_on_sleep_and_logind_lock_needs_its_own_flag() {
+        let sleep_only = LockPolicy {
+            lock_on_sleep: true,
+            honour_logind_lock: false,
+        };
+        assert!(
+            lock_launch_plan(LockTrigger::Sleep, sleep_only, None, Some("x"), any_launchable)
+                .is_some()
+        );
+        assert_eq!(
+            lock_launch_plan(LockTrigger::LogindLock, sleep_only, None, Some("x"), any_launchable),
+            None
+        );
+        let lock_only = LockPolicy {
+            lock_on_sleep: false,
+            honour_logind_lock: true,
+        };
+        assert_eq!(
+            lock_launch_plan(LockTrigger::Sleep, lock_only, None, Some("x"), any_launchable),
+            None
+        );
+    }
+
+    #[test]
+    fn default_client_is_used_when_the_env_override_is_unset_or_blank() {
+        let plan = lock_launch_plan(
+            LockTrigger::LogindLock,
+            ON,
+            None,
+            Some("/opt/flamewm-lock"),
+            any_launchable,
+        );
+        assert_eq!(
+            plan,
+            Some(LockCommand {
+                program: "/opt/flamewm-lock".into(),
+                args: vec![],
+            })
+        );
+        let blank = lock_launch_plan(
+            LockTrigger::LogindLock,
+            ON,
+            Some("  "),
+            Some("flamewm-lock"),
+            any_launchable,
+        );
+        assert_eq!(blank.map(|c| c.program), Some("flamewm-lock".to_owned()));
+    }
+
+    #[test]
+    fn env_override_wins_and_keeps_its_arguments() {
+        let plan = lock_launch_plan(
+            LockTrigger::Sleep,
+            ON,
+            Some(" /usr/bin/locker --fast  --theme dark "),
+            Some("flamewm-lock"),
+            any_launchable,
+        );
+        assert_eq!(
+            plan,
+            Some(LockCommand {
+                program: "/usr/bin/locker".into(),
+                args: vec!["--fast".into(), "--theme".into(), "dark".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn no_client_or_an_unlaunchable_client_never_locks() {
+        assert_eq!(
+            lock_launch_plan(LockTrigger::LogindLock, ON, None, None, any_launchable),
+            None
+        );
+        assert_eq!(
+            lock_launch_plan(LockTrigger::LogindLock, ON, Some("   "), None, any_launchable),
+            None
+        );
+        // A set override that cannot run does not fall back to the default: the choice was explicit.
+        let missing = |p: &str| p != "/nope/locker";
+        assert_eq!(
+            lock_launch_plan(
+                LockTrigger::Sleep,
+                ON,
+                Some("/nope/locker"),
+                Some("flamewm-lock"),
+                missing
+            ),
+            None
+        );
+        assert_eq!(
+            lock_launch_plan(LockTrigger::Sleep, ON, None, Some("/nope/flamewm-lock"), missing),
+            None
+        );
+    }
+
+    #[test]
+    fn relaunch_allows_three_launches_in_a_minute_then_refuses() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(relaunch_allowed(&[], at(0)));
+        assert!(relaunch_allowed(&[at(0)], at(1)));
+        assert!(relaunch_allowed(&[at(0), at(1)], at(2)));
+        assert!(!relaunch_allowed(&[at(0), at(1), at(2)], at(3)));
+    }
+
+    #[test]
+    fn relaunch_window_slides_so_old_launches_stop_counting() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let history = [at(0), at(1), at(2)];
+        assert!(!relaunch_allowed(&history, at(59)));
+        // at(0) is exactly the window old, so it ages out and one slot reopens.
+        assert!(relaunch_allowed(&history, at(60)));
+    }
+
+    #[test]
+    fn take_exited_reports_the_exit_once() {
+        let handle = LockSpawnHandle {
+            exited: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(handle.take_exited());
+        assert!(!handle.take_exited());
+    }
+
+    #[test]
+    fn launchability_probe_rejects_a_missing_program() {
+        assert!(!program_is_launchable("/nonexistent/flamewm-lock-probe"));
+        assert!(!program_is_launchable("flamewm-lock-no-such-binary-9f2c"));
+        assert!(program_is_launchable("/bin/sh"));
     }
 
     #[test]

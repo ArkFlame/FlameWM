@@ -33,7 +33,20 @@ pub(crate) fn update_gauges(state: &DesktopState) {
 /// live signals correct them, instead of stalling the first frame behind the 10 s call timeout.
 const STARTUP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// One control connection shared by the startup reads. Opening it once instead of per query keeps
+/// the first frame from paying three connection setups; a failed connect degrades each read.
+pub(crate) fn startup_control_client() -> Result<ControlClient, String> {
+    control_client()
+}
+
+#[cfg(test)]
 pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
+    query_workspaces_on(&startup_control_client())
+}
+
+pub(crate) fn query_workspaces_on(
+    client: &Result<ControlClient, String>,
+) -> WorkspaceSnapshot {
     let fallback = WorkspaceSnapshot {
         revision: 0,
         count: 1,
@@ -42,7 +55,7 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
         occupancy: Vec::new(),
         names: Vec::new(),
     };
-    match control_client() {
+    match client {
         Ok(client) => {
             match client.call_with_timeout(&ControlRequest::GetWorkspaces, STARTUP_QUERY_TIMEOUT) {
                 Ok(ControlResponse::Workspaces(snapshot)) => snapshot,
@@ -55,8 +68,10 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
 
 /// Startup read of the shell's cached forecast. Live changes arrive as `WeatherFeedChanged`;
 /// an unreachable host leaves the widget in its "No data" state.
-pub(crate) fn query_weather_feed() -> flamewm_api::weather::WeatherFeedSnapshot {
-    match control_client() {
+pub(crate) fn query_weather_feed_on(
+    client: &Result<ControlClient, String>,
+) -> flamewm_api::weather::WeatherFeedSnapshot {
+    match client {
         Ok(client) => {
             match client.call_with_timeout(&ControlRequest::GetWeatherFeed, STARTUP_QUERY_TIMEOUT) {
                 Ok(ControlResponse::WeatherFeed(snapshot)) => snapshot,
@@ -77,9 +92,9 @@ pub(crate) fn query_weather_feed() -> flamewm_api::weather::WeatherFeedSnapshot 
     }
 }
 
-pub(crate) fn query_settings() -> SettingsSnapshot {
+pub(crate) fn query_settings_on(client: &Result<ControlClient, String>) -> SettingsSnapshot {
     let fallback = SettingsSnapshot::new(0);
-    match control_client() {
+    match client {
         Ok(client) => {
             match client.call_with_timeout(&ControlRequest::GetSettings, STARTUP_QUERY_TIMEOUT) {
                 Ok(ControlResponse::Settings(snapshot)) => snapshot,

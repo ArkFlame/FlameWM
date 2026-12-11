@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flamewm_api::display::{DisplaySnapshot, OutputSnapshot};
-use flamewm_api::motion::motion_scale;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_applications::launch_feedback::{Counters, Fragments, Sequences};
-use flamewm_shell::icon_loader::{IconLoader, IconTarget};
+use flamewm_shell::game_mode::{GameMode, GameModeEdge};
+use flamewm_shell::icon_loader::{IconLoader, IconTarget, GENERIC_APP_ICON};
 use flamewm_ui_x11::{
     decode_document, RuntimeImage, StartupX11Event, StartupX11Observer, SurfaceConfig,
     SurfaceHandle, SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiBackendError, UiDocumentAccess,
@@ -23,10 +23,8 @@ const POLL_MOVING: Duration = Duration::from_millis(50);
 /// Pointer query cadence once the pointer has been still for [`MOTION_WINDOW`].
 const POLL_STILL: Duration = Duration::from_millis(250);
 const MOTION_WINDOW: Duration = Duration::from_secs(1);
-/// Pending-dot frame period from `ui/shell/launch-feedback.html`.
-const INDICATOR_FRAME_MILLIS: u128 = 120;
-#[cfg(test)]
-const INDICATOR_FRAME: Duration = Duration::from_millis(120);
+/// The pending badge is static: no frame cycling, so the dot highlight stays on dot 0.
+const PINNED_DOT: usize = 0;
 const BASE_ICON: i32 = 16;
 const BASE_OFFSET: i32 = 13;
 /// The four pending-launch dots from `ui/shell/launch-feedback.html`, in 16px CSS units:
@@ -69,6 +67,8 @@ pub struct LaunchFeedback {
     /// instead of re-sampling every pixel of the dot silhouette.
     #[allow(clippy::type_complexity)]
     dot_mask: Option<(u32, Vec<(u32, u32, u32)>)>,
+    /// Game mode (focused fullscreen) fed by the shell. While active the badge stays unmapped.
+    game_mode: GameMode,
 }
 
 /// Pure cadence rule: fast while the pointer moved within [`MOTION_WINDOW`], slow once still.
@@ -81,17 +81,19 @@ fn poll_interval(since_motion: Duration) -> Duration {
     }
 }
 
-/// Single badge deadline: the earliest of the launch expiry, the pointer poll and the
-/// pending-dot frame. `None` means nothing is in flight, so the reactor parks with no
-/// badge wakeup at all. Overlapping launches never add a timer — each candidate is one
-/// instant and the smallest wins, so several pending launches share this one wakeup.
+/// Single badge deadline: the earliest of the launch expiry and the pointer poll. The badge
+/// is static, so there is no frame candidate. `None` means nothing is in flight, so the
+/// reactor parks with no badge wakeup at all. Overlapping launches never add a timer: the
+/// smallest candidate wins, so several pending launches share this one wakeup.
 #[must_use]
-fn next_tick(
-    expiry: Option<Instant>,
-    poll: Option<Instant>,
-    animation: Option<Instant>,
-) -> Option<Instant> {
-    expiry.into_iter().chain(poll).chain(animation).min()
+fn next_tick(expiry: Option<Instant>, poll: Option<Instant>) -> Option<Instant> {
+    expiry.into_iter().chain(poll).min()
+}
+
+/// The badge is shown only for a visible launch while no fullscreen app holds focus.
+#[must_use]
+fn badge_shown(launch_visible: bool, game_mode: GameMode) -> bool {
+    launch_visible && !game_mode.active()
 }
 
 /// Absolute pointer-poll deadline. Returning `last_poll + interval` instead of
@@ -99,17 +101,6 @@ fn next_tick(
 #[must_use]
 fn poll_deadline(last_poll: Option<Instant>, interval: Duration) -> Option<Instant> {
     last_poll.map(|at| at + interval)
-}
-
-/// Deadline of the next pending-dot frame; `None` when the dots are not animating.
-#[must_use]
-fn indicator_deadline(started: Instant, now: Instant, animations: bool) -> Option<Instant> {
-    animations.then(|| {
-        let elapsed = now.saturating_duration_since(started).as_millis();
-        let frames = elapsed / INDICATOR_FRAME_MILLIS + 1;
-        let millis = u64::try_from(frames * INDICATOR_FRAME_MILLIS).unwrap_or(u64::MAX);
-        started + Duration::from_millis(millis)
-    })
 }
 
 impl LaunchFeedback {
@@ -133,11 +124,20 @@ impl LaunchFeedback {
             placed: None,
             scale_applied: None,
             dot_mask: None,
+            game_mode: GameMode::default(),
         })
     }
 
     pub fn fd(&self) -> RawFd {
         self.observer.fd()
+    }
+
+    /// Feeds the shell's focused-fullscreen fact. An edge forces the next pointer query, so
+    /// leaving game mode re-shows a still-live launch at once instead of after the poll delay.
+    pub fn observe_focused_fullscreen(&mut self, focused_fullscreen: bool) {
+        if self.game_mode.observe(focused_fullscreen) != GameModeEdge::Unchanged {
+            self.last_poll = None;
+        }
     }
 
     pub fn pointer_position(&self) -> Option<(i32, i32)> {
@@ -216,9 +216,10 @@ impl LaunchFeedback {
         // One expiry for every launch still running (silent ones included). `None` when
         // the last launch ended, which disarms the badge timer completely.
         let expiry = self.sequences.next_deadline();
-        if self.sequences.visible().is_none() {
+        if !badge_shown(self.sequences.visible().is_some(), self.game_mode) {
+            // No visible launch, or a fullscreen app holds focus. A SILENT launch still
+            // needs its expiry deadline, without pointer polling.
             self.hide(runtime)?;
-            // A SILENT launch still needs its expiry deadline, without pointer polling.
             return Ok(expiry);
         }
         let since_motion = self
@@ -260,11 +261,7 @@ impl LaunchFeedback {
         }
         // Bounded active-only pointer query; XFixes cursor notifications do not report motion.
         if !should_poll && self.requested.is_some() && self.painted.is_some() {
-            return Ok(next_tick(
-                expiry,
-                poll_deadline(self.last_poll, interval),
-                None,
-            ));
+            return Ok(next_tick(expiry, poll_deadline(self.last_poll, interval)));
         }
         let Some((px, py)) = self.observer.pointer_position() else {
             self.hide(runtime)?;
@@ -283,12 +280,9 @@ impl LaunchFeedback {
         // Compare borrowed sequence fields before allocating a new request key.
         // Pointer updates must not clone app IDs/icons on every active poll.
         let visible = self.sequences.visible().map(|sequence| {
-            (
-                sequence.started,
-                updated_launch_key(&sequence.id, &sequence.icon, side, self.requested.as_ref()),
-            )
+            updated_launch_key(&sequence.id, &sequence.icon, side, self.requested.as_ref())
         });
-        let Some((started, replacement)) = visible else {
+        let Some(replacement) = visible else {
             self.hide(runtime)?;
             return Ok(expiry);
         };
@@ -392,41 +386,30 @@ impl LaunchFeedback {
         let surface = self.surface(runtime)?;
         // No global cursor replacement and no pointer-event interception.
         let (x, y) = badge_position(px, py, side as i32, scale, output);
-        let animate_indicator = settings.is_none_or(|s| {
-            s.values.get("animationsEnabled") != Some(&SettingValue::Boolean(false))
-                && motion_scale(s) != 0
-        });
-        if self.painted.is_none() {
-            let frame = if animate_indicator {
-                ((now.saturating_duration_since(started).as_millis() / INDICATOR_FRAME_MILLIS) % 4)
-                    as usize
-            } else {
-                0
-            };
-            if self.indicator_frame != Some(frame) {
-                runtime.with_document(surface, |doc| {
-                    for (index, id) in DOT_IDS.iter().enumerate() {
-                        let color = if index == frame {
-                            flamewm_ui_x11::UiColor {
-                                r: 101,
-                                g: 168,
-                                b: 255,
-                                a: 255,
-                            }
-                        } else {
-                            flamewm_ui_x11::UiColor {
-                                r: 70,
-                                g: 80,
-                                b: 90,
-                                a: 160,
-                            }
-                        };
-                        doc.background(id, color)?;
-                    }
-                    Ok(())
-                })?;
-                self.indicator_frame = Some(frame);
-            }
+        // Static pending badge: the dots are painted once per launch key, highlight on PINNED_DOT.
+        if self.painted.is_none() && self.indicator_frame != Some(PINNED_DOT) {
+            runtime.with_document(surface, |doc| {
+                for (index, id) in DOT_IDS.iter().enumerate() {
+                    let color = if index == PINNED_DOT {
+                        flamewm_ui_x11::UiColor {
+                            r: 101,
+                            g: 168,
+                            b: 255,
+                            a: 255,
+                        }
+                    } else {
+                        flamewm_ui_x11::UiColor {
+                            r: 70,
+                            g: 80,
+                            b: 90,
+                            a: 160,
+                        }
+                    };
+                    doc.background(id, color)?;
+                }
+                Ok(())
+            })?;
+            self.indicator_frame = Some(PINNED_DOT);
         }
         if self.scale_applied != Some(scale) {
             runtime.apply_output_scale(surface, scale as f32 / 100.0)?;
@@ -452,18 +435,9 @@ impl LaunchFeedback {
             runtime.redraw(surface)?;
         }
         // We always queried the pointer above, so the poll cadence restarts here.
-        // One wakeup covers everything still in flight: the launch expiry, the pointer
-        // poll (only while a visible launch needs it) and the next pending-dot frame.
-        let animation = self
-            .painted
-            .is_none()
-            .then(|| indicator_deadline(started, now, animate_indicator))
-            .flatten();
-        Ok(next_tick(
-            expiry,
-            poll_deadline(self.last_poll, interval),
-            animation,
-        ))
+        // One wakeup covers everything still in flight: the launch expiry and the pointer
+        // poll. The badge is static, so no frame timer is ever armed.
+        Ok(next_tick(expiry, poll_deadline(self.last_poll, interval)))
     }
 
     fn surface(&mut self, runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, UiBackendError> {
@@ -573,7 +547,7 @@ fn updated_launch_key(
     existing: Option<&(String, String, u32)>,
 ) -> Option<(String, String, u32)> {
     let icon = if icon.trim().is_empty() {
-        "application-x-executable"
+        GENERIC_APP_ICON
     } else {
         icon
     };
@@ -800,8 +774,19 @@ mod tests {
     fn idle_badge_arms_no_timer() {
         // No launch in flight: expiry, poll and animation are all absent, so the reactor
         // parks instead of waking for a badge that has nothing to show.
-        assert_eq!(next_tick(None, None, None), None);
+        assert_eq!(next_tick(None, None), None);
         assert_eq!(poll_deadline(None, POLL_MOVING), None);
+    }
+
+    #[test]
+    fn static_badge_has_no_frame_deadline() {
+        // The pending badge no longer cycles frames: only expiry and the pointer poll wake it.
+        let t0 = Instant::now();
+        let expiry = t0 + Duration::from_secs(15);
+        let poll = t0 + POLL_MOVING;
+        assert_eq!(next_tick(Some(expiry), None), Some(expiry));
+        assert_eq!(next_tick(Some(expiry), Some(poll)), Some(poll));
+        assert_eq!(next_tick(None, Some(poll)), Some(poll));
     }
 
     #[test]
@@ -809,17 +794,29 @@ mod tests {
         let t0 = Instant::now();
         let expiry = t0 + Duration::from_secs(15);
         let poll = t0 + Duration::from_millis(250);
-        let animation = t0 + Duration::from_millis(120);
+        let sooner = t0 + Duration::from_secs(3);
+        assert_eq!(next_tick(Some(expiry), Some(poll)), Some(poll));
+        assert_eq!(next_tick(Some(sooner), Some(poll)), Some(poll));
+        assert_eq!(next_tick(Some(sooner), None), Some(sooner));
+    }
+
+    #[test]
+    fn fullscreen_focus_hides_and_restores_the_badge() {
+        let mut game = GameMode::default();
+        assert!(badge_shown(true, game), "visible launch shows by default");
+        assert!(!badge_shown(false, game), "no launch, no badge");
+        game.observe(true);
+        assert!(!badge_shown(true, game), "focused fullscreen hides the badge");
+        game.observe(false);
+        assert!(badge_shown(true, game), "leaving fullscreen shows it again");
+    }
+
+    #[test]
+    fn generic_icon_is_used_for_unknown_or_blank_icons() {
+        let blank = updated_launch_key("launch-1", "  ", 16, None);
         assert_eq!(
-            next_tick(Some(expiry), Some(poll), Some(animation)),
-            Some(animation)
-        );
-        assert_eq!(next_tick(Some(expiry), Some(poll), None), Some(poll));
-        assert_eq!(next_tick(Some(expiry), None, None), Some(expiry));
-        assert_eq!(
-            next_tick(None, None, Some(animation)),
-            Some(animation),
-            "a pending frame still wakes even before the expiry is known"
+            blank.as_ref().map(|key| key.1.as_str()),
+            Some(GENERIC_APP_ICON)
         );
     }
 
@@ -830,20 +827,5 @@ mod tests {
         assert_eq!(due, Some(t0 + POLL_STILL));
         // Recomputing from the same last_poll keeps the original instant.
         assert_eq!(poll_deadline(Some(t0), POLL_STILL), due);
-    }
-
-    #[test]
-    fn indicator_frames_land_on_their_own_deadline() {
-        let t0 = Instant::now();
-        assert_eq!(indicator_deadline(t0, t0, true), Some(t0 + INDICATOR_FRAME));
-        assert_eq!(
-            indicator_deadline(t0, t0 + Duration::from_millis(119), true),
-            Some(t0 + INDICATOR_FRAME)
-        );
-        assert_eq!(
-            indicator_deadline(t0, t0 + Duration::from_millis(120), true),
-            Some(t0 + INDICATOR_FRAME * 2)
-        );
-        assert_eq!(indicator_deadline(t0, t0, false), None);
     }
 }

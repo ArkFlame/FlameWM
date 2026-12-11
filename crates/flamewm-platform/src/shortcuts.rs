@@ -17,6 +17,11 @@ use flamewm_api::shortcuts::{
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
+/// Wayland-only true fullscreen toggle on bare `Alt+Return`. It is deliberately NOT a registry
+/// binding: X11 passively grabs every registry chord and would swallow Alt+Enter from fullscreen
+/// games. The Wayland key filter matches the chord itself and forwards it to fullscreen X11 clients.
+pub const ACTION_WINDOW_TRUE_FULLSCREEN: &str = "WindowTrueFullscreen";
+
 /// The `flamewm-screenshot` arguments for a screenshot action. Both window managers spawn the
 /// same binary from this one mapping, so the shortcut means the same thing on X11 and Wayland.
 #[must_use]
@@ -1003,6 +1008,24 @@ mod tests {
         let effective = crate::services::shortcuts::effective_registry(&BTreeMap::new(), false)
             .expect("defaults are valid");
         assert_eq!(effective, registry);
+    }
+
+    #[test]
+    fn alt_return_true_fullscreen_is_not_a_registry_grab() {
+        // X11 grabs every registry chord passively, which would eat Alt+Enter from games.
+        let registry = ShortcutRegistry::default();
+        assert_eq!(registry.binding(ACTION_WINDOW_TRUE_FULLSCREEN), None);
+        assert!(
+            registry
+                .bindings()
+                .values()
+                .all(|binding| binding.0.as_deref() != Some("Alt+Return")),
+            "Alt+Return must stay out of the shared registry"
+        );
+        assert_eq!(
+            registry.binding(ACTION_WINDOW_FULLSCREEN),
+            Some(&KeyBinding::assigned("Super+Shift+F"))
+        );
     }
 
     #[test]

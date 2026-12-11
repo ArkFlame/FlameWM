@@ -9,7 +9,15 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::switcher_thumbs::{ThumbCache, ThumbKey, capture_to_thumb};
+use super::switcher_thumbs::{ThumbCache, ThumbKey, capture_to_thumb, thumb_size};
+
+/// A capture is accepted when it is the key's source size (full-size pixels) or the key's thumbnail
+/// size (the RENDER path scales on the server, see `switcher_thumb_x11.rs`). Anything else means the
+/// window resized after the key was taken, so the capture is stale.
+fn capture_fits_key(key: ThumbKey, width: u32, height: u32) -> bool {
+    (width, height) == (key.src_w, key.src_h)
+        || thumb_size(key.src_w, key.src_h) == Some((width, height))
+}
 
 /// How long a root lock-state read is trusted before it is fetched again.
 pub(crate) const LOCK_TTL_MS: u64 = 200;
@@ -202,7 +210,7 @@ impl ThumbProvider {
             let Some(cap) = source.capture(key.window) else {
                 continue;
             };
-            if (cap.width, cap.height) != (key.src_w, key.src_h) {
+            if !capture_fits_key(key, cap.width, cap.height) {
                 continue;
             }
             // TOCTOU: the lock may have been set while `capture` read the pixels.
@@ -497,6 +505,26 @@ mod tests {
         let (w, h, _) = p.request(resized).expect("new size cached");
         assert_eq!((*w, *h), (160, 100));
         assert!(p.request(key(1)).is_none(), "old size evicted");
+    }
+
+    #[test]
+    fn render_scaled_thumb_size_capture_is_stored() {
+        let big = ThumbKey {
+            window: 1,
+            src_w: 1280,
+            src_h: 800,
+        };
+        assert!(capture_fits_key(big, 1280, 800));
+        assert!(capture_fits_key(big, 160, 100));
+        assert!(!capture_fits_key(big, 640, 400));
+        assert!(!capture_fits_key(big, 161, 100));
+
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        s.sizes.insert(1, (160, 100)); // RENDER path: server already scaled to the thumb box
+        p.request(big);
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
     }
 
     #[test]

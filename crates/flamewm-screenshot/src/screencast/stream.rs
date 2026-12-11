@@ -23,6 +23,25 @@ pub const FRAME_SLOTS: usize = 2;
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 /// Live streams across all sessions. Equal to the session cap, so no stream exists without a slot.
 pub const MAX_STREAMS: usize = MAX_SESSIONS;
+/// Geometry a stream's queue is sized for until the producer negotiates a real mode (1080p RGBA8).
+/// Caveat: the 1080p budget is 16,588,800 bytes. A 4K RGBA8 frame (3840x2160, 33,177,600 bytes)
+/// exceeds it, so `FrameRing::push` refuses every 4K frame until `StreamTable::set_mode` is wired
+/// into PipeWire negotiation (V14-QUEUE U7).
+pub const UNNEGOTIATED_WIDTH: u32 = 1920;
+pub const UNNEGOTIATED_HEIGHT: u32 = 1080;
+
+/// Queue budget for one stream at `width` x `height` RGBA8: `FRAME_SLOTS` frames of that mode,
+/// never above `MAX_QUEUE_BYTES`. `None` for an empty or overflowing geometry.
+pub fn queue_budget(width: u32, height: u32) -> Option<usize> {
+    let frame = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if frame == 0 {
+        return None;
+    }
+    Some(frame.checked_mul(FRAME_SLOTS)?.min(MAX_QUEUE_BYTES))
+}
 
 const SHM_ONLY: &[FrameFormat] = &[FrameFormat::ShmRgba8];
 
@@ -74,8 +93,21 @@ pub struct FrameRing {
     queued_bytes: usize,
     max_frames: usize,
     max_bytes: usize,
+    /// Buffers of evicted frames, reused by the next push. Bounded by `max_frames`.
+    pool: Vec<Vec<u8>>,
     /// Frames dropped because the consumer did not keep up.
     pub dropped: u64,
+    /// Pushes that reused a pooled buffer instead of allocating.
+    reused: u64,
+}
+
+/// Counters for one ring, for diagnostics and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingStats {
+    pub frames: usize,
+    pub queued_bytes: usize,
+    pub dropped: u64,
+    pub reused: u64,
 }
 
 impl FrameRing {
@@ -85,13 +117,58 @@ impl FrameRing {
             queued_bytes: 0,
             max_frames: max_frames.max(1),
             max_bytes,
+            pool: Vec::new(),
             dropped: 0,
+            reused: 0,
         }
     }
 
-    /// The production bounds: `FRAME_SLOTS` frames and `MAX_QUEUE_BYTES`.
+    /// The ring for a negotiated mode: `FRAME_SLOTS` frames within `queue_budget`. `None` when the
+    /// geometry is unusable.
+    pub fn for_mode(width: u32, height: u32) -> Option<Self> {
+        queue_budget(width, height).map(|budget| Self::new(FRAME_SLOTS, budget))
+    }
+
+    /// The bounds before a mode is negotiated: `FRAME_SLOTS` frames of the 1080p default mode.
     pub fn with_defaults() -> Self {
-        Self::new(FRAME_SLOTS, MAX_QUEUE_BYTES)
+        let budget = queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap_or(MAX_QUEUE_BYTES);
+        Self::new(FRAME_SLOTS, budget)
+    }
+
+    /// Resizes the byte budget once the mode is known. Shrinking evicts the oldest frames.
+    pub fn set_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.queued_bytes > self.max_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn stats(&self) -> RingStats {
+        RingStats {
+            frames: self.frames.len(),
+            queued_bytes: self.queued_bytes,
+            dropped: self.dropped,
+            reused: self.reused,
+        }
+    }
+
+    /// Drops the oldest frame into the pool. False when the ring was empty.
+    fn evict_oldest(&mut self) -> bool {
+        let Some(old) = self.frames.pop_front() else {
+            return false;
+        };
+        self.queued_bytes -= old.bytes.len();
+        self.dropped += 1;
+        if self.pool.len() < self.max_frames {
+            self.pool.push(old.bytes);
+        }
+        true
     }
 
     /// Copies one tightly described RGBA8 frame in. The copy covers exactly `stride * height`
@@ -119,17 +196,24 @@ impl FrameRing {
         while !self.frames.is_empty()
             && (self.frames.len() >= self.max_frames || self.queued_bytes + needed > self.max_bytes)
         {
-            if let Some(old) = self.frames.pop_front() {
-                self.queued_bytes -= old.bytes.len();
-                self.dropped += 1;
-            }
+            self.evict_oldest();
         }
+        // Evictions above refill the pool first, so a full ring reuses the buffer it just dropped.
+        let bytes = match self.pool.pop() {
+            Some(mut buf) => {
+                self.reused += 1;
+                buf.clear();
+                buf.extend_from_slice(data);
+                buf
+            }
+            None => data.to_vec(),
+        };
         self.queued_bytes += needed;
         self.frames.push_back(QueuedFrame {
             width,
             height,
             stride,
-            bytes: data.to_vec(),
+            bytes,
         });
         Ok(())
     }
@@ -184,6 +268,21 @@ impl StreamTable {
         Self {
             backend,
             streams: HashMap::new(),
+        }
+    }
+
+    /// Sizes one live stream's queue for its negotiated mode. False when no such stream exists or
+    /// the geometry is unusable; the stream then keeps its current budget.
+    pub fn set_mode(&mut self, handle: &str, width: u32, height: u32) -> bool {
+        let Some(budget) = queue_budget(width, height) else {
+            return false;
+        };
+        match self.streams.get_mut(handle) {
+            Some(ring) => {
+                ring.set_budget(budget);
+                true
+            }
+            None => false,
         }
     }
 
@@ -363,6 +462,58 @@ mod tests {
         };
         assert_eq!(ring.accept(frame), Err(SinkError::NoCommonFormat));
         assert_eq!(ring.format_offer(), SHM_ONLY);
+    }
+
+    #[test]
+    fn queue_budget_is_two_frames_of_the_negotiated_mode() {
+        // 1080p RGBA8 is 8_294_400 bytes per frame; two frames fit under the hard ceiling.
+        assert_eq!(queue_budget(1920, 1080), Some(2 * 1920 * 1080 * 4));
+        // 8K overflows the ceiling, so the hard bound applies.
+        assert_eq!(queue_budget(7680, 4320), Some(MAX_QUEUE_BYTES));
+        assert_eq!(queue_budget(0, 1080), None);
+        assert_eq!(queue_budget(u32::MAX, u32::MAX), None);
+        assert!(FrameRing::for_mode(0, 0).is_none());
+    }
+
+    #[test]
+    fn stream_queue_is_resized_to_its_mode() {
+        let (mut streams, _) = table();
+        streams.open(A, opts()).unwrap();
+        let default = streams.ring_mut(A).unwrap().max_bytes();
+        assert_eq!(default, queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap());
+        assert!(streams.set_mode(A, 640, 480));
+        assert_eq!(streams.ring_mut(A).unwrap().max_bytes(), 2 * 640 * 480 * 4);
+        assert!(!streams.set_mode(B, 640, 480), "no stream for B");
+        assert!(!streams.set_mode(A, 0, 480), "unusable geometry keeps the budget");
+        assert_eq!(streams.ring_mut(A).unwrap().max_bytes(), 2 * 640 * 480 * 4);
+    }
+
+    #[test]
+    fn shrinking_the_budget_evicts_the_oldest_frames() {
+        let mut ring = FrameRing::new(4, 100);
+        for fill in [1u8, 2, 3] {
+            ring.push(1, 1, 4, &[fill; 4]).unwrap();
+        }
+        ring.set_budget(8);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.stats().dropped, 1);
+        assert_eq!(ring.pop().unwrap().bytes, vec![2; 4]);
+    }
+
+    #[test]
+    fn full_ring_reuses_evicted_buffers_and_counts_drops() {
+        let mut ring = FrameRing::new(2, 1 << 20);
+        for fill in [1u8, 2, 3, 4] {
+            ring.push(1, 1, 4, &[fill; 4]).unwrap();
+        }
+        let stats = ring.stats();
+        assert_eq!(stats.frames, 2);
+        assert_eq!(stats.dropped, 2);
+        // The third and fourth pushes each took back an evicted buffer.
+        assert_eq!(stats.reused, 2);
+        assert_eq!(stats.queued_bytes, 8);
+        assert_eq!(ring.pop().unwrap().bytes, vec![3; 4]);
+        assert_eq!(ring.pop().unwrap().bytes, vec![4; 4]);
     }
 
     #[test]

@@ -161,6 +161,8 @@ pub(super) const DESKTOP_FALLBACK_RGB: [u8; 3] = [0x23, 0x26, 0x29];
 pub struct DesktopLayer {
     source: DesktopSource,
     canvas: Option<(CanvasLayout, Option<BlurredCanvas>)>,
+    /// Crop buffers reused by every repaint that samples the canvas.
+    scratch: CropScratch,
 }
 
 /// Root size, output layout and blur a [`DesktopLayer`] canvas was built for.
@@ -172,6 +174,7 @@ impl DesktopLayer {
         Self {
             source,
             canvas: None,
+            scratch: CropScratch::default(),
         }
     }
 
@@ -238,6 +241,56 @@ impl DesktopLayer {
         match self.canvas.as_ref().and_then(|(_, canvas)| canvas.as_ref()) {
             Some(canvas) => canvas.crop((x, y), (width, height)),
             None => flat(DESKTOP_FALLBACK_RGB),
+        }
+    }
+
+    /// [`Self::crop`] written into `out`, which keeps its allocation across repaints; the canvas
+    /// path also reuses this layer's crop scratch. The result is identical to [`Self::crop`].
+    pub fn crop_into(
+        &mut self,
+        root: (u32, u32),
+        outputs: &[(i32, i32, u32, u32)],
+        rect: (i32, i32, u32, u32),
+        opacity_percent: u8,
+        blur_percent: u8,
+        out: &mut Vec<u32>,
+    ) {
+        let (x, y, width, height) = rect;
+        let radius = blur_radius_px(opacity_percent, blur_percent);
+        let canvas_path = !matches!(self.source, DesktopSource::Solid(_))
+            && radius >= 2.0 * BLUR_DOWNSCALE as f32;
+        if !canvas_path {
+            *out = self.crop(root, outputs, rect, opacity_percent, blur_percent);
+            return;
+        }
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|((size, layout, blur), _)| {
+                (*size, layout.as_slice(), *blur) != (root, outputs, blur_percent)
+            })
+        {
+            let DesktopSource::Image { path, fit } = &self.source else {
+                return;
+            };
+            let canvas = desktop_canvas(path, *fit, outputs, root, blur_percent)
+                .map_err(|error| eprintln!("flamewm-render-x11: desktop layer: {error}"))
+                .ok();
+            self.canvas = Some(((root, outputs.to_vec(), blur_percent), canvas));
+        }
+        match self.canvas.as_ref().and_then(|(_, canvas)| canvas.as_ref()) {
+            Some(canvas) => {
+                canvas.crop_into_with((x, y), (width, height), out, &mut self.scratch);
+            }
+            None => {
+                *out = vec![
+                    0xff00_0000
+                        | u32::from(DESKTOP_FALLBACK_RGB[0]) << 16
+                        | u32::from(DESKTOP_FALLBACK_RGB[1]) << 8
+                        | u32::from(DESKTOP_FALLBACK_RGB[2]);
+                    width as usize * height as usize
+                ];
+            }
         }
     }
 }

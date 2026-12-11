@@ -9,8 +9,12 @@
 //! Rules, in order:
 //! 1. Primary render card: the `FLAMEWM_RENDER_DEVICE` override if it is capable, then the card
 //!    that drives the game output, then the capable card with the most connected outputs
-//!    (discrete before integrated, then lowest `dev_id`). A card is capable when it is not a
-//!    software rasterizer and reports Vulkan or GLES that this build compiled in.
+//!    (discrete before integrated, then lowest `dev_id`). When that pick is integrated and a
+//!    capable discrete card exists, the discrete card renders instead (`DiscreteOverIntegrated`)
+//!    only when `FLAMEWM_GPU_PREFER_DISCRETE=1` is set (opt-in, default off, read once by
+//!    `prefer_discrete_enabled`). With the flag off the pick above stands and the iGPU renders, so
+//!    hybrid laptops keep the previous in-place plan. A card is capable when it is not a software rasterizer and reports Vulkan or GLES that this
+//!    build compiled in.
 //! 2. Render API for that card: `FLAMEWM_RENDER_API` forces one API when it is usable there,
 //!    otherwise `AUTO_ORDER` (Vulkan, then GLES) applies. CPU is the last rung: it is used only
 //!    when no capable card exists, or when forced, and then it renders on the output card.
@@ -21,6 +25,53 @@
 //!    copy and re-plans. The ladder is same card with the next API, then the next card, then CPU.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+/// Prints one `flamewm-wayland:` diagnostic the first time its exact text appears. Plan and route
+/// paths run at startup and on recovery only, but the set keeps any repeat silent.
+pub(crate) fn log_once(line: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = seen.lock() {
+        if set.insert(line.to_owned()) {
+            eprintln!("flamewm-wayland: {line}");
+        }
+    }
+}
+
+/// Log text for a route that fell back to a CPU upload because a DMA-BUF flag was false.
+#[must_use]
+pub(crate) fn copy_fallback_line(render: u64, dest: u64, exports: bool, imports: bool) -> String {
+    format!(
+        "gpu route cpu_upload render={render:#x} dest={dest:#x} render_exports_dmabuf={exports} dest_imports_dmabuf={imports}"
+    )
+}
+
+/// Log text for a route downgraded from DMA-BUF after its runtime copy failed.
+#[must_use]
+pub(crate) fn dmabuf_downgrade_line(render: u64, card: u64, connector: u64) -> String {
+    format!(
+        "gpu route downgrade dmabuf->cpu_upload connector={connector:#x} render={render:#x} card={card:#x} reason=dmabuf copy failed"
+    )
+}
+
+/// Logged once a plan first routes an output through a copy. The frame size is not known here, so
+/// the cost is the per-frame formula, not a number.
+const COPY_COST_LINE: &str = "cross-gpu copy chosen: cost estimate is w*h*4 bytes per frame per copied output (frame size unknown at plan time)";
+
+/// Reference frame for the CPU-upload cost estimate: 4K, the largest common scanout.
+const CPU_UPLOAD_REFERENCE: (u64, u64) = (3840, 2160);
+
+/// Log text for one CPU-upload route: the per-frame byte cost `w*h*4` at a reference size, because
+/// the real frame size is not known at plan time. 4K is 33,177,600 bytes per frame.
+#[must_use]
+pub(crate) fn cpu_upload_cost_line(render: u64, dest: u64, width: u64, height: u64) -> String {
+    let bytes = width * height * 4;
+    format!(
+        "gpu route cpu_upload render={render:#x} dest={dest:#x} est_bytes_per_frame=w*h*4 at {width}x{height} = {bytes}"
+    )
+}
 
 /// A render API the frame can be produced with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -154,6 +205,15 @@ pub(crate) struct SelectionInput<'a> {
     pub(crate) compiled: ApiSet,
     /// Whether the CPU raster rung may be used at all.
     pub(crate) allow_cpu: bool,
+    /// Opt-in (`FLAMEWM_GPU_PREFER_DISCRETE=1`): an integrated pick yields to a capable discrete card.
+    /// Off keeps the plain pick, so an integrated card is never swapped for a discrete one on its own.
+    pub(crate) prefer_discrete: bool,
+}
+
+/// Reads `FLAMEWM_GPU_PREFER_DISCRETE` once. Only `1` enables it; unset or any other value is off.
+pub(crate) fn prefer_discrete_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_GPU_PREFER_DISCRETE").is_ok_and(|v| v == "1"))
 }
 
 /// Why the primary card was chosen.
@@ -164,6 +224,8 @@ pub(crate) enum PlanReason {
     MostOutputs,
     /// No output on the card, but it is the only capable one.
     Dedicated,
+    /// The usual pick was integrated and a capable discrete card exists: render on the discrete card.
+    DiscreteOverIntegrated,
     CpuFallback,
     /// No capable card and no permitted CPU rung: the output card keeps the legacy GLES attempt so
     /// the existing renderer error path decides. See `output_only`.
@@ -220,12 +282,14 @@ impl RenderPlan {
 
     /// Turns one DMA-BUF route into a CPU upload after its copy failed. Returns whether it changed.
     pub(crate) fn downgrade_route(&mut self, connector: u64) -> bool {
+        let render = self.render;
         match self
             .routes
             .iter_mut()
             .find(|route| route.connector == connector)
         {
             Some(route) if route.copy == CopyPath::DmaBuf => {
+                log_once(&dmabuf_downgrade_line(render, route.card, connector));
                 route.copy = CopyPath::CpuUpload;
                 true
             }
@@ -249,9 +313,11 @@ pub(crate) enum Failure {
     Api { card: u64, api: RenderApi },
     /// The whole card is gone or unusable.
     Card(u64),
-    /// The DMA-BUF copy to one output's card failed. Not constructed until the multi-GPU copy path
-    /// reports it (see `gpu-select-wiring.md`).
-    #[allow(dead_code)]
+    /// The DMA-BUF copy to one output's card failed. The fallible cross-GPU import is
+    /// `dmabuf::settle_pending_with_pool` (called from `drm/mod.rs`, its `_cross_failures` count).
+    /// The per-connector construction is decided by `gpu_failure::copy_failure_action`, called from
+    /// `Drm::note_cross_copy_failures` (multi-gpu builds). `recover` downgrades that route to a CPU upload.
+    #[allow(dead_code)] // constructed only in multi-gpu builds (drm/mod.rs note_cross_copy_failures)
     DmaBufCopy { connector: u64 },
 }
 
@@ -388,17 +454,32 @@ fn pick_primary(
     {
         return Some((card, PlanReason::GameOutput, usable));
     }
-    candidates
+    let (gpu, usable) = candidates
         .iter()
         .min_by_key(|(gpu, _)| (Reverse(gpu.scanout_outputs), gpu.integrated, gpu.dev_id))
-        .map(|(gpu, usable)| {
-            let reason = if gpu.scanout_outputs > 0 {
-                PlanReason::MostOutputs
-            } else {
-                PlanReason::Dedicated
-            };
-            (gpu.dev_id, reason, *usable)
-        })
+        .map(|(gpu, usable)| (*gpu, *usable))?;
+    // Opt-in only. An integrated card yields to a capable discrete card: the discrete card renders and
+    // the frame is copied to the integrated output. Flag off, the pick above stands. Game-on-iGPU
+    // returned above, so it is unchanged either way.
+    if input.prefer_discrete
+        && gpu.integrated
+        && let Some((discrete, discrete_usable)) = candidates
+            .iter()
+            .filter(|(other, _)| !other.integrated)
+            .min_by_key(|(other, _)| (Reverse(other.scanout_outputs), other.dev_id))
+    {
+        return Some((
+            discrete.dev_id,
+            PlanReason::DiscreteOverIntegrated,
+            *discrete_usable,
+        ));
+    }
+    let reason = if gpu.scanout_outputs > 0 {
+        PlanReason::MostOutputs
+    } else {
+        PlanReason::Dedicated
+    };
+    Some((gpu.dev_id, reason, usable))
 }
 
 fn usable_of(candidates: &[(GpuFacts, ApiSet)], dev: u64) -> Option<ApiSet> {
@@ -451,15 +532,29 @@ fn finish(
     reason: PlanReason,
     note: ApiNote,
 ) -> RenderPlan {
-    let routes = input
+    let routes: Vec<OutputRoute> = input
         .outputs
         .iter()
-        .map(|out| OutputRoute {
-            connector: out.connector,
-            card: out.card,
-            copy: copy_path(input, render, api, out.card),
+        .map(|out| {
+            let copy = copy_path(input, render, api, out.card);
+            if copy == CopyPath::CpuUpload && api != RenderApi::Cpu && out.card != render {
+                let (exports, imports) = dmabuf_flags(input, render, out.card);
+                log_once(&copy_fallback_line(render, out.card, exports, imports));
+            }
+            if copy == CopyPath::CpuUpload {
+                let (width, height) = CPU_UPLOAD_REFERENCE;
+                log_once(&cpu_upload_cost_line(render, out.card, width, height));
+            }
+            OutputRoute {
+                connector: out.connector,
+                card: out.card,
+                copy,
+            }
         })
         .collect();
+    if routes.iter().any(|route| route.copy != CopyPath::InPlace) {
+        log_once(COPY_COST_LINE);
+    }
     RenderPlan {
         render,
         api,
@@ -476,6 +571,16 @@ fn copy_path(input: &SelectionInput<'_>, render: u64, api: RenderApi, dest: u64)
     if api == RenderApi::Cpu {
         return CopyPath::CpuUpload;
     }
+    let (exports, imports) = dmabuf_flags(input, render, dest);
+    if exports && imports {
+        CopyPath::DmaBuf
+    } else {
+        CopyPath::CpuUpload
+    }
+}
+
+/// `(render card can export DMA-BUF, destination card can import DMA-BUF)`.
+fn dmabuf_flags(input: &SelectionInput<'_>, render: u64, dest: u64) -> (bool, bool) {
     let exports = input
         .gpus
         .iter()
@@ -484,10 +589,27 @@ fn copy_path(input: &SelectionInput<'_>, render: u64, api: RenderApi, dest: u64)
         .gpus
         .iter()
         .any(|gpu| gpu.dev_id == dest && gpu.dmabuf_import);
-    if exports && imports {
-        CopyPath::DmaBuf
-    } else {
-        CopyPath::CpuUpload
+    (exports, imports)
+}
+
+#[cfg(test)]
+mod log_text_tests {
+    use super::*;
+
+    #[test]
+    fn copy_fallback_line_names_both_flags() {
+        let line = copy_fallback_line(0x100, 0x200, false, true);
+        assert_eq!(
+            line,
+            "gpu route cpu_upload render=0x100 dest=0x200 render_exports_dmabuf=false dest_imports_dmabuf=true"
+        );
+    }
+
+    #[test]
+    fn dmabuf_downgrade_line_names_connector_and_reason() {
+        let line = dmabuf_downgrade_line(0x100, 0x200, 7);
+        assert!(line.contains("connector=0x7"));
+        assert!(line.contains("reason=dmabuf copy failed"));
     }
 }
 
@@ -557,6 +679,7 @@ mod tests {
             api: ApiPreference::Auto,
             compiled: ApiSet::all(),
             allow_cpu: true,
+            prefer_discrete: false,
         }
     }
 
@@ -809,6 +932,10 @@ mod tests {
         ];
         let outs = [out(1, A), out(2, B)];
         assert_eq!(plan(&input(&gpus, &outs)).render, B);
+        // Discrete already wins the tie in the plain pick, so the flag must not change it.
+        let p_on = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(p_on.render, B);
+        assert_eq!(p_on.reason, PlanReason::MostOutputs);
     }
 
     #[test]
@@ -1303,6 +1430,99 @@ mod tests {
         assert_eq!(plan(&inp), plan(&inp));
     }
 
+    fn integrated_gpu(dev: u64, count: u32) -> GpuFacts {
+        GpuFacts {
+            integrated: true,
+            ..with_outputs(dev, count)
+        }
+    }
+
+    #[test]
+    fn cpu_upload_cost_line_is_w_times_h_times_four_at_4k() {
+        let line = cpu_upload_cost_line(0x100, 0x200, 3840, 2160);
+        assert_eq!(
+            line,
+            "gpu route cpu_upload render=0x100 dest=0x200 est_bytes_per_frame=w*h*4 at 3840x2160 = 33177600"
+        );
+    }
+
+    #[test]
+    fn game_on_igpu_stays_on_igpu_without_a_copy() {
+        let gpus = [integrated_gpu(A, 1), both(B)];
+        let outs = [game_out(1, A)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, A);
+        assert_eq!(p.reason, PlanReason::GameOutput);
+        assert_eq!(p.routes, vec![route(1, A, CopyPath::InPlace)]);
+    }
+
+    #[test]
+    fn game_on_dgpu_renders_on_dgpu_and_copies_the_igpu_panel() {
+        let gpus = [integrated_gpu(A, 1), both(B)];
+        let outs = [out(1, A), game_out(2, B)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, B);
+        assert_eq!(p.reason, PlanReason::GameOutput);
+        assert_eq!(
+            p.routes,
+            vec![route(1, A, CopyPath::DmaBuf), route(2, B, CopyPath::InPlace)]
+        );
+    }
+
+    fn with_prefer_discrete(inp: SelectionInput<'_>) -> SelectionInput<'_> {
+        SelectionInput {
+            prefer_discrete: true,
+            ..inp
+        }
+    }
+
+    /// Flag off (default): the iGPU keeps the panel and renders in place, as before the opt-in.
+    #[test]
+    fn hybrid_without_a_game_flag_off_keeps_the_igpu_pick() {
+        let gpus = [integrated_gpu(A, 1), both(B)];
+        let outs = [out(1, A)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, A);
+        assert_eq!(p.reason, PlanReason::MostOutputs);
+        assert_eq!(p.routes, vec![route(1, A, CopyPath::InPlace)]);
+    }
+
+    /// Flag on (`FLAMEWM_GPU_PREFER_DISCRETE=1`): the dGPU renders and the iGPU panel gets a copy.
+    #[test]
+    fn hybrid_without_a_game_flag_on_renders_on_the_dgpu() {
+        let gpus = [integrated_gpu(A, 1), both(B)];
+        let outs = [out(1, A)];
+        let p = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(p.render, B);
+        assert_eq!(p.reason, PlanReason::DiscreteOverIntegrated);
+        assert_eq!(p.routes, vec![route(1, A, CopyPath::DmaBuf)]);
+    }
+
+    #[test]
+    fn single_igpu_keeps_the_igpu_render() {
+        let gpus = [integrated_gpu(A, 1)];
+        let outs = [out(1, A)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, A);
+        assert_eq!(p.reason, PlanReason::MostOutputs);
+        assert_eq!(p.routes, vec![route(1, A, CopyPath::InPlace)]);
+        // No discrete card to yield to: the flag changes nothing.
+        let p_on = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(p_on, p);
+    }
+
+    /// Probe failure leaves `integrated` false everywhere: the old discrete-safe plan is unchanged.
+    #[test]
+    fn unprobed_hybrid_keeps_the_most_outputs_pick() {
+        let gpus = [with_outputs(A, 1), both(B)];
+        let outs = [out(1, A)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, A);
+        assert_eq!(p.reason, PlanReason::MostOutputs);
+        let p_on = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(p_on, p);
+    }
+
     #[test]
     fn exact_plan_for_a_realistic_hybrid_laptop() {
         // iGPU drives the panel, dGPU is discrete and idle, game is on the panel.
@@ -1350,5 +1570,69 @@ mod tests {
                 routes: vec![route(1, A, CopyPath::DmaBuf)],
             }
         );
+    }
+
+    // ---- desktop fixture (dGPU drives every output) ---------------------------
+
+    #[test]
+    fn desktop_dgpu_display_stays_in_place_flag_off() {
+        let gpus = [with_outputs(A, 2)];
+        let outs = [out(1, A), out(2, A)];
+        let p = plan(&input(&gpus, &outs));
+        assert_eq!(p.render, A);
+        assert!(!p.needs_copy());
+        assert_eq!(
+            p.routes,
+            vec![route(1, A, CopyPath::InPlace), route(2, A, CopyPath::InPlace)]
+        );
+    }
+
+    #[test]
+    fn desktop_dgpu_display_stays_in_place_flag_on() {
+        let gpus = [with_outputs(A, 2)];
+        let outs = [out(1, A), out(2, A)];
+        let p = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(p.render, A);
+        assert!(!p.needs_copy());
+    }
+
+    #[test]
+    fn desktop_dgpu_with_idle_igpu_ignores_flag() {
+        // The flag only moves a render off an integrated pick. A dGPU that drives the outputs wins
+        // the pick outright, so turning the flag on must not add a copy on the desktop.
+        let gpus = [with_outputs(A, 2), integrated_gpu(B, 0)];
+        let outs = [out(1, A), out(2, A)];
+        let off = plan(&input(&gpus, &outs));
+        let on = plan(&with_prefer_discrete(input(&gpus, &outs)));
+        assert_eq!(off.render, A);
+        assert_eq!(on, off);
+        assert!(!on.needs_copy());
+    }
+
+    // ---- downgrade bounds -----------------------------------------------------
+
+    #[test]
+    fn downgrade_route_is_monotonic_and_bounded() {
+        let gpus = [with_outputs(A, 2), with_outputs(B, 1)];
+        let outs = [out(1, A), out(2, A), out(3, B)];
+        let mut p = plan(&input(&gpus, &outs));
+        let dmabuf_before = p.routes.iter().filter(|r| r.copy == CopyPath::DmaBuf).count();
+        assert_eq!(dmabuf_before, 1);
+        let mut changes = 0;
+        for _ in 0..5 {
+            for connector in [1, 2, 3, 99] {
+                if p.downgrade_route(connector) {
+                    changes += 1;
+                }
+            }
+        }
+        // Bounded: each DMA-BUF route changes at most once, however many failures repeat.
+        assert_eq!(changes, dmabuf_before);
+        // Monotonic: no route ever returns to DMA-BUF, and in-place routes are never copied.
+        assert!(p.routes.iter().all(|r| r.copy != CopyPath::DmaBuf));
+        assert_eq!(p.routes[0].copy, CopyPath::InPlace);
+        assert_eq!(p.routes[1].copy, CopyPath::InPlace);
+        assert_eq!(p.routes[2].copy, CopyPath::CpuUpload);
+        assert!(!p.downgrade_route(3));
     }
 }

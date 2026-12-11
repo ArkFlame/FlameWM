@@ -47,6 +47,8 @@ struct GestureIndex {
     buckets: HashMap<(i32, i32), Vec<u32>>,
     /// Band the selection last equalled, if no later change invalidated it.
     applied: Cell<Option<AppliedBand>>,
+    /// Reused candidate buffer for each step, so a motion does not allocate.
+    scratch: Cell<Vec<u32>>,
 }
 
 impl GestureIndex {
@@ -61,6 +63,7 @@ impl GestureIndex {
         Self {
             buckets,
             applied: Cell::new(None),
+            scratch: Cell::new(Vec::new()),
         }
     }
 
@@ -72,10 +75,10 @@ impl GestureIndex {
             .filter(|applied| applied.revision == selection.revision())
     }
 
-    /// Positions of items whose buckets `old` or `new` touches, each once, ascending. Every item
-    /// that intersects either rect is among them.
-    fn touched(&self, old: Rect, new: Rect) -> Vec<u32> {
-        let mut out = Vec::new();
+    /// Positions of items whose buckets `old` or `new` touches, each once, ascending, written into
+    /// `out` (cleared first). Every item that intersects either rect is among them.
+    fn touched(&self, old: Rect, new: Rect, out: &mut Vec<u32>) {
+        out.clear();
         for rect in [old, new] {
             for key in bucket_keys(rect) {
                 if let Some(list) = self.buckets.get(&key) {
@@ -85,7 +88,6 @@ impl GestureIndex {
         }
         out.sort_unstable();
         out.dedup();
-        out
     }
 }
 
@@ -207,15 +209,18 @@ fn diff_from_basis(
         return Ok(());
     };
     let index = Rc::clone(&first.gesture);
-    let touched = match basis {
-        Some(applied) => index.touched(applied.rect, rubber),
+    // The candidate buffer lives on the shared index: taken here, returned after the step.
+    let mut touched = index.scratch.take();
+    match basis {
+        Some(applied) => index.touched(applied.rect, rubber, &mut touched),
         None => {
             note_full_pass();
-            (0..items.len() as u32).collect()
+            touched.clear();
+            touched.extend(0..items.len() as u32);
         }
     };
     let mut outcome = Ok(());
-    for position in touched {
+    for &position in &touched {
         let item = &items[position as usize];
         let hit = item.rect.intersects(rubber);
         if hit == selection.selected().contains(&item.id) {
@@ -232,6 +237,7 @@ fn diff_from_basis(
             break;
         }
     }
+    index.scratch.set(touched);
     // A failed step leaves the selection half-applied, so it has no basis and the next step re-tests
     // everything.
     index.applied.set(outcome.is_ok().then(|| AppliedBand {
@@ -334,14 +340,57 @@ pub(super) fn sync_selection_visuals(
     let style_changed = previous
         .as_ref()
         .is_none_or(|projected| projected.accent != accent);
-    if !style_changed
-        && previous
-            .as_ref()
-            .is_some_and(|projected| projected.selected == *state.selection.selected())
-    {
-        state.selection_visuals = previous;
-        return Ok(());
+    match previous {
+        Some(mut projected) if !style_changed => {
+            // Only ids in the symmetric difference of snapshot and selection changed. Each is
+            // written and the snapshot is patched in place, so nothing is rescanned or re-cloned.
+            let changes = selection_changes(
+                &projected.selected,
+                state.selection.selected(),
+                |id| state.model.items().position(|item| item.id.as_str() == id),
+            );
+            for (position, id, selected) in changes {
+                if let Some(index) = position {
+                    let slot = projection::item_slot_id(index);
+                    sync_item_selection(document, slot, selected, accent)?;
+                }
+                if selected {
+                    projected.selected.insert(id);
+                } else {
+                    projected.selected.remove(&id);
+                }
+            }
+            state.selection_visuals = Some(projected);
+            Ok(())
+        }
+        previous => repaint_outlines(document, state, previous, accent),
     }
+}
+
+/// `(item position, id, now selected)` for every id in the symmetric difference of the snapshot and
+/// the selection. `position_of` is `None` for an id with no item; it is still returned so the snapshot
+/// stays equal to the selection, but it is never written.
+fn selection_changes(
+    previous: &BTreeSet<String>,
+    selected: &BTreeSet<String>,
+    position_of: impl Fn(&str) -> Option<usize>,
+) -> Vec<(Option<usize>, String, bool)> {
+    previous
+        .symmetric_difference(selected)
+        .map(|id| (position_of(id), id.clone(), selected.contains(id)))
+        .collect()
+}
+
+/// Full outline repaint, used when there is no snapshot or the accent changed.
+fn repaint_outlines(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+    previous: Option<SelectionVisuals>,
+    accent: UiColor,
+) -> Result<(), String> {
+    let style_changed = previous
+        .as_ref()
+        .is_none_or(|projected| projected.accent != accent);
     // First pass has no snapshot: clear the fill and rewrite every outline so the template's
     // initial state is not trusted.
     let first_pass = previous.is_none();
@@ -518,8 +567,27 @@ impl MarqueeWire {
 #[derive(Default)]
 pub(crate) struct MarqueeLink {
     client: Option<flamewm_control_dbus::ControlClient>,
-    /// `None` until read and again after a bus failure; `Some(false)` on backends without it.
+    /// `None` until a definitive reply, and again after a send failure. `Some(false)` is a definitive
+    /// "no" from the compositor. A failed or timed-out probe never sets it (see `ensure_capable`).
     capable: Option<bool>,
+    /// Earliest next probe: a backoff after a failed probe, or the recheck interval after `Some(false)`.
+    capable_retry_at: Option<std::time::Instant>,
+    /// Consecutive failed probes; drives the exponential backoff, reset by a definitive reply.
+    capable_failures: u32,
+    /// The one capability probe in flight, if any. Its worker thread sends exactly one answer and
+    /// exits. A dropped sender (worker died) reads as a failed probe. The worker owns only its sender.
+    probe_inflight: Option<std::sync::mpsc::Receiver<Option<bool>>>,
+    /// One-shot stderr guards, so the mode changes are reported once each.
+    fallback_logged: bool,
+    gained_logged: bool,
+    /// Band mode latched at gesture press (`Some(true)` = compositor band). A drag keeps it until
+    /// release, so a capability that arrives mid-drag never hands the band over half way. Latched only
+    /// from a definitive probe (see [`gesture_bus_mode`]); a mid-drag send failure keeps it.
+    gesture_bus: Option<bool>,
+    /// Refused bus sends so far. Counted, reported once on stderr.
+    send_failures: u32,
+    /// One-shot stderr guard for the first refused send.
+    send_failure_logged: bool,
     /// Coalescing state of the outgoing band.
     wire: MarqueeWire,
     /// Leading-edge gate for the tile and overlay apply of the same band (see [`RubberGate`]). Kept
@@ -530,48 +598,148 @@ pub(crate) struct MarqueeLink {
     /// dirty, so a hide or show that changes nothing would commit the window for no pixels; this flag
     /// skips those writes.
     node_visible: bool,
-    /// Earliest time to retry a bus connect that failed. Until then the document node is used, and
-    /// no connect is attempted per motion. A compositor that starts after the desktop is still found.
-    retry_at: Option<std::time::Instant>,
+    /// Test seam: scripted probe answers (`None` = failed probe), consumed in order.
+    #[cfg(test)]
+    scripted: std::collections::VecDeque<Option<bool>>,
+    /// Test seam: how many probes ran.
+    #[cfg(test)]
+    probes_run: u32,
     /// Test seam: every action that would have gone over the bus, in order.
     #[cfg(test)]
     log: Vec<MarqueeWireAction>,
+    /// Test seam: the next this many sends are refused.
+    #[cfg(test)]
+    refuse_sends: u32,
+    /// Test seam: when set, a started probe's answer waits in `held` until `release_held`.
+    #[cfg(test)]
+    hold_probes: bool,
+    #[cfg(test)]
+    held: Option<(std::sync::mpsc::Sender<Option<bool>>, Option<bool>)>,
 }
 
-/// Delay before a failed bus connect is attempted again.
-const CAPABILITY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Recheck interval after a definitive "not capable" reply.
+const CAPABILITY_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Probe backoff after `failures` consecutive failed probes: 1 s, 2 s, 4 s, 8 s, 16 s, then 30 s.
+fn capability_retry_delay(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << failures.min(5)).min(std::time::Duration::from_secs(30))
+}
+
+/// One capability probe, run on the worker thread. Opens its own session connection and asks for the
+/// capability list. `None` on connect failure, timeout or any reply other than the capability list.
+#[cfg(not(test))]
+fn probe_capability() -> Option<bool> {
+    let client = flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
+        .ok()?;
+    match client.call_with_timeout(
+        &flamewm_control_core::ControlRequest::GetCapabilities,
+        std::time::Duration::from_millis(250),
+    ) {
+        Ok(flamewm_control_core::ControlResponse::Capabilities(items)) => Some(
+            items
+                .iter()
+                .any(|item| item == flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY),
+        ),
+        _ => None,
+    }
+}
 
 impl MarqueeLink {
-    /// Reads the capability once per successful connection. A missing bus is retried after
-    /// [`CAPABILITY_RETRY`] instead of being cached as "not capable" for the whole session.
+    /// Reads the capability without blocking the UI thread. The probe runs on a worker thread; this
+    /// call only starts it, or picks up its answer on a later call. Only a definitive reply is cached:
+    /// `Some(true)` for the session, `Some(false)` rechecked every [`CAPABILITY_RECHECK`]. A failed or
+    /// timed-out probe leaves `capable` unset and retries on [`capability_retry_delay`], so a compositor
+    /// that starts late is found and the document node serves in the meantime. While a probe is in
+    /// flight `capable` stays `None` (undecided), so the node serves.
     pub(crate) fn ensure_capable(&mut self) {
-        if self.capable.is_some() {
+        self.ensure_capable_at(std::time::Instant::now());
+    }
+
+    fn ensure_capable_at(&mut self, now: std::time::Instant) {
+        if self.capable == Some(true) {
             return;
         }
-        let now = std::time::Instant::now();
-        if self.retry_at.is_some_and(|at| now < at) {
+        if let Some(rx) = self.probe_inflight.as_ref() {
+            let answer = match rx.try_recv() {
+                Ok(answer) => answer,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.probe_inflight = None;
+            self.apply_probe(answer, now);
+            self.report_mode();
             return;
         }
-        let Ok(client) =
-            flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
-        else {
-            self.retry_at = Some(now + CAPABILITY_RETRY);
+        if self.capable_retry_at.is_some_and(|at| now < at) {
             return;
-        };
-        let mut capable = false;
-        if let Ok(flamewm_control_core::ControlResponse::Capabilities(items)) = client
-            .call_with_timeout(
-                &flamewm_control_core::ControlRequest::GetCapabilities,
-                std::time::Duration::from_millis(250),
-            )
-        {
-            capable = items
-                .iter()
-                .any(|item| item == flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY);
         }
-        self.client = Some(client);
-        self.retry_at = None;
-        self.capable = Some(capable);
+        self.probe_inflight = Some(self.spawn_probe());
+    }
+
+    /// Records one probe answer: a definitive reply is cached, a failed probe backs off.
+    fn apply_probe(&mut self, answer: Option<bool>, now: std::time::Instant) {
+        match answer {
+            Some(capable) => {
+                self.capable = Some(capable);
+                self.capable_failures = 0;
+                self.capable_retry_at = (!capable).then_some(now + CAPABILITY_RECHECK);
+            }
+            None => {
+                self.capable_retry_at = Some(now + capability_retry_delay(self.capable_failures));
+                self.capable_failures = self.capable_failures.saturating_add(1);
+            }
+        }
+    }
+
+    /// One-shot stderr line per mode: the fallback when the band is not compositor-drawn, and the
+    /// compositor band once it is.
+    fn report_mode(&mut self) {
+        if self.draws_band() {
+            if !self.gained_logged {
+                self.gained_logged = true;
+                eprintln!("flamewm: marquee band drawn by the compositor (desktop.marquee-overlay)");
+            }
+        } else if !self.fallback_logged {
+            self.fallback_logged = true;
+            eprintln!("flamewm: marquee band on document node (compositor capability unconfirmed)");
+        }
+    }
+
+    /// Starts one probe on a short-lived worker thread and returns its single-answer channel. The
+    /// worker opens its own bus connection (the cached `client` stays with the UI-side send path), so
+    /// it borrows nothing from `self`.
+    #[cfg(not(test))]
+    fn spawn_probe(&mut self) -> std::sync::mpsc::Receiver<Option<bool>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("marquee-probe".into())
+            .spawn(move || {
+                let _ = tx.send(probe_capability());
+            });
+        // A failed spawn drops the sender unsent, which reads as a failed probe.
+        let _ = spawned;
+        rx
+    }
+
+    /// Test seam: the scripted answer is delivered at once, or held until `release_held`.
+    #[cfg(test)]
+    fn spawn_probe(&mut self) -> std::sync::mpsc::Receiver<Option<bool>> {
+        self.probes_run += 1;
+        let answer = self.scripted.pop_front().unwrap_or(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.hold_probes {
+            self.held = Some((tx, answer));
+        } else {
+            let _ = tx.send(answer);
+        }
+        rx
+    }
+
+    #[cfg(test)]
+    fn release_held(&mut self) {
+        if let Some((tx, answer)) = self.held.take() {
+            let _ = tx.send(answer);
+        }
     }
 
     /// Whether the compositor draws the band, so the document node must stay hidden.
@@ -624,7 +792,12 @@ impl MarqueeLink {
     #[cfg(test)]
     fn transmit(&mut self, action: MarqueeWireAction) -> bool {
         self.log.push(action);
-        true
+        let sent = self.refuse_sends == 0;
+        if !sent {
+            self.refuse_sends -= 1;
+            self.note_send_failure();
+        }
+        sent
     }
 
     #[cfg(not(test))]
@@ -656,9 +829,41 @@ impl MarqueeLink {
             .is_some_and(|client| client.send_no_reply(request).is_ok());
         if !sent {
             self.client = None;
-            self.capable = None;
+            self.note_send_failure();
         }
         sent
+    }
+
+    /// A refused send resets the connection and the probe, so the next overlay change reconnects and
+    /// re-begins the band. The drag's bus mode stays latched: a dead bus mid-drag shows nothing until
+    /// that change, and it never hands the drag to the node path half way. Counted; logged once.
+    fn note_send_failure(&mut self) {
+        self.capable = None;
+        self.capable_retry_at =
+            Some(std::time::Instant::now() + capability_retry_delay(self.capable_failures));
+        self.capable_failures = self.capable_failures.saturating_add(1);
+        self.send_failures = self.send_failures.saturating_add(1);
+        if !self.send_failure_logged {
+            self.send_failure_logged = true;
+            eprintln!("flamewm: marquee bus send refused; the band re-arms on the next overlay change");
+        }
+    }
+}
+
+/// Band mode for one overlay change. `capable` is the cached probe: `None` is undecided (a failed or
+/// pending probe, not an answer). An undecided change is served on the node and latches nothing, so
+/// only a definitive `Some` reply fixes the drag's mode. `None` (release) ends the drag and clears it.
+fn gesture_bus_mode(latched: &mut Option<bool>, capable: Option<bool>, overlay: Option<Rect>) -> bool {
+    match overlay {
+        Some(_) => match (*latched, capable) {
+            (Some(bus), _) => bus,
+            (None, None) => false,
+            (None, Some(bus)) => {
+                *latched = Some(bus);
+                bus
+            }
+        },
+        None => latched.take().unwrap_or(false),
     }
 }
 
@@ -680,14 +885,17 @@ pub(super) fn set_selection_overlay(
 
 /// The overlay's output for one change, with no equality check (the caller owns that). A compositor
 /// that draws the band gets zero document writes: the band goes over the bus, and only a node this
-/// link showed earlier (before the capability was known) is hidden. Otherwise the document node
-/// is shown and moved.
+/// link showed earlier is hidden. Otherwise the document node is shown and moved.
+///
+/// The mode is latched at gesture press (first `Some`) and kept until the release (`None`), so a
+/// drag never changes its output half way.
 fn paint_overlay(
     document: &mut impl UiDocumentAccess,
     marquee: &mut MarqueeLink,
     overlay: Option<Rect>,
 ) -> Result<(), String> {
-    if marquee.draws_band() {
+    let bus = gesture_bus_mode(&mut marquee.gesture_bus, marquee.capable, overlay);
+    if bus {
         if marquee.node_visible {
             document.visible("desktop-selection", false)?;
             marquee.node_visible = false;
@@ -904,6 +1112,77 @@ mod marquee_wire_tests {
         let refused = MarqueeWireAction::End;
         wire.record(refused, false, t0 + Duration::from_millis(3));
         assert!(wire.next_flush().is_none());
+    }
+
+    #[test]
+    fn undecided_probe_serves_the_change_on_the_node_and_latches_nothing() {
+        let mut latched = None;
+        let overlay = Some(rect(0));
+        assert!(!gesture_bus_mode(&mut latched, None, overlay));
+        assert_eq!(latched, None, "a failed or pending probe must not latch");
+        // The next change, after a definitive reply, latches the bus for the rest of the drag.
+        assert!(gesture_bus_mode(&mut latched, Some(true), Some(rect(1))));
+        assert_eq!(latched, Some(true));
+        assert!(gesture_bus_mode(&mut latched, None, Some(rect(2))));
+        assert!(gesture_bus_mode(&mut latched, None, None), "release returns the mode");
+        assert_eq!(latched, None, "release ends the drag");
+    }
+
+    #[test]
+    fn explicit_no_latches_the_node_for_the_whole_drag() {
+        let mut latched = None;
+        assert!(!gesture_bus_mode(&mut latched, Some(false), Some(rect(0))));
+        assert_eq!(latched, Some(false));
+        assert!(!gesture_bus_mode(&mut latched, Some(true), Some(rect(1))));
+        assert!(!gesture_bus_mode(&mut latched, None, None));
+    }
+
+    #[test]
+    fn refused_bus_send_keeps_the_drag_mode_and_rearms_on_the_next_change() {
+        let t0 = Instant::now();
+        let mut link = MarqueeLink {
+            gesture_bus: Some(true),
+            refuse_sends: 1,
+            ..MarqueeLink::default()
+        };
+        link.sync_at(Some(rect(0)), t0);
+        assert_eq!(link.send_failures, 1);
+        assert_eq!(link.gesture_bus, Some(true), "the drag keeps the bus mode");
+        link.sync_at(Some(rect(1)), t0 + Duration::from_millis(20));
+        assert!(
+            matches!(
+                link.log.as_slice(),
+                [MarqueeWireAction::Begin(_), MarqueeWireAction::Begin(_)]
+            ),
+            "the next overlay change begins the band again"
+        );
+        assert_eq!(link.send_failures, 1, "a clean send adds no failure");
+    }
+
+    #[test]
+    fn selection_changes_visit_only_the_symmetric_difference() {
+        let set = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<String>>()
+        };
+        let position = |id: &str| match id {
+            "a" => Some(0),
+            "b" => Some(1),
+            "c" => Some(2),
+            _ => None,
+        };
+        let previous = set(&["a", "c", "gone"]);
+        let selected = set(&["b", "c"]);
+        assert_eq!(
+            selection_changes(&previous, &selected, position),
+            vec![
+                (Some(0), "a".to_owned(), false),
+                (Some(1), "b".to_owned(), true),
+                (None, "gone".to_owned(), false),
+            ]
+        );
+        assert!(selection_changes(&selected, &selected, position).is_empty());
     }
 }
 
@@ -1211,20 +1490,112 @@ mod rubber_tests {
     }
 
     #[test]
-    fn capability_arriving_after_fallback_hides_the_node_once() {
+    fn capability_arriving_mid_drag_does_not_flip_the_band() {
         let mut document = CountingDoc::default();
         let mut link = link_with(false);
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("show");
-        assert!(link.node_visible);
+        assert_eq!(document.writes, 3);
         link.capable = Some(true);
-        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("handover");
-        assert_eq!(document.writes, 4, "exactly one hide on handover");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("move");
+        assert_eq!(document.writes, 5, "the drag keeps the node it began with");
+        assert!(link.log.is_empty(), "no bus traffic mid-drag");
+        paint_overlay(&mut document, &mut link, None).expect("release");
+        assert_eq!(document.writes, 6, "release hides the node once");
         assert!(!link.node_visible);
-        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("band");
-        assert_eq!(
-            document.writes, 4,
-            "no further document writes under the capability"
-        );
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("next");
+        assert_eq!(document.writes, 6, "the next gesture draws on the compositor");
+        assert!(matches!(link.log.first(), Some(MarqueeWireAction::Begin(_))));
+    }
+
+    #[test]
+    fn failed_probe_is_not_cached_as_not_capable() {
+        let t0 = std::time::Instant::now();
+        let mut link = MarqueeLink {
+            scripted: std::collections::VecDeque::from(vec![None, Some(true)]),
+            ..MarqueeLink::default()
+        };
+        link.ensure_capable_at(t0);
+        assert_eq!(link.probes_run, 1, "the first call starts the probe");
+        assert_eq!(link.capable, None, "in flight is undecided");
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(100));
+        assert_eq!(link.capable, None, "a failed probe is not 'not capable'");
+        assert!(!link.draws_band(), "the node serves while unknown");
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(link.probes_run, 1, "inside the backoff no probe is sent");
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(1050));
+        assert_eq!(link.probes_run, 1, "the 1 s backoff runs from the failure at 100 ms");
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(1200));
+        assert_eq!(link.probes_run, 2, "the backoff elapsed, so a new probe starts");
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(1300));
+        assert_eq!(link.capable, Some(true), "the late success is found");
+        assert!(link.draws_band());
+        link.ensure_capable_at(t0 + std::time::Duration::from_secs(60));
+        assert_eq!(link.probes_run, 2, "a definitive Ok(true) is cached");
+    }
+
+    #[test]
+    fn definitive_no_is_rechecked_only_after_the_recheck_interval() {
+        let t0 = std::time::Instant::now();
+        let mut link = MarqueeLink {
+            scripted: std::collections::VecDeque::from(vec![Some(false), Some(true)]),
+            ..MarqueeLink::default()
+        };
+        link.ensure_capable_at(t0);
+        link.ensure_capable_at(t0);
+        assert_eq!(link.capable, Some(false));
+        link.ensure_capable_at(t0 + std::time::Duration::from_secs(30));
+        assert_eq!(link.probes_run, 1, "Ok(false) is not re-asked every motion");
+        link.ensure_capable_at(t0 + CAPABILITY_RECHECK);
+        link.ensure_capable_at(t0 + CAPABILITY_RECHECK);
+        assert_eq!(link.capable, Some(true), "a later capability is still gained");
+    }
+
+    #[test]
+    fn probe_in_flight_is_started_once_and_answers_once() {
+        let t0 = std::time::Instant::now();
+        let mut link = MarqueeLink {
+            scripted: std::collections::VecDeque::from(vec![Some(true)]),
+            hold_probes: true,
+            ..MarqueeLink::default()
+        };
+        link.ensure_capable_at(t0);
+        link.ensure_capable_at(t0);
+        link.ensure_capable_at(t0 + std::time::Duration::from_secs(5));
+        assert_eq!(link.probes_run, 1, "one probe in flight, never a second");
+        assert_eq!(link.capable, None, "the node serves while the answer is pending");
+        link.release_held();
+        link.ensure_capable_at(t0 + std::time::Duration::from_secs(6));
+        assert_eq!(link.capable, Some(true), "the answer is picked up on a later call");
+        assert!(link.probe_inflight.is_none(), "the single answer is consumed");
+        link.ensure_capable_at(t0 + std::time::Duration::from_secs(7));
+        assert_eq!(link.probes_run, 1, "the cached answer starts nothing");
+    }
+
+    #[test]
+    fn dead_probe_worker_reads_as_a_failed_probe() {
+        let t0 = std::time::Instant::now();
+        let mut link = MarqueeLink {
+            scripted: std::collections::VecDeque::from(vec![Some(true)]),
+            hold_probes: true,
+            ..MarqueeLink::default()
+        };
+        link.ensure_capable_at(t0);
+        link.held = None; // the worker's sender is gone without an answer
+        link.ensure_capable_at(t0 + std::time::Duration::from_millis(10));
+        assert_eq!(link.capable, None, "a dead worker is not 'not capable'");
+        assert_eq!(link.capable_failures, 1, "it counts as a failed probe");
+        assert!(link.probe_inflight.is_none());
+        assert!(link.capable_retry_at.is_some_and(|at| at > t0 + std::time::Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn capability_retry_backs_off_to_a_thirty_second_cap() {
+        use std::time::Duration;
+        assert_eq!(capability_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(capability_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(capability_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(capability_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(capability_retry_delay(40), Duration::from_secs(30));
     }
 
     fn test_accent() -> UiColor {
@@ -1721,9 +2092,12 @@ mod rubber_tests {
             &mut selection,
             Rect::new(0, 0, 50, 50),
         );
-        let touched = items[0]
-            .gesture
-            .touched(Rect::new(0, 0, 50, 50), Rect::new(1, 0, 50, 50));
+        let mut touched = Vec::new();
+        items[0].gesture.touched(
+            Rect::new(0, 0, 50, 50),
+            Rect::new(1, 0, 50, 50),
+            &mut touched,
+        );
         assert!(
             touched.len() < 40,
             "a one-px step visited {} of 128 items",
@@ -1882,5 +2256,95 @@ mod rubber_tests {
                 }
             }
         }
+    }
+
+    /// Outline-only motion: membership never changes, so 100 motions write nothing to the document
+    /// (no tile, no fill, no node) and the selection stays exact. Unbuilt authored test.
+    #[test]
+    fn constant_membership_over_100_motions_writes_nothing() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        // Every rect below stays inside item-000 (0,0,16,16) and clears item-001 (x 20) and item-010 (y 20).
+        update(&mut document, &items, &mut selection, Rect::new(2, 2, 10, 10));
+        assert_eq!(selection.selected().len(), 1);
+        let before = document.writes;
+        for step in 0..100 {
+            let rect = Rect::new(2 + step % 3, 2 + step % 2, 10, 10 - step % 4);
+            update(&mut document, &items, &mut selection, rect);
+        }
+        assert_eq!(document.writes, before, "100 constant-membership motions write 0");
+        assert_eq!(document.fills, 0, "selection is outline-only: no fill writes");
+        assert_eq!(
+            selection.selected(),
+            &reference_hits(&items, Rect::new(2 + 99 % 3, 2 + 99 % 2, 10, 10 - 99 % 4))
+        );
+    }
+
+    /// Same-count swap: one id leaves and one enters. The symmetric difference is exactly those two
+    /// toggles, in both directions, with no other item touched. Unbuilt authored test.
+    #[test]
+    fn exact_symmetric_difference_includes_same_count_swap() {
+        let items = grid_items();
+        let mut selection = SelectionModel::default();
+        let first = Rect::new(0, 0, 16, 16); // item-000 only
+        let second = Rect::new(20, 0, 16, 16); // item-001 only
+        diff_rubber_hits(&items, &mut selection, first, |_, _| Ok(())).expect("first");
+        assert_eq!(selection.selected().len(), 1);
+        let mut toggled: Vec<(String, bool)> = Vec::new();
+        diff_rubber_hits(&items, &mut selection, second, |item, selected| {
+            toggled.push((item.id.clone(), selected));
+            Ok(())
+        })
+        .expect("swap");
+        toggled.sort();
+        assert_eq!(
+            toggled,
+            vec![
+                ("item-000".to_owned(), false),
+                ("item-001".to_owned(), true)
+            ],
+            "exactly the leaving and the entering id toggle"
+        );
+        assert_eq!(selection.selected(), &reference_hits(&items, second));
+        // Reverse swap: the same two ids toggle back, again with no extra work.
+        let mut back = 0usize;
+        diff_rubber_hits(&items, &mut selection, first, |_, _| {
+            back += 1;
+            Ok(())
+        })
+        .expect("reverse swap");
+        assert_eq!(back, 2);
+        assert_eq!(selection.selected(), &reference_hits(&items, first));
+    }
+
+    /// Reverse drag: sweeping out and back returns the exact start selection, and the return leg
+    /// toggles as many tiles as the outbound leg (each crossing is undone once). Unbuilt authored test.
+    #[test]
+    fn reverse_drag_returns_exact_start_selection() {
+        let items = grid_items();
+        let mut selection = SelectionModel::default();
+        let rect_at = |step: i32| Rect::new(step * 10, 0, 30, 60);
+        let start = rect_at(0);
+        let mut outbound = 0usize;
+        diff_rubber_hits(&items, &mut selection, start, |_, _| Ok(())).expect("start");
+        for step in 1..=20 {
+            diff_rubber_hits(&items, &mut selection, rect_at(step), |_, _| {
+                outbound += 1;
+                Ok(())
+            })
+            .expect("outbound");
+        }
+        let mut inbound = 0usize;
+        for step in (0..20).rev() {
+            diff_rubber_hits(&items, &mut selection, rect_at(step), |_, _| {
+                inbound += 1;
+                Ok(())
+            })
+            .expect("inbound");
+        }
+        assert_eq!(inbound, outbound, "return leg toggles the same tiles");
+        assert!(outbound > 0);
+        assert_eq!(selection.selected(), &reference_hits(&items, start));
     }
 }

@@ -10,6 +10,8 @@ pub(super) fn kept_fd_resume(
     d.resume_input();
     // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
     state.request_redraw();
+    // A held frame rendered before the session was taken is stale after the compositor reset below.
+    d.cancel_all_fence_watches();
     for out in &mut d.surfaces {
         out.frames.wake();
         out.retry_attempts = 0;
@@ -21,6 +23,11 @@ pub(super) fn kept_fd_resume(
         }
     }
     d.paused = false;
+    // quiesce() clears `retry_scheduled` without removing the timer: a pre-pause retry would fire
+    // after resume, clear the flag of a newer timer and spend budget. Remove it here.
+    if let Some(token) = d.retry_token.take() {
+        d.handle.remove(token);
+    }
     d.retry_scheduled = false;
     // The session was taken away, so any flip that was in flight is gone and the deadline it
     // consumed says nothing about this one: a resumed startup that never presents gets a fresh,
@@ -131,6 +138,9 @@ pub(super) fn rebuild(
     d.renderer = renderer;
     d.formats = formats;
     d.paused = false;
+    if let Some(token) = d.retry_token.take() {
+        d.handle.remove(token);
+    }
     d.retry_scheduled = false;
     d.resume_input();
     // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
@@ -147,6 +157,9 @@ pub(super) fn rebuild(
     })?;
     d.set_drm_event_token(token);
     scan_connectors(&mut d, state)?;
+    // Leave fullscreen only on outputs that did not come back in the rebuilt set.
+    let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
+    reset_fullscreen_on_gone_outputs(state, &live_names);
     // `refresh_feedback` above cleared the stale snapshot and bumped the epoch; now that the new
     // output rung and renderer formats are known, publish the Scanout preference once more.
     refresh_scanout_feedback(&d);

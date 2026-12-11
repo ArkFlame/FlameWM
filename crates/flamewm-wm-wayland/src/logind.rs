@@ -141,6 +141,29 @@ impl SleepEvent {
     }
 }
 
+/// A session lock request from logind: `Session.Lock` (`loginctl lock-session`) or `Session.Unlock`
+/// (`loginctl unlock-session`). Both signals carry no arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum SessionLockEvent {
+    /// Someone asked for the session to be locked.
+    Lock,
+    /// The session should be unlocked. Logind sends this after its own unlock request.
+    Unlock,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SessionLockEvent {
+    /// Maps the signal member name to the event. Anything else is not a lock signal.
+    pub(crate) fn from_member(member: &str) -> Option<Self> {
+        match member {
+            "Lock" => Some(Self::Lock),
+            "Unlock" => Some(Self::Unlock),
+            _ => None,
+        }
+    }
+}
+
 /// Signal sink shared between the bus callbacks and the [`LogindSession`]; only ever appended to or
 /// drained, never borrowed across a bus call.
 pub(crate) struct Queue<T>(Arc<Mutex<VecDeque<T>>>);
@@ -156,6 +179,9 @@ impl<T> Clone for Queue<T> {
 pub(crate) type EventQueue = Queue<Event>;
 /// Sleep notifications, kept apart from device events so neither queue changes the other's shape.
 pub(crate) type SleepQueue = Queue<SleepEvent>;
+/// Session lock requests (`Session.Lock` / `Session.Unlock`), kept apart from device and sleep events.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) type SessionLockQueue = Queue<SessionLockEvent>;
 
 impl<T> Queue<T> {
     fn new() -> Self {
@@ -253,6 +279,16 @@ pub(crate) trait Bus {
     fn subscribe(&self, session_path: &str, queue: EventQueue) -> Result<(), LogindError>;
     /// Starts `PrepareForSleep` delivery into `queue`.
     fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError>;
+    /// Starts `Session.Lock` and `Session.Unlock` delivery into `queue`. A bus without it simply never
+    /// reports lock requests, so the default is a no-op.
+    fn subscribe_session_lock(
+        &self,
+        session_path: &str,
+        queue: SessionLockQueue,
+    ) -> Result<(), LogindError> {
+        let _ = (session_path, queue);
+        Ok(())
+    }
     /// `org.freedesktop.login1.Manager.Inhibit("sleep", who, reason, "delay")`: the returned descriptor
     /// holds a sleep delay until it is closed. Fails by default so a bus without it degrades cleanly.
     fn inhibit_sleep(&self, who: &str, reason: &str) -> Result<OwnedFd, LogindError> {
@@ -347,6 +383,7 @@ pub struct LogindSession {
     inner: Rc<RefCell<Inner>>,
     events: EventQueue,
     sleep: SleepQueue,
+    locks: SessionLockQueue,
 }
 
 fn device_numbers(path: &Path) -> Result<(u32, u32), LogindError> {
@@ -690,10 +727,17 @@ impl LogindSession {
         }));
         let events = EventQueue::new();
         let sleep = SleepQueue::new();
+        let locks = SessionLockQueue::new();
         // Subscribed before the activation below, so an `Activate` signal that arrives while we wait
         // is queued and still flips `is_active()` later.
         bus.subscribe(&session_path, events.clone())?;
         bus.subscribe_sleep(sleep.clone())?;
+        // Fail open: a refused lock match only means lock requests go unseen, never a failed open.
+        if let Err(error) = bus.subscribe_session_lock(&session_path, locks.clone()) {
+            eprintln!(
+                "flamewm-wayland: logind session lock signals unavailable: {error} detail=fail_open"
+            );
+        }
         // Held for the whole live session; the sleep handler releases it only around suspend.
         inner.borrow_mut().sleep_inhibitor = acquire_sleep_inhibitor(bus.as_ref());
         if let Some(note) = validated.note {
@@ -724,6 +768,7 @@ impl LogindSession {
             inner,
             events,
             sleep,
+            locks,
         })
     }
 
@@ -804,6 +849,13 @@ impl LogindSession {
     /// device pause: nothing here needs an acknowledgement.
     pub fn take_sleep_events(&self) -> Vec<SleepEvent> {
         self.sleep.drain()
+    }
+
+    /// Drains the `Session.Lock` / `Session.Unlock` requests seen since the last call, in order. The
+    /// request only reports logind's ask; whether to act on it is the compositor's decision.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn take_session_lock_events(&self) -> Vec<SessionLockEvent> {
+        self.locks.drain()
     }
 
     /// Gives one device back to logind (`ReleaseDevice`), by its `dev_t`.
@@ -1003,5 +1055,139 @@ impl smithay::backend::session::Session for LogindSession {
 
     fn seat(&self) -> String {
         self.inner.borrow().seat_name.clone()
+    }
+}
+
+#[cfg(test)]
+mod session_lock_queue_tests {
+    use super::tests::FakeBus;
+    use super::*;
+
+    /// A [`FakeBus`] that captures the `Session.Lock` queue, or refuses the match when asked to.
+    struct LockBus {
+        fake: FakeBus,
+        locks: RefCell<Option<SessionLockQueue>>,
+        refuse_lock_match: bool,
+    }
+
+    impl Bus for LockBus {
+        fn get_session(&self, id: &str) -> Result<String, LogindError> {
+            self.fake.get_session(id)
+        }
+        fn get_session_by_pid(&self, pid: u32) -> Result<String, LogindError> {
+            self.fake.get_session_by_pid(pid)
+        }
+        fn session_seat(&self, session_path: &str) -> Result<(String, String), LogindError> {
+            self.fake.session_seat(session_path)
+        }
+        fn session_class(&self, session_path: &str) -> Result<String, LogindError> {
+            self.fake.session_class(session_path)
+        }
+        fn session_uid(&self, session_path: &str) -> Result<u32, LogindError> {
+            self.fake.session_uid(session_path)
+        }
+        fn session_active(&self, session_path: &str) -> Result<bool, LogindError> {
+            self.fake.session_active(session_path)
+        }
+        fn take_control(&self, session_path: &str) -> Result<(), LogindError> {
+            self.fake.take_control(session_path)
+        }
+        fn release_control(&self, session_path: &str) -> Result<(), LogindError> {
+            self.fake.release_control(session_path)
+        }
+        fn activate_session(&self, session_path: &str) -> Result<(), LogindError> {
+            self.fake.activate_session(session_path)
+        }
+        fn pause_device_complete(
+            &self,
+            session_path: &str,
+            major: u32,
+            minor: u32,
+        ) -> Result<(), LogindError> {
+            self.fake.pause_device_complete(session_path, major, minor)
+        }
+        fn take_device(
+            &self,
+            session_path: &str,
+            major: u32,
+            minor: u32,
+        ) -> Result<(OwnedFd, bool), LogindError> {
+            self.fake.take_device(session_path, major, minor)
+        }
+        fn release_device(
+            &self,
+            session_path: &str,
+            major: u32,
+            minor: u32,
+        ) -> Result<(), LogindError> {
+            self.fake.release_device(session_path, major, minor)
+        }
+        fn switch_to(&self, seat_path: &str, vt: u32) -> Result<(), LogindError> {
+            self.fake.switch_to(seat_path, vt)
+        }
+        fn subscribe(&self, session_path: &str, queue: EventQueue) -> Result<(), LogindError> {
+            self.fake.subscribe(session_path, queue)
+        }
+        fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError> {
+            self.fake.subscribe_sleep(queue)
+        }
+        fn subscribe_session_lock(
+            &self,
+            _session_path: &str,
+            queue: SessionLockQueue,
+        ) -> Result<(), LogindError> {
+            if self.refuse_lock_match {
+                return Err(LogindError::plain("Match refused".to_owned()));
+            }
+            *self.locks.borrow_mut() = Some(queue);
+            Ok(())
+        }
+        fn inhibit_sleep(&self, who: &str, reason: &str) -> Result<OwnedFd, LogindError> {
+            self.fake.inhibit_sleep(who, reason)
+        }
+        fn pump(&self) -> Result<(), LogindError> {
+            self.fake.pump()
+        }
+        fn watch_fd(&self) -> Option<RawFd> {
+            self.fake.watch_fd()
+        }
+    }
+
+    fn open(refuse_lock_match: bool) -> (LogindSession, Rc<LockBus>) {
+        let bus = Rc::new(LockBus {
+            fake: FakeBus::new(),
+            locks: RefCell::new(None),
+            refuse_lock_match,
+        });
+        let dyn_bus: Rc<dyn Bus> = bus.clone();
+        let session =
+            LogindSession::open_with_bus(dyn_bus, Some("5"), Some("seat0")).expect("user session");
+        (session, bus)
+    }
+
+    #[test]
+    fn lock_requests_drain_in_order_and_only_once() {
+        let (session, bus) = open(false);
+        assert!(session.take_session_lock_events().is_empty());
+        let queue = bus.locks.borrow().clone().expect("lock match subscribed");
+        queue.push(SessionLockEvent::Lock);
+        queue.push(SessionLockEvent::Unlock);
+        queue.push(SessionLockEvent::Lock);
+        assert_eq!(
+            session.take_session_lock_events(),
+            vec![
+                SessionLockEvent::Lock,
+                SessionLockEvent::Unlock,
+                SessionLockEvent::Lock
+            ]
+        );
+        assert!(session.take_session_lock_events().is_empty());
+    }
+
+    #[test]
+    fn a_refused_lock_match_fails_open_with_no_requests() {
+        let (session, bus) = open(true);
+        assert!(bus.locks.borrow().is_none());
+        assert!(session.take_session_lock_events().is_empty());
     }
 }

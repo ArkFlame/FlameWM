@@ -7,7 +7,10 @@ use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::channel::{BusType, Channel};
 use dbus::message::MatchRule;
 
-use super::{Bus, Event, EventQueue, LogindError, PauseKind, SleepEvent, SleepQueue};
+use super::{
+    Bus, Event, EventQueue, LogindError, PauseKind, SessionLockEvent, SessionLockQueue, SleepEvent,
+    SleepQueue,
+};
 
 pub(super) const LOGIN: &str = "org.freedesktop.login1";
 pub(super) const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -76,6 +79,63 @@ mod tests {
     fn object_path_accepts_logind_session_paths() {
         assert!(object_path("/org/freedesktop/login1/session/_3").is_ok());
         assert!(object_path("no-leading-slash").is_err());
+    }
+
+    #[test]
+    fn session_lock_rules_match_the_session_lock_and_unlock_signals() {
+        let session = "/org/freedesktop/login1/session/_31";
+        let path = object_path(session).expect("valid session path");
+        for (member, text) in [("Lock", "Lock"), ("Unlock", "Unlock")] {
+            let rule = session_signal_rule(path.clone(), member);
+            let text_rule = rule.to_string();
+            assert!(text_rule.contains(&format!("interface='{SESSION_IF}'")));
+            assert!(text_rule.contains(&format!("member='{text}'")));
+            assert!(text_rule.contains(&format!("path='{session}'")));
+        }
+    }
+
+    #[test]
+    fn session_lock_event_names_map_to_the_matching_variant() {
+        assert_eq!(SessionLockEvent::from_member("Lock"), Some(SessionLockEvent::Lock));
+        assert_eq!(SessionLockEvent::from_member("Unlock"), Some(SessionLockEvent::Unlock));
+        assert_eq!(SessionLockEvent::from_member("PauseDevice"), None);
+    }
+}
+
+/// The match rule for one `Session` signal on `path`, sent by logind.
+#[cfg_attr(not(test), allow(dead_code))]
+fn session_signal_rule(path: dbus::Path<'static>, member: &'static str) -> MatchRule<'static> {
+    MatchRule::new_signal(SESSION_IF, member)
+        .with_sender(LOGIN)
+        .with_path(path)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SystemBus {
+    /// Subscribes to `Session.Lock` and `Session.Unlock` on `session_path` and enqueues them. The
+    /// callbacks only enqueue; the lock decision stays with the compositor.
+    pub(super) fn subscribe_session_lock(
+        &self,
+        session_path: &str,
+        queue: super::Queue<SessionLockEvent>,
+    ) -> Result<(), LogindError> {
+        let path = object_path(session_path)?;
+        let lock_queue = queue.clone();
+        self.conn.add_match(
+            session_signal_rule(path.clone(), "Lock"),
+            move |(), _, _| {
+                lock_queue.push(SessionLockEvent::Lock);
+                true
+            },
+        )?;
+        self.conn.add_match(
+            session_signal_rule(path, "Unlock"),
+            move |(), _, _| {
+                queue.push(SessionLockEvent::Unlock);
+                true
+            },
+        )?;
+        Ok(())
     }
 }
 
@@ -304,6 +364,14 @@ impl Bus for SystemBus {
                 true
             })?;
         Ok(())
+    }
+
+    fn subscribe_session_lock(
+        &self,
+        session_path: &str,
+        queue: SessionLockQueue,
+    ) -> Result<(), LogindError> {
+        SystemBus::subscribe_session_lock(self, session_path, queue)
     }
 
     fn inhibit_sleep(&self, who: &str, reason: &str) -> Result<OwnedFd, LogindError> {

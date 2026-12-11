@@ -6,6 +6,7 @@
 //! over it. The snapshot is not live: the owner refreshes it on show, move, resize
 //! or wallpaper change. Without a backdrop the scene keeps its transparent clear.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::xlib::*;
@@ -517,6 +518,30 @@ fn inside_rounded(px: i32, py: i32, node: (i32, i32, u32, u32), radius: u32) -> 
     flamewm_render_core::pixels::inside_node_shape(px, py, node, radius)
 }
 
+/// Key of a node mask: clip size, the node rect relative to the clip origin, and the corner radius.
+/// The relative rect is part of the key because the shape test depends on where the node sits
+/// inside the clip, not only on the clip size.
+type MaskKey = (u32, u32, (i32, i32, u32, u32), u32);
+
+thread_local! {
+    /// The last node mask built on the display thread. A recompute with an equal key reuses it.
+    static NODE_MASK: RefCell<Option<(MaskKey, Vec<bool>)>> = const { RefCell::new(None) };
+}
+
+/// Row-major inside-shape flags for every clip pixel. Pixel `(col, row)` of the clip sits at
+/// device `(cx + col, cy + row)`, which tests identically against the node rebased to the clip
+/// origin, so the mask is a pure function of its key.
+fn node_mask(key: MaskKey) -> Vec<bool> {
+    let (width, height, node, radius) = key;
+    let mut bits = Vec::with_capacity(width as usize * height as usize);
+    for row in 0..height as i32 {
+        for col in 0..width as i32 {
+            bits.push(inside_rounded(col, row, node, radius));
+        }
+    }
+    bits
+}
+
 /// Blurred premultiplied ARGB words for the clipped capture `rgba` (`clip` size), masked by the
 /// node's rounded rect. The opaque input is premultiplied by `opacity` inside the shape;
 /// both alpha and RGB are zero outside it. `None` for blur 0 or zero opacity.
@@ -533,18 +558,26 @@ pub(crate) fn node_backdrop_words(
     }
     let (cx, cy, width, height) = clip;
     let mut words = crate::backdrop::blurred_argb_words(width, height, rgba, 0, blur_percent);
-    for (index, word) in words.iter_mut().enumerate() {
-        let px = cx + (index as u32 % width) as i32;
-        let py = cy + (index as u32 / width) as i32;
-        // The blurred wallpaper is opaque inside the rounded shape. The node's translucent fill
-        // (`opacity` is its alpha) is painted over it by the caller, so scaling the blur by that
-        // alpha too would weight the blur by alpha squared and leave the glass visually unblurred.
-        *word = if inside_rounded(px, py, node, radius) {
-            0xff00_0000 | (*word & 0x00ff_ffff)
-        } else {
-            0
-        };
-    }
+    let key: MaskKey = (width, height, (node.0 - cx, node.1 - cy, node.2, node.3), radius);
+    NODE_MASK.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            *cache = Some((key, node_mask(key)));
+        }
+        if let Some((_, bits)) = cache.as_ref() {
+            for (word, &inside) in words.iter_mut().zip(bits) {
+                // The blurred wallpaper is opaque inside the rounded shape. The node's translucent
+                // fill (`opacity` is its alpha) is painted over it by the caller, so scaling the
+                // blur by that alpha too would weight the blur by alpha squared and leave the glass
+                // visually unblurred.
+                *word = if inside {
+                    0xff00_0000 | (*word & 0x00ff_ffff)
+                } else {
+                    0
+                };
+            }
+        }
+    });
     Some(words)
 }
 
@@ -656,6 +689,44 @@ mod tests {
         );
         assert_eq!(node_backdrop_clip((100, 0, 5, 5), (100, 100)), None);
         assert_eq!(node_backdrop_clip((0, 0, 0, 5), (100, 100)), None);
+    }
+
+    #[test]
+    fn node_mask_matches_the_per_pixel_shape_test_across_radii() {
+        // Clip-relative masks must equal the device-space per-pixel test they replace.
+        let clips = [(0, 0, 40, 30), (-7, 5, 33, 21), (100, 60, 1, 1)];
+        let nodes = [(0, 0, 40, 30), (3, -2, 20, 40), (-4, 1, 60, 9), (110, 62, 1, 1)];
+        for &(cx, cy, w, h) in &clips {
+            for &node in &nodes {
+                for radius in [0_u32, 1, 2, 3, 6, 10, 15, 40] {
+                    let key: MaskKey = (w, h, (node.0 - cx, node.1 - cy, node.2, node.3), radius);
+                    let mask = node_mask(key);
+                    let mut expected = Vec::new();
+                    for row in 0..h as i32 {
+                        for col in 0..w as i32 {
+                            expected.push(inside_rounded(cx + col, cy + row, node, radius));
+                        }
+                    }
+                    assert_eq!(
+                        mask,
+                        expected,
+                        "clip {:?} node {node:?} radius {radius}",
+                        (cx, cy, w, h)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_mask_gives_the_same_words_as_a_fresh_build() {
+        let rgba = [0x40, 0x80, 0xc0, 255].repeat(12 * 12);
+        let first = node_backdrop_words(rgba.clone(), (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
+        // Same key: served from the cache. A different key in between must rebuild, not reuse.
+        let other = node_backdrop_words(rgba.clone(), (0, 0, 12, 12), (2, 2, 8, 8), 3, 50, 255);
+        assert_ne!(first, other);
+        let again = node_backdrop_words(rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
+        assert_eq!(first, again);
     }
 
     #[test]

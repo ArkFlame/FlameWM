@@ -1328,9 +1328,7 @@ impl State {
         surface: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         x11: Option<X11Surface>,
     ) {
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, surface, crate::state::next_serial());
-        }
+        self.set_keyboard_focus_released(surface, crate::state::next_serial());
         match x11 {
             Some(window) => self.set_x11_input_focus(&window),
             None => {
@@ -1529,22 +1527,29 @@ impl State {
     /// when it disagrees, so Wine and SDL read the state they asked for.
     pub(crate) fn x11_fullscreen_request(&mut self, id: WindowId, on: bool) {
         let Some(window) = self.x11_window(id).cloned() else {
+            static GONE_LOGGED: std::sync::Once = std::sync::Once::new();
+            GONE_LOGGED.call_once(|| {
+                eprintln!("flamewm-wayland: fullscreen request for a gone X11 window ignored");
+            });
             return;
         };
         let xid = window.window_id();
-        let previous = self
-            .props
-            .as_ref()
-            .map_or(fullscreen::Intent::None, |props| {
-                props.fullscreen_previous(xid).0
-            });
+        let (previous, stored) = self.props.as_ref().map_or(
+            (fullscreen::Intent::None, None),
+            |props| props.fullscreen_previous(xid),
+        );
         let step = fullscreen::explicit_request(previous, on);
         let size = self
             .model
             .get(id)
             .map_or((0, 0), |managed| (managed.rect.w, managed.rect.h));
         if let Some(props) = self.props.as_ref() {
-            props.note_fullscreen(xid, step.intent, size);
+            // Only Enter captures the windowed size; Leave sees the fullscreen rect in the model.
+            props.note_fullscreen(
+                xid,
+                step.intent,
+                fullscreen::remembered_size(step.edge, stored, size),
+            );
         }
         if window.is_fullscreen() != on {
             // smithay ignores an unchanged state, so this only writes a real difference.
@@ -2015,6 +2020,9 @@ impl State {
             if self.focused == Some(id) {
                 self.focused = None;
                 self.refocus();
+                // set_focus(None) saw no change, so it did not release the hidden-cursor owner.
+                self.release_unfocused_capture_owner();
+                self.capture_owner_transition();
             }
         }
         // One restack and one repaint for either removal path; the early return repeated both.

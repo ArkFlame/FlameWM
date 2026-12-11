@@ -116,6 +116,7 @@ pub(super) fn init_backend(
         (crate::render::multi_gpu::GpuRuntime::default(), Vec::new());
     // The render plan is made once here (card, API, routes) and logged as a single `render_plan` line.
     // It is kept so a runtime failure can re-plan through the recovery ladder in `device.rs`.
+    #[cfg_attr(not(feature = "multi-gpu"), allow(unused_mut))]
     let mut decision = device::startup_decision(
         &caps,
         primary_dev,
@@ -242,6 +243,12 @@ pub(super) fn init_backend(
         render_nodes,
         #[cfg(feature = "multi-gpu")]
         surface_signature: 0,
+        #[cfg(feature = "multi-gpu")]
+        render_decision: decision,
+        #[cfg(feature = "multi-gpu")]
+        cross_failure_streaks: Default::default(),
+        #[cfg(feature = "multi-gpu")]
+        cross_failure_generation: 0,
     }));
     {
         // 6. Connectors: the first frame can only be rendered once these exist.
@@ -291,8 +298,31 @@ pub(super) fn init_backend(
         .bus_fd()
         .ok_or("logind bus has no descriptor")?;
     let session_drm = Rc::clone(&drm);
-    // Set by a `Prepare` that quiesced scanout, consumed by the matching `Resumed`.
-    let mut sleep_quiesced = false;
+    // Set by a `Prepare` that quiesced scanout, consumed by the matching `Resumed`. Shared with the
+    // timer that finishes a held sleep, so it is a cell.
+    let sleep_quiesced = Rc::new(std::cell::Cell::new(false));
+    let hold_quiesced = Rc::clone(&sleep_quiesced);
+    let hold_drm = Rc::clone(&drm);
+    let hold_handle = handle.clone();
+    // Set when a lock client was spawned; suppresses a second spawn for LOCK_SPAWN_SUPPRESS.
+    let mut lock_spawn_pending: Option<Instant> = None;
+    // Latest tracked lock client, its relaunch plan and launch history. Polled by a Timer only while a handle is live.
+    let relaunch_state = Rc::new(RefCell::new(LockRelaunch::default()));
+    let relaunch_in = Rc::clone(&relaunch_state);
+    let relaunch_loop = handle.clone();
+    // FLAMEWM_LOCK_ON_SLEEP=1 opts in to a lock before suspend. Off by default; read once at startup.
+    let lock_on_sleep = parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok().as_deref());
+    // FLAMEWM_LOCK_ON_LOGIND=1 opts in to starting a lock client on logind Session.Lock. Off by default;
+    // read once. Same affirmative grammar as FLAMEWM_LOCK_ON_SLEEP.
+    let lock_policy = crate::session_lock::LockPolicy {
+        lock_on_sleep,
+        honour_logind_lock: parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_LOGIND").ok().as_deref()),
+    };
+    // Lock client program (FLAMEWM_LOCK_CLIENT) and the flamewm-lock binary beside the compositor, both read once.
+    let lock_env_client = std::env::var(crate::session_lock::LOCK_CLIENT_ENV).ok();
+    let lock_default_client = crate::session_lock::default_lock_client();
+    // Set once the "Session.Lock ignored" line is written, so a repeated signal logs only once.
+    let mut lock_ignored_logged = false;
     handle.insert_source(
         Generic::new(
             BorrowedRawFd(session_fd),
@@ -312,21 +342,109 @@ pub(super) fn init_backend(
             // inhibitor is released so the suspend proceeds. Resume re-takes it and reuses the kept-fd
             // resume path. Quiesce only happens while the inhibitor is held, so logind is always waiting
             // on us and the resume that follows is guaranteed; without it, suspend runs as before.
+            // Session.Lock / Session.Unlock. Unlock is client-driven (the lock client unlocks itself), so it
+            // is not acted on here. Lock needs a lock client: with none able to paint, it is logged once
+            // and ignored, so the compositor never enters a locked state it cannot leave.
+            let locks = session_drm.borrow().session.take_session_lock_events();
+            for lock in locks {
+                match lock {
+                    crate::logind::SessionLockEvent::Lock => {
+                        let now = Instant::now();
+                        let live = state.lock_surface().is_some();
+                        let suppressed = spawn_suppressed(lock_spawn_pending, now);
+                        // Spawn only when a lock client resolves and launches; never while one already paints
+                        // or was spawned moments ago.
+                        let plan = if live || suppressed {
+                            None
+                        } else {
+                            crate::session_lock::lock_launch_plan(
+                                crate::session_lock::LockTrigger::LogindLock,
+                                lock_policy,
+                                lock_env_client.as_deref(),
+                                lock_default_client.as_deref(),
+                                crate::session_lock::program_is_launchable,
+                            )
+                        };
+                        if let Some(command) = plan {
+                            track_lock_spawn(&relaunch_in, &relaunch_loop, command, now);
+                            lock_spawn_pending = Some(now);
+                        } else if !suppressed && !crate::session_lock::lock_client_available(live) && !lock_ignored_logged {
+                            lock_ignored_logged = true;
+                            eprintln!(
+                                "flamewm-wayland: logind Session.Lock ignored detail=no_lock_client"
+                            );
+                        }
+                    }
+                    crate::logind::SessionLockEvent::Unlock => {}
+                }
+            }
             let sleeps = session_drm.borrow().session.take_sleep_events();
             for sleep in sleeps {
                 match sleep {
                     crate::logind::SleepEvent::Prepare => {
+                        let now = Instant::now();
+                        let live = state.lock_surface().is_some();
+                        let suppressed = spawn_suppressed(lock_spawn_pending, now);
+                        let plan = if live || suppressed {
+                            None
+                        } else {
+                            crate::session_lock::lock_launch_plan(
+                                crate::session_lock::LockTrigger::Sleep,
+                                lock_policy,
+                                lock_env_client.as_deref(),
+                                lock_default_client.as_deref(),
+                                crate::session_lock::program_is_launchable,
+                            )
+                        };
+                        let lock_config = SleepLockConfig {
+                            lock_on_sleep,
+                            lock_client_available: live || suppressed || plan.is_some(),
+                        };
+                        // When a locker was spawned (now or by a recent Lock), the inhibitor is held until it paints.
+                        let mut locker_spawned_at = None;
+                        if sleep_lock_policy(true, lock_config) == SleepLockAction::LockBeforeSuspend {
+                            match plan {
+                                Some(command) => {
+                                    track_lock_spawn(&relaunch_in, &relaunch_loop, command, now);
+                                    lock_spawn_pending = Some(now);
+                                    locker_spawned_at = Some(now);
+                                }
+                                None if suppressed => locker_spawned_at = lock_spawn_pending,
+                                // Only reachable while a lock client already paints: nothing to request.
+                                None => eprintln!(
+                                    "flamewm-wayland: logind PrepareForSleep detail=lock_client_already_painting"
+                                ),
+                            }
+                        }
                         let held = session_drm.borrow().session.holds_sleep_inhibitor();
                         if held {
-                            let started = Instant::now();
-                            session_drm.borrow_mut().quiesce();
-                            sleep_quiesced = true;
-                            let flush = started.elapsed();
-                            eprintln!(
-                                "flamewm-wayland: logind PrepareForSleep quiesced flush_ms={} detail=sleep_quiesce",
-                                flush.as_millis()
-                            );
-                            session_drm.borrow().session.release_sleep_inhibitor();
+                            let hold_for_locker = locker_spawned_at
+                                .filter(|at| hold_inhibitor(*at, Instant::now(), state.lock_surface().is_some()));
+                            match hold_for_locker {
+                                Some(spawned_at) => {
+                                    eprintln!(
+                                        "flamewm-wayland: logind PrepareForSleep hold_for_locker detail=sleep_wait_lock_paint"
+                                    );
+                                    let (drm_t, quiesced_t) = (Rc::clone(&hold_drm), Rc::clone(&hold_quiesced));
+                                    let inserted = hold_handle.insert_source(
+                                        smithay::reexports::calloop::timer::Timer::from_duration(SLEEP_LOCK_POLL),
+                                        move |_, _, state| {
+                                            if hold_inhibitor(spawned_at, Instant::now(), state.lock_surface().is_some()) {
+                                                smithay::reexports::calloop::timer::TimeoutAction::ToDuration(SLEEP_LOCK_POLL)
+                                            } else {
+                                                finish_sleep_quiesce(&drm_t, &quiesced_t);
+                                                smithay::reexports::calloop::timer::TimeoutAction::Drop
+                                            }
+                                        },
+                                    );
+                                    // If the timer cannot be registered, suspend must not wait on it: finish now.
+                                    if let Err(error) = inserted {
+                                        eprintln!("flamewm-wayland: sleep lock hold timer failed: {error}");
+                                        finish_sleep_quiesce(&session_drm, &sleep_quiesced);
+                                    }
+                                }
+                                None => finish_sleep_quiesce(&session_drm, &sleep_quiesced),
+                            }
                         } else {
                             eprintln!(
                                 "flamewm-wayland: logind PrepareForSleep detail=no_inhibitor_no_quiesce"
@@ -336,7 +454,7 @@ pub(super) fn init_backend(
                     crate::logind::SleepEvent::Resumed => {
                         session_drm.borrow().session.retake_sleep_inhibitor();
                         eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
-                        if std::mem::take(&mut sleep_quiesced) {
+                        if sleep_quiesced.replace(false) {
                             on_logind_event(state, &session_drm, LogindEvent::ActivateSession);
                         }
                     }
@@ -563,6 +681,274 @@ fn retry_on_legacy_interface(drm: &Rc<RefCell<Drm>>, cause: Box<dyn Error>) -> B
         .env("SMITHAY_USE_LEGACY", "1")
         .exec();
     format!("{cause}; legacy retry exec failed: {error}").into()
+}
+
+/// Settings that decide whether the session locks before logind suspends it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct SleepLockConfig {
+    /// The user asked for a lock before sleep. Off unless configured.
+    pub(super) lock_on_sleep: bool,
+    /// A lock client is available to paint the lock screen (`ext-session-lock` is advertised).
+    pub(super) lock_client_available: bool,
+}
+
+/// What to do for one `PrepareForSleep` notice.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum SleepLockAction {
+    /// Do nothing extra: quiesce and release the inhibitor as before.
+    None,
+    /// Request the session lock and let it paint before scanout is quiesced and the inhibitor released.
+    LockBeforeSuspend,
+}
+
+/// How long a sleep waits for a spawned lock client to paint before suspend proceeds anyway.
+pub(super) const SLEEP_LOCK_HOLD: Duration = Duration::from_secs(2);
+/// How often the held sleep inhibitor is re-checked while the lock client paints.
+pub(super) const SLEEP_LOCK_POLL: Duration = Duration::from_millis(50);
+/// A lock client spawned this recently is not spawned again, even before it has painted.
+pub(super) const LOCK_SPAWN_SUPPRESS: Duration = Duration::from_secs(5);
+
+/// Whether a lock client spawned at `pending` is still inside its suppression window. Pure.
+#[must_use]
+pub(super) fn spawn_suppressed(pending: Option<Instant>, now: Instant) -> bool {
+    pending.is_some_and(|at| now.saturating_duration_since(at) < LOCK_SPAWN_SUPPRESS)
+}
+
+/// Whether a suspend must keep waiting on the sleep inhibitor for a locker spawned at `spawned_at`:
+/// true while no lock surface is live and less than [`SLEEP_LOCK_HOLD`] has passed. Pure.
+#[must_use]
+pub(super) fn hold_inhibitor(spawned_at: Instant, now: Instant, surface_live: bool) -> bool {
+    !surface_live && now.saturating_duration_since(spawned_at) < SLEEP_LOCK_HOLD
+}
+
+/// Quiesces scanout, then releases the sleep inhibitor so logind proceeds with the suspend.
+fn finish_sleep_quiesce(session_drm: &Rc<RefCell<Drm>>, sleep_quiesced: &std::cell::Cell<bool>) {
+    let started = Instant::now();
+    session_drm.borrow_mut().quiesce();
+    sleep_quiesced.set(true);
+    let flush = started.elapsed();
+    eprintln!(
+        "flamewm-wayland: logind PrepareForSleep quiesced flush_ms={} detail=sleep_quiesce",
+        flush.as_millis()
+    );
+    session_drm.borrow().session.release_sleep_inhibitor();
+}
+
+/// Parses `FLAMEWM_LOCK_ON_SLEEP`. Only an explicit affirmative enables it; anything else, including
+/// unset, keeps the lock-before-suspend policy off. Pure, so the parsing is tested without the env.
+#[must_use]
+/// A tracked lock client: its exit flag, the plan to relaunch it, and launch instants.
+#[derive(Default)]
+struct LockRelaunch {
+    handle: Option<crate::session_lock::LockSpawnHandle>,
+    command: Option<crate::session_lock::LockCommand>,
+    history: Vec<Instant>,
+    timer_armed: bool,
+}
+
+/// Poll period for a live lock-client handle: one atomic load per tick.
+const LOCK_RELAUNCH_POLL: Duration = Duration::from_millis(250);
+
+/// Spawns `command` tracked so its exit is seen, and arms the poll timer while the handle is live.
+fn track_lock_spawn(
+    relaunch: &Rc<RefCell<LockRelaunch>>,
+    loop_handle: &LoopHandle<'static, State>,
+    command: crate::session_lock::LockCommand,
+    now: Instant,
+) {
+    let handle = crate::session_lock::spawn_lock_client_tracked(command.clone());
+    {
+        let mut r = relaunch.borrow_mut();
+        r.handle = Some(handle);
+        r.command = Some(command);
+        r.history.push(now);
+    }
+    arm_lock_relaunch_timer(relaunch, loop_handle);
+}
+
+fn arm_lock_relaunch_timer(relaunch: &Rc<RefCell<LockRelaunch>>, loop_handle: &LoopHandle<'static, State>) {
+    {
+        let mut r = relaunch.borrow_mut();
+        if r.timer_armed {
+            return;
+        }
+        r.timer_armed = true;
+    }
+    let shared = Rc::clone(relaunch);
+    let inserted = loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(LOCK_RELAUNCH_POLL),
+        move |_, _, state| poll_lock_relaunch(&shared, state),
+    );
+    if let Err(error) = inserted {
+        relaunch.borrow_mut().timer_armed = false;
+        eprintln!("flamewm-wayland: lock relaunch timer failed: {error}");
+    }
+}
+
+/// One poll tick. Relaunches the same plan only while still locked with no lock surface and inside the
+/// limit; otherwise drops the handle and stops polling. Never unlocks.
+fn poll_lock_relaunch(
+    relaunch: &RefCell<LockRelaunch>,
+    state: &mut State,
+) -> smithay::reexports::calloop::timer::TimeoutAction {
+    use smithay::reexports::calloop::timer::TimeoutAction;
+    let mut r = relaunch.borrow_mut();
+    let Some(exited) = r.handle.as_ref().map(|h| h.take_exited()) else {
+        r.timer_armed = false;
+        return TimeoutAction::Drop;
+    };
+    if !exited {
+        return TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL);
+    }
+    let now = Instant::now();
+    let locked_bare = state.session_locked && state.lock_surface().is_none();
+    r.history
+        .retain(|at| now.saturating_duration_since(*at) < crate::session_lock::RELAUNCH_WINDOW);
+    if locked_bare && crate::session_lock::relaunch_allowed(&r.history, now) {
+        if let Some(command) = r.command.clone() {
+            eprintln!(
+                "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
+                r.history.len() + 1
+            );
+            r.handle = Some(crate::session_lock::spawn_lock_client_tracked(command));
+            r.history.push(now);
+            return TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL);
+        }
+    }
+    if locked_bare {
+        eprintln!("flamewm-wayland: lock client exited while locked detail=relaunch_limit");
+    }
+    r.handle = None;
+    r.command = None;
+    r.timer_armed = false;
+    TimeoutAction::Drop
+}
+
+pub(super) fn parse_lock_on_sleep(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Lock-before-suspend decision. Pure, so the policy is tested without a bus.
+///
+/// Conservative: a lock is requested only for a suspend (`prepare_for_sleep == true`), only when the
+/// user enabled `lock_on_sleep`, and only when a lock client can actually paint. Resume never locks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sleep_lock_policy(prepare_for_sleep: bool, config: SleepLockConfig) -> SleepLockAction {
+    if prepare_for_sleep && config.lock_on_sleep && config.lock_client_available {
+        SleepLockAction::LockBeforeSuspend
+    } else {
+        SleepLockAction::None
+    }
+}
+
+#[cfg(test)]
+mod sleep_hold_tests {
+    use super::{LOCK_SPAWN_SUPPRESS, SLEEP_LOCK_HOLD, hold_inhibitor, spawn_suppressed};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn no_pending_spawn_is_not_suppressed() {
+        assert!(!spawn_suppressed(None, Instant::now()));
+    }
+
+    #[test]
+    fn second_spawn_is_suppressed_inside_window_only() {
+        let t0 = Instant::now();
+        assert!(spawn_suppressed(Some(t0), t0 + Duration::from_secs(1)));
+        assert!(spawn_suppressed(Some(t0), t0 + LOCK_SPAWN_SUPPRESS - Duration::from_millis(1)));
+        assert!(!spawn_suppressed(Some(t0), t0 + LOCK_SPAWN_SUPPRESS));
+    }
+
+    #[test]
+    fn inhibitor_held_until_surface_paints_or_deadline() {
+        let t0 = Instant::now();
+        // Locker spawned, nothing painted yet: keep the suspend waiting.
+        assert!(hold_inhibitor(t0, t0 + Duration::from_millis(100), false));
+        // Surface paints: release at once, even well inside the deadline.
+        assert!(!hold_inhibitor(t0, t0 + Duration::from_millis(100), true));
+        // Deadline reached without a surface: give up waiting so the suspend proceeds.
+        assert!(!hold_inhibitor(t0, t0 + SLEEP_LOCK_HOLD, false));
+        assert!(hold_inhibitor(t0, t0 + SLEEP_LOCK_HOLD - Duration::from_millis(1), false));
+    }
+}
+
+#[cfg(test)]
+mod lock_on_sleep_env_tests {
+    use super::parse_lock_on_sleep;
+
+    #[test]
+    fn unset_or_unknown_values_keep_lock_on_sleep_off() {
+        assert!(!parse_lock_on_sleep(None));
+        assert!(!parse_lock_on_sleep(Some("")));
+        assert!(!parse_lock_on_sleep(Some("0")));
+        assert!(!parse_lock_on_sleep(Some("maybe")));
+    }
+
+    #[test]
+    fn affirmative_values_enable_lock_on_sleep() {
+        assert!(parse_lock_on_sleep(Some("1")));
+        assert!(parse_lock_on_sleep(Some(" TRUE ")));
+        assert!(parse_lock_on_sleep(Some("on")));
+    }
+}
+
+#[cfg(test)]
+mod sleep_lock_policy_tests {
+    use super::{SleepLockAction, SleepLockConfig, sleep_lock_policy};
+
+    const ON: SleepLockConfig = SleepLockConfig {
+        lock_on_sleep: true,
+        lock_client_available: true,
+    };
+
+    /// No setting and no client is the default: suspend proceeds without a lock.
+    #[test]
+    fn default_config_never_locks() {
+        assert_eq!(
+            sleep_lock_policy(true, SleepLockConfig::default()),
+            SleepLockAction::None
+        );
+    }
+
+    /// The setting alone is not enough: without a lock client there is nothing to paint.
+    #[test]
+    fn setting_without_a_lock_client_does_not_lock() {
+        let config = SleepLockConfig {
+            lock_on_sleep: true,
+            lock_client_available: false,
+        };
+        assert_eq!(sleep_lock_policy(true, config), SleepLockAction::None);
+    }
+
+    /// A client without the setting does not lock on its own.
+    #[test]
+    fn client_without_the_setting_does_not_lock() {
+        let config = SleepLockConfig {
+            lock_on_sleep: false,
+            lock_client_available: true,
+        };
+        assert_eq!(sleep_lock_policy(true, config), SleepLockAction::None);
+    }
+
+    /// Both enabled: lock before suspend.
+    #[test]
+    fn enabled_setting_with_a_client_locks_before_suspend() {
+        assert_eq!(
+            sleep_lock_policy(true, ON),
+            SleepLockAction::LockBeforeSuspend
+        );
+    }
+
+    /// Resume (`prepare_for_sleep == false`) never requests a lock, even when enabled.
+    #[test]
+    fn resume_never_locks() {
+        assert_eq!(sleep_lock_policy(false, ON), SleepLockAction::None);
+    }
 }
 
 #[cfg(test)]

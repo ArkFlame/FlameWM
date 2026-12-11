@@ -170,7 +170,8 @@ pub fn main() -> Result<(), String> {
 
     let (root_width, root_height) = root_geometry()?;
     let surface = desktop_surface_rect(root_width, root_height);
-    let settings = query_settings();
+    let startup_client = startup_control_client();
+    let settings = query_settings_on(&startup_client);
     let entry_scale_percent = desktop_entry_scale(&settings);
     let (output_geometries, output_grids, default_output) =
         resolve_output_layout(surface, entry_scale_percent);
@@ -237,7 +238,9 @@ pub fn main() -> Result<(), String> {
                 | inotify::WatchMask::ATTRIB,
         )
         .map_err(|error| format!("watch desktop directory: {error}"))?;
-    let workspace = query_workspaces();
+    let workspace = query_workspaces_on(&startup_client);
+    let weather = query_weather_feed_on(&startup_client);
+    drop(startup_client);
     let drop_destination = directory.clone();
     let state_cell = std::rc::Rc::new(std::cell::RefCell::new({
         let mut state = DesktopState {
@@ -294,7 +297,7 @@ pub fn main() -> Result<(), String> {
             workspace_present_span: None,
             settings,
             settings_visual_dirty: false,
-            weather: query_weather_feed(),
+            weather,
             weather_visual_dirty: true,
             downloads,
             trash: TrashJobs::new()?,
@@ -351,7 +354,10 @@ pub fn main() -> Result<(), String> {
     }
     register_media_widget(&mut reactor, &state_cell);
     let panels_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
-    register_workspace_signals(&mut reactor, &state_cell, &panels_dirty);
+    let panel_gate = std::rc::Rc::new(std::cell::RefCell::new(
+        output_layout::PanelLayoutGate::default(),
+    ));
+    register_workspace_signals(&mut reactor, &state_cell, &panels_dirty, &panel_gate);
     let workspace_mutations = match MutationDispatcher::start(BusKind::Session, 16) {
         Ok(dispatcher) => Some(dispatcher),
         Err(error) => {
@@ -666,6 +672,7 @@ fn register_workspace_signals(
     reactor: &mut Reactor,
     state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
     panels_dirty: &std::rc::Rc<std::cell::Cell<bool>>,
+    panel_gate: &std::rc::Rc<std::cell::RefCell<output_layout::PanelLayoutGate>>,
 ) {
     // Panel strut changes arrive as control signals. The signal handler only
     // sets this flag; the reactor tick re-resolves the work area once per burst.
@@ -690,10 +697,12 @@ fn register_workspace_signals(
             };
             let workspace_cell = std::rc::Rc::clone(state_cell);
             let panels_signal_flag = std::rc::Rc::clone(panels_dirty);
+            let panel_gate_cell = std::rc::Rc::clone(panel_gate);
             let registration = reactor.register_raw_fd_with_action(watch_fd, interest, {
                 move |_, _| {
                     let state_cell = &workspace_cell;
                     let panels_flag = &panels_signal_flag;
+                    let gate = &panel_gate_cell;
                     let ready = client.on_ready(|signal| {
                         match signal {
                             flamewm_control_wire::ControlSignal::SettingsSnapshotChanged {
@@ -743,9 +752,15 @@ fn register_workspace_signals(
                                 workspace_legacy_ignored_counter().increment();
                             }
                             flamewm_control_wire::ControlSignal::PanelsSnapshotChanged {
-                                ..
+                                snapshot,
+                            } => {
+                                // Task-strip churn (focus, titles) keeps the layout key equal and
+                                // must not trigger the synchronous output-layout resolve.
+                                if gate.borrow_mut().observe(&snapshot) {
+                                    panels_flag.set(true);
+                                }
                             }
-                            | flamewm_control_wire::ControlSignal::PanelsChanged { .. }
+                            flamewm_control_wire::ControlSignal::PanelsChanged { .. }
                             | flamewm_control_wire::ControlSignal::DisplaysSnapshotChanged {
                                 ..
                             }

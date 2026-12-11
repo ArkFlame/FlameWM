@@ -14,6 +14,7 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::wayland::pointer_constraints::with_pointer_constraint;
 
 use super::hit_cache::invalidate_managed_hit;
+use super::pointer::{capture_owner_generation, generation_is_stale};
 use super::*;
 use crate::model::{Mode, Rect, WindowId};
 
@@ -42,6 +43,21 @@ thread_local! {
     static CAPTURED: RefCell<Option<Captured>> = const { RefCell::new(None) };
     /// The surface whose client hid the cursor last. A visible cursor image clears it.
     static HIDDEN_CURSOR: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
+    /// The hidden-cursor owner that lost the keyboard. Its pointer focus is suppressed (see
+    /// `pointer_hit_suppressed`) so relative motion stops reaching it, until it holds the keyboard again.
+    static RELEASED_OWNER: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
+}
+
+/// Whether a hidden-cursor owner loses its capture: it owns the cursor and the keyboard is not on its
+/// surface (show desktop, Alt+Tab to the desktop, a layer, minimise, close).
+pub(crate) const fn hidden_owner_unfocused(owned: bool, keyboard_on_owner: bool) -> bool {
+    owned && !keyboard_on_owner
+}
+
+/// Whether a released owner's pointer focus is suppressed: the surface lost the keyboard, so its hover
+/// hit yields to the desktop and its relative motion stops.
+pub(crate) const fn pointer_hit_suppressed_for(released: bool, keyboard_on: bool) -> bool {
+    released && !keyboard_on
 }
 
 /// Kill switch: `FLAMEWM_POINTER_CAPTURE_CLAMP=0` turns the clamp, the lock-hint warp and the warped
@@ -183,6 +199,14 @@ impl State {
             .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(surface))
     }
 
+    /// Whether the hidden-cursor owner still holds the keyboard. No owner, or an owner whose surface lost
+    /// the keyboard to any other surface (another window, desktop, layer, popup), is false: the desktop
+    /// cursor is then due, whatever the pointer hovers.
+    pub(crate) fn hidden_cursor_keeps_keyboard(&self) -> bool {
+        let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
+        owner.is_some_and(|owner| self.keyboard_on(&owner))
+    }
+
     /// Whether a hidden cursor may capture the window `id` now: X11 and fullscreen or near-full
     /// output coverage (see `hidden_capture_allowed`).
     fn hidden_capture_ok(&self, id: WindowId) -> bool {
@@ -197,11 +221,59 @@ impl State {
         )
     }
 
+    /// Releases the hidden-cursor owner `id` once its hidden cursor no longer qualifies to capture
+    /// (it left fullscreen, or lost its near-full output coverage). The owner's cursor goes back to the
+    /// desktop cursor; an owner that still qualifies keeps its hidden cursor and its capture.
+    pub(crate) fn drop_hidden_cursor_if_not_allowed(&mut self, id: WindowId) {
+        let Some(surface) = self.window_wl_surface(id) else {
+            return;
+        };
+        let owned = HIDDEN_CURSOR.with(|cell| cell.borrow().as_ref() == Some(&surface));
+        if !hidden_owner_released(owned, self.hidden_capture_ok(id)) {
+            return;
+        }
+        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
+        self.client_cursor_status = CursorImageStatus::default_named();
+        self.refresh_cursor_status();
+    }
+
     /// Forgets the captured window and the hidden-cursor owner. Called when a session lock starts,
     /// so no pre-lock capture or cursor ownership survives behind the lock screen.
     pub(crate) fn clear_pointer_capture(&self) {
         CAPTURED.with(|cell| *cell.borrow_mut() = None);
         HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
+        RELEASED_OWNER.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    /// Ends the capture of a hidden-cursor owner that no longer holds the keyboard. Its constraint is
+    /// released, its hidden cursor is dropped (desktop cursor restored) and its surface is recorded so
+    /// `pointer_hit_suppressed` stops its hover from taking relative motion. Keyboard focus returning to
+    /// the surface clears the record; the game re-captures when it sends a hidden cursor image again.
+    pub(crate) fn release_unfocused_capture_owner(&mut self) {
+        let keyboard_on = |this: &Self, surface: &WlSurface| this.keyboard_on(surface);
+        let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
+        if let Some(owner) = owner.filter(|owner| hidden_owner_unfocused(true, keyboard_on(self, owner))) {
+            if let Some(pointer) = self.seat.get_pointer() {
+                self.release_constraint(&owner, &pointer);
+            }
+            HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
+            RELEASED_OWNER.with(|cell| *cell.borrow_mut() = Some(owner));
+            if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
+                self.client_cursor_status = CursorImageStatus::default_named();
+                self.refresh_cursor_status();
+            }
+        }
+        let back = RELEASED_OWNER.with(|cell| cell.borrow().clone()).filter(|s| keyboard_on(self, s));
+        if back.is_some() {
+            RELEASED_OWNER.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    /// Whether the window's hover hit must yield to the desktop: its surface is the released owner and
+    /// no longer holds the keyboard. Read by the managed-window pointer hit (`pointer_target`).
+    pub(crate) fn pointer_hit_suppressed(&self, surface: &WlSurface) -> bool {
+        let released = RELEASED_OWNER.with(|cell| cell.borrow().as_ref() == Some(surface));
+        pointer_hit_suppressed_for(released, self.keyboard_on(surface))
     }
 
     fn capture_layout(&self) -> CaptureLayout {
@@ -294,14 +366,24 @@ impl State {
         // mutex on the same thread and freezes the compositor. Only the request is recorded; the
         // owner is resolved from the live pointer focus in `drain_capture_resync`, which runs on
         // the next loop turn, so it never reads a stale copy of the focus.
-        self.capture_resync_pending = true;
+        self.capture_resync_pending = Some(capture_owner_generation());
         self.request_cursor_paint();
     }
 
     /// Runs the capture re-sync that `on_client_cursor_image` deferred, outside smithay's pointer
-    /// dispatch. True when it ran and the caller owes a paint.
+    /// dispatch. True when it ran and the caller owes a paint. A request queued under an earlier
+    /// capture-owner generation is dropped, except for a hidden cursor, which is re-stamped so the
+    /// next turn re-adopts it. A fresh cursor image after the return to the game also re-arms the sync.
     pub(crate) fn drain_capture_resync(&mut self) -> bool {
-        if !std::mem::take(&mut self.capture_resync_pending) {
+        let Some(stamp) = self.capture_resync_pending.take() else {
+            return false;
+        };
+        let current = capture_owner_generation();
+        if !resync_applies(stamp, current) {
+            // The owner changed while the request waited. A hidden cursor still owes a capture, so
+            // re-stamp it under the current generation and let the next loop turn apply it.
+            let hidden = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
+            self.capture_resync_pending = stale_resync_restamp(hidden, current);
             return false;
         }
         let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
@@ -355,13 +437,79 @@ impl State {
         if !clamp_enabled() {
             return;
         }
-        if let Some(pointer) = self.seat.get_pointer()
-            && let Some(surface) = previous.and_then(|id| self.window_wl_surface(id))
-        {
-            self.release_constraint(&surface, &pointer);
+        // Keyboard focus left the owner (desktop, layer, minimise): end its capture before re-sync.
+        self.release_unfocused_capture_owner();
+        if let Some(pointer) = self.seat.get_pointer() {
+            let previous_surface = previous.and_then(|id| self.window_wl_surface(id));
+            if let Some(surface) = choose_release_surface(previous_surface, pointer.current_focus()) {
+                self.release_constraint(&surface, &pointer);
+            }
         }
+        // Re-syncs the pointer target, which runs `sync_pointer_constraints` for the pointer's surface.
         self.apply_pointer_capture();
     }
+
+    /// The one keyboard-focus path for every caller that moves focus (layers, popups, X11). When the
+    /// keyboard actually changes surface, the window it left releases its lock or confine through
+    /// `on_keyboard_focus_changed`. A same-surface call only re-sets focus and never releases.
+    pub(crate) fn set_keyboard_focus_released(
+        &mut self,
+        surface: Option<WlSurface>,
+        serial: smithay::utils::Serial,
+    ) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let changed = keyboard.current_focus() != surface;
+        let previous = self.focused;
+        keyboard.set_focus(self, surface, serial);
+        if changed {
+            self.on_keyboard_focus_changed(previous);
+        }
+    }
+
+    /// Releases the pointer's active lock or confine when the seat pauses. Runs before
+    /// `clear_pointer_capture` so the constraint is deactivated while its surface is still known.
+    pub(crate) fn release_pointer_constraint_for_pause(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        // The seat is no longer ours: drop the pending relative batch instead of sending it through
+        // `release_constraint`'s flush. Its age timer is cancelled with it, as `flush_relative_motion` does.
+        if let Some(token) = self.relative_motion.take_timer() {
+            self.loop_handle.remove(token);
+        }
+        let _ = self.relative_motion.take();
+        if let Some(surface) = pointer.current_focus() {
+            self.release_constraint(&surface, &pointer);
+        }
+    }
+}
+
+/// The surface whose constraint a keyboard change releases: the old window's surface when it still
+/// resolves, otherwise the pointer's current focus. The pointer focus is a safe fallback because a
+/// release of an inactive constraint is a no-op.
+pub(crate) fn choose_release_surface<T>(previous: Option<T>, pointer_focus: Option<T>) -> Option<T> {
+    previous.or(pointer_focus)
+}
+
+/// Whether a deferred capture re-sync queued under `stamp` may still run under `current`. Pure so the
+/// owner-generation rule is testable; a stale stamp is dropped, never re-applied.
+pub(crate) const fn resync_applies(stamp: u64, current: u64) -> bool {
+    !generation_is_stale(stamp, current)
+}
+
+/// Replacement for a stale re-sync request. A hidden cursor (a game that hid it once and never
+/// resends the image) gets re-stamped under `current` so it regains capture on return; any other
+/// status has nothing owed and drops the request.
+pub(crate) const fn stale_resync_restamp(hidden: bool, current: u64) -> Option<u64> {
+    if hidden { Some(current) } else { None }
+}
+
+/// Whether the hidden-cursor owner must be released: it owns the hidden cursor and no longer
+/// qualifies under `hidden_capture_allowed`. An owner that still qualifies keeps its cursor.
+pub(crate) const fn hidden_owner_released(owned: bool, allowed: bool) -> bool {
+    owned && !allowed
 }
 
 #[cfg(test)]
@@ -369,6 +517,63 @@ mod tests {
     use super::*;
 
     const RECT: Rect = Rect::new(100, 50, 640, 480);
+
+    #[test]
+    fn hidden_owner_is_released_only_when_owned_and_no_longer_allowed() {
+        assert!(hidden_owner_released(true, false));
+        assert!(!hidden_owner_released(true, true), "still fullscreen keeps its cursor");
+        assert!(!hidden_owner_released(false, false), "not the owner: nothing to release");
+        assert!(!hidden_owner_released(false, true));
+    }
+
+    #[test]
+    fn hidden_owner_loses_capture_when_keyboard_leaves_it() {
+        assert!(hidden_owner_unfocused(true, false), "desktop/layer took the keyboard");
+        assert!(!hidden_owner_unfocused(true, true), "owner still focused keeps capture");
+        assert!(!hidden_owner_unfocused(false, false), "no owner: nothing to release");
+    }
+
+    #[test]
+    fn released_owner_hit_yields_until_it_regains_the_keyboard() {
+        assert!(pointer_hit_suppressed_for(true, false));
+        assert!(!pointer_hit_suppressed_for(true, true));
+        assert!(!pointer_hit_suppressed_for(false, false), "never-owner hover is untouched");
+    }
+
+    #[test]
+    fn resync_queued_under_the_current_owner_applies() {
+        assert!(resync_applies(7, 7));
+    }
+
+    #[test]
+    fn resync_queued_before_an_owner_transition_is_dropped() {
+        // Game owns capture at 5, Alt+Tab to Desktop (6), back to the game (7): the old request dies.
+        assert!(!resync_applies(5, 6));
+        assert!(!resync_applies(5, 7));
+        assert!(!resync_applies(u64::MAX, 0), "wrap still counts as a change");
+    }
+
+    #[test]
+    fn a_stale_request_from_a_hidden_cursor_is_restamped_and_then_applies() {
+        // Game hid its cursor at 5, Alt+Tab to Desktop (6) dropped the old stamp. Back in the game
+        // at 7 with the cursor still hidden: the restamp is 7, so the next turn applies it.
+        assert!(!resync_applies(5, 7));
+        let restamped = stale_resync_restamp(true, 7);
+        assert_eq!(restamped, Some(7));
+        assert!(resync_applies(restamped.expect("restamp"), 7));
+    }
+
+    #[test]
+    fn a_stale_request_from_a_visible_cursor_is_dropped() {
+        assert_eq!(stale_resync_restamp(false, 7), None);
+    }
+
+    #[test]
+    fn a_fresh_request_after_the_return_to_the_game_resumes_capture() {
+        // Returning to the game bumps to 7; a cursor image queued there is stamped 7 and applies.
+        let returned = 7;
+        assert!(resync_applies(returned, returned));
+    }
 
     /// `on_client_cursor_image` runs from `SeatHandler::cursor_image`, which smithay calls inside
     /// `PointerHandle::motion` with the pointer's inner mutex held. Asking the pointer for
@@ -397,6 +602,15 @@ mod tests {
                 "on_client_cursor_image must not call {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn release_goes_to_the_previous_window_then_falls_back_to_pointer_focus() {
+        // The old window still resolves: its surface is released, whatever the pointer hovers.
+        assert_eq!(choose_release_surface(Some(1), Some(2)), Some(1));
+        // The old window no longer resolves (destroyed): the pointer's surface is released instead.
+        assert_eq!(choose_release_surface(None, Some(2)), Some(2));
+        assert_eq!(choose_release_surface::<u8>(None, None), None);
     }
 
     fn layout() -> CaptureLayout {

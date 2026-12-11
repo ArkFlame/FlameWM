@@ -127,12 +127,13 @@ impl State {
         let Some(surface) = self.exclusive_layer_surface() else {
             return false;
         };
-        if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.current_focus().as_ref() != Some(&surface)
+        // Through the release path: the window the keyboard just left drops its lock or confine.
+        if self
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.current_focus().as_ref() != Some(&surface))
         {
-            keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
-            // The keyboard just left a window: its pointer capture must not outlive that.
-            self.apply_pointer_capture();
+            self.set_keyboard_focus_released(Some(surface), SERIAL_COUNTER.next_serial());
         }
         true
     }
@@ -203,11 +204,12 @@ impl State {
         if !takes_click_focus(interactivity) || !self.layer_is_mapped(&root) {
             return;
         }
-        if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.current_focus().as_ref() != Some(&root)
+        if self
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.current_focus().as_ref() != Some(&root))
         {
-            keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
-            self.apply_pointer_capture();
+            self.set_keyboard_focus_released(Some(root), SERIAL_COUNTER.next_serial());
         }
     }
 
@@ -253,6 +255,10 @@ impl State {
         }
         let previous = self.focused;
         self.focused = id;
+        if previous != id {
+            // A release the old focus never delivered must not swallow the next Alt+Enter.
+            self.forget_swallowed_keys();
+        }
         // Focus leaving a window that holds a temporary-mode lease restores the desktop mode (G19).
         if let Some(left) = previous.filter(|left| Some(*left) != id) {
             self.release_mode_lease(left, crate::mode_lease_queue::EndReason::FocusLost);
@@ -291,8 +297,12 @@ impl State {
         }
         // The model focus moved (keyboard focus only when not pinned): the old window's lock or
         // confine lets go, and the pointer re-syncs, releasing any capture the layer now holds.
+        // Every focus change ends a capture whose owner no longer holds the keyboard, including the
+        // pinned case (layer keeps the keyboard) that skips the keyboard-change branch below.
+        self.release_unfocused_capture_owner();
         if previous != id {
             self.on_keyboard_focus_changed(previous);
+            self.capture_owner_transition();
         }
         // The geometry configure above is now outstanding: painting its new model rect with the
         // client's old buffer would be the intermediate scene rebuild the transaction avoids. The
@@ -315,7 +325,16 @@ impl State {
         // With no live locker the keyboard is cleared, never handed to a window behind the lock.
         let surface = self.lock_surface().map(|lock| lock.wl_surface().clone());
         if let Some(keyboard) = self.seat.get_keyboard() {
+            let moved = keyboard.current_focus() != surface;
+            // Read before set_focus, as set_keyboard_focus_released does, so the old window is named.
+            let previous = self.focused;
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+            // Keyboard focus left the previous window: its lock or confine must end now, as in
+            // `set_focus`, or the pointer stays constrained behind the lock screen.
+            if moved {
+                self.on_keyboard_focus_changed(previous);
+                self.capture_owner_transition();
+            }
         }
         true
     }
@@ -351,6 +370,7 @@ impl State {
             self.set_x11_input_focus(&window);
         }
         self.on_keyboard_focus_changed(previous);
+        self.capture_owner_transition();
         self.request_redraw();
     }
 }

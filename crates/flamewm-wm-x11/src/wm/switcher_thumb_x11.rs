@@ -7,11 +7,49 @@
 
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
+use x11rb::protocol::render::{
+    ConnectionExt as _, CreatePictureAux, Fixed, PictOp, Pictforminfo, Pictformat, PictType,
+    Transform,
+};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt, GetImageReply, ImageFormat, MapState,
 };
 
 use super::switcher_thumb_provider::{Capture, ThumbSource, WindowState};
+use super::switcher_thumbs::thumb_size;
+
+/// Server-side scratch objects of the RENDER path, freed on every exit.
+enum Scratch {
+    Pixmap(u32),
+    Picture(u32),
+}
+
+/// Render transform entries `[m11, m13, m22, m23]` (16.16 fixed point, destination to source)
+/// that map a `dst_w` x `dst_h` picture onto the `w` x `h` window at `(x, y)` of the frame pixmap.
+/// `None` for any zero size or when a scale does not fit a fixed-point entry.
+fn scale_matrix(x: i16, y: i16, w: u16, h: u16, dst_w: u16, dst_h: u16) -> Option<[Fixed; 4]> {
+    if w == 0 || h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let ratio = |src: u16, dst: u16| -> Option<Fixed> {
+        let (src, dst) = (u64::from(src), u64::from(dst));
+        Fixed::try_from((src * 65536 + dst / 2) / dst).ok()
+    };
+    Some([
+        ratio(w, dst_w)?,
+        i32::from(x) * 65536,
+        ratio(h, dst_h)?,
+        i32::from(y) * 65536,
+    ])
+}
+
+/// First direct picture format at `depth`, which matches the frame's pixmap.
+fn direct_format(formats: &[Pictforminfo], depth: u8) -> Option<Pictformat> {
+    formats
+        .iter()
+        .find(|f| f.type_ == PictType::DIRECT && f.depth == depth)
+        .map(|f| f.id)
+}
 
 /// Only an explicit `1` locks; unset, zero or any other value means unlocked.
 fn locked_value(value: u32) -> bool {
@@ -61,13 +99,111 @@ impl<C: Connection> ThumbSource for X11ThumbSource<'_, C> {
         }
         match (self.redirected_frame)(window) {
             // The client's geometry is relative to its frame, so the frame's pixmap is cropped to it.
-            Some(frame) => self.capture_redirected(frame, geom.x, geom.y, geom.width, geom.height),
+            Some(frame) => self
+                .capture_redirected_scaled(frame, geom.x, geom.y, geom.width, geom.height)
+                .or_else(|| {
+                    self.capture_redirected(frame, geom.x, geom.y, geom.width, geom.height)
+                }),
             None => self.capture_drawable(window, 0, 0, geom.width, geom.height),
         }
     }
 }
 
 impl<C: Connection> X11ThumbSource<'_, C> {
+    /// RENDER path: the server scales the frame's composite pixmap into a thumbnail-sized pixmap,
+    /// so only the thumbnail crosses the wire. Returns the thumbnail-sized capture, which
+    /// `capture_to_thumb` keeps as is. `None` on any failure, and the caller falls back to
+    /// `capture_redirected`. Every scratch object is freed on every exit.
+    fn capture_redirected_scaled(&self, frame: u32, x: i16, y: i16, w: u16, h: u16) -> Option<Capture> {
+        let (dw, dh) = thumb_size(u32::from(w), u32::from(h))?;
+        let (dw, dh) = (u16::try_from(dw).ok()?, u16::try_from(dh).ok()?);
+        let matrix = scale_matrix(x, y, w, h, dw, dh)?;
+        let conn = self.conn;
+        conn.render_query_version(0, 11).ok()?.reply().ok()?;
+        let formats = conn.render_query_pict_formats().ok()?.reply().ok()?;
+        let depth = conn.get_geometry(frame).ok()?.reply().ok()?.depth;
+        let format = direct_format(&formats.formats, depth)?;
+        let mut scratch = Vec::with_capacity(4);
+        let capture = self.scaled_into(frame, format, depth, matrix, (dw, dh), &mut scratch);
+        for object in scratch.into_iter().rev() {
+            // Unchecked: a failed free only leaves an error event that x11rb discards.
+            match object {
+                Scratch::Picture(id) => drop(conn.render_free_picture(id)),
+                Scratch::Pixmap(id) => drop(conn.free_pixmap(id)),
+            }
+        }
+        capture
+    }
+
+    /// Body of `capture_redirected_scaled`: every object it creates is recorded in `scratch`
+    /// before its request goes out, so the caller can free it whatever happens here.
+    fn scaled_into(
+        &self,
+        frame: u32,
+        format: Pictformat,
+        depth: u8,
+        matrix: [Fixed; 4],
+        (dw, dh): (u16, u16),
+        scratch: &mut Vec<Scratch>,
+    ) -> Option<Capture> {
+        let conn = self.conn;
+        let named = conn.generate_id().ok()?;
+        scratch.push(Scratch::Pixmap(named));
+        conn.composite_name_window_pixmap(frame, named)
+            .ok()?
+            .check()
+            .ok()?;
+        let src = conn.generate_id().ok()?;
+        scratch.push(Scratch::Picture(src));
+        conn.render_create_picture(src, named, format, &CreatePictureAux::new())
+            .ok()?
+            .check()
+            .ok()?;
+        let dst_pixmap = conn.generate_id().ok()?;
+        scratch.push(Scratch::Pixmap(dst_pixmap));
+        conn.create_pixmap(depth, dst_pixmap, self.root, dw, dh)
+            .ok()?
+            .check()
+            .ok()?;
+        let dst = conn.generate_id().ok()?;
+        scratch.push(Scratch::Picture(dst));
+        conn.render_create_picture(dst, dst_pixmap, format, &CreatePictureAux::new())
+            .ok()?
+            .check()
+            .ok()?;
+        // Destination pixel (dx, dy) samples the source at matrix * (dx, dy, 1); the source
+        // offset is folded into the transform, so the composite starts at zero.
+        let transform = Transform {
+            matrix11: matrix[0],
+            matrix12: 0,
+            matrix13: matrix[1],
+            matrix21: 0,
+            matrix22: matrix[2],
+            matrix23: matrix[3],
+            matrix31: 0,
+            matrix32: 0,
+            matrix33: 1 << 16,
+        };
+        conn.render_set_picture_transform(src, transform)
+            .ok()?
+            .check()
+            .ok()?;
+        conn.render_set_picture_filter(src, b"good", &[])
+            .ok()?
+            .check()
+            .ok()?;
+        conn.render_composite(PictOp::SRC, src, x11rb::NONE, dst, 0, 0, 0, 0, 0, 0, dw, dh)
+            .ok()?
+            .check()
+            .ok()?;
+        let image = conn
+            .get_image(ImageFormat::Z_PIXMAP, dst_pixmap, 0, 0, dw, dh, !0)
+            .ok()?
+            .reply()
+            .ok()?;
+        capture_from_image(image, dw, dh)
+    }
+
     /// Reads the frame's composite pixmap. `None` while the frame is unmapped (no pixmap exists).
     fn capture_redirected(&self, frame: u32, x: i16, y: i16, w: u16, h: u16) -> Option<Capture> {
         let pixmap = self.conn.generate_id().ok()?;
@@ -130,6 +266,22 @@ mod tests {
         assert!(!locked_value(0));
         assert!(locked_value(1));
         assert!(!locked_value(2));
+    }
+
+    #[test]
+    fn scale_matrix_maps_destination_to_source_window() {
+        // 200x120 window at (40, 30) fitted into 160x96: scale 1.25, offset in 16.16 fixed point.
+        assert_eq!(
+            scale_matrix(40, 30, 200, 120, 160, 96),
+            Some([81920, 40 * 65536, 81920, 30 * 65536])
+        );
+        // Same size: identity scale, no offset.
+        assert_eq!(
+            scale_matrix(0, 0, 80, 60, 80, 60),
+            Some([65536, 0, 65536, 0])
+        );
+        assert_eq!(scale_matrix(0, 0, 0, 60, 80, 60), None);
+        assert_eq!(scale_matrix(0, 0, 80, 60, 0, 60), None);
     }
 
     use x11rb::protocol::composite::Redirect;
@@ -215,6 +367,94 @@ mod tests {
             &cap.data, cap.width, cap.height, cap.stride,
         );
         assert!(thumb.is_some_and(|(_, _, px)| px.iter().any(|&b| b != 0)));
+    }
+
+    /// Scaled RENDER capture on a private Xvfb with Composite and RENDER:
+    /// `DISPLAY=:N cargo test -p flamewm-wm-x11 occluded_window_scaled -- --ignored --nocapture`.
+    /// Same scene as `occluded_window_captures_its_drawn_colour`, but the thumbnail comes from the
+    /// server-side scale. It must be the `thumb_size` box, and its interior must be the drawn green.
+    #[test]
+    #[ignore = "needs DISPLAY with Composite and RENDER (Xvfb +extension Composite)"]
+    fn occluded_window_scaled_captures_its_drawn_colour() {
+        let (conn, screen_num) = x11rb::connect(None).expect("DISPLAY");
+        let screen = conn.setup().roots[screen_num].clone();
+        let frame = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            frame,
+            screen.root,
+            100,
+            100,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new().background_pixel(0),
+        )
+        .unwrap();
+        let client = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            client,
+            frame,
+            40,
+            30,
+            200,
+            120,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new().background_pixel(0x0000_ff00),
+        )
+        .unwrap();
+        conn.composite_redirect_window(frame, Redirect::AUTOMATIC)
+            .unwrap();
+        conn.map_window(client).unwrap();
+        conn.map_window(frame).unwrap();
+        let cover = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            cover,
+            screen.root,
+            0,
+            0,
+            600,
+            400,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0x0000_00ff),
+        )
+        .unwrap();
+        conn.map_window(cover).unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        let iconic = |_: u32| false;
+        let redirected = |w: u32| (w == client).then_some(frame);
+        let source = X11ThumbSource {
+            conn: &conn,
+            lock_atom: lock_atom(&conn),
+            root: screen.root,
+            iconic: &iconic,
+            redirected_frame: &redirected,
+        };
+        let cap = source
+            .capture_redirected_scaled(frame, 40, 30, 200, 120)
+            .expect("RENDER scaled capture");
+        assert_eq!((cap.width, cap.height), (160, 96));
+        // Inner pixels, away from the one-pixel filter fringe at the client edge.
+        for row in cap.data.chunks_exact(cap.stride).take(cap.height as usize).skip(2).take(92) {
+            for px in row[8..(cap.width as usize - 2) * 4].as_chunks::<4>().0 {
+                assert_eq!(&px[..3], &[0x00, 0xff, 0x00], "scaled pixel must be the drawn colour");
+            }
+        }
+        let thumb = crate::wm::switcher_thumbs::capture_to_thumb(
+            &cap.data, cap.width, cap.height, cap.stride,
+        );
+        assert!(thumb.is_some_and(|(w, h, _)| (w, h) == (160, 96)));
     }
 
     /// Live refresh and last-frame proof on a private Xvfb with Composite and DAMAGE:
