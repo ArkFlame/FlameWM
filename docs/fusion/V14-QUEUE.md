@@ -175,3 +175,6 @@ screencopy.rs: PendingCopy.output:String + overlay_cursor:bool; capture_output_n
 
 ## Scene damage consumer + per-output veto (a5d1de0ee841ccaae) UNBUILT
 CORRECTION: scene damage consumer IS wired (drm/mod.rs:2028 paint_scene_damage, :2139 scene_owed_to_output); scout was wrong; stale dead_code allows replaced by cfg_attr(not drm) in redraw.rs; +test a_merged_two_output_damage_reaches_both_outputs. drm/mod.rs: pure screencopy_vetoes_output + test, caller still maps every copy to None (all outputs vetoed) pending PendingCopy.output (now exists) -> wiring dispatched (adbf83a0f3f330f94). Game fast path overlay_clear still global (only caller before per-output loop). frame_pacing.rs:1326 dead_code allow cosmetic.
+
+## Dock backdrop reuse (a066df8d4a6a27352) UNBUILT
+dock_backdrop.rs: pure reuse_decision -> Reuse{SkipBuild,NeedElements}; skip real only for non-same-fields window moves/resizes (same-rect sites still build: stamp_matches_damage mutates commit counters); scene_beneath takes pre-sliced below from one scene_order walk (second front_to_back removed); 2 tests. Needs fmt --check; HashMap position maps left.
