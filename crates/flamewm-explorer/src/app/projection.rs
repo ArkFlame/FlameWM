@@ -334,6 +334,28 @@ impl ExplorerApp {
         Ok(())
     }
 
+    /// A rubber step that moved the selection: the overlay, each painted row whose selection flipped against
+    /// `before` (read by `marquee_selected_slots` before the event), and the selection count. Rows that did not
+    /// flip keep their text, icon and fill; a full pass would rewrite all of them.
+    pub(crate) fn project_rubber_step(&self, doc:&mut impl UiDocumentAccess, before:&[bool;ROW_SLOTS])->Result<(),String>{
+        self.project_rubber(doc)?;
+        let rows=self.visible_rows();
+        let origin=self.origin(rows);
+        let tab=self.model.tab();
+        let ids=IdTables::get();
+        for (slot,was) in before.iter().enumerate().take(ROW_SLOTS.min(rows+2)) {
+            let index=flamewm_explorer::row_slot_index(origin,slot);
+            let Some(entry)=self.entry_at(index) else {continue};
+            let selected=tab.selected_paths.contains(&entry.path);
+            if selected==*was {continue;}
+            doc.background(&ids.rows[slot].row,if self.drop_folder.as_deref()==Some(entry.path.as_path()) || selected {
+                self.theme.selected()
+            } else if index%2==0 {self.theme.clear()} else {self.theme.row_alternate()})?;
+        }
+        doc.text_ref("status-count",cached_count(tab.entries.len(),tab.selected_paths.len()).as_str())?;
+        Ok(())
+    }
+
     /// Whether each `MENU_ITEMS` entry is offered for the current context, cached until that context
     /// changes. `offered_formats` walks `PATH` with a stat per directory; recomputing the flags on every
     /// wake while a menu is open put filesystem work on the UI thread per frame.

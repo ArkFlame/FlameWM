@@ -139,6 +139,10 @@ struct WatcherState {
     pending: HashMap<u32, Pending>,
     layouts: BTreeMap<ItemKey, LayoutReply>,
     iconless_reported: BTreeSet<ItemKey>,
+    /// Signal-driven refreshes waiting for the end of the current bus drain. A burst of `New*`
+    /// signals for one item becomes one `GetAll`, sent after every signal in the drain was seen,
+    /// so its reply reflects the item's state at least as new as the last of those signals.
+    dirty: BTreeMap<ItemKey, Refresh>,
     /// Single byte-bounded owner of decoded ARGB. Item snapshots keep only keys.
     icons: IconCache,
 }
@@ -178,7 +182,10 @@ impl TrayWatcher {
     /// Drains pending bus traffic. Returns the number of messages visited.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         let Self { pump, state } = self;
-        pump.on_ready(|message| state.handle(pump, message))
+        let visited = pump.on_ready(|message| state.handle(pump, message));
+        // Sent once per item after the whole drain, even when the drain itself reported an error.
+        state.flush_dirty(pump);
+        visited
     }
 
     /// Current items in key order with their reduced properties.
@@ -446,7 +453,7 @@ impl WatcherState {
                 sender.as_deref().unwrap_or_default(),
                 path.as_deref().unwrap_or_default(),
             ) {
-                self.request_props(pump, &key, refresh);
+                self.mark_dirty(key, refresh);
             }
             return MessageDisposition::Handled;
         }
@@ -477,6 +484,26 @@ impl WatcherState {
         self.layouts.retain(|key, _| registry.get(key).is_some());
         self.iconless_reported
             .retain(|key| registry.get(key).is_some());
+    }
+
+    /// Queues a signal-driven refresh. Repeated signals for one item union their refreshes.
+    fn mark_dirty(&mut self, key: ItemKey, refresh: Refresh) {
+        self.dirty
+            .entry(key)
+            .and_modify(|held| *held = held.union(refresh))
+            .or_insert(refresh);
+    }
+
+    /// Sends one `GetAll` per dirty item still registered. Items removed during the drain are skipped.
+    fn flush_dirty(&mut self, pump: &BusPump) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        for (key, refresh) in std::mem::take(&mut self.dirty) {
+            if self.registry.get(&key).is_some() {
+                self.request_props(pump, &key, refresh);
+            }
+        }
     }
 
     fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) {

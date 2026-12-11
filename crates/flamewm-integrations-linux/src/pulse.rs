@@ -67,8 +67,19 @@ impl PulseAdapter {
         let mainloop = Rc::new(RefCell::new(mainloop));
         let context = Rc::new(RefCell::new(None));
         let controller = Arc::new(Mutex::new(PulseController::default()));
+        // Identical snapshots are dropped here, before the consumer's wake source fires. Every
+        // reconcile republishes the full state, so an event that changed nothing used to wake the
+        // shell for an equal value. Generation changes still publish, since they alter the snapshot.
+        let mut last_published: Option<AudioSnapshot> = None;
+        let mut on_snapshot = on_snapshot;
         let on_snapshot: Arc<Mutex<Box<SnapshotCallback>>> =
-            Arc::new(Mutex::new(Box::new(on_snapshot)));
+            Arc::new(Mutex::new(Box::new(move |snapshot: AudioSnapshot| {
+                if last_published.as_ref() == Some(&snapshot) {
+                    return;
+                }
+                last_published = Some(snapshot.clone());
+                on_snapshot(snapshot);
+            })));
         let timer = Rc::new(RefCell::new(None));
 
         let timer_callback = {

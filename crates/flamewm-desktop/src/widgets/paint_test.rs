@@ -119,6 +119,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         mutations: None,
         wallpaper_mean_generation: None,
         published_wallpaper_mean: None,
+        listing_projection_stale: false,
     }
 }
 

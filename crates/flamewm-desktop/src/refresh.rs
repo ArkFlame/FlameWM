@@ -4,6 +4,12 @@ use flamewm_control_core::ControlError;
 use std::borrow::Cow;
 
 pub(crate) fn rescan_desktop(state: &mut DesktopState) -> Result<(), String> {
+    rescan_desktop_changed(state).map(|_| ())
+}
+
+/// Rescan that reports whether the listing (items, names, kinds, cells) differs from the previous
+/// one. `false` means the model is byte-equal to before, so nothing downstream needs projecting.
+pub(crate) fn rescan_desktop_changed(state: &mut DesktopState) -> Result<bool, String> {
     state
         .model
         .rescan_with_grids(
@@ -12,7 +18,6 @@ pub(crate) fn rescan_desktop(state: &mut DesktopState) -> Result<(), String> {
             &state.output_grids,
             state.grid,
         )
-        .map(|_| ())
         .map_err(|error| format!("{error:?}"))
 }
 
@@ -455,9 +460,16 @@ pub(crate) fn refresh_if_changed(
     }
     inotify_rescan_counter().increment();
     let _span = rescan_point().start();
-    rescan_desktop(state)?;
-    refresh_launchers(state);
-    sync_document(document, state)?;
+    let listing_changed = rescan_desktop_changed(state)?;
+    let launchers_changed = refresh_launchers(state);
+    // A burst that leaves the listing and every launcher's projected fields equal (an attribute
+    // touch, a write to a plain file, a rewrite of an identical .desktop file) has nothing to
+    // project or repaint. The model and caches are already current, so skip the sync.
+    if listing_changed || launchers_changed || state.listing_projection_stale {
+        state.listing_projection_stale = true;
+        sync_document(document, state)?;
+        state.listing_projection_stale = false;
+    }
     update_gauges(state);
     Ok(())
 }
@@ -505,10 +517,15 @@ pub(crate) fn refresh_workspace_projection(
 /// file stamp is unchanged is reused, and an entry the directory watch never
 /// named skips the stat entirely, so a rescan triggered by any other file in the
 /// desktop directory does not re-read, re-parse, or even stat every launcher.
-pub(crate) fn refresh_launchers(state: &mut DesktopState) {
+///
+/// Returns `true` when a launcher's projected fields (label, icon, validity) differ from the cached
+/// ones, or a launcher left the cache. A stamp-only change that parses to the same fields is not a
+/// projection change, so the caller can skip the document sync for it.
+pub(crate) fn refresh_launchers(state: &mut DesktopState) -> bool {
     let changed = state.changed.take();
     let mut previous = std::mem::take(&mut state.launchers);
     let mut next = BTreeMap::new();
+    let mut projected_changed = false;
     for item in state.model.items() {
         if item.kind != DesktopItemKind::DesktopLauncher {
             continue;
@@ -526,14 +543,23 @@ pub(crate) fn refresh_launchers(state: &mut DesktopState) {
                 if stamp == held.stamp && stamp.modified.is_some() {
                     held
                 } else {
-                    parse_launcher(&item.path, stamp)
+                    let parsed = parse_launcher(&item.path, stamp);
+                    projected_changed |= parsed.icon != held.icon
+                        || parsed.name != held.name
+                        || parsed.valid != held.valid;
+                    parsed
                 }
             }
-            None => parse_launcher(&item.path, launcher_stamp(&item.path)),
+            None => {
+                projected_changed = true;
+                parse_launcher(&item.path, launcher_stamp(&item.path))
+            }
         };
         next.insert(item.path.clone(), meta);
     }
+    projected_changed |= !previous.is_empty();
     state.launchers = next;
+    projected_changed
 }
 
 /// File identity for launcher cache reuse. An unreadable file yields `modified: None`, which is

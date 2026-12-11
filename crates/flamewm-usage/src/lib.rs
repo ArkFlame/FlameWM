@@ -237,12 +237,21 @@ pub fn widget_visible(states: &[CredentialState]) -> bool {
 /// at or past it is `Expired`, and an unparseable or token-less body is `Missing`.
 #[must_use]
 pub fn parse_claude_credential_state(body: &str, now_ms: i64) -> CredentialState {
-    if parse_claude_credentials(body).is_none() {
+    // One JSON parse: the token check and `expiresAt` read the same `claudeAiOauth` object.
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return CredentialState::Missing;
+    };
+    let oauth = root.get("claudeAiOauth");
+    let has_token = oauth
+        .and_then(|oauth| oauth.get("accessToken"))
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    if !has_token {
         return CredentialState::Missing;
     }
-    let expires_at = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|root| root.get("claudeAiOauth")?.get("expiresAt")?.as_i64());
+    let expires_at = oauth
+        .and_then(|oauth| oauth.get("expiresAt"))
+        .and_then(Value::as_i64);
     match expires_at {
         Some(expires) if expires <= now_ms => CredentialState::Expired,
         _ => CredentialState::Present,

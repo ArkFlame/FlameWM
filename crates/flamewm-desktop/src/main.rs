@@ -317,6 +317,7 @@ pub fn main() -> Result<(), String> {
             mutations: None,
             wallpaper_mean_generation: None,
             published_wallpaper_mean: None,
+            listing_projection_stale: false,
         };
         refresh_launchers(&mut state);
         update_gauges(&state);

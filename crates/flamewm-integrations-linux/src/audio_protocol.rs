@@ -20,6 +20,8 @@ use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
     AudioTarget, AudioVolumeAction, ServiceAvailability,
 };
+use std::fmt::Write as _;
+
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 /// One WM request to the audio helper.
@@ -84,8 +86,13 @@ pub fn parse_request(line: &str) -> FlameResult<AudioRequest> {
 /// Format a whole snapshot block, including the `end` line and trailing newlines.
 #[must_use]
 pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
-    let mut out = format!(
-        "snapshot {} {} {} {} {} {}\n",
+    // Written straight into one buffer: a per-line `format!` + `push_str` allocated a String for
+    // every endpoint and stream on each helper emit. The bytes are unchanged.
+    let mut out =
+        String::with_capacity(64 + 96 * (snapshot.endpoints.len() + snapshot.streams.len()));
+    let _ = writeln!(
+        out,
+        "snapshot {} {} {} {} {} {}",
         encode_availability(snapshot.availability),
         snapshot.generation,
         snapshot.server_generation,
@@ -94,8 +101,9 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
         escape(&snapshot.sink_name)
     );
     for endpoint in &snapshot.endpoints {
-        out.push_str(&format!(
-            "endpoint {} {} {} {} {} {} {}\n",
+        let _ = writeln!(
+            out,
+            "endpoint {} {} {} {} {} {} {}",
             encode_endpoint_kind(endpoint.kind),
             endpoint.id,
             endpoint.volume_percent,
@@ -103,11 +111,12 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
             u8::from(endpoint.is_default),
             escape(&endpoint.name),
             escape(&endpoint.description)
-        ));
+        );
     }
     for stream in &snapshot.streams {
-        out.push_str(&format!(
-            "stream {} {} {} {} {} {} {} {} {} {}\n",
+        let _ = writeln!(
+            out,
+            "stream {} {} {} {} {} {} {} {} {} {}",
             stream.id,
             stream.endpoint_id,
             stream.volume_percent,
@@ -118,7 +127,7 @@ pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
             encode_optional(stream.icon_name.as_deref()),
             encode_optional(stream.process_binary.as_deref()),
             encode_optional(stream.media_name.as_deref()),
-        ));
+        );
     }
     out.push_str("end\n");
     out

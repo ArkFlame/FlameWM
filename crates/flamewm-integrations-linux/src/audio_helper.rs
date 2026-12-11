@@ -96,10 +96,21 @@ impl AudioHelper {
         args: Vec<String>,
         on_snapshot: SnapshotCallback,
     ) -> FlameResult<Self> {
+        // A respawned or re-reporting helper often publishes the state it already reported. Those
+        // repeats are dropped here so the consumer's wake source fires only for a real change.
+        let mut on_snapshot = on_snapshot;
+        let mut last_published: Option<AudioSnapshot> = None;
+        let deduped: SnapshotCallback = Box::new(move |snapshot: AudioSnapshot| {
+            if last_published.as_ref() == Some(&snapshot) {
+                return;
+            }
+            last_published = Some(snapshot.clone());
+            on_snapshot(snapshot);
+        });
         let core = Arc::new(Core {
             program,
             args,
-            on_snapshot: Arc::new(Mutex::new(on_snapshot)),
+            on_snapshot: Arc::new(Mutex::new(deduped)),
             process: Arc::new(Mutex::new(Process::default())),
         });
         let (sender, receiver) = mpsc::channel::<String>();
@@ -508,7 +519,9 @@ mod tests {
         wait_for(|| helper.child_pid().is_some());
         let second = helper.child_pid().expect("respawned child");
         assert_ne!(first, second);
-        wait_for(|| lock(&seen).len() == 2);
+        // The respawned helper reports the same snapshot as the first, so it is dropped as a repeat
+        // and only the first delivery reaches the consumer.
+        assert_eq!(lock(&seen).len(), 1);
     }
 
     #[test]

@@ -82,6 +82,11 @@ impl<B: AsRef<[u8]>> RawImage<B> {
 
 const MAX_IMAGE_JOBS: usize = 8;
 const MAX_IMAGE_JOBS_PER_SENDER: usize = 2;
+/// A job still outstanding this long after its submission is given up for polling purposes: it no
+/// longer keeps the reactor on the fast image poll, so a hung or queued-behind-hung decode cannot
+/// hold a wake every 16 ms forever. It still counts against the job limits, and its result is still
+/// applied if it arrives later.
+const IMAGE_JOB_GIVE_UP: Duration = Duration::from_secs(2);
 
 struct ImageJob {
     id: u32,
@@ -103,11 +108,19 @@ pub(super) struct ImageWorker {
     channels: Option<(mpsc::SyncSender<ImageJob>, mpsc::Receiver<ImageResult>)>,
     // Includes results not yet consumed; keys disappear when the last job finishes.
     pending: BTreeMap<Option<String>, usize>,
+    // Submission time of each outstanding job, oldest first. The worker is one FIFO thread, so
+    // results arrive in this order and each consumed result pops the front. Empty exactly when
+    // `pending` is empty.
+    submitted: VecDeque<Instant>,
 }
 
 impl ImageWorker {
+    /// True while the newest outstanding job is younger than `IMAGE_JOB_GIVE_UP`. Once it is older,
+    /// every outstanding job is stuck or queued behind a stuck decode, so nothing polls for it.
     pub(super) fn has_work(&self) -> bool {
-        !self.pending.is_empty()
+        self.submitted
+            .back()
+            .is_some_and(|at| at.elapsed() < IMAGE_JOB_GIVE_UP)
     }
 
     pub(super) fn submit(
@@ -176,6 +189,7 @@ impl ImageWorker {
             })
             .ok()?;
         *self.pending.entry(sender).or_default() += 1;
+        self.submitted.push_back(Instant::now());
         Some(ticket)
     }
 
@@ -194,9 +208,11 @@ impl ImageWorker {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.channels = None;
                     self.pending.clear();
+                    self.submitted.clear();
                     break;
                 }
             };
+            self.submitted.pop_front();
             if let Some(count) = self.pending.get_mut(&result.sender) {
                 *count -= 1;
                 if *count == 0 {
@@ -257,6 +273,7 @@ mod worker_tests {
         let mut worker = ImageWorker {
             channels: Some((jobs, results)),
             pending: BTreeMap::from([(None, 2)]),
+            submitted: VecDeque::from([Instant::now(), Instant::now()]),
         };
         let stale = Arc::new(());
         let current = Arc::new(());

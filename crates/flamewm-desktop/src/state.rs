@@ -217,6 +217,9 @@ pub(crate) struct DesktopState {
     pub(crate) wallpaper_mean_generation: Option<u64>,
     /// Mean last published to the settings owner.
     pub(crate) published_wallpaper_mean: Option<u32>,
+    /// A listing sync was started and has not completed (it failed). The next directory burst
+    /// projects again even when its listing is unchanged, as it did before the listing skip.
+    pub(crate) listing_projection_stale: bool,
 }
 
 #[derive(Clone)]

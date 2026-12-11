@@ -529,6 +529,8 @@ impl NotificationProvider {
     fn apply_images(&mut self, now: Instant) {
         self.images
             .apply_ready(&mut self.notifications, &mut self.updates);
+        // The fast poll only runs while a recent decode is outstanding; `has_work` gives up on
+        // older jobs, so a stuck decode leaves no 16 ms wake behind.
         self.image_deadline = self.images.has_work().then(|| now + IMAGE_POLL_INTERVAL);
     }
 

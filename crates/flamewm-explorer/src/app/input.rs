@@ -48,6 +48,20 @@ impl ExplorerApp {
         (x.clamp(SIDEBAR_WIDTH,self.window.0.max(SIDEBAR_WIDTH)),y.clamp(top,bottom))
     }
 
+    /// Selection flag of each painted row slot (the slots and entries `project_rows` paints), read before a
+    /// rubber step. `project_rubber_step` compares against it, so the step repaints exactly the rows whose
+    /// selection flipped, including any shift caused by a scroll since the last paint.
+    pub(crate) fn marquee_selected_slots(&self)->[bool;ROW_SLOTS] {
+        let rows=self.visible_rows();
+        let origin=self.origin(rows);
+        let tab=self.model.tab();
+        let mut selected=[false;ROW_SLOTS];
+        for (slot,flag) in selected.iter_mut().enumerate().take(ROW_SLOTS.min(rows+2)) {
+            if let Some(entry)=self.entry_at(flamewm_explorer::row_slot_index(origin,slot)) {*flag=tab.selected_paths.contains(&entry.path);}
+        }
+        selected
+    }
+
     pub(crate) fn event(&mut self,e:&UiActionEvent) {
         let action=e.action.as_str();
         // A wheel notch or a scrollbar drag moves only the row window and the thumb. Everything else
