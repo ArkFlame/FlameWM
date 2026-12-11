@@ -74,6 +74,8 @@ pub(crate) fn set_obscured(
             // leaving it set made the next poll run one more no-op sync.
             state.widgets.media_dirty = false;
             state.widgets.sync_key = None;
+            // `sample` re-reads /proc/uptime for any card that shows it, so the cached uptime is
+            // current before `arm` derives the next text boundary and the sync draws it.
             state.widgets.sample();
             state.widgets.arm(Instant::now());
             sync_widgets(document, state)

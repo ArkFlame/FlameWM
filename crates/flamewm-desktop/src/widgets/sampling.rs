@@ -87,13 +87,18 @@ impl WidgetState {
         // (hourly past one day), so they wake at that boundary. When a stat sampler is already
         // running it refreshes uptime too, and no second deadline is needed.
         self.uptime_due = (uptime && !sampling).then(|| {
-            let delay_ms = match uptime_centiseconds() {
-                // Value not sampled yet: the first poll takes it, then the boundary is computed.
-                Some(_) if self.samples.uptime_seconds.is_none() => 1,
-                Some(centis) => ms_until_uptime_text_change(centis),
-                // Unreadable /proc/uptime: fall back to a slow check instead of a zero deadline,
-                // which would spin the reactor.
-                None => 60_000,
+            // Unknown value (not sampled yet, or the last read failed): retry on a bounded one
+            // second delay. A near-zero deadline here would fire again at once on every poll
+            // whenever the read keeps failing, which spins the reactor.
+            const UPTIME_RETRY_MS: u64 = 1_000;
+            let delay_ms = if self.samples.uptime_seconds.is_none() {
+                UPTIME_RETRY_MS
+            } else {
+                match uptime_centiseconds() {
+                    Some(centis) => ms_until_uptime_text_change(centis),
+                    // Unreadable /proc/uptime with a cached value: slow check, never a zero deadline.
+                    None => 60_000,
+                }
             };
             Instant::now() + Duration::from_millis(delay_ms)
         });
