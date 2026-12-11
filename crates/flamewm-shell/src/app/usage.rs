@@ -90,7 +90,7 @@ pub(super) fn credential_files(
 }
 
 /// Stats each file once; the mtime and length are the only things read on a cache check, never the
-/// contents. The stat runs on the UI thread: one `metadata` call per credential file (at most two).
+/// contents. Runs on the probe worker: one `metadata` call per credential file (at most two).
 fn probe_key(
     providers: &[UsageProvider],
     files: Vec<PathBuf>,
@@ -260,16 +260,41 @@ impl ShellLoop {
         now: Instant,
         settings_changed: bool,
     ) {
+        // Apply a finished probe first. The worker sends its result before the wake, so it is queued.
+        if let Some(rx) = self.usage_probe_inflight.as_ref() {
+            match rx.try_recv() {
+                Ok(visible) => {
+                    self.usage_probe_inflight = None;
+                    self.apply_usage_widget_visible(runtime, visible);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.usage_probe_inflight = None;
+                }
+            }
+        }
         let due = self
             .usage_probed_at
             .is_none_or(|at| now.duration_since(at) >= USAGE_PROBE_INTERVAL);
-        if !(due || settings_changed) {
+        // One probe at a time. While one runs, `usage_probed_at` stays old, so the next probe is due as
+        // soon as the result lands.
+        if !(due || settings_changed) || self.usage_probe_inflight.is_some() {
             return;
         }
         self.usage_probed_at = Some(now);
         let (providers, _) =
             crate::entry::settings_projection::usage::usage_settings(self.settings_cache.as_ref());
-        let visible = probe_widget_visible_cached(&providers, now, settings_changed);
+        // Credential stats and reads run on a worker; the UI thread only applies the answer.
+        let waker = self.result_wake.waker();
+        self.usage_probe_inflight = Some(flamewm_shell::weather_host::spawn_worker(
+            "flamewm-usage-probe",
+            waker,
+            move || probe_widget_visible_cached(&providers, now, settings_changed),
+        ));
+    }
+
+    /// Stores the widget visibility and reprojects the panel tray when it changed.
+    fn apply_usage_widget_visible(&mut self, runtime: &mut SurfaceRuntime, visible: bool) {
         if !crate::entry::settings_projection::set_usage_widget_visible(visible) {
             return;
         }

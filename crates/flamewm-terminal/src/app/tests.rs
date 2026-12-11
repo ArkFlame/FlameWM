@@ -570,6 +570,7 @@ fn a_visible_suggestion_still_accepts_tab_and_stays_inside_its_pane() {
     let _ = std::fs::remove_file(&store);
     let mut history = History::open(Some(store.clone()), &[]);
     history.record("ls -la").expect("record a command");
+    history.flush().expect("store writes land");
     let mut app = test_app();
     app.history = history;
     let (_first, focused) = split_tab(&mut app, Axis::Columns);

@@ -249,6 +249,8 @@ pub(crate) struct ShellLoop {
     pub(crate) usage_projected_at: Option<std::time::Instant>,
     /// Last credentials probe for the tray widget (`app::usage::probe_usage_widget`).
     pub(crate) usage_probed_at: Option<std::time::Instant>,
+    /// Widget probe running on a worker (`app::usage::probe_usage_widget`); its visibility is applied on arrival.
+    pub(crate) usage_probe_inflight: Option<std::sync::mpsc::Receiver<bool>>,
     /// Settings revision and whether a snapshot was present when the usage providers were last
     /// configured; only a settings snapshot can change them, so idle turns skip the rebuild.
     pub(crate) usage_settings_key: Option<(u64, bool)>,
@@ -390,6 +392,7 @@ impl ShellLoop {
             usage: flamewm_shell::usage_host::UsageHost::default(),
             usage_projected_at: None,
             usage_probed_at: None,
+            usage_probe_inflight: None,
             usage_settings_key: None,
             usage_focus: None,
             media_focus: None,

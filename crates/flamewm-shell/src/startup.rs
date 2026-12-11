@@ -938,6 +938,11 @@ fn load_shell_snapshot(client: &ControlClient) -> Result<ShellSnapshot, String> 
     ShellSnapshot::load(client)
 }
 
+/// Bound on the first-frame bootstrap call (was the 10 s default). Panel geometry and struts come from this
+/// snapshot, so the first frame cannot be painted from defaults; a hung bus costs this long, then the offline
+/// snapshot takes over and the existing bus retry chain reattaches.
+const BOOTSTRAP_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Startup bootstrap: control signal subscription, then only the panel snapshot. Settings are
 /// fetched afterwards on a worker, so the first panel frame never waits for them.
 fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), String> {
@@ -948,7 +953,9 @@ fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), Strin
         },
         || {
             let client = connect_control()?;
-            load_shell_snapshot(&client)
+            let scope = flamewm_profiler::ProfilePoint::new("shell.startup.bootstrap_call");
+            let _s = scope.start();
+            ShellSnapshot::load_within(&client, BOOTSTRAP_CALL_TIMEOUT)
         },
     )
     .map(|(signal_client, snapshot)| (snapshot, signal_client))

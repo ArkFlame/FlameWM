@@ -110,7 +110,17 @@ impl ShellSnapshot {
     /// steady-state updates arrive via `ControlSignal` delivery, never by
     /// re-calling this loader.
     pub fn load(client: &ControlClient) -> Result<Self, String> {
-        let bootstrap = match client.call(&ControlRequest::GetShellBootstrap) {
+        Self::load_within(client, std::time::Duration::from_secs(10))
+    }
+
+    /// As [`Self::load`], with the call bounded by `timeout`. Startup uses a shorter bound so a hung
+    /// control bus cannot hold the first frame for the full default call timeout.
+    pub fn load_within(
+        client: &ControlClient,
+        timeout: std::time::Duration,
+    ) -> Result<Self, String> {
+        let request = ControlRequest::GetShellBootstrap;
+        let bootstrap = match client.call_with_timeout(&request, timeout) {
             Ok(ControlResponse::ShellBootstrap(snapshot)) => snapshot,
             Ok(response) => return Err(format!("GetShellBootstrap returned {response:?}")),
             Err(error) => return Err(format!("GetShellBootstrap failed: {}", error.message)),

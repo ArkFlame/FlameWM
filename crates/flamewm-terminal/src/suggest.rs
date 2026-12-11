@@ -9,6 +9,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
@@ -447,6 +451,73 @@ pub fn default_locations() -> (Option<PathBuf>, Vec<PathBuf>) {
     (store, seeds)
 }
 
+/// One unit of work for the store writer thread, run in arrival order.
+enum StoreJob {
+    /// One encoded store line to append (and compact when the store has grown past its trigger).
+    Append(String),
+    /// Answers once every earlier job has run.
+    Flush(SyncSender<()>),
+}
+
+/// Owns the background writer for one store file. Appends and compactions take the store lock on that thread,
+/// never on the UI thread. Lines are queued unbounded so none is dropped and their order is kept.
+struct StoreWriter {
+    jobs: Option<Sender<StoreJob>>,
+    worker: Option<JoinHandle<()>>,
+    /// Store size above which the writer compacts. Shared so the trigger can be read back.
+    compact_at: Arc<AtomicU64>,
+}
+
+impl StoreWriter {
+    fn spawn(path: PathBuf) -> Self {
+        let (jobs, inbox) = mpsc::channel::<StoreJob>();
+        let compact_at = Arc::new(AtomicU64::new(COMPACT_BYTES));
+        let trigger = Arc::clone(&compact_at);
+        let worker = thread::Builder::new()
+            .name("terminal-history".into())
+            .spawn(move || run_store_writer(&path, &inbox, &trigger))
+            .ok();
+        Self {
+            jobs: Some(jobs),
+            worker,
+            compact_at,
+        }
+    }
+}
+
+impl Drop for StoreWriter {
+    fn drop(&mut self) {
+        // Closing the channel lets the writer run every queued line first: dropping the window flushes.
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The writer loop. Keeps the same trigger as the old in-line path: compact when an append leaves the store above
+/// the trigger, then move the trigger to twice the compacted size (never below `COMPACT_BYTES`).
+fn run_store_writer(path: &Path, inbox: &Receiver<StoreJob>, trigger: &AtomicU64) {
+    let mut limit = COMPACT_BYTES;
+    for job in inbox {
+        match job {
+            StoreJob::Append(line) => {
+                let Ok(size) = append(path, &line) else {
+                    continue;
+                };
+                if size > limit && compact(path).is_ok() {
+                    let after = fs::metadata(path).map_or(COMPACT_BYTES, |meta| meta.len());
+                    limit = (after * 2).max(COMPACT_BYTES);
+                    trigger.store(limit, Ordering::Relaxed);
+                }
+            }
+            StoreJob::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
 /// The global "most used" command store as seen by this window.
 pub struct History {
     path: Option<PathBuf>,
@@ -461,9 +532,8 @@ pub struct History {
     checked: Option<Instant>,
     /// Reused tail buffer: a per-second refresh must not allocate.
     read_buf: Vec<u8>,
-    /// Store size above which `record` compacts. Compaction folds duplicates only, so a store of mostly distinct
-    /// commands stays large; the trigger then moves to twice its size instead of rewriting it on every record.
-    compact_at: u64,
+    /// Present exactly when `path` is set. Writes go through it; `record` only enqueues.
+    writer: Option<StoreWriter>,
 }
 
 impl History {
@@ -483,6 +553,7 @@ impl History {
                 let _ = atomic_write(path, &body);
             }
         }
+        let writer = path.clone().map(StoreWriter::spawn);
         let mut history = Self {
             path,
             trie: Trie::default(),
@@ -492,7 +563,7 @@ impl History {
             seq: 0,
             checked: None,
             read_buf: Vec::new(),
-            compact_at: COMPACT_BYTES,
+            writer,
         };
         let _ = history.sync();
         history
@@ -591,7 +662,9 @@ impl History {
         self.trie.add(&command, uses, self.seq);
     }
 
-    /// Counts one use of `command` in the store and in this window. Filtered commands are not stored.
+    /// Counts one use of `command` in the store. Filtered commands are not stored. Only enqueues the line for the
+    /// store writer, so the UI thread never waits on the lock; this window sees the use at its next `refresh`.
+    /// Errs only when the writer thread is gone.
     pub fn record(&mut self, command: &str) -> io::Result<()> {
         if !admissible(command) {
             return Ok(());
@@ -600,21 +673,26 @@ impl History {
         line.push_str("1\t");
         escape_into(&mut line, command);
         line.push('\n');
-        // The borrow of the path ends with the append, so the sync below can take the store mutably.
-        let size = match self.path.as_deref() {
-            Some(path) => append(path, &line)?,
-            None => return Ok(()),
+        let Some(writer) = self.writer.as_ref() else {
+            return Ok(());
         };
-        self.sync()?;
-        if size > self.compact_at {
-            if let Some(path) = self.path.as_deref() {
-                compact(path)?;
-                let after = fs::metadata(path).map_or(COMPACT_BYTES, |meta| meta.len());
-                self.compact_at = (after * 2).max(COMPACT_BYTES);
+        let Some(jobs) = writer.jobs.as_ref() else {
+            return Ok(());
+        };
+        jobs.send(StoreJob::Append(line))
+            .map_err(|_| io::Error::other("terminal history writer stopped"))
+    }
+
+    /// Waits until every queued store write has landed, then applies the store to this window. Tests and
+    /// shutdown use it; key handling never does.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(jobs) = self.writer.as_ref().and_then(|writer| writer.jobs.as_ref()) {
+            let (done, wait) = mpsc::sync_channel(1);
+            if jobs.send(StoreJob::Flush(done)).is_ok() {
+                let _ = wait.recv();
             }
-            self.sync()?;
         }
-        Ok(())
+        self.sync()
     }
 
     #[must_use]
@@ -917,8 +995,8 @@ mod tests {
         second.record("git commit -m x").unwrap();
         second.record("git commit -m x").unwrap();
         second.record("git commit -m x").unwrap();
-        second.sync().unwrap();
-        first.sync().unwrap();
+        second.flush().unwrap();
+        first.flush().unwrap();
         assert_eq!(first.uses("git status"), Some(2));
         assert_eq!(first.uses("git commit -m x"), Some(3));
         assert_eq!(second.uses("git status"), Some(2));
@@ -984,6 +1062,7 @@ mod tests {
         history.record(" export SECRET=1").unwrap();
         history.record("curl -u a password=b").unwrap();
         history.record("ls").unwrap();
+        history.flush().unwrap();
         assert_eq!(history.uses("ls"), Some(1));
         assert_eq!(history.uses(" export SECRET=1"), None);
         let body = fs::read_to_string(&path).unwrap();
@@ -998,13 +1077,15 @@ mod tests {
         let mut history = History::open(Some(path.clone()), &[]);
         let mut other = History::open(Some(path.clone()), &[]);
         history.record("make").unwrap();
+        history.flush().unwrap();
         // Force a compaction by writing past the limit with lines that aggregate to one command.
         let filler = "1\tmake\n".repeat(200_000);
         let mut body = fs::read_to_string(&path).unwrap();
         body.push_str(&filler);
         fs::write(&path, body).unwrap();
         other.sync().unwrap();
-        history.record("make").unwrap(); // size is over the limit: compacts
+        history.record("make").unwrap(); // size is over the limit: the writer compacts
+        history.flush().unwrap();
         other.sync().unwrap();
         assert_eq!(history.uses("make"), Some(200_002));
         assert_eq!(other.uses("make"), Some(200_002));
@@ -1026,15 +1107,19 @@ mod tests {
             .collect();
         fs::write(&path, body).unwrap();
         history.record("ls").unwrap();
+        history.flush().unwrap();
         let after = fs::metadata(&path).unwrap().len();
         assert!(
             after > COMPACT_BYTES,
             "still above the limit after folding: {after}"
         );
+        let trigger = history
+            .writer
+            .as_ref()
+            .map_or(0, |writer| writer.compact_at.load(Ordering::Relaxed));
         assert!(
-            history.compact_at >= after * 2,
-            "next compaction waits for the store to double: {}",
-            history.compact_at
+            trigger >= after * 2,
+            "next compaction waits for the store to double: {trigger}"
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1067,6 +1152,7 @@ mod tests {
         let path = dir.join("terminal-history");
         let mut history = History::open(Some(path.clone()), &[]);
         history.record("old").unwrap();
+        history.flush().unwrap();
         assert_eq!(history.uses("old"), Some(1));
         fs::remove_file(&path).unwrap();
         fs::write(&path, "4\tnew\n").unwrap();
