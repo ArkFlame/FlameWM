@@ -16,6 +16,10 @@ pub fn blurred_argb_words(
     opacity_percent: u8,
     blur_percent: u8,
 ) -> Vec<u32> {
+    if width == 0 || height == 0 {
+        // An empty snapshot has no pixels to blur; the helpers below index `len - 1`.
+        return Vec::new();
+    }
     let radius = blur_radius_px(opacity_percent, blur_percent);
     if radius >= 2.0 * BLUR_DOWNSCALE as f32 {
         // Large radii blur the shrunk snapshot on either painter. `blur_in_place_slice` offers the

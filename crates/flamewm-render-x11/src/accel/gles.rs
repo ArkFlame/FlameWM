@@ -431,9 +431,9 @@ impl GpuBlur {
     }
 
     unsafe fn release(&self, target: &RenderTarget) {
-        // A backdrop blur asks for about six targets over three sizes per frame, so four slots
-        // missed on nearly every blur. Eight keep a whole blur's working set resident. Each slot is
-        // a full RGBA8 texture plus framebuffer: at 1920x1080 that is 8.3 MB per slot.
+        // Hypothesis, not measured: a backdrop blur asks for about six targets over a few sizes
+        // per frame, so four slots may miss on most blurs. Eight keep that working set resident.
+        // Each slot is a full RGBA8 texture plus framebuffer: at 1920x1080 that is 8.3 MB per slot.
         const TARGET_CACHE_SLOTS: usize = 8;
         if !self.context_lost.get() {
             let mut targets = self.targets.borrow_mut();
