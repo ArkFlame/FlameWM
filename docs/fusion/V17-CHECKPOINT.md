@@ -10,3 +10,12 @@ PUSHED: wip/overnight-v15 -> origin (new branch) through the normal pre-push hoo
 ## Post-delivery slice (after built SHA 3fa4d23ea)
 Clippy triage over 133 changed files: crate warnings 1118 -> 600 (host rustc 1.97 vs repo 1.89, so -D warnings still not green). cargo check --workspace --all-features --all-targets exit 0; cargo test --workspace --all-features --all-targets: 9951 passed, 0 failed (was 9984; 33 fewer because a duplicate `mod xwayland_fullscreen` in wayland main.rs was removed). Source changed after the delivered .deb, which is NOT rebuilt; the next package must include this slice.
 Second clippy slice: cargo clippy --fix (machine-applicable) took crate warnings 600 -> 74. check exit 0, tests 9951 passed 0 failed. Delivered deb still built from 3fa4d23ea, not rebuilt.
+
+## 0.2.47 delivery (user-requested release)
+
+- Source SHA 9c2c37b81980a280dbe6374a7df05dad5a879363, jammy glibc 2.35 baseline, build exit 0.
+- Artifact flamewm_0.2.47_amd64.deb, SHA256 87e781c991df9492264201211d96bac58b067c997d7508589287fb182c5534c5; KINGSTON copy identical.
+- Pushed to wip/overnight-v15; GitHub pre-release v0.2.47 published at the user's explicit request (overrides the earlier no-release rule).
+- Fix: X11 window entering fullscreen is sized to the whole output (state/mod.rs `x11_target_size`, 3 tests). flamewm-wm-wayland tests 1950 passed; full-workspace run was last done on the previous tip (9951 passed).
+- Unconfirmed: TF2/CS stretch on the Alt+Enter path, ~20 px cursor offset. Next unit: stretch any X11 window that covers the output, not only Mode::Fullscreen.
+- Still open: 74 clippy warnings (host rustc 1.97 vs repo 1.89), hardware-only items unverified.
