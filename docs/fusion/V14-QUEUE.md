@@ -233,3 +233,9 @@ logind/system.rs: SessionLockEvent{Lock,Unlock}, session_signal_rule, SystemBus:
 
 ## Backdrop mask/buffers (a3357c2f0968d57c6) UNBUILT
 live_backdrop.rs: hash_pixels 8-byte LE words + tail (FNV-1a), in-run only, test covers every byte; frames_behind pushes into reused self.behind. surface_backdrop.rs: node_mask(key) pure + thread_local NODE_MASK cache (key = clip w,h + node rect relative to clip + radius; ONE entry, alternating sizes rebuild), tests vs per-pixel inside_rounded. NOT DONE: BlurredCanvas::crop reuse needs crop_into in backdrop/canvas.rs (unowned); per-frame capture skip (no generation signal in owned files).
+
+## GPU policy (a3f5fd88205cd2031) UNBUILT
+device.rs: GpuCaps.integrated from sysfs (/sys/dev/char/M:m/device) via pure parse_igpu_hint(boot_vga,pci_class,vendor,pci_addr,vram_total), probe failure=false; 7 tests. gpu_select.rs: PlanReason::DiscreteOverIntegrated (game-on-iGPU unchanged) + 5 plan tests; cpu_upload_cost_line log_once (4K=33,177,600 B). BEHAVIOUR CHANGE: hybrid laptops with no game now plan render on dGPU + DmaBuf copy to iGPU panel (planner only; Offload runtime multi-gpu gated). GS-2 modifier probe + GS-3 DmaBufCopy recover not started (need build).
+
+## Screencast hardening (a238b5dcf675e6465) UNBUILT
+screencast.rs: explicit dispatch() (unknown member refused), select_opts reads output + restore_token presence; stream.rs: queue_budget(w,h)=min(2*w*h*4,64MiB), FrameRing buffer pool + RingStats{dropped,reused}, 1080p default budget until set_mode wired (no producer caller yet); session.rs SelectOpts.output, restore_token_offered (presence only, never grants consent). Not done: clock unification (FramePacer Duration offset by design), restore_token issuance. Long line in FrameRing::with_defaults may need fmt.
