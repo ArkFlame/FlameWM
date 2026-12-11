@@ -181,3 +181,6 @@ dock_backdrop.rs: pure reuse_decision -> Reuse{SkipBuild,NeedElements}; skip rea
 
 ## Per-output screencopy veto wired (adbf83a0f3f330f94) UNBUILT
 drm/mod.rs maps each PendingCopy to Some(c.output.as_str()) so only the targeted output is vetoed (+test cases); frame_pacing.rs dead_code allow -> cfg_attr(not drm). Remaining: render/mod.rs partition+overlay_cursor (dispatched a1294129052413c1a); game fast path overlay_clear still global.
+
+## Screencopy render+DRM readback (a1294129052413c1a, ac4197ed2dde42a5d) UNBUILT
+render/mod.rs serve_screencopy_frame: other-output copies fail(), overlay_cursor=false copies read elements[cursor_len..] (BEHAVIOUR CHANGE: old readback always included cursor), mixed frame = 2 readbacks; tests screencopy_routing_tests. drm/mod.rs ~2448 now calls serve_screencopy_frame with scene.cursor_len (cursor-first verified: elements start from cursor vec). Unchecked: `scene` not shadowed/moved before 2448. Remaining: persistent offscreen texture/damage tracker + async readback (needs build), dmabuf export, game fast path per output.
