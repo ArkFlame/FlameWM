@@ -35,3 +35,6 @@ launch_feedback.rs: frame cycling removed (pinned dot 0, painted once per key), 
 
 ## Marquee capability latch (agent a7f670c383b445880) UNBUILT
 rubber.rs: ensure_capable_at caches only definitive replies (true kept; false rechecked 60 s; failure backoff 1,2,4,8,16,30 s); mode latched at press (gesture_bus); stderr line on fallback/gain; tests. Open: send() reconnects per motion while bus down mid-drag; Motion 'fired' return lives in render-x11 event_loop.rs:320-324 (unowned, queued); icon-tile border writes, scale!=1.0 forces Full (damage_plan.rs:291).
+
+## render-x11 redraw gating (agent aa73cc8d6654c19ac) UNBUILT
+event_loop.rs: drag Motion no longer force-marks input repaint; non-drag Motion repaints only on hover-node change (motion_needs_repaint + test); fire_node bool (true on any actioned node = dispatch, not visible change) no longer drives repaint. damage_plan.rs: scale!=1.0 stays Full, documented (region path is opt-in FLAMEWM_RENDER_REGION=1 anyway). OPEN: per-motion Hover dispatch kept (consumers: desktop events.rs:61-73 convert wheel, terminal/pointer.rs, explorer main.rs:620, task-manager app.rs:606, dock.rs:734); needs per-node position-hover flag. RISK: handler mutating non-document state without revision bump would skip repaint; verify with menu hover + slider drag frames.
