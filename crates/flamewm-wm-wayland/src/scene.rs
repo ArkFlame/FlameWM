@@ -477,6 +477,9 @@ fn first_managed_owner(
     found
 }
 
+/// Topmost managed fullscreen owner on `output` that may scan out directly. Borderless covers
+/// are returned to the DRM cover path (drm/mod.rs `covers_output`) but are inert for scanout
+/// while FLAMEWM_SCANOUT_BORDERLESS_COVER is off, because `scanout_candidate` rejects them.
 #[cfg(feature = "drm")]
 pub(crate) fn fullscreen_top_on<'a>(
     state: &'a State,

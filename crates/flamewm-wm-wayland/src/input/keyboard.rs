@@ -164,9 +164,9 @@ fn alt_return_focus(state: &State) -> AltReturnFocus {
     let borderless = focused_window.is_some_and(|window| window.borderless_detached());
     AltReturnFocus {
         borderless,
-        // Capture owner of the focused window: `refresh_capture` is `Some` only for the focused window
-        // that holds a constraint or hidden cursor while it owns the keyboard.
-        captured: state.refresh_capture().is_some(),
+        // Capture owner of the focused window: true only for the focused window that holds a constraint
+        // or hidden cursor while it owns the keyboard. Read-only (no `CAPTURED` thread-local write).
+        captured: state.is_capturing(),
         switcher_open: state
             .control
             .as_ref()

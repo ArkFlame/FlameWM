@@ -394,6 +394,12 @@ impl State {
         rect
     }
 
+    /// Whether the focused window owns a capture right now. Same truth as `refresh_capture().is_some()`
+    /// but read-only: it never writes the `CAPTURED` cache, so key-path callers (Alt+Return) stay pure.
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.compute_capture().is_some()
+    }
+
     /// The captured rect from the cache. A cache whose key or constraint no longer matches is rebuilt.
     fn capture_rect_cached(&self) -> Option<Rect> {
         let fresh = CAPTURED.with(|cell| {
