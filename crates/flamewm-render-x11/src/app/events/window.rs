@@ -202,7 +202,7 @@ impl X11App {
             return Ok(());
         }
         // SAFETY: forwarded caller contract; the swap owns the display-live handles.
-        unsafe { self.swap_backbuffer(target) }
+        unsafe { self.swap_backbuffer(target, root) }
     }
 
     /// Settle-time shrink: releases an oversized backbuffer once the resize has stopped.
@@ -214,7 +214,7 @@ impl X11App {
             root,
         ) {
             // SAFETY: forwarded caller contract; the swap owns the display-live handles.
-            Some(target) => unsafe { self.swap_backbuffer(target) },
+            Some(target) => unsafe { self.swap_backbuffer(target, root) },
             None => Ok(()),
         }
     }
@@ -228,18 +228,24 @@ impl X11App {
             return Ok(());
         }
         // SAFETY: forwarded caller contract; the swap owns the display-live handles.
-        unsafe { self.swap_backbuffer(need) }?;
+        let root = self.root_extent();
+        unsafe { self.swap_backbuffer(need, root) }?;
         self.mark_full();
         Ok(())
     }
 
-    /// Replaces the backbuffer pixmap with one of `capacity` pixels.
-    pub(super) unsafe fn swap_backbuffer(&mut self, capacity: (u32, u32)) -> Result<(), String> {
+    /// Replaces the backbuffer pixmap with one of `capacity` pixels. `root` is the root extent the
+    /// caller already queried, so a swap costs no second XGetGeometry round trip.
+    pub(super) unsafe fn swap_backbuffer(
+        &mut self,
+        capacity: (u32, u32),
+        root: (u32, u32),
+    ) -> Result<(), String> {
         // Resize retarget lifecycle: checked replacement first, retarget
         // Xft/XRender (Pictures freed before Pixmaps on failure paths),
         // then swap + free the stale pixmap through the allocator ledger.
         // SAFETY: self.display and self.window are live handles owned by this app.
-        let (root_w, root_h) = self.root_extent();
+        let (root_w, root_h) = root;
         let (replacement, replacement_bytes) = unsafe {
             self.allocator.create_pixmap(
                 self.display,

@@ -1,5 +1,6 @@
 use super::super::window_backdrop::configure_requires_refresh;
 use super::*;
+use std::fmt::Write as _;
 
 const PROPERTY_NOTIFY: c_int = 28;
 
@@ -880,6 +881,10 @@ impl X11App {
                                 (dx, dy),
                             );
                         }
+                        // The delta text reuses the payload buffer, so a wheel tick allocates nothing.
+                        let mut text = std::mem::take(&mut buffers.payload);
+                        text.clear();
+                        let _ = write!(text, "{dx},{dy}");
                         let mut event = action_event(
                             scale,
                             ActionPhase::Motion,
@@ -887,7 +892,7 @@ impl X11App {
                             (button.x, button.y),
                             true,
                             button.time as u64,
-                            Some(format!("{dx},{dy}")),
+                            Some(text),
                             button.state,
                         );
                         fire_static(on_action, document, &mut buffers, "scroll", &mut event)?;
@@ -896,6 +901,7 @@ impl X11App {
                         if let Some(index) = wheel_node_target(self.node_wheel_targets, hit) {
                             fire_node(on_action, document, &mut buffers, index, &mut event)?;
                         }
+                        reclaim_payload(&mut buffers, &mut event);
                         self.mark_input_repaint();
                         // A wheel burst shares one paint: defer while more input is queued.
                         if self.single_event && !self.input_backlog() {
