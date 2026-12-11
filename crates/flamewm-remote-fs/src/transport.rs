@@ -51,7 +51,15 @@ pub const MAX_COLLECTED: usize = 8 * 1024 * 1024;
 /// How long a child may keep running after its stdout reached EOF before it is killed. Without
 /// this bound, a remote command that closes stdout but never exits pins the worker in `wait()`.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
-const EXIT_POLL: Duration = Duration::from_millis(10);
+/// First reap probe after stdout EOF; doubles per probe up to [`EXIT_POLL_MAX`]. A child that is
+/// already gone is reaped on the first probe, and a slow one costs at most ~20 ms of extra latency.
+const EXIT_POLL_MIN: Duration = Duration::from_millis(1);
+const EXIT_POLL_MAX: Duration = Duration::from_millis(20);
+/// Stderr quiet window on finish. A child that exited on its own has already written its
+/// diagnostics, so only a daemon still holding the pipe needs the short wait; a killed child keeps
+/// the longer window.
+const STDERR_QUIET_EXITED: Duration = Duration::from_millis(10);
+const STDERR_QUIET_KILLED: Duration = Duration::from_millis(50);
 
 /// Shared, bounded spare-buffer pool. `try_lock` only: neither pumps nor consumers may block on
 /// pool maintenance, so a full or contended pool simply drops the buffer instead of deadlocking.
@@ -356,31 +364,54 @@ impl Proc {
     #[must_use]
     pub fn finish_within(mut self, grace: Duration) -> (i32, String) {
         self.close_stdin();
-        let status = self.wait_exit(grace);
+        let (status, exited) = self.wait_exit(grace);
+        let quiet = if exited {
+            STDERR_QUIET_EXITED
+        } else {
+            STDERR_QUIET_KILLED
+        };
         let mut err = Vec::new();
         // Drain whatever stderr arrives; stop once the pipe is quiet (a ControlPersist master may
         // keep an inherited fd open briefly, so do not wait for full disconnect).
-        while let Ok(chunk) = self.stderr.recv_timeout(Duration::from_millis(50)) {
+        while let Ok(chunk) = self.stderr.recv_timeout(quiet) {
             err.extend_from_slice(&chunk);
         }
         (status, String::from_utf8_lossy(&err).into_owned())
     }
 
     /// Reap the child, waiting at most `grace`. A child still running after that is killed and
-    /// reaped, so the caller never blocks on a process that ignores its closed stdout.
-    fn wait_exit(&mut self, grace: Duration) -> i32 {
+    /// reaped, so the caller never blocks on a process that ignores its closed stdout. Returns the
+    /// exit code and whether the child exited on its own (`false` means it was killed).
+    ///
+    /// `Child` has no timed wait and its kill handle must stay on this thread, so the reap is a
+    /// bounded exponential-backoff probe rather than a helper thread that could not be killed.
+    fn wait_exit(&mut self, grace: Duration) -> (i32, bool) {
         let deadline = Instant::now() + grace;
+        let mut pause = EXIT_POLL_MIN;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return status.code().unwrap_or(-1),
-                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
-                Ok(None) | Err(_) => {
-                    let _ = self.child.kill();
-                    return self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                Ok(Some(status)) => return (status.code().unwrap_or(-1), true),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep(pause.min(deadline - now));
+                    pause = exit_backoff(pause);
                 }
+                Err(_) => break,
             }
         }
+        let _ = self.child.kill();
+        let code = self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        (code, false)
     }
+}
+
+/// Next reap-probe pause: doubles, capped at [`EXIT_POLL_MAX`].
+#[must_use]
+fn exit_backoff(pause: Duration) -> Duration {
+    (pause * 2).min(EXIT_POLL_MAX)
 }
 
 /// Read `p` to EOF, collecting stdout. Fails on `cancel`, on `idle` without output, and when the
@@ -860,6 +891,31 @@ mod tests {
             started.elapsed()
         );
         assert_ne!(status, 0, "a killed child must not report success");
+    }
+
+    #[test]
+    fn exit_backoff_doubles_and_stays_capped() {
+        let mut pause = EXIT_POLL_MIN;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(pause);
+            pause = exit_backoff(pause);
+        }
+        assert_eq!(seen[0], Duration::from_millis(1));
+        assert_eq!(seen[1], Duration::from_millis(2));
+        assert_eq!(seen[4], Duration::from_millis(16));
+        assert_eq!(seen[5], EXIT_POLL_MAX);
+        assert_eq!(pause, EXIT_POLL_MAX, "pause must not grow past the cap");
+    }
+
+    #[test]
+    fn finish_reports_the_status_of_a_child_that_exited_on_its_own() {
+        // Stderr is not asserted: the pump may lag the 10 ms quiet window under load.
+        let p = Proc::spawn(local_sh("echo boom >&2; exit 3"), false).expect("spawn");
+        let started = Instant::now();
+        let (status, _) = p.finish_within(Duration::from_secs(5));
+        assert_eq!(status, 3);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
