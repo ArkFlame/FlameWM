@@ -336,3 +336,6 @@ sync.rs: FLAMEWM_LEGACY_WAIT_CAP=1 (OnceLock) + pure legacy_wait_budget(capped, 
 
 ## until_flip under wait cap (a97e27488fc9cf32b) UNBUILT
 drm/mod.rs ~2927 until_flip now computed when early_callback_enabled() || legacy_wait_cap_enabled() (sync.rs:177 pub(super)); both off => None. cadence_diag untouched. The opt-in cadence A/B matrix is now complete in source: baseline, FLAMEWM_EARLY_CALLBACK=1, FLAMEWM_LEGACY_WAIT_CAP=1, both, each with FLAMEWM_CADENCE_DIAG=1 (needs build + hardware).
+
+## drop_outputs narrowed (ac3c61412f30e8a38) UNBUILT
+outputs.rs: drop_outputs keeps timer cancels only; new pub(crate) reset_fullscreen_on_gone_outputs(state, live_names) (owner not in live set => reapply_fullscreen_on(false) + drop_hidden_cursor_if_not_allowed); owned_by_removed tests the live set. Caller edits dispatched: resume.rs rebuild() after scan_connectors; events.rs on_primary_lost after drop_outputs with &[]. PauseKind::Gone intentionally no reset.
