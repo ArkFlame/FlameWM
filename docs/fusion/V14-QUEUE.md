@@ -306,3 +306,6 @@ Finding 4 REJECTED with evidence: clamp_enabled (capture.rs:48-54, FLAMEWM_POINT
 
 ## session_lock.rs review fixes (a7640cf7ba23a1148) UNBUILT
 dead_code allows; COMPOSITOR_LOCK_LAUNCHER doc states real gating; LockSpawnHandle + take_exited() (AtomicBool), spawn_lock_client_tracked() (reaper sets flag on exit/spawn failure), spawn_lock_client() kept as unit wrapper; pure relaunch_allowed(history, now) (3 per 60 s); long code lines reflowed; 3 tests. OPEN: drm/init.rs (writer abf31a7867e1126d8 running) must switch ~349/382 to spawn_lock_client_tracked and poll take_exited + relaunch_allowed, else the blackout fix is inert; prune_dead_locks unchanged; a few comment lines >100 cols (rustfmt does not wrap comments).
+
+## init.rs lock hook fixes (abf31a7867e1126d8) UNBUILT
+Sleep inhibitor held after a locker spawn until lock_surface live or 2 s (50 ms calloop Timer; shared finish_sleep_quiesce; sleep_quiesced now Rc<Cell<bool>>); lock_spawn_pending suppresses duplicate spawn 5 s on Lock and PrepareForSleep; pure spawn_suppressed/hold_inhibitor + sleep_hold_tests; default no-spawn path unchanged. Finding 5: session_lock.rs doc was fixed to the real gating. COMPILE RISK: timer closure borrow of state.lock_surface(). Relaunch wiring dispatched.
