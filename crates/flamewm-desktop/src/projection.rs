@@ -328,13 +328,17 @@ impl ParallelIconService {
         // The theme watch runs once per `sync_document`; `project_slots` only projects tiles
         // whose inputs changed, so a redundant per-row check would be paid on every changed tile.
         let key = Self::icon_key_scaled(kind, icon_override, scale);
-        if let Some(Ok(raster)) = self.service.cached(&key) {
-            apply_raster(document, index, kind, raster)?;
-        } else {
-            // Miss: Flame fallback paints synchronously so the tile never
-            // shows blank/stale; the worker result replaces it on drain.
-            apply_raster(document, index, kind, flame_fallback_raster())?;
-            self.request_high(key.clone());
+        match self.service.cached(&key) {
+            Some(Ok(raster)) => apply_raster(document, index, kind, raster)?,
+            // A cached failure is final for this theme tree (the service purges failures when a
+            // theme installs), so paint the fallback without queuing another decode.
+            Some(Err(_)) => apply_raster(document, index, kind, flame_fallback_raster())?,
+            None => {
+                // Miss: Flame fallback paints synchronously so the tile never
+                // shows blank/stale; the worker result replaces it on drain.
+                apply_raster(document, index, kind, flame_fallback_raster())?;
+                self.request_high(key.clone());
+            }
         }
         project_item_label(document, index, label, scale)?;
         Ok(key)

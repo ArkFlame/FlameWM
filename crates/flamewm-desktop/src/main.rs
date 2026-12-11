@@ -604,6 +604,16 @@ pub fn main() -> Result<(), String> {
                 reactor_watch.set(menus_open(&state.menu_rects));
                 // Live toggle: the setting snapshot is the authority; watch add/remove follows it.
                 let obscured = widgets::is_obscured(&state);
+                // Game mode suspends without a visibility event, so the Visibility handler never
+                // clears these slots. A deadline left armed in the past makes every dispatch a
+                // zero-wait spin, so the organizer and marquee slots follow the suspend verdict
+                // each turn. The organizer's `armed` deadline is kept and restored on resume.
+                if obscured {
+                    state.downloads.suspend_wake();
+                    marquee_wake.set(None);
+                } else {
+                    state.downloads.resume_wake();
+                }
                 if !obscured {
                     let organize_wanted = setting_bool(&state.settings, "organizeDownloads", false);
                     state.downloads.set_enabled(organize_wanted);
