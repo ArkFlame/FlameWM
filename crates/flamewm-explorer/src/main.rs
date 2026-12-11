@@ -562,11 +562,10 @@ fn run()->Result<(),String>{
                     let rubber_before=app.rubber;
                     let band_before=app.model.tab().band_epoch;
                     // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
-                    // Only a Motion that moves the clamped corner can take that step, so a sub-pixel or unchanged
-                    // motion skips the whole-window flag scan (the pure clamp is the same one `event` applies).
-                    let rubber_corner_moves=matches!(action.phase,UiActionPhase::Motion)
-                        && app.rubber.is_some_and(|(_,corner)|app.clamp_to_list(action.x,action.y)!=corner);
-                    let marquee_before=if rubber_corner_moves {Some((app.marquee_selected_slots(),app.model.tab().selected_paths.len()))} else {None};
+                    // Only a Motion that changes the band's window rows can flip a selection, so only it takes the
+                    // whole-window flag scan; a corner move inside the same rows skips it (same clamp `event` applies).
+                    let rubber_rows_move=matches!(action.phase,UiActionPhase::Motion)&&app.rubber_rows_move(action.x,action.y);
+                    let marquee_before=if rubber_rows_move {Some((app.marquee_selected_slots(),app.model.tab().selected_paths.len()))} else {None};
                     // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
                     if app.row_drag.is_some() && matches!(action.phase,UiActionPhase::Motion|UiActionPhase::Release) {app.refresh_drop_zones(&*document);}
                     app.event(action);

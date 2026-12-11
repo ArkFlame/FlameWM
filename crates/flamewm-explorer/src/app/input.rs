@@ -48,6 +48,18 @@ impl ExplorerApp {
         (x.clamp(SIDEBAR_WIDTH,self.window.0.max(SIDEBAR_WIDTH)),y.clamp(top,bottom))
     }
 
+    /// Whether a rubber Motion to `(x,y)` changes the window rows the band covers (`rubber_rows`). Only such a
+    /// move can flip a row's selection, so only it needs the painted-slot scan. A corner that stays inside the
+    /// same rows leaves `band_update` with the same desired rows, so the overlay alone is repainted.
+    pub(crate) fn rubber_rows_move(&self,x:f32,y:f32)->bool {
+        let Some((start,corner))=self.rubber else {return false};
+        let point=self.clamp_to_list(x,y);
+        if point==corner {return false;}
+        let top=list_top(self.model.tabs.len()>1);
+        let rows=self.visible_rows();
+        rubber_rows(start,point,top,rows)!=rubber_rows(start,corner,top,rows)
+    }
+
     /// Selection flag of each painted row slot (the slots and entries `project_rows` paints), read before a
     /// rubber step. `project_rubber_step` compares against it, so the step repaints exactly the rows whose
     /// selection flipped, including any shift caused by a scroll since the last paint.
