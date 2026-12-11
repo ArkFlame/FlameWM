@@ -468,6 +468,7 @@ impl fmt::Debug for IncomingTransfer {
             .field("window", &self.window)
             .field("incr", &self.incr)
             .field("source_data", &self.source_data)
+            .field("sent", &self.sent)
             .field("incr_done", &self.incr_done)
             .finish()
     }
@@ -546,6 +547,7 @@ impl fmt::Debug for OutgoingTransfer {
             .field("token", &self.token)
             .field("incr", &self.incr)
             .field("source_data", &self.source_data)
+            .field("sent", &self.sent)
             .field("request", &self.request)
             .field("property_set", &self.property_set)
             .field("flush_property_on_delete", &self.flush_property_on_delete)
