@@ -493,8 +493,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             return;
         };
         // The watcher keeps the shared index current for the life of the window.
+        // Blocking send: the channel holds one message, so a `try_send` drops the batch whenever a
+        // preview or load result is queued, and the rows stay stale. The watcher calls this after
+        // `step` has released the index lock, and the UI drains the channel on every wake.
         let result = session.run(worker_index, roots, move || {
-            if sender.try_send(Loaded::Changed).is_ok() {
+            if sender.send(Loaded::Changed).is_ok() {
                 let _ = index_writer.write(&[1]);
             }
         });
@@ -533,6 +536,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     let wake_window = Rc::clone(&window);
     let obscured = Rc::new(Cell::new(false));
     let event_obscured = Rc::clone(&obscured);
+    // Watcher batches that arrived while the window was obscured. Ranking them is deferred to the
+    // moment the window comes back into view, so a hidden finder runs no index scans.
+    let pending_changes = Rc::new(Cell::new(false));
+    let event_pending = Rc::clone(&pending_changes);
+    let wake_pending = Rc::clone(&pending_changes);
     let incoming: Rc<RefCell<Receiver<Loaded>>> = Rc::new(RefCell::new(receiver));
     let wake_incoming = Rc::clone(&incoming);
     let event_deadline = placeholder_deadline.clone();
@@ -564,7 +572,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 UiControllerEvent::Key(key) => app.key(key, doc),
                 UiControllerEvent::Visibility { obscured } => {
                     if event_obscured.replace(*obscured) && !*obscured {
-                        // Coming back into view repaints every row, whatever the key says.
+                        // Coming back into view applies the deferred watcher batches once, then
+                        // repaints every row, whatever the key says.
+                        if event_pending.replace(false) {
+                            app.accept_changes();
+                        }
                         app.rows_key = None;
                         app.paint(doc)
                     } else {
@@ -598,7 +610,13 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     Loaded::Frecency(frecency) => app.accept_frecency(frecency),
                     Loaded::Cached => app.accept_cached(),
                     Loaded::Files => app.accept_index(),
-                    Loaded::Changed => app.accept_changes(),
+                    Loaded::Changed => {
+                        if obscured.get() {
+                            wake_pending.set(true);
+                        } else {
+                            app.accept_changes();
+                        }
+                    }
                     Loaded::Preview(generation, entry, content) => {
                         app.accept_preview(generation, entry, content);
                     }

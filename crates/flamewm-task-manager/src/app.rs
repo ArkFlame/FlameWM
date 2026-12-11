@@ -13,7 +13,7 @@ use flamewm_ui_x11::{
 };
 
 use crate::sort::{Sort, folded_cmp, process_matches};
-use crate::ui_state::{Histories, RowText};
+use crate::ui_state::{Histories, PaintedRow, RowBackground, RowText};
 use crate::{HEIGHT, ProcessRequest, WIDTH, WorkerMsg, graph, model};
 
 const ROWS: usize = 40;
@@ -445,6 +445,13 @@ impl Application {
         }
         Ok(())
     }
+    /// Forgets what every row last emitted, so the next table paint re-emits all visible rows.
+    /// Called on resize and on uncover, where the document may have been laid out afresh.
+    pub(super) fn forget_painted_rows(&mut self) {
+        for cells in &mut self.row_text {
+            cells.painted = None;
+        }
+    }
     fn paint_table(&mut self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
         self.ensure_hits();
         let max_first = self.hits.len().saturating_sub(self.viewport);
@@ -487,23 +494,46 @@ impl Application {
         let shown_slots = visible_slots(self.first, self.viewport, self.hits.len());
         let shown = shown_slots.end;
         if shown != self.painted_rows {
+            // A slot whose visibility flips is re-emitted in full on its next paint, so the row
+            // diff never trusts what the document held before it was hidden.
             for slot in self.painted_rows..shown {
                 id.clear();
                 let _ = write!(id, "row-{slot}");
                 doc.visible(&id, true)?;
+                self.row_text[slot].painted = None;
             }
             for slot in shown..self.painted_rows {
                 id.clear();
                 let _ = write!(id, "row-{slot}");
                 doc.visible(&id, false)?;
+                self.row_text[slot].painted = None;
             }
             self.painted_rows = shown;
         }
         for slot in 0..shown {
             let p = &self.snapshot.processes[self.hits[self.first + slot]];
             self.rows.push((p.pid, p.start));
+            let memory_share = 100.0 * p.rss_kib as f64 / total as f64;
+            let background = if self.selected == Some((p.pid, p.start)) {
+                RowBackground::Selected(accent)
+            } else if self.hovered == Some(slot) {
+                RowBackground::Hovered(accent)
+            } else {
+                RowBackground::Clear
+            };
+            let painted = PaintedRow {
+                cpu_heat: heat_alpha(p.cpu / 50.0),
+                mem_heat: heat_alpha(memory_share / 10.0),
+                background,
+            };
             let cells = &mut self.row_text[slot];
-            cells.update(p);
+            let changed = cells.update(p);
+            // A row whose text and paint inputs all match what the document already shows repeats
+            // no document call: on an idle sample only the changed rows are emitted.
+            if !changed && cells.painted == Some(painted) {
+                continue;
+            }
+            cells.painted = Some(painted);
             cell_id(&mut id, slot, "name");
             doc.text_ref(&id, &cells.name_text)?;
             cell_id(&mut id, slot, "dot");
@@ -528,22 +558,20 @@ impl Application {
             doc.text_ref(&id, &cells.mem_text)?;
             cell_id(&mut id, slot, "cmd");
             doc.text_ref(&id, &p.command)?;
-            let memory_share = 100.0 * p.rss_kib as f64 / total as f64;
             cell_id(&mut id, slot, "cpu");
-            doc.background(&id, UiColor::from_rgb(HEAT_RGB, heat_alpha(p.cpu / 50.0)))?;
+            doc.background(&id, UiColor::from_rgb(HEAT_RGB, painted.cpu_heat))?;
             cell_id(&mut id, slot, "mem");
-            doc.background(
-                &id,
-                UiColor::from_rgb(HEAT_RGB, heat_alpha(memory_share / 10.0)),
-            )?;
+            doc.background(&id, UiColor::from_rgb(HEAT_RGB, painted.mem_heat))?;
             id.clear();
             let _ = write!(id, "row-{slot}");
-            if self.selected == Some((p.pid, p.start)) {
-                doc.background(&id, UiColor::from_rgb(accent, 60))?;
-            } else if self.hovered == Some(slot) {
-                doc.background(&id, UiColor::from_rgb(accent, 32))?;
-            } else {
-                doc.background_clear(&id)?;
+            match background {
+                RowBackground::Selected(color) => {
+                    doc.background(&id, UiColor::from_rgb(color, 60))?;
+                }
+                RowBackground::Hovered(color) => {
+                    doc.background(&id, UiColor::from_rgb(color, 32))?;
+                }
+                RowBackground::Clear => doc.background_clear(&id)?,
             }
         }
         Ok(())

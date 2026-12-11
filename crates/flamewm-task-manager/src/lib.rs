@@ -58,7 +58,15 @@ impl ProcessRequest {
 enum WorkerMsg {
     Action(ProcessRequest),
     VisibilityChanged,
+    /// The window received user input again after losing focus: sample now, then return to the
+    /// focused cadence.
+    FocusRegained,
 }
+
+/// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
+/// network rates are deltas over the real elapsed time, so a longer gap only coarsens the graphs.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
     let text = |key: &str| match snapshot.values.get(key) {
@@ -131,6 +139,10 @@ pub fn run() -> Result<(), String> {
     // nudge means "stop now" (hidden) or "sample now" (shown).
     let hidden = Arc::new(AtomicBool::new(true));
     let worker_hidden = Arc::clone(&hidden);
+    // Set by FocusLost, cleared by the first input afterwards. Selects the slower cadence.
+    let unfocused = Arc::new(AtomicBool::new(false));
+    let worker_unfocused = Arc::clone(&unfocused);
+    let event_unfocused = Arc::clone(&unfocused);
     // One sampler exists only while this window is open; never a permanent desktop daemon.
     let worker = std::thread::Builder::new()
         .name("flamewm-task-manager-sampler".into())
@@ -163,7 +175,12 @@ pub fn run() -> Result<(), String> {
                 }
                 // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
                 // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                let interval = if worker_unfocused.load(Ordering::Relaxed) {
+                    UNFOCUSED_INTERVAL
+                } else {
+                    SAMPLE_INTERVAL
+                };
+                let deadline = std::time::Instant::now() + interval;
                 loop {
                     if !active.load(Ordering::Relaxed) {
                         break;
@@ -201,6 +218,9 @@ pub fn run() -> Result<(), String> {
                                 break;
                             }
                         }
+                        // Input after a focus loss: take the sample now instead of waiting out the
+                        // slow unfocused interval.
+                        Ok(WorkerMsg::FocusRegained) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         // The UI side is gone: exit now instead of arming a final timed sleep.
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'sampler,
@@ -282,6 +302,15 @@ pub fn run() -> Result<(), String> {
         settings,
         move |event, doc| {
             let mut app = event_window.borrow_mut();
+            // Input after a focus loss means the window is in use again: one nudge re-arms the
+            // focused cadence and samples now. The flag swap makes this at most once per focus loss.
+            if matches!(
+                event,
+                UiControllerEvent::Action(_) | UiControllerEvent::Key(_)
+            ) && event_unfocused.swap(false, Ordering::Relaxed)
+            {
+                let _ = visibility_tx.try_send(WorkerMsg::FocusRegained);
+            }
             match event {
                 UiControllerEvent::Action(action) => app.action(action, doc),
                 UiControllerEvent::Key(key) => app.key(key, doc),
@@ -289,16 +318,24 @@ pub fn run() -> Result<(), String> {
                     app.viewport = visible_rows(*height);
                     app.window = (*width as f32, *height as f32);
                     app.metrics_dirty = true;
+                    app.forget_painted_rows();
                     // The core meter track width follows the window, so every lane re-emits.
                     app.core_marks_dirty = true;
                     app.paint(doc)
                 }
                 UiControllerEvent::Drag(_) => Ok(()),
-                UiControllerEvent::FocusLost => Ok(()),
+                UiControllerEvent::FocusLost => {
+                    // Visible but not in use: the sampler slows to UNFOCUSED_INTERVAL.
+                    event_unfocused.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
                 UiControllerEvent::Visibility { obscured } => {
                     hidden.store(*obscured, Ordering::Relaxed);
                     visibility_gate.set_visible(!*obscured);
                     app.window_visible = !*obscured;
+                    if !*obscured {
+                        app.forget_painted_rows();
+                    }
                     // Interrupt the sampler's 1 s wait: a hide parks it now, an uncover samples now.
                     let _ = visibility_tx.try_send(WorkerMsg::VisibilityChanged);
                     Ok(())
