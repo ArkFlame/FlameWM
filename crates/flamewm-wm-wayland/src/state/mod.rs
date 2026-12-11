@@ -448,9 +448,28 @@ pub(crate) fn geometry_configure_skipped(force: bool, has_pending: bool, duplica
     !force && !has_pending && duplicate
 }
 
+/// Whether the geometry deadline must send a queued size itself. `settle_geometry_transaction` only
+/// requests a repaint, and the paint path is the only other flush, so a deadline that finds a
+/// newer size queued and nothing dirty would strand it until the next input. Only a settled
+/// transaction (`done`) with a queued size (`pending`) flushes; a configure still owed its ack keeps
+/// holding, so an unacked deadline cannot bypass the hold.
+pub(crate) fn needs_flush_after_deadline(pending: bool, done: bool) -> bool {
+    pending && done
+}
+
 #[cfg(test)]
 mod geometry_answer_tests {
-    use super::{GeometryKey, GeometryTransaction, geometry_configure_skipped};
+    use super::{
+        GeometryKey, GeometryTransaction, geometry_configure_skipped, needs_flush_after_deadline,
+    };
+
+    #[test]
+    fn deadline_flushes_only_a_queued_size_whose_transaction_settled() {
+        assert!(needs_flush_after_deadline(true, true));
+        assert!(!needs_flush_after_deadline(true, false), "ack still owed: keep holding");
+        assert!(!needs_flush_after_deadline(false, true), "nothing queued");
+        assert!(!needs_flush_after_deadline(false, false));
+    }
     use crate::model::WindowId;
 
     fn key(w: i32) -> GeometryKey {
@@ -1630,6 +1649,15 @@ impl State {
                 state.geometry_timer_armed.set(false);
                 let now = Instant::now();
                 state.settle_geometry_transaction(now);
+                // Settle only requests a repaint. When the deadline settled the transaction and a
+                // newer size is queued, send it now: flush re-enters settle as a no-op (nothing is
+                // waiting any more), and it cannot re-arm a hold that is not outstanding.
+                if needs_flush_after_deadline(
+                    state.pending_configure.is_some(),
+                    !state.geometry_txn.is_waiting(),
+                ) {
+                    state.flush_pending_configure();
+                }
                 // An older timer can fire inside a newer configure's window (it was armed before that
                 // configure began). Re-arm for the rest of this configure's own deadline, so the bound
                 // holds for every configure and no hold waits on a poll.
