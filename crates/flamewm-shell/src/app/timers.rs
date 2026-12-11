@@ -1,5 +1,7 @@
 //! Shell tick scheduler: wake deadlines, OSD and switcher timers.
 
+use flamewm_ui_x11::UiDocumentAccess;
+
 use super::control::active_output_target;
 use super::*;
 
