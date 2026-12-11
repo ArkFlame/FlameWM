@@ -39,12 +39,16 @@ pub(crate) enum ActivityClass {
     PointerButton,
     /// Pointer scroll or axis.
     PointerAxis,
-    /// Touch down, motion, up or cancel. A touch frame is only a sync marker and never counts.
+    /// Touch down, up or cancel. A touch frame is only a sync marker and never counts.
     Touch,
+    /// Touch motion. Continuous, so it shares the coalesced motion window.
+    TouchMotion,
     /// Touchpad swipe, pinch or hold gesture.
     Gesture,
-    /// Tablet tool proximity, axis, tip or button.
+    /// Tablet tool proximity, tip or button.
     Tablet,
+    /// Tablet tool axis report (position, pressure, tilt). Coalesced like motion.
+    TabletMotion,
 }
 
 /// Whether one class of physical input resets the idle clocks.
@@ -69,8 +73,8 @@ pub(crate) fn activity_class<I: InputBackend>(event: &InputEvent<I>) -> Option<A
         InputEvent::PointerMotionAbsolute { .. } => ActivityClass::PointerMotionAbsolute,
         InputEvent::PointerButton { .. } => ActivityClass::PointerButton,
         InputEvent::PointerAxis { .. } => ActivityClass::PointerAxis,
+        InputEvent::TouchMotion { .. } => ActivityClass::TouchMotion,
         InputEvent::TouchDown { .. }
-        | InputEvent::TouchMotion { .. }
         | InputEvent::TouchUp { .. }
         | InputEvent::TouchCancel { .. } => ActivityClass::Touch,
         InputEvent::GestureSwipeBegin { .. }
@@ -81,12 +85,24 @@ pub(crate) fn activity_class<I: InputBackend>(event: &InputEvent<I>) -> Option<A
         | InputEvent::GesturePinchEnd { .. }
         | InputEvent::GestureHoldBegin { .. }
         | InputEvent::GestureHoldEnd { .. } => ActivityClass::Gesture,
+        InputEvent::TabletToolAxis { .. } => ActivityClass::TabletMotion,
         InputEvent::TabletToolProximity { .. }
-        | InputEvent::TabletToolAxis { .. }
         | InputEvent::TabletToolTip { .. }
         | InputEvent::TabletToolButton { .. } => ActivityClass::Tablet,
         _ => return None,
     })
+}
+
+/// Whether a class is continuous motion. Such reports share one coalesced note per window, while
+/// every other class (presses, releases, scrolls, gestures, proximity) notes at once.
+pub(crate) fn is_coalesced_motion(class: ActivityClass) -> bool {
+    matches!(
+        class,
+        ActivityClass::PointerMotion { .. }
+            | ActivityClass::PointerMotionAbsolute
+            | ActivityClass::TouchMotion
+            | ActivityClass::TabletMotion
+    )
 }
 
 /// Whether one smithay input event resets the idle clocks.
@@ -120,9 +136,9 @@ impl State {
         self.on_input_for_power();
     }
 
-    /// Activity from one relative-motion report. Device-rate reports within the window share one
-    /// note, so the notify timers and the DPMS clock are not re-armed per report. A report while an
-    /// output is idle-off always notes at once, so the wake is never delayed.
+    /// Activity from one motion report (relative, absolute, touch or tablet axis). Reports within
+    /// the window share one note, so the notify timers and the DPMS clock are not re-armed per
+    /// report. A report while an output is idle-off always notes at once, so the wake is not late.
     pub(crate) fn note_relative_input_activity(&mut self) {
         let now = Instant::now();
         let last = LAST_RELATIVE_NOTE.with(Cell::get);
@@ -133,11 +149,24 @@ impl State {
         LAST_RELATIVE_NOTE.with(|cell| cell.set(Some(now)));
         self.note_input_activity();
     }
+
+    /// Activity from one event that already counts. Continuous motion goes through the coalescer;
+    /// every other class notes at once. Call only for events that passed
+    /// [`counts_as_activity_event`].
+    pub(crate) fn note_input_event_activity<I: InputBackend>(&mut self, event: &InputEvent<I>) {
+        match activity_class(event) {
+            Some(class) if is_coalesced_motion(class) => self.note_relative_input_activity(),
+            _ => self.note_input_activity(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ActivityClass, counts_as_activity, relative_note_due, should_swallow_wake};
+    use super::{
+        ActivityClass, counts_as_activity, is_coalesced_motion, relative_note_due,
+        should_swallow_wake,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -152,6 +181,28 @@ mod tests {
     }
 
     #[test]
+    fn only_continuous_motion_shares_the_coalesced_window() {
+        for class in [
+            ActivityClass::PointerMotion { dx: 1.0, dy: 0.0 },
+            ActivityClass::PointerMotionAbsolute,
+            ActivityClass::TouchMotion,
+            ActivityClass::TabletMotion,
+        ] {
+            assert!(is_coalesced_motion(class), "{class:?} coalesces");
+        }
+        for class in [
+            ActivityClass::Key,
+            ActivityClass::PointerButton,
+            ActivityClass::PointerAxis,
+            ActivityClass::Touch,
+            ActivityClass::Gesture,
+            ActivityClass::Tablet,
+        ] {
+            assert!(!is_coalesced_motion(class), "{class:?} always notes");
+        }
+    }
+
+    #[test]
     fn every_real_input_class_counts() {
         for class in [
             ActivityClass::Key,
@@ -159,8 +210,10 @@ mod tests {
             ActivityClass::PointerButton,
             ActivityClass::PointerAxis,
             ActivityClass::Touch,
+            ActivityClass::TouchMotion,
             ActivityClass::Gesture,
             ActivityClass::Tablet,
+            ActivityClass::TabletMotion,
         ] {
             assert!(counts_as_activity(class), "{class:?} must count");
         }

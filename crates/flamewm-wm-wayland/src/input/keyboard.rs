@@ -326,7 +326,7 @@ impl State {
         // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
         // drm/input.rs `handle_input` and calls `note_input_activity` there, so it is never counted twice.
         if !is_media_key && super::activity::counts_as_activity_event(&event) {
-            self.note_input_activity();
+            self.note_input_event_activity(&event);
         }
         if let Some(code) = swallowed_button {
             super::pointer::record_swallowed_button_press(code);

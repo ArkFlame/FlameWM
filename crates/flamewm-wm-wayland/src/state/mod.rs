@@ -1639,11 +1639,15 @@ impl State {
 
     /// True when `surface` belongs to the window whose geometry configure is still awaited. Other
     /// surfaces (layers, popups, other windows) must not settle that transaction.
+    ///
+    /// Compares against the awaited window's live surface from `window_wl_surface`, the same
+    /// toplevel-or-X11 source that `window_for_surface` scans, but by id instead of a full scan.
+    /// A surface stored at `begin` would go stale: an X11 window may gain its `wl_surface` later.
     pub(crate) fn geometry_awaits_surface(&self, surface: &WlSurface) -> bool {
         let Some(waiting) = self.geometry_txn.waiting_id() else {
             return false;
         };
-        self.window_for_surface(surface) == Some(waiting)
+        self.window_wl_surface(waiting).is_some_and(|own| own == *surface)
     }
 
     /// Records the one configure that is now outstanding and arms its bounded recovery timer.
