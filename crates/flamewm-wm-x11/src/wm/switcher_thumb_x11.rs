@@ -79,9 +79,16 @@ pub(crate) struct X11ThumbSource<'a, C: Connection> {
     pub(crate) iconic: &'a dyn Fn(u32) -> bool,
     /// The redirected frame that contains this client, if the WM redirected it.
     pub(crate) redirected_frame: &'a dyn Fn(u32) -> Option<u32>,
+    /// Clears the DAMAGE region of a window's watch (`ThumbSource::arm`). Owned by the WM, which
+    /// holds the watch ids; `false` when the window has no watch or the request could not be sent.
+    pub(crate) arm_damage: &'a dyn Fn(u32) -> bool,
 }
 
 impl<C: Connection> ThumbSource for X11ThumbSource<'_, C> {
+    fn arm(&mut self, window: u32) -> bool {
+        (self.arm_damage)(window)
+    }
+
     fn state(&mut self, window: u32) -> Option<WindowState> {
         let attrs = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
         Some(WindowState {
@@ -402,6 +409,7 @@ mod tests {
 
         let iconic = |_: u32| false;
         let redirected = |w: u32| (w == client).then_some(frame);
+        let arm_damage = |_: u32| false;
         let render = RenderCache::default();
         let mut source = X11ThumbSource {
             conn: &conn,
@@ -410,6 +418,7 @@ mod tests {
             root: screen.root,
             iconic: &iconic,
             redirected_frame: &redirected,
+            arm_damage: &arm_damage,
         };
         let cap = source.capture(client).expect("composite capture");
         assert_eq!((cap.width, cap.height), (200, 120));
@@ -494,6 +503,7 @@ mod tests {
 
         let iconic = |_: u32| false;
         let redirected = |w: u32| (w == client).then_some(frame);
+        let arm_damage = |_: u32| false;
         let render = RenderCache::default();
         let source = X11ThumbSource {
             conn: &conn,
@@ -502,6 +512,7 @@ mod tests {
             root: screen.root,
             iconic: &iconic,
             redirected_frame: &redirected,
+            arm_damage: &arm_damage,
         };
         let cap = source
             .capture_redirected_scaled(frame, screen.root_depth, 40, 30, 200, 120)
@@ -538,7 +549,7 @@ mod tests {
     #[test]
     #[ignore = "needs DISPLAY with Composite (Xvfb +extension Composite)"]
     fn damaged_window_recaptures_and_minimised_window_keeps_last_frame() {
-        use crate::wm::switcher_thumb_provider::{CaptureBudget, ThumbProvider};
+        use crate::wm::switcher_thumb_provider::{CaptureBudget, ThumbProvider, monotonic_ms};
         use crate::wm::switcher_thumbs::ThumbKey;
         use std::cell::Cell;
         use std::time::Duration;
@@ -604,6 +615,10 @@ mod tests {
         let minimised = Cell::new(false);
         let iconic = |_: u32| minimised.get();
         let redirected = |window: u32| (window == client).then_some(frame);
+        // Production arm: clear the client's DAMAGE region right before its capture.
+        let arm_damage = |window: u32| {
+            window == client && damage::subtract(&conn, damage_id, 0u32, 0u32).is_ok()
+        };
         let key = ThumbKey {
             window: client,
             src_w: 200,
@@ -621,6 +636,7 @@ mod tests {
                 root: screen.root,
                 iconic: &iconic,
                 redirected_frame: &redirected,
+                arm_damage: &arm_damage,
             };
             provider.pump(&mut source, budget)
         };
@@ -633,9 +649,13 @@ mod tests {
                 .then_some(first)
         };
 
-        provider.request(key);
+        provider.request(key, monotonic_ms());
         assert_eq!(pump(&mut provider, &mut budget), 1, "first capture");
-        let first = provider.request(key).expect("cached").pixels.clone();
+        let first = provider
+            .request(key, monotonic_ms())
+            .expect("cached")
+            .pixels
+            .clone();
         assert_eq!(
             solid(&first),
             Some(GREEN),
@@ -675,7 +695,7 @@ mod tests {
         // Production path: handle_damage_notify -> switcher_damaged -> provider.damage.
         provider.damage(client);
         assert!(
-            provider.request(key).is_none(),
+            provider.request(key, monotonic_ms()).is_none(),
             "damaged preview is not served"
         );
         assert_eq!(
@@ -683,7 +703,11 @@ mod tests {
             1,
             "recapture after damage"
         );
-        let repainted = provider.request(key).expect("recaptured").pixels.clone();
+        let repainted = provider
+            .request(key, monotonic_ms())
+            .expect("recaptured")
+            .pixels
+            .clone();
         assert_eq!(
             solid(&repainted),
             Some(RED),
@@ -694,7 +718,7 @@ mod tests {
         provider.end_session();
         provider.begin_session(|window| window == client);
         let kept = provider
-            .request(key)
+            .request(key, monotonic_ms())
             .expect("minimised window keeps its last frame")
             .pixels
             .clone();

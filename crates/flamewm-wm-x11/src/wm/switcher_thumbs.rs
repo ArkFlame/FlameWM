@@ -174,6 +174,13 @@ impl<V> ThumbCache<V> {
         self.entries.iter().map(|(key, _)| key.window)
     }
 
+    /// True when `window` holds an entry captured at a source size other than `(src_w, src_h)`.
+    pub(crate) fn has_other_size(&self, window: u32, src_w: u32, src_h: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|(k, _)| k.window == window && (k.src_w, k.src_h) != (src_w, src_h))
+    }
+
     /// Drops every entry for `window` (window closed or unmapped); returns how many went.
     pub(crate) fn remove_window(&mut self, window: u32) -> usize {
         let before = self.entries.len();

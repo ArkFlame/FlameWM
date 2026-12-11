@@ -51,7 +51,10 @@ impl<C: Connection> Wm<'_, C> {
             }
             Event::UnmapNotify(event) => self.handle_unmap(event.window)?,
             Event::MapNotify(event) => self.handle_map_notify(event.window)?,
-            Event::ConfigureNotify(event) => self.handle_configure_notify(event)?,
+            Event::ConfigureNotify(event) => {
+                self.switcher_client_configured(event.window, event.width, event.height);
+                self.handle_configure_notify(event)?
+            }
             Event::DamageNotify(event) => self.handle_damage_notify(event.damage),
             Event::Expose(event) => {
                 if event.count == 0

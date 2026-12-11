@@ -9,7 +9,7 @@
 //! the WM cannot grab it. The chord release commits from whichever source delivers it first. The pure parts (`Mru`, `switcher_order`, `Switcher`)
 //! carry no X state and are unit tested; the `Wm` glue at the bottom performs the X calls.
 
-use super::switcher_thumb_provider::CaptureBudget;
+use super::switcher_thumb_provider::{CaptureBudget, monotonic_ms};
 use super::switcher_thumb_x11::X11ThumbSource;
 use super::switcher_thumbs::{MAX_THUMBS, THUMB_MAX_H, THUMB_MAX_W, ThumbKey};
 use super::*;
@@ -705,7 +705,7 @@ impl<C: Connection> Wm<'_, C> {
             src_w: u32::from(src_w),
             src_h: u32::from(src_h),
         };
-        let Some(thumb) = self.switcher_thumbs.request(key) else {
+        let Some(thumb) = self.switcher_thumbs.request(key, monotonic_ms()) else {
             self.switcher_previews.forget(window);
             return None;
         };
@@ -757,23 +757,30 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// A watched window repainted while the switcher is open: re-arms its damage object, drops
-    /// the stale preview and republishes, so the open switcher recaptures it.
-    pub(super) fn switcher_damaged(&mut self, window: Window, damage_id: u32) {
-        // NON_EMPTY reports again only after the damage region is subtracted.
-        let _ = damage::subtract(&self.conn, damage_id, 0u32, 0u32);
+    /// A watched window repainted (open or closed): marks its preview dirty, so it is never served
+    /// stale. The damage region is not subtracted here; the arm right before the next capture
+    /// clears it, and NON_EMPTY then reports the following paint. A closed switcher only marks.
+    pub(super) fn switcher_damaged(&mut self, window: Window, _damage_id: u32) {
         self.switcher_thumbs.damage(window);
         if self.switcher.is_open() {
             self.publish_switcher();
         }
     }
 
-    pub(super) fn release_switcher_damage(&mut self) {
-        for (_, id) in self.switcher_damage.drain() {
-            let _ = damage::destroy(&self.conn, id);
+    /// A managed client reported its size (ConfigureNotify on the client window). A size change drops
+    /// its cached thumbnail; a move keeps it. Minimised windows keep their last frame.
+    pub(super) fn switcher_client_configured(&mut self, window: Window, width: u16, height: u16) {
+        if self
+            .clients
+            .get(&window)
+            .is_some_and(|state| !state.minimized)
+        {
+            self.switcher_thumbs
+                .source_resized(window, u32::from(width), u32::from(height));
         }
     }
 
+    /// Destroys the watch of an unmanaged window. Watches otherwise live across sessions.
     pub(super) fn release_switcher_damage_for(&mut self, window: Window) {
         if let Some(id) = self.switcher_damage.remove(&window) {
             let _ = damage::destroy(&self.conn, id);
@@ -801,6 +808,15 @@ impl<C: Connection> Wm<'_, C> {
                 .filter(|_| redirect)
                 .map(|state| state.frame)
         };
+        // Arm = clear the window's DAMAGE region, issued right before its capture. Fails (false)
+        // when the window has no watch, so its capture is never clean.
+        let damage_watches = &self.switcher_damage;
+        let conn = self.conn;
+        let arm_damage = |window: Window| -> bool {
+            damage_watches
+                .get(&window)
+                .is_some_and(|&id| damage::subtract(conn, id, 0u32, 0u32).is_ok())
+        };
         let mut source = X11ThumbSource {
             render: &self.switcher_render,
             conn: self.conn,
@@ -808,6 +824,7 @@ impl<C: Connection> Wm<'_, C> {
             root: self.conn.setup().roots[self.screen_num].root,
             iconic: &iconic,
             redirected_frame: &redirected_frame,
+            arm_damage: &arm_damage,
         };
         let stored = self
             .switcher_thumbs
@@ -927,9 +944,9 @@ impl<C: Connection> Wm<'_, C> {
         if self.switcher.take_hold() == KeyboardHold::Held {
             self.conn.ungrab_keyboard(CURRENT_TIME)?;
         }
-        // Frames stay in the LRU-bounded provider so hidden windows keep their last frame.
+        // Frames stay in the LRU-bounded provider so hidden windows keep their last frame. The
+        // DAMAGE watches stay too: they keep clean frames valid across sessions (see `forget`).
         self.switcher_thumbs.end_session();
-        self.release_switcher_damage();
         self.switcher_budget = CaptureBudget::new(SWITCHER_CAPTURES_PER_TURN);
         self.switcher_signal = Some(closed_signal());
         // The card is no longer lifted: re-check the managed layers so the stack returns to

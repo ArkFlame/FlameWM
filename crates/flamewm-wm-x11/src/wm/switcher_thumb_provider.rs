@@ -4,8 +4,12 @@
 //! `CaptureBudget::begin_turn` once per turn and then `ThumbProvider::pump`, which runs at most
 //! `per_turn` captures. Pure over the `ThumbSource` seam: the X11 implementation lives in
 //! `switcher_thumb_x11.rs`, tests use a fake.
+//!
+//! Freshness: a visible window's cached thumbnail is served only when it is clean (its capture was
+//! taken right after a successful `ThumbSource::arm`, and no DAMAGE event has marked it dirty since)
+//! and younger than `CLEAN_TTL_MS`. A window hidden when the session began keeps its last frame.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -22,6 +26,16 @@ fn capture_fits_key(key: ThumbKey, width: u32, height: u32) -> bool {
 
 /// How long a root lock-state read is trusted before it is fetched again.
 pub(crate) const LOCK_TTL_MS: u64 = 200;
+
+/// Backstop age bound for a clean thumbnail, measured from its capture. Covers paints that raise no
+/// DAMAGE event (Present or GL paths) and a DAMAGE subtract that failed on the server.
+pub(crate) const CLEAN_TTL_MS: u64 = 10_000;
+
+/// Monotonic clock (ms) shared by the provider's clock reads and the X11 source's default.
+pub(crate) fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Cached thumbnail: `(w, h, pixels)`.
 /// A cached preview. `hash` is `pixel_hash` of `pixels`, computed once when the capture is stored,
@@ -63,14 +77,19 @@ pub(crate) trait ThumbSource {
     fn state(&mut self, window: u32) -> Option<WindowState>;
     /// `None` when the read fails.
     fn capture(&mut self, window: u32) -> Option<Capture>;
+    /// Re-arms damage tracking for `window`: clears its damage region so the next repaint reports
+    /// again. Called right before `capture`, never after. `true` only when the arm was issued; a
+    /// `false` keeps the stored capture non-clean (served only while hidden).
+    fn arm(&mut self, _window: u32) -> bool {
+        false
+    }
     /// Explicit session lock; `false` when unset, missing or unreadable.
     fn session_locked(&mut self) -> bool {
         false
     }
-    /// Monotonic clock (ms) bounding `session_locked` reads.
+    /// Monotonic clock (ms) bounding `session_locked` reads and stamping clean captures.
     fn now_ms(&mut self) -> u64 {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+        monotonic_ms()
     }
 }
 
@@ -111,15 +130,22 @@ pub(crate) struct ThumbProvider {
     pending: VecDeque<ThumbKey>,
     /// Windows damaged since their last successful capture: never served from cache.
     dirty: HashSet<u32>,
+    /// Windows whose cached thumbnail was captured right after a successful arm, with the capture
+    /// time (ms). Served only while younger than `CLEAN_TTL_MS` and not dirty.
+    clean: HashMap<u32, u64>,
+    /// Windows hidden (minimised or on another workspace) when the current session began. They keep
+    /// their last frame, as before, unless they are dirty.
+    hidden: HashSet<u32>,
     lock_cached: bool,
     lock_checked_at: Option<u64>,
     was_locked: bool,
 }
 
 impl ThumbProvider {
-    /// Returns the cached thumbnail for `key`, or `None` and schedules a capture. Repeated
-    /// requests for one window keep a single pending entry (the newest key).
-    pub(crate) fn request(&mut self, key: ThumbKey) -> Option<&Thumb> {
+    /// Returns the cached thumbnail for `key`, or `None` and schedules a capture. `now_ms` is the
+    /// same clock that stamps captures (`ThumbSource::now_ms`). Repeated requests for one window keep
+    /// a single pending entry (the newest key).
+    pub(crate) fn request(&mut self, key: ThumbKey, now_ms: u64) -> Option<&Thumb> {
         // A lock observation is authoritative immediately: never serve pre-lock pixels, even
         // before the next pump gets a chance to refresh the property.
         if self.lock_cached || self.was_locked {
@@ -127,34 +153,42 @@ impl ThumbProvider {
             // after unlock. pump() refuses to capture while the lock is observed.
             self.drop_locked_cache();
         }
-        let hit = !self.dirty.contains(&key.window) && self.cache.get(key).is_some();
+        let window = key.window;
+        // A visible window is served only when clean and fresh. A hidden window keeps its last frame.
+        let fresh = self
+            .clean
+            .get(&window)
+            .is_some_and(|&at| now_ms.saturating_sub(at) < CLEAN_TTL_MS);
+        let hit = !self.dirty.contains(&window)
+            && (fresh || self.hidden.contains(&window))
+            && self.cache.get(key).is_some();
         if hit {
             return self.cache.get(key);
         }
-        self.pending.retain(|k| k.window != key.window);
+        self.pending.retain(|k| k.window != window);
         self.pending.push_back(key);
         None
     }
 
-    /// Marks `window` damaged: drops its thumbnails and blocks serving them until recaptured.
+    /// Marks `window` damaged: drops its thumbnails and blocks serving them until recaptured. Safe
+    /// while the switcher is closed: it never touches X, the next capture re-arms the window.
     pub(crate) fn damage(&mut self, window: u32) {
         self.cache.remove_window(window);
+        self.clean.remove(&window);
         self.dirty.insert(window);
     }
 
-    /// Starts a switcher session. Cached frames of windows `hidden` (minimised or on another
-    /// workspace) stay served as their last captured frame. Every other cached window is
-    /// invalidated, since it may have repainted while the switcher was closed.
+    /// Starts a switcher session. Records which cached windows are `hidden` (minimised or on another
+    /// workspace); they keep their last frame. Visible windows are not invalidated here: they are
+    /// served only while clean and fresh (see `request`).
     pub(crate) fn begin_session(&mut self, hidden: impl Fn(u32) -> bool) {
-        let visible: Vec<u32> = self.cache.windows().filter(|&w| !hidden(w)).collect();
-        for window in visible {
-            self.damage(window);
-        }
+        self.hidden = self.cache.windows().filter(|&w| hidden(w)).collect();
     }
 
     /// Ends a switcher session: queued captures are dropped, cached frames stay (LRU-bounded).
     pub(crate) fn end_session(&mut self) {
         self.pending.clear();
+        self.hidden.clear();
     }
 
     /// Window closed or destroyed: drops everything kept for it.
@@ -162,13 +196,24 @@ impl ThumbProvider {
         self.cache.remove_window(window);
         self.pending.retain(|k| k.window != window);
         self.dirty.remove(&window);
+        self.clean.remove(&window);
+        self.hidden.remove(&window);
     }
 
-    /// Drops every cached frame and queued capture synchronously on a lock observation.
+    /// A client window reported `src_w` x `src_h`. A cached thumbnail captured at another size is
+    /// dropped with its clean mark, so a size that later reverts cannot serve it. Moves keep it.
+    pub(crate) fn source_resized(&mut self, window: u32, src_w: u32, src_h: u32) {
+        if self.cache.has_other_size(window, src_w, src_h) {
+            self.forget(window);
+        }
+    }
+
+    /// Drops every cached frame, clean mark and queued capture synchronously on a lock observation.
     fn drop_locked_cache(&mut self) {
         for window in self.cache.windows().collect::<Vec<_>>() {
             self.cache.remove_window(window);
         }
+        self.clean.clear();
         self.pending.clear();
     }
 
@@ -216,10 +261,15 @@ impl ThumbProvider {
                 break;
             }
             self.pending.pop_front();
+            // Arm before read: the damage region is cleared first, so a paint that lands after this
+            // point reports again and marks the window dirty. A paint before the arm is in the pixels.
+            let armed = source.arm(key.window);
             let Some(cap) = source.capture(key.window) else {
+                self.clean.remove(&key.window);
                 continue;
             };
             if !capture_fits_key(key, cap.width, cap.height) {
+                self.clean.remove(&key.window);
                 continue;
             }
             // TOCTOU: the lock may have been set while `capture` read the pixels.
@@ -240,7 +290,15 @@ impl ThumbProvider {
                 self.cache.remove_window(key.window);
                 self.cache.insert(key, thumb);
                 self.dirty.remove(&key.window);
+                if armed {
+                    // Stored after the arm: clean until the next DAMAGE event or the TTL.
+                    self.clean.insert(key.window, source.now_ms());
+                } else {
+                    self.clean.remove(&key.window);
+                }
                 stored += 1;
+            } else {
+                self.clean.remove(&key.window);
             }
         }
         stored
@@ -301,11 +359,18 @@ mod tests {
         locked: bool,
         now_ms: u64,
         lock_on_capture: Option<u32>,
+        /// Whether `arm` succeeds. `live` sets it; `default` leaves it false (never clean).
+        arm_ok: bool,
+        /// Ordered `(event, window)` log of `arm` and `capture` calls.
+        trace: Vec<(&'static str, u32)>,
     }
 
     impl Fake {
         fn live(windows: &[u32]) -> Self {
-            let mut fake = Self::default();
+            let mut fake = Self {
+                arm_ok: true,
+                ..Self::default()
+            };
             for &w in windows {
                 fake.states.insert(w, LIVE);
                 fake.sizes.insert(w, (640, 400));
@@ -327,8 +392,14 @@ mod tests {
             self.now_ms
         }
 
+        fn arm(&mut self, window: u32) -> bool {
+            self.trace.push(("arm", window));
+            self.arm_ok
+        }
+
         fn capture(&mut self, window: u32) -> Option<Capture> {
             self.captures.push(window);
+            self.trace.push(("capture", window));
             if self.lock_on_capture == Some(window) {
                 self.locked = true;
             }
@@ -351,15 +422,25 @@ mod tests {
     fn request_never_captures_and_schedules_once() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        assert!(p.request(key(1)).is_none());
-        assert!(p.request(key(1)).is_none());
-        assert!(p.request(key(1)).is_none());
+        assert!(p.request(key(1), 0).is_none());
+        assert!(p.request(key(1), 0).is_none());
+        assert!(p.request(key(1), 0).is_none());
         assert!(s.captures.is_empty(), "request must not touch the source");
         assert_eq!(p.pending_len(), 1, "no double scheduling");
         let mut b = CaptureBudget::new(4);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
         assert_eq!(s.captures, vec![1], "one capture for three requests");
-        assert!(p.request(key(1)).is_some());
+        assert!(p.request(key(1), 0).is_some());
+    }
+
+    #[test]
+    fn arm_precedes_capture() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert_eq!(s.trace, vec![("arm", 1), ("capture", 1)]);
     }
 
     #[test]
@@ -367,7 +448,7 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1, 2, 3]);
         for w in 1..=3 {
-            p.request(key(w));
+            p.request(key(w), 0);
         }
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
@@ -412,7 +493,7 @@ mod tests {
             },
         );
         for w in 1..=4 {
-            p.request(key(w));
+            p.request(key(w), 0);
         }
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
@@ -424,7 +505,7 @@ mod tests {
     fn vanished_window_is_skipped() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::default();
-        p.request(key(9));
+        p.request(key(9), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
         assert_eq!(s.captures.len(), 0);
@@ -435,7 +516,7 @@ mod tests {
     fn minimised_window_serves_its_last_frame_across_sessions() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
         p.end_session();
@@ -448,46 +529,105 @@ mod tests {
         );
         p.begin_session(|w| w == 1);
         assert!(
-            p.request(key(1)).is_some(),
+            p.request(key(1), 0).is_some(),
             "hidden window keeps its last frame"
         );
         assert_eq!(p.pending_len(), 0, "hidden window is not scheduled");
     }
 
     #[test]
-    fn visible_window_is_recaptured_on_a_new_session() {
+    fn hidden_window_keeps_last_frame_even_past_the_ttl() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        p.end_session();
+        p.begin_session(|w| w == 1);
+        assert!(p.request(key(1), CLEAN_TTL_MS * 10).is_some());
+        assert_eq!(p.pending_len(), 0);
+    }
+
+    #[test]
+    fn visible_clean_window_is_served_across_sessions_within_ttl() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         turn(&mut p, &mut s, &mut b);
         p.end_session();
         p.begin_session(|_| false);
         assert!(
-            p.request(key(1)).is_none(),
-            "visible window is not served stale"
+            p.request(key(1), CLEAN_TTL_MS - 1).is_some(),
+            "clean, fresh window is served without a new capture"
         );
+        assert_eq!(p.pending_len(), 0);
+        assert_eq!(s.captures, vec![1], "no recapture at reopen");
+    }
+
+    #[test]
+    fn clean_window_expires_at_the_ttl() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        turn(&mut p, &mut s, &mut b);
+        p.end_session();
+        p.begin_session(|_| false);
+        assert!(
+            p.request(key(1), CLEAN_TTL_MS).is_none(),
+            "age equal to the TTL is not served"
+        );
+        assert_eq!(p.pending_len(), 1);
+        s.now_ms = CLEAN_TTL_MS;
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
-        assert!(p.request(key(1)).is_some());
+        assert_eq!(s.captures, vec![1, 1]);
+        assert!(
+            p.request(key(1), CLEAN_TTL_MS).is_some(),
+            "fresh again after the recapture"
+        );
     }
 
     #[test]
     fn damage_invalidates_and_blocks_stale_serve_until_recaptured() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         turn(&mut p, &mut s, &mut b);
-        assert!(p.request(key(1)).is_some());
+        assert!(p.request(key(1), 0).is_some());
 
         p.damage(1);
         assert!(
-            p.request(key(1)).is_none(),
+            p.request(key(1), 0).is_none(),
             "dirty window must not serve stale pixels"
         );
         turn(&mut p, &mut s, &mut b);
         assert_eq!(s.captures, vec![1, 1]);
-        assert!(p.request(key(1)).is_some(), "clean again after recapture");
+        assert!(
+            p.request(key(1), 0).is_some(),
+            "clean again after recapture"
+        );
+    }
+
+    #[test]
+    fn dirty_while_closed_is_not_served_at_reopen() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        turn(&mut p, &mut s, &mut b);
+        p.end_session();
+        // DamageNotify while the switcher is closed: marks dirty, issues no arm.
+        p.damage(1);
+        p.begin_session(|_| false);
+        assert!(
+            p.request(key(1), 0).is_none(),
+            "window repainted while closed is not served"
+        );
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert_eq!(s.captures, vec![1, 1]);
+        assert!(p.request(key(1), 0).is_some());
     }
 
     #[test]
@@ -496,17 +636,73 @@ mod tests {
         let mut s = Fake::live(&[1]);
         s.sizes.remove(&1); // capture returns None
         p.damage(1);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
-        assert!(p.request(key(1)).is_none());
+        assert!(p.request(key(1), 0).is_none());
+    }
+
+    #[test]
+    fn failed_arm_is_never_clean_for_a_visible_window() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        s.arm_ok = false;
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert!(
+            p.request(key(1), 0).is_none(),
+            "unarmed capture is not served to a visible window"
+        );
+        p.end_session();
+        p.begin_session(|w| w == 1);
+        assert!(
+            p.request(key(1), 0).is_some(),
+            "a hidden window still keeps its last frame"
+        );
+    }
+
+    #[test]
+    fn unarmed_recapture_clears_the_clean_mark() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        turn(&mut p, &mut s, &mut b);
+        p.damage(1);
+        s.arm_ok = false;
+        p.request(key(1), 0);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert!(
+            p.request(key(1), 0).is_none(),
+            "a recapture without an arm is not clean"
+        );
+    }
+
+    #[test]
+    fn resize_drops_a_thumb_captured_at_the_old_size() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1), 0);
+        let mut b = CaptureBudget::new(1);
+        turn(&mut p, &mut s, &mut b);
+        p.source_resized(1, 640, 400);
+        assert!(p.request(key(1), 0).is_some(), "a move keeps the thumb");
+        p.source_resized(1, 1280, 800);
+        assert!(
+            p.request(key(1), 0).is_none(),
+            "a resize drops the old-size thumb and its clean mark"
+        );
+        p.end_session();
+        p.begin_session(|_| false);
+        assert!(p.request(key(1), 0).is_none(), "no revert serve");
     }
 
     #[test]
     fn size_change_is_a_new_key_and_replaces_the_old_thumb() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         turn(&mut p, &mut s, &mut b);
         let resized = ThumbKey {
@@ -515,18 +711,18 @@ mod tests {
             ..key(1)
         };
         assert!(
-            p.request(resized).is_none(),
+            p.request(resized, 0).is_none(),
             "old-size thumb must not serve"
         );
         s.sizes.insert(1, (1280, 800));
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
-        let thumb = p.request(resized).expect("new size cached");
+        let thumb = p.request(resized, 0).expect("new size cached");
         assert_eq!((thumb.width, thumb.height), (160, 100));
         assert_eq!(
             thumb.hash,
             pixel_hash(thumb.width, thumb.height, &thumb.pixels)
         );
-        assert!(p.request(key(1)).is_none(), "old size evicted");
+        assert!(p.request(key(1), 0).is_none(), "old size evicted");
     }
 
     #[test]
@@ -544,7 +740,7 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
         s.sizes.insert(1, (160, 100)); // RENDER path: server already scaled to the thumb box
-        p.request(big);
+        p.request(big, 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
     }
@@ -554,37 +750,40 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
         s.sizes.insert(1, (1280, 800));
-        p.request(key(1)); // key says 640x400, window is 1280x800 now
+        p.request(key(1), 0); // key says 640x400, window is 1280x800 now
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
-        assert!(p.request(key(1)).is_none());
+        assert!(p.request(key(1), 0).is_none());
     }
 
     #[test]
-    fn forget_drops_cache_pending_and_dirty() {
+    fn forget_drops_cache_pending_dirty_clean_and_hidden() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1, 2]);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         turn(&mut p, &mut s, &mut b);
-        p.request(key(2));
+        p.request(key(2), 0);
         p.damage(1);
         p.forget(1);
         p.forget(2);
         assert_eq!(p.pending_len(), 0);
-        assert!(p.request(key(1)).is_none());
+        assert!(p.request(key(1), 0).is_none());
     }
 
     #[test]
     fn request_for_new_key_replaces_pending_entry_for_window() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
-        p.request(ThumbKey {
-            src_w: 1280,
-            src_h: 800,
-            ..key(1)
-        });
+        p.request(key(1), 0);
+        p.request(
+            ThumbKey {
+                src_w: 1280,
+                src_h: 800,
+                ..key(1)
+            },
+            0,
+        );
         assert_eq!(p.pending_len(), 1);
         s.sizes.insert(1, (1280, 800));
         let mut b = CaptureBudget::new(1);
@@ -595,21 +794,21 @@ mod tests {
     fn lock_blocks_capture_and_clears_pre_lock_cache() {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(4);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
-        assert!(p.request(key(1)).is_some());
+        assert!(p.request(key(1), 0).is_some());
 
         s.locked = true;
         assert!(p.on_root_lock_property(42, 7, 42, 7, || s.locked));
         assert!(
-            p.request(key(1)).is_none(),
+            p.request(key(1), 0).is_none(),
             "pre-lock pixels are not served before the next pump"
         );
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
         assert_eq!(s.captures, vec![1], "no capture while locked");
         assert!(
-            p.request(key(1)).is_none(),
+            p.request(key(1), 0).is_none(),
             "pre-lock pixels are not served"
         );
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
@@ -629,15 +828,15 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
         s.locked = true;
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
 
         s.locked = false;
         assert!(!p.on_root_lock_property(42, 7, 42, 7, || s.locked));
-        p.request(key(1));
+        p.request(key(1), 0);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
-        assert!(p.request(key(1)).is_some());
+        assert!(p.request(key(1), 0).is_some());
     }
 
     #[test]
@@ -645,11 +844,14 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
         s.lock_on_capture = Some(1);
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
         assert_eq!(s.captures, vec![1]);
-        assert!(p.request(key(1)).is_none(), "TOCTOU pixels are discarded");
+        assert!(
+            p.request(key(1), 0).is_none(),
+            "TOCTOU pixels are discarded"
+        );
     }
 
     #[test]
@@ -657,19 +859,19 @@ mod tests {
         let mut p = ThumbProvider::default();
         let mut s = Fake::live(&[1]);
         s.locked = true;
-        p.request(key(1));
+        p.request(key(1), 0);
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0);
 
         s.locked = false;
         s.now_ms = LOCK_TTL_MS - 1;
-        p.request(key(1));
+        p.request(key(1), 0);
         assert_eq!(turn(&mut p, &mut s, &mut b), 0, "cached lock within TTL");
         assert_eq!(s.captures, vec![]);
 
         s.now_ms = LOCK_TTL_MS;
-        p.request(key(1));
+        p.request(key(1), 0);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1, "unlocked after TTL");
-        assert!(p.request(key(1)).is_some());
+        assert!(p.request(key(1), 0).is_some());
     }
 }
