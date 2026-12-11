@@ -29,3 +29,6 @@ STATUS: G1/G2 blocked on drm/mod.rs single-writer (agent a7c0f594297176d9f owns 
 
 ## Capture resync stamp (agent abdfc4d303f5b7827) UNBUILT
 state/mod.rs capture_resync_pending bool->Option<u64>; capture.rs on_client_cursor_image stamps generation, drain_capture_resync drops stale (resync_applies, 3 tests). Stale dropped, not re-armed. RISK: if game does not resend cursor after return and HIDDEN_CURSOR cleared elsewhere, capture resumes only on next cursor image. Needs hardware check.
+
+## Static launch badge (agent a0081a62c81363afc) UNBUILT
+launch_feedback.rs: frame cycling removed (pinned dot 0, painted once per key), no animation timer, GameMode gating via observe_focused_fullscreen + badge_shown, generic icon fallback; tests updated/added. Call site added in startup.rs (~787) by integrator. Residual: icon raster None keeps dots until expiry; Sequences::accept ring (flamewm-applications launch_feedback.rs:159, 128) could re-admit an evicted id; hide latency <=250 ms poll; run fmt --check later.
