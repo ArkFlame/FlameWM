@@ -2334,13 +2334,17 @@ impl Drm {
                     h: rect.h,
                 });
                 // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
-                if let Some(image) = pointer_next.image {
-                    if let cursor_plane::CursorPlaneVerdict::Software { reason } =
-                        cursor_plane::verdict_for_image(out.cursor_verdict, image)
-                    {
-                        cursor_plane::log_software_reason_once(&out.output.name(), reason);
-                    }
-                }
+                // The same verdict picks the path that is planned, so an oversize pointer never plans a plane move.
+                let out_path = match pointer_next.image {
+                    Some(image) => match cursor_plane::verdict_for_image(out.cursor_verdict, image) {
+                        cursor_plane::CursorPlaneVerdict::Software { reason } => {
+                            cursor_plane::log_software_reason_once(&out.output.name(), reason);
+                            crate::cursor::CursorPath::Software
+                        }
+                        cursor_plane::CursorPlaneVerdict::Hardware { .. } => path,
+                    },
+                    None => path,
+                };
                 // A flip still in flight owns the snapshot: it describes what is scanned out, not what was
                 // requested. Advancing it here and clearing `dirty` on the next idle compare would leave the
                 // screen on the old pointer position until another motion (V12 lost-demand bug).
@@ -2355,7 +2359,7 @@ impl Drm {
                 if !clear_ok {
                     continue;
                 }
-                let plan = cursor_plane::plan_update(path, &previous, &here);
+                let plan = cursor_plane::plan_update(out_path, &previous, &here);
                 // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one atomic
                 // commit and needs no repaint. `false` or `Err` keeps the render path and the dirty flag.
                 let mut plane_moved = false;

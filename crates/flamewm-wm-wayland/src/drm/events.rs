@@ -206,9 +206,9 @@ pub(super) fn on_pageflip_stall(
 pub(super) fn on_primary_lost(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     if let Ok(mut d) = drm.try_borrow_mut() {
         drop_outputs(&mut d, state);
+        // Every output is gone for good, so no live names: leave fullscreen on all of them.
+        reset_fullscreen_on_gone_outputs(state, &[]);
     }
-    // Every output is gone for good, so no live names: leave fullscreen on all of them.
-    reset_fullscreen_on_gone_outputs(state, &[]);
     // No scanout device means no timeline importer: retire the protocol global so clients fall
     // back to implicit sync instead of binding a global whose device is gone.
     state.disable_drm_syncobj();

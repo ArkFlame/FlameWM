@@ -244,7 +244,7 @@ pub(super) fn early_callback_log_due() -> bool {
 /// Records one successful paint in this output's journal and returns its bounded fence budget.
 /// A sub-millisecond vblank disables the estimate rather than letting `estimate` clamp an empty
 /// range; an empty journal keeps the fixed [`SYNC_WAIT_BUDGET`]. `until_flip` is the time to the next
-/// flip deadline; it only matters when the early-callback flag is on.
+/// flip deadline; it matters when the early-callback flag or the legacy wait cap is on (both read it in `mod.rs`).
 pub(super) fn render_budget(
     journal: &mut RenderTimeJournal,
     elapsed: Duration,
@@ -477,8 +477,6 @@ mod tests {
     };
     use std::time::Duration;
 
-    /// Legacy cap: flag off ignores `until_flip`; flag on never exceeds `until_flip - 2 ms` when that
-    /// is at least 2 ms, and never drops below the 2 ms floor.
     #[test]
     fn legacy_wait_cap_flag_parses_only_exact_one() {
         assert!(legacy_wait_cap_from_env(Some("1")));
@@ -504,6 +502,8 @@ mod tests {
         }
     }
 
+    /// Legacy cap: flag off ignores `until_flip`; flag on never exceeds `until_flip - 2 ms` when that
+    /// is at least 2 ms, and never drops below the 2 ms floor.
     #[test]
     fn legacy_wait_budget_flag_on_never_passes_the_deadline() {
         let ms = Duration::from_millis;
