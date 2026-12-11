@@ -474,9 +474,10 @@ fn prepaint_callback_enabled() -> bool {
     })
 }
 
-/// Pure parse of the flag value: only the exact value `1` enables it.
+/// Pure parse of the flag value: on by default (V19, KWin and COSMIC answer a frame before the GPU
+/// finishes it, so the client's next frame overlaps the wait); only the exact value `0` disables it.
 fn prepaint_flag_from_env(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
 /// Whether the opt-in prepaint path may answer this vblank: the flag is on, the vblank presented a
@@ -506,9 +507,10 @@ pub(crate) fn callback_before_wait_enabled() -> bool {
     })
 }
 
-/// Pure parse of the flag value: only the exact value `1` enables it.
+/// Pure parse of the flag value: on by default (V19, KWin and COSMIC answer a frame before the GPU
+/// finishes it, so the client's next frame overlaps the wait); only the exact value `0` disables it.
 fn callback_before_wait_flag_from_env(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
 /// Whether the draw pass answers this output's owed frame callbacks before its legacy fence wait.
@@ -1635,12 +1637,12 @@ mod callback_before_wait_tests {
     use super::{callback_before_wait_due, callback_before_wait_flag_from_env};
 
     #[test]
-    fn only_the_exact_value_one_enables_the_flag() {
+    fn only_the_exact_value_zero_disables_the_flag() {
         assert!(callback_before_wait_flag_from_env(Some("1")));
-        assert!(!callback_before_wait_flag_from_env(None));
+        assert!(callback_before_wait_flag_from_env(None));
         assert!(!callback_before_wait_flag_from_env(Some("0")));
-        assert!(!callback_before_wait_flag_from_env(Some("true")));
-        assert!(!callback_before_wait_flag_from_env(Some("")));
+        assert!(callback_before_wait_flag_from_env(Some("true")));
+        assert!(callback_before_wait_flag_from_env(Some("")));
     }
 
     #[test]
