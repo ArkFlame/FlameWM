@@ -23,3 +23,6 @@ drm/init.rs: held-sleep timer carries a generation captured at Prepare; Resumed 
 - screenshot (mxicvne9): wayland.rs:505 contiguous-row batching + pure tests (~839); byte equivalence unverified. X11 frame recycle needs record.rs return path (unowned). NOTE: worker invoked scripts/version which ran python (banned by repo rule): check scripts/version and avoid it.
 - render-x11 render.rs (mxicynia): Desktop-role gate on tile plan + regression test.
 ## Next: record.rs X11 frame recycle; input-hit-cache export for render/mod.rs; xwayland bounded drain (needs design); scouts running mxiczwap (cadence vs vendor), mxiczyqy (renderers), mxid016l (power/session).
+
+## V15-011 hover hit sharing (native a865e20561eb0ae23 proof, a004a65256e02017e wiring) UNBUILT
+Soundness proven statically: hit_cache cached answer == model.hit when Generation (revision, model ptr, len, workspace, top window) matches and point is in the proven region. Wired: input/hit_cache.rs HitCache::peek + pub(crate) hover_managed_hit (outer None = miss, try_borrow); input/mod.rs re-export; render/mod.rs:~1556 uses it with model.hit fallback. peek had no test -> Terra tests/review dispatched.

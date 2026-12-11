@@ -382,6 +382,10 @@ impl Grabber {
     pub fn grab(&mut self, requested: Rect) -> Result<Image> {
         grab_or_shm(&self.conn, self.screen, requested, &mut self.shm)
     }
+
+    pub fn recycle(&mut self, image: Image) {
+        self.shm.buffers.recycle(image.rgba);
+    }
 }
 
 /// Bytes per row the server uses for a 32-bpp `ZPixmap` with the given scanline pad.
@@ -397,6 +401,29 @@ pub fn image_stride(width: u32, scanline_pad: u8) -> usize {
 pub struct ShmState {
     segment: Option<ShmSegment>,
     disabled: bool,
+    buffers: FrameBuffers,
+}
+
+#[derive(Default)]
+struct FrameBuffers {
+    len: usize,
+    free: Vec<Vec<u8>>,
+}
+
+impl FrameBuffers {
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        if self.len != len {
+            self.free.clear();
+            self.len = len;
+        }
+        self.free.pop().unwrap_or_else(|| vec![0; len])
+    }
+
+    fn recycle(&mut self, buffer: Vec<u8>) {
+        if buffer.len() == self.len && self.len != 0 && self.free.len() < 3 {
+            self.free.push(buffer);
+        }
+    }
 }
 
 struct ShmSegment {
@@ -471,7 +498,7 @@ fn grab_shm<C: Connection>(
         .reply()
         .map_err(|e| e.to_string())?;
     // The reply arrives after the server finished writing, so the bytes are complete here.
-    let mut data = vec![0u8; len];
+    let mut data = state.buffers.take(len);
     segment
         .file
         .read_exact_at(&mut data, 0)
@@ -511,7 +538,36 @@ fn create_segment<C: Connection>(conn: &C, len: usize) -> Result<ShmSegment> {
 
 #[cfg(test)]
 mod shm_layout_tests {
-    use super::image_stride;
+    use super::{FrameBuffers, image_stride};
+
+    #[test]
+    fn frame_buffers_reuse_and_bound_storage() {
+        let mut buffers = FrameBuffers::default();
+        let mut frame = buffers.take(4);
+        frame.copy_from_slice(&[1, 2, 3, 4]);
+        let pointer = frame.as_ptr();
+        buffers.recycle(frame);
+        let frame = buffers.take(4);
+        assert_eq!(frame.as_ptr(), pointer);
+        assert_eq!(frame, [1, 2, 3, 4]);
+        for _ in 0..4 {
+            buffers.recycle(vec![0; 4]);
+        }
+        assert_eq!(buffers.free.len(), 3);
+    }
+
+    #[test]
+    fn frame_buffers_discard_changed_sizes_and_late_returns() {
+        let mut buffers = FrameBuffers::default();
+        let old = buffers.take(4);
+        buffers.recycle(vec![1; 4]);
+        assert_eq!(buffers.take(8).len(), 8);
+        assert!(buffers.free.is_empty());
+        buffers.recycle(old);
+        assert!(buffers.free.is_empty());
+        buffers.recycle(vec![2; 8]);
+        assert_eq!(buffers.take(8), vec![2; 8]);
+    }
 
     #[test]
     fn stride_matches_server_padding() {

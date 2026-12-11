@@ -288,6 +288,10 @@ impl FrameSource for X11Frames {
     fn next_frame(&mut self) -> Result<Image, String> {
         self.grabber.grab(self.rect)
     }
+
+    fn recycle(&mut self, image: Image) {
+        self.grabber.recycle(image);
+    }
 }
 
 /// Opens the worker's own X connection when the worker starts.

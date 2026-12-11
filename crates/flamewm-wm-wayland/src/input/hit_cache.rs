@@ -120,6 +120,18 @@ impl HitCache {
         hit
     }
 
+    /// Read-only lookup: the cached answer when the generation matches and `location` lies in the
+    /// proven region, otherwise `None` (a miss). Never classifies and never mutates the cache.
+    pub(super) fn peek(
+        &self,
+        model: &WindowModel,
+        location: Point<f64, Logical>,
+    ) -> Option<Option<Hit>> {
+        let valid = self.generation == Some(generation_key(model))
+            && self.region.contains(location.x, location.y);
+        valid.then_some(self.hit)
+    }
+
     /// Forget the answer: the next lookup must classify again.
     pub(super) fn forget(&mut self) {
         self.generation = None;
@@ -245,6 +257,15 @@ pub(super) fn cached_managed_hit(
             .borrow_mut()
             .resolve(model, location, || model.hit(location.x, location.y))
     })
+}
+
+/// Hover lookup for the render path. Outer `None` is a miss: the caller must rescan with
+/// `WindowModel::hit`. A `Some` answer equals that rescan, because the region is proven.
+pub(crate) fn hover_managed_hit(
+    model: &WindowModel,
+    location: Point<f64, Logical>,
+) -> Option<Option<Hit>> {
+    MANAGED_HIT.with(|cache| cache.try_borrow().ok()?.peek(model, location))
 }
 
 /// Drop the cached answer, e.g. after a lock-hint warp outside the motion path.

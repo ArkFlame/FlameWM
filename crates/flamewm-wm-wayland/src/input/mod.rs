@@ -83,6 +83,7 @@ mod buttons;
 mod capture;
 pub(crate) mod gestures;
 mod hit_cache;
+pub(crate) use self::hit_cache::hover_managed_hit;
 mod keyboard;
 mod keyboard_move;
 mod keyboard_tile;

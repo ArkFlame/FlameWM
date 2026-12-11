@@ -1553,7 +1553,8 @@ fn scene_elements_with(
     use crate::scene::SceneItem;
 
     let scale = state.output_scale();
-    let hovered_button = state.model.hit(state.pointer.x, state.pointer.y);
+    let hovered_button = crate::input::hover_managed_hit(&state.model, state.pointer)
+        .unwrap_or_else(|| state.model.hit(state.pointer.x, state.pointer.y));
     // Physical area this output shows. A managed window whose whole frame misses it (another
     // output of the layout, or dragged past the edge) cannot contribute a pixel, so its element
     // list is skipped rather than built and clipped away by the renderer.
