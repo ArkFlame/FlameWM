@@ -186,7 +186,7 @@ mod tests {
         (attempts, slept.get())
     }
 
-    /// G03: a transient EBUSY that clears is retried on the schedule (20 ms, 40 ms, 80 ms) and then succeeds.
+    /// G03: a transient EBUSY that clears is retried on the schedule (20, 40, 80 ms), then succeeds.
     #[test]
     fn transient_busy_is_retried_until_it_clears() {
         let (attempts, slept) = run(&[EBUSY, EBUSY, EACCES], RetryPolicy::KWIN_LIKE);

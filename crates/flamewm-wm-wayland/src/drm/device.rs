@@ -580,6 +580,7 @@ pub(super) fn open_scanout_gpu(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let started = std::time::Instant::now();
         let attempts = acquire::retry(
             acquire::RetryPolicy::KWIN_LIKE,
             std::thread::sleep,
@@ -587,6 +588,12 @@ pub(super) fn open_scanout_gpu(
                 acquire::classify(error.as_ref()) == acquire::Failure::Transient
             },
             || open_gpu(session, path),
+        );
+        // One line per card: how long the acquire blocked the main loop, for the first-frame budget.
+        eprintln!(
+            "flamewm-wayland: gpu {name} acquire elapsed_ms={} tries={}",
+            started.elapsed().as_millis(),
+            attempts.tries
         );
         if attempts.tries > 1 {
             eprintln!(

@@ -419,17 +419,22 @@ fn drop_capture_for_pause(state: &mut State) {
     state.refresh_cursor_status();
 }
 
-/// Kept-fd resume attempts per activation, the first one included.
-const KEPT_FD_RESUME_ATTEMPTS: u32 = 5;
+/// Waits before each kept-fd retry, in order: 50 ms after the first failure, then 250 ms, 500 ms,
+/// 1 s and 2 s. The sum is 3.8 s, which is the old 3.75 s schedule plus 50 ms.
+const KEPT_FD_RETRY_DELAYS_MS: [u64; 5] = [50, 250, 500, 1000, 2000];
 
-/// Delay before the next kept-fd resume attempt after `failed` failed ones: 250 ms, 500 ms, 1 s, 2 s.
-/// `None` once [`KEPT_FD_RESUME_ATTEMPTS`] attempts have failed. Pure, so the bound is tested without
-/// a seat.
+/// Kept-fd resume attempts per activation, the first one included: one plus one per delay above.
+const KEPT_FD_RESUME_ATTEMPTS: u32 = 6;
+
+/// Delay before the next kept-fd resume attempt after `failed` failed ones. `None` once
+/// [`KEPT_FD_RESUME_ATTEMPTS`] attempts have failed. Pure, so the bound is tested without a seat.
 pub(super) fn kept_fd_retry_delay(failed: u32) -> Option<Duration> {
     if failed == 0 || failed >= KEPT_FD_RESUME_ATTEMPTS {
         return None;
     }
-    Some(Duration::from_millis(250 << (failed - 1)))
+    KEPT_FD_RETRY_DELAYS_MS
+        .get(failed as usize - 1)
+        .map(|ms| Duration::from_millis(*ms))
 }
 
 /// Re-arms the notifier on the held fd and schedules the next kept-fd attempt after `failed` failed ones.
@@ -512,14 +517,29 @@ mod kept_fd_retry_tests {
     use std::time::Duration;
 
     #[test]
-    fn kept_fd_retry_schedule_is_bounded_at_five_attempts() {
+    fn kept_fd_retry_schedule_is_bounded_at_six_attempts() {
         assert_eq!(kept_fd_retry_delay(0), None);
-        assert_eq!(kept_fd_retry_delay(1), Some(Duration::from_millis(250)));
-        assert_eq!(kept_fd_retry_delay(2), Some(Duration::from_millis(500)));
-        assert_eq!(kept_fd_retry_delay(3), Some(Duration::from_secs(1)));
-        assert_eq!(kept_fd_retry_delay(4), Some(Duration::from_secs(2)));
-        assert_eq!(kept_fd_retry_delay(5), None);
+        assert_eq!(kept_fd_retry_delay(1), Some(Duration::from_millis(50)));
+        assert_eq!(kept_fd_retry_delay(2), Some(Duration::from_millis(250)));
+        assert_eq!(kept_fd_retry_delay(3), Some(Duration::from_millis(500)));
+        assert_eq!(kept_fd_retry_delay(4), Some(Duration::from_secs(1)));
+        assert_eq!(kept_fd_retry_delay(5), Some(Duration::from_secs(2)));
         assert_eq!(kept_fd_retry_delay(6), None);
+        assert_eq!(kept_fd_retry_delay(7), None);
+        assert_eq!(
+            KEPT_FD_RETRY_DELAYS_MS.len() as u32 + 1,
+            KEPT_FD_RESUME_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn kept_fd_retry_schedule_is_monotonic_within_the_old_budget() {
+        let delays: Vec<Duration> = (1..).map_while(kept_fd_retry_delay).collect();
+        assert_eq!(delays.len(), 5);
+        assert!(delays.windows(2).all(|pair| pair[0] < pair[1]));
+        let total: Duration = delays.iter().sum();
+        // Old schedule: 250+500+1000+2000 = 3750 ms. The new one may add at most 50 ms.
+        assert!(total <= Duration::from_millis(3750 + 50));
     }
 }
 

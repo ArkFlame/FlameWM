@@ -407,21 +407,6 @@ impl ActivationEnvironmentSnapshot {
         }
     }
 
-    pub(super) fn capture(keys: Vec<String>) -> Result<Self, String> {
-        if !output_bounded(
-            Command::new("busctl").arg("--version"),
-            PRE_WM_COMMAND_LIMIT,
-        )
-        .is_ok_and(|output| output.status.success())
-        {
-            return Err("busctl unavailable".to_owned());
-        }
-        Ok(Self::from_show_environment(
-            keys,
-            &current_user_environment()?,
-        ))
-    }
-
     pub(super) fn busctl_arguments(&self) -> Vec<String> {
         let mut arguments = vec![
             "--user".to_owned(),
