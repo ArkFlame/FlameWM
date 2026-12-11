@@ -212,6 +212,16 @@ impl LayoutEngine {
         );
         // Content extent: intrinsic measure unconstrained on the scroll axis.
         let mut contents = vec![Rect::default(); document.document.nodes.len()];
+        // One probe for every scrolling node. Measurement reads only the document and the
+        // constraint, so a memo shared across probes returns exactly the size a fresh memo would,
+        // while nested scroll containers stop re-measuring a subtree already measured above.
+        let mut empty: Vec<LayoutBox> = Vec::new();
+        let probe = Engine {
+            document,
+            interaction,
+            boxes: &mut empty,
+            measures: Default::default(),
+        };
         for (index, entry) in boxes.iter().enumerate() {
             let style = document.runtime_style_cow(index as u32, interaction);
             // `runtime_style_cow` forces `display: none` for a hidden node, so this covers both a
@@ -232,13 +242,6 @@ impl LayoutEngine {
                 contents[index] = entry.rect;
                 continue;
             }
-            let mut empty: Vec<LayoutBox> = Vec::new();
-            let probe = Engine {
-                document,
-                interaction,
-                boxes: &mut empty,
-                measures: Default::default(),
-            };
             let avail_w = if scrolls_x {
                 f32::MAX / 1024.0
             } else {
@@ -401,3 +404,75 @@ mod tests;
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 mod layout_tests;
+
+#[cfg(test)]
+mod memo_key_tests {
+    use super::*;
+
+    fn fixed(width: f32, height: f32) -> Style {
+        Style {
+            width: Length::Px(width),
+            height: Length::Px(height),
+            ..Style::default()
+        }
+    }
+
+    fn node(
+        parent: Option<u32>,
+        first_child: Option<u32>,
+        next_sibling: Option<u32>,
+        style: Style,
+    ) -> CompiledNode {
+        CompiledNode {
+            kind: NodeKind::Element,
+            parent,
+            first_child,
+            next_sibling,
+            id: String::new().into(),
+            action: std::borrow::Cow::Borrowed(""),
+            text: String::new().into(),
+            image: None,
+            style: style.into(),
+            hover_style: None,
+            active_style: None,
+            focus_style: None,
+        }
+    }
+
+    /// The probe memo is keyed by node and the exact available-size bits: an identical probe hits,
+    /// a different constraint or node opens its own entry.
+    #[test]
+    fn probe_memo_keys_on_node_and_exact_constraint() {
+        let document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![
+                node(None, Some(1), None, Style::default()),
+                node(Some(0), None, Some(2), fixed(10.0, 10.0)),
+                node(Some(0), None, None, fixed(10.0, 10.0)),
+            ],
+        })
+        .expect("memo document validates");
+        let mut boxes = vec![LayoutBox::default(); document.document.nodes.len()];
+        let probe = Engine {
+            document: &document,
+            interaction: InteractionState::default(),
+            boxes: &mut boxes,
+            measures: Default::default(),
+        };
+        let first = probe.measure_node(0, 100.0, 50.0);
+        assert_eq!(probe.measures.borrow().len(), 3);
+        assert_eq!(probe.measure_node(0, 100.0, 50.0), first);
+        assert_eq!(probe.measures.borrow().len(), 3, "identical probe hits");
+        probe.measure_node(0, 100.0, 51.0);
+        assert_eq!(
+            probe.measures.borrow().len(),
+            6,
+            "different constraint opens new entries"
+        );
+        probe.measure_node(1, 100.0, 50.0);
+        assert_eq!(probe.measures.borrow().len(), 6, "measured node hits its entry");
+    }
+}

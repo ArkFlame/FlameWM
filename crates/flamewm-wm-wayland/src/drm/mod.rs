@@ -3508,6 +3508,20 @@ impl Drm {
             }
         }
         self.arm_cursor_refresh(drm, index);
+        // Opt-in prepaint answer (`FLAMEWM_PREPAINT_CALLBACK=1`): send this output's owed frame
+        // callbacks at the vblank, before the paint, so a callback-driven client can commit in time
+        // for the next one. Same output/visibility filtering as the paint path; off by default.
+        let prepaint_sequence = vblank.map(|m| m.sequence);
+        let prepaint_presented = matches!(disposition, VblankDisposition::Presented);
+        if self.surfaces[index].frames.prepaint_due(prepaint_presented, prepaint_sequence) {
+            let rect = state.output_rect_on(&self.surfaces[index].output.name());
+            let vblank_time = match vblank.map(|m| m.time) {
+                Some(DrmEventTime::Monotonic(time)) => Some(time),
+                _ => None,
+            };
+            let covered = self.occluded.as_deref().unwrap_or_default();
+            send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+        }
         self.paint(state, drm);
     }
 

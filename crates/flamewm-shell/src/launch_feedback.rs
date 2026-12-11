@@ -81,6 +81,14 @@ fn poll_interval(since_motion: Duration) -> Duration {
     }
 }
 
+/// Whether this turn owes an X pointer query. Only a shown badge is sampled, and a sample
+/// from an earlier turn is reused until the poll interval elapses: the badge is static, so
+/// its placement is recomputed from that sample without another server round trip.
+#[must_use]
+fn needs_pointer_query(shown: bool, poll_due: bool, has_sample: bool) -> bool {
+    shown && (poll_due || !has_sample)
+}
+
 /// Single badge deadline: the earliest of the launch expiry and the pointer poll. The badge
 /// is static, so there is no frame candidate. `None` means nothing is in flight, so the
 /// reactor parks with no badge wakeup at all. Overlapping launches never add a timer: the
@@ -260,18 +268,26 @@ impl LaunchFeedback {
             self.concealed = false;
         }
         // Bounded active-only pointer query; XFixes cursor notifications do not report motion.
-        if !should_poll && self.requested.is_some() && self.painted.is_some() {
-            return Ok(next_tick(expiry, poll_deadline(self.last_poll, interval)));
+        // The shell's motion events are surface-local (drag, taskbar, popups) and never cover
+        // the pointer above client windows, so the badge keeps sampling, but only when the
+        // poll is due or it has no sample yet: a still pointer costs no server round trip.
+        let mut moved = false;
+        if needs_pointer_query(true, should_poll, self.last_pointer.is_some()) {
+            let Some((px, py)) = self.observer.pointer_position() else {
+                self.hide(runtime)?;
+                return Ok(expiry);
+            };
+            moved = self.last_pointer != Some((px, py));
+            if moved || self.last_motion.is_none() {
+                self.last_motion = Some(now);
+            }
+            self.last_pointer = Some((px, py));
+            self.last_poll = Some(now);
         }
-        let Some((px, py)) = self.observer.pointer_position() else {
+        let Some((px, py)) = self.last_pointer else {
             self.hide(runtime)?;
             return Ok(expiry);
         };
-        let moved = self.last_pointer != Some((px, py));
-        if moved || self.last_motion.is_none() {
-            self.last_motion = Some(now);
-        }
-        self.last_pointer = Some((px, py));
         let output = output_at(displays, px, py);
         let scale = output
             .map_or(100, |o| u32::from(o.shell_scale_percent))
@@ -323,8 +339,7 @@ impl LaunchFeedback {
                 loader.request(IconTarget::TaskSlot(0), icon, side, side);
             }
         }
-        // Maintain a bounded query interval while decoding is still pending.
-        self.last_poll = Some(now);
+        // Queries are paced by the poll deadline above; draining the loader needs no pointer.
         let results = self
             .loader
             .as_mut()
@@ -434,9 +449,9 @@ impl LaunchFeedback {
             )?;
             runtime.redraw(surface)?;
         }
-        // We always queried the pointer above, so the poll cadence restarts here.
         // One wakeup covers everything still in flight: the launch expiry and the pointer
-        // poll. The badge is static, so no frame timer is ever armed.
+        // poll. A skipped query keeps the original deadline, so unrelated ticks never
+        // postpone it. The badge is static, so no frame timer is ever armed.
         Ok(next_tick(expiry, poll_deadline(self.last_poll, interval)))
     }
 
@@ -768,6 +783,23 @@ mod tests {
         );
         assert_eq!(poll_interval(MOTION_WINDOW), POLL_STILL);
         assert_eq!(poll_interval(Duration::from_secs(14)), POLL_STILL);
+    }
+
+    #[test]
+    fn pointer_query_is_skipped_without_a_shown_badge() {
+        // No launch or a fullscreen host: the pointer is never sampled, due or not.
+        assert!(!needs_pointer_query(false, true, true));
+        assert!(!needs_pointer_query(false, true, false));
+    }
+
+    #[test]
+    fn known_pointer_is_reused_until_the_poll_is_due() {
+        // Still pointer with a sample: placement reuses it, no X server round trip.
+        assert!(!needs_pointer_query(true, false, true));
+        // Due poll, or the first placement without a sample: query.
+        assert!(needs_pointer_query(true, true, true));
+        assert!(needs_pointer_query(true, false, false));
+        assert!(needs_pointer_query(true, true, false));
     }
 
     #[test]

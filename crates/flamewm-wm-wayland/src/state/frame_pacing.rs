@@ -344,6 +344,9 @@ pub struct OutputFrames {
     /// Per-output render-time samples; one output's slow paints cannot tighten another's fence
     /// budget. Empty means the fixed [`SYNC_WAIT_BUDGET`] stays in force.
     pub render_times: RenderTimeJournal,
+    /// The vblank sequence already answered by the opt-in prepaint callback path. `None` until
+    /// that path runs; kept per output so one vblank answers each surface at most once.
+    pub prepaint_vblank: Option<u32>,
 }
 
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -418,6 +421,50 @@ impl OutputFrames {
         self.needs_retry = false;
         self.sync_waited_ms = 0;
     }
+
+    /// Opt-in prepaint answer (`FLAMEWM_PREPAINT_CALLBACK=1`): whether this vblank should answer
+    /// the output's owed frame callbacks before the paint, so a callback-driven client can commit
+    /// in time for the next vblank. Off by default, and at most one answer per vblank: the
+    /// sequence that was answered is remembered.
+    pub fn prepaint_due(&mut self, presented: bool, sequence: Option<u32>) -> bool {
+        let due = prepaint_answer(
+            prepaint_callback_enabled(),
+            presented,
+            sequence,
+            self.prepaint_vblank,
+        );
+        if due && sequence.is_some() {
+            self.prepaint_vblank = sequence;
+        }
+        due
+    }
+}
+
+/// Opt-in gate for answering frame callbacks at the vblank before the paint.
+/// `FLAMEWM_PREPAINT_CALLBACK=1` turns it on; read once. Unset or any other value keeps the default
+/// behaviour.
+fn prepaint_callback_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        prepaint_flag_from_env(std::env::var("FLAMEWM_PREPAINT_CALLBACK").ok().as_deref())
+    })
+}
+
+/// Pure parse of the flag value: only the exact value `1` enables it.
+fn prepaint_flag_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether the opt-in prepaint path may answer this vblank: the flag is on, the vblank presented a
+/// frame, and this vblank sequence was not answered already. A missing sequence cannot name a
+/// repeat, so it is answered; the caller runs once per vblank event.
+fn prepaint_answer(
+    enabled: bool,
+    presented: bool,
+    sequence: Option<u32>,
+    answered: Option<u32>,
+) -> bool {
+    enabled && presented && (sequence.is_none() || sequence != answered)
 }
 
 /// What `DrmCompositor::frame_submitted` answered on a vblank. Only `Completed` is evidence that our
@@ -926,6 +973,27 @@ mod tests {
         assert_eq!(decision, FrameDecision::Idle);
         frames.keep_callback_for_vblank(decision, false);
         assert!(!frames.dirty);
+    }
+
+    /// The prepaint answer is opt-in, needs a presented vblank, and answers each vblank once.
+    #[test]
+    fn prepaint_answer_is_opt_in_and_once_per_vblank() {
+        assert!(!prepaint_answer(false, true, Some(7), None));
+        assert!(!prepaint_answer(true, false, Some(7), None));
+        assert!(prepaint_answer(true, true, Some(7), None));
+        assert!(!prepaint_answer(true, true, Some(7), Some(7)));
+        assert!(prepaint_answer(true, true, Some(8), Some(7)));
+        // A missing sequence cannot name a repeat: the vblank event itself is the boundary.
+        assert!(prepaint_answer(true, true, None, Some(7)));
+    }
+
+    /// Only the exact value `1` turns the prepaint flag on.
+    #[test]
+    fn prepaint_flag_only_accepts_one() {
+        assert!(prepaint_flag_from_env(Some("1")));
+        assert!(!prepaint_flag_from_env(Some("0")));
+        assert!(!prepaint_flag_from_env(Some("true")));
+        assert!(!prepaint_flag_from_env(None));
     }
 
     /// A stall recovery fences the generation and clears the flip tag. A late vblank of the stalled

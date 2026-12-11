@@ -232,6 +232,30 @@ pub struct SysfsPower {
     next_poll: Option<Instant>,
     /// A kernel `power_supply` uevent source is live, so the periodic fallback is disarmed.
     event_driven: bool,
+    /// The last fallback tick could not use the event source, so its owner should retry it.
+    resubscribe: bool,
+}
+
+/// One fallback tick's plan: keep the degraded timer and ask the owner to retry the kernel
+/// event source, or stop polling because the event source is live again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallbackPlan {
+    next_poll: Option<Instant>,
+    resubscribe: bool,
+}
+
+fn fallback_plan(event_driven: bool, now: Instant, interval: Duration) -> FallbackPlan {
+    if event_driven {
+        FallbackPlan {
+            next_poll: None,
+            resubscribe: false,
+        }
+    } else {
+        FallbackPlan {
+            next_poll: Some(now + interval),
+            resubscribe: true,
+        }
+    }
 }
 
 impl SysfsPower {
@@ -243,6 +267,7 @@ impl SysfsPower {
             absent_reads: 0,
             next_poll: None,
             event_driven: false,
+            resubscribe: false,
         }
     }
 
@@ -251,8 +276,26 @@ impl SysfsPower {
     /// what keeps an idle reactor from waking every [`POLL_INTERVAL`].
     pub fn set_event_driven(&mut self, event_driven: bool) {
         self.event_driven = event_driven;
+        self.resubscribe = !event_driven;
         if event_driven {
             self.next_poll = None;
+        }
+    }
+
+    /// Retries the kernel event source when the last fallback tick asked for it. The owner
+    /// passes a `retry` that re-opens and registers the uevent source; when it reports success
+    /// the fallback timer is disarmed, so polling stops until the source goes away again.
+    /// Returns whether the event source is now live.
+    pub fn retry_event_source(&mut self, retry: impl FnOnce() -> bool) -> bool {
+        if !self.resubscribe {
+            return false;
+        }
+        self.resubscribe = false;
+        if retry() {
+            self.set_event_driven(true);
+            true
+        } else {
+            false
         }
     }
 
@@ -275,7 +318,9 @@ impl SysfsPower {
             self.absent_reads = ABSENT_READS_TO_HIDE;
             fresh
         };
-        self.next_poll = (!self.event_driven).then_some(now + POLL_INTERVAL);
+        let plan = fallback_plan(self.event_driven, now, POLL_INTERVAL);
+        self.next_poll = plan.next_poll;
+        self.resubscribe |= plan.resubscribe;
         let changed = next != self.snapshot;
         self.snapshot = next;
         changed
@@ -572,6 +617,70 @@ mod tests {
         assert!(!power.snapshot().present);
         assert_eq!(power.next_poll_in(now), None);
         assert!(!power.is_due(now + POLL_INTERVAL));
+    }
+
+    #[test]
+    fn fallback_plan_disarms_only_for_a_live_event_source() {
+        let now = Instant::now();
+        let degraded = fallback_plan(false, now, POLL_INTERVAL);
+        assert_eq!(degraded.next_poll, Some(now + POLL_INTERVAL));
+        assert!(degraded.resubscribe);
+        let live = fallback_plan(true, now, POLL_INTERVAL);
+        assert_eq!(live.next_poll, None);
+        assert!(!live.resubscribe);
+    }
+
+    #[test]
+    fn fallback_tick_retries_the_event_source_then_stops_polling() {
+        let sysfs = FakeSysfs::new("fallback-retry");
+        sysfs.device("BAT0", &[("type", "Battery"), ("capacity", "80")]);
+        let mut power = SysfsPower::new(sysfs.root.clone());
+        let t0 = Instant::now();
+        power.poll(t0);
+        assert_eq!(power.next_poll_in(t0), Some(POLL_INTERVAL));
+
+        let mut attempts = 0;
+        assert!(!power.retry_event_source(|| {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            power.next_poll_in(t0),
+            Some(POLL_INTERVAL),
+            "a failed retry keeps the degraded timer"
+        );
+
+        // The next fallback tick asks again, and success stops the timer.
+        power.poll(t0 + POLL_INTERVAL);
+        assert!(power.retry_event_source(|| true));
+        assert_eq!(power.next_poll_in(t0 + POLL_INTERVAL), None);
+        assert!(!power.is_due(t0 + 2 * POLL_INTERVAL));
+        assert!(
+            !power.retry_event_source(|| {
+                attempts += 1;
+                true
+            }),
+            "nothing is retried once the source is live"
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn losing_the_event_source_rearms_the_retry() {
+        let sysfs = FakeSysfs::new("recovered");
+        sysfs.device("BAT0", &[("type", "Battery"), ("capacity", "80")]);
+        let mut power = SysfsPower::new(sysfs.root.clone());
+        let t0 = Instant::now();
+        power.poll(t0);
+        power.set_event_driven(true);
+        assert_eq!(power.next_poll_in(t0), None);
+        assert!(!power.retry_event_source(|| true));
+
+        power.set_event_driven(false);
+        assert!(power.is_due(t0 + POLL_INTERVAL));
+        assert!(power.retry_event_source(|| true));
+        assert_eq!(power.next_poll_in(t0 + POLL_INTERVAL), None);
     }
 
     /// Idle wakeup budget: the battery poll is the only periodic source of an otherwise idle

@@ -5,7 +5,7 @@
 
 use flamewm_ui_document::focus::{FocusKey, FocusOwner, action_for};
 
-use crate::surface_runtime;
+use crate::surface_runtime::{self, LayoutMemo};
 use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyPhase};
 
 /// Text the X11 layer types for a key press, delivered as a `keyboard.input` action right after
@@ -18,6 +18,9 @@ const KEYBOARD_INPUT_ACTION: &str = "keyboard.input";
 #[derive(Debug, Default)]
 pub(crate) struct KeyboardRouter {
     text_of_activating_press: bool,
+    /// Last layout used by the focus-reveal walk, reused while the document
+    /// revisions and viewport are unchanged.
+    layout_memo: LayoutMemo,
 }
 
 impl KeyboardRouter {
@@ -44,7 +47,7 @@ impl KeyboardRouter {
         if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
             return vec![event];
         }
-        match route_focus(document, event.clone()) {
+        match route_focus(document, event.clone(), &mut self.layout_memo) {
             None => Vec::new(),
             Some(routed) if routed == event => vec![routed],
             Some(UiControllerEvent::Action(press)) => {

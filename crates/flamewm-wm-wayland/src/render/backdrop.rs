@@ -231,6 +231,68 @@ pub(super) fn union_rect(
     )
 }
 
+/// Maximum exact ignored-damage rects a capture keeps before falling back to their bounding box.
+pub(super) const MAX_PENDING_DAMAGE_RECTS: usize = 16;
+
+/// Damage ignored since a capture because it missed every consumer region. A consumer region that
+/// later covers any of it forces the recapture.
+///
+/// The rects stay exact so a consumer in the undamaged gap between two of them does not trigger a
+/// recapture. Past [`MAX_PENDING_DAMAGE_RECTS`] the set is replaced by its bounding box, which can
+/// only over-approximate: a recapture it triggers is wasted, never a missed one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PendingDamage {
+    rects: Vec<Rectangle<i32, Physical>>,
+    /// Bounding box of every rect once the exact set overflowed.
+    bounds: Option<Rectangle<i32, Physical>>,
+}
+
+/// Whether `outer` contains `inner`.
+fn covers(outer: Rectangle<i32, Physical>, inner: Rectangle<i32, Physical>) -> bool {
+    inner.loc.x >= outer.loc.x
+        && inner.loc.y >= outer.loc.y
+        && inner.loc.x + inner.size.w <= outer.loc.x + outer.size.w
+        && inner.loc.y + inner.size.h <= outer.loc.y + outer.size.h
+}
+
+impl PendingDamage {
+    /// Adds ignored damage, keeping the set exact until it overflows.
+    pub(super) fn add(&mut self, damage: Rectangle<i32, Physical>) {
+        if damage.size.w <= 0 || damage.size.h <= 0 {
+            return;
+        }
+        if let Some(bounds) = self.bounds.as_mut() {
+            *bounds = union_rect(*bounds, damage);
+            return;
+        }
+        // Covered damage adds nothing, and damage covering a stored rect subsumes it, so repeats
+        // and nested commits do not consume the exact budget.
+        if self.rects.iter().any(|rect| covers(*rect, damage)) {
+            return;
+        }
+        self.rects.retain(|rect| !covers(damage, *rect));
+        if self.rects.len() < MAX_PENDING_DAMAGE_RECTS {
+            self.rects.push(damage);
+        } else {
+            let bounds = self.rects.drain(..).fold(damage, union_rect);
+            self.bounds = Some(bounds);
+        }
+    }
+
+    /// Whether any pending damage intersects `region`.
+    pub(super) fn overlaps(&self, region: Rectangle<i32, Physical>) -> bool {
+        match self.bounds {
+            Some(bounds) => bounds.overlaps(region),
+            None => self.rects.iter().any(|rect| rect.overlaps(region)),
+        }
+    }
+
+    /// Whether any pending damage intersects any of `regions`.
+    pub(super) fn overlaps_any(&self, regions: &[Rectangle<i32, Physical>]) -> bool {
+        regions.iter().any(|region| self.overlaps(*region))
+    }
+}
+
 /// One surface in the desktop capture's stamp: where it is, how its buffer maps and its damage
 /// history. Enough to decide whether a later commit touched a region the capture is sampled in.
 pub(super) struct DesktopStampEntry {
@@ -396,9 +458,10 @@ pub(super) struct DesktopBackdrop {
     /// this and triggers a recapture; a commit whose damage misses every consumer region only
     /// advances the stored commit.
     pub(super) commits: Vec<StampEntry>,
-    /// Union of damage ignored since the capture because it missed every consumer region.
-    /// A consumer region that later covers it forces the recapture.
-    pub(super) pending_damage: Option<Rectangle<i32, Physical>>,
+    /// Damage ignored since the capture because it missed every consumer region. Kept as exact
+    /// rects (bounded by [`MAX_PENDING_DAMAGE_RECTS`], then their bounding box). A consumer region
+    /// that later covers any of it forces the recapture.
+    pub(super) pending_damage: PendingDamage,
     pub(super) pixels: Vec<u8>,
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
@@ -1225,18 +1288,15 @@ pub(crate) fn refresh_desktop_backdrop(
                 ) {
                     Some(matched) => {
                         for damage in matched.ignored {
-                            desktop.pending_damage = Some(match desktop.pending_damage {
-                                Some(pending) => union_rect(pending, damage),
-                                None => damage,
-                            });
+                            desktop.pending_damage.add(damage);
                         }
                         // A consumer region that now covers ignored damage needs fresh pixels.
-                        !desktop.pending_damage.is_some_and(|pending| {
-                            consumer_regions
-                                .iter()
-                                .any(|region| region.overlaps(pending))
-                        })
+                        !desktop.pending_damage.overlaps_any(&consumer_regions)
                     }
+                    // Also the damage-reaching-a-consumer case: keep the full capture. A local
+                    // update (intersecting damage expanded by the blur radius) is not safe while
+                    // the readback and blur are whole-texture and the previous blur radius and
+                    // unblurred pixels are not kept.
                     None => false,
                 }
             }))
@@ -1401,6 +1461,62 @@ mod capture_selection_tests {
         )
         .expect("an identical stamp keeps the capture");
         assert!(outcome.ignored.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pending_damage_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn exact_rects_leave_the_gap_between_them_a_miss() {
+        let mut pending = PendingDamage::default();
+        pending.add(rect(0, 0, 10, 10));
+        pending.add(rect(30, 0, 10, 10));
+        assert!(!pending.overlaps(rect(10, 0, 20, 10)), "undamaged gap");
+        assert!(pending.overlaps(rect(5, 5, 1, 1)));
+        assert!(pending.overlaps(rect(25, 5, 10, 1)));
+        assert!(!pending.overlaps_any(&[rect(10, 0, 20, 10)]));
+        assert!(pending.overlaps_any(&[rect(0, 0, 1, 1), rect(25, 5, 1, 1)]));
+    }
+
+    #[test]
+    fn overflow_falls_back_to_the_conservative_bounding_box() {
+        let mut pending = PendingDamage::default();
+        for i in 0..MAX_PENDING_DAMAGE_RECTS as i32 {
+            pending.add(rect(i * 10, 0, 5, 5));
+        }
+        assert_eq!(pending.bounds, None, "still exact at the bound");
+        pending.add(rect(1000, 0, 5, 5));
+        assert_eq!(pending.bounds, Some(rect(0, 0, 1005, 5)));
+        assert!(pending.rects.is_empty());
+        // The box covers the gap, so this recaptures although no exact rect is hit: it can only
+        // over-approximate, never miss the new damage.
+        assert!(pending.overlaps(rect(500, 0, 1, 1)));
+        assert!(pending.overlaps(rect(1000, 0, 5, 5)));
+    }
+
+    #[test]
+    fn nested_and_repeated_damage_does_not_consume_the_exact_budget() {
+        let mut pending = PendingDamage::default();
+        pending.add(rect(10, 10, 20, 20));
+        pending.add(rect(12, 12, 5, 5));
+        assert_eq!(pending.rects, vec![rect(10, 10, 20, 20)]);
+        pending.add(rect(0, 0, 100, 100));
+        assert_eq!(pending.rects, vec![rect(0, 0, 100, 100)]);
+    }
+
+    #[test]
+    fn empty_damage_is_ignored() {
+        let mut pending = PendingDamage::default();
+        pending.add(rect(5, 5, 0, 10));
+        pending.add(rect(5, 5, 10, 0));
+        assert_eq!(pending, PendingDamage::default());
+        assert!(!pending.overlaps(rect(0, 0, 10, 10)));
     }
 }
 

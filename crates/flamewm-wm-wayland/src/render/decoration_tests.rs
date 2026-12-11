@@ -241,14 +241,19 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
     cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
-    cache.desktop.as_mut().expect("capture").pending_damage =
-        Some(Rectangle::new((1, 1).into(), (2, 2).into()));
+    cache
+        .desktop
+        .as_mut()
+        .expect("capture")
+        .pending_damage
+        .add(Rectangle::new((1, 1).into(), (2, 2).into()));
     // Wallpaper repaint: same surface and size, one surface committed again.
     cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(8))], vec![0; 4]);
     let desktop = cache.desktop.as_ref().expect("capture");
     assert_eq!(desktop.commits, vec![((0, 0, 4, 3), commit(8))]);
     assert_eq!(
-        desktop.pending_damage, None,
+        desktop.pending_damage,
+        PendingDamage::default(),
         "a capture consumes the damage ignored since the last one"
     );
     // Output resized: the next wait check drops the throttle and recaptures.

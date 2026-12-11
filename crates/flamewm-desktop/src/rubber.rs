@@ -580,9 +580,10 @@ pub(crate) struct MarqueeLink {
     /// One-shot stderr guards, so the mode changes are reported once each.
     fallback_logged: bool,
     gained_logged: bool,
-    /// Band mode latched at gesture press (`Some(true)` = compositor band). A drag keeps it until
-    /// release, so a capability that arrives mid-drag never hands the band over half way. Latched only
-    /// from a definitive probe (see [`gesture_bus_mode`]); a mid-drag send failure keeps it.
+    /// Band mode fixed on the first overlay change of a drag (`Some(true)` = compositor band). A drag
+    /// keeps it until release, so a capability that arrives mid-drag never hands the band over half
+    /// way. An undecided probe fixes the document node for that drag only (see [`gesture_bus_mode`]);
+    /// a mid-drag send failure keeps it.
     gesture_bus: Option<bool>,
     /// Refused bus sends so far. Counted, reported once on stderr.
     send_failures: u32,
@@ -851,18 +852,14 @@ impl MarqueeLink {
 }
 
 /// Band mode for one overlay change. `capable` is the cached probe: `None` is undecided (a failed or
-/// pending probe, not an answer). An undecided change is served on the node and latches nothing, so
-/// only a definitive `Some` reply fixes the drag's mode. `None` (release) ends the drag and clears it.
+/// pending probe, not an answer). The first change of a drag fixes its mode for the whole drag: a
+/// cached `Some(true)` draws on the compositor, while `Some(false)` or an undecided probe serves the
+/// document node. An undecided drag latches the node for that drag only, so a probe answer that
+/// arrives mid-drag is used by the next drag instead of flipping this one. `None` (release) ends the
+/// drag and clears the latch.
 fn gesture_bus_mode(latched: &mut Option<bool>, capable: Option<bool>, overlay: Option<Rect>) -> bool {
     match overlay {
-        Some(_) => match (*latched, capable) {
-            (Some(bus), _) => bus,
-            (None, None) => false,
-            (None, Some(bus)) => {
-                *latched = Some(bus);
-                bus
-            }
-        },
+        Some(_) => *latched.get_or_insert_with(|| capable.unwrap_or(false)),
         None => latched.take().unwrap_or(false),
     }
 }
@@ -887,8 +884,9 @@ pub(super) fn set_selection_overlay(
 /// that draws the band gets zero document writes: the band goes over the bus, and only a node this
 /// link showed earlier is hidden. Otherwise the document node is shown and moved.
 ///
-/// The mode is latched at gesture press (first `Some`) and kept until the release (`None`), so a
-/// drag never changes its output half way.
+/// The mode is fixed on the first change of the drag and kept until the release (`None`), so a drag
+/// never changes its output half way. An undecided capability serves that drag on the node; the
+/// answer it gains meanwhile is used by the next drag.
 fn paint_overlay(
     document: &mut impl UiDocumentAccess,
     marquee: &mut MarqueeLink,
@@ -1115,17 +1113,38 @@ mod marquee_wire_tests {
     }
 
     #[test]
-    fn undecided_probe_serves_the_change_on_the_node_and_latches_nothing() {
+    fn undecided_probe_serves_that_drag_on_the_node_and_never_flips_mid_gesture() {
         let mut latched = None;
-        let overlay = Some(rect(0));
-        assert!(!gesture_bus_mode(&mut latched, None, overlay));
-        assert_eq!(latched, None, "a failed or pending probe must not latch");
-        // The next change, after a definitive reply, latches the bus for the rest of the drag.
-        assert!(gesture_bus_mode(&mut latched, Some(true), Some(rect(1))));
+        assert!(!gesture_bus_mode(&mut latched, None, Some(rect(0))));
+        assert_eq!(latched, Some(false), "undecided fixes the node for this drag");
+        // The probe answers mid-drag: this drag keeps the mode it began with.
+        assert!(!gesture_bus_mode(&mut latched, Some(true), Some(rect(1))));
+        assert_eq!(latched, Some(false), "never flip mid-gesture");
+        assert!(
+            !gesture_bus_mode(&mut latched, None, None),
+            "release returns the mode"
+        );
+        assert_eq!(latched, None, "release ends the drag and its latch");
+        // The cached answer serves the next drag from its first frame.
+        assert!(gesture_bus_mode(&mut latched, Some(true), Some(rect(2))));
         assert_eq!(latched, Some(true));
-        assert!(gesture_bus_mode(&mut latched, None, Some(rect(2))));
-        assert!(gesture_bus_mode(&mut latched, None, None), "release returns the mode");
-        assert_eq!(latched, None, "release ends the drag");
+        assert!(gesture_bus_mode(&mut latched, None, None));
+        assert_eq!(latched, None);
+    }
+
+    #[test]
+    fn cached_capability_decides_the_first_frame_and_is_then_kept() {
+        let mut latched = None;
+        assert!(
+            gesture_bus_mode(&mut latched, Some(true), Some(rect(0))),
+            "a cached yes draws the first frame on the compositor"
+        );
+        assert_eq!(latched, Some(true));
+        // A failed probe or a later "no" cannot flip the drag.
+        assert!(gesture_bus_mode(&mut latched, None, Some(rect(1))));
+        assert!(gesture_bus_mode(&mut latched, Some(false), Some(rect(2))));
+        assert!(gesture_bus_mode(&mut latched, None, None));
+        assert_eq!(latched, None);
     }
 
     #[test]
@@ -1504,6 +1523,23 @@ mod rubber_tests {
         assert!(!link.node_visible);
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("next");
         assert_eq!(document.writes, 6, "the next gesture draws on the compositor");
+        assert!(matches!(link.log.first(), Some(MarqueeWireAction::Begin(_))));
+    }
+
+    #[test]
+    fn capability_arriving_mid_drag_from_undecided_does_not_flip_the_band() {
+        let mut document = CountingDoc::default();
+        let mut link = MarqueeLink::default(); // capable: None, the probe is still undecided
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("show");
+        assert_eq!(document.writes, 3, "show, position, size");
+        link.capable = Some(true);
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("move");
+        assert_eq!(document.writes, 5, "the drag keeps the node it began with");
+        assert!(link.log.is_empty(), "no bus traffic mid-drag");
+        paint_overlay(&mut document, &mut link, None).expect("release");
+        assert_eq!(document.writes, 6, "release hides the node once");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("next");
+        assert_eq!(document.writes, 6, "the next drag draws on the compositor");
         assert!(matches!(link.log.first(), Some(MarqueeWireAction::Begin(_))));
     }
 

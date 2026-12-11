@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::AbsentRetry;
 use crate::network_manager::{item_string, item_strings, item_u32, unwrap_variant};
 use dbus::Message;
 use dbus::arg::messageitem::{MessageItem, MessageItemArray};
@@ -51,15 +50,77 @@ fn is_portal_absent(error: &FlameError) -> bool {
     error.message.contains("ServiceUnknown") && error.message.contains(PORTAL_SERVICE)
 }
 
-/// Consume one step of the portal backoff. The absence is recorded once by `portal_absent()`; then
-/// either a wait is yielded for another `OpenFile` attempt, or the clear error is returned once the
-/// retry budget is spent. The caller owns the wait, so no second timing loop is created.
-fn portal_absent_step(retry: &mut AbsentRetry, error: &FlameError) -> Result<Duration, FlameError> {
-    debug_assert!(is_portal_absent(error));
-    let degraded = portal_absent();
-    match retry.next_wait() {
-        Some(wait) => Ok(wait),
-        None => Err(degraded),
+/// Bounded wait for a portal that is still starting, replacing the blind 20/40/80 ms retries.
+const PORTAL_START_TIMEOUT: Duration = Duration::from_millis(250);
+
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
+
+/// What to do after `OpenFile` reported the portal service missing. Only a portal that was
+/// already known to have no owner gets a bounded `NameOwnerChanged` wait; every other case fails
+/// with the clear message at once instead of sleeping through a retry ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsentAction {
+    WaitForOwner,
+    Fail,
+}
+
+fn absent_action(owner: Option<bool>) -> AbsentAction {
+    if owner == Some(false) {
+        AbsentAction::WaitForOwner
+    } else {
+        AbsentAction::Fail
+    }
+}
+
+/// One step of the bounded owner wait: proceed when the name appeared, give up at the deadline,
+/// otherwise keep waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerWait {
+    Proceed,
+    Wait,
+    GiveUp,
+}
+
+fn owner_wait(appeared: bool, remaining: Duration) -> OwnerWait {
+    if appeared {
+        OwnerWait::Proceed
+    } else if remaining.is_zero() {
+        OwnerWait::GiveUp
+    } else {
+        OwnerWait::Wait
+    }
+}
+
+/// A `NameOwnerChanged` body counts only when it names the portal and carries a new owner; a
+/// release (empty new owner) keeps the wait alive.
+fn portal_owner_appeared(items: &[MessageItem]) -> bool {
+    let [MessageItem::Str(name), _, MessageItem::Str(new_owner)] = items else {
+        return false;
+    };
+    name.as_str() == PORTAL_SERVICE && !new_owner.is_empty()
+}
+
+fn is_portal_owner_changed(message: &Message) -> bool {
+    message.msg_type() == dbus::MessageType::Signal
+        && message
+            .interface()
+            .is_some_and(|value| value == DBUS_INTERFACE)
+        && message
+            .member()
+            .is_some_and(|value| value == NAME_OWNER_CHANGED)
+        && portal_owner_appeared(&message.get_items())
+}
+
+/// Parses the boolean `NameHasOwner` reply.
+fn owner_from_reply(items: &[MessageItem]) -> FlameResult<bool> {
+    match items {
+        [MessageItem::Bool(has_owner)] => Ok(*has_owner),
+        _ => Err(FlameError::invalid(
+            "D-Bus NameHasOwner reply is not a boolean",
+        )),
     }
 }
 
@@ -160,25 +221,24 @@ impl PortalFileChooser {
     where
         A: Fn(&str) -> FlameResult<PathBuf>,
     {
-        let mut retry = AbsentRetry::PORTAL;
-        let reply = loop {
-            let call = method_call(
-                PORTAL_SERVICE,
-                PORTAL_PATH,
-                FILE_CHOOSER_INTERFACE,
-                OPEN_FILE,
-            )?
-            .append3(parent_window.to_owned(), title.to_owned(), options.clone());
-            match self.pump.send_with_reply(call, self.timeout) {
-                Ok(reply) => break reply,
-                Err(error) if is_portal_absent(&error) => {
-                    match portal_absent_step(&mut retry, &error) {
-                        Ok(wait) => std::thread::sleep(wait),
-                        Err(degraded) => return Err(degraded),
-                    }
+        // One name-owner probe replaces the blind retries: only a portal already known to be
+        // missing is waited for, and only within a bounded deadline.
+        let owner = self.name_has_owner().ok();
+        let reply = match self.call_open_file(parent_window, title, options) {
+            Ok(reply) => reply,
+            Err(error) if is_portal_absent(&error) => {
+                let wait = absent_action(owner) == AbsentAction::WaitForOwner
+                    && self.wait_for_portal_owner(PORTAL_START_TIMEOUT)?;
+                if !wait {
+                    return Err(portal_absent());
                 }
-                Err(error) => return Err(error),
+                match self.call_open_file(parent_window, title, options) {
+                    Ok(reply) => reply,
+                    Err(error) if is_portal_absent(&error) => return Err(portal_absent()),
+                    Err(error) => return Err(error),
+                }
             }
+            Err(error) => return Err(error),
         };
         let request_path = one_object_path(&reply.get_items(), "portal OpenFile handle")?;
         if request_path == expected_request_path {
@@ -199,14 +259,79 @@ impl PortalFileChooser {
         Ok(format!("{PORTAL_PATH}/request/{sender}/{handle_token}"))
     }
 
-    fn add_response_match(&self, request_path: &str) -> FlameResult<()> {
-        let add_match = method_call(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "AddMatch",
+    /// One probe of the portal well-known name, used to decide between failing fast and a
+    /// bounded wait after an absent-service reply.
+    fn name_has_owner(&self) -> FlameResult<bool> {
+        let call = method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "NameHasOwner")?
+            .append1(PORTAL_SERVICE.to_owned());
+        let reply = self.pump.send_with_reply(call, self.timeout)?;
+        owner_from_reply(&reply.get_items())
+    }
+
+    fn call_open_file(
+        &self,
+        parent_window: &str,
+        title: &str,
+        options: &MessageItem,
+    ) -> FlameResult<Message> {
+        let call = method_call(
+            PORTAL_SERVICE,
+            PORTAL_PATH,
+            FILE_CHOOSER_INTERFACE,
+            OPEN_FILE,
         )?
-        .append1(response_match_rule(request_path));
+        .append3(parent_window.to_owned(), title.to_owned(), options.clone());
+        self.pump.send_with_reply(call, self.timeout)
+    }
+
+    /// Waits up to `timeout` for the portal name to gain an owner. The match is installed before
+    /// the recheck, so an owner that appeared in between is not lost.
+    fn wait_for_portal_owner(&self, timeout: Duration) -> FlameResult<bool> {
+        let rule = format!(
+            "type='signal',sender='{DBUS_SERVICE}',path='{DBUS_PATH}',interface='{DBUS_INTERFACE}',member='{NAME_OWNER_CHANGED}',arg0='{PORTAL_SERVICE}'"
+        );
+        let add_match =
+            method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")?.append1(rule.clone());
+        self.pump.send_with_reply(add_match, self.timeout)?;
+        let outcome = self.wait_for_owner_signal(timeout);
+        self.remove_match(&rule);
+        outcome
+    }
+
+    fn wait_for_owner_signal(&self, timeout: Duration) -> FlameResult<bool> {
+        if self.name_has_owner()? {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut appeared = false;
+            let visited = self.pump.on_ready(|message| {
+                if is_portal_owner_changed(message) {
+                    appeared = true;
+                    MessageDisposition::Handled
+                } else {
+                    MessageDisposition::Unhandled
+                }
+            })?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match owner_wait(appeared, remaining) {
+                OwnerWait::Proceed => return Ok(true),
+                OwnerWait::GiveUp => return Ok(false),
+                OwnerWait::Wait => {}
+            }
+            // Same closed-peer rule as the response wait: a dead bus would spin until the deadline.
+            if !self.pump.is_connected() {
+                return Err(bus_closed_error());
+            }
+            if visited < MAX_DISPATCH_PER_TURN {
+                self.pump.wait_ready(remaining)?;
+            }
+        }
+    }
+
+    fn add_response_match(&self, request_path: &str) -> FlameResult<()> {
+        let add_match = method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")?
+            .append1(response_match_rule(request_path));
         self.pump.send_with_reply(add_match, self.timeout)?;
         Ok(())
     }
@@ -214,18 +339,17 @@ impl PortalFileChooser {
     /// Best-effort `RemoveMatch` for a rule added by [`Self::add_response_match`]. A failure here
     /// cannot change the chooser result, so it is only dropped.
     fn remove_response_match(&self, request_path: &str) {
-        let Ok(remove_match) = method_call(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "RemoveMatch",
-        ) else {
+        self.remove_match(&response_match_rule(request_path));
+    }
+
+    fn remove_match(&self, rule: &str) {
+        let Ok(remove_match) = method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RemoveMatch")
+        else {
             return;
         };
-        let _ = self.pump.send_with_reply(
-            remove_match.append1(response_match_rule(request_path)),
-            self.timeout,
-        );
+        let _ = self
+            .pump
+            .send_with_reply(remove_match.append1(rule.to_owned()), self.timeout);
     }
 
     fn wait_for_response<A>(&self, request_path: &str, accept: &A) -> FlameResult<Option<PathBuf>>
@@ -582,30 +706,50 @@ mod tests {
     }
 
     #[test]
-    fn portal_absent_spends_backoff_then_degrades_to_one_clear_message() {
-        let absent = FlameError::unavailable(format!(
-            "D-Bus reply failed: org.freedesktop.DBus.Error.ServiceUnknown: The name {PORTAL_SERVICE} was not provided by any .service files"
-        ));
-        let mut retry = AbsentRetry::PORTAL;
-        let mut waits = Vec::new();
-        loop {
-            match portal_absent_step(&mut retry, &absent) {
-                Ok(wait) => waits.push(wait),
-                Err(error) => {
-                    assert_eq!(error, FlameError::unavailable(PORTAL_ABSENT_MESSAGE));
-                    break;
-                }
-            }
-        }
-        assert_eq!(
-            waits,
-            [
-                Duration::from_millis(20),
-                Duration::from_millis(40),
-                Duration::from_millis(80),
-            ]
-        );
-        assert_eq!(retry.used(), 3);
+    fn absent_portal_waits_only_when_the_owner_probe_said_missing() {
+        assert_eq!(absent_action(Some(false)), AbsentAction::WaitForOwner);
+        assert_eq!(absent_action(Some(true)), AbsentAction::Fail);
+        assert_eq!(absent_action(None), AbsentAction::Fail);
+    }
+
+    #[test]
+    fn owner_wait_proceeds_gives_up_or_keeps_waiting() {
+        assert_eq!(owner_wait(true, Duration::ZERO), OwnerWait::Proceed);
+        assert_eq!(owner_wait(false, Duration::ZERO), OwnerWait::GiveUp);
+        assert_eq!(owner_wait(false, Duration::from_millis(1)), OwnerWait::Wait);
+    }
+
+    #[test]
+    fn name_owner_changed_counts_only_a_new_portal_owner() {
+        let signal = |name: &str, old: &str, new: &str| {
+            Message::new_signal(DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+                .expect("valid NameOwnerChanged")
+                .append3(name.to_owned(), old.to_owned(), new.to_owned())
+        };
+        assert!(is_portal_owner_changed(&signal(PORTAL_SERVICE, "", ":1.7")));
+        assert!(is_portal_owner_changed(&signal(
+            PORTAL_SERVICE,
+            ":1.2",
+            ":1.7"
+        )));
+        assert!(!is_portal_owner_changed(&signal(
+            PORTAL_SERVICE,
+            ":1.7",
+            ""
+        )));
+        assert!(!is_portal_owner_changed(&signal(
+            "org.example.Other",
+            "",
+            ":1.7"
+        )));
+    }
+
+    #[test]
+    fn name_has_owner_reply_must_be_a_boolean() {
+        assert_eq!(owner_from_reply(&[MessageItem::Bool(true)]), Ok(true));
+        assert_eq!(owner_from_reply(&[MessageItem::Bool(false)]), Ok(false));
+        assert!(owner_from_reply(&[]).is_err());
+        assert!(owner_from_reply(&[MessageItem::UInt32(1)]).is_err());
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod session;
 mod stream;
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use flamewm_dbus_reactor::{Message, MessageItem, MessageItemDict, MessageType};
 
@@ -114,6 +115,9 @@ pub struct Backend {
     streams: StreamTable,
     /// Request object path -> (owner, session) for the call that created or moved the session.
     requests: HashMap<String, (String, String)>,
+    /// When the server loop must wake to sweep, or `None` while no session is live. Armed from
+    /// the latest session activity, so an idle process wakes once and expires its sessions.
+    expiry: Option<Instant>,
 }
 
 impl Default for Backend {
@@ -131,6 +135,7 @@ impl Backend {
             lock: LockWatch::default(),
             streams: StreamTable::new(Box::new(NoConnection)),
             requests: HashMap::new(),
+            expiry: None,
         }
     }
 
@@ -168,12 +173,34 @@ impl Backend {
     }
 
     /// Ends idle sessions (unstarted for `IDLE_TIMEOUT`, or started without a delivered frame for
-    /// that long) and their streams. Runs on every call; a portal timer may also call it. Returns
-    /// how many sessions ended.
-    pub fn sweep(&mut self, now: std::time::Instant) -> usize {
+    /// that long) and their streams. Runs on every call and whenever `next_expiry` fires in the
+    /// server loop. Returns how many sessions ended.
+    pub fn sweep(&mut self, now: Instant) -> usize {
         let ended = self.table.expire_idle(now, session::IDLE_TIMEOUT);
         self.reconcile();
+        self.arm_expiry(now);
         ended
+    }
+
+    /// When the server loop should next wake to sweep, or `None` when no session is live (wait
+    /// unbounded). Pure: it reads the armed deadline and never reads the clock.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        if self.table.is_empty() {
+            None
+        } else {
+            self.expiry
+        }
+    }
+
+    /// Arms the next sweep: `now + IDLE_TIMEOUT` while a session is live, `None` after the last
+    /// one ended. Every surviving session was touched within the last timeout at `now`, so this
+    /// bounds their expiry from above; a later touch is caught by the sweep on the next call.
+    fn arm_expiry(&mut self, now: Instant) {
+        self.expiry = if self.table.is_empty() {
+            None
+        } else {
+            now.checked_add(session::IDLE_TIMEOUT)
+        };
     }
 
     /// Brings the stream set and request map in line with the session table. Every path that
@@ -243,6 +270,7 @@ impl Backend {
         match &result {
             Ok(()) => {
                 let _ = self.table.touch(session, owner);
+                self.arm_expiry(Instant::now());
             }
             Err(FeedError::Revoked(_)) => {
                 self.reconcile();
@@ -260,7 +288,7 @@ impl Backend {
         let interface: &str = &interface;
         let member: &str = &member;
         // Lifetime: idle sessions and their streams end after IDLE_TIMEOUT.
-        self.sweep(std::time::Instant::now());
+        self.sweep(Instant::now());
         let owner = message.sender().map(|name| name.to_string());
         if interface == REQUEST_INTERFACE && member == "Close" {
             let request = message.path().map(|path| (&*path).to_owned())?;
@@ -335,6 +363,7 @@ impl Backend {
             Ok(session) => {
                 self.requests
                     .insert(request, (owner.to_owned(), session.clone()));
+                self.arm_expiry(Instant::now());
                 Answer::Created(session)
             }
             Err(refusal) => refuse("CreateSession", &refusal.to_string()),
@@ -359,6 +388,7 @@ impl Backend {
         match result {
             Ok(()) => {
                 self.requests.insert(request, (owner.to_owned(), session));
+                self.arm_expiry(Instant::now());
                 Answer::Ok
             }
             Err(refusal) => refuse("SelectSources", &refusal.to_string()),
@@ -397,33 +427,40 @@ impl Backend {
     /// stream. Returns the node id of the opened stream; the session is `Started` with that stream
     /// until it ends. A failed stream open leaves no session behind.
     fn start_session(&mut self, owner: &str, session: &str) -> Result<u32, Refusal> {
-        let Self {
-            table,
-            consent,
-            lock,
-            streams,
-            ..
-        } = self;
-        if lock.locked() {
-            return Err(Refusal::Locked);
-        }
-        let opts = match consent.as_deref() {
-            Some(source) => {
-                let gate = ConsentGate {
-                    lock: &*lock,
-                    consent: source,
-                };
-                table.start(session, owner, &gate)?
+        let opened = {
+            let Self {
+                table,
+                consent,
+                lock,
+                streams,
+                ..
+            } = self;
+            if lock.locked() {
+                return Err(Refusal::Locked);
             }
-            None => table.start(session, owner, &FailClosed)?,
+            let opts = match consent.as_deref() {
+                Some(source) => {
+                    let gate = ConsentGate {
+                        lock: &*lock,
+                        consent: source,
+                    };
+                    table.start(session, owner, &gate)?
+                }
+                None => table.start(session, owner, &FailClosed)?,
+            };
+            match streams.open(session, opts) {
+                Ok(node) => Ok(node),
+                Err(_) => {
+                    table.close(session, owner);
+                    Err(Refusal::StreamUnavailable)
+                }
+            }
         };
-        match streams.open(session, opts) {
-            Ok(node) => Ok(node),
-            Err(_) => {
-                table.close(session, owner);
-                Err(Refusal::StreamUnavailable)
-            }
+        if opened.is_ok() {
+            // The stream is live: the next sweep may end it only after a full idle timeout.
+            self.expiry = Instant::now().checked_add(session::IDLE_TIMEOUT);
         }
+        opened
     }
 
     /// Ends every session, for a lock transition. Returns how many ended. Streams end with them.
@@ -518,6 +555,156 @@ pub fn name_owner_lost(items: &[MessageItem]) -> Option<String> {
             Some(name.clone())
         }
         _ => None,
+    }
+}
+
+/// One session's stream owner: the seam the later PipeWire wiring implements. `Start` is still
+/// refused before an owner is created, so production has no implementation yet.
+pub trait StreamOwner {
+    /// Opens one stream for a started session and returns its node id.
+    fn open(&mut self, opts: SelectOpts) -> Result<u32, Refusal>;
+    /// Tears down the stream behind `node`. Must be idempotent: a late open is closed once.
+    fn close(&mut self, node: u32);
+}
+
+/// Every event that changes one stream owner's life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerEvent {
+    /// `Start` was accepted: open a stream.
+    Start,
+    /// The owner opened this node.
+    Opened(u32),
+    /// The owner failed to open, or the stream broke.
+    Failure,
+    /// `Session.Close` or `Request.Close` ended the session.
+    SessionClose,
+    /// The caller's bus name vanished.
+    CallerLoss,
+    /// The screen locked.
+    Lock,
+    /// The idle sweep ended the session.
+    Expiry,
+}
+
+impl OwnerEvent {
+    /// True for every event that ends the session and so must end its stream.
+    pub fn closes(self) -> bool {
+        matches!(
+            self,
+            Self::SessionClose | Self::CallerLoss | Self::Lock | Self::Expiry
+        )
+    }
+}
+
+/// What the owner must do for one event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerAction {
+    /// Nothing changed.
+    Idle,
+    /// Open a stream.
+    Open,
+    /// Tear this node down.
+    Close(u32),
+}
+
+/// Where one session's stream ownership is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OwnerState {
+    /// No stream, and none opening.
+    #[default]
+    Closed,
+    /// An open was requested and has not answered yet.
+    Opening,
+    /// This node is owned.
+    Open(u32),
+    /// A close arrived while opening: the next `Opened` must be torn down.
+    Abandoned,
+}
+
+/// Pure per-session stream-owner state machine. It owns no stream: `apply` returns the action
+/// the caller performs on its [`StreamOwner`], so the lifecycle is testable without PipeWire.
+/// A close event is honoured from every live state, and a late open is never leaked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerLifecycle {
+    state: OwnerState,
+}
+
+impl OwnerLifecycle {
+    pub fn state(self) -> OwnerState {
+        self.state
+    }
+
+    /// One event. Pure: no clock, no I/O, no backend.
+    pub fn apply(&mut self, event: OwnerEvent) -> OwnerAction {
+        use OwnerAction::{Close, Idle, Open};
+        use OwnerEvent as E;
+        use OwnerState as S;
+        match (self.state, event) {
+            (S::Closed, E::Start) => {
+                self.state = S::Opening;
+                Open
+            }
+            (S::Opening, E::Opened(node)) => {
+                self.state = S::Open(node);
+                Idle
+            }
+            (S::Opening, E::Failure) => {
+                self.state = S::Closed;
+                Idle
+            }
+            (S::Opening, event) if event.closes() => {
+                self.state = S::Abandoned;
+                Idle
+            }
+            (S::Open(node), E::Failure) => {
+                self.state = S::Closed;
+                Close(node)
+            }
+            (S::Open(node), event) if event.closes() => {
+                self.state = S::Closed;
+                Close(node)
+            }
+            // A second node is a backend bug: tear it down instead of leaking it.
+            (S::Open(owned), E::Opened(node)) if node != owned => Close(node),
+            (S::Abandoned, E::Opened(node)) => {
+                self.state = S::Closed;
+                Close(node)
+            }
+            (S::Abandoned, E::Failure) => {
+                self.state = S::Closed;
+                Idle
+            }
+            // A second Start while opening, open or abandoned must not open another stream:
+            // the session phase already refuses it, and a second node would leak the first.
+            _ => Idle,
+        }
+    }
+
+    /// Applies one event and performs its action on `owner`. Returns the node when the event
+    /// completed an open.
+    pub fn step(
+        &mut self,
+        event: OwnerEvent,
+        owner: &mut dyn StreamOwner,
+        opts: SelectOpts,
+    ) -> Result<Option<u32>, Refusal> {
+        match self.apply(event) {
+            OwnerAction::Idle => Ok(None),
+            OwnerAction::Open => match owner.open(opts) {
+                Ok(node) => {
+                    let _ = self.apply(OwnerEvent::Opened(node));
+                    Ok(Some(node))
+                }
+                Err(refusal) => {
+                    let _ = self.apply(OwnerEvent::Failure);
+                    Err(refusal)
+                }
+            },
+            OwnerAction::Close(node) => {
+                owner.close(node);
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -625,7 +812,7 @@ mod owner_tests {
 
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const OWNER: &str = ":1.60";
     const CREATE_REQUEST: &str = "/org/freedesktop/portal/desktop/request/x";
@@ -865,6 +1052,42 @@ mod owner_tests {
         assert_eq!(backend.sweep(later), 1);
         assert!(backend.streams.is_empty());
         assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+    }
+
+    #[test]
+    fn the_expiry_deadline_is_armed_while_a_session_lives_and_cleared_after_it() {
+        let mut backend = Backend::new();
+        assert_eq!(backend.next_expiry(), None);
+        let session = selected(&mut backend, OWNER, "org.example.Expiry");
+        let deadline = backend.next_expiry().expect("a live session arms a deadline");
+        assert!(deadline > Instant::now());
+        assert!(deadline <= Instant::now() + session::IDLE_TIMEOUT);
+        // Before the deadline the sweep keeps the session and re-arms the poll.
+        assert_eq!(backend.sweep(deadline - Duration::from_millis(1)), 0);
+        assert!(backend.next_expiry().is_some());
+        // At the deadline it ends the session and disarms the poll.
+        assert_eq!(backend.sweep(deadline), 1);
+        assert_eq!(backend.table.phase(&session, OWNER), None);
+        assert_eq!(backend.next_expiry(), None);
+    }
+
+    #[test]
+    fn the_armed_deadline_ends_an_idle_started_stream() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Deadline");
+        let deadline = backend.next_expiry().expect("a started session arms a deadline");
+        assert_eq!(backend.sweep(deadline), 1);
+        assert!(backend.streams.is_empty());
+        assert_eq!(destroyed.0.borrow().as_slice(), [session]);
+        assert_eq!(backend.next_expiry(), None);
+    }
+
+    #[test]
+    fn next_expiry_reads_state_only() {
+        let mut backend = Backend::new();
+        selected(&mut backend, OWNER, "org.example.Pure");
+        assert_eq!(backend.next_expiry(), backend.next_expiry());
     }
 
     #[test]
@@ -1197,5 +1420,164 @@ mod tests {
 
     fn dbus_path(p: &str) -> flamewm_dbus_reactor::Path<'static> {
         flamewm_dbus_reactor::Path::new(p.to_owned()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod owner_lifecycle_tests {
+    use super::*;
+
+    /// A stream owner that records every call instead of touching PipeWire.
+    #[derive(Default)]
+    struct Recording {
+        opened: Vec<SelectOpts>,
+        closed: Vec<u32>,
+        next: u32,
+        fail: bool,
+    }
+
+    impl StreamOwner for Recording {
+        fn open(&mut self, opts: SelectOpts) -> Result<u32, Refusal> {
+            if self.fail {
+                return Err(Refusal::StreamUnavailable);
+            }
+            self.opened.push(opts);
+            self.next += 1;
+            Ok(self.next)
+        }
+
+        fn close(&mut self, node: u32) {
+            self.closed.push(node);
+        }
+    }
+
+    fn opts() -> SelectOpts {
+        SelectOpts::parse(None, None, None).unwrap()
+    }
+
+    const CLOSE_EVENTS: [OwnerEvent; 4] = [
+        OwnerEvent::SessionClose,
+        OwnerEvent::CallerLoss,
+        OwnerEvent::Lock,
+        OwnerEvent::Expiry,
+    ];
+
+    #[test]
+    fn start_opens_once_and_the_opened_node_is_owned() {
+        let mut lifecycle = OwnerLifecycle::default();
+        assert_eq!(lifecycle.apply(OwnerEvent::Start), OwnerAction::Open);
+        assert_eq!(lifecycle.state(), OwnerState::Opening);
+        // A second Start while opening must not open a second stream.
+        assert_eq!(lifecycle.apply(OwnerEvent::Start), OwnerAction::Idle);
+        assert_eq!(lifecycle.apply(OwnerEvent::Opened(7)), OwnerAction::Idle);
+        assert_eq!(lifecycle.state(), OwnerState::Open(7));
+        assert_eq!(lifecycle.apply(OwnerEvent::Start), OwnerAction::Idle);
+        assert_eq!(lifecycle.state(), OwnerState::Open(7));
+    }
+
+    #[test]
+    fn every_close_event_tears_down_an_open_stream() {
+        for event in CLOSE_EVENTS {
+            let mut lifecycle = OwnerLifecycle::default();
+            lifecycle.apply(OwnerEvent::Start);
+            lifecycle.apply(OwnerEvent::Opened(9));
+            assert_eq!(lifecycle.apply(event), OwnerAction::Close(9), "{event:?}");
+            assert_eq!(lifecycle.state(), OwnerState::Closed, "{event:?}");
+            // Once closed the same event changes nothing.
+            assert_eq!(lifecycle.apply(event), OwnerAction::Idle, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn close_while_opening_abandons_the_late_node() {
+        let mut lifecycle = OwnerLifecycle::default();
+        lifecycle.apply(OwnerEvent::Start);
+        assert_eq!(lifecycle.apply(OwnerEvent::Lock), OwnerAction::Idle);
+        assert_eq!(lifecycle.state(), OwnerState::Abandoned);
+        // The open completes after the close: its node is torn down, never leaked.
+        assert_eq!(lifecycle.apply(OwnerEvent::Opened(4)), OwnerAction::Close(4));
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+        // A failed open after abandonment leaves nothing pending.
+        let mut lifecycle = OwnerLifecycle::default();
+        lifecycle.apply(OwnerEvent::Start);
+        lifecycle.apply(OwnerEvent::Expiry);
+        assert_eq!(lifecycle.apply(OwnerEvent::Failure), OwnerAction::Idle);
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+    }
+
+    #[test]
+    fn failure_while_open_tears_the_stream_down() {
+        let mut lifecycle = OwnerLifecycle::default();
+        lifecycle.apply(OwnerEvent::Start);
+        lifecycle.apply(OwnerEvent::Opened(2));
+        assert_eq!(lifecycle.apply(OwnerEvent::Failure), OwnerAction::Close(2));
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+    }
+
+    #[test]
+    fn failure_while_opening_leaves_nothing_to_close() {
+        let mut lifecycle = OwnerLifecycle::default();
+        lifecycle.apply(OwnerEvent::Start);
+        assert_eq!(lifecycle.apply(OwnerEvent::Failure), OwnerAction::Idle);
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+    }
+
+    #[test]
+    fn events_on_a_closed_lifecycle_are_inert() {
+        for event in [
+            OwnerEvent::Opened(1),
+            OwnerEvent::Failure,
+            OwnerEvent::SessionClose,
+            OwnerEvent::CallerLoss,
+            OwnerEvent::Lock,
+            OwnerEvent::Expiry,
+        ] {
+            let mut lifecycle = OwnerLifecycle::default();
+            assert_eq!(lifecycle.apply(event), OwnerAction::Idle, "{event:?}");
+            assert_eq!(lifecycle.state(), OwnerState::Closed, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_stray_second_node_is_closed_and_the_owned_one_kept() {
+        let mut lifecycle = OwnerLifecycle::default();
+        lifecycle.apply(OwnerEvent::Start);
+        lifecycle.apply(OwnerEvent::Opened(3));
+        assert_eq!(lifecycle.apply(OwnerEvent::Opened(3)), OwnerAction::Idle);
+        assert_eq!(lifecycle.apply(OwnerEvent::Opened(4)), OwnerAction::Close(4));
+        assert_eq!(lifecycle.state(), OwnerState::Open(3));
+    }
+
+    #[test]
+    fn step_drives_the_owner_through_open_and_close() {
+        let mut owner = Recording::default();
+        let mut lifecycle = OwnerLifecycle::default();
+        assert_eq!(
+            lifecycle.step(OwnerEvent::Start, &mut owner, opts()),
+            Ok(Some(1))
+        );
+        assert_eq!(owner.opened.as_slice(), [opts()]);
+        assert_eq!(lifecycle.state(), OwnerState::Open(1));
+        assert_eq!(
+            lifecycle.step(OwnerEvent::Expiry, &mut owner, opts()),
+            Ok(None)
+        );
+        assert_eq!(owner.closed.as_slice(), [1]);
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+    }
+
+    #[test]
+    fn a_failed_open_returns_the_lifecycle_to_closed() {
+        let mut owner = Recording {
+            fail: true,
+            ..Recording::default()
+        };
+        let mut lifecycle = OwnerLifecycle::default();
+        assert_eq!(
+            lifecycle.step(OwnerEvent::Start, &mut owner, opts()),
+            Err(Refusal::StreamUnavailable)
+        );
+        assert_eq!(lifecycle.state(), OwnerState::Closed);
+        assert!(owner.opened.is_empty());
     }
 }

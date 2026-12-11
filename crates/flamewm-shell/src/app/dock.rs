@@ -84,6 +84,39 @@ pub(crate) struct DockStage {
     /// `SharedApplicationCatalog::revision()` read before `catalog_source` was last taken. While
     /// the shared revision still equals this, the catalog snapshot cannot have changed.
     pub(crate) catalog_revision: Option<u64>,
+    /// Last computed layout and frame, keyed by everything that can change them. The open menu
+    /// is not part of the key: opening it must not relayout the dock.
+    layout: Option<DockLayoutCache>,
+}
+
+/// Inputs that can change the dock layout or frame. Deliberately excludes the menu open state:
+/// pointer motion with the menu open reuses the cached layout instead of rebuilding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DockLayoutKey {
+    /// Settings revision and whether a snapshot was present.
+    settings: (u64, bool),
+    /// Shared catalog revision the pinned-app fallback was built from.
+    catalog: Option<u64>,
+    /// Output rect and UI scale percent the dock is placed on.
+    output: (i32, i32, u32, u32, u16),
+    /// Auto-hide animation state: eased offset bits and whether it is fully hidden.
+    autohide: (u32, bool),
+    /// Hovered slot, whose scale is projected from the cached frame.
+    hover: Option<usize>,
+}
+
+/// Last layout and frame computed for one `DockLayoutKey`.
+struct DockLayoutCache {
+    key: DockLayoutKey,
+    layout: flamewm_shell_core::dock::DockLayout,
+    frame: dock::DockFrame,
+}
+
+/// Comparable snapshot of the auto-hide animation state for `DockLayoutKey`.
+fn autohide_key(model: Option<AutoHide>) -> (u32, bool) {
+    model.map_or((0, false), |model| {
+        (model.offset().to_bits(), model.is_hidden())
+    })
 }
 
 /// Pure decision for the pinned-app fallback on a pointer-idle test. Returns `true` when the
@@ -369,7 +402,6 @@ impl ShellLoop {
         else {
             return;
         };
-        let layout = dock::layout_for(&settings, &snapshot.windows);
         // Pinned apps missing from the shell snapshot fall back to the shared launcher catalog. It is
         // read, never re-discovered on the UI thread; until it is ready the fallback is empty and the
         // next dock pass after it lands rebuilds from it.
@@ -392,28 +424,49 @@ impl ShellLoop {
             self.dock_stage.catalog_source = shared_catalog.clone();
             self.dock_stage.catalog_revision = shared_revision;
         }
-        let catalog: &[CatalogEntry] = self.dock_catalog.as_deref().unwrap_or(&[]);
-        let lookup = |id: &str| -> Option<(&str, &str)> {
-            snapshot
-                .applications
-                .iter()
-                .find(|app| app.id.as_str() == id)
-                .map(|app| (app.name.as_str(), app.icon_name.as_str()))
-                .or_else(|| {
-                    catalog
-                        .iter()
-                        .find(|app| app.id == id)
-                        .map(|app| (app.name.as_str(), app.icon_name.as_str()))
-                })
+        let geometry = output.geometry;
+        let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
+        // Layout and frame are the expensive part of a menu-open tick: pointer motion keeps
+        // calling sync_dock, so reuse them while every input but the menu itself is unchanged.
+        let layout_key = DockLayoutKey {
+            settings: (self.settings_revision, self.settings_cache.is_some()),
+            catalog: self.dock_stage.catalog_revision,
+            output: (
+                output_rect.0,
+                output_rect.1,
+                output_rect.2,
+                output_rect.3,
+                output.shell_scale_percent,
+            ),
+            autohide: autohide_key(self.dock_stage.autohide),
+            hover: self.dock_hover,
         };
-        let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
-        let frame = dock::dock_frame(
-            &running,
-            layout.separator_after,
-            layout.trash_separator_after,
-            settings.icon_size,
-            settings.edge,
-        );
+        // Windows are not in the key: a changed window domain bypasses the cache instead of
+        // fingerprinting the whole list.
+        let cached = if force || changed.windows || changed.panels {
+            None
+        } else {
+            self.dock_stage
+                .layout_cache
+                .take()
+                .filter(|cache| cache.key == layout_key)
+        };
+        let (layout, frame) = match cached {
+            Some(cache) => (cache.layout, cache.frame),
+            None => {
+                let layout = dock::layout_for(&settings, &snapshot.windows);
+                let running: Vec<bool> =
+                    layout.entries.iter().map(|entry| entry.running).collect();
+                let frame = dock::dock_frame(
+                    &running,
+                    layout.separator_after,
+                    layout.trash_separator_after,
+                    settings.icon_size,
+                    settings.edge,
+                );
+                (layout, frame)
+            }
+        };
         let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
         // The taskbar keeps its strip when the dock shares its edge, unless `taskbar.enabled` is off.
         let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
@@ -426,8 +479,6 @@ impl ShellLoop {
         } else {
             0
         };
-        let geometry = output.geometry;
-        let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
         let placed = dock::place(&frame, output_rect, scale, inset);
         let mut model = self
             .dock_stage
@@ -505,6 +556,20 @@ impl ShellLoop {
                     }
                 }
             }
+        };
+        let catalog: &[CatalogEntry] = self.dock_catalog.as_deref().unwrap_or(&[]);
+        let lookup = |id: &str| -> Option<(&str, &str)> {
+            snapshot
+                .applications
+                .iter()
+                .find(|app| app.id.as_str() == id)
+                .map(|app| (app.name.as_str(), app.icon_name.as_str()))
+                .or_else(|| {
+                    catalog
+                        .iter()
+                        .find(|app| app.id == id)
+                        .map(|app| (app.name.as_str(), app.icon_name.as_str()))
+                })
         };
         // One catalog/snapshot lookup per entry, shared by the name, icon and label
         // passes; each entry used to scan both lists three times per rebuild.
@@ -611,6 +676,11 @@ impl ShellLoop {
         );
         self.sync_dock_label(runtime);
         self.dock_settings_key = Some((self.settings_revision, self.settings_cache.is_some()));
+        self.dock_stage.layout_cache = Some(DockLayoutCache {
+            key: layout_key,
+            layout,
+            frame,
+        });
     }
 
     /// Shows the hover label of the hovered slot as its own popup above or below the bar, or

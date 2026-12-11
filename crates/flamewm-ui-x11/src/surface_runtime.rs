@@ -124,6 +124,9 @@ pub struct SurfaceRuntime {
     /// Last geometry forwarded per surface, so an unchanged move/resize request
     /// is not re-sent to the native owner.
     requested_geometry: HashMap<u64, (i32, i32, u32, u32)>,
+    /// Last whole-document layout per surface, reused by the rect and
+    /// intrinsic-size queries while its validity key still matches.
+    layout_memos: HashMap<u64, LayoutMemo>,
 }
 
 impl SurfaceRuntime {
@@ -138,6 +141,7 @@ impl SurfaceRuntime {
             controller: SurfaceController::new().map_err(UiBackendError::Renderer)?,
             scroll_offsets: HashMap::new(),
             requested_geometry: HashMap::new(),
+            layout_memos: HashMap::new(),
         })
     }
     /// Opt-in for surfaces created afterwards: wheel ticks also reach the node under the
@@ -403,6 +407,7 @@ impl SurfaceRuntime {
         self.scroll_offsets
             .retain(|(id, _), _| *id != surface.0.get());
         self.requested_geometry.remove(&surface.0.get());
+        self.layout_memos.remove(&surface.0.get());
         Ok(())
     }
 
@@ -632,16 +637,17 @@ impl SurfaceRuntime {
 
     /// Global rect of one node (layout box in surface coordinates).
     /// Needs a display; queries the render-owned layout via redraw path.
-    /// Returns the document-space box by recomputing layout at the last
-    /// known surface size when available.
+    /// Returns the document-space box from the per-surface layout memo,
+    /// recomputed only when the document revisions, viewport or scale change.
     pub fn node_global_rect(
         &mut self,
         surface: SurfaceHandle,
         node: u32,
     ) -> Result<flamewm_render_core::Rect, UiBackendError> {
+        let memo = self.layout_memos.entry(surface.0.get()).or_default();
         self.controller
             .with_document_text_measure(surface.0, |document| {
-                default_layout(document)
+                memo.layout(document)
                     .boxes
                     .get(node as usize)
                     .map(|entry| entry.rect)
@@ -815,10 +821,12 @@ impl SurfaceRuntime {
         &mut self,
         surface: SurfaceHandle,
     ) -> Result<(f32, f32), UiBackendError> {
+        let memo = self.layout_memos.entry(surface.0.get()).or_default();
         let extent = self
             .controller
             .with_document_text_measure(surface.0, |document| {
-                default_layout(document).content_extent(document.document.root)
+                memo.layout(document)
+                    .content_extent(document.document.root)
             })
             .map_err(UiBackendError::Document)?;
         Ok((extent.width.max(0.0), extent.height.max(0.0)))
@@ -895,7 +903,7 @@ fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
     )
 }
 
-/// Layout at the document-space extent, shared by the node-rect and intrinsic-size queries.
+/// Layout at the document-space extent; the uncached primitive behind `LayoutMemo`.
 pub(crate) fn default_layout(document: &RuntimeDocument) -> flamewm_render_core::LayoutResult {
     let (width, height) = document_space_extent(document);
     flamewm_render_core::LayoutEngine::compute(
@@ -904,6 +912,75 @@ pub(crate) fn default_layout(document: &RuntimeDocument) -> flamewm_render_core:
         height,
         flamewm_render_core::InteractionState::default(),
     )
+}
+
+/// Validity key for a retained layout: the document revisions that can move
+/// boxes plus the exact logical viewport and scale it was computed at. Mirrors
+/// the render path's layout key without depending on its private type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutKey {
+    layout_revision: u64,
+    geometry_revision: u64,
+    viewport_bits: (u32, u32),
+    scale_bits: u32,
+}
+
+impl LayoutKey {
+    fn capture(document: &RuntimeDocument) -> Self {
+        let (width, height) = document_space_extent(document);
+        Self {
+            layout_revision: document.layout_revision(),
+            geometry_revision: document.geometry_revision(),
+            viewport_bits: (width.to_bits(), height.to_bits()),
+            scale_bits: document.ui_scale().to_bits(),
+        }
+    }
+}
+
+/// Last whole-document layout, reused while its `LayoutKey` matches. Paint-only
+/// edits keep the key; any layout/geometry revision, viewport or scale change
+/// invalidates it.
+#[derive(Debug, Default)]
+pub(crate) struct LayoutMemo {
+    entry: Option<(LayoutKey, flamewm_render_core::LayoutResult)>,
+}
+
+impl LayoutMemo {
+    /// Retained layout when the document still matches the key it was computed for.
+    pub(crate) fn valid(
+        &self,
+        document: &RuntimeDocument,
+    ) -> Option<&flamewm_render_core::LayoutResult> {
+        let key = LayoutKey::capture(document);
+        self.entry
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, layout)| layout)
+    }
+
+    /// Retained layout, recomputed only when the validity key changed.
+    pub(crate) fn layout(
+        &mut self,
+        document: &RuntimeDocument,
+    ) -> &flamewm_render_core::LayoutResult {
+        if self.valid(document).is_none() {
+            let (width, height) = document_space_extent(document);
+            self.entry = Some((
+                LayoutKey::capture(document),
+                flamewm_render_core::LayoutEngine::compute(
+                    document,
+                    width,
+                    height,
+                    flamewm_render_core::InteractionState::default(),
+                ),
+            ));
+        }
+        &self
+            .entry
+            .as_ref()
+            .expect("layout memo was just filled")
+            .1
+    }
 }
 
 fn effective_output_scale(scale: f32) -> f32 {

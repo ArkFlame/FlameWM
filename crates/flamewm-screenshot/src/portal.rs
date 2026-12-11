@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_dbus_reactor::{
     BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageItemDict, Signature,
@@ -395,10 +395,17 @@ fn dispatch(pump: &BusPump, screencast: &RefCell<screencast::Backend>) -> Result
     .map_err(|e| e.to_string())
 }
 
-/// Blocks on the bus fd until libdbus has work, without a periodic timeout.
-fn wait_for_bus(pump: &BusPump) -> Result<(), String> {
-    pump.wait_ready(WAIT_UNTIL_ACTIVITY)
-        .map_err(|e| e.to_string())
+/// Blocks on the bus fd until libdbus has work, for at most `timeout`.
+fn wait_for_bus(pump: &BusPump, timeout: Duration) -> Result<(), String> {
+    pump.wait_ready(timeout).map_err(|e| e.to_string())
+}
+
+/// The wait before one poll: the armed session-expiry deadline, or libdbus's unbounded wait
+/// when no session is live. Pure: `now` is a parameter.
+fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
+    deadline.map_or(WAIT_UNTIL_ACTIVITY, |deadline| {
+        deadline.saturating_duration_since(now)
+    })
 }
 
 /// Adds the `NameOwnerChanged` match rule so vanished callers reach `handle_session`. Mirrors
@@ -426,8 +433,11 @@ pub fn serve() -> Result<(), String> {
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
     dispatch(&pump, &screencast)?;
     loop {
-        wait_for_bus(&pump)?;
+        let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
+        wait_for_bus(&pump, timeout)?;
         dispatch(&pump, &screencast)?;
+        // A wake with no call is the armed expiry: end idle sessions and their streams.
+        screencast.borrow_mut().sweep(Instant::now());
     }
 }
 
@@ -694,8 +704,10 @@ mod tests {
         dispatch(&pump, &screencast)?;
         let _ = ready.send(());
         loop {
-            wait_for_bus(&pump)?;
+            let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
+            wait_for_bus(&pump, timeout)?;
             dispatch(&pump, &screencast)?;
+            screencast.borrow_mut().sweep(Instant::now());
             if stop.try_recv().is_ok() {
                 return Ok(());
             }
@@ -715,9 +727,11 @@ mod tests {
         dispatch(&pump, &screencast)?;
         let _ = ready.send(());
         loop {
-            wait_for_bus(&pump)?;
+            let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
+            wait_for_bus(&pump, timeout)?;
             let _ = wake.send(());
             dispatch(&pump, &screencast)?;
+            screencast.borrow_mut().sweep(Instant::now());
             if stop.try_recv().is_ok() {
                 return Ok(());
             }
@@ -870,6 +884,21 @@ mod tests {
     #[test]
     fn idle_wait_uses_libdbus_unbounded_timeout() {
         assert_eq!(WAIT_UNTIL_ACTIVITY.as_millis() as i32, -1);
+    }
+
+    #[test]
+    fn poll_timeout_is_unbounded_without_a_deadline_and_clamped_with_one() {
+        let now = Instant::now();
+        assert_eq!(poll_timeout(None, now), WAIT_UNTIL_ACTIVITY);
+        assert_eq!(
+            poll_timeout(Some(now + Duration::from_secs(3)), now),
+            Duration::from_secs(3)
+        );
+        // A deadline already passed polls immediately instead of underflowing.
+        assert_eq!(
+            poll_timeout(Some(now), now + Duration::from_secs(1)),
+            Duration::ZERO
+        );
     }
 
     /// No messages means no wakeups; the first real bus activity wakes the loop and a prompt is

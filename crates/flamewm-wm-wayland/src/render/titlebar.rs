@@ -429,7 +429,7 @@ impl Decorations {
             width: size.0,
             height: size.1,
             commits,
-            pending_damage: None,
+            pending_damage: PendingDamage::default(),
             generation: self.desktop.as_ref().map_or(1, |d| d.generation + 1),
             pixels,
             captured_at: Instant::now(),

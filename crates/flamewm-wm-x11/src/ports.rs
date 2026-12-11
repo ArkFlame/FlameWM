@@ -10,7 +10,59 @@
 
 use super::*;
 use x11rb::cookie::Cookie;
-use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
+use x11rb::errors::ReplyError;
+use x11rb::protocol::xproto::{ErrorKind, GetGeometryReply, GetPropertyReply, QueryTreeReply};
+
+/// A window-snapshot stage failure. `Skip` is an X request that raced a window the
+/// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a
+/// dead connection, and must reach the caller.
+enum WindowSnapshotError {
+    Skip(FlameError),
+    Fatal(FlameError),
+}
+
+impl WindowSnapshotError {
+    fn into_error(self) -> FlameError {
+        match self {
+            Self::Skip(error) | Self::Fatal(error) => error,
+        }
+    }
+}
+
+impl From<FlameError> for WindowSnapshotError {
+    fn from(error: FlameError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<WindowSnapshotError> for FlameError {
+    fn from(error: WindowSnapshotError) -> Self {
+        error.into_error()
+    }
+}
+
+/// Error kinds a request raises when its target was destroyed or unmapped first.
+fn is_destroyed_window_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::Window | ErrorKind::Drawable | ErrorKind::Pixmap | ErrorKind::Match
+    )
+}
+
+/// Classifies a failed X request: a destroyed-window race is skipped, everything else
+/// (notably `ConnectionError`, a dead X connection) is fatal.
+fn classify_reply_error(error: ReplyError) -> WindowSnapshotError {
+    let raced = matches!(
+        &error,
+        ReplyError::X11Error(x11) if is_destroyed_window_kind(x11.error_kind)
+    );
+    let error = FlameError::io(error);
+    if raced {
+        WindowSnapshotError::Skip(error)
+    } else {
+        WindowSnapshotError::Fatal(error)
+    }
+}
 
 /// One managed window's property requests, sent but not yet awaited.
 struct WindowPropRequests<'a> {
@@ -38,8 +90,11 @@ struct LocatedWindow<'a> {
 impl X11Desktop {
     /// Stage 1 of a snapshot: sends one window's tree and property requests without awaiting
     /// any reply. `snapshot()` runs this for every window before any reply is read.
-    fn query_window(&self, window: Window) -> FlameResult<QueriedWindow<'_>> {
-        let tree = self.conn.query_tree(window).map_err(FlameError::io)?;
+    fn query_window(&self, window: Window) -> Result<QueriedWindow<'_>, WindowSnapshotError> {
+        let tree = self
+            .conn
+            .query_tree(window)
+            .map_err(classify_reply_error)?;
         let props = self.request_window_props(window)?;
         Ok(QueriedWindow {
             window,
@@ -48,7 +103,10 @@ impl X11Desktop {
         })
     }
 
-    fn request_window_props(&self, window: Window) -> FlameResult<WindowPropRequests<'_>> {
+    fn request_window_props(
+        &self,
+        window: Window,
+    ) -> Result<WindowPropRequests<'_>, WindowSnapshotError> {
         let states = self
             .conn
             .get_property(
@@ -59,7 +117,7 @@ impl X11Desktop {
                 0,
                 u32::MAX,
             )
-            .map_err(FlameError::io)?;
+            .map_err(classify_reply_error)?;
         let types = self
             .conn
             .get_property(
@@ -70,7 +128,7 @@ impl X11Desktop {
                 0,
                 u32::MAX,
             )
-            .map_err(FlameError::io)?;
+            .map_err(classify_reply_error)?;
         let desktop = self
             .conn
             .get_property(
@@ -81,7 +139,7 @@ impl X11Desktop {
                 0,
                 u32::MAX,
             )
-            .map_err(FlameError::io)?;
+            .map_err(classify_reply_error)?;
         let name = self
             .conn
             .get_property(
@@ -103,7 +161,7 @@ impl X11Desktop {
                 0,
                 u32::MAX,
             )
-            .map_err(FlameError::io)?;
+            .map_err(classify_reply_error)?;
         Ok(WindowPropRequests {
             states,
             types,
@@ -116,7 +174,7 @@ impl X11Desktop {
     /// Stage 2 of a snapshot: awaits the tree reply (a round trip only the first time it is
     /// read in a batch) and sends the geometry request for the frame or the client itself.
     fn locate_window<'a>(&'a self, queried: QueriedWindow<'a>) -> FlameResult<LocatedWindow<'a>> {
-        let parent = queried.tree.reply().map_err(FlameError::io)?.parent;
+        let parent = queried.tree.reply().map_err(classify_reply_error)?.parent;
         let geometry_window = if parent == self.root {
             queried.window
         } else {
@@ -125,7 +183,7 @@ impl X11Desktop {
         let geometry = self
             .conn
             .get_geometry(geometry_window)
-            .map_err(FlameError::io)?;
+            .map_err(classify_reply_error)?;
         Ok(LocatedWindow {
             window: queried.window,
             props: queried.props,
@@ -142,7 +200,7 @@ impl X11Desktop {
         display: &DisplaySnapshot,
         workspace: &WorkspaceSnapshot,
         active: Option<Window>,
-    ) -> FlameResult<flamewm_api::window::WindowSnapshot> {
+    ) -> Result<flamewm_api::window::WindowSnapshot, WindowSnapshotError> {
         let window = located.window;
         let WindowPropRequests {
             states: states_cookie,
@@ -154,17 +212,17 @@ impl X11Desktop {
         let geometry_cookie = located.geometry;
         let states: Vec<u32> = states_cookie
             .reply()
-            .map_err(FlameError::io)?
+            .map_err(classify_reply_error)?
             .value32()
             .map_or_else(Vec::new, Iterator::collect);
         let types: Vec<u32> = types_cookie
             .reply()
-            .map_err(FlameError::io)?
+            .map_err(classify_reply_error)?
             .value32()
             .map_or_else(Vec::new, Iterator::collect);
         let desktop = desktop_cookie
             .reply()
-            .map_err(FlameError::io)?
+            .map_err(classify_reply_error)?
             .value32()
             .and_then(|mut values| values.next())
             .unwrap_or(0);
@@ -173,9 +231,9 @@ impl X11Desktop {
             None => self.property_bytes(window, "WM_NAME")?,
         };
         let title = shared::text_from_bytes(&title_bytes);
-        let wm_class_bytes = class_cookie.reply().map_err(FlameError::io)?.value;
+        let wm_class_bytes = class_cookie.reply().map_err(classify_reply_error)?.value;
         let (wm_instance, wm_class) = parse_wm_class(&wm_class_bytes);
-        let geometry = geometry_cookie.reply().map_err(FlameError::io)?;
+        let geometry = geometry_cookie.reply().map_err(classify_reply_error)?;
         let outer = Rect::new(
             i32::from(geometry.x),
             i32::from(geometry.y),
@@ -291,9 +349,7 @@ impl WindowPort for X11Desktop {
         // Root-level context is read once per snapshot, not once per window (the old
         // per-window get() re-scanned managed_windows and re-read the root each time).
         // A snapshot is always a fresh read, so it refreshes the turn cache for get().
-        let Ok(context) = self.read_root_context() else {
-            return Ok(Vec::new());
-        };
+        let context = self.read_root_context()?;
         store_root_context(&context);
         let RootContext {
             display,
@@ -312,13 +368,21 @@ impl WindowPort for X11Desktop {
             .into_iter()
             .map(|queried| queried.and_then(|queried| self.locate_window(queried)))
             .collect();
-        Ok(located
-            .into_iter()
-            .filter_map(|located| {
-                self.finish_window(located.ok()?, &display, &workspace, active)
-                    .ok()
-            })
-            .collect())
+        let mut snapshots = Vec::with_capacity(located.len());
+        for located in located {
+            let located = match located {
+                Ok(located) => located,
+                // A window destroyed mid-read is skipped; a dead connection is not.
+                Err(WindowSnapshotError::Skip(_)) => continue,
+                Err(error) => return Err(error.into_error()),
+            };
+            match self.finish_window(located, &display, &workspace, active) {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(WindowSnapshotError::Skip(_)) => {}
+                Err(error) => return Err(error.into_error()),
+            }
+        }
+        Ok(snapshots)
     }
     fn activate(&mut self, w: WindowRef) -> FlameResult<()> {
         let window = self.check_window(w)?;
@@ -750,5 +814,44 @@ mod root_context_cache_tests {
         store_root_context(&context(Some(2)));
         assert_eq!(cached_root_context().map(|c| c.active), Some(Some(2)));
         clear();
+    }
+}
+
+#[cfg(test)]
+mod snapshot_error_tests {
+    use super::*;
+    use x11rb::x11_utils::X11Error;
+
+    fn x11_error(kind: ErrorKind) -> ReplyError {
+        ReplyError::X11Error(X11Error {
+            error_kind: kind,
+            error_code: 3,
+            sequence: 1,
+            bad_value: 0,
+            minor_opcode: 0,
+            major_opcode: 20,
+            extension_name: None,
+            request_name: Some("GetProperty"),
+        })
+    }
+
+    fn is_skip(error: ReplyError) -> bool {
+        matches!(classify_reply_error(error), WindowSnapshotError::Skip(_))
+    }
+
+    #[test]
+    fn destroyed_window_races_are_skipped() {
+        assert!(is_skip(x11_error(ErrorKind::Window)));
+        assert!(is_skip(x11_error(ErrorKind::Drawable)));
+        assert!(is_skip(x11_error(ErrorKind::Pixmap)));
+        assert!(is_skip(x11_error(ErrorKind::Match)));
+    }
+
+    #[test]
+    fn other_x_errors_and_dead_connections_propagate() {
+        assert!(!is_skip(x11_error(ErrorKind::Access)));
+        assert!(!is_skip(ReplyError::ConnectionError(
+            x11rb::errors::ConnectionError::UnknownError
+        )));
     }
 }
