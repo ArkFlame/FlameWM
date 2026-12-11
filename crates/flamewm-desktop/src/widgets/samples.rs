@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 
@@ -87,31 +88,46 @@ impl Samples {
     /// hash as drawn; network rates hash after `scale_rates`, the same function sync draws with.
     /// Hash collisions could suppress a repaint; at 64 bits this is accepted.
     fn drawn_fingerprint(&self) -> u64 {
+        struct HashWriter<'a>(&'a mut DefaultHasher);
+        impl std::fmt::Write for HashWriter<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
         let mut hasher = DefaultHasher::new();
         self.cpu_percent.hash(&mut hasher);
         self.cpu_count.hash(&mut hasher);
-        self.memory
-            .map(|memory| {
-                (
-                    memory.percent(),
-                    format_gib(memory.used_kib()),
-                    format_gib(memory.total_kib),
-                )
-            })
-            .hash(&mut hasher);
+        self.memory.is_some().hash(&mut hasher);
+        if let Some(memory) = self.memory {
+            memory.percent().hash(&mut hasher);
+            let _ = write!(
+                HashWriter(&mut hasher),
+                "{:.1}|{:.1}",
+                memory.used_kib() as f64 / 1_048_576.0,
+                memory.total_kib as f64 / 1_048_576.0
+            );
+        }
         self.uptime_seconds.hash(&mut hasher);
         self.cpu_history.hash(&mut hasher);
         self.memory_history.hash(&mut hasher);
-        scale_rates(&self.net_rx_history).hash(&mut hasher);
-        scale_rates(&self.net_tx_history).hash(&mut hasher);
+        for history in [&self.net_rx_history, &self.net_tx_history] {
+            let peak = history.iter().copied().max().unwrap_or(0).max(1);
+            history.len().hash(&mut hasher);
+            for rate in history {
+                ((rate * 100 / peak) as u8).hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
 
     /// Pushes download and upload byte rates since the previous refresh.
     pub(super) fn refresh_network(&mut self, now: Instant) {
-        let Some(totals) = fs::read_to_string("/proc/net/dev")
+        self.proc_buffer.clear();
+        let Some(totals) = fs::File::open("/proc/net/dev")
+            .and_then(|mut file| file.read_to_string(&mut self.proc_buffer))
             .ok()
-            .and_then(|text| parse_net_dev(&text))
+            .and_then(|_| parse_net_dev(&self.proc_buffer))
         else {
             return;
         };
@@ -160,13 +176,18 @@ impl Samples {
             self.refresh_network(Instant::now());
         }
         if uptime {
-            self.uptime_seconds = fs::read_to_string("/proc/uptime").ok().and_then(|text| {
-                text.split_whitespace()
-                    .next()?
-                    .parse::<f64>()
-                    .ok()
-                    .map(|seconds| seconds as u64)
-            });
+            self.proc_buffer.clear();
+            self.uptime_seconds = fs::File::open("/proc/uptime")
+                .and_then(|mut file| file.read_to_string(&mut self.proc_buffer))
+                .ok()
+                .and_then(|_| {
+                    self.proc_buffer
+                        .split_whitespace()
+                        .next()?
+                        .parse::<f64>()
+                        .ok()
+                        .map(|seconds| seconds as u64)
+                });
         }
         self.commit();
     }

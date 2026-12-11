@@ -214,6 +214,7 @@ pub fn layout_text_weighted(
 /// Entries kept per thread in the layout cache. Paint re-lays every text node each frame, so the
 /// working set is the visible text of one frame plus recent edits; 256 covers a full desktop.
 pub const LAYOUT_CACHE_CAPACITY: usize = 256;
+const LAYOUT_CACHE_TEXT_CAP: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
@@ -409,22 +410,24 @@ pub fn layout_styled(
         break_anywhere,
         overflow,
     ));
-    LAYOUT_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        cache.clock += 1;
-        let now = cache.clock;
-        let owned = LayoutKey {
-            text: text.to_owned(),
-            size_bits: key.size_bits,
-            weight: key.weight,
-            avail_bits: key.avail_bits,
-            wrap: key.wrap,
-            break_anywhere: key.break_anywhere,
-            overflow: key.overflow,
-            measure: key.measure,
-        };
-        cache.insert(owned, hash, Rc::clone(&layout), now);
-    });
+    if text.len() <= LAYOUT_CACHE_TEXT_CAP {
+        LAYOUT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.clock += 1;
+            let now = cache.clock;
+            let owned = LayoutKey {
+                text: text.to_owned(),
+                size_bits: key.size_bits,
+                weight: key.weight,
+                avail_bits: key.avail_bits,
+                wrap: key.wrap,
+                break_anywhere: key.break_anywhere,
+                overflow: key.overflow,
+                measure: key.measure,
+            };
+            cache.insert(owned, hash, Rc::clone(&layout), now);
+        });
+    }
     layout
 }
 
@@ -1121,6 +1124,20 @@ mod tests {
         let before = layout_pass_count();
         let _ = layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         assert_eq!(layout_pass_count() - before, 0);
+    }
+
+    #[test]
+    fn oversized_layout_is_not_retained() {
+        clear_layout_cache();
+        let text = "a".repeat(LAYOUT_CACHE_TEXT_CAP + 1);
+        let measure = |text: &str, _: f32, _: u16| text.len() as f32;
+        with_measure(&measure, || {
+            let first = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
+            let second = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
+            assert_eq!(first, second);
+            assert!(!Rc::ptr_eq(&first, &second));
+        });
+        assert_eq!(LAYOUT_CACHE.with(|cache| cache.borrow().len), 0);
     }
 
     /// Regression: a layout cached under one scoped measure must never answer for another, even

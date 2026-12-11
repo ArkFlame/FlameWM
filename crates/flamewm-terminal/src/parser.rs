@@ -57,14 +57,16 @@ pub struct Parser {
     /// Set when a group, value or intermediate was dropped for exceeding its cap; the sequence is then not dispatched.
     overflowed: bool,
     osc: Vec<Vec<u8>>,
+    osc_spare: Vec<Vec<u8>>,
     /// Payload bytes kept so far in the current OSC, bounded by `OSC_TOTAL_LIMIT`.
     osc_bytes: usize,
     utf8: Vec<u8>,
     utf8_need: usize,
 }
 
-/// Bound on kept group allocations; longer sequences still parse, the extras just allocate as before.
-const SPARE_GROUPS: usize = 8;
+/// Bound on kept group allocations.
+const SPARE_GROUPS: usize = MAX_CSI_GROUPS - 1;
+const SPARE_OSC_SEGMENTS: usize = 8;
 
 /// Byte length of the UTF-8 sequence that starts `bytes`, when `bytes` holds all of it. `None` for a continuation
 /// byte, an overlong or out-of-range lead, or a sequence cut off by the end of the read.
@@ -96,6 +98,7 @@ impl Parser {
             prefix: None,
             overflowed: false,
             osc: Vec::new(),
+            osc_spare: Vec::new(),
             osc_bytes: 0,
             utf8: Vec::with_capacity(4),
             utf8_need: 0,
@@ -220,13 +223,13 @@ impl Parser {
                 0x18 | 0x1a => self.state = State::Ground,
                 b';' => {
                     if self.osc.len() < OSC_LIMIT {
-                        self.osc.push(Vec::new());
+                        self.osc.push(self.osc_spare.pop().unwrap_or_default());
                     }
                 }
                 0x00..=0x1f | 0x7f => {}
                 _ => {
                     if self.osc.is_empty() {
-                        self.osc.push(Vec::new());
+                        self.osc.push(self.osc_spare.pop().unwrap_or_default());
                     }
                     if self.osc_bytes < OSC_TOTAL_LIMIT
                         && let Some(last) = self.osc.last_mut()
@@ -286,12 +289,21 @@ impl Parser {
     }
 
     fn finish_osc(&mut self, performer: &mut impl Perform, next: State) {
-        let segments = std::mem::take(&mut self.osc);
         self.osc_bytes = 0;
-        if !segments.is_empty() {
-            performer.osc(&segments);
+        if !self.osc.is_empty() {
+            performer.osc(&self.osc);
         }
         self.state = next;
+    }
+
+    fn clear_osc(&mut self) {
+        for mut segment in self.osc.drain(..) {
+            segment.clear();
+            if self.osc_spare.len() < SPARE_OSC_SEGMENTS {
+                self.osc_spare.push(segment);
+            }
+        }
+        self.osc_bytes = 0;
     }
 
     fn ground(&mut self, byte: u8, performer: &mut impl Perform) {
@@ -339,8 +351,7 @@ impl Parser {
                 self.state = State::CsiEntry;
             }
             b']' => {
-                self.osc.clear();
-                self.osc_bytes = 0;
+                self.clear_osc();
                 self.state = State::OscString;
             }
             b'P' | b'X' | b'^' | b'_' => self.state = State::StringIgnore,
@@ -357,10 +368,10 @@ impl Parser {
             0x00..=0x1f => performer.execute(byte),
             0x20..=0x2f => self.push_intermediate(byte),
             0x30..=0x7e => {
-                let intermediates = std::mem::take(&mut self.intermediates);
                 if !self.overflowed {
-                    performer.esc(&intermediates, byte);
+                    performer.esc(&self.intermediates, byte);
                 }
+                self.intermediates.clear();
                 self.overflowed = false;
                 self.state = State::Ground;
             }
@@ -574,6 +585,22 @@ mod tests {
         let st = parse(b"\x1b]0;title\x1b\\x");
         assert_eq!(st.osc, vec![vec![b"0".to_vec(), b"title".to_vec()]]);
         assert_eq!(st.printed, "x");
+    }
+
+    #[test]
+    fn osc_buffers_are_reused_without_leaking_cancelled_or_previous_segments() {
+        let mut parser = Parser::new();
+        let mut recorder = Recorder::default();
+        parser.advance(b"\x1b]2;first\x07\x1b]0;cancel\x18", &mut recorder);
+        parser.advance(b"\x1b]1;next\x1b\\", &mut recorder);
+        assert_eq!(
+            recorder.osc,
+            vec![
+                vec![b"2".to_vec(), b"first".to_vec()],
+                vec![b"1".to_vec(), b"next".to_vec()]
+            ]
+        );
+        assert!(parser.osc_spare.len() <= SPARE_OSC_SEGMENTS);
     }
 
     #[test]

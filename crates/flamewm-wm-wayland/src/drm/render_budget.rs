@@ -49,6 +49,21 @@ fn to_ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Recompute the wake for an already scheduled presentation without moving its target.
+/// A target that has passed must instead be planned anew.
+pub(crate) fn rescheduled_render_start(
+    now_ns: u64,
+    target_ns: u64,
+    budget: Duration,
+    safety: Duration,
+) -> Option<u64> {
+    (target_ns > now_ns).then(|| {
+        target_ns
+            .saturating_sub(to_ns(budget).saturating_add(to_ns(safety)))
+            .max(now_ns)
+    })
+}
+
 impl RenderBudget {
     /// `initial` is used until the first sample. `floor` and `ceiling` bound every answer; a
     /// ceiling below the floor is raised to it.
@@ -155,6 +170,26 @@ mod tests {
 
     fn std_budget() -> RenderBudget {
         RenderBudget::new(ms(4), ms(1), ms(50))
+    }
+
+    #[test]
+    fn reschedule_keeps_target_and_renders_immediately_when_late() {
+        assert_eq!(
+            rescheduled_render_start(5 * MS, 16 * MS, ms(4), ms(1)),
+            Some(11 * MS)
+        );
+        assert_eq!(
+            rescheduled_render_start(12 * MS, 16 * MS, ms(4), ms(1)),
+            Some(12 * MS)
+        );
+        assert_eq!(
+            rescheduled_render_start(16 * MS, 16 * MS, ms(4), ms(1)),
+            None
+        );
+        assert_eq!(
+            rescheduled_render_start(1, 2, Duration::MAX, ms(1)),
+            Some(1)
+        );
     }
 
     #[test]

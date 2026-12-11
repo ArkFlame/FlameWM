@@ -368,6 +368,13 @@ impl FrameSource for Source {
             Self::Screencopy(source) => source.next_frame_until(stop),
         }
     }
+
+    fn recycle(&mut self, image: Image) {
+        match self {
+            Self::X11(source) => source.recycle(image),
+            Self::Screencopy(source) => source.recycle(image),
+        }
+    }
 }
 
 /// Transfers the approved Wayland source or opens an X11 connection on the capture worker.

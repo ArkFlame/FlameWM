@@ -39,6 +39,12 @@ impl WidgetState {
     }
 
     pub(super) fn arm(&mut self, now: Instant) {
+        if self.obscured {
+            self.due = None;
+            self.sample_due = None;
+            self.wake.set(None);
+            return;
+        }
         // One pass decides both the sampling need and the tick rate; the old code walked the
         // widget list twice for the same kinds.
         let (mut sampling, mut second, mut minute) = (false, false, false);
@@ -93,6 +99,9 @@ impl WidgetState {
     }
 
     pub(super) fn sample(&mut self) {
+        if self.obscured {
+            return;
+        }
         // One pass decides every metric: four separate scans walked the same widget list and
         // re-matched the same kinds for each flag.
         let (mut cpu, mut memory, mut network, mut uptime) = (false, false, false, false);
@@ -186,24 +195,32 @@ pub(super) fn custom_needs(template: &str) -> CustomNeeds {
         let known = name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && match name.to_ascii_lowercase().as_str() {
-                "time" | "date" | "weekday" | "day" => {
+            && match name {
+                name if ["time", "date", "weekday", "day"]
+                    .iter()
+                    .any(|value| name.eq_ignore_ascii_case(value)) =>
+                {
                     needs.clock = true;
                     true
                 }
-                "cpu" => {
+                name if name.eq_ignore_ascii_case("cpu") => {
                     needs.cpu = true;
                     true
                 }
-                "memory" | "ram" => {
+                name if name.eq_ignore_ascii_case("memory") || name.eq_ignore_ascii_case("ram") => {
                     needs.memory = true;
                     true
                 }
-                "uptime" => {
+                name if name.eq_ignore_ascii_case("uptime") => {
                     needs.uptime = true;
                     true
                 }
-                // username, hostname and unknown names are static text for this purpose.
+                name if ["username", "user", "hostname", "host"]
+                    .iter()
+                    .any(|value| name.eq_ignore_ascii_case(value)) =>
+                {
+                    true
+                }
                 _ => false,
             };
         // A consumed token skips its closing `%`; anything else resumes at that `%`, as the

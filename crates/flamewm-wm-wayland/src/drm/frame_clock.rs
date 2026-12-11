@@ -90,6 +90,14 @@ pub(crate) struct Plan {
     pub late: bool,
 }
 
+/// Callback deadline on the same monotonic clock as the predicted vblank.
+/// An unknown prediction is due immediately; a late deadline is never postponed.
+pub(crate) fn callback_due_ns(now_ns: u64, predicted_vblank_ns: Option<u64>, lead_ns: u64) -> u64 {
+    predicted_vblank_ns
+        .map(|vblank| vblank.saturating_sub(lead_ns).max(now_ns))
+        .unwrap_or(now_ns)
+}
+
 /// Frame clock for one output. Copy-cheap; the caller owns it per CRTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameClock {

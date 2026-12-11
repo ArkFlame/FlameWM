@@ -502,13 +502,12 @@ impl SnapPreview {
         self.scrub_owed |= scrub_due(self.fast, false, self.is_visible());
     }
 
-    /// Hides the preview and drops its tiles. Returns whether it was visible. A fast ring that ends
-    /// owes one full scrub paint so no ghost edge survives in the cursor-only frames.
+    /// Hides the preview while retaining its bounded paint cache for the next show. A fast ring
+    /// that ends owes one full scrub paint so no ghost edge survives in the cursor-only frames.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
         }
-        self.paint.clear();
         self.scrub_owed |= scrub_due(self.fast, true, false);
         true
     }
@@ -568,6 +567,20 @@ mod tests {
         );
         preview.hide();
         assert_eq!(preview.rect(), None, "hide clears the rect");
+    }
+
+    #[test]
+    fn hidden_preview_reuses_paint_and_updates_changed_accent() {
+        let mut preview = SnapPreview::default();
+        assert!(preview.show(FRAME));
+        assert!(preview.hide());
+        assert!(preview.pieces().is_empty());
+        assert!(preview.show(FRAME));
+        assert_eq!(preview.paint.rasters, 1);
+        assert!(preview.hide());
+        assert!(preview.set_accent(0x123456));
+        assert!(preview.show(FRAME));
+        assert_eq!(preview.paint.rasters, 2);
     }
 
     #[test]

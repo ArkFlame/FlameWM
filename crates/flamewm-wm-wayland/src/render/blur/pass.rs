@@ -132,25 +132,23 @@ impl BlurPool {
     }
 
     /// Makes the pool hold `passes` downsample levels and `passes - 1` upsample levels for `key`.
-    /// Reuses the held textures when `pool_action` says Reuse and enough levels exist; otherwise
-    /// drops them and allocates. `passes` must be at least 1.
+    /// Reuses held levels for the same key, allocating only missing levels. `passes` must be at
+    /// least 1.
     fn ensure(
         &mut self,
         renderer: &mut GlesRenderer,
         key: PoolKey,
         passes: usize,
     ) -> Result<(), GlesError> {
-        let reusable = pool_action(self.key, key) == PoolAction::Reuse && self.down.len() >= passes;
-        if reusable {
-            return Ok(());
+        if pool_action(self.key, key) != PoolAction::Reuse {
+            self.down.clear();
+            self.up.clear();
         }
         self.key = None;
-        self.down.clear();
-        self.up.clear();
-        for (w, h) in chain(key.size, passes) {
+        for (w, h) in chain(key.size, passes).into_iter().skip(self.down.len()) {
             self.down.push(alloc_level(renderer, w, h)?);
         }
-        for (w, h) in chain(key.size, passes - 1) {
+        for (w, h) in chain(key.size, passes - 1).into_iter().skip(self.up.len()) {
             self.up.push(alloc_level(renderer, w, h)?);
         }
         self.key = Some(key);

@@ -1829,6 +1829,9 @@ impl State {
         {
             return;
         }
+        if !self.unmanaged.iter().any(|entry| entry.kind == Kind::Dock) {
+            return;
+        }
         // Polling fallback: at most one blocking Dock read per interval, however many input presses.
         if self
             .props
@@ -1856,7 +1859,16 @@ impl State {
         {
             return;
         }
-        // Same polling-fallback throttle as `refresh_dock_struts`.
+        let xid = window.window_id();
+        if !self
+            .unmanaged
+            .iter()
+            .any(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == xid)
+        {
+            return;
+        }
+        // Same polling-fallback throttle as `refresh_dock_struts`. Non-Dock configure events
+        // must not consume the shared slot before a Dock can refresh its reservations.
         if self
             .props
             .as_ref()
@@ -1864,8 +1876,7 @@ impl State {
         {
             return;
         }
-        // `refresh_dock_strut_ids` drops ids that are not a tracked Dock, so no pre-scan here.
-        self.refresh_dock_strut_ids([window.window_id()]);
+        self.refresh_dock_strut_ids([xid]);
     }
 
     fn refresh_dock_strut_ids(&mut self, docks: impl IntoIterator<Item = X11Window>) {

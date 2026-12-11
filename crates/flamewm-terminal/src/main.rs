@@ -215,7 +215,8 @@ fn run() -> Result<(), String> {
             )
         });
     // Output pulled off the session channel and held per tab between wakes, so one tab's flood cannot starve others.
-    let wake_backlog = std::cell::RefCell::new(wake::OutputBacklog::default());
+    let wake_backlog = Rc::new(RefCell::new(wake::OutputBacklog::default()));
+    let event_backlog = Rc::clone(&wake_backlog);
     run_with_controller_events_role_and_two_readable_fds(
         doc,
         UiWindowConfig {
@@ -274,11 +275,13 @@ fn run() -> Result<(), String> {
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);
-                    // Uncovering needs one frame for all the output that arrived while hidden.
+                    if shown && !was {
+                        event_backlog.borrow_mut().projected();
+                    }
                     shown && !was
                 }
             };
-            if changed {
+            if changed && event_visible.get() {
                 app.project(document)
             } else {
                 Ok(())

@@ -7,7 +7,7 @@
 //! a new buffer (client swapchain rotation or re-commit), another plane or a moved or resized
 //! surface is a new attempt. A surface whose fresh buffers keep being refused is backed off: once
 //! `MAX_FAILURES` refusals land within `FAILURE_WINDOW`, that surface is refused without a test
-//! commit until the cache is cleared. This bounds `TEST_ONLY` storms from a misbehaving client.
+//! commit for a cooldown. Refused keys also expire, so a changed plane state can be retried.
 //! The cache is cleared on modeset and hotplug (the output is rebuilt, or the device state is
 //! reset), because the kernel's answer depends on them.
 
@@ -47,12 +47,12 @@ struct SurfaceBudget {
 /// Refused scanout candidates and per-surface retry budgets, oldest first.
 #[derive(Debug, Default)]
 pub(crate) struct FailedScanoutCache {
-    refused: Vec<ScanoutKey>,
+    refused: Vec<(ScanoutKey, Instant)>,
     budgets: Vec<SurfaceBudget>,
 }
 
 /// Budget to drop at capacity: the oldest surface that is not backed off, or the oldest one when every
-/// tracked surface is backed off. A backed-off surface keeps its backoff until the cache is cleared.
+/// tracked surface is backed off.
 fn eviction_index(budgets: &[SurfaceBudget]) -> usize {
     budgets.iter().position(|b| !b.backed_off).unwrap_or(0)
 }
@@ -61,13 +61,15 @@ impl FailedScanoutCache {
     /// Remembers that the kernel refused this candidate at `now`. Recording the same buffer twice
     /// keeps one entry and counts one failure. A new buffer on a surface counts toward its budget.
     pub(crate) fn record(&mut self, key: ScanoutKey, now: Instant) {
-        if self.refused.contains(&key) {
+        self.refused
+            .retain(|(_, at)| now.saturating_duration_since(*at) < FAILURE_WINDOW);
+        if self.refused.iter().any(|(refused, _)| *refused == key) {
             return;
         }
         if self.refused.len() == CAPACITY {
             self.refused.remove(0);
         }
-        self.refused.push(key);
+        self.refused.push((key, now));
 
         let index = match self.budgets.iter().position(|b| b.surface == key.surface) {
             Some(index) => index,
@@ -86,25 +88,32 @@ impl FailedScanoutCache {
             }
         };
         let budget = &mut self.budgets[index];
-        if now.saturating_duration_since(budget.window_start) > FAILURE_WINDOW {
+        if now.saturating_duration_since(budget.window_start) >= FAILURE_WINDOW {
             budget.window_start = now;
             budget.failures = 0;
+            budget.backed_off = false;
         }
         budget.failures = budget.failures.saturating_add(1);
         if budget.failures >= MAX_FAILURES {
             budget.backed_off = true;
+            budget.window_start = now;
         }
     }
 
-    /// Whether this candidate must not be offered to the kernel: this exact buffer was refused, or
-    /// its surface is backed off. A different buffer on a surface that is not backed off is retried.
+    /// Whether this candidate must not be offered to the kernel during the refusal cooldown.
     #[must_use]
     pub(crate) fn contains(&self, key: &ScanoutKey) -> bool {
-        self.refused.contains(key)
-            || self
-                .budgets
-                .iter()
-                .any(|b| b.surface == key.surface && b.backed_off)
+        self.contains_at(key, Instant::now())
+    }
+
+    fn contains_at(&self, key: &ScanoutKey, now: Instant) -> bool {
+        self.refused.iter().any(|(refused, at)| {
+            refused == key && now.saturating_duration_since(*at) < FAILURE_WINDOW
+        }) || self.budgets.iter().any(|b| {
+            b.surface == key.surface
+                && b.backed_off
+                && now.saturating_duration_since(b.window_start) < FAILURE_WINDOW
+        })
     }
 
     /// Forgets every refusal and every backoff. Called on modeset and hotplug.
@@ -143,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_candidate_is_remembered_until_cleared() {
+    fn clear_forgets_a_refused_candidate() {
         let base = Instant::now();
         let mut cache = FailedScanoutCache::default();
         cache.record(key(7), base);
@@ -273,5 +282,20 @@ mod tests {
         assert_eq!(cache.len(), CAPACITY);
         assert!(!cache.contains(&key_on(0, 0)));
         assert!(cache.contains(&key_on(CAPACITY as u64, CAPACITY as u64)));
+    }
+
+    #[test]
+    fn refused_keys_and_backoff_expire_and_can_be_retried() {
+        let base = Instant::now();
+        let mut cache = FailedScanoutCache::default();
+        for buffer in 1..=3 {
+            cache.record(key(buffer), at(base, buffer * 10));
+        }
+        assert!(cache.contains_at(&key(1), at(base, 2_000)));
+        assert!(!cache.contains_at(&key(1), at(base, 2_030)));
+        assert!(!cache.contains_at(&key(4), at(base, 2_030)));
+        cache.record(key(1), at(base, 2_031));
+        assert!(cache.contains_at(&key(1), at(base, 2_031)));
+        assert!(!cache.contains_at(&key(4), at(base, 2_031)));
     }
 }

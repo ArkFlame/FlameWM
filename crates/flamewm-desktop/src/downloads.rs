@@ -235,6 +235,14 @@ impl Organizer {
         self.wake = wake;
     }
 
+    pub fn suspend_wake(&mut self) {
+        self.wake.set(None);
+    }
+
+    pub fn resume_wake(&mut self) {
+        self.wake.set(self.armed);
+    }
+
     /// True while the kernel watch is installed and the organizer can act on notes.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -393,6 +401,10 @@ impl Organizer {
         // settle deadline is due. This keeps pointer motion and key events from touching every
         // pending file.
         let pending_notes = !self.queue.borrow().is_empty();
+        if !pending_notes && self.tracked.is_empty() {
+            self.disarm();
+            return;
+        }
         if !pending_notes && self.armed.is_some_and(|due| now < due) {
             return;
         }
@@ -800,10 +812,29 @@ mod tests {
         // Prune is amortised: it runs once the interval has elapsed since the last check.
         harness
             .organizer
+            .queue
+            .borrow_mut()
+            .push(("new.pdf".to_owned(), false, false));
+        harness
+            .organizer
             .tick(Instant::now() + IGNORED_PRUNE_INTERVAL + Duration::from_secs(1));
 
         assert!(!harness.organizer.ignored.contains("gone.pdf"));
         assert!(harness.organizer.ignored.contains(".present.pdf"));
+    }
+
+    #[test]
+    fn idle_tick_does_not_prune_or_arm_a_wake() {
+        let mut harness = Harness::new("idle", true);
+        settle_baseline(&mut harness.organizer);
+        harness.organizer.ignored.insert("missing.pdf".to_owned());
+        harness.organizer.next_prune = None;
+
+        harness.organizer.tick(Instant::now());
+
+        assert!(harness.organizer.ignored.contains("missing.pdf"));
+        assert!(harness.organizer.armed.is_none());
+        assert!(harness.organizer.next_prune.is_none());
     }
 
     /// Ticks until the baseline worker's result is applied (test-only; the reactor waits on wakes).

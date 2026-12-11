@@ -448,6 +448,7 @@ pub fn main() -> Result<(), String> {
             let event_cell = std::rc::Rc::clone(&state_cell);
             let event_watch = std::rc::Rc::clone(&press_watch);
             let mutation_dispatcher = workspace_mutations.clone();
+            let marquee_wake = marquee_wake.clone();
             move |event, document| {
                 let state_cell = &event_cell;
                 let mut state = state_cell.borrow_mut();
@@ -486,6 +487,12 @@ pub fn main() -> Result<(), String> {
                     UiControllerEvent::Drag(drag) => handle_desktop_drag(drag, &mut state),
                     UiControllerEvent::FocusLost => Ok(()),
                     UiControllerEvent::Visibility { obscured } => {
+                        if *obscured {
+                            state.downloads.suspend_wake();
+                            marquee_wake.set(None);
+                        } else {
+                            state.downloads.resume_wake();
+                        }
                         widgets::set_obscured(document, &mut state, *obscured)
                     }
                 };
@@ -504,7 +511,7 @@ pub fn main() -> Result<(), String> {
             let reactor_watch = std::rc::Rc::clone(&press_watch);
             let popup_dispatcher = workspace_mutations.clone();
             move |document| {
-                if panels_flag.replace(false) {
+                if !widgets::is_obscured(&flush_cell.borrow()) && panels_flag.replace(false) {
                     let mut state = flush_cell.borrow_mut();
                     let (next_outputs, next_grids, next_default) =
                         resolve_output_layout(surface, state.entry_scale_percent);
@@ -562,31 +569,37 @@ pub fn main() -> Result<(), String> {
                 // gated tile/overlay step, then arm the loop wake for whichever deferred item is
                 // next (None clears the slot). A motion inside the frame interval is applied on
                 // the wake, so the last position always lands.
-                state.marquee.flush_pending();
-                if let Err(error) = apply_pending_rubber(document, &mut state) {
-                    eprintln!("desktop: rubber update failed (continuing): {error}");
-                }
-                let rubber_live = state.rubber_pending.is_some() && state.selection_start.is_some();
-                marquee_wake.set(state.marquee.next_wake(rubber_live));
-                if let Err(error) = drag::apply_pending_motion(document, &mut state) {
-                    eprintln!("desktop: drag ghost update failed (continuing): {error}");
-                }
-                if let Err(error) = sticky::apply_pending_gesture(document, &mut state) {
-                    eprintln!("desktop: sticky gesture update failed (continuing): {error}");
-                }
-                if let Err(error) = widgets::apply_pending_drag(document, &mut state) {
-                    eprintln!("desktop: widget drag update failed (continuing): {error}");
+                if !widgets::is_obscured(&state) {
+                    state.marquee.flush_pending();
+                    if let Err(error) = apply_pending_rubber(document, &mut state) {
+                        eprintln!("desktop: rubber update failed (continuing): {error}");
+                    }
+                    let rubber_live =
+                        state.rubber_pending.is_some() && state.selection_start.is_some();
+                    marquee_wake.set(state.marquee.next_wake(rubber_live));
+                    if let Err(error) = drag::apply_pending_motion(document, &mut state) {
+                        eprintln!("desktop: drag ghost update failed (continuing): {error}");
+                    }
+                    if let Err(error) = sticky::apply_pending_gesture(document, &mut state) {
+                        eprintln!("desktop: sticky gesture update failed (continuing): {error}");
+                    }
+                    if let Err(error) = widgets::apply_pending_drag(document, &mut state) {
+                        eprintln!("desktop: widget drag update failed (continuing): {error}");
+                    }
                 }
                 reactor_watch.set(menus_open(&state.menu_rects));
                 // Live toggle: the setting snapshot is the authority; watch add/remove follows it.
-                let organize_wanted = setting_bool(&state.settings, "organizeDownloads", false);
-                state.downloads.set_enabled(organize_wanted);
+                let obscured = widgets::is_obscured(&state);
+                if !obscured {
+                    let organize_wanted = setting_bool(&state.settings, "organizeDownloads", false);
+                    state.downloads.set_enabled(organize_wanted);
+                }
                 // Only an enabled organizer can act; its own early return also needs a clock read,
                 // so the common disabled flush (the default) pays neither.
                 // Pointer first: while a marquee drag is live, background work (downloads organizer,
                 // widget refresh) waits so every cycle goes to the drag; it resumes on release.
                 let pointer_busy = state.selection_start.is_some();
-                if !pointer_busy && state.downloads.is_enabled() {
+                if !obscured && !pointer_busy && state.downloads.is_enabled() {
                     state.downloads.tick(std::time::Instant::now());
                 }
                 if state.downloads.take_notice()
@@ -595,7 +608,7 @@ pub fn main() -> Result<(), String> {
                     eprintln!("desktop: downloads notice failed: {error}");
                 }
                 let _completed_workspace_present = state.workspace_present_span.take();
-                if widgets::is_obscured(&state) {
+                if obscured {
                     // Fully covered: the compositor shows nothing, so defer every projection and
                     // keep the dirty flags armed for the uncover flush. Only completed icon
                     // results are applied, so the bounded result cache cannot back up while the
@@ -870,7 +883,6 @@ fn register_inotify(
     reactor
         .register_fd_with_source_action(inotify, calloop::Interest::READ, move |_, source, _| {
             let mut buffer = [0u8; 4096];
-            let mut changed = false;
             let mut events = Vec::new();
             inotify_wakeup_counter().increment();
             loop {
@@ -886,13 +898,12 @@ fn register_inotify(
                         if !read_any {
                             break;
                         }
-                        changed = true;
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
             }
-            if changed {
+            if !events.is_empty() {
                 // One reduce per drained burst: a rename split across 4 KiB buffers still pairs by
                 // cookie, and the dirty flag keeps one model rescan per burst.
                 let note_paths = Arc::clone(&changed_paths);

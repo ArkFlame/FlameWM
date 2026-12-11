@@ -28,19 +28,20 @@ fn builtin_background_rgba() -> Option<RgbaImage> {
 /// fill of the configured `lockBackgroundColor`.
 #[must_use]
 pub fn background_image(settings: &LockSettings, width: u32, height: u32) -> RuntimeImage {
-    let mut image = decoded_background(settings, width, height).unwrap_or_else(|| {
-        let pixels = if settings.background_color == DEFAULT_BACKGROUND {
-            background::reference_navy(width, height)
-        } else {
-            background::flat(width, height, settings.background_color)
-        };
-        RuntimeImage {
-            source: "lock-background".to_string(),
-            width,
-            height,
-            pixels,
-        }
-    });
+    if let Some(image) = decoded_background(settings, width, height) {
+        return image;
+    }
+    let pixels = if settings.background_color == DEFAULT_BACKGROUND {
+        background::reference_navy(width, height)
+    } else {
+        background::flat(width, height, settings.background_color)
+    };
+    let mut image = RuntimeImage {
+        source: "lock-background".to_string(),
+        width,
+        height,
+        pixels,
+    };
     // Blur and dim once here; a failed blur keeps the sharp picture rather than no background.
     let _ = background::post_process(
         &mut image.pixels,
@@ -131,6 +132,8 @@ struct OutputRasterKey {
     mtime_ns: u128,
     width: u32,
     height: u32,
+    blur_percent: u8,
+    dim_percent: u8,
 }
 
 /// Bound on retained wallpaper rasters. One entry per source and output size; the least recently
@@ -162,7 +165,19 @@ fn cached_cover(
         }
     }
     let natural = decode()?;
-    let image = RuntimeImage::from_rgba(key.source.clone(), cover_rgba(&natural, width, height)?);
+    let mut image =
+        RuntimeImage::from_rgba(key.source.clone(), cover_rgba(&natural, width, height)?);
+    if background::post_process(
+        &mut image.pixels,
+        width,
+        height,
+        key.blur_percent,
+        key.dim_percent,
+    )
+    .is_err()
+    {
+        return Some(image);
+    }
     // `natural` ends here; only the output-sized raster is retained below.
     let mut cache = output_rasters()
         .lock()
@@ -225,6 +240,8 @@ fn decoded_background(settings: &LockSettings, width: u32, height: u32) -> Optio
                     mtime_ns,
                     width,
                     height,
+                    blur_percent: settings.blur_percent,
+                    dim_percent: settings.dim_percent,
                 },
                 || flamewm_image_core::wallpaper::decode_file(path).ok(),
                 width,
@@ -238,6 +255,8 @@ fn decoded_background(settings: &LockSettings, width: u32, height: u32) -> Optio
                 mtime_ns: 0,
                 width,
                 height,
+                blur_percent: settings.blur_percent,
+                dim_percent: settings.dim_percent,
             },
             builtin_background_rgba,
             width,
@@ -285,6 +304,8 @@ mod tests {
                 mtime_ns: 0,
                 width: 2,
                 height: 2,
+                blur_percent: 0,
+                dim_percent: 0,
             };
             let first = cached_cover(
                 key.clone(),
@@ -312,6 +333,28 @@ mod tests {
             .len();
         assert!(held <= MAX_OUTPUT_RASTERS, "cache grew to {held} rasters");
         release_wallpaper_caches();
+    }
+
+    #[test]
+    fn cached_cover_distinguishes_post_processing_settings() {
+        let key = OutputRasterKey {
+            source: "post-process-test".to_string(),
+            len: 0,
+            mtime_ns: 0,
+            width: 2,
+            height: 2,
+            blur_percent: 0,
+            dim_percent: 0,
+        };
+        let decode = || RgbaImage::from_rgba8(2, 2, vec![200; 16]);
+        let original = cached_cover(key.clone(), decode, 2, 2).expect("original");
+        let mut dimmed_key = key;
+        dimmed_key.dim_percent = 50;
+        let dimmed = cached_cover(dimmed_key.clone(), decode, 2, 2).expect("dimmed");
+        let cached = cached_cover(dimmed_key, || panic!("must use cached raster"), 2, 2)
+            .expect("cached dimmed");
+        assert_ne!(original.pixels, dimmed.pixels);
+        assert_eq!(dimmed.pixels, cached.pixels);
     }
 
     #[test]
@@ -478,6 +521,8 @@ mod tests {
             mtime_ns: 34,
             width: 64,
             height: 36,
+            blur_percent: 0,
+            dim_percent: 0,
         };
         let clones = Rc::new(Cell::new(0));
         let mut cache = vec![(

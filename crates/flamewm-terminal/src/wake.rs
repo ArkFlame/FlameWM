@@ -40,6 +40,12 @@ pub struct OutputBacklog {
 }
 
 impl OutputBacklog {
+    /// A frame projected outside the wake path covers all events applied so far.
+    pub fn projected(&mut self) {
+        self.dirty = false;
+        self.last_commit = Some(Instant::now());
+    }
+
     /// Moves every event waiting on the channel into its tab's queue.
     pub fn fill(&mut self, events: &Receiver<SessionEvent>) {
         while let Ok(event) = events.try_recv() {

@@ -186,8 +186,7 @@ const FALLBACK_FACE_CAP: usize = 32;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RunKey {
-    size: u32,
-    scale: u32,
+    px: u32,
     language: Option<Arc<str>>,
 }
 
@@ -218,8 +217,7 @@ impl TextStyle {
         }
         Some(Self {
             key: RunKey {
-                size: size.to_bits(),
-                scale: scale.to_bits(),
+                px: px.to_bits(),
                 language: language.map(Arc::from),
             },
             px,
@@ -1322,12 +1320,7 @@ mod tests {
             &original,
             &run.shape("To AV").expect("other text")
         ));
-        for (size, scale, language) in [
-            (24.0, 2.0, "ja"),
-            (12.0, 1.0, "ja"),
-            (12.0, 2.0, "en"),
-            (24.0, 1.0, "ja"),
-        ] {
+        for (size, scale, language) in [(24.0, 2.0, "ja"), (12.0, 1.0, "ja"), (12.0, 2.0, "en")] {
             let style = TextStyle::new(size, scale, Some(language)).expect("style");
             let mut run = Run {
                 cache: &mut cache,
@@ -1338,6 +1331,15 @@ mod tests {
                 &run.shape(text).expect("other style")
             ));
         }
+        let equivalent = TextStyle::new(24.0, 1.0, Some("ja")).expect("style");
+        let mut run = Run {
+            cache: &mut cache,
+            style: &equivalent,
+        };
+        assert!(Arc::ptr_eq(
+            &original,
+            &run.shape(text).expect("same pixels")
+        ));
         let mut next_generation = FontCache::new(font.clone());
         let mut run = Run {
             cache: &mut next_generation,
@@ -1409,14 +1411,14 @@ mod tests {
     }
 
     #[test]
-    fn fallback_hits_respect_size_scale_and_language() {
+    fn fallback_hits_respect_pixel_size_and_language() {
         let mut cache = FontCache::new(test_font().expect("font").clone());
         let character = '\u{10fffd}';
         assert_eq!(cache.font.lookup_glyph_index(character), 0);
         for (index, (size, scale, language)) in [
             (12.0, 1.0, "ja"),
             (24.0, 1.0, "ja"),
-            (12.0, 2.0, "ja"),
+            (12.0, 3.0, "ja"),
             (12.0, 1.0, "en"),
         ]
         .into_iter()
@@ -1741,8 +1743,7 @@ mod tests {
         (
             character,
             RunKey {
-                size,
-                scale: 1.0f32.to_bits(),
+                px: size,
                 language: None,
             },
         )
@@ -1911,8 +1912,7 @@ mod tests {
 
     fn run_key(size: u32) -> RunKey {
         RunKey {
-            size,
-            scale: 1.0f32.to_bits(),
+            px: size,
             language: None,
         }
     }

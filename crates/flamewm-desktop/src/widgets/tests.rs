@@ -30,6 +30,19 @@ fn sampler_widgets_arm_the_sample_timer_without_a_clock_tick() {
     );
 }
 
+#[test]
+fn obscured_widgets_do_not_sample_or_arm() {
+    let mut state = custom_state("%time% %cpu% %ram%");
+    state.obscured = true;
+    state.sample();
+    state.arm(Instant::now());
+    assert_eq!(state.due, None);
+    assert_eq!(state.sample_due, None);
+    assert_eq!(state.samples.generation, 0);
+    assert!(state.samples.cpu_previous.is_none());
+    assert!(state.samples.memory.is_none());
+}
+
 /// Idle samplers re-read raw counters every tick, but only the drawn values reach the
 /// document. Equal drawn values must compare equal so an idle desktop stops repainting.
 fn custom_state(template: &str) -> WidgetState {

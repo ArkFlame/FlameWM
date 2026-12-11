@@ -45,6 +45,20 @@ impl Span {
     fn contains(&self, row: usize, col: usize) -> bool {
         (row, col) >= self.start && (row, col) <= self.end
     }
+
+    fn columns(&self, row: usize, cols: usize) -> Option<(usize, usize)> {
+        if row < self.start.0 || row > self.end.0 || cols == 0 {
+            return None;
+        }
+        let start = if row == self.start.0 { self.start.1 } else { 0 };
+        let end = if row == self.end.0 {
+            self.end.1
+        } else {
+            cols - 1
+        }
+        .min(cols - 1);
+        (start <= end).then_some((start, end))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -385,14 +399,16 @@ impl RunCache {
                 }
             }
             if options.selection != self.selection {
-                let spans = [self.selection, options.selection];
-                let lo = spans.iter().flatten().map(|span| span.start.0).min();
-                let hi = spans.iter().flatten().map(|span| span.end.0).max();
-                if let (Some(lo), Some(hi)) = (lo, hi) {
-                    for (row, slot) in stale.iter_mut().enumerate() {
-                        if (lo..=hi).contains(&(top + row)) {
-                            *slot = true;
-                        }
+                for (row, slot) in stale.iter_mut().enumerate() {
+                    let index = top + row;
+                    let old = self
+                        .selection
+                        .and_then(|span| span.columns(index, screen.cols()));
+                    let new = options
+                        .selection
+                        .and_then(|span| span.columns(index, screen.cols()));
+                    if old != new {
+                        *slot = true;
                     }
                 }
             }
@@ -805,6 +821,23 @@ mod tests {
             scroll_rebuilds, 2,
             "a scroll rebuilds the exposed row and the reused row the cursor painted"
         );
+    }
+
+    #[test]
+    fn extending_selection_rebuilds_only_changed_rows() {
+        let p = palette();
+        let mut screen = Screen::new(5, 4, 100);
+        let mut cache = RunCache::default();
+        let mut options = opts(false);
+        options.selection = Some(Span::normalised((0, 1), (2, 1)));
+        let before = cache.update(&mut screen, &p, &options).to_vec();
+        options.selection = Some(Span::normalised((0, 1), (3, 1)));
+        let after = cache.update(&mut screen, &p, &options).to_vec();
+        assert_eq!(cache.rebuilt, 2);
+        assert!(Arc::ptr_eq(&before[0], &after[0]));
+        assert!(Arc::ptr_eq(&before[1], &after[1]));
+        let cached: Vec<Vec<Run>> = after.iter().map(|row| row.to_vec()).collect();
+        assert_eq!(cached, grid_runs(&screen, &p, &options));
     }
 
     #[test]

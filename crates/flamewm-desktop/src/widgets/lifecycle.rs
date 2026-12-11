@@ -35,6 +35,8 @@ pub(crate) fn set_obscured(
         None => Ok(()),
         Some(VisibilityEffect::Suspend) => {
             state.widgets.obscured = true;
+            state.widgets.due = None;
+            state.widgets.sample_due = None;
             state.widgets.wake.set(None);
             Ok(())
         }

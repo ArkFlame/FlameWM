@@ -86,7 +86,7 @@ pub struct TextHistory {
 /// The bytes are shared with the selection slot, so keeping an entry copies no payload.
 struct HistoryItem {
     id: u64,
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     preview: String,
 }
 
@@ -94,7 +94,7 @@ impl TextHistory {
     /// Adds `bytes` at the front, moving an equal entry there with a fresh id. Returns false for
     /// empty text, non-UTF-8 bytes, or text above `MAX_TEXT_BYTES`. The caller passes the slot's
     /// shared bytes, so history never duplicates the text.
-    pub fn push(&mut self, bytes: Arc<[u8]>) -> bool {
+    pub fn push(&mut self, bytes: Arc<Vec<u8>>) -> bool {
         if bytes.is_empty() || bytes.len() > MAX_TEXT_BYTES {
             return false;
         }
@@ -135,7 +135,7 @@ impl TextHistory {
     }
 
     /// Shared bytes of entry `id`; re-selecting it copies a refcount, not the text.
-    pub fn get(&self, id: u64) -> Option<Arc<[u8]>> {
+    pub fn get(&self, id: u64) -> Option<Arc<Vec<u8>>> {
         self.items
             .iter()
             .find(|item| item.id == id)
@@ -166,11 +166,11 @@ pub fn pick_text_mime(offered: &[String]) -> Option<&'static str> {
 /// paste never rescans a large payload on the compositor loop.
 struct Kept {
     mime: &'static str,
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     utf8: bool,
 }
 
-fn kept_bytes(mime: &'static str, bytes: Arc<[u8]>) -> Kept {
+fn kept_bytes(mime: &'static str, bytes: Arc<Vec<u8>>) -> Kept {
     let utf8 = std::str::from_utf8(&bytes).is_ok();
     Kept { mime, bytes, utf8 }
 }
@@ -214,12 +214,17 @@ impl TextSlot {
         }
         self.kept = bytes
             .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES)
-            .map(|bytes| kept_bytes(mime, Arc::from(bytes)));
+            .map(|bytes| kept_bytes(mime, Arc::new(bytes)));
         self.kept.is_some()
     }
 
     /// Keeps shared bytes already known to be UTF-8 text (a history entry). No copy, no rescan.
-    pub fn complete_utf8(&mut self, generation: u64, mime: &'static str, bytes: Arc<[u8]>) -> bool {
+    pub fn complete_utf8(
+        &mut self,
+        generation: u64,
+        mime: &'static str,
+        bytes: Arc<Vec<u8>>,
+    ) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -234,11 +239,11 @@ impl TextSlot {
     /// The kept bytes as a slice. Only tests read a borrowed slice; serving uses `bytes`.
     #[cfg(test)]
     pub fn text(&self, mime: &str) -> Option<&[u8]> {
-        self.matching(mime).map(|kept| kept.bytes.as_ref())
+        self.matching(mime).map(|kept| kept.bytes.as_slice())
     }
 
     /// Shared handle to the kept bytes for a paste, so serving does not copy the payload on the loop.
-    pub fn bytes(&self, mime: &str) -> Option<Arc<[u8]>> {
+    pub fn bytes(&self, mime: &str) -> Option<Arc<Vec<u8>>> {
         self.matching(mime).map(|kept| Arc::clone(&kept.bytes))
     }
 
@@ -606,7 +611,7 @@ fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
 /// Writes kept text into a paste's fd on a worker thread, bounded in time and in live writers.
 /// Takes the slot's shared bytes, so the compositor thread never copies the payload. A paste past
 /// the writer cap is refused with a log line; the fd is dropped, so the reader sees EOF.
-pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
+pub fn write_off_loop(bytes: Arc<Vec<u8>>, fd: OwnedFd) {
     let deadline = Instant::now() + PASTE_WRITE_DEADLINE;
     let mut written = 0;
     // Inline fast path: a paste the pipe takes at once never costs a thread. Only the unwritten
@@ -708,6 +713,16 @@ mod tests {
             slot.text("text/plain").is_none(),
             "an oversize selection must not keep an older text"
         );
+    }
+
+    #[test]
+    fn completed_selection_reuses_the_read_buffer() {
+        let mut slot = TextSlot::default();
+        let generation = slot.begin();
+        let bytes = b"kept".to_vec();
+        let ptr = bytes.as_ptr();
+        assert!(slot.complete(generation, "text/plain", Some(bytes)));
+        assert_eq!(slot.bytes("text/plain").unwrap().as_ptr(), ptr);
     }
 
     #[test]
@@ -973,8 +988,8 @@ mod tests {
         );
     }
 
-    fn arc(text: &str) -> Arc<[u8]> {
-        Arc::from(text.as_bytes())
+    fn arc(text: &str) -> Arc<Vec<u8>> {
+        Arc::new(text.as_bytes().to_vec())
     }
 
     fn text_entry(history: &TextHistory) -> Vec<String> {
@@ -1020,8 +1035,8 @@ mod tests {
     fn history_rejects_empty_and_oversize_and_clears() {
         let mut history = TextHistory::default();
         assert!(!history.push(arc("")));
-        assert!(!history.push(Arc::from(vec![b'x'; MAX_TEXT_BYTES + 1])));
-        assert!(history.push(Arc::from(vec![b'x'; MAX_TEXT_BYTES])));
+        assert!(!history.push(Arc::new(vec![b'x'; MAX_TEXT_BYTES + 1])));
+        assert!(history.push(Arc::new(vec![b'x'; MAX_TEXT_BYTES])));
         assert_eq!(history.summaries().len(), 1);
         history.clear();
         assert_eq!(history.summaries().len(), 0);
@@ -1035,7 +1050,7 @@ mod tests {
         for tag in 0..=keep {
             let mut bytes = vec![b'a' + (tag % 26) as u8; per_item];
             bytes[0] = b'0' + (tag % 10) as u8;
-            assert!(history.push(Arc::from(bytes)));
+            assert!(history.push(Arc::new(bytes)));
         }
         assert_eq!(history.summaries().len(), keep);
     }
@@ -1046,7 +1061,10 @@ mod tests {
         history.push(arc("first"));
         history.push(arc("second"));
         let first_id = history.summaries().last().unwrap().id;
-        assert_eq!(history.get(first_id).as_deref(), Some(&b"first"[..]));
+        assert_eq!(
+            history.get(first_id).as_deref().map(Vec::as_slice),
+            Some(&b"first"[..])
+        );
         assert_eq!(history.get(u64::MAX), None);
     }
 
