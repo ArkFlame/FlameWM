@@ -289,7 +289,7 @@ fn answer(request: &Request) -> (u32, Option<String>) {
     }
 }
 
-/// Messages on the portal object: ScreenCast calls first, then Screenshot.
+/// Messages on the portal object: `ScreenCast` calls first, then Screenshot.
 fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> MessageDisposition {
     let screencast_answer = screencast.borrow_mut().answer(message);
     if let Some(screencast_answer) = screencast_answer {
@@ -324,7 +324,7 @@ fn handle_session(
     }
 }
 
-/// Turns one ScreenCast answer into its reply. Refusals are response 2 with no results.
+/// Turns one `ScreenCast` answer into its reply. Refusals are response 2 with no results.
 fn screencast_reply(message: &Message, answer: screencast::Answer) -> MessageDisposition {
     use screencast::Answer;
     match answer {

@@ -54,7 +54,7 @@ pub fn is_call(interface: &str, member: &str) -> bool {
     interface == INTERFACE && MEMBERS.contains(&member)
 }
 
-/// What the portal sends back for one ScreenCast or Session call.
+/// What the portal sends back for one `ScreenCast` or Session call.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     /// Response 0 with `session_handle` (type `s`) in results.
@@ -73,13 +73,13 @@ pub enum Answer {
     },
 }
 
-/// Object path the ScreenCast interface is served on.
+/// Object path the `ScreenCast` interface is served on.
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 /// Bus name of the message bus daemon: the only sender of genuine `NameOwnerChanged` signals.
 pub const BUS_DAEMON: &str = "org.freedesktop.DBus";
 const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 
-/// True when a ScreenCast call arrived on the portal object path.
+/// True when a `ScreenCast` call arrived on the portal object path.
 pub fn on_portal_path(path: Option<&str>) -> bool {
     path == Some(PORTAL_PATH)
 }
@@ -113,7 +113,7 @@ pub fn request_slot_free(held: usize) -> bool {
     held < MAX_REQUESTS_PER_SESSION
 }
 
-/// The ScreenCast surface: one session table, keyed by handle and bound to the caller's bus name,
+/// The `ScreenCast` surface: one session table, keyed by handle and bound to the caller's bus name,
 /// plus the consent source every start asks and the stream owner that holds each started
 /// session's stream.
 pub struct Backend {
@@ -136,7 +136,7 @@ impl Default for Backend {
 }
 
 impl Backend {
-    /// Fail-closed: no consent source and no PipeWire connection, so no stream can open.
+    /// Fail-closed: no consent source and no `PipeWire` connection, so no stream can open.
     pub fn new() -> Self {
         Self {
             table: SessionTable::default(),
@@ -225,8 +225,8 @@ impl Backend {
         stopped
     }
 
-    /// Request entries currently held for `session`. A session holds its CreateSession request
-    /// and at most one SelectSources request; a repeat is refused before it reaches the table.
+    /// Request entries currently held for `session`. A session holds its `CreateSession` request
+    /// and at most one `SelectSources` request; a repeat is refused before it reaches the table.
     fn requests_for(&self, session: &str) -> usize {
         self.requests
             .values()
@@ -261,7 +261,7 @@ impl Backend {
 
     /// Delivers one frame from `source` into the stream of `session` for `owner`. The session is
     /// checked first; a revoked session tears its stream down and nothing is pulled. Then the
-    /// pull is admitted: it needs a connected PipeWire consumer and, when `damaged`, the stream's
+    /// pull is admitted: it needs a connected `PipeWire` consumer and, when `damaged`, the stream's
     /// pacer interval to have passed (`now` is a monotonic offset). A skipped pull is `Ok` and
     /// touches nothing. A delivered frame resets the session's idle clock.
     pub fn pump<S: FrameSource + ?Sized>(
@@ -316,7 +316,7 @@ impl Backend {
         result.map(|_| ())
     }
 
-    /// Answers one call, or `None` when the message is not a ScreenCast, Session.Close or
+    /// Answers one call, or `None` when the message is not a `ScreenCast`, Session.Close or
     /// Request.Close call. A call without a sender is refused: no identity means no session.
     pub fn answer(&mut self, message: &Message) -> Option<Answer> {
         let interface = message.interface()?;
@@ -379,7 +379,7 @@ impl Backend {
         Some(self.dispatch(member, &owner, &items))
     }
 
-    /// Routes one ScreenCast member to its handler. Only the three served members reach a
+    /// Routes one `ScreenCast` member to its handler. Only the three served members reach a
     /// handler; any other member gets the same refusal as a malformed call, with no session or
     /// stream touched.
     fn dispatch(&mut self, member: &str, owner: &str, items: &[MessageItem]) -> Answer {
@@ -604,7 +604,7 @@ pub fn name_owner_lost(items: &[MessageItem]) -> Option<String> {
     }
 }
 
-/// One session's stream owner: the seam the later PipeWire wiring implements. `Start` is still
+/// One session's stream owner: the seam the later `PipeWire` wiring implements. `Start` is still
 /// refused before an owner is created, so production has no implementation yet.
 pub trait StreamOwner {
     /// Opens one stream for a started session and returns its node id.
@@ -668,7 +668,7 @@ pub enum OwnerState {
 }
 
 /// Pure per-session stream-owner state machine. It owns no stream: `apply` returns the action
-/// the caller performs on its [`StreamOwner`], so the lifecycle is testable without PipeWire.
+/// the caller performs on its [`StreamOwner`], so the lifecycle is testable without `PipeWire`.
 /// A close event is honoured from every live state, and a late open is never leaked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnerLifecycle {
@@ -886,7 +886,7 @@ mod owner_tests {
     struct FakeStreams {
         destroyed: Destroyed,
         next: u32,
-        /// Shared switch for whether a PipeWire consumer is attached to every stream.
+        /// Shared switch for whether a `PipeWire` consumer is attached to every stream.
         connected: Rc<Cell<bool>>,
     }
 
@@ -1571,7 +1571,7 @@ mod tests {
 mod owner_lifecycle_tests {
     use super::*;
 
-    /// A stream owner that records every call instead of touching PipeWire.
+    /// A stream owner that records every call instead of touching `PipeWire`.
     #[derive(Default)]
     struct Recording {
         opened: Vec<SelectOpts>,

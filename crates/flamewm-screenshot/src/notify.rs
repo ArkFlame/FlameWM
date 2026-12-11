@@ -19,8 +19,8 @@ const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound on how long the reader sleeps before rechecking `shutdown`. Stop actions arrive
-/// on the bus fd and wake the wait at once; only `Drop` (a recording ended without a stop click)
-/// waits up to this long for the reader to notice.
+/// on the bus fd and wake the wait at once. `Drop` (a recording ended without a stop click) does
+/// not wait: the detached reader notices `shutdown` within this interval and exits on its own.
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Builds an `org.freedesktop.Notifications.Notify` call. `actions` is a flat key/label list.
@@ -125,8 +125,9 @@ pub fn captured(saved: Option<&Path>, copied: bool) {
 }
 
 /// Visible "Stop recording" control: a persistent notification whose Stop action sets `stop`.
-/// A single session-bus client sends Notify/CloseNotification and receives `ActionInvoked`.
+/// A single session-bus client sends `Notify`/`CloseNotification` and receives `ActionInvoked`.
 pub struct StopIndicator {
+    id: u32,
     shutdown: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
@@ -150,13 +151,15 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
     let worker_shutdown = Arc::clone(&shutdown);
     let reader = thread::spawn(move || listen_for_stop(pump, id, stop, worker_shutdown));
     Some(StopIndicator {
+        id,
         shutdown,
         reader: Some(reader),
     })
 }
 
 /// Owns the connection for the whole recording. Stops on a matching action, on shutdown, or
-/// on I/O failure, then removes the notification as best effort.
+/// on I/O failure. A stop click removes the notification here; on shutdown `Drop` already sent
+/// the close, so the reader stays quiet and never fires `stop` after the recording ended.
 fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Relaxed) {
         if pump.wait_ready(SHUTDOWN_CHECK_INTERVAL).is_err() {
@@ -166,7 +169,11 @@ fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<
         if pump
             .on_ready(|message| {
                 if is_stop_action(message, id) {
-                    stop.store(true, Ordering::Relaxed);
+                    // A click that lands after `Drop` set `shutdown` is stale: the recording
+                    // it would stop has already finished.
+                    if !shutdown.load(Ordering::Relaxed) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
                     invoked = true;
                     MessageDisposition::Handled
                 } else {
@@ -181,17 +188,36 @@ fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<
             break;
         }
     }
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
     if let Ok(close) = close_call(id) {
         let _ = pump.call(close, REPLY_TIMEOUT);
     }
 }
 
+/// Fire-and-forget `CloseNotification` on a fresh connection, flushed like `captured`: the
+/// recording thread never waits for the notification service.
+fn close_detached(id: u32) {
+    let Ok(pump) = BusPump::connect(BusKind::Session) else {
+        return;
+    };
+    let Ok(call) = close_call(id) else {
+        return;
+    };
+    if pump.send(call).is_ok() {
+        let _ = pump.wait_ready(Duration::ZERO);
+    }
+}
+
 impl Drop for StopIndicator {
     fn drop(&mut self) {
+        // Set first so the reader ignores any stop action that races the close below.
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        close_detached(self.id);
+        // Detached, not joined. The reader exits within SHUTDOWN_CHECK_INTERVAL and nothing
+        // waits for it, so process exit cannot hang on it.
+        drop(self.reader.take());
     }
 }
 
