@@ -138,6 +138,45 @@ fn effective_refresh_mhz(mode_refresh_mhz: u32) -> u32 {
     }
 }
 
+/// Frames VRR stays on after the last eligible frame before it is dropped (V16-063 item 1).
+pub(super) const VRR_EXIT_FRAMES: u32 = 8;
+/// Environment override for the exit hold. Unset, empty or unparsable keeps the default.
+pub(super) const VRR_EXIT_FRAMES_ENV: &str = "FLAMEWM_VRR_EXIT_FRAMES";
+/// Largest accepted exit hold; larger values clamp to it.
+pub(super) const VRR_EXIT_FRAMES_MAX: u32 = 64;
+
+/// Parses the exit hold. Unset or non-numeric values give [`VRR_EXIT_FRAMES`]; numeric values clamp
+/// into `0..=64`, where 0 restores the old behaviour of dropping VRR on the first ineligible frame.
+pub(super) fn parse_vrr_exit_frames(value: Option<&str>) -> u32 {
+    match value.and_then(|raw| raw.trim().parse::<i128>().ok()) {
+        Some(frames) => frames.clamp(0, i128::from(VRR_EXIT_FRAMES_MAX)) as u32,
+        None => VRR_EXIT_FRAMES,
+    }
+}
+
+/// The effective exit hold, read from [`VRR_EXIT_FRAMES_ENV`] once per process.
+pub(super) fn vrr_exit_frames() -> u32 {
+    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        parse_vrr_exit_frames(std::env::var(VRR_EXIT_FRAMES_ENV).ok().as_deref())
+    })
+}
+
+/// Holds VRR across short ineligible stretches. An eligible frame arms `hold` with `hold_frames`;
+/// each ineligible frame keeps VRR on while `hold` is non-zero and counts it down. Returns whether
+/// VRR is wanted on this frame. With `hold_frames == 0` the result is always `eligible`.
+pub(super) fn vrr_with_exit_hold(eligible: bool, hold: &mut u32, hold_frames: u32) -> bool {
+    if eligible {
+        *hold = hold_frames;
+        true
+    } else if *hold > 0 {
+        *hold -= 1;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +188,54 @@ mod tests {
             mode_refresh_mhz: 144_000,
             edid_hz: edid,
         }
+    }
+
+    #[test]
+    fn exit_hold_keeps_vrr_for_n_frames_after_last_eligible() {
+        let mut hold = 0;
+        assert!(vrr_with_exit_hold(true, &mut hold, 3));
+        assert!(vrr_with_exit_hold(false, &mut hold, 3));
+        assert!(vrr_with_exit_hold(false, &mut hold, 3));
+        assert!(vrr_with_exit_hold(false, &mut hold, 3));
+        assert!(!vrr_with_exit_hold(false, &mut hold, 3));
+        assert!(!vrr_with_exit_hold(false, &mut hold, 3));
+    }
+
+    #[test]
+    fn exit_hold_rearms_on_every_eligible_frame() {
+        let mut hold = 0;
+        assert!(vrr_with_exit_hold(true, &mut hold, 2));
+        assert!(vrr_with_exit_hold(false, &mut hold, 2));
+        assert!(vrr_with_exit_hold(true, &mut hold, 2));
+        assert_eq!(hold, 2);
+        assert!(vrr_with_exit_hold(false, &mut hold, 2));
+        assert!(vrr_with_exit_hold(false, &mut hold, 2));
+        assert!(!vrr_with_exit_hold(false, &mut hold, 2));
+    }
+
+    #[test]
+    fn zero_exit_hold_drops_on_first_ineligible_frame() {
+        let mut hold = 0;
+        assert!(vrr_with_exit_hold(true, &mut hold, 0));
+        assert!(!vrr_with_exit_hold(false, &mut hold, 0));
+    }
+
+    #[test]
+    fn never_eligible_stays_off() {
+        let mut hold = 0;
+        assert!(!vrr_with_exit_hold(false, &mut hold, 8));
+        assert_eq!(hold, 0);
+    }
+
+    #[test]
+    fn exit_frames_parse_clamps_and_defaults() {
+        assert_eq!(parse_vrr_exit_frames(None), VRR_EXIT_FRAMES);
+        assert_eq!(parse_vrr_exit_frames(Some("")), VRR_EXIT_FRAMES);
+        assert_eq!(parse_vrr_exit_frames(Some("junk")), VRR_EXIT_FRAMES);
+        assert_eq!(parse_vrr_exit_frames(Some("0")), 0);
+        assert_eq!(parse_vrr_exit_frames(Some(" 12 ")), 12);
+        assert_eq!(parse_vrr_exit_frames(Some("-5")), 0);
+        assert_eq!(parse_vrr_exit_frames(Some("999")), VRR_EXIT_FRAMES_MAX);
     }
 
     #[test]

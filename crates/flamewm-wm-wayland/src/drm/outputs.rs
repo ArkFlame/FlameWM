@@ -31,6 +31,45 @@ pub(super) fn find_property<T: ResourceHandle>(
     property_and_value(device, handle, wanted).map(|(prop, _)| prop)
 }
 
+/// Power property handles of one output, looked up once when it is scanned (V16-063 item 9). A `None`
+/// makes that write fall back to the per-write lookup, so an empty cache is never a missing property.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PowerProps {
+    /// Connector `DPMS`.
+    dpms: Option<property::Handle>,
+    /// CRTC `ACTIVE`.
+    active: Option<property::Handle>,
+    /// CRTC `MODE_ID`; only its current value is read per write.
+    mode_id: Option<property::Handle>,
+}
+
+/// Looks up the power handles of a freshly scanned output.
+pub(super) fn scan_power_props(
+    device: &DrmDevice,
+    conn: connector::Handle,
+    crtc: crtc::Handle,
+) -> PowerProps {
+    PowerProps {
+        dpms: find_property(device, conn, "DPMS"),
+        active: find_property(device, crtc, "ACTIVE"),
+        mode_id: find_property(device, crtc, "MODE_ID"),
+    }
+}
+
+/// Current raw value of the property `prop` on `handle`, read from one property listing.
+fn property_value<T: ResourceHandle>(
+    device: &DrmDevice,
+    handle: T,
+    prop: property::Handle,
+) -> Option<u64> {
+    let props = device.get_properties(handle).ok()?;
+    let (handles, values) = props.as_props_and_values();
+    handles
+        .iter()
+        .zip(values.iter())
+        .find_map(|(id, value)| (*id == prop).then_some(*value))
+}
+
 /// Handle and current raw value of the property `wanted` on `handle`.
 fn property_and_value<T: ResourceHandle>(
     device: &DrmDevice,
@@ -65,7 +104,8 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
     let mut req = atomic::AtomicModeReq::new();
     let flags = match write.property {
         PowerProperty::ConnectorDpms => {
-            let Some(prop) = find_property(device, out.connector, "DPMS") else {
+            let cached = out.power_props.dpms;
+            let Some(prop) = cached.or_else(|| find_property(device, out.connector, "DPMS")) else {
                 return false;
             };
             req.add_property(
@@ -76,10 +116,15 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
             AtomicCommitFlags::empty()
         }
         PowerProperty::CrtcActive => {
-            let Some((active, _)) = property_and_value(device, out.crtc, "ACTIVE") else {
+            let cached = out.power_props.active;
+            let Some(active) = cached.or_else(|| find_property(device, out.crtc, "ACTIVE")) else {
                 return false;
             };
-            let Some((mode_id, mode_blob)) = property_and_value(device, out.crtc, "MODE_ID") else {
+            let mode = match out.power_props.mode_id {
+                Some(prop) => property_value(device, out.crtc, prop).map(|value| (prop, value)),
+                None => property_and_value(device, out.crtc, "MODE_ID"),
+            };
+            let Some((mode_id, mode_blob)) = mode else {
                 return false;
             };
             req.add_property(out.crtc, active, property::Value::Boolean(write.value != 0));
@@ -166,11 +211,36 @@ pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
             break;
         }
         for apply in batch {
-            let ok = drm
+            // DPMS 0 is On; ACTIVE 1 is On.
+            let wake = match apply.write.property {
+                PowerProperty::ConnectorDpms => apply.write.value == 0,
+                PowerProperty::CrtcActive => apply.write.value != 0,
+            };
+            let ok = match drm
                 .surfaces
-                .iter()
+                .iter_mut()
                 .find(|out| out.output.name() == apply.output)
-                .is_some_and(|out| power_commit(&drm.device, out, apply.write));
+            {
+                Some(out) => {
+                    let ok = power_commit(&drm.device, out, apply.write);
+                    // The wake wrote the CRTC behind the GBM compositor, so its view is stale (V16-063
+                    // item 8). Re-read it only with no flip in flight: the re-read would race the kernel's
+                    // pending commit. `reset_state` touches only the surface state and sets `reset_pending`,
+                    // so a frame queued on the compositor is kept and the next paint re-commits it.
+                    if ok
+                        && wake
+                        && out.flips.is_empty()
+                        && let Err(error) = out.compositor.reset_state()
+                    {
+                        eprintln!(
+                            "flamewm-wayland: power wake reset failed on {}: {error}",
+                            out.output.name()
+                        );
+                    }
+                    ok
+                }
+                None => false,
+            };
             if let Ok(next) = state
                 .output_power
                 .finish_apply(&apply.output, apply.mode, ok)
@@ -824,6 +894,8 @@ pub(super) fn build_output(
         vrr_support: None,
         vrr_enabled: false,
         vrr_candidate: false,
+        vrr_exit_left: 0,
+        power_props: scan_power_props(&d.device, conn, crtc),
         cursor_change: CursorChange::None,
         refresh_token: None,
         last_present: None,

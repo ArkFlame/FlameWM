@@ -21,6 +21,22 @@ pub(super) fn kept_fd_resume(
                 out.output.name()
             );
         }
+        // reset_state re-reads the CRTC into the surface's current state but leaves the pending VRR flag
+        // as it was, so `compositor.vrr_enabled()` can report a value the hardware does not hold (V16-063
+        // item 7). Force VRR off; the next paint re-requests it through the normal decision.
+        match out.compositor.use_vrr(false) {
+            Ok(()) => {
+                out.vrr_enabled = false;
+                out.vrr_candidate = false;
+            }
+            Err(error) => {
+                out.vrr_enabled = out.compositor.vrr_enabled();
+                eprintln!(
+                    "flamewm-wayland: vrr reset failed on {}: {error}",
+                    out.output.name()
+                );
+            }
+        }
     }
     d.paused = false;
     // quiesce() clears `retry_scheduled` without removing the timer: a pre-pause retry would fire

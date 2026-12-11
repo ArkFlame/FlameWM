@@ -363,14 +363,20 @@ pub(super) fn init_backend(
             Timer::from_duration(hotplug::HOTPLUG_SETTLE),
             move |_, (), state| {
                 let lost = settle_burst.borrow_mut().take_lost();
-                settle_burst.borrow_mut().fire();
                 if lost {
+                    settle_burst.borrow_mut().fire();
                     on_primary_lost(state, &settle_drm);
                     return TimeoutAction::Drop;
                 }
-                if let Ok(mut d) = settle_drm.try_borrow_mut()
-                    && let Err(error) = scan_connectors(&mut d, state)
-                {
+                // The Drm is busy (a paint or event holds it): the rescan this burst owes must not be
+                // dropped. The burst stays armed, so new events do not add a second timer, and the
+                // settle window runs again (V16-063 item 10).
+                let scanned = match settle_drm.try_borrow_mut() {
+                    Ok(mut d) => scan_connectors(&mut d, state),
+                    Err(_) => return TimeoutAction::ToDuration(hotplug::HOTPLUG_SETTLE),
+                };
+                settle_burst.borrow_mut().fire();
+                if let Err(error) = scanned {
                     eprintln!("flamewm-wayland: connector rescan failed: {error}");
                 }
                 // An unplugged or resized output changes the usable area: pull windows that

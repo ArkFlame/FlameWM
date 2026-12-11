@@ -1272,6 +1272,10 @@ struct OutputSurface {
     vrr_enabled: bool,
     /// Transition flag: `vrr_eligible` counts changes into the fast path, not repeated frames.
     vrr_candidate: bool,
+    /// Frames VRR is still held on after the last eligible frame (V16-063 item 1).
+    vrr_exit_left: u32,
+    /// Power property handles looked up once at scan time (V16-063 item 9); empty falls back to a scan.
+    power_props: outputs::PowerProps,
     /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
     /// path or VRR for the frames it covers.
     scanout_hold: ScanoutHysteresis,
@@ -3010,7 +3014,12 @@ impl Drm {
             if out.vrr_support.is_none() {
                 out.vrr_support = out.compositor.vrr_supported(out.connector).ok();
             }
-            let want_vrr = vrr_decision(out.vrr_support, scanout);
+            // Held for `vrr::vrr_exit_frames()` frames after the last eligible one (V16-063 item 1).
+            let want_vrr = vrr::vrr_with_exit_hold(
+                vrr_decision(out.vrr_support, scanout),
+                &mut out.vrr_exit_left,
+                vrr::vrr_exit_frames(),
+            );
             // Count the transition into the fast path, not every frame spent in it.
             if want_vrr && !out.vrr_candidate {
                 note_stats(|stats| stats.vrr_eligible += 1);
