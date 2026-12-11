@@ -231,14 +231,22 @@ fn front_to_back_feed_with<T>(
 /// windows cover nothing.
 fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
     let output_rect = state.output_rect_on(&output.name());
-    state.model.visible_top_first_iter().find(|id| {
-        state
-            .model
-            .get(*id)
-            .is_some_and(|window| {
-                window.mode == Mode::Fullscreen && rect_covers_output(window.rect, output_rect)
-            })
-    })
+    // One pass over the stack, topmost first, with the same visibility filter as
+    // `visible_top_first_iter` (not minimised, current workspace). Reading the window it already
+    // holds avoids the per-id `get` scan, which made this O(windows^2) on every pointer motion.
+    let current = state.model.current_workspace();
+    state
+        .model
+        .managed()
+        .iter()
+        .rev()
+        .find(|window| {
+            !window.minimized
+                && window.workspace == current
+                && window.mode == Mode::Fullscreen
+                && rect_covers_output(window.rect, output_rect)
+        })
+        .map(|window| window.id)
 }
 
 /// Whether a fullscreen window's `window` rect lies over the whole of `output`. Containment rather

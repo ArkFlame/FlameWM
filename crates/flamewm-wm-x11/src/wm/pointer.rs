@@ -373,7 +373,7 @@ impl<C: Connection> Wm<'_, C> {
                 let fallback = self
                     .clients
                     .get(&client_id)
-                    .map_or(self.work_area(), |s| s.outer);
+                    .map_or_else(|| self.work_area(), |s| s.outer);
                 let (output, work) = self.snap_zones_at(event.root_x, event.root_y, fallback);
                 let target = crate::live_settings::snap_target_in_output(
                     flamewm_api::Point::new(i32::from(event.root_x), i32::from(event.root_y)),

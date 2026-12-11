@@ -22,7 +22,7 @@ impl Finder {
             hits_matches: Vec::new(),
             hits_revision: 0,
             // No real index predates the epoch, so the first rerank always ranks.
-            hits_day: -1,
+            hits_now: -1,
             selected: 0,
             first: 0,
             navigating: false,
@@ -73,20 +73,21 @@ impl Finder {
     pub(super) fn rerank(&mut self) {
         self.parsed = Query::parse(&self.query, &self.home);
         let now = now_secs();
-        let day = now / 86_400;
         let files = palette::mode(&self.query) == Mode::Files;
-        // Reuse the previous ranking when the query, the index and the day are unchanged. The
-        // worker delivers application, session and watcher messages in bursts, and each one used
-        // to rescore every entry again for the same text.
+        // Reuse the previous ranking when the query, the index and the second are unchanged. The
+        // recency tiers (`search::recency_bonus`) switch at arbitrary second offsets, not at day
+        // boundaries, so a day-granular key would keep a stale tier. The worker delivers
+        // application, session and watcher messages in bursts, and each one used to rescore every
+        // entry again for the same text.
         let fresh = if files {
             let view = self.view();
-            let same_index = view.revision == self.hits_revision && day == self.hits_day;
+            let same_index = view.revision == self.hits_revision && now == self.hits_now;
             let reused = same_index && self.hits_query == self.query;
             if reused {
                 None
             } else {
                 // Typing only appends terms, so the previous matches are the candidate pool. Any
-                // other change (new index, new day, filters edited) scans the whole index.
+                // other change (new index, new second, filters edited) scans the whole index.
                 let pool = (same_index && search::narrows(&self.hits_parsed, &self.parsed))
                     .then_some(self.hits_matches.as_slice());
                 Some((
@@ -105,14 +106,14 @@ impl Finder {
             self.hits_matches = ranked.matches;
             self.hits_parsed.clone_from(&self.parsed);
             self.hits_revision = revision;
-            self.hits_day = day;
+            self.hits_now = now;
             self.hits_query.clone_from(&self.query);
         }
         let quick = files && !self.query.trim().is_empty();
         let inputs = QuickInputs {
             apps_revision: self.apps_revision,
             frecency_revision: self.frecency_revision,
-            day,
+            now,
             logout: self.logout,
             frecency_ready: self.frecency_ready,
         };
@@ -506,12 +507,13 @@ impl Finder {
 /// Inputs, besides the query text, of the calculator, application and action rows. Each setter
 /// that changes one of them bumps or sets it: `accept_apps` (`apps_revision`), `accept_frecency`
 /// and `launch_app` (`frecency_revision`), `accept_frecency` (`frecency_ready`), `accept_session`
-/// (`logout`), and `rerank` supplies `day`. `set_query` changes the query text itself.
+/// (`logout`), and `rerank` supplies `now` (unix seconds, because the frecency bonus tiers switch
+/// at arbitrary second offsets). `set_query` changes the query text itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QuickInputs {
     pub(super) apps_revision: u64,
     pub(super) frecency_revision: u64,
-    pub(super) day: i64,
+    pub(super) now: i64,
     pub(super) logout: bool,
     pub(super) frecency_ready: bool,
 }
@@ -538,7 +540,7 @@ mod tests {
         QuickInputs {
             apps_revision: 1,
             frecency_revision: 2,
-            day: 20_000,
+            now: 20_000 * 86_400,
             logout: false,
             frecency_ready: true,
         }
@@ -567,7 +569,10 @@ mod tests {
         let changed = [
             QuickInputs { apps_revision: 2, ..base },
             QuickInputs { frecency_revision: 3, ..base },
-            QuickInputs { day: 20_001, ..base },
+            // The next second of the same day: the day-granular key used to hit here.
+            QuickInputs { now: base.now + 1, ..base },
+            // A later time of day, crossing a 24 h tier boundary.
+            QuickInputs { now: base.now + 86_400, ..base },
             QuickInputs { logout: true, ..base },
             QuickInputs { frecency_ready: false, ..base },
         ];

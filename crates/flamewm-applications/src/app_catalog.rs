@@ -333,9 +333,9 @@ impl CatalogRefresh {
         force: bool,
     ) -> FlameResult<Arc<ApplicationCatalog>> {
         let checked = Instant::now();
-        // Directory and desktop-file stamps are trusted inside `file_window`, so a new or edited
-        // launcher is seen at most `file_window` after it lands. `force` and a zero window
-        // (watch-driven refresh paths) always stat every stamp.
+        // Directory and desktop-file stamps are trusted for `file_window` after the last
+        // validation: the first call at least `file_window` after the last validation sees a
+        // change. `force` and a zero window (watch-driven refresh paths) always stat every stamp.
         let stamps_fresh = within_revalidate_window(self.validated, checked, file_window);
         if force
             || !self.inputs.as_ref().is_some_and(|inputs| {
@@ -433,6 +433,17 @@ fn expire_file_windows() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .validated = None;
+}
+
+/// Pins the last validation one hour in the future, so every later call stays inside the window
+/// whatever the wall clock does (`duration_since` saturates to zero). Lift it with
+/// `expire_file_windows`.
+#[cfg(test)]
+fn hold_file_windows() {
+    discovery_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .validated = Some(Instant::now() + Duration::from_secs(3600));
 }
 
 #[must_use]
@@ -728,7 +739,8 @@ pub fn refresh_installed_applications_if_changed() -> FlameResult<CatalogDelta> 
     shared_application_catalog().refresh_if_dirs_changed(cached_application_dirs())
 }
 
-/// Resolves `app` in `shared`; on a miss, runs the mtime-gated refresh over `dirs` and retries once.
+/// Resolves `app` in `shared`; on a miss, runs the mtime-gated refresh over `dirs` and retries
+/// once.
 /// A refresh that finds nothing new costs stat calls only, so a genuinely absent id still fails.
 pub fn resolve_with_refresh<T>(
     shared: &SharedApplicationCatalog,
@@ -927,6 +939,7 @@ mod discovery_cache_tests {
         let dirs = vec![root.clone()];
         let first = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 1);
+        hold_file_windows();
 
         // In-place edit of an existing launcher, same length, mtime bumped: the hit path
         // inside the window does not re-stat files, so the old snapshot is served.
@@ -946,12 +959,14 @@ mod discovery_cache_tests {
         let after_window = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "lapsed window re-stats files and re-parses");
         assert_eq!(names(&after_window), ["Other"]);
+        hold_file_windows();
         let settled = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert!(std::sync::Arc::ptr_eq(&after_window, &settled));
         assert_eq!(reads(), 2);
 
         // A new launcher changes the directory mtime. Directory stamps share the revalidation
-        // window, so the addition is deferred until the window lapses (at most one window late).
+        // window, so the addition is deferred while the window holds and is seen by the first
+        // call at least `file_window` after the last validation.
         std::fs::write(
             root.join("second.desktop"),
             "[Desktop Entry]\nType=Application\nName=Added\nExec=added\n",

@@ -171,7 +171,7 @@ struct Finder {
     /// Index revision and day the current `hits` were computed for, and the query text, so an
     /// unchanged request reuses the ranking instead of scanning the index again.
     hits_revision: u64,
-    hits_day: i64,
+    hits_now: i64,
     hits_query: String,
     /// Parsed form of `hits_query` and every index position it matched, so a query that only adds
     /// terms rescans those matches instead of the whole index (see `search::narrows`).

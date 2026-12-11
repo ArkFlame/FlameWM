@@ -231,7 +231,7 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
 }
 
 /// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
-/// (see [`narrows`]) and must come from the same index revision and the same `now` day, or the
+/// (see [`narrows`]) and must come from the same index revision and the same `now` second, or the
 /// result is wrong. `None` scans the whole index.
 #[must_use]
 pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
