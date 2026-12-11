@@ -347,7 +347,7 @@ fn shell_bootstrap_reconciles_display_and_panels_before_reply() {
     let output = &mut host.engine_mut().display.outputs[0];
     output.geometry = Rect::new(-1350, 0, 1350, 641);
     let response = Dispatcher::new()
-        .dispatch(&mut host, ControlRequest::GetShellBootstrap)
+        .dispatch(&mut host, ControlRequest::GetShellBootstrap, None)
         .expect("bootstrap succeeds");
     let ControlResponse::ShellBootstrap(snapshot) = response else {
         panic!("expected shell bootstrap")
@@ -377,11 +377,12 @@ fn control_workspace_insert_uses_revisioned_platform_transaction() {
                 index: 0,
                 expected_revision: 1,
             },
+            None,
         )
         .expect("transaction succeeds");
     assert_eq!(response, ControlResponse::Unit);
     let snapshot = match dispatcher
-        .dispatch(&mut host, ControlRequest::GetWorkspaces)
+        .dispatch(&mut host, ControlRequest::GetWorkspaces, None)
         .expect("snapshot")
     {
         ControlResponse::Workspaces(snapshot) => snapshot,
@@ -399,7 +400,7 @@ fn control_close_window_dispatches_canonical_service_and_rejects_stale_reference
 
     assert_eq!(
         dispatcher
-            .dispatch(&mut host, ControlRequest::CloseWindow(window))
+            .dispatch(&mut host, ControlRequest::CloseWindow(window), None)
             .expect("close succeeds"),
         ControlResponse::Unit
     );
@@ -409,6 +410,7 @@ fn control_close_window_dispatches_canonical_service_and_rejects_stale_reference
         .dispatch(
             &mut host,
             ControlRequest::CloseWindow(WindowRef::new(42, 2)),
+            None,
         )
         .expect_err("stale window generation");
     assert_eq!(error.code, flamewm_api::ErrorCode::StaleRevision);
@@ -439,7 +441,7 @@ fn settings_control_transaction_persists_only_after_native_shortcut_commit() {
         reset_section: None,
     };
     let response = dispatcher
-        .dispatch(&mut host, ControlRequest::ApplySettings(transaction))
+        .dispatch(&mut host, ControlRequest::ApplySettings(transaction), None)
         .expect("settings apply");
     let snapshot = match response {
         ControlResponse::Settings(snapshot) => snapshot,
@@ -495,7 +497,7 @@ fn control_system_returns_host_snapshot_without_engine_round_trip() {
     let expected = host.system_snapshot();
     let dispatcher = Dispatcher::new();
     let response = dispatcher
-        .dispatch(&mut host, ControlRequest::GetSystem)
+        .dispatch(&mut host, ControlRequest::GetSystem, None)
         .expect("system snapshot");
     assert_eq!(response, ControlResponse::System(expected));
 }
@@ -512,6 +514,7 @@ fn system_action_reports_explicit_stale_and_unsupported_errors() {
                 action: flamewm_api::system::SystemAction::SetWifiEnabled(true),
                 expected_revision: 1,
             },
+            None,
         )
         .expect_err("stale revision");
     assert_eq!(stale.code, flamewm_api::ErrorCode::StaleRevision);
@@ -523,6 +526,7 @@ fn system_action_reports_explicit_stale_and_unsupported_errors() {
                 action: flamewm_api::system::SystemAction::Scan,
                 expected_revision: 1,
             },
+            None,
         )
         .expect_err("no provider installed");
     assert_eq!(scan_stale.code, flamewm_api::ErrorCode::Unsupported);
@@ -533,6 +537,7 @@ fn system_action_reports_explicit_stale_and_unsupported_errors() {
                 action: flamewm_api::system::SystemAction::Scan,
                 expected_revision: 0,
             },
+            None,
         )
         .expect_err("no provider installed");
     assert_eq!(unsupported.code, flamewm_api::ErrorCode::Unsupported);
@@ -546,7 +551,7 @@ fn weather_feed_publish_caches_latest_payload_and_reports_only_changes() {
     host.start().expect("host starts");
     let dispatcher = Dispatcher::new();
     let get = |dispatcher: &Dispatcher, host: &mut PlatformHost<FakeDesktop>| match dispatcher
-        .dispatch(host, ControlRequest::GetWeatherFeed)
+        .dispatch(host, ControlRequest::GetWeatherFeed, None)
         .expect("get")
     {
         ControlResponse::WeatherFeed(snapshot) => snapshot,
@@ -560,6 +565,7 @@ fn weather_feed_publish_caches_latest_payload_and_reports_only_changes() {
                 ControlRequest::PublishWeatherFeed {
                     payload: payload.to_owned(),
                 },
+                None,
             )
             .expect("publish")
     };
@@ -583,7 +589,8 @@ fn weather_feed_publish_caches_latest_payload_and_reports_only_changes() {
         dispatcher
             .dispatch(
                 &mut host,
-                ControlRequest::PublishWeatherFeed { payload: oversized }
+                ControlRequest::PublishWeatherFeed { payload: oversized },
+                None,
             )
             .is_err()
     );

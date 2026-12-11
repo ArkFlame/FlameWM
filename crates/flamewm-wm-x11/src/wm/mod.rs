@@ -648,6 +648,7 @@ mod raw_keys;
 mod rects;
 mod release;
 mod resize_raster;
+mod resource_facts;
 mod shake_locate;
 mod show_desktop;
 mod stack_layer;

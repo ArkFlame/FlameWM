@@ -16,6 +16,7 @@ mod idle;
 mod live_settings;
 mod outline_tune;
 pub mod output_scale;
+mod resource_emit;
 pub mod resource_snapshot;
 mod runtime;
 mod size_hints;

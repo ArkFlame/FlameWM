@@ -1,0 +1,199 @@
+//! Feeds the resource scheduler mailbox from authoritative compositor state after each dispatch.
+//!
+//! Facts without an authoritative source are passed as `Unknown` or `None`, never as a negative
+//! fact. Membership is not established, so every window sits in one untouchable app without a unit.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use flamewm_api::resource_mailbox::Mailbox;
+use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
+use flamewm_platform::settings::{ProductSettings, ResourceSchedulerPrefs, load_settings};
+use flamewm_wm_wayland::resource_snapshot::{
+    AppView, OutputView, ResourceSnapshotBuilder, SessionView, WindowView,
+};
+
+use crate::model::{FullscreenPhase, Mode, Rect as ModelRect};
+use crate::state::State;
+
+/// The mailbox queues eight urgent releases; the ninth post collapses the queue into release-all.
+const RELEASE_ALL_POSTS: usize = 9;
+
+/// Owns the snapshot builder and the mailbox sender for one compositor session.
+pub(crate) struct ResourceEmitter {
+    builder: ResourceSnapshotBuilder,
+    mailbox: Mailbox<WindowResourceSnapshot, ()>,
+    session: String,
+}
+
+impl ResourceEmitter {
+    /// Returns `None` when adaptive priority is off, so no snapshot is ever built or posted.
+    pub(crate) fn start(prefs: &ResourceSchedulerPrefs) -> Option<Self> {
+        prefs.adaptive_priority.then(|| Self {
+            builder: ResourceSnapshotBuilder::new(),
+            mailbox: Mailbox::new(),
+            session: session_epoch(),
+        })
+    }
+
+    /// Builds the snapshot of the current state and posts it as the latest value. A build failure
+    /// posts release-all, so no lease can stay on facts that cannot be expressed.
+    pub(crate) fn emit(&mut self, state: &State) {
+        let primary = state.output.name();
+        let outputs = output_views(state, &primary);
+        let windows = window_views(state, outputs.as_deref());
+        let app = AppView {
+            unit: None,
+            safety: MemberSafety::Untouchable,
+            excluded: true,
+            fullscreen_opt_out: true,
+            windows: &windows,
+        };
+        let session = SessionView {
+            id: &self.session,
+            enabled: true,
+            seat_active: Fact::Unknown,
+            locked: if state.session_locked {
+                Fact::Yes
+            } else {
+                Fact::No
+            },
+        };
+        match self
+            .builder
+            .build(session, outputs.as_deref(), std::slice::from_ref(&app))
+        {
+            Ok(snapshot) => {
+                let _ = self.builder.emit(snapshot, &self.mailbox);
+            }
+            Err(_) => self.release_all(),
+        }
+    }
+
+    /// Posts release-all, then closes the mailbox. Consumes the emitter so nothing posts afterwards.
+    pub(crate) fn shutdown(self) {
+        self.release_all();
+        self.mailbox.close();
+    }
+
+    fn release_all(&self) {
+        for _ in 0..RELEASE_ALL_POSTS {
+            self.mailbox.post_urgent(());
+        }
+    }
+}
+
+/// Preferences from the settings file, or defaults when none exists. The loader moves a corrupt
+/// file aside and reports it once.
+pub(crate) fn startup_prefs() -> ResourceSchedulerPrefs {
+    let path = crate::control::settings_path();
+    let settings = if path.is_file() {
+        let epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        load_settings(&path, epoch_secs).settings
+    } else {
+        ProductSettings::default()
+    };
+    settings.resource_scheduler_prefs()
+}
+
+/// A per-process session epoch: the pid plus the start instant, so a restart never reuses it.
+fn session_epoch() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("wayland-{}-{nanos}", std::process::id())
+}
+
+/// Output inventory, or `None` when it cannot be proven complete. An empty layout list means the
+/// primary output alone. Power is unknown: the applied state has no proven provenance here.
+fn output_views<'a>(state: &'a State, primary: &'a str) -> Option<Vec<OutputView<'a>>> {
+    if state.layout_outputs.is_empty() {
+        let size = state.output_size;
+        let bounds = area(ModelRect {
+            x: 0,
+            y: 0,
+            w: size.w,
+            h: size.h,
+        });
+        return Some(vec![OutputView {
+            name: primary,
+            powered: Fact::Unknown,
+            bounds,
+        }]);
+    }
+    if state.layout_outputs.len() != state.pointer_layout.len() {
+        return None;
+    }
+    Some(
+        state
+            .layout_outputs
+            .iter()
+            .zip(&state.pointer_layout)
+            .map(|(name, rect)| OutputView {
+                name: name.as_str(),
+                powered: Fact::Unknown,
+                bounds: area(*rect),
+            })
+            .collect(),
+    )
+}
+
+/// Window facts. Mapping and occlusion are unproven, so they stay unknown. The output index is set
+/// only when the inventory has exactly one output, which is then the only possible holder.
+fn window_views(state: &State, outputs: Option<&[OutputView<'_>]>) -> Vec<WindowView> {
+    let single_output: Option<usize> = outputs.is_some_and(|list| list.len() == 1).then_some(0);
+    let current = state.model.current_workspace();
+    let focused = state.focused.as_ref();
+    state
+        .model
+        .managed()
+        .iter()
+        .map(|window| WindowView {
+            mapped: Fact::Unknown,
+            workspace_visible: if window.workspace == current && !window.minimized {
+                Fact::Yes
+            } else {
+                Fact::No
+            },
+            occluded: Fact::Unknown,
+            focused: focus_fact(state, focused.is_some_and(|id| *id == window.id)),
+            fullscreen: fullscreen_kind(window.mode, window.fullscreen_phase),
+            bounds: area(window.rect),
+            output: single_output,
+        })
+        .collect()
+}
+
+/// Keyboard focus, unknown while the session lock owns the input.
+fn focus_fact(state: &State, is_focused: bool) -> Fact {
+    if state.session_locked {
+        Fact::Unknown
+    } else if is_focused {
+        Fact::Yes
+    } else {
+        Fact::No
+    }
+}
+
+/// Fullscreen only once the geometry is live; any pending or inconsistent lifecycle is unknown.
+fn fullscreen_kind(mode: Mode, phase: FullscreenPhase) -> WindowKind {
+    match (mode, phase) {
+        (Mode::Fullscreen, FullscreenPhase::Effective) => WindowKind::Fullscreen,
+        (Mode::Fullscreen, _) => WindowKind::Unknown,
+        (_, FullscreenPhase::Windowed) => WindowKind::Other,
+        _ => WindowKind::Unknown,
+    }
+}
+
+/// A positive logical rectangle, or `None` when a dimension is not positive or does not fit.
+fn area(rect: ModelRect) -> Option<Rect> {
+    let width = u32::try_from(rect.w).ok().filter(|value| *value > 0)?;
+    let height = u32::try_from(rect.h).ok().filter(|value| *value > 0)?;
+    Some(Rect {
+        x: rect.x,
+        y: rect.y,
+        width,
+        height,
+    })
+}

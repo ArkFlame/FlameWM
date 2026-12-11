@@ -95,7 +95,92 @@ const KDE_SESSION_IDENTITY: [&str; 3] =
 /// (exec resets caught signals to `SIG_DFL`); auto-reaping cannot hide exits from `try_wait` here.
 const SUPERVISOR_SAFETY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Exit codes for mode dispatch. Any code other than `None` from the dispatcher means no session started.
+const EXIT_OK: i32 = 0;
+const EXIT_UNRESOLVED: i32 = 1;
+const EXIT_USAGE: i32 = 64; // EX_USAGE: unknown or malformed argv
+const EXIT_CONFIG: i32 = 78; // EX_CONFIG: no XDG_RUNTIME_DIR, journal open or boot id failure
+const EXIT_TEMPFAIL: i32 = 75; // EX_TEMPFAIL: journal lock busy, retry later
+const EXIT_NO_WORKER: i32 = 69; // EX_UNAVAILABLE: worker role not implemented
+
+/// Returns `Some(code)` for every non-session invocation. `None` means the normal
+/// session path, reachable only with no arguments or exactly `--check`.
+fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
+    let text: Vec<&str> = match args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>() {
+        Some(v) => v,
+        None => return Some(EXIT_USAGE),
+    };
+    match text.as_slice() {
+        [] | ["--check"] => None,
+        ["--resource-worker", token] => match parse_session_token(token) {
+            Some(_) => Some(resource_worker_unavailable()),
+            None => Some(EXIT_USAGE),
+        },
+        ["--resource-recover", token] => match parse_session_token(token) {
+            Some(t) => Some(run_resource_recover(t)),
+            None => Some(EXIT_USAGE),
+        },
+        _ => Some(EXIT_USAGE),
+    }
+}
+
+/// Accepts exactly `--session-token=<decimal u64, nonzero>`; no other form.
+fn parse_session_token(arg: &str) -> Option<u64> {
+    let digits = arg.strip_prefix("--session-token=")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|t| *t != 0)
+}
+
+/// The worker role has no owner loop yet: `Coordinator` is caller-driven and no fact source or
+/// action executor is wired. Starting nothing and reporting why is the only honest result.
+fn resource_worker_unavailable() -> i32 {
+    eprintln!("flamewm-session: --resource-worker is not implemented; no session started");
+    EXIT_NO_WORKER
+}
+
+/// Monotonic milliseconds since boot, the clock `run_sweep` expects.
+fn monotonic_ms() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1000).saturating_add(nanos / 1_000_000)
+}
+
+/// Observation-only recovery: runs the real sweep, never restores, never starts a session.
+fn run_resource_recover(session_token: u64) -> i32 {
+    use flamewm_platform::resource_journal::Journal;
+    use flamewm_platform::resource_recovery::{ObservationOnlySweepIo, run_sweep};
+    let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        return EXIT_CONFIG;
+    };
+    let Ok(journal) = Journal::open(&runtime) else {
+        return EXIT_CONFIG;
+    };
+    let guard = match journal.try_lock() {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => return EXIT_TEMPFAIL,
+        Err(_) => return EXIT_CONFIG,
+    };
+    let Ok(boot_id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+        return EXIT_CONFIG;
+    };
+    let mut io = ObservationOnlySweepIo::new(boot_id.trim().to_owned());
+    let report = run_sweep(&guard, &mut io, monotonic_ms(), session_token);
+    let clean = report.journal_error.is_none()
+        && report.remaining == 0
+        && report.conflicts == 0
+        && report.restore_failures == 0;
+    if clean { EXIT_OK } else { EXIT_UNRESOLVED }
+}
+
 fn main() {
+    // Strict dispatch runs before any side effect: no panic hook, no log, no session env.
+    let argv: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if let Some(code) = early_mode_dispatch(&argv) {
+        std::process::exit(code);
+    }
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);
     let primary_log = session_log_path(

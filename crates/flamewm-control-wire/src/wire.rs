@@ -2,13 +2,15 @@ use super::*;
 
 pub type WireDict = BTreeMap<String, WireValue>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WireValue {
     Bool(bool),
     U32(u32),
     U64(u64),
     I32(i32),
     I64(i64),
+    /// D-Bus `d`. Callers must only send finite values; the decoder rejects the rest.
+    Double(f64),
     String(String),
     StringArray(Vec<String>),
     /// Raw byte blob (D-Bus `ay`): thumbnail pixels. Shared, so a producer that already owns an
@@ -53,6 +55,13 @@ impl WireValue {
         }
     }
 
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Double(value) => Some(*value),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(value) => Some(value),
@@ -83,7 +92,7 @@ impl WireValue {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct WireCall {
     pub interface: String,
     pub member: String,
@@ -141,7 +150,7 @@ impl WireCall {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WireReply {
     pub values: Vec<WireValue>,
 }

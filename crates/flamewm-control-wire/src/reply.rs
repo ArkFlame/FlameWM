@@ -15,6 +15,9 @@ pub fn encode_reply(
         (IFACE_ROOT, "GetShellBootstrap", ControlResponse::ShellBootstrap(snapshot)) => {
             vec![WireValue::Dict(shell_bootstrap_dict(snapshot))]
         }
+        (IFACE_RESOURCE_SCHEDULER, "Status", ControlResponse::ResourceSchedulerStatus(status)) => {
+            vec![WireValue::Dict(resource_status_dict(status))]
+        }
         (IFACE_CLIPBOARD, "List", ControlResponse::ClipboardHistory(entries)) => {
             vec![WireValue::Array(
                 entries.iter().map(clipboard_entry_value).collect(),
@@ -97,6 +100,9 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
         )),
         (IFACE_ROOT, "GetShellBootstrap") => Ok(ControlResponse::ShellBootstrap(
             shell_bootstrap_snapshot(required_dict(single_reply(reply)?, "snapshot")?)?,
+        )),
+        (IFACE_RESOURCE_SCHEDULER, "Status") => Ok(ControlResponse::ResourceSchedulerStatus(
+            resource_status_snapshot(required_dict(single_reply(reply)?, "snapshot")?)?,
         )),
         (IFACE_WINDOWS, "GetWindows") => Ok(ControlResponse::Windows(
             required_array(single_reply(reply)?, "windows")?

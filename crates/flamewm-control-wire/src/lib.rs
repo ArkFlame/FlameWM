@@ -31,8 +31,9 @@ use flamewm_api::{
 };
 use flamewm_control_core::{
     ControlError, ControlRequest, ControlResponse, IFACE_APPLICATIONS, IFACE_CLIPBOARD,
-    IFACE_DESKTOP, IFACE_DISPLAYS, IFACE_PANELS, IFACE_ROOT, IFACE_SESSION, IFACE_SETTINGS,
-    IFACE_SHORTCUTS, IFACE_SYSTEM, IFACE_WEATHER, IFACE_WINDOWS, IFACE_WORKSPACES, Version,
+    IFACE_DESKTOP, IFACE_DISPLAYS, IFACE_PANELS, IFACE_RESOURCE_SCHEDULER, IFACE_ROOT,
+    IFACE_SESSION, IFACE_SETTINGS, IFACE_SHORTCUTS, IFACE_SYSTEM, IFACE_WEATHER, IFACE_WINDOWS,
+    IFACE_WORKSPACES, Version,
 };
 
 mod wire;
@@ -49,6 +50,8 @@ mod encode;
 pub use encode::*;
 mod system;
 use system::*;
+mod resource;
+use resource::*;
 mod action;
 pub(crate) use action::*;
 #[cfg(test)]

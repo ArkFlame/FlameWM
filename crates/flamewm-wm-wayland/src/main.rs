@@ -118,6 +118,7 @@ mod presentation_scale;
 mod probe;
 mod profile;
 mod render;
+mod resource_emit;
 mod scanout_overlay_veto;
 mod scene;
 mod screencopy;
@@ -737,6 +738,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // Beat once before the watchdog thread starts, so a hang before the first poll returns is seen.
     watchdog::beat();
     watchdog::start();
+    // Adaptive resource feed: no emitter, and no snapshot work, while the preference is off.
+    let mut resource = resource_emit::ResourceEmitter::start(&resource_emit::startup_prefs());
     let result = event_loop.run(None, &mut state, |state| {
         watchdog::beat();
         watchdog::set_parked(false);
@@ -750,7 +753,14 @@ fn run() -> Result<i32, Box<dyn Error>> {
         if let Some(service) = state.control.clone() {
             service.after_dispatch(state);
         }
+        if let Some(emitter) = resource.as_mut() {
+            emitter.emit(state);
+        }
     });
+    // Runs on the loop error path too, before backend teardown: release everything we may hold.
+    if let Some(emitter) = resource.take() {
+        emitter.shutdown();
+    }
     // The loop has returned, including the `?` error path that skips the callback above. Nothing is
     // parked any more, so teardown must not be read as an idle poll.
     watchdog::set_parked(false);

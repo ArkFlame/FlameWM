@@ -79,7 +79,7 @@ pub enum ControlSignal {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WireSignal {
     pub interface: String,
     pub member: String,

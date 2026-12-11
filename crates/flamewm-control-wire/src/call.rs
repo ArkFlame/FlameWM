@@ -7,6 +7,9 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
         (IFACE_ROOT, "GetVersion") => nullary(call, ControlRequest::GetVersion),
         (IFACE_ROOT, "GetCapabilities") => nullary(call, ControlRequest::GetCapabilities),
         (IFACE_ROOT, "GetShellBootstrap") => nullary(call, ControlRequest::GetShellBootstrap),
+        (IFACE_RESOURCE_SCHEDULER, "Status") => {
+            nullary(call, ControlRequest::ResourceSchedulerStatus)
+        }
         (IFACE_WINDOWS, "GetWindows") => nullary(call, ControlRequest::GetWindows),
         (IFACE_APPLICATIONS, "GetApplications") => nullary(call, ControlRequest::GetApplications),
         (IFACE_APPLICATIONS, "LaunchApplication") => {
@@ -287,6 +290,9 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
         ControlRequest::GetVersion => nullary_call(IFACE_ROOT, "GetVersion"),
         ControlRequest::GetCapabilities => nullary_call(IFACE_ROOT, "GetCapabilities"),
         ControlRequest::GetShellBootstrap => nullary_call(IFACE_ROOT, "GetShellBootstrap"),
+        ControlRequest::ResourceSchedulerStatus => {
+            nullary_call(IFACE_RESOURCE_SCHEDULER, "Status")
+        }
         ControlRequest::GetWindows => nullary_call(IFACE_WINDOWS, "GetWindows"),
         ControlRequest::GetApplications => nullary_call(IFACE_APPLICATIONS, "GetApplications"),
         ControlRequest::LaunchApplication { app, options } => WireCall::new(

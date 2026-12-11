@@ -24,8 +24,11 @@ use flamewm_integrations_linux::{
 use flamewm_platform::host::PlatformHost;
 use flamewm_reactor::{FdAction, FdReadiness, Reactor};
 
+use flamewm_api::resource_policy::SessionId;
+
 use crate::atoms::AnyError;
 use crate::idle;
+use crate::resource_emit::ResourceEmitter;
 use crate::wm::{WmChangeSet, WmConfig, run_with_hook};
 
 struct WmBuilderFields {
@@ -414,6 +417,12 @@ fn run_session(
     let control_error_for_hook = Rc::clone(&control_error);
     let settings_observer_for_hook = Rc::clone(&settings_observer);
     let idle_lock_for_hook = Rc::new(RefCell::new(idle::IdleLock::new()));
+    // One resource stream per WM process; the pid is the session epoch for the consumer.
+    let resource_emitter = Rc::new(RefCell::new(ResourceEmitter::new(SessionId(format!(
+        "x11-{}",
+        std::process::id()
+    )))));
+    let resource_emitter_for_hook = Rc::clone(&resource_emitter);
 
     let result = run_with_hook(
         config,
@@ -796,12 +805,20 @@ fn run_session(
             if let Some(areas) = areas {
                 wm.set_output_work_areas(areas)?;
             }
+            // Cached authoritative state only: no X round trip. Failure is logged, never fatal to the loop.
+            if let Err(error) = resource_emitter_for_hook
+                .borrow_mut()
+                .emit(&wm.resource_facts())
+            {
+                eprintln!("flamewm: resource snapshot emit failed: {error:?}");
+            }
             // Wake the reactor at the pending display revert deadline; None when nothing is pending.
             Ok(wait)
         },
     );
     drop(icon_service);
     drop(pulse);
+    resource_emitter.borrow_mut().release_all();
     stop_integrations(&integrations);
     result
 }

@@ -11,6 +11,7 @@ use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::display::{DisplaySnapshot, OutputPlacement, Rotation, TopologyChange};
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::ports::EnginePorts;
+use flamewm_api::resource_status::ResourceStatus;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::settings::{SettingsSnapshot, SettingsTransaction};
 use flamewm_api::shell_bootstrap::ShellBootstrapSnapshot;
@@ -43,6 +44,7 @@ pub const IFACE_SYSTEM: &str = "com.arkflame.FlameWM1.System";
 pub const IFACE_WEATHER: &str = "com.arkflame.FlameWM1.Weather";
 pub const IFACE_CLIPBOARD: &str = "com.arkflame.FlameWM1.Clipboard";
 pub const IFACE_DESKTOP: &str = "com.arkflame.FlameWM1.Desktop";
+pub const IFACE_RESOURCE_SCHEDULER: &str = "com.arkflame.FlameWM1.ResourceScheduler";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -92,6 +94,9 @@ pub enum ControlRequest {
     GetVersion,
     GetCapabilities,
     GetShellBootstrap,
+    /// Read-only resource scheduler status. Same-UID session bus is the boundary; redacted while
+    /// locked by the WM-supplied status publisher.
+    ResourceSchedulerStatus,
     GetWindows,
     GetApplications,
     LaunchApplication {
@@ -241,12 +246,13 @@ pub enum ControlRequest {
     DesktopMarqueeEnd,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlResponse {
     Pong,
     Version(Version),
     Capabilities(Vec<String>),
     ShellBootstrap(ShellBootstrapSnapshot),
+    ResourceSchedulerStatus(ResourceStatus),
     Windows(Vec<WindowSnapshot>),
     Applications(Vec<DesktopApplication>),
     Settings(SettingsSnapshot),
@@ -319,14 +325,25 @@ impl Dispatcher {
         Self
     }
 
+    /// `resource_status` is the WM-published snapshot for `ResourceSchedulerStatus`; transports
+    /// pass `None` for every other request.
     pub fn dispatch<E: EnginePorts>(
         &self,
         host: &mut PlatformHost<E>,
         request: ControlRequest,
+        resource_status: Option<ResourceStatus>,
     ) -> Result<ControlResponse, ControlError> {
         let response = match request {
             ControlRequest::Ping => ControlResponse::Pong,
             ControlRequest::GetVersion => ControlResponse::Version(current_version()),
+            ControlRequest::ResourceSchedulerStatus => ControlResponse::ResourceSchedulerStatus(
+                resource_status.ok_or_else(|| {
+                    ControlError::from(FlameError::new(
+                        ErrorCode::Unavailable,
+                        "resource status unavailable",
+                    ))
+                })?,
+            ),
             ControlRequest::GetCapabilities => {
                 ControlResponse::Capabilities(host.capabilities().items().to_vec())
             }

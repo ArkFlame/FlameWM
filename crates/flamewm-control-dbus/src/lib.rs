@@ -16,6 +16,7 @@ use dbus::arg::{ArgType, Iter, IterAppend};
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType, Signature};
 use flamewm_api::ports::EnginePorts;
+use flamewm_api::resource_status::StatusPublisher;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_control_core::{
     ControlError, ControlRequest, ControlResponse, Dispatcher, OBJECT_PATH,
@@ -36,6 +37,8 @@ pub struct ControlServer {
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
     published: RefCell<PublishedState>,
+    /// WM-owned status publisher; `None` until the WM attaches one, so `Status` is Unavailable.
+    resource_status: Option<StatusPublisher>,
 }
 
 impl ControlServer {
@@ -48,11 +51,19 @@ impl ControlServer {
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
             published: RefCell::new(PublishedState::default()),
+            resource_status: None,
         })
     }
 
     pub fn connect_session() -> FlameResult<Self> {
         Self::connect(BusPump::connect(BusKind::Session)?)
+    }
+
+    /// Attaches the WM's resource status publisher for `ResourceScheduler.Status`.
+    #[must_use]
+    pub fn with_resource_status(mut self, publisher: StatusPublisher) -> Self {
+        self.resource_status = Some(publisher);
+        self
     }
 
     pub fn on_ready<E: EnginePorts>(
@@ -65,6 +76,7 @@ impl ControlServer {
         let capture_owner = &self.capture_owner;
         let marquee_owner = &self.marquee_owner;
         let published = &self.published;
+        let resource_status = self.resource_status.as_ref();
         pump.on_ready(|message| {
             // Any owner change (a subscriber joined, left or was replaced) clears the payload cache,
             // so the next snapshot reaches the new peer instead of being dropped as a repeat.
@@ -90,6 +102,7 @@ impl ControlServer {
                 host,
                 capture_owner,
                 marquee_owner,
+                resource_status,
                 message,
                 now_ms,
             )
@@ -144,6 +157,7 @@ fn handle_call<E: EnginePorts>(
     host: &mut PlatformHost<E>,
     capture_owner: &RefCell<CaptureOwner>,
     marquee_owner: &RefCell<MarqueeOwner>,
+    resource_status: Option<&StatusPublisher>,
     message: &Message,
     now_ms: u64,
 ) -> FlameResult<(Option<Message>, Vec<ControlSignal>)> {
@@ -187,7 +201,19 @@ fn handle_call<E: EnginePorts>(
     // transactions, shortcut maps, placements) copied every payload for a variant check.
     let shortcut_mutation = publishes_shortcuts_changed(&request);
     let publish_weather = matches!(&request, ControlRequest::PublishWeatherFeed { .. });
-    let response = dispatcher.dispatch(host, request).map_err(to_flame_error)?;
+    // The lock fact is read inside `snapshot`, on this same synchronous turn that encodes and sends
+    // the reply, so the redaction cannot go stale between dispatch and send.
+    let status = if matches!(&request, ControlRequest::ResourceSchedulerStatus) {
+        resource_status
+            .map(StatusPublisher::snapshot)
+            .transpose()
+            .map_err(|_| FlameError::new(ErrorCode::Unavailable, "resource status unavailable"))?
+    } else {
+        None
+    };
+    let response = dispatcher
+        .dispatch(host, request, status)
+        .map_err(to_flame_error)?;
     let published_changed = matches!(response, ControlResponse::Changed(true));
     if let ControlResponse::CaptureLease(lease) = &response {
         capture_owner
@@ -733,6 +759,7 @@ fn value_signature(value: &WireValue) -> Cow<'static, str> {
         WireValue::U64(_) => Cow::Borrowed("t"),
         WireValue::I32(_) => Cow::Borrowed("i"),
         WireValue::I64(_) => Cow::Borrowed("x"),
+        WireValue::Double(_) => Cow::Borrowed("d"),
         WireValue::String(_) => Cow::Borrowed("s"),
         WireValue::StringArray(_) => Cow::Borrowed("as"),
         WireValue::Bytes(_) => Cow::Borrowed("ay"),
@@ -750,6 +777,7 @@ fn scalar_signature_z(value: &WireValue) -> Option<&'static str> {
         WireValue::U64(_) => Some("t\0"),
         WireValue::I32(_) => Some("i\0"),
         WireValue::I64(_) => Some("x\0"),
+        WireValue::Double(_) => Some("d\0"),
         WireValue::String(_) => Some("s\0"),
         WireValue::StringArray(_) => Some("as\0"),
         WireValue::Bytes(_) => Some("ay\0"),
@@ -771,6 +799,7 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
         WireValue::U64(v) => out.append(*v),
         WireValue::I32(v) => out.append(*v),
         WireValue::I64(v) => out.append(*v),
+        WireValue::Double(v) => out.append(*v),
         WireValue::String(v) => out.append(v.as_str()),
         WireValue::StringArray(v) => out.append(v.as_slice()),
         WireValue::Bytes(v) => out.append(v.as_slice()),
@@ -847,6 +876,7 @@ fn read_value(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
         ArgType::UInt64 => iter.get::<u64>().map(WireValue::U64),
         ArgType::Int32 => iter.get::<i32>().map(WireValue::I32),
         ArgType::Int64 => iter.get::<i64>().map(WireValue::I64),
+        ArgType::Double => iter.get::<f64>().map(WireValue::Double),
         ArgType::String => iter.get::<String>().map(WireValue::String),
         ArgType::Array => return read_array(iter),
         ArgType::Variant => {

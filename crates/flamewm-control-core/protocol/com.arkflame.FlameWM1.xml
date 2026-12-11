@@ -25,6 +25,12 @@
     </signal>
   </interface>
 
+  <interface name="com.arkflame.FlameWM1.ResourceScheduler">
+    <method name="Status">
+      <arg name="snapshot" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+
   <!-- Windows -->
   <interface name="com.arkflame.FlameWM1.Windows">
     <method name="GetWindows">
