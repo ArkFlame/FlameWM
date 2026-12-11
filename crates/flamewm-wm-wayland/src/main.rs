@@ -717,22 +717,26 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // read as "something is on screen" — that is `stage=presented`, reported by the tty backend when
     // the first flip completes.
     stage_line(Stage::Ready, StageStatus::Ok, "backend_init");
-    // Freeze recovery: an idle loop with no sources still beats once a second, so only a loop that
-    // stops dispatching goes stale. The per-iteration beat below carries the normal liveness signal.
-    // Kept on purpose: `event_loop.run(None, ..)` blocks in poll when no source is armed, so this timer
-    // is what wakes the loop to refresh the heartbeat. The watchdog thread only reads the heartbeat
-    // (it does not inspect /proc/<tid>/syscall to decide), so dropping this timer would make an idle,
-    // healthy session look frozen after the limit and abort it. Wakes are 1/s; do not weaken.
-    handle.insert_source(
-        Timer::from_duration(watchdog::CHECK_INTERVAL),
-        |_, (), _state| {
-            watchdog::beat();
-            TimeoutAction::ToDuration(watchdog::CHECK_INTERVAL)
-        },
-    )?;
+    // Freeze recovery. The loop announces every poll through a pre-poll source with no fd
+    // (`ParkedMarker`, calloop `before_sleep`), so an idle loop blocked in poll is parked, not
+    // frozen, and needs no wake-up timer. The watchdog thread reads the main thread's syscall state
+    // while the beat is stale. Only where that state cannot be read from /proc is the old 1 Hz timer
+    // kept: there an idle, healthy session would otherwise look frozen after the limit and abort.
+    if watchdog::parked_probe_available() {
+        handle.insert_source(watchdog::ParkedMarker, |(), _, _| {})?;
+    } else {
+        handle.insert_source(
+            Timer::from_duration(watchdog::CHECK_INTERVAL),
+            |_, (), _state| {
+                watchdog::beat();
+                TimeoutAction::ToDuration(watchdog::CHECK_INTERVAL)
+            },
+        )?;
+    }
     watchdog::start();
     let result = event_loop.run(None, &mut state, |state| {
         watchdog::beat();
+        watchdog::set_parked(false);
         let flush_span = profile::wayland_flush();
         let _ = state.display.flush_clients();
         drop(flush_span);

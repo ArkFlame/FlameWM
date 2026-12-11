@@ -14,10 +14,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use smithay::reexports::calloop::{
+    self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
+};
+
 /// Stale heartbeat limit used when `FLAMEWM_WATCHDOG_MS` is unset or unparsable.
 pub const DEFAULT_LIMIT_MS: u64 = 8_000;
-/// Main-loop beat cadence: the event loop timer that refreshes the heartbeat while idle. It is
-/// not the watchdog thread's period; see [`check_period_for`].
+/// Fallback beat cadence: the event loop timer that refreshes the heartbeat while idle, used only
+/// when the parked path is unavailable (no readable syscall probe). It is not the watchdog
+/// thread's period; see [`check_period_for`].
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Thread check period bounds, in milliseconds.
 pub const MIN_CHECK_PERIOD_MS: u64 = 1_000;
@@ -29,6 +34,8 @@ pub const ENV_LIMIT: &str = "FLAMEWM_WATCHDOG_MS";
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 /// Set while the session is intentionally paused (VT switched away or logind inactive).
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Set by [`ParkedMarker`] just before the loop polls, cleared after each dispatch.
+static PARKED: AtomicBool = AtomicBool::new(false);
 /// Thread id of the event loop thread, recorded when the watchdog starts.
 static MAIN_TID: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -67,15 +74,32 @@ pub enum Verdict {
     Fresh,
     /// The last beat is in the future relative to now. Not a freeze; the check is skipped.
     ClockRegressed,
-    /// The last beat is older than the limit.
+    /// The last beat is older than the limit and the loop is not parked: a freeze.
     Stale { stale_ms: u64 },
+    /// The last beat is older than the limit, the loop is parked, and the main thread is in a
+    /// poll-family wait (or its syscall state is unreadable): an idle loop, not a freeze.
+    Parked { stale_ms: u64 },
+    /// The last beat is older than the limit, the loop is parked, and the main thread is in a
+    /// non-poll state. Aborts only after [`PARKED_STRIKES_TO_ABORT`] consecutive samples.
+    ParkedStale { stale_ms: u64 },
 }
+
+/// Consecutive [`Verdict::ParkedStale`] samples before the process aborts.
+pub const PARKED_STRIKES_TO_ABORT: u8 = 2;
 
 /// Pure staleness decision.
 ///
 /// `last_beat` is the raw stored heartbeat (`elapsed_ms + 1`, `0` for none), `now_ms` is the
-/// current elapsed milliseconds on the same clock.
-pub fn evaluate(now_ms: u64, last_beat: u64, limit_ms: u64, suspended: bool) -> Verdict {
+/// current elapsed milliseconds on the same clock. `parked` is the pre-poll flag. `main_wait` is
+/// called only when the beat is stale and the loop is parked.
+pub fn evaluate(
+    now_ms: u64,
+    last_beat: u64,
+    limit_ms: u64,
+    suspended: bool,
+    parked: bool,
+    main_wait: impl FnOnce() -> SyscallState,
+) -> Verdict {
     if limit_ms == 0 {
         return Verdict::Disabled;
     }
@@ -90,11 +114,98 @@ pub fn evaluate(now_ms: u64, last_beat: u64, limit_ms: u64, suspended: bool) -> 
         return Verdict::ClockRegressed;
     }
     let stale_ms = now_ms - beat_ms;
-    if stale_ms > limit_ms {
-        Verdict::Stale { stale_ms }
-    } else {
-        Verdict::Fresh
+    if stale_ms <= limit_ms {
+        return Verdict::Fresh;
     }
+    if !parked {
+        return Verdict::Stale { stale_ms };
+    }
+    let wait = main_wait();
+    if matches!(wait, SyscallState::Unreadable) || is_poll_wait(&wait) {
+        Verdict::Parked { stale_ms }
+    } else {
+        Verdict::ParkedStale { stale_ms }
+    }
+}
+
+/// True when the thread is blocked in a poll-family wait: an idle, healthy event loop.
+pub fn is_poll_wait(state: &SyscallState) -> bool {
+    matches!(
+        state,
+        SyscallState::Blocked { nr, .. }
+            if matches!(syscall_name(*nr), Some("poll" | "ppoll" | "epoll_wait" | "epoll_pwait"))
+    )
+}
+
+/// Counts consecutive [`Verdict::ParkedStale`] samples; any other verdict resets the count.
+pub fn next_strikes(previous: u8, verdict: Verdict) -> u8 {
+    if matches!(verdict, Verdict::ParkedStale { .. }) {
+        previous.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+/// Sets the parked flag: `true` right before a poll, `false` after each dispatch.
+pub fn set_parked(parked: bool) {
+    PARKED.store(parked, Ordering::Relaxed);
+}
+
+/// Pre-poll source with no file descriptor. calloop calls [`EventSource::before_sleep`] before
+/// every poll (calloop-0.14.4 `src/loop_logic.rs:445-465`; registration through
+/// `src/sources/mod.rs:341-343`, opt-in via `NEEDS_EXTRA_LIFECYCLE_EVENTS` at `:175`).
+pub struct ParkedMarker;
+
+impl EventSource for ParkedMarker {
+    type Event = ();
+    type Metadata = ();
+    type Ret = ();
+    type Error = std::io::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn process_events<F>(
+        &mut self,
+        _readiness: Readiness,
+        _token: Token,
+        _callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        Ok(PostAction::Continue)
+    }
+
+    fn register(&mut self, _: &mut Poll, _: &mut TokenFactory) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn reregister(&mut self, _: &mut Poll, _: &mut TokenFactory) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn unregister(&mut self, _: &mut Poll) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        set_parked(true);
+        Ok(None)
+    }
+}
+
+/// True when this thread's syscall state can be read from `/proc`. Checked once at startup: the
+/// parked path replaces the 1 Hz heartbeat timer only when this holds.
+pub fn parked_probe_available() -> bool {
+    std::fs::read_to_string("/proc/thread-self/syscall")
+        .is_ok_and(|text| parse_syscall(&text) != SyscallState::Unreadable)
+}
+
+/// Reads the loop thread's syscall state from `/proc/self/task/<tid>/syscall`.
+fn main_thread_wait() -> SyscallState {
+    let tid = MAIN_TID.load(Ordering::Relaxed);
+    std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
+        .map_or(SyscallState::Unreadable, |text| parse_syscall(&text))
 }
 
 /// Thread check period for a stale `limit_ms`: a quarter of the limit, clamped to 1..=10 s. A
@@ -132,6 +243,7 @@ pub fn start() {
 
 fn run_checks(limit: u64) {
     let period = check_period_for(limit);
+    let mut strikes = 0;
     loop {
         std::thread::sleep(period);
         let verdict = evaluate(
@@ -139,11 +251,19 @@ fn run_checks(limit: u64) {
             HEARTBEAT.load(Ordering::Relaxed),
             limit,
             SUSPENDED.load(Ordering::Relaxed),
+            PARKED.load(Ordering::Relaxed),
+            main_thread_wait,
         );
+        strikes = next_strikes(strikes, verdict);
         match verdict {
-            Verdict::Fresh => {}
             Verdict::Stale { stale_ms } => abort_frozen(stale_ms, limit),
-            Verdict::Disabled
+            Verdict::ParkedStale { stale_ms } if strikes >= PARKED_STRIKES_TO_ABORT => {
+                abort_frozen(stale_ms, limit)
+            }
+            Verdict::Fresh
+            | Verdict::Parked { .. }
+            | Verdict::ParkedStale { .. }
+            | Verdict::Disabled
             | Verdict::NoBeatYet
             | Verdict::Suspended
             | Verdict::ClockRegressed => {}
@@ -231,6 +351,7 @@ pub fn syscall_name(nr: i64) -> Option<&'static str> {
         (202, "futex"),
         (232, "epoll_wait"),
         (271, "ppoll"),
+        (281, "epoll_pwait"),
     ];
     #[cfg(target_arch = "aarch64")]
     const TABLE: &[(i64, &'static str)] = &[
@@ -426,52 +547,174 @@ fn current_tid() -> u64 {
 mod tests {
     use super::*;
 
+    fn running() -> SyscallState {
+        SyscallState::Running
+    }
+
+    fn blocked(nr: i64) -> SyscallState {
+        SyscallState::Blocked { nr, args: [0; 3] }
+    }
+
+    /// `poll` on x86_64, `ppoll` on aarch64 (the two architectures in the name table).
+    #[cfg(target_arch = "aarch64")]
+    fn poll_nr() -> i64 {
+        73
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn poll_nr() -> i64 {
+        7
+    }
+
     #[test]
     fn fresh_beat_within_limit() {
         // Beat 2 s ago, limit 8 s.
-        assert_eq!(evaluate(10_000, 8_001, 8_000, false), Verdict::Fresh);
+        assert_eq!(
+            evaluate(10_000, 8_001, 8_000, false, false, running),
+            Verdict::Fresh
+        );
     }
 
     #[test]
     fn stale_beat_past_limit_reports_age() {
         // Beat at 1 ms (stored 2), now 9_002 ms: stale 9_001 ms > 8_000.
         assert_eq!(
-            evaluate(9_002, 2, 8_000, false),
+            evaluate(9_002, 2, 8_000, false, false, running),
             Verdict::Stale { stale_ms: 9_001 }
         );
     }
 
     #[test]
     fn exactly_at_limit_is_fresh() {
-        assert_eq!(evaluate(8_000, 1, 8_000, false), Verdict::Fresh);
         assert_eq!(
-            evaluate(8_001, 1, 8_000, false),
+            evaluate(8_000, 1, 8_000, false, false, running),
+            Verdict::Fresh
+        );
+        assert_eq!(
+            evaluate(8_001, 1, 8_000, false, false, running),
             Verdict::Stale { stale_ms: 8_001 }
         );
     }
 
     #[test]
     fn suspended_session_never_trips() {
-        assert_eq!(evaluate(60_000, 2, 8_000, true), Verdict::Suspended);
+        assert_eq!(
+            evaluate(60_000, 2, 8_000, true, false, running),
+            Verdict::Suspended
+        );
+        assert_eq!(
+            evaluate(60_000, 2, 8_000, true, true, running),
+            Verdict::Suspended
+        );
     }
 
     #[test]
     fn zero_limit_disables() {
-        assert_eq!(evaluate(60_000, 2, 0, false), Verdict::Disabled);
-        assert_eq!(evaluate(60_000, 2, 0, true), Verdict::Disabled);
+        assert_eq!(
+            evaluate(60_000, 2, 0, false, false, running),
+            Verdict::Disabled
+        );
+        assert_eq!(
+            evaluate(60_000, 2, 0, true, false, running),
+            Verdict::Disabled
+        );
     }
 
     #[test]
     fn no_beat_yet_during_startup() {
-        assert_eq!(evaluate(60_000, 0, 8_000, false), Verdict::NoBeatYet);
+        assert_eq!(
+            evaluate(60_000, 0, 8_000, false, false, running),
+            Verdict::NoBeatYet
+        );
     }
 
     #[test]
     fn clock_regression_is_not_a_freeze() {
         // Beat stored as 5_001 (beat at 5_000 ms) but the clock reads 4_000 ms.
         assert_eq!(
-            evaluate(4_000, 5_001, 8_000, false),
+            evaluate(4_000, 5_001, 8_000, false, false, running),
             Verdict::ClockRegressed
+        );
+    }
+
+    #[test]
+    fn unparked_stale_beat_is_a_freeze_whatever_the_syscall() {
+        // Stale 9_001 ms, not parked: abort path even if the thread reads as polling.
+        assert_eq!(
+            evaluate(9_002, 2, 8_000, false, false, || blocked(poll_nr())),
+            Verdict::Stale { stale_ms: 9_001 }
+        );
+    }
+
+    #[test]
+    fn parked_stale_in_poll_is_idle_not_frozen() {
+        // Stale 9_001 ms, parked, thread in poll: healthy idle loop.
+        assert_eq!(
+            evaluate(9_002, 2, 8_000, false, true, || blocked(poll_nr())),
+            Verdict::Parked { stale_ms: 9_001 }
+        );
+    }
+
+    #[test]
+    fn parked_stale_with_unreadable_syscall_is_not_a_strike() {
+        assert_eq!(
+            evaluate(9_002, 2, 8_000, false, true, || SyscallState::Unreadable),
+            Verdict::Parked { stale_ms: 9_001 }
+        );
+    }
+
+    #[test]
+    fn parked_stale_outside_poll_strikes_and_aborts_on_second_sample() {
+        // Futex (202 on x86_64, 98 on aarch64) and read: not a poll-family wait.
+        let futex = if cfg!(target_arch = "aarch64") { 98 } else { 202 };
+        let first = evaluate(9_002, 2, 8_000, false, true, || blocked(futex));
+        assert_eq!(first, Verdict::ParkedStale { stale_ms: 9_001 });
+        let strikes = next_strikes(0, first);
+        assert_eq!(strikes, 1);
+        assert!(strikes < PARKED_STRIKES_TO_ABORT);
+        let second = evaluate(11_002, 2, 8_000, false, true, running);
+        let strikes = next_strikes(strikes, second);
+        assert_eq!(strikes, 2);
+        assert!(strikes >= PARKED_STRIKES_TO_ABORT);
+    }
+
+    #[test]
+    fn a_poll_sample_resets_the_strikes() {
+        let strikes = next_strikes(1, Verdict::Parked { stale_ms: 9_001 });
+        assert_eq!(strikes, 0);
+        assert_eq!(next_strikes(strikes, Verdict::Fresh), 0);
+    }
+
+    #[test]
+    fn poll_family_waits_are_recognised() {
+        assert!(!is_poll_wait(&SyscallState::Running));
+        assert!(!is_poll_wait(&SyscallState::Idle));
+        assert!(!is_poll_wait(&SyscallState::Unreadable));
+        assert!(!is_poll_wait(&blocked(-5)));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_poll_family_numbers() {
+        for nr in [7, 271, 232, 281] {
+            assert!(is_poll_wait(&blocked(nr)), "nr {nr}");
+        }
+        assert!(!is_poll_wait(&blocked(202)), "futex is not a poll wait");
+        assert!(!is_poll_wait(&blocked(0)), "read is not a poll wait");
+    }
+
+    #[test]
+    fn syscall_probe_fixtures() {
+        assert_eq!(parse_syscall("running"), SyscallState::Running);
+        assert_eq!(parse_syscall("-1 0x7ffd 0x4010"), SyscallState::Idle);
+        assert_eq!(parse_syscall("   "), SyscallState::Unreadable);
+        assert_eq!(parse_syscall("x 0x1"), SyscallState::Unreadable);
+        assert_eq!(
+            parse_syscall("7 0x3 0x7ffe 0x20 0x0 0x0 0x0 0x7ffd 0x4010"),
+            SyscallState::Blocked {
+                nr: 7,
+                args: [0x3, 0x7ffe, 0x20],
+            }
         );
     }
 
@@ -590,7 +833,7 @@ mod tests {
         let stored = HEARTBEAT.load(Ordering::Relaxed);
         assert!(stored >= 1, "beat must store a non-zero value");
         assert_eq!(
-            evaluate(elapsed_ms(), stored, DEFAULT_LIMIT_MS, false),
+            evaluate(elapsed_ms(), stored, DEFAULT_LIMIT_MS, false, false, running),
             Verdict::Fresh
         );
     }
