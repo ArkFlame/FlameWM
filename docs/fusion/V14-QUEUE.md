@@ -362,3 +362,8 @@ FIXED by me: keyboard.rs fallback_tests import clear_stale_swallow (compile erro
 
 ## Desktop slots/refresh gating (a050138c7dc4e9f91): NO EDITS, scout ranks 2/7/8 largely already cheap
 launcher_icon/desktop_item_label borrow (no alloc), SlotInputs::matches allocation-free, sync_menu/conversion_preview/poll_persist early-out. Residual: sync_rename_editor and sync_drag_ghost write visible(false) every sync while closed; a last-hidden flag needs DesktopState (main.rs owner). Low share; deferred.
+
+## Alt+Enter inhibitor/fallthrough (a2df6c7e44458275c) UNBUILT
+No X11 shortcut inhibitor exists (smithay Wayland protocol only; xwayland.rs has no inhibit/XGrab): XWayland games are NOT blocked by an inhibitor, so that residual is closed. keyboard.rs: AltReturnRoute::Registry added (non-toggle presses fall through to registry lookup; switcher/inhibitor still Forward; Toggle returns early); swallowed keycode re-inserted after dispatch when a focus change cleared it (release no longer orphaned). No default registry Alt+Return, no double fire.
+## GS-3 (af2fc2624e9ddb3cd): gpu_failure.rs created, integration dispatched (afe0e3a6ee76f4df3).
+## Dock (a0d783ac61422ff49): dock_icon_node_id table; catalog revision dispatched (a224f371e65b9ff61).
