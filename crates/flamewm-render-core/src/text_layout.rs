@@ -5,6 +5,11 @@ use std::sync::Arc;
 use crate::glyphs;
 use crate::model::{TextOverflow, TextWrap};
 
+thread_local! {
+    /// One shared empty string per thread, so blank lines do not allocate.
+    static EMPTY_TEXT: Arc<str> = Arc::from("");
+}
+
 /// One laid-out line: collapsed text plus its advance width in px.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextLine {
@@ -15,7 +20,7 @@ pub struct TextLine {
 impl Default for TextLine {
     fn default() -> Self {
         Self {
-            text: Arc::from(""),
+            text: EMPTY_TEXT.with(Arc::clone),
             width: 0.0,
         }
     }
@@ -69,8 +74,8 @@ thread_local! {
     static UNSCOPED_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEASURE_HOOK: std::cell::Cell<Option<MeasureFn<'static>>> =
         const { std::cell::Cell::new(None) };
-    /// Token of the scoped measure installed on this thread; 0 when none is installed.
-    static MEASURE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Identity of the scoped measure installed on this thread; `None` when none is installed.
+    static MEASURE_SCOPE: std::cell::Cell<Option<MeasureSource>> = const { std::cell::Cell::new(None) };
     /// Source of fresh tokens. A token is never handed out twice on a thread: it names one install.
     static NEXT_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
@@ -80,26 +85,41 @@ thread_local! {
 /// Backends (for example Xft on X11) install the measure that matches their paint. Outside any
 /// call, layout uses the render-core fontdue model. Every install gets a new generation token, so
 /// layout results cached under one install are never returned under another, even when the
-/// closure reuses a stack address or the backend's fonts or scale changed in between.
+/// closure reuses a stack address or the backend's fonts or scale changed in between. Backends
+/// with a stable measure identity should use [`with_measure_epoch`] so the cache can be reused.
 pub fn with_measure<R>(measure: MeasureFn<'_>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<MeasureFn<'static>>, u64);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MEASURE_HOOK.with(|slot| slot.set(self.0));
-            MEASURE_GENERATION.with(|slot| slot.set(self.1));
-        }
-    }
-    // SAFETY: the reference is stored only until `Restore` drops at the end of this call, and
-    // `f` runs strictly inside that span. Nothing reads the slot after the borrow ends.
-    let erased: MeasureFn<'static> = unsafe { std::mem::transmute(measure) };
     let generation = NEXT_GENERATION.with(|next| {
         let token = next.get();
         next.set(token + 1);
         token
     });
+    install_measure(measure, MeasureSource::Scoped(generation), f)
+}
+
+/// [`with_measure`] keyed by a stable backend `epoch` instead of a fresh install token.
+///
+/// The caller promises that every measure carrying the same `epoch` returns the same widths for
+/// the same `(text, size, weight)`. A backend bumps its epoch whenever its fonts, family, DPI or
+/// scale change, so layouts cached across frames stay valid while the backend is unchanged.
+/// Epochs must be unique across backends that can be measured on the same thread.
+pub fn with_measure_epoch<R>(epoch: u64, measure: MeasureFn<'_>, f: impl FnOnce() -> R) -> R {
+    install_measure(measure, MeasureSource::Epoch(epoch), f)
+}
+
+fn install_measure<R>(measure: MeasureFn<'_>, source: MeasureSource, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<MeasureFn<'static>>, Option<MeasureSource>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEASURE_HOOK.with(|slot| slot.set(self.0));
+            MEASURE_SCOPE.with(|slot| slot.set(self.1));
+        }
+    }
+    // SAFETY: the reference is stored only until `Restore` drops at the end of this call, and
+    // `f` runs strictly inside that span. Nothing reads the slot after the borrow ends.
+    let erased: MeasureFn<'static> = unsafe { std::mem::transmute(measure) };
     let previous = MEASURE_HOOK.with(|slot| slot.replace(Some(erased)));
-    let previous_generation = MEASURE_GENERATION.with(|slot| slot.replace(generation));
-    let _restore = Restore(previous, previous_generation);
+    let previous_scope = MEASURE_SCOPE.with(|slot| slot.replace(Some(source)));
+    let _restore = Restore(previous, previous_scope);
     f()
 }
 
@@ -241,10 +261,12 @@ fn hash_key(key: &LayoutKeyRef<'_>) -> u64 {
 }
 
 /// Which measure produced a cached layout. Scoped measures are named by their install token, never
-/// by an address, so a freed closure's address cannot alias a later one.
+/// by an address, so a freed closure's address cannot alias a later one. Epoch-scoped measures are
+/// named by the backend's stable epoch, so their layouts survive across installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MeasureSource {
     Scoped(u64),
+    Epoch(u64),
     Default,
     Fontdue,
 }
@@ -312,14 +334,15 @@ thread_local! {
     static LAYOUT_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Identity of the measure in effect. A scoped measure is a pure function of its inputs for the
-/// duration of its install, and fonts and scale only change between installs, so its token is a
-/// sound key. The process default is set once and never replaced, so one variant covers it.
+/// Identity of the measure in effect. A token-scoped measure is a pure function of its inputs for
+/// the duration of its install, so its token is a sound key. An epoch-scoped measure is keyed by
+/// its backend's stable epoch. The process default is set once and never replaced, so one variant
+/// covers it.
 fn measure_source() -> MeasureSource {
-    match MEASURE_GENERATION.with(std::cell::Cell::get) {
-        0 if DEFAULT_MEASURE.get().is_some() => MeasureSource::Default,
-        0 => MeasureSource::Fontdue,
-        generation => MeasureSource::Scoped(generation),
+    match MEASURE_SCOPE.with(std::cell::Cell::get) {
+        None if DEFAULT_MEASURE.get().is_some() => MeasureSource::Default,
+        None => MeasureSource::Fontdue,
+        Some(source) => source,
     }
 }
 
@@ -985,6 +1008,65 @@ mod tests {
             );
             assert_eq!(laid.lines.len(), 1);
         }
+        assert_eq!(layout_pass_count() - before, 1);
+    }
+
+    fn epoch_probe_layout(epoch: u64, measure: MeasureFn<'_>) -> u64 {
+        let before = layout_pass_count();
+        with_measure_epoch(epoch, measure, || {
+            for _ in 0..30 {
+                let laid = layout_styled(
+                    "Epoch probe",
+                    13.0,
+                    REGULAR_WEIGHT,
+                    200.0,
+                    TextWrap::Wrap,
+                    false,
+                    TextOverflow::Clip,
+                );
+                assert_eq!(laid.lines.len(), 1);
+            }
+        });
+        layout_pass_count() - before
+    }
+
+    /// A backend's stable epoch lets layouts cached on one install hit on the next install.
+    #[test]
+    fn same_measure_epoch_hits_across_installs() {
+        clear_layout_cache();
+        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        assert_eq!(epoch_probe_layout(7, &fake), 1);
+        assert_eq!(epoch_probe_layout(7, &fake), 0);
+    }
+
+    /// A new epoch (fonts, family, DPI or scale changed) must never reuse older widths.
+    #[test]
+    fn different_measure_epoch_misses() {
+        clear_layout_cache();
+        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        assert_eq!(epoch_probe_layout(7, &fake), 1);
+        assert_eq!(epoch_probe_layout(8, &fake), 1);
+        assert_eq!(epoch_probe_layout(7, &fake), 0);
+    }
+
+    /// Epoch keys and install-token keys never alias, even for equal numbers.
+    #[test]
+    fn epoch_and_install_token_keys_do_not_alias() {
+        clear_layout_cache();
+        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        assert_eq!(epoch_probe_layout(1, &fake), 1);
+        let before = layout_pass_count();
+        with_measure(&fake, || {
+            layout_styled(
+                "Epoch probe",
+                13.0,
+                REGULAR_WEIGHT,
+                200.0,
+                TextWrap::Wrap,
+                false,
+                TextOverflow::Clip,
+            );
+        });
         assert_eq!(layout_pass_count() - before, 1);
     }
 

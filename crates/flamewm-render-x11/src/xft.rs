@@ -192,6 +192,17 @@ pub struct XftBackend {
     measures: HashMap<TextMaskKey, f32>,
     /// Synchronous `XGetImage` readbacks issued for text masks (one per batch).
     pub(crate) readbacks: u64,
+    /// Stable identity of the advances this backend measures. Unique across backends (taken from
+    /// [`NEXT_MEASURE_EPOCH`]) and replaced whenever the family, fonts or scale change, so layout
+    /// cached under one epoch is never reused after a change.
+    measure_epoch: u64,
+}
+
+/// Source of backend measure epochs; each epoch value is handed out once per process.
+static NEXT_MEASURE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn fresh_measure_epoch() -> u64 {
+    NEXT_MEASURE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Entries retained in the text advance cache before it is cleared.

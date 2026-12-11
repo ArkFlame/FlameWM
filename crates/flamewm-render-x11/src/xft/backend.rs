@@ -127,6 +127,7 @@ impl XftBackend {
             text_masks: TextMaskCache::default(),
             measures: HashMap::new(),
             readbacks: 0,
+            measure_epoch: fresh_measure_epoch(),
         };
 
         // Fail early only if *no* usable Xft font exists. IBM Plex Sans remains
@@ -184,6 +185,17 @@ impl XftBackend {
         self.text_masks.clear();
         // Cached advances were measured with the previous family's face.
         self.measures.clear();
+        self.bump_measure_epoch();
+    }
+
+    /// Epoch of the advances this backend reports; layouts cached under it stay valid until it changes.
+    pub(crate) fn measure_epoch(&self) -> u64 {
+        self.measure_epoch
+    }
+
+    /// Retires the current measure epoch. Call whenever fonts, family, DPI or scale change.
+    pub(crate) fn bump_measure_epoch(&mut self) {
+        self.measure_epoch = fresh_measure_epoch();
     }
 
     pub unsafe fn draw_text(

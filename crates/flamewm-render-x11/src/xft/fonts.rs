@@ -77,18 +77,20 @@ pub(super) fn normalize_weight(weight: u16) -> u16 {
 /// Runs `f` with layout widths measured by `xft` (`XftTextExtentsUtf8` at the requested weight).
 /// With no Xft backend, layout falls back to the render-core model. Advances are cached per text,
 /// size and weight in the backend, so repeated prefixes during wrapping and relayout do not issue
-/// a second server round trip.
+/// a second server round trip. The backend's measure epoch keys the render-core layout cache, so
+/// layouts persist across frames until the backend's fonts or scale change.
 pub(crate) fn scoped_text_measure<R>(xft: Option<&mut XftBackend>, f: impl FnOnce() -> R) -> R {
     match xft {
         None => f(),
         Some(backend) => {
+            let epoch = backend.measure_epoch();
             let cell = std::cell::RefCell::new(backend);
             let measure = |text: &str, size: f32, weight: u16| {
                 // SAFETY: the backend's display, fonts and draw surface live as long as the
                 // surface, and `f` runs strictly inside this scope.
                 unsafe { cell.borrow_mut().measure_text(size, weight, text).0 }
             };
-            flamewm_render_core::text_layout::with_measure(&measure, f)
+            flamewm_render_core::text_layout::with_measure_epoch(epoch, &measure, f)
         }
     }
 }

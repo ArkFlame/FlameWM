@@ -292,14 +292,17 @@ pub(super) fn init_backend(
     // logind signals (VT pause and resume) arrive on the system bus. The bus fd wakes the loop only
     // when logind has data, so an idle session costs no wakeups. The events are queued by the
     // session and dispatched here, outside the session borrow.
-    let session_fd = drm
-        .borrow()
-        .session
-        .bus_fd()
-        .ok_or("logind bus has no descriptor")?;
-    // The watch is reinstalled on a new descriptor after a reconnect, so its shared state lives in `shared`.
+    let (session_fd, session_generation) = {
+        let d = drm.borrow();
+        let fd = d
+            .session
+            .bus_fd()
+            .ok_or("logind bus has no descriptor")?;
+        (fd, d.session.reconnect_generation())
+    };
+    // The watch is reinstalled after a reconnect, so its shared state lives in `shared`.
     let shared = LogindWatchShared::from_env();
-    install_logind_bus_watch(handle, &drm, session_fd, &shared)?;
+    install_logind_bus_watch(handle, &drm, session_fd, session_generation, &shared)?;
     // Pauses and resumes drained while waiting for activation are answered now, in delivery order. An
     // activation is not replayed: `is_active` already reflects it and the device is live.
     for event in early_events {
@@ -568,13 +571,21 @@ enum BusWatchState {
     Reinstall(Duration),
 }
 
-fn logind_bus_watch_state(drm: &Rc<RefCell<Drm>>, installed: RawFd) -> BusWatchState {
+/// Compares the live bus with the watch's install identity. The generation is part of the
+/// identity: a reconnect can reuse the old descriptor number, so the fd alone proves nothing.
+fn logind_bus_watch_state(
+    drm: &Rc<RefCell<Drm>>,
+    installed_fd: RawFd,
+    installed_generation: u64,
+) -> BusWatchState {
     let session = drm.borrow().session.clone();
     if let Some(error) = session.bus_error() {
         return BusWatchState::Terminal(error);
     }
     match session.bus_fd() {
-        Some(fd) if fd == installed => BusWatchState::Live,
+        Some(fd) if fd == installed_fd && session.reconnect_generation() == installed_generation => {
+            BusWatchState::Live
+        }
         Some(_) => BusWatchState::Reinstall(Duration::ZERO),
         None => match session.next_reconnect_wait() {
             Some(wait) => BusWatchState::Reinstall(wait),
@@ -583,12 +594,14 @@ fn logind_bus_watch_state(drm: &Rc<RefCell<Drm>>, installed: RawFd) -> BusWatchS
     }
 }
 
-/// Installs the level-triggered watch on the logind bus descriptor `session_fd`. Called again on the
-/// new descriptor after a reconnect: everything it shares lives in `shared`.
+/// Installs the level-triggered watch on the logind bus descriptor `session_fd`, taken from the bus
+/// generation `session_generation`. Called again after a reconnect: everything it shares lives in
+/// `shared`.
 fn install_logind_bus_watch(
     handle: &LoopHandle<'static, State>,
     session_drm: &Rc<RefCell<Drm>>,
     session_fd: RawFd,
+    session_generation: u64,
     shared: &LogindWatchShared,
 ) -> Result<(), Box<dyn Error>> {
     let watch_handle = handle.clone();
@@ -602,7 +615,7 @@ fn install_logind_bus_watch(
         ),
         move |_, _, state| {
             dispatch_logind_bus(state, &watch_drm, &watch_handle, &watch_shared);
-            match logind_bus_watch_state(&watch_drm, session_fd) {
+            match logind_bus_watch_state(&watch_drm, session_fd, session_generation) {
                 BusWatchState::Live => Ok(PostAction::Continue),
                 BusWatchState::Terminal(error) => {
                     eprintln!("flamewm-wayland: logind bus lost: {error}");
@@ -643,7 +656,9 @@ fn arm_logind_bus_timer(
                 return smithay::reexports::calloop::timer::TimeoutAction::Drop;
             }
             match session.bus_fd() {
-                Some(fd) => match install_logind_bus_watch(&timer_handle, &timer_drm, fd, &timer_shared) {
+                Some(fd) => {
+                    let generation = session.reconnect_generation();
+                    match install_logind_bus_watch(&timer_handle, &timer_drm, fd, generation, &timer_shared) {
                     Ok(()) => {
                         eprintln!("flamewm-wayland: logind bus watch reinstalled detail=bus_reconnected");
                         smithay::reexports::calloop::timer::TimeoutAction::Drop
@@ -654,7 +669,8 @@ fn arm_logind_bus_timer(
                         );
                         smithay::reexports::calloop::timer::TimeoutAction::ToDuration(BUS_RECONNECT_TICK)
                     }
-                },
+                    }
+                }
                 None => match session.next_reconnect_wait() {
                     Some(wait) => smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait),
                     None => {

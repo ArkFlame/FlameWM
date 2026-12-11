@@ -399,6 +399,12 @@ impl Reconnect {
     }
 }
 
+/// The next reconnect generation. Saturates instead of wrapping, so a generation can never repeat
+/// an old value and be mistaken for the one a watch was installed under.
+fn bump_generation(generation: u64) -> u64 {
+    generation.saturating_add(1)
+}
+
 struct Inner {
     bus: Rc<dyn Bus>,
     session_path: String,
@@ -426,6 +432,9 @@ struct Inner {
     /// bus is not usable: no descriptor is offered, device acquisition is refused, and the dead
     /// connection is never pumped.
     reconnect: Option<Reconnect>,
+    /// Bumped each time a reconnect swaps in a fresh bus. A descriptor number can be reused by the
+    /// new connection, so watchers compare this generation, not the descriptor alone.
+    generation: u64,
     /// Builds a fresh connection for [`Inner::reconnect`]. `None` for a bus that cannot be
     /// re-made (custom or test buses): a failure is then terminal, as it always was.
     reconnect_bus: Option<BusFactory>,
@@ -825,6 +834,7 @@ impl LogindSession {
             paused_devices: BTreeSet::new(),
             bus_error: None,
             reconnect: None,
+            generation: 0,
             reconnect_bus: None,
             sleep_inhibitor: None,
         }));
@@ -1030,7 +1040,15 @@ impl LogindSession {
         if had_inhibitor {
             inner.sleep_inhibitor = inhibitor;
         }
+        inner.generation = bump_generation(inner.generation);
         Ok(())
+    }
+
+    /// The reconnect generation: starts at 0 and increases by one on every successful reestablish.
+    /// A bus watch compares it with the value it was installed under, because the fresh connection
+    /// may reuse the old descriptor number.
+    pub fn reconnect_generation(&self) -> u64 {
+        self.inner.borrow().generation
     }
 
     /// Refuses device work while the bus is lost or reconnecting: a device taken over a dead
@@ -1496,6 +1514,13 @@ mod reconnect_tests {
     }
 
     #[test]
+    fn reconnect_generation_bump_is_monotonic_and_saturating() {
+        assert_eq!(bump_generation(0), 1);
+        assert_eq!(bump_generation(41), 42);
+        assert_eq!(bump_generation(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn reconnect_waits_between_attempts() {
         let now = Instant::now();
         let mut state = Reconnect::new(now, LogindError::plain("bus down".to_owned()));
@@ -1528,8 +1553,10 @@ mod reconnect_tests {
             "the dead descriptor is withdrawn"
         );
 
+        assert_eq!(session.reconnect_generation(), 0);
         assert!(session.reconnect(), "the first attempt is immediate");
         assert!(!session.reconnecting());
+        assert_eq!(session.reconnect_generation(), 1, "a swapped-in bus bumps the generation");
         assert_eq!(fresh.count(&Call::Subscribe), 1);
         assert_eq!(fresh.count(&Call::SubscribeSleep), 1);
         assert_eq!(fresh.count(&Call::TakeControl), 1);
