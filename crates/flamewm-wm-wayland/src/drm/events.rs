@@ -627,9 +627,14 @@ pub(super) fn snap_touches(now: &[String], drawn: &[String], name: &str) -> bool
     now.iter().chain(drawn).any(|n| n == name)
 }
 
-/// The outputs the snap ring was drawn over on the last drawn paint.
-pub(super) fn snap_drawn() -> Vec<String> {
-    SNAP_OUTPUTS.with(|cell| cell.borrow().clone())
+/// `snap_touches` against the last drawn paint's record, read in place: a paint copies no name list.
+pub(super) fn snap_touches_now_or_drawn(now: &[String], name: &str) -> bool {
+    SNAP_OUTPUTS.with(|cell| snap_touches(now, &cell.borrow(), name))
+}
+
+/// Whether the snap ring was drawn over any output on the last drawn paint.
+pub(super) fn snap_drawn_any() -> bool {
+    SNAP_OUTPUTS.with(|cell| !cell.borrow().is_empty())
 }
 
 /// Records the outputs the snap ring covers after a drawn paint.

@@ -915,6 +915,7 @@ pub(super) fn build_output(
         vrr_enabled: false,
         vrr_candidate: false,
         vrr_exit_left: 0,
+        vrr_retry: Default::default(),
         power_props: scan_power_props(&d.device, conn, crtc),
         cursor_change: CursorChange::None,
         refresh_token: None,

@@ -397,6 +397,11 @@ fn marquee_touches(now: &[String], drawn: &[String], name: &str) -> bool {
     now.iter().chain(drawn).any(|n| n == name)
 }
 
+/// `marquee_touches` against the last drawn paint's record, read in place: no name list is copied.
+fn marquee_touches_now_or_drawn(now: &[String], name: &str) -> bool {
+    MARQUEE_OUTPUTS.with(|cell| marquee_touches(now, &cell.borrow(), name))
+}
+
 /// Layout outputs the desktop rubber band overlaps now. The band is a cursor-slice overlay, so a
 /// move is a cursor-only paint: only the outputs it touches need a wake.
 fn marquee_outputs(state: &State) -> Vec<String> {
@@ -642,6 +647,90 @@ mod presentation_log_tests {
 /// not reconfigure the display on every fullscreen transition.
 fn vrr_decision(support: Option<VrrSupport>, eligible: bool) -> bool {
     eligible && matches!(support, Some(VrrSupport::Supported))
+}
+
+/// Longest pause, in draw passes, between two `vrr_supported` probes of a failing output.
+const VRR_PROBE_MAX_PAUSE: u32 = 256;
+
+/// Per-output VRR retry state: the capability-probe backoff and the one-time `use_vrr` failure log.
+/// Pure bookkeeping, so the schedule is testable without a device.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct VrrRetry {
+    /// Consecutive failed capability probes; each one doubles the pause before the next.
+    probe_failures: u32,
+    /// Draw passes still to skip before the next probe.
+    probe_pause: u32,
+    /// Set once the first `use_vrr` failure has been logged for this output.
+    toggle_failure_logged: bool,
+}
+
+impl VrrRetry {
+    /// Whether this draw pass may probe. A pass inside a pause uses up one unit of it.
+    fn probe_due(&mut self) -> bool {
+        if self.probe_pause > 0 {
+            self.probe_pause -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Records a failed probe: the pause is 2, 4, 8 ... passes, capped at `VRR_PROBE_MAX_PAUSE`.
+    fn probe_failed(&mut self) {
+        self.probe_failures = self.probe_failures.saturating_add(1);
+        let shift = self.probe_failures.min(8);
+        self.probe_pause = (1u32 << shift).min(VRR_PROBE_MAX_PAUSE);
+    }
+
+    /// Clears the backoff after a probe that answered.
+    fn probe_succeeded(&mut self) {
+        self.probe_failures = 0;
+        self.probe_pause = 0;
+    }
+
+    /// `true` on the first call only; the caller logs the `use_vrr` failure when it gets `true`.
+    fn first_toggle_failure(&mut self) -> bool {
+        !std::mem::replace(&mut self.toggle_failure_logged, true)
+    }
+}
+
+#[cfg(test)]
+mod vrr_retry_tests {
+    use super::VrrRetry;
+
+    #[test]
+    fn failed_probe_waits_then_retries_with_doubling_pause() {
+        let mut retry = VrrRetry::default();
+        assert!(retry.probe_due(), "first probe runs at once");
+        retry.probe_failed();
+        assert!(!retry.probe_due(), "first failure pauses two passes");
+        assert!(!retry.probe_due(), "first failure pauses two passes");
+        assert!(retry.probe_due(), "then the probe is retried");
+        retry.probe_failed();
+        let skipped = (0..4).filter(|_| !retry.probe_due()).count();
+        assert_eq!(skipped, 4, "second failure pauses four passes");
+    }
+
+    #[test]
+    fn pause_is_capped_and_success_clears_it() {
+        let mut retry = VrrRetry::default();
+        for _ in 0..40 {
+            retry.probe_failed();
+        }
+        assert_eq!(retry.probe_pause, super::VRR_PROBE_MAX_PAUSE);
+        retry.probe_succeeded();
+        assert_eq!(retry, VrrRetry::default());
+        assert!(retry.probe_due());
+    }
+
+    #[test]
+    fn toggle_failure_is_reported_once_per_output() {
+        let mut retry = VrrRetry::default();
+        assert!(retry.first_toggle_failure());
+        assert!(!retry.first_toggle_failure());
+        assert!(!retry.first_toggle_failure());
+        let mut other = VrrRetry::default();
+        assert!(other.first_toggle_failure(), "a second output logs its own failure");
+    }
 }
 
 /// Consecutive eligible frames required before the fast path is re-entered. Only re-entry is
@@ -1318,6 +1407,8 @@ struct OutputSurface {
     vrr_candidate: bool,
     /// Frames VRR is still held on after the last eligible frame (V16-063 item 1).
     vrr_exit_left: u32,
+    /// Probe backoff and one-time failure log for this output's VRR state.
+    vrr_retry: VrrRetry,
     /// Power property handles looked up once at scan time (V16-063 item 9); empty falls back to a scan.
     power_props: outputs::PowerProps,
     /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
@@ -2305,13 +2396,11 @@ impl Drm {
         // The rubber band moves in the cursor slice, so it is scoped like the cursor: the outputs it
         // covers now, plus those it covered on the last drawn paint.
         let marquee_now = marquee_outputs(state);
-        let marquee_drawn = MARQUEE_OUTPUTS.with(|cell| cell.borrow().clone());
         // Read before `apply_motion` by design: the wake loop below decides which outputs to paint before
         // pending motion is applied. Known gap: a ring that `apply_motion` moves in this same pass is
         // judged on its pre-motion rect, so an output it newly reaches waits for the next paint. Reading
         // after the motion would need the motion moved above the wake loop, which changes the batching.
         let snap_now = snap_outputs(state);
-        let snap_last = snap_drawn();
         // One owned name per paint; the previous name is only borrowed until this loop ends.
         let mut cursor_name = state.output_name_under_pointer();
         let previous_cursor = self.cursor_output.as_deref();
@@ -2354,8 +2443,8 @@ impl Drm {
             // A window-scoped pixel paint wakes the outputs its window overlaps, and a cursor paint wakes
             // the outputs the cursor left or entered.
             let name = out_name.as_str();
-            let overlay = marquee_touches(&marquee_now, &marquee_drawn, name)
-                || snap_touches(&snap_now, &snap_last, name);
+            let overlay = marquee_touches_now_or_drawn(&marquee_now, name)
+                || snap_touches_now_or_drawn(&snap_now, name);
             let affected = overlay
                 || match fast_window {
                     Some(id) => state.output_overlaps_window(name, id),
@@ -2480,9 +2569,9 @@ impl Drm {
             // outputs are woken by the loop above for reasons this plan does not see.
             let clear_ok = fast_window.is_none()
                 && snap_now.is_empty()
-                && snap_last.is_empty()
+                && !snap_drawn_any()
                 && marquee_now.is_empty()
-                && marquee_drawn.is_empty();
+                && MARQUEE_OUTPUTS.with(|cell| cell.borrow().is_empty());
             for (index, out) in self.surfaces.iter_mut().enumerate() {
                 // The pointer as this output shows it: hidden unless it overlaps this output, so an output
                 // the pointer never touches plans Idle and is not repainted for this motion.
@@ -3079,8 +3168,15 @@ impl Drm {
             }
             // VRR is per connector and only for an eligible frame. A failed capability probe is
             // retried next pass; `vrr_enabled` records what the compositor actually accepted.
-            if out.vrr_support.is_none() {
-                out.vrr_support = out.compositor.vrr_supported(out.connector).ok();
+            // A failed probe backs off (2, 4, 8 ... passes) instead of re-querying every pass.
+            if out.vrr_support.is_none() && out.vrr_retry.probe_due() {
+                match out.compositor.vrr_supported(out.connector) {
+                    Ok(support) => {
+                        out.vrr_support = Some(support);
+                        out.vrr_retry.probe_succeeded();
+                    }
+                    Err(_) => out.vrr_retry.probe_failed(),
+                }
             }
             // Held for `vrr::vrr_exit_frames()` frames after the last eligible one (V16-063 item 1).
             let want_vrr = vrr::vrr_with_exit_hold(
@@ -3099,11 +3195,16 @@ impl Drm {
                         out.vrr_enabled = want_vrr;
                         note_stats(|stats| stats.vrr_enabled += 1);
                     }
-                    Err(error) => eprintln!(
-                        "flamewm-wayland: vrr {} failed on {}: {error}",
-                        want_vrr,
-                        out.output.name()
-                    ),
+                    // Logged once per output; the toggle is still attempted on later passes.
+                    Err(error) => {
+                        if out.vrr_retry.first_toggle_failure() {
+                            eprintln!(
+                                "flamewm-wayland: vrr {} failed on {}: {error}",
+                                want_vrr,
+                                out.output.name()
+                            );
+                        }
+                    }
                 }
             }
             // While locked each output shows its own lock surface, or nothing: never the shared

@@ -1,10 +1,11 @@
 //! Main-loop heartbeat watchdog.
 //!
 //! The event loop stores a monotonic millisecond heartbeat once per dispatch iteration (a single
-//! relaxed atomic store). A dedicated thread checks it every second. When the heartbeat is older
-//! than the limit while the session is not intentionally suspended, the thread writes the frozen
-//! main thread's state to stderr and aborts the process: that releases DRM master and the logind
-//! session, so the session supervisor or display manager can take the seat back.
+//! relaxed atomic store). A dedicated thread checks it every quarter of the limit (1..=10 s).
+//! When the heartbeat is older than the limit while the session is not intentionally suspended,
+//! the thread writes the frozen main thread's state to stderr and aborts the process: that
+//! releases DRM master and the logind session, so the session supervisor or display manager can
+//! take the seat back.
 //!
 //! `FLAMEWM_WATCHDOG_MS` overrides the limit in milliseconds; `0` disables the watchdog.
 
@@ -15,8 +16,12 @@ use std::time::{Duration, Instant};
 
 /// Stale heartbeat limit used when `FLAMEWM_WATCHDOG_MS` is unset or unparsable.
 pub const DEFAULT_LIMIT_MS: u64 = 8_000;
-/// How often the watchdog thread checks the heartbeat.
+/// Main-loop beat cadence: the event loop timer that refreshes the heartbeat while idle. It is
+/// not the watchdog thread's period; see [`check_period_for`].
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Thread check period bounds, in milliseconds.
+pub const MIN_CHECK_PERIOD_MS: u64 = 1_000;
+pub const MAX_CHECK_PERIOD_MS: u64 = 10_000;
 /// Env var that overrides the limit; `0` disables the watchdog.
 pub const ENV_LIMIT: &str = "FLAMEWM_WATCHDOG_MS";
 
@@ -92,6 +97,12 @@ pub fn evaluate(now_ms: u64, last_beat: u64, limit_ms: u64, suspended: bool) -> 
     }
 }
 
+/// Thread check period for a stale `limit_ms`: a quarter of the limit, clamped to 1..=10 s. A
+/// freeze is seen within `limit + period`, so a quarter caps the overshoot at 25 percent.
+pub fn check_period_for(limit_ms: u64) -> Duration {
+    Duration::from_millis((limit_ms / 4).clamp(MIN_CHECK_PERIOD_MS, MAX_CHECK_PERIOD_MS))
+}
+
 /// Parses `FLAMEWM_WATCHDOG_MS`: unset or invalid gives [`DEFAULT_LIMIT_MS`], `0` disables.
 pub fn limit_from_env(value: Option<&str>) -> u64 {
     value
@@ -120,8 +131,9 @@ pub fn start() {
 }
 
 fn run_checks(limit: u64) {
+    let period = check_period_for(limit);
     loop {
-        std::thread::sleep(CHECK_INTERVAL);
+        std::thread::sleep(period);
         let verdict = evaluate(
             elapsed_ms(),
             HEARTBEAT.load(Ordering::Relaxed),
@@ -470,6 +482,16 @@ mod tests {
         assert_eq!(limit_from_env(Some(" 2500 ")), 2_500);
         assert_eq!(limit_from_env(Some("soon")), DEFAULT_LIMIT_MS);
         assert_eq!(limit_from_env(Some("-1")), DEFAULT_LIMIT_MS);
+    }
+
+    #[test]
+    fn check_period_is_a_quarter_of_the_limit_clamped_to_one_to_ten_seconds() {
+        assert_eq!(check_period_for(8_000), Duration::from_secs(2));
+        assert_eq!(check_period_for(2_500), Duration::from_secs(1));
+        assert_eq!(check_period_for(1), Duration::from_secs(1));
+        assert_eq!(check_period_for(0), Duration::from_secs(1));
+        assert_eq!(check_period_for(40_000), Duration::from_secs(10));
+        assert_eq!(check_period_for(u64::MAX), Duration::from_secs(10));
     }
 
     #[test]
