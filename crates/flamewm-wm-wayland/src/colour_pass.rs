@@ -159,6 +159,17 @@ pub(crate) fn clear_target(
     Ok(())
 }
 
+/// Whether [`clear_target`] must run before a frame is drawn into a texture of `tex_size`. An
+/// age-0 `render_output` clears and paints the whole output geometry, so a texture exactly the
+/// output's transformed mode size is fully overwritten. Any other size, or an unknown mode, keeps
+/// the clear.
+pub(crate) fn needs_full_clear(
+    tex_size: Size<i32, Physical>,
+    output_size: Option<Size<i32, Physical>>,
+) -> bool {
+    output_size != Some(tex_size)
+}
+
 /// Takes a full-output texture from `slot` when its key matches, else allocates one. Taking the
 /// texture out leaves the slot empty while it is in use, so no borrow is held across GL calls.
 /// Reuse is safe only because every caller clears the whole target with [`clear_target`] after
@@ -211,7 +222,12 @@ pub fn composite_pixels(
     let mut tracker = OutputDamageTracker::from_output(output);
     {
         let mut target = renderer.bind(&mut source_tex)?;
-        clear_target(renderer, &mut target, size)?;
+        let mode = output
+            .current_mode()
+            .map(|m| output.current_transform().transform_size(m.size));
+        if needs_full_clear(size, mode) {
+            clear_target(renderer, &mut target, size)?;
+        }
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
     let (out_key, mut out_tex) = take_texture(renderer, &OUTPUT, size)?;
@@ -272,7 +288,8 @@ pub fn draw_composite(
     }
     let full: Rectangle<i32, Physical> = Rectangle::from_size(size);
     let mut frame = renderer.render(&mut framebuffer, size, Transform::Normal)?;
-    frame.clear(CLEAR.into(), &[full])?;
+    // No framebuffer clear: `texture` was cleared to opaque `CLEAR` above, so the filter quad's
+    // source alpha is 1 everywhere and its blend overwrites every framebuffer pixel it covers.
     {
         let gles: &mut GlesFrame<'_, '_> = frame.borrow_mut();
         let uniforms = [matrix_uniform(matrix)];
@@ -365,6 +382,15 @@ mod tests {
             !may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &other_display)),
             "a rebuilt display must not reuse textures of the old one"
         );
+    }
+
+    #[test]
+    fn full_clear_is_skipped_only_for_a_texture_exactly_the_output_size() {
+        let mode: Size<i32, Physical> = Size::from((1920, 1080));
+        assert!(!needs_full_clear(mode, Some(mode)));
+        assert!(needs_full_clear(Size::from((2048, 1080)), Some(mode)), "larger keeps the clear");
+        assert!(needs_full_clear(Size::from((1280, 720)), Some(mode)), "smaller keeps the clear");
+        assert!(needs_full_clear(mode, None), "an unknown mode keeps the clear");
     }
 
     #[test]
