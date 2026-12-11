@@ -267,3 +267,16 @@ Source: `git log abfa81f2c..HEAD` (only 3a660eb30 is newer), `git status` at thi
 | Terminal resize coalescing (in progress) | terminal, file not in status list | Coalesces resize events so only the last size is applied. | Final size lost or late if the last event is not applied. | Not reviewed; in progress. |
 | ui-x11 motion batch hook (in progress) | ui-x11 crate, file not in status list | Batches pointer motion before dispatch. Explorer motion coalescing depends on it. | Lost or delayed hover if the batch is not flushed. | Not reviewed; in progress. |
 | `image_rgba8_shared` Arc (in progress) | imageviewer decode path, file not in status list | Shares RGBA8 image buffers via Arc. | Stale image if the cache key ignores content. | Not reviewed; in progress. |
+
+## 13. Format v11 golden re-baseline (HEAD 8a1945e62, UNBUILT, UNTESTED)
+
+The pointer-events commit bumps `FORMAT_VERSION` 10 -> 11. Every encoded style record gains one tag byte, and the header version field changes, so both golden pins in `crates/flamewm-render-compiler/src/utilities.rs` are stale. They cannot be recomputed without running the compiler, and the test must keep pinning the bytes, so they stay hardcoded. Re-baseline both with a real run of the two tests:
+
+| test (utilities.rs) | pin to replace | line |
+|---|---|---|
+| `dock_document_is_unchanged_by_utility_migration` | `(284_403, 0x4cf6_ac35_c345_378b)` | ~700 |
+| `settings_hotkeys_document_is_unchanged_by_utility_migration` | `(905_530, 0x3441_4cba_5527_2490)` | ~740 |
+
+Expected direction: length grows by one byte per encoded style (node, hover, active, focus), so both lengths rise. The FNV-1a value changes for certain because of the length and the version header. Record the new values in the test's comment block and confirm the page markup is otherwise unchanged (no markup change in this commit).
+
+Codec tests fixed in the same review: `unknown_version_is_rejected_explicitly` now uses `FORMAT_VERSION + 1` (it used literal 11, which is now a valid version). Added `v11_roundtrip_preserves_pointer_events_none` and `v10_document_decodes_with_pointer_events_auto`.

@@ -136,10 +136,13 @@ fn legacy_rgb8_document_upconverts_to_opaque_rgba8() {
 fn unknown_version_is_rejected_explicitly() {
     let document = roundtrip_node(ImageTreatment::Original);
     let mut bytes = encode(&document).unwrap();
-    bytes[4..6].copy_from_slice(&11u16.to_le_bytes());
-    let error = decode(&bytes).expect_err("version 11 must fail");
+    let future = FORMAT_VERSION + 1;
+    bytes[4..6].copy_from_slice(&future.to_le_bytes());
+    let error = decode(&bytes).expect_err("a future version must fail");
     assert!(
-        error.contains("unsupported FlameWM Render format version 11"),
+        error.contains(&format!(
+            "unsupported FlameWM Render format version {future}"
+        )),
         "unexpected: {error}"
     );
 }
@@ -332,6 +335,27 @@ fn v8_roundtrip_preserves_hide_scrollbars() {
     std::sync::Arc::make_mut(&mut document.nodes[0].style).hide_scrollbars = true;
     let decoded = decode(&encode(&document).unwrap()).unwrap();
     assert!(decoded.nodes[0].style.hide_scrollbars);
+    assert_eq!(decoded, document);
+}
+
+#[test]
+fn v11_roundtrip_preserves_pointer_events_none() {
+    let mut document = roundtrip_node(ImageTreatment::Original);
+    std::sync::Arc::make_mut(&mut document.nodes[0].style).pointer_events = PointerEvents::None;
+    let decoded = decode(&encode(&document).unwrap()).unwrap();
+    assert_eq!(decoded.nodes[0].style.pointer_events, PointerEvents::None);
+    assert_eq!(decoded, document);
+}
+
+#[test]
+fn v10_document_decodes_with_pointer_events_auto() {
+    // The v11 tag is absent from v10 layouts, so the reader must default it to Auto.
+    let mut document = roundtrip_node(ImageTreatment::Original);
+    std::sync::Arc::make_mut(&mut document.nodes[0].style).pointer_events = PointerEvents::None;
+    let bytes = encode_version(&document, FORMAT_VERSION_POINTER_EVENTS_LEGACY).unwrap();
+    let decoded = decode(&bytes).unwrap();
+    assert_eq!(decoded.nodes[0].style.pointer_events, PointerEvents::Auto);
+    std::sync::Arc::make_mut(&mut document.nodes[0].style).pointer_events = PointerEvents::Auto;
     assert_eq!(decoded, document);
 }
 

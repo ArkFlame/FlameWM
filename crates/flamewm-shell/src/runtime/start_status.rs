@@ -66,6 +66,9 @@ impl ShellSurfaces {
                 panel_ui_scale(panel.placement.output.shell_scale_percent),
             )
             .map_err(ui_error)?;
+        // Reopen must paint every pixel: the closed frame may still sit in the retained backbuffer
+        // (no size change on unmap), and the document is clean, so `show` would map the stale frame.
+        runtime.mark_full(self.start).map_err(ui_error)?;
         let rect = start_surface::open(
             runtime,
             panel.panel,
@@ -146,6 +149,9 @@ impl ShellSurfaces {
         runtime: &mut SurfaceRuntime,
         rect: flamewm_api::Rect,
     ) -> Result<(), String> {
+        // Same reopen rule as the Start rail: a flyout closed through `hide` keeps its stale
+        // backbuffer, and a clean document would map that frame.
+        runtime.mark_full(self.start_flyout).map_err(ui_error)?;
         self.map_raise(runtime, self.start_flyout, rect)?;
         self.start_flyout_shown = true;
         Ok(())
@@ -156,7 +162,9 @@ impl ShellSurfaces {
         if !self.start_flyout_shown {
             return Ok(());
         }
-        runtime.close_surface(self.start_flyout).map_err(ui_error)?;
+        // `hide` (not `close_surface`) so the closed flyout drops its retained backbuffer and
+        // backdrop like the Start rail does. The flyout never has a slide, so this unmaps at once.
+        runtime.hide(self.start_flyout).map_err(ui_error)?;
         self.start_flyout_shown = false;
         Ok(())
     }

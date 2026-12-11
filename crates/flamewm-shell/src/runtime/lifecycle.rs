@@ -175,7 +175,12 @@ impl ShellSurfaces {
                 self.start_motion,
                 self.popup_slide.is_some(),
             );
-            if animated {
+            // Start rail and flyout always unmap through `hide`. With no slide, `hide` runs the
+            // full close cleanup (grab release, unmap, backdrop clear, backbuffer release, live
+            // composition forget). `close_surface` skipped that cleanup, so the closed Start frame
+            // stayed in the backbuffer and the live composition and showed as a ghost.
+            let start_surface = surface == self.start || surface == self.start_flyout;
+            if animated || start_surface {
                 runtime.hide(surface).map_err(ui_error)?;
             } else {
                 runtime.close_surface(surface).map_err(ui_error)?;
