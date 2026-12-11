@@ -82,6 +82,16 @@ impl SurfaceController {
             }
         }
         // No slide, or the timeline refused the transition: unmap immediately.
+        self.hide_now(id)
+    }
+
+    /// Unmaps a popup at once, with no slide-out: releases its grab, cancels its slide and drops
+    /// any overlay without playing it. Also runs the close cleanup (backdrop clear, backbuffer
+    /// shrink, live composition forget). `hide` ends here on its immediate path; callers that
+    /// must close without animating reach it through the facade.
+    pub fn hide_now(&mut self, id: SurfaceId) -> Result<(), String> {
+        let display = self.display;
+        let key = id.get();
         self.release_grab(id)?;
         self.slides.cancel(key);
         let instance = self.instance_mut(id)?;
@@ -91,6 +101,8 @@ impl SurfaceController {
         }
         instance.shown = false;
         instance.slide_drawn = None;
+        // Drops a Fade/Lamp overlay still in flight; it is not played (as `close_surface` did).
+        instance.overlay = None;
         // The snapshot is recaptured on the next show, so a closed popup keeps no stale pixels.
         instance.app.clear_surface_backdrop();
         instance.app.clear_node_backdrops();

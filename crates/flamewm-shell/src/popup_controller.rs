@@ -238,6 +238,12 @@ pub fn open_popup(
     runtime
         .move_resize(popup, rect.x, rect.y, width, height)
         .map_err(|error| PopupError::Surface(format!("{error:?}")))?;
+    // Reopen must paint every pixel: a popup closed through `hide` can keep a same-size retained
+    // backbuffer (the close releases only an oversized one), and the document is clean, so `show`
+    // would map the stale frame.
+    runtime
+        .mark_full(popup)
+        .map_err(|error| PopupError::Surface(format!("{error:?}")))?;
     runtime
         .show(popup)
         .map_err(|error| PopupError::Surface(format!("{error:?}")))?;
@@ -247,26 +253,26 @@ pub fn open_popup(
     Ok(rect)
 }
 
-/// Shared dismiss predicate: a configured slide closes through `hide` (slide-out),
-/// otherwise the popup is unmapped at once by the single-turn close owner.
+/// Reports whether a configured slide animates the close. Informational only: `close_popup`
+/// always closes through `hide`, which unmaps at once when no slide is configured.
 #[must_use]
 pub const fn dismiss_animates(slide_configured: bool) -> bool {
     slide_configured
 }
 
-/// Shared close transaction. Slide-out through `hide` when `slide_configured`,
-/// else the immediate single-turn close owner (`close_surface`).
+/// Shared close transaction. Always through `hide`: a configured slide slides out, and without one
+/// `hide` unmaps at once while running the full close cleanup (backdrop clear, backbuffer shrink,
+/// live composition forget) that `close_surface` skips and that leaves a ghost on reopen.
 pub fn close_popup(
     runtime: &mut SurfaceRuntime,
     popup: SurfaceHandle,
     slide_configured: bool,
 ) -> Result<(), PopupError> {
-    let result = if dismiss_animates(slide_configured) {
-        runtime.hide(popup)
-    } else {
-        runtime.close_surface(popup)
-    };
-    result.map_err(|error| PopupError::Surface(format!("{error:?}")))
+    // Both arms of `dismiss_animates` now close through `hide`; the flag only documents the slide.
+    let _ = slide_configured;
+    runtime
+        .hide(popup)
+        .map_err(|error| PopupError::Surface(format!("{error:?}")))
 }
 
 #[cfg(test)]
@@ -275,7 +281,7 @@ mod tests {
     use flamewm_shell_core::popup::START_ACTION_ROW_HEIGHT;
 
     #[test]
-    fn dismiss_routes_through_hide_only_when_a_slide_is_configured() {
+    fn dismiss_animates_only_when_a_slide_is_configured() {
         assert!(
             dismiss_animates(true),
             "configured slide must slide out via hide"

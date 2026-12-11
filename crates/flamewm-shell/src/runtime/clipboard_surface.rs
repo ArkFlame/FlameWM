@@ -25,7 +25,7 @@ impl ShellSurfaces {
         if self.clipboard_output.take().is_none() {
             return Ok(());
         }
-        runtime.close_surface(self.clipboard).map_err(ui_error)
+        runtime.hide(self.clipboard).map_err(ui_error)
     }
 
     #[must_use]

@@ -65,6 +65,8 @@ impl ShellSurfaces {
         runtime
             .move_resize(launcher, rect.x, rect.y, width, height)
             .map_err(ui_error)?;
+        // Reopen after a `hide` close must repaint the whole surface (stale retained backbuffer).
+        runtime.mark_full(launcher).map_err(ui_error)?;
         runtime.show(launcher).map_err(ui_error)?;
         runtime
             .grab_pointer(launcher)
@@ -72,12 +74,12 @@ impl ShellSurfaces {
         Ok(rect)
     }
 
-    /// Closes the Launcher if it is open. Releases its grab through `close_surface`.
+    /// Closes the Launcher if it is open. Releases its grab and runs the full close cleanup through `hide`.
     pub fn close_launcher(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         if self.launcher_output.take().is_none() {
             return Ok(());
         }
-        runtime.close_surface(self.launcher).map_err(ui_error)
+        runtime.hide(self.launcher).map_err(ui_error)
     }
 
     #[must_use]

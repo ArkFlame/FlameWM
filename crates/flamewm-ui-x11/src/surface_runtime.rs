@@ -242,6 +242,12 @@ impl SurfaceRuntime {
         self.controller.hide(surface.0).map_err(Into::into)
     }
 
+    /// Unmaps a surface at once, skipping any configured slide-out (see `hide` for the animated
+    /// close). Use it where a close must not animate and must not keep the pointer grab.
+    pub fn hide_now(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
+        self.controller.hide_now(surface.0).map_err(Into::into)
+    }
+
     /// Root dock rect for slide clipping when this process has no Dock surface (`None` clears).
     pub fn set_external_dock(&mut self, rect: Option<(i32, i32, u32, u32)>) {
         self.controller.set_external_dock(rect);

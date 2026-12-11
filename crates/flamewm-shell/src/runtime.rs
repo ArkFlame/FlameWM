@@ -657,8 +657,8 @@ pub fn dismiss_animates(is_start: bool, start_motion: bool, popup_slide: bool) -
     }
 }
 
-/// Whether a Start toggle-close animates out through `hide` (a configured motion) instead of
-/// the immediate `close_surface` used by Escape, outside clicks, and every other dismiss.
+/// Whether a Start toggle-close animates out through `hide` (a configured motion). Without one,
+/// the Start group still closes through `hide`, which unmaps at once and runs the full cleanup.
 #[must_use]
 pub fn start_toggle_animates(start_motion: bool) -> bool {
     start_motion

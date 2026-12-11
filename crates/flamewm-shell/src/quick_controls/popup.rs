@@ -94,8 +94,11 @@ pub fn prepare_commit(
         .map_err(surface_error)
 }
 
-/// Present (`show`) turn.
+/// Present (`show`) turn. Marks the whole surface dirty first: a popup closed through `hide` can
+/// keep a same-size stale backbuffer (the close shrinks only an oversized one), and a clean
+/// document would otherwise map that frame.
 pub fn present(runtime: &mut SurfaceRuntime, popup: SurfaceHandle) -> Result<(), PopupError> {
+    runtime.mark_full(popup).map_err(surface_error)?;
     runtime.show(popup).map_err(surface_error)
 }
 

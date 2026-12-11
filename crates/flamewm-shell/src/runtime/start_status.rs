@@ -26,8 +26,10 @@ impl ShellSurfaces {
         }
         // A closing Start overlay is reversed by `show`, so it must not be cut short here.
         if start_toggle_animates(self.start_motion) {
+            // Opening Start replaces these at once: `hide` would slide them out and keep their
+            // pointer grab while Start opens, so they close through `hide_now`.
             for surface in [self.task_menu, self.media, self.usage] {
-                runtime.close_surface(surface).map_err(ui_error)?;
+                runtime.hide_now(surface).map_err(ui_error)?;
             }
         } else {
             self.close_transients(runtime)?;
@@ -149,8 +151,9 @@ impl ShellSurfaces {
         runtime: &mut SurfaceRuntime,
         rect: flamewm_api::Rect,
     ) -> Result<(), String> {
-        // Same reopen rule as the Start rail: a flyout closed through `hide` keeps its stale
-        // backbuffer, and a clean document would map that frame.
+        // Same reopen rule as the Start rail: a flyout closed through `hide` can keep a same-size
+        // backbuffer (the release only shrinks an oversized one), and a clean document would map
+        // that stale frame.
         runtime.mark_full(self.start_flyout).map_err(ui_error)?;
         self.map_raise(runtime, self.start_flyout, rect)?;
         self.start_flyout_shown = true;
@@ -162,8 +165,9 @@ impl ShellSurfaces {
         if !self.start_flyout_shown {
             return Ok(());
         }
-        // `hide` (not `close_surface`) so the closed flyout drops its retained backbuffer and
-        // backdrop like the Start rail does. The flyout never has a slide, so this unmaps at once.
+        // `hide` (not `close_surface`) so the closed flyout runs the same close cleanup as the Start
+        // rail: backdrop clear and backbuffer shrink. The flyout never has a slide, so this unmaps
+        // at once.
         runtime.hide(self.start_flyout).map_err(ui_error)?;
         self.start_flyout_shown = false;
         Ok(())

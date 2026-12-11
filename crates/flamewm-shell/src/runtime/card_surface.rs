@@ -40,6 +40,8 @@ impl ShellSurfaces {
         runtime
             .move_resize(surface, rect.x, rect.y, width, height)
             .map_err(ui_error)?;
+        // Reopen after a `hide` close must repaint the whole surface (stale retained backbuffer).
+        runtime.mark_full(surface).map_err(ui_error)?;
         runtime.show(surface).map_err(ui_error)?;
         // No pointer grab, so the WM never focuses this override-redirect card. Typed input needs
         // X focus, handed over the way a grabbed popup gets it.
@@ -54,5 +56,5 @@ pub(super) fn unmap_card(
     surface: SurfaceHandle,
 ) -> Result<(), String> {
     runtime.release_keyboard_focus(surface).map_err(ui_error)?;
-    runtime.close_surface(surface).map_err(ui_error)
+    runtime.hide(surface).map_err(ui_error)
 }

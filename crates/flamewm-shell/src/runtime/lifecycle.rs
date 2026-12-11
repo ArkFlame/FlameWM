@@ -163,6 +163,10 @@ impl ShellSurfaces {
     /// each surface unmaps at once. Reopen paths use it too, so a closing overlay is reversed
     /// by the following `show`.
     pub fn close_transients(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        // Every transient closes through `hide`. With no slide, `hide` runs the full close cleanup
+        // (grab release, unmap, backdrop clear, backbuffer release, live composition forget).
+        // `close_surface` skipped that cleanup: the closed Start frame stayed in the backbuffer and
+        // the live composition and showed as a ghost, and popups kept their blur backdrop.
         for surface in [
             self.start,
             self.start_flyout,
@@ -170,21 +174,7 @@ impl ShellSurfaces {
             self.media,
             self.usage,
         ] {
-            let animated = dismiss_animates(
-                surface == self.start,
-                self.start_motion,
-                self.popup_slide.is_some(),
-            );
-            // Start rail and flyout always unmap through `hide`. With no slide, `hide` runs the
-            // full close cleanup (grab release, unmap, backdrop clear, backbuffer release, live
-            // composition forget). `close_surface` skipped that cleanup, so the closed Start frame
-            // stayed in the backbuffer and the live composition and showed as a ghost.
-            let start_surface = surface == self.start || surface == self.start_flyout;
-            if animated || start_surface {
-                runtime.hide(surface).map_err(ui_error)?;
-            } else {
-                runtime.close_surface(surface).map_err(ui_error)?;
-            }
+            runtime.hide(surface).map_err(ui_error)?;
         }
         self.transient = None;
         self.transient_output = None;
@@ -196,11 +186,7 @@ impl ShellSurfaces {
     /// Close only the context-menu surface; the control owner decides whether an underlying
     /// popup should be restored afterward.
     pub fn close_context_menu(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
-        if dismiss_animates(false, self.start_motion, self.popup_slide.is_some()) {
-            runtime.hide(self.task_menu).map_err(ui_error)?;
-        } else {
-            runtime.close_surface(self.task_menu).map_err(ui_error)?;
-        }
+        runtime.hide(self.task_menu).map_err(ui_error)?;
         self.transient = None;
         self.transient_output = None;
         Ok(())
@@ -263,6 +249,8 @@ impl ShellSurfaces {
         rect: flamewm_api::Rect,
     ) -> Result<(), String> {
         self.prepare_traced(runtime, surface, rect, &GeometryTrace::begin("shell-popup"))?;
+        // Reopen after a `hide` close must repaint the whole surface (see `close_transients`).
+        runtime.mark_full(surface).map_err(ui_error)?;
         runtime.show(surface).map_err(ui_error)?;
         runtime
             .grab_pointer(surface)
