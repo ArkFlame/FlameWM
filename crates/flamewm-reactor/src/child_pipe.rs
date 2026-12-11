@@ -420,6 +420,7 @@ fn write_all_nonblocking<W: Write>(
     mut wait_writable: impl FnMut(&W) -> bool,
 ) -> io::Result<()> {
     let mut started = false;
+    let deadline = Instant::now() + SOCKET_WRITE_PATIENCE;
     while !bytes.is_empty() {
         match writer.write(bytes) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
@@ -432,7 +433,7 @@ fn write_all_nonblocking<W: Write>(
                 return Err(error);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if !wait_writable(&*writer) {
+                if !wait_writable(&*writer) || Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "helper socket stayed full mid-line",
