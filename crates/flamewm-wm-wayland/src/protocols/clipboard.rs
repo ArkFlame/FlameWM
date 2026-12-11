@@ -8,6 +8,8 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +40,9 @@ pub const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UT
 pub const MAX_TEXT_BYTES: usize = 1 << 20;
 /// A source that has not finished sending within this time is not kept.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bytes one readiness turn may read before it yields the loop. Level-triggered, so the rest of a
+/// large selection is read on the next turn.
+const READ_TURN_BYTES: usize = 256 << 10;
 /// Clipboard history length. Klipper's default (`klipper/historymodel.cpp`, `MaxClipItems`).
 pub const HISTORY_LEN: usize = 20;
 /// Total bytes across history entries. Entries are shared with the current selection, so this cap
@@ -355,11 +360,11 @@ impl State {
         timer_token.set(Some(timer));
 
         let mut bytes = Vec::new();
-        // One buffer for the whole transfer: reused by every readiness event instead of a fresh
-        // zeroed 16 KiB array per read.
+        // One buffer for the whole transfer: every read of every turn reuses it.
         let mut chunk = [0_u8; 16 * 1024];
+        // The fd is nonblocking, so a read with nothing queued returns WouldBlock at once.
         let read = handle.insert_source(
-            Generic::new(reader, Interest::READ, Mode::Level),
+            Generic::new(File::from(reader), Interest::READ, Mode::Level),
             move |_, reader, state: &mut State| {
                 // A selection replaced or cleared since this request is not kept: stop reading now.
                 if !state.compat.clipboard.slot(ty).is_current(generation) {
@@ -368,25 +373,16 @@ impl State {
                     }
                     return Ok(PostAction::Remove);
                 }
-                // One read per readiness event; the fd is nonblocking, so a spurious wakeup returns at once.
-                let outcome = match rustix::io::read(&**reader, &mut chunk) {
-                    Ok(0) => Some(Some(std::mem::take(&mut bytes))),
-                    Ok(n) => {
-                        bytes.extend_from_slice(&chunk[..n]);
-                        (bytes.len() > MAX_TEXT_BYTES).then_some(None)
-                    }
-                    Err(error) if error == Errno::INTR || error == Errno::AGAIN => {
-                        return Ok(PostAction::Continue);
-                    }
-                    Err(_) => Some(None),
-                };
-                let Some(bytes) = outcome else {
-                    return Ok(PostAction::Continue);
+                let kept = match read_turn(reader, &mut bytes, &mut chunk, READ_TURN_BYTES) {
+                    // Drained for now, or this turn spent its budget: the source fires again.
+                    Turn::Blocked | Turn::Yield => return Ok(PostAction::Continue),
+                    Turn::Eof => Some(std::mem::take(&mut bytes)),
+                    Turn::Abandon => None,
                 };
                 if let Some(token) = timer_token.take() {
                     state.loop_handle.remove(token);
                 }
-                state.finish_text_read(ty, generation, mime, bytes);
+                state.finish_text_read(ty, generation, mime, kept);
                 Ok(PostAction::Remove)
             },
         );
@@ -507,28 +503,82 @@ fn set_nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
     fcntl_setfl(fd, flags | OFlags::NONBLOCK)
 }
 
-/// Writes all of `bytes` to `fd` without blocking the thread indefinitely. While the reader's pipe
-/// is full, it waits for the fd to become writable, bounded by the time left before `deadline`.
-/// The caller owns the fd and closes it by dropping it.
-fn write_bounded(fd: &OwnedFd, bytes: &[u8], deadline: Instant) -> Result<(), WriteStop> {
-    set_nonblocking(fd).map_err(|_| WriteStop::Failed)?;
-    let mut written = 0;
-    while written < bytes.len() {
-        match rustix::io::write(fd, &bytes[written..]) {
+/// One nonblocking pass: writes `bytes[*written..]` until everything is out (`Ok(true)`) or the
+/// pipe is full (`Ok(false)`). `*written` keeps the progress, so a later pass resumes at that
+/// offset. The fd must already be nonblocking.
+fn write_available(fd: &OwnedFd, bytes: &[u8], written: &mut usize) -> Result<bool, WriteStop> {
+    while *written < bytes.len() {
+        match rustix::io::write(fd, &bytes[*written..]) {
             Ok(0) => return Err(WriteStop::Failed),
-            Ok(n) => written += n,
+            Ok(n) => *written += n,
             Err(error) if error == Errno::INTR => {}
-            Err(error) if error == Errno::AGAIN => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(WriteStop::Deadline);
-                }
-                wait_writable(fd, left).map_err(|_| WriteStop::Failed)?;
-            }
+            Err(error) if error == Errno::AGAIN => return Ok(false),
             Err(_) => return Err(WriteStop::Failed),
         }
     }
+    Ok(true)
+}
+
+/// Writes the rest of `bytes` from `*written` to `fd`, waiting for writability while the reader's
+/// pipe is full, bounded by the time left before `deadline`. The fd must already be nonblocking.
+/// The caller owns the fd and closes it by dropping it.
+fn write_rest(
+    fd: &OwnedFd,
+    bytes: &[u8],
+    written: &mut usize,
+    deadline: Instant,
+) -> Result<(), WriteStop> {
+    while !write_available(fd, bytes, written)? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(WriteStop::Deadline);
+        }
+        wait_writable(fd, left).map_err(|_| WriteStop::Failed)?;
+    }
     Ok(())
+}
+
+/// What one readiness turn of a text read ended with.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// The writer closed its end: the bytes are the whole selection.
+    Eof,
+    /// The pipe is empty for now: wait for the next readiness event.
+    Blocked,
+    /// The turn spent `READ_TURN_BYTES`: more may be queued, so yield the loop.
+    Yield,
+    /// A read failed, or the selection grew past `MAX_TEXT_BYTES`: it is not kept.
+    Abandon,
+}
+
+/// Reads from `reader` into `bytes` until the reader is empty (`WouldBlock`), ends (`Ok(0)`),
+/// fails, grows `bytes` past `MAX_TEXT_BYTES`, or this turn has read `turn_cap` bytes.
+/// Interrupted reads are retried. `chunk` is the reusable read buffer.
+fn read_turn<R: Read>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    chunk: &mut [u8],
+    turn_cap: usize,
+) -> Turn {
+    let mut read_this_turn = 0;
+    loop {
+        if read_this_turn >= turn_cap {
+            return Turn::Yield;
+        }
+        match reader.read(chunk) {
+            Ok(0) => return Turn::Eof,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > MAX_TEXT_BYTES {
+                    return Turn::Abandon;
+                }
+                read_this_turn += n;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Turn::Blocked,
+            Err(_) => return Turn::Abandon,
+        }
+    }
 }
 
 /// Blocks until `fd` is writable or `budget` runs out. An interrupted poll counts as a wake-up; the
@@ -555,6 +605,21 @@ fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
 /// Takes the slot's shared bytes, so the compositor thread never copies the payload. A paste past
 /// the writer cap is refused with a log line; the fd is dropped, so the reader sees EOF.
 pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
+    let deadline = Instant::now() + PASTE_WRITE_DEADLINE;
+    let mut written = 0;
+    // Inline fast path: a paste the pipe takes at once never costs a thread. Only the unwritten
+    // remainder moves to a worker, at the same offset and under the same deadline.
+    let inline = set_nonblocking(&fd)
+        .map_err(|_| WriteStop::Failed)
+        .and_then(|()| write_available(&fd, &bytes, &mut written));
+    match inline {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(stop) => {
+            eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
+            return;
+        }
+    }
     let Some(slot) = WriterSlot::acquire(&PASTE_WRITERS, MAX_PASTE_WRITERS) else {
         eprintln!("flamewm-wayland: paste refused: {MAX_PASTE_WRITERS} writers already live");
         return;
@@ -563,8 +628,8 @@ pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
         .name("paste-writer".to_owned())
         .spawn(move || {
             let _slot = slot;
-            let deadline = Instant::now() + PASTE_WRITE_DEADLINE;
-            if let Err(stop) = write_bounded(&fd, &bytes, deadline) {
+            let mut offset = written;
+            if let Err(stop) = write_rest(&fd, &bytes, &mut offset, deadline) {
                 eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
             }
             // `fd` drops here, closing it on success, deadline or failure.
@@ -716,11 +781,19 @@ mod tests {
     fn stalled_reader_hits_the_deadline_and_the_write_gives_up() {
         let (reader, writer) = std::io::pipe().expect("pipe");
         let fd = OwnedFd::from(writer);
+        set_nonblocking(&fd).expect("nonblocking");
         // Far larger than a pipe buffer, and the reader never reads: the write cannot finish.
         let payload = vec![b'x'; 1 << 20];
         let started = Instant::now();
-        let outcome = write_bounded(&fd, &payload, Instant::now() + Duration::from_millis(100));
+        let mut written = 0;
+        let outcome = write_rest(
+            &fd,
+            &payload,
+            &mut written,
+            Instant::now() + Duration::from_millis(100),
+        );
         assert_eq!(outcome, Err(WriteStop::Deadline));
+        assert!(written < payload.len(), "a stalled pipe cannot take the whole payload");
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "gave up near the deadline, not after the reader"
@@ -734,6 +807,7 @@ mod tests {
         use std::io::Read;
         let (mut reader, writer) = std::io::pipe().expect("pipe");
         let fd = OwnedFd::from(writer);
+        set_nonblocking(&fd).expect("nonblocking");
         let payload = vec![b'y'; 1 << 20];
         let expected = payload.len();
         let drain = std::thread::spawn(move || {
@@ -741,10 +815,154 @@ mod tests {
             reader.read_to_end(&mut got).expect("read");
             got.len()
         });
-        let outcome = write_bounded(&fd, &payload, Instant::now() + Duration::from_secs(5));
+        let mut written = 0;
+        let outcome = write_rest(
+            &fd,
+            &payload,
+            &mut written,
+            Instant::now() + Duration::from_secs(5),
+        );
         drop(fd);
         assert_eq!(outcome, Ok(()));
+        assert_eq!(written, expected);
         assert_eq!(drain.join().expect("drain thread"), expected);
+    }
+
+    #[test]
+    fn inline_pass_stops_on_a_full_pipe_and_the_remainder_resumes_at_its_offset() {
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let fd = OwnedFd::from(writer);
+        set_nonblocking(&fd).expect("nonblocking");
+        let payload: Vec<u8> = (0..1_usize << 20).map(|i| (i % 251) as u8).collect();
+        let mut written = 0;
+        assert_eq!(write_available(&fd, &payload, &mut written), Ok(false));
+        assert!(written > 0 && written < payload.len(), "stopped partway: {written}");
+        let first = written;
+        let expected = payload.clone();
+        let drain = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).expect("read");
+            got
+        });
+        let outcome = write_rest(
+            &fd,
+            &payload,
+            &mut written,
+            Instant::now() + Duration::from_secs(10),
+        );
+        drop(fd);
+        assert_eq!(outcome, Ok(()));
+        assert!(written > first);
+        let got = drain.join().expect("drain thread");
+        assert!(got == expected, "the reader sees every byte once, in order");
+    }
+
+    /// Scripted reader: each step is data or an error; once exhausted it reports end of file.
+    struct Script(VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(error)) => Err(error),
+                Some(Ok(data)) => {
+                    assert!(data.len() <= buf.len(), "a script step must fit the chunk");
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
+            }
+        }
+    }
+
+    /// Reader that never runs dry.
+    struct Endless;
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(b'z');
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_turn_reads_until_the_pipe_is_empty_then_waits_for_the_next_event() {
+        let mut reader = Script(
+            vec![
+                Ok(b"abc".to_vec()),
+                Ok(b"def".to_vec()),
+                Err(std::io::Error::from(ErrorKind::WouldBlock)),
+            ]
+            .into(),
+        );
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8];
+        let turn = read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX);
+        assert_eq!(turn, Turn::Blocked);
+        assert_eq!(bytes, b"abcdef");
+    }
+
+    #[test]
+    fn a_turn_ends_at_end_of_file_with_the_whole_selection() {
+        let mut reader = Script(vec![Ok(b"done".to_vec())].into());
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8];
+        assert_eq!(
+            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            Turn::Eof
+        );
+        assert_eq!(bytes, b"done");
+    }
+
+    #[test]
+    fn a_turn_yields_after_its_byte_budget_and_keeps_what_it_read() {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let turn = read_turn(&mut Endless, &mut bytes, &mut chunk, 4096);
+        assert_eq!(turn, Turn::Yield);
+        assert_eq!(bytes.len(), 4096);
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_inside_the_turn() {
+        let mut reader = Script(
+            vec![
+                Err(std::io::Error::from(ErrorKind::Interrupted)),
+                Ok(b"hi".to_vec()),
+                Err(std::io::Error::from(ErrorKind::WouldBlock)),
+            ]
+            .into(),
+        );
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8];
+        assert_eq!(
+            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            Turn::Blocked
+        );
+        assert_eq!(bytes, b"hi");
+    }
+
+    #[test]
+    fn a_selection_past_the_cap_is_abandoned_mid_turn() {
+        let steps: Vec<std::io::Result<Vec<u8>>> =
+            (0..17).map(|_| Ok(vec![b'a'; 64 << 10])).collect();
+        let mut reader = Script(steps.into());
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 64 << 10];
+        assert_eq!(
+            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            Turn::Abandon
+        );
+    }
+
+    #[test]
+    fn a_read_error_abandons_the_selection() {
+        let mut reader = Script(vec![Err(std::io::Error::from(ErrorKind::BrokenPipe))].into());
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8];
+        assert_eq!(
+            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            Turn::Abandon
+        );
     }
 
     fn arc(text: &str) -> Arc<[u8]> {
