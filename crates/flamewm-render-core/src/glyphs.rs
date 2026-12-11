@@ -159,6 +159,13 @@ struct GlyphEntry {
     used: u64,
 }
 
+/// Face choice for one fallback character plus the tick of its last use. `face: None` caches a
+/// miss, so characters no installed font maps are not re-searched on every paint.
+struct FallbackEntry {
+    face: Option<usize>,
+    used: u64,
+}
+
 /// One measured advance plus the tick of its last use.
 struct AdvanceEntry {
     width: f32,
@@ -324,7 +331,7 @@ struct FontCache {
     /// Which `faces` entry a file opened as, so one face serves every character it covers.
     face_files: HashMap<std::path::PathBuf, usize>,
     /// Face indices for characters `font` lacks, including misses, scoped to a text style.
-    fallbacks: FastMap<GlyphKey, Option<usize>>,
+    fallbacks: FastMap<GlyphKey, FallbackEntry>,
     glyphs: FastMap<GlyphKey, GlyphEntry>,
     /// Coverage bytes held by `glyphs`, kept in sync on insert, eviction and trim.
     glyph_bytes: usize,
@@ -414,15 +421,18 @@ impl FontCache {
         if self.font.lookup_glyph_index(*c) != 0 {
             return None;
         }
-        if let Some(found) = self.fallbacks.get(key) {
-            return *found;
+        let now = self.tick();
+        if let Some(entry) = self.fallbacks.get_mut(key) {
+            entry.used = now;
+            return entry.face;
         }
-        let found = self.load_fallback(*c, style.language.as_deref());
+        let face = self.load_fallback(*c, style.language.as_deref());
         if self.fallbacks.len() >= CACHE_LIMIT {
-            self.fallbacks.clear();
+            // Drop only the coldest eighth: hot fallback characters keep their faces and misses.
+            let _ = evict_cold_batch(&mut self.fallbacks, |entry| entry.used);
         }
-        self.fallbacks.insert(key.clone(), found);
-        found
+        self.fallbacks.insert(key.clone(), FallbackEntry { face, used: now });
+        face
     }
 
     /// Opens the installed face fontconfig names for `c` (once per file) and reports its index when it really maps `c`.
@@ -1725,6 +1735,30 @@ mod tests {
                 language: None,
             },
         )
+    }
+
+    #[test]
+    fn fallback_cache_batch_eviction_keeps_hot_and_negative_entries() {
+        let mut fallbacks: FastMap<GlyphKey, FallbackEntry> = FastMap::default();
+        for index in 0..CACHE_LIMIT {
+            // Index 0 is the hot entry (a real face); every other entry is a cold cached miss.
+            let face = if index == 0 { Some(3) } else { None };
+            let used = if index == 0 { u64::MAX } else { index as u64 + 1 };
+            fallbacks.insert(glyph_key('a', index as u32), FallbackEntry { face, used });
+        }
+        let evicted = evict_cold_batch(&mut fallbacks, |entry| entry.used);
+        assert_eq!(evicted.len(), CACHE_LIMIT / 8, "one eighth evicted, not the whole table");
+        assert_eq!(fallbacks.len(), CACHE_LIMIT - CACHE_LIMIT / 8);
+        let hot = fallbacks.get(&glyph_key('a', 0)).expect("hot entry survives");
+        assert_eq!(hot.face, Some(3), "positive face kept");
+        assert!(
+            fallbacks.values().any(|entry| entry.face.is_none()),
+            "negative lookups stay cached after a batch eviction"
+        );
+        assert!(
+            !fallbacks.contains_key(&glyph_key('a', 1)),
+            "coldest miss evicted first"
+        );
     }
 
     #[test]

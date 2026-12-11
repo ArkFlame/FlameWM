@@ -105,6 +105,9 @@ fn lowercase_if_needed(s: &str) -> Cow<'_, str> {
 pub const GENERIC_APP_ICON: &str = "application-x-executable";
 /// Bound on visible requests waiting for worker queue capacity.
 const RETRY_CAP: usize = 64;
+/// Upper bound on coalesced in-flight keys per target. A slot holds a handful of name and size
+/// variants at once; the cap only bites if worker replies stall, and bounds the per-target `Vec`.
+const PENDING_PER_TARGET_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconTarget {
@@ -194,11 +197,13 @@ impl PendingSet {
     }
 
     fn insert(&mut self, req: &IconRequest) {
-        self.by_target.entry(req.target).or_default().push((
-            req.name.clone(),
-            req.width,
-            req.height,
-        ));
+        let entries = self.by_target.entry(req.target).or_default();
+        if entries.len() >= PENDING_PER_TARGET_CAP {
+            // Past the cap the key is not coalesced. Its reply still arrives and `remove` is a
+            // no-op for an absent key, so the only cost is one duplicate resolve.
+            return;
+        }
+        entries.push((req.name.clone(), req.width, req.height));
     }
 
     fn remove(&mut self, target: IconTarget, name: &str, width: u32, height: u32) {
@@ -733,6 +738,30 @@ mod tests {
         assert_eq!(resolver.theme_generation(), 4);
         assert_eq!(resolver.shared_index().generation, 4);
         assert!(!second, "second refresh inside 5s must be throttled");
+    }
+
+    #[test]
+    fn pending_set_caps_each_target_and_keeps_other_targets_open() {
+        let mut pending = PendingSet::default();
+        let request = |target: IconTarget, index: usize| IconRequest {
+            target,
+            generation: 1,
+            name: format!("icon-{index}"),
+            width: 24,
+            height: 24,
+        };
+        for index in 0..(PENDING_PER_TARGET_CAP + 8) {
+            pending.insert(&request(IconTarget::TaskSlot(0), index));
+        }
+        assert_eq!(pending.len(), PENDING_PER_TARGET_CAP, "one target stops at the cap");
+        assert!(!pending.contains(IconTarget::TaskSlot(0), "icon-40", 24, 24));
+        pending.insert(&request(IconTarget::DockSlot(1), 0));
+        assert!(pending.contains(IconTarget::DockSlot(1), "icon-0", 24, 24));
+        assert_eq!(pending.len(), PENDING_PER_TARGET_CAP + 1, "task at cap, plus one dock key");
+        pending.remove(IconTarget::TaskSlot(0), "icon-0", 24, 24);
+        pending.insert(&request(IconTarget::TaskSlot(0), 99));
+        assert!(pending.contains(IconTarget::TaskSlot(0), "icon-99", 24, 24));
+        assert!(!pending.contains(IconTarget::TaskSlot(0), "icon-0", 24, 24));
     }
 
     #[test]
