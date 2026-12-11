@@ -124,8 +124,8 @@ fn rapid_back_forward_returns_to_original_cursor() {
 fn changed_directory_is_refreshed_after_failed_candidate() {
     let (mut app,scans)=app();
     app.navigate(PathBuf::from("/missing"));
-    app.wake(WorkerResult::DirChanged);
-    app.wake(WorkerResult::DirChanged);
+    app.wake(WorkerResult::DirChanged(None));
+    app.wake(WorkerResult::DirChanged(None));
     result(&mut app,&scans,Err(std::io::ErrorKind::NotFound.into()));
     let WorkerJob::Scan{path,..}=scans.try_recv().expect("expected refresh") else {panic!("expected refresh")};
     assert_eq!(path,Path::new("/a"));
@@ -138,7 +138,7 @@ fn dirty_notification_does_not_replace_newer_success() {
     let (mut app,scans)=app();
     app.navigate(PathBuf::from("/old"));
     let WorkerJob::Scan{generation,path,..}=scans.recv().unwrap() else {panic!("expected scan")};
-    app.wake(WorkerResult::DirChanged);
+    app.wake(WorkerResult::DirChanged(None));
     app.navigate(PathBuf::from("/new"));
     app.wake(WorkerResult::Scanned{generation,path,entries:Err(std::io::ErrorKind::NotFound.into())});
     let WorkerJob::Scan{generation:g2,path:p2,..}=scans.try_recv().expect("newer candidate") else {panic!("expected scan")};
@@ -156,7 +156,7 @@ fn cancelling_pending_navigation_refreshes_the_committed_directory() {
     let (mut app,scans)=app();
     app.navigate(PathBuf::from("/pending"));
     let WorkerJob::Scan{generation,path,..}=scans.recv().unwrap() else {panic!("expected scan")};
-    app.wake(WorkerResult::DirChanged);
+    app.wake(WorkerResult::DirChanged(None));
     app.request_listing();
     let WorkerJob::Scan{path:refreshed,..}=scans.try_recv().expect("expected refresh") else {panic!("expected scan")};
     assert_eq!(refreshed,Path::new("/a"));

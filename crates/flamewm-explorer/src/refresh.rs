@@ -250,8 +250,8 @@ pub fn union_changed(
 
 /// Facts of the last complete listing of one folder, kept by the scan worker. A live refresh lists
 /// names again (cheap readdir) and copies the cached size, time and lock state onto rows whose name
-/// and kind are unchanged. Only new names and the rotating window are lstat'ed. The watcher event
-/// carries no names to the UI, so the window is what bounds staleness of an unchanged name.
+/// and kind are unchanged. Only new names and the changed names are lstat'ed. When the watcher
+/// cannot name the changes (overflow, invalidation, cap), the rotating window bounds staleness.
 #[derive(Debug, Default)]
 pub struct FactCache {
     path: PathBuf,
@@ -263,7 +263,12 @@ impl FactCache {
     /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. With
     /// `changed` names known, only those names (and new rows) stay pending; otherwise the rotating
     /// window stays pending. Returns how many rows were carried.
-    pub fn carry_into(&self, dir: &Path, listing: &mut [Entry], changed: Option<&[OsString]>) -> usize {
+    pub fn carry_into(
+        &self,
+        dir: &Path,
+        listing: &mut [Entry],
+        changed: Option<&[OsString]>,
+    ) -> usize {
         if self.path != dir {
             return 0;
         }
@@ -323,14 +328,18 @@ pub struct DirWatch {
 }
 
 impl DirWatch {
-    pub fn spawn(dir: &Path, notify: impl Fn() + Send + 'static) -> io::Result<Self> {
+    /// `notify` gets the changed child names of the burst, or `None` when they are unknown.
+    pub fn spawn(
+        dir: &Path,
+        notify: impl Fn(Option<Vec<OsString>>) + Send + 'static,
+    ) -> io::Result<Self> {
         Self::spawn_counting(dir, notify, None)
     }
 
     /// `wakeups` counts every return from `poll`; tests use it to prove an idle watch does not tick.
     fn spawn_counting(
         dir: &Path,
-        notify: impl Fn() + Send + 'static,
+        notify: impl Fn(Option<Vec<OsString>>) + Send + 'static,
         wakeups: Option<Arc<AtomicUsize>>,
     ) -> io::Result<Self> {
         let mut inotify = Inotify::init()?;
@@ -406,10 +415,12 @@ impl DirWatch {
                         pending = None;
                         burst_start = None;
                         let events = std::mem::take(&mut pending_events);
-                        // The app has no per-path listing API: `notify` requests one complete
-                        // listing either way. The plan keeps the cap decision explicit, so a
-                        // capped burst discards its touched set instead of applying it.
-                        plan_refresh(&events).apply(&notify, |_| notify());
+                        // `notify` requests one complete listing either way; the names only pick
+                        // which rows re-stat. A rescanned burst reports unknown names, so the
+                        // rotating window takes over. The names are capped in `changed_names`.
+                        let names = changed_names(&events);
+                        plan_refresh(&events)
+                            .apply(|| notify(None), |_| notify(names.clone()));
                     }
                 }
             })?;
@@ -493,7 +504,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let (tx, rx) = mpsc::channel();
-        let watch = DirWatch::spawn(&dir, move || {
+        let watch = DirWatch::spawn(&dir, move |_| {
             let _ = tx.send(());
         })
         .unwrap();
@@ -514,7 +525,7 @@ mod tests {
         let fired_in = Arc::clone(&fired);
         let watch = DirWatch::spawn_counting(
             &dir,
-            move || {
+            move |_| {
                 fired_in.fetch_add(1, Ordering::Relaxed);
             },
             Some(Arc::clone(&wakeups)),
@@ -545,7 +556,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fired = Arc::new(AtomicUsize::new(0));
         let fired_in = Arc::clone(&fired);
-        let watch = DirWatch::spawn(&dir, move || {
+        let watch = DirWatch::spawn(&dir, move |_| {
             fired_in.fetch_add(1, Ordering::Relaxed);
         })
         .unwrap();
@@ -761,10 +772,10 @@ mod fact_cache_tests {
     fn small_listings_and_other_folders_carry_nothing() {
         let cache = FactCache::after_listing(None, Path::new("/d"), &folder(3));
         let mut fresh = readdir(3);
-        assert_eq!(cache.carry_into(Path::new("/d"), &mut fresh), 0);
+        assert_eq!(cache.carry_into(Path::new("/d"), &mut fresh, None), 0);
         assert!(fresh.iter().all(|row| row.facts_pending));
         let mut big = readdir(600);
-        assert_eq!(cache.carry_into(Path::new("/other"), &mut big), 0);
+        assert_eq!(cache.carry_into(Path::new("/other"), &mut big, None), 0);
     }
 
     #[test]
@@ -772,7 +783,7 @@ mod fact_cache_tests {
         let dir = Path::new("/d");
         let cache = FactCache::after_listing(None, dir, &folder(600));
         let mut fresh = readdir(600);
-        assert_eq!(cache.carry_into(dir, &mut fresh), 400);
+        assert_eq!(cache.carry_into(dir, &mut fresh, None), 400);
         assert!(fresh[0].facts_pending);
         assert!(fresh[199].facts_pending);
         assert!(!fresh[200].facts_pending);
@@ -785,7 +796,7 @@ mod fact_cache_tests {
         let mut cache = FactCache::after_listing(None, dir, &folder(600));
         for refresh in 0..3 {
             let mut fresh = readdir(600);
-            cache.carry_into(dir, &mut fresh);
+            cache.carry_into(dir, &mut fresh, None);
             // The disk now holds 42 bytes for f450. A pending row is what the fill would stat.
             for row in fresh.iter_mut().filter(|row| row.facts_pending) {
                 row.size = if row.name == "f450" { 42 } else { 1 };
@@ -811,10 +822,87 @@ mod fact_cache_tests {
         fresh[5].name = "g5".into();
         fresh[5].path = PathBuf::from("/d/g5");
         fresh.remove(6);
-        let carried = cache.carry_into(dir, &mut fresh);
+        let carried = cache.carry_into(dir, &mut fresh, None);
         assert_eq!(carried, 399);
         assert!(fresh[5].facts_pending);
         assert!(fresh.iter().all(|row| row.name != "f6"));
         assert!(!fresh[300].facts_pending);
+    }
+
+    fn event(kind: WatchEventKind, name: &str) -> WatchEvent {
+        WatchEvent {
+            kind,
+            path: PathBuf::from(name),
+            cookie: 0,
+        }
+    }
+
+    fn names(list: &[&str]) -> Option<Vec<OsString>> {
+        Some(list.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn named_refresh_restats_only_the_named_rows() {
+        let dir = Path::new("/d");
+        let cache = FactCache::after_listing(None, dir, &folder(600));
+        let mut fresh = readdir(600);
+        let changed = [OsString::from("f5")];
+        // Names known: the rotating window (rows 0..200) is not re-stat'ed, only f5 is pending.
+        assert_eq!(cache.carry_into(dir, &mut fresh, Some(&changed[..])), 599);
+        assert!(fresh[5].facts_pending);
+        assert!(!fresh[0].facts_pending);
+        assert!(!fresh[199].facts_pending);
+        assert_eq!(fresh[300].size, 300);
+    }
+
+    #[test]
+    fn changed_names_collects_distinct_children() {
+        let burst = [
+            event(WatchEventKind::Create, "a"),
+            event(WatchEventKind::Modify, "b"),
+            event(WatchEventKind::Modify, "a"),
+        ];
+        assert_eq!(changed_names(&burst), names(&["a", "b"]));
+    }
+
+    #[test]
+    fn changed_names_is_unknown_on_overflow_invalidation_or_nameless_events() {
+        let overflow = [event(WatchEventKind::Overflow, "")];
+        assert_eq!(changed_names(&overflow), None);
+        let invalidated = [event(WatchEventKind::Invalidated, "")];
+        assert_eq!(changed_names(&invalidated), None);
+        let folder_itself = [
+            event(WatchEventKind::Modify, "a"),
+            event(WatchEventKind::Modify, ""),
+        ];
+        assert_eq!(changed_names(&folder_itself), None);
+        assert_eq!(changed_names(&[]), None, "an empty burst names nothing");
+    }
+
+    #[test]
+    fn changed_names_caps_at_max_and_keeps_exactly_max() {
+        let at_cap: Vec<WatchEvent> = (0..MAX_CHANGED_NAMES)
+            .map(|i| event(WatchEventKind::Create, &format!("n{i}")))
+            .collect();
+        assert_eq!(changed_names(&at_cap).map(|v| v.len()), Some(MAX_CHANGED_NAMES));
+        let mut over = at_cap.clone();
+        over.push(event(WatchEventKind::Create, "one_more"));
+        assert_eq!(changed_names(&over), None);
+    }
+
+    #[test]
+    fn union_absorbs_unknown_and_respects_the_cap() {
+        assert_eq!(
+            union_changed(names(&["a"]), names(&["b", "a"])),
+            names(&["a", "b"])
+        );
+        assert_eq!(union_changed(None, names(&["b"])), None);
+        assert_eq!(union_changed(names(&["a"]), None), None);
+        let carried: Vec<OsString> = (0..200).map(|i| OsString::from(format!("c{i}"))).collect();
+        let fresh: Vec<OsString> = (0..100).map(|i| OsString::from(format!("d{i}"))).collect();
+        assert_eq!(union_changed(Some(carried.clone()), Some(fresh)), None);
+        let repeat: Vec<OsString> = (0..150).map(|i| OsString::from(format!("c{i}"))).collect();
+        let merged = union_changed(Some(carried), Some(repeat)).expect("duplicates fit");
+        assert_eq!(merged.len(), 200);
     }
 }

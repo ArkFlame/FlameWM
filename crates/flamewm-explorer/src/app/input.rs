@@ -537,11 +537,11 @@ impl ExplorerApp {
                 Ok(local)=>self.open(&local),
                 Err(message)=>self.model.status=message,
             },
-            WorkerResult::DirChanged=>{
-                // Deferred changes keep the dirty flag: uncover, or the next listing, consumes it.
-                // A busy or dialog-blocked change used to be dropped, leaving a stale listing.
-                if flamewm_explorer::refresh::defer_directory_change(self.hidden.is_hidden(),self.pending_navigation.is_some(),self.busy,self.dialog.is_some()) {self.pending_directory_dirty=true;}
-                else {self.request_listing();}
+            WorkerResult::DirChanged(names)=>{
+                // Deferred changes keep the dirty flag and their names: uncover, or the next listing,
+                // consumes them. A busy or dialog-blocked change used to be dropped, leaving a stale listing.
+                self.note_directory_change(names);
+                if !flamewm_explorer::refresh::defer_directory_change(self.hidden.is_hidden(),self.pending_navigation.is_some(),self.busy,self.dialog.is_some()) {self.request_listing();}
             },
             WorkerResult::ScrollTick=>self.step_scroll(),
             WorkerResult::ResizeFlush=>self.flush_resize(),

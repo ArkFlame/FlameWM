@@ -131,9 +131,20 @@ impl ExplorerApp {
     }
 
     /// Lists the current folder without clearing transient feedback (used by live refresh).
+    /// Records one watcher change. Coalesced changes union their names; an unknown change makes the
+    /// whole pending set unknown, so the next refresh falls back to the rotating window.
+    pub(crate) fn note_directory_change(&mut self,names:Option<Vec<std::ffi::OsString>>) {
+        self.pending_directory_names=if self.pending_directory_dirty {
+            flamewm_explorer::refresh::union_changed(self.pending_directory_names.take(),names)
+        } else {names};
+        self.pending_directory_dirty=true;
+    }
+
+    /// Lists the current folder without clearing transient feedback (used by live refresh).
     pub(crate) fn request_listing(&mut self) {
         self.pending_navigation=None;
         self.pending_directory_dirty=false;
+        let changed=self.pending_directory_names.take();
         // A live refresh keeps the rows on screen: the worker sends one complete listing in display
         // order and the UI merge-updates it. A fresh load (empty pane or new path) still streams
         // batches so its first rows paint early.
@@ -151,11 +162,13 @@ impl ExplorerApp {
             self.watched=Some(path.clone());
             self.watch=self.events.as_ref().and_then(|(tx,wake)|{
                 let (tx,wake)=(tx.clone(),wake.try_clone().ok()?);
-                DirWatch::spawn(&path,move||{if tx.send(WorkerResult::DirChanged).is_ok() {let _=(&wake).write_all(&[1]);}}).ok()
+                DirWatch::spawn(&path,move|names|{if tx.send(WorkerResult::DirChanged(names)).is_ok() {let _=(&wake).write_all(&[1]);}}).ok()
             });
         }
         self.model.status="Loading directory…".into();
-        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:!refresh}).is_err() {
+        // Only a live refresh re-stats by name; a fresh load streams and ignores the names.
+        let changed=if refresh {changed} else {None};
+        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:!refresh,changed}).is_err() {
             self.model.status="File worker unavailable".into();
         }
     }
@@ -231,7 +244,7 @@ impl ExplorerApp {
         if let Some(cancel)=self.remote_cancel.take() {cancel.cancel();}
         self.pending_navigation=Some((generation,self.model.active,candidate));
         self.model.status="Loading directory…".into();
-        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:true}).is_err() {
+        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:true,changed:None}).is_err() {
             self.pending_navigation=None;
             if self.pending_directory_dirty {self.request_listing();}
             self.model.tab_mut().loading=false;

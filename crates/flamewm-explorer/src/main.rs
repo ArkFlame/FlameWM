@@ -145,7 +145,15 @@ impl RowDrag {
 }
 
 enum WorkerJob {
-    Scan {generation:u64,path:PathBuf,hidden:bool,sort:ColumnSort,stream:bool},
+    /// `changed` names the children a live refresh must re-stat; `None` is unknown (rotating window).
+    Scan {
+        generation:u64,
+        path:PathBuf,
+        hidden:bool,
+        sort:ColumnSort,
+        stream:bool,
+        changed:Option<Vec<std::ffi::OsString>>,
+    },
     Transfer {sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,conflict:Conflict,cancel:CancellationToken},
     Drop {sources:Vec<PathBuf>,directory:PathBuf,force_copy:bool,cancel:CancellationToken},
     Trash {paths:Vec<PathBuf>},
@@ -197,8 +205,8 @@ enum WorkerResult {
     ScrollTick,
     /// Search worker has a new poll result; the app drains it on the UI thread.
     SearchTick,
-    /// Directory watcher saw a change in the listed folder.
-    DirChanged,
+    /// Directory watcher saw a change in the listed folder: the changed child names, or `None` if unknown.
+    DirChanged(Option<Vec<std::ffi::OsString>>),
     /// Outcome of a background "Convert to" run; the listing refreshes on success.
     Converted(Result<PathBuf,String>),
     /// Outcome of a background "Extract here" run; the listing refreshes on success.
@@ -300,6 +308,8 @@ struct ExplorerApp {
     model:Explorer, tx:Sender<WorkerJob>, scan_tx:Sender<WorkerJob>,
     pending_navigation:Option<(u64,usize,flamewm_explorer::Tab)>,
     pending_directory_dirty:bool,
+    /// Names changed since the last listing while `pending_directory_dirty`; `None` is unknown.
+    pending_directory_names:Option<Vec<std::ffi::OsString>>,
     chooser_tx:Sender<ChooserJob>, chooser:Option<OpenWithChooser>,
     // Row thumbnails: the cache and the image id each row slot currently shows. `project` takes `&self`, hence the cells.
     thumbs:RefCell<Thumbnails>, thumb_queue:Option<Arc<thumbs::ThumbQueue>>, thumb_bound:RefCell<[Option<u64>;ROW_SLOTS]>,

@@ -2,7 +2,7 @@
 //! Pure move out of main.rs; each loop talks to the UI through the shared wake socket.
 use super::*;
 use std::sync::{Mutex,OnceLock};
-use flamewm_explorer::refresh::FactCache;
+use flamewm_explorer::refresh::{FactCache,union_changed};
 
 /// Longest a decoded thumbnail waits before its result is announced while more jobs are queued. A
 /// fast burst (icons, small SVGs) used to wake the UI and run a full projection per decode; now at
@@ -198,6 +198,22 @@ fn visible_fact_window()->std::ops::Range<usize> {
 
 /// Streams each listing as sorted batches (first rows paint early), then sends the complete sorted listing.
 /// A newer queued scan abandons the current one while reading, including hidden-only directories.
+/// Changed names a job still owes its listing: a refresh with unknown names owes unknown.
+fn owed_names(job:&WorkerJob)->Option<Vec<std::ffi::OsString>> {
+    match job {WorkerJob::Scan{changed,..}=>changed.clone(),_=>None}
+}
+
+/// The newer job inherits the names a superseded job still owes, so no name change is lost when a
+/// refresh is cancelled. Unknown on either side stays unknown.
+fn supersede_names(owed:Option<Vec<std::ffi::OsString>>,newer:WorkerJob)->WorkerJob {
+    match newer {
+        WorkerJob::Scan{generation,path,hidden,sort,stream,changed}=>WorkerJob::Scan{
+            generation,path,hidden,sort,stream,changed:union_changed(owed,changed),
+        },
+        other=>other,
+    }
+}
+
 pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wake:UnixStream) {
     let mut next:Option<WorkerJob>=None;
     // Facts of the last complete listing this thread filled; a live refresh of the same folder reuses them.
@@ -208,13 +224,14 @@ pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, m
             None=>match rx.recv() {Ok(job)=>job,Err(_)=>return},
         };
         // Obsolete queued navigation requests must never block the latest scan.
-        while let Ok(newer)=rx.try_recv() { job=newer; }
-        let WorkerJob::Scan{generation,path,hidden,sort,stream}=job else {continue};
+        while let Ok(newer)=rx.try_recv() { job=supersede_names(owed_names(&job),newer); }
+        let WorkerJob::Scan{generation,path,hidden,sort,stream,changed}=job else {continue};
+        let owed=changed.clone();
         let mut all=Vec::new();
         let mut first=true;
         // A newer queued job cancels this scan and any metadata fill still running for it.
         let mut newer_job=||{
-            if let Ok(newer)=rx.try_recv() { next=Some(newer); true } else { false }
+            if let Ok(newer)=rx.try_recv() { next=Some(supersede_names(owed.clone(),newer)); true } else { false }
         };
         let streamed=list_directory_streamed_cancellable(&path,hidden,|mut batch|{
             // The worker sorts in the exact display order, so the UI thread installs the listing
@@ -237,10 +254,11 @@ pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, m
                 // row's facts before the listing is final. A name listing ships its rows now and fills the rest.
                 let eager=!stream||matches!(sort.column,Column::Size|Column::Modified);
                 if eager {
-                    // A live refresh copies the facts the cache can vouch for; only new names and the
-                    // rotating restat window are lstat'ed. The first listing of a folder has no cache.
+                    // A live refresh copies the facts the cache can vouch for. Known changed names are
+                    // the only rows lstat'ed besides new names; unknown names fall back to the rotating
+                    // window. The first listing of a folder has no cache.
                     if let Some(known)=cache.as_ref().filter(|_|!stream) {
-                        known.carry_into(&path,&mut all);
+                        known.carry_into(&path,&mut all,changed.as_deref());
                     }
                     if !fill_entry_facts_cancellable(&mut all,||0..usize::MAX,|_|true,&mut newer_job) { continue; }
                     cache=Some(FactCache::after_listing(cache.as_ref(),&path,&all));
