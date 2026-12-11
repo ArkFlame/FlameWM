@@ -265,10 +265,10 @@ impl State {
         self.refresh_cursor_status();
     }
 
-    /// Forgets the captured window and the hidden-cursor owner. Called when a session lock starts,
-    /// so no pre-lock capture or cursor ownership survives behind the lock screen.
     /// Drops only the cached capture rect (VT pause): the hidden owner and released owner stay recorded.
     pub(crate) fn clear_captured_rect(&mut self) {
+    /// Forgets the captured window and the hidden-cursor owner. Called when a session lock starts,
+    /// so no pre-lock capture or cursor ownership survives behind the lock screen.
         CAPTURED.with(|cell| *cell.borrow_mut() = None);
     }
 
