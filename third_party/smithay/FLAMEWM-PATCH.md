@@ -1,7 +1,7 @@
 # FlameWM patch to smithay 0.7.0
 
-Upstream: crates.io `smithay` 0.7.0, unmodified except `src/xwayland/xwm/mod.rs`
-(search for "FlameWM patch").
+Upstream: crates.io `smithay` 0.7.0, unmodified except `src/xwayland/xwm/mod.rs` and
+`src/xwayland/xwm/surface.rs` (search for "FlameWM patch").
 
 Why: the XWM reparents every managed X11 window into a frame created with the root depth (24). An ARGB
 (depth 32) client is then flattened onto that opaque frame, and XWayland marks the whole surface opaque,

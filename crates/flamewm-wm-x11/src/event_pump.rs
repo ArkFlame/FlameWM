@@ -246,8 +246,8 @@ mod tests {
     use super::*;
     use x11rb::protocol::xproto::{
         ButtonPressEvent, ButtonReleaseEvent, ConfigWindow, ConfigureNotifyEvent,
-        ConfigureRequestEvent, KeyButMask, Motion, MotionNotifyEvent, PropertyNotifyEvent,
-        PropertyState, StackMode,
+        ConfigureRequestEvent, KeyButMask, Motion, MotionNotifyEvent, Property,
+        PropertyNotifyEvent, StackMode,
     };
 
     fn motion(event: u32, child: u32, root_x: i16) -> Event {
@@ -439,7 +439,7 @@ mod tests {
         assert!(!pump.has_pending());
     }
 
-    fn property(window: u32, atom: u32, state: PropertyState, time: u32) -> Event {
+    fn property(window: u32, atom: u32, state: Property, time: u32) -> Event {
         Event::PropertyNotify(PropertyNotifyEvent {
             response_type: 28,
             sequence: 0,
@@ -462,9 +462,9 @@ mod tests {
         let mut pump = WmEventPump::new();
         let out = pump
             .pump_next(script(vec![
-                property(7, 40, PropertyState::NEW_VALUE, 1),
-                property(7, 40, PropertyState::NEW_VALUE, 2),
-                property(7, 40, PropertyState::DELETE, 3),
+                property(7, 40, Property::NEW_VALUE, 1),
+                property(7, 40, Property::NEW_VALUE, 2),
+                property(7, 40, Property::DELETE, 3),
             ]))
             .expect("event");
         assert_eq!(property_time_of(&out.event), 3);
@@ -477,9 +477,9 @@ mod tests {
         let mut pump = WmEventPump::new();
         let first = pump
             .pump_next(script(vec![
-                property(7, 40, PropertyState::NEW_VALUE, 1),
-                property(7, 41, PropertyState::NEW_VALUE, 2),
-                property(8, 41, PropertyState::NEW_VALUE, 3),
+                property(7, 40, Property::NEW_VALUE, 1),
+                property(7, 41, Property::NEW_VALUE, 2),
+                property(8, 41, Property::NEW_VALUE, 3),
             ]))
             .expect("event");
         assert_eq!(property_time_of(&first.event), 1);
@@ -497,18 +497,18 @@ mod tests {
         let mut pump = WmEventPump::new();
         let first = pump
             .pump_next(script(vec![
-                property(7, 40, PropertyState::NEW_VALUE, 1),
+                property(7, 40, Property::NEW_VALUE, 1),
                 press(),
             ]))
             .expect("event");
         assert_eq!(property_time_of(&first.event), 1);
         assert_eq!((first.received, first.coalesced), (1, 0));
         let second = pump
-            .pump_next(script(vec![property(7, 40, PropertyState::NEW_VALUE, 2)]))
+            .pump_next(script(vec![property(7, 40, Property::NEW_VALUE, 2)]))
             .expect("event");
         assert!(matches!(second.event, Event::ButtonPress(_)));
         let third = pump
-            .pump_next(script(vec![property(7, 40, PropertyState::NEW_VALUE, 2)]))
+            .pump_next(script(vec![property(7, 40, Property::NEW_VALUE, 2)]))
             .expect("event");
         assert_eq!(property_time_of(&third.event), 2);
         assert!(!pump.has_pending());

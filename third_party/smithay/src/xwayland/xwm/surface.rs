@@ -843,10 +843,12 @@ impl X11Surface {
         )?;
         let legacy_cookie =
             conn.get_property(false, self.window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 2048)?;
-        let title = self
-            .string_from_property_cookie(net_cookie)?
-            .or(self.string_from_property_cookie(legacy_cookie)?)
-            .unwrap_or_default();
+        let title = match self.string_from_property_cookie(net_cookie)? {
+            Some(title) => title,
+            None => self
+                .string_from_property_cookie(legacy_cookie)?
+                .unwrap_or_default(),
+        };
 
         let mut state = self.state.lock().unwrap();
         state.title = title;
