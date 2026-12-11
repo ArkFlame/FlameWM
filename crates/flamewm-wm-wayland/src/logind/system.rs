@@ -198,11 +198,12 @@ impl SystemBus {
         &self,
         session_path: &str,
         property: &str,
+        kind: CallKind,
     ) -> Result<R, LogindError> {
         let session = self.conn.with_proxy(
             LOGIN,
             object_path(session_path)?,
-            timeout_for(CallKind::Property),
+            timeout_for(kind),
         );
         Ok(session.get(SESSION_IF, property)?)
     }
@@ -260,22 +261,22 @@ impl Bus for SystemBus {
 
     fn session_seat(&self, session_path: &str) -> Result<(String, String), LogindError> {
         let (name, path): (String, dbus::Path<'static>) =
-            self.session_property(session_path, "Seat")?;
+            self.session_property(session_path, "Seat", CallKind::Method)?;
         Ok((name, path.to_string()))
     }
 
     fn session_uid(&self, session_path: &str) -> Result<u32, LogindError> {
         let (uid, _path): (u32, dbus::Path<'static>) =
-            self.session_property(session_path, "User")?;
+            self.session_property(session_path, "User", CallKind::Method)?;
         Ok(uid)
     }
 
     fn session_class(&self, session_path: &str) -> Result<String, LogindError> {
-        self.session_property(session_path, "Class")
+        self.session_property(session_path, "Class", CallKind::Method)
     }
 
     fn session_active(&self, session_path: &str) -> Result<bool, LogindError> {
-        self.session_property(session_path, "Active")
+        self.session_property(session_path, "Active", CallKind::Property)
     }
 
     fn take_control(&self, session_path: &str) -> Result<(), LogindError> {

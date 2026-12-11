@@ -3,8 +3,8 @@
 //! drained batch, so a burst (archive extraction, large copy) flushes its final event instead of
 //! firing once per `QUIET` mid-burst. A burst that never goes quiet (continuous `MODIFY` events)
 //! still repaints once per `MAX_WAIT` so the listing never freezes behind it.
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
@@ -202,6 +202,52 @@ pub fn reusable(fresh: &Entry, known: &Entry) -> bool {
     !fresh.symlink && !known.symlink && !known.facts_pending && fresh.directory == known.directory
 }
 
+/// Most entry names one refresh may re-stat by name. Past this (or any overflow, invalidation, or
+/// name that is not UTF-8) the change set is unknown and the rotating window bounds staleness.
+pub const MAX_CHANGED_NAMES: usize = 256;
+
+/// Names of the direct children the burst changed, or `None` when they are unknown. Overflow and
+/// invalidation carry no names; a nameless event touches the folder itself, not a child.
+#[must_use]
+pub fn changed_names(events: &[WatchEvent]) -> Option<Vec<OsString>> {
+    let mut names: Vec<OsString> = Vec::new();
+    for event in events {
+        if matches!(event.kind, WatchEventKind::Overflow | WatchEventKind::Invalidated) {
+            return None;
+        }
+        let name = event.path.as_os_str();
+        if name.is_empty() || name.to_str().is_none() {
+            return None;
+        }
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_os_string());
+        }
+        if names.len() > MAX_CHANGED_NAMES {
+            return None;
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// Unions two change sets for coalesced refreshes. `None` is unknown and absorbs the other side:
+/// an unknown set stays unknown, and a union that passes the cap becomes unknown.
+#[must_use]
+pub fn union_changed(
+    carried: Option<Vec<OsString>>,
+    next: Option<Vec<OsString>>,
+) -> Option<Vec<OsString>> {
+    let mut names = carried?;
+    for name in next? {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        if names.len() > MAX_CHANGED_NAMES {
+            return None;
+        }
+    }
+    Some(names)
+}
+
 /// Facts of the last complete listing of one folder, kept by the scan worker. A live refresh lists
 /// names again (cheap readdir) and copies the cached size, time and lock state onto rows whose name
 /// and kind are unchanged. Only new names and the rotating window are lstat'ed. The watcher event
@@ -214,16 +260,25 @@ pub struct FactCache {
 }
 
 impl FactCache {
-    /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. Rows inside
-    /// the restat window keep their pending state. Returns how many rows were carried.
-    pub fn carry_into(&self, dir: &Path, listing: &mut [Entry]) -> usize {
+    /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. With
+    /// `changed` names known, only those names (and new rows) stay pending; otherwise the rotating
+    /// window stays pending. Returns how many rows were carried.
+    pub fn carry_into(&self, dir: &Path, listing: &mut [Entry], changed: Option<&[OsString]>) -> usize {
         if self.path != dir {
             return 0;
         }
-        let window = restat_window(listing.len(), self.rotation);
+        let window = match changed {
+            Some(_) => 0..0,
+            None => restat_window(listing.len(), self.rotation),
+        };
+        let named: HashSet<&OsStr> = changed
+            .unwrap_or_default()
+            .iter()
+            .map(OsString::as_os_str)
+            .collect();
         let mut carried = 0;
         for (index, row) in listing.iter_mut().enumerate() {
-            if window.contains(&index) {
+            if window.contains(&index) || named.contains(OsStr::new(row.name.as_str())) {
                 continue;
             }
             let Some(known) = self.rows.get(&row.path) else {
