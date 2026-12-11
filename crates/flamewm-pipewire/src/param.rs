@@ -75,9 +75,10 @@ pub struct VideoEnumFormat {
 
 /// Encodes the `EnumFormat` object as a single pod.
 pub fn video_enum_format(spec: &VideoEnumFormat) -> Vec<u8> {
+    // Fraction values are i32 on the wire; clamp so a huge refresh cannot wrap negative.
     let max_fps = match spec.max_framerate {
         0 => DEFAULT_FRAMERATE,
-        n => n,
+        n => n.min(i32::MAX as u32),
     };
     let default_fps = DEFAULT_FRAMERATE.min(max_fps);
     let mut b = PodBuilder::new();
@@ -315,6 +316,26 @@ mod tests {
         assert_eq!(
             negotiated_fps(&format_object(Some((30, 1)), None)),
             Some(30)
+        );
+    }
+
+    #[test]
+    fn huge_refresh_is_clamped_to_positive_i32() {
+        let mut spec = sample();
+        spec.max_framerate = u32::MAX;
+        let (_, _, p) = props(&video_enum_format(&spec));
+        let (_, _, value) = p.last().expect("framerate property");
+        assert_eq!(
+            *value,
+            Pod::Choice {
+                kind: CHOICE_RANGE,
+                flags: 0,
+                values: vec![
+                    Pod::Fraction(60, 1),
+                    Pod::Fraction(0, 1),
+                    Pod::Fraction(i32::MAX, 1)
+                ],
+            }
         );
     }
 
