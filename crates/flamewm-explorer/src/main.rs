@@ -665,6 +665,10 @@ fn run()->Result<(),String>{
             app.resume_deferred_transfer();
             app.sync_scroll();
             changed|=std::mem::take(&mut app.list_dirty);
+            // A covered window paints nothing: worker results stay in the model, and the uncover
+            // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and
+            // glide ticks would otherwise re-project a hidden window on every decode.
+            if app.hidden.is_hidden() {return Ok(());}
             if changed {return app.project(document);}
             // A glide frame moves the rows only: no text, icon or chrome relayout.
             if app.glide.is_animating(Instant::now()) {return app.project_rows(document,false);}

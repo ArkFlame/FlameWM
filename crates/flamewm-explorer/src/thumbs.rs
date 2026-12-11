@@ -811,6 +811,9 @@ pub fn hidden_cache_expired(hidden_for: Duration) -> bool {
 #[derive(Debug, Default)]
 pub struct HiddenCache {
     hidden_since: Option<Instant>,
+    /// The grace has already dropped the cache for this covered period. The window stays covered
+    /// (`is_hidden` is still true), so the drop is charged once and no new decode is requested.
+    dropped: bool,
 }
 
 impl HiddenCache {
@@ -821,10 +824,12 @@ impl HiddenCache {
             self.hidden_since.get_or_insert(now);
         } else {
             self.hidden_since = None;
+            self.dropped = false;
         }
     }
 
-    /// True while the window is covered (hidden since a change and not yet uncovered).
+    /// True while the window is covered (hidden since a change and not yet uncovered). It stays true
+    /// after the grace drops the cache, so a covered window never looks visible to the refresh path.
     #[must_use]
     pub fn is_hidden(&self) -> bool {
         self.hidden_since.is_some()
@@ -833,14 +838,19 @@ impl HiddenCache {
     /// When the grace ends, so the caller arms a single wake instead of polling.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
+        if self.dropped {
+            return None;
+        }
         self.hidden_since?.checked_add(HIDDEN_CACHE_GRACE)
     }
 
-    /// True once the window has been hidden for the whole grace.
+    /// True once the window has been hidden for the whole grace and the cache is still held.
     #[must_use]
     pub fn is_due(&self, now: Instant) -> bool {
-        self.hidden_since
-            .is_some_and(|since| hidden_cache_expired(now.saturating_duration_since(since)))
+        !self.dropped
+            && self
+                .hidden_since
+                .is_some_and(|since| hidden_cache_expired(now.saturating_duration_since(since)))
     }
 
     /// Drops the cache and its queued decodes once the grace has elapsed. `None` means the window is
@@ -854,7 +864,7 @@ impl HiddenCache {
         if !self.is_due(now) {
             return None;
         }
-        self.hidden_since = None;
+        self.dropped = true;
         Some(DroppedThumbs {
             bytes: cache.clear(),
             jobs: queue.clear(),

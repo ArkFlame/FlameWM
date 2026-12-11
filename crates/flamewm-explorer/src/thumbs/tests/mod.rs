@@ -476,6 +476,9 @@ fn hidden_window_drops_its_thumbnail_cache_only_after_the_grace() {
     assert_eq!(cache.bytes(), 0);
     assert!(matches!(cache.lookup(&key("ready", 1)), Lookup::Missing));
     assert!(queue.is_empty());
+    // The window is still covered after the drop: the refresh path must keep deferring.
+    assert!(hidden.is_hidden());
+    assert_eq!(hidden.deadline(), None);
     // The dropped request left `pending`, so the row can queue a fresh decode.
     assert!(cache.begin(&key("queued", 1)));
     assert!(

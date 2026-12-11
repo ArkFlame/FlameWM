@@ -943,13 +943,14 @@ impl ExplorerApp {
 
     /// Cached thumbnail for an image row. A cache miss queues one decode and shows the type icon meanwhile.
     /// Only rows in view queue a decode: a row scrolled off-screen in the same pass is not decoded.
+    /// A covered window queues none: its uncover projection requests the visible rows again.
     pub(crate) fn row_thumbnail(&self, key:&ThumbKey, in_view:bool)->Option<(u64,Arc<Vec<u8>>)> {
         let mut cache=self.thumbs.borrow_mut();
         match cache.lookup(key) {
             Lookup::Ready(id,pixels)=>Some((id,pixels)),
             Lookup::Failed=>None,
             Lookup::Missing=>{
-                if in_view && cache.begin(key)
+                if in_view && !self.hidden.is_hidden() && cache.begin(key)
                     && let Some(queue)=&self.thumb_queue {queue.push(key.clone());}
                 None
             }
