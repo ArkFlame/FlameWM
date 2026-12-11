@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
 
 use flamewm_integrations_linux::icon_service::ThemeRebuilder;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize, Rgb8Raster};
@@ -259,12 +261,30 @@ pub struct IconLoader {
     /// zero and no key is pending, `drain_ready` can skip the wake read and the channel probe. A
     /// theme switch keeps stale replies counted until they drain.
     replies_outstanding: usize,
+    /// Index swap count, bumped by the worker when it applies a rebuilt icon index.
+    index_epoch: Arc<AtomicU64>,
+    /// Last index epoch this side acted on; `observe_index_change` compares against it.
+    seen_index_epoch: u64,
 }
 
 impl IconLoader {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Observes a swap of the worker's icon index since the last call. On a swap it starts a new
+    /// generation, the same contract as a theme switch: in-flight replies from the old index go
+    /// stale and every view re-requests under the new one. Returns `true` once per swap. A tick
+    /// with no swap costs one atomic load.
+    pub fn observe_index_change(&mut self) -> bool {
+        let current = self.index_epoch.load(Ordering::Acquire);
+        if current == self.seen_index_epoch {
+            return false;
+        }
+        self.seen_index_epoch = current;
+        self.bump_generation();
+        true
     }
 
     /// Whether a request for this exact key is queued or awaiting its reply. A visible row
@@ -284,6 +304,9 @@ impl IconLoader {
         let (res_tx, res_rx) = sync_channel::<IconResult>(16);
         let (wake_reader, mut wake_writer) = UnixStream::pair().ok()?;
         wake_reader.set_nonblocking(true).ok()?;
+        // Bumped by the worker on every index swap; the main thread observes it in `observe_index_change`.
+        let index_epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = Arc::clone(&index_epoch);
         let spawned = std::thread::Builder::new()
             .name("shell-icon-loader".to_owned())
             .spawn(move || {
@@ -321,7 +344,11 @@ impl IconLoader {
                         // Throttled (5s) mtime check runs off this thread; a finished
                         // rebuilt index is applied here and advances the resolver's
                         // theme generation when themes change.
-                        refresh_icon_index(resolver, &rebuilder);
+                        if refresh_icon_index(resolver, &rebuilder) {
+                            // Release pairs with the Acquire in `observe_index_change`. The bump
+                            // precedes the reply below, so the reply's own tick sees the swap.
+                            worker_epoch.fetch_add(1, Ordering::Release);
+                        }
                         // Generic app miss must never rasterize brand artwork:
                         // no empty-name retry (it resolves to the brand
                         // fallback) and any brand fallback raster is dropped to
@@ -370,6 +397,8 @@ impl IconLoader {
             theme,
             theme_outbox: None,
             replies_outstanding: 0,
+            index_epoch,
+            seen_index_epoch: 0,
         })
     }
 
@@ -619,6 +648,8 @@ pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
         theme: String::new(),
         theme_outbox: None,
         replies_outstanding: 0,
+        index_epoch: Arc::new(AtomicU64::new(0)),
+        seen_index_epoch: 0,
     };
     (loader, req_rx)
 }
@@ -892,6 +923,8 @@ mod tests {
             theme: String::new(),
             theme_outbox: None,
             replies_outstanding: 0,
+            index_epoch: Arc::new(AtomicU64::new(0)),
+            seen_index_epoch: 0,
         }
     }
 

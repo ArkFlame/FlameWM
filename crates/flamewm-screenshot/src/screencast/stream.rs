@@ -11,12 +11,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use flamewm_frame_source::FrameFormat;
-use flamewm_pipewire::param::negotiated_fps;
-use flamewm_pipewire::pod::Pod;
 
-use super::Backend;
 use super::frame_sink::{FramePacer, FrameRef, FrameSink, SinkError};
-use super::session::{MAX_SESSIONS, Refusal, SelectOpts};
+use super::session::{MAX_SESSIONS, SelectOpts};
 
 /// Frames a stream may hold before the oldest is dropped. Two is enough for a latest-frame
 /// consumer: one in flight, one being filled.
@@ -414,29 +411,21 @@ pub fn refresh_hz_from_millihz(millihz: i32) -> u32 {
     u32::try_from(millihz).map_or(0, |m| m.saturating_add(500) / 1000)
 }
 
-impl Backend {
-    /// Paces `session` from the consumer's negotiated `Format` pod: the fixated framerate (or
-    /// `maxFramerate`) capped at `output_refresh_hz` (0 = unknown, so the Backend's stored refresh
-    /// applies via `set_consumer_framerate`). A pod with no positive rate is passed as 0, which paces
-    /// at the 60 fps default when no refresh is stored. Owner and lock rules are those of
-    /// `set_consumer_framerate`.
-    pub fn apply_negotiated_format(
-        &mut self,
-        session: &str,
-        owner: &str,
-        format: &Pod,
-        output_refresh_hz: u32,
-    ) -> Result<(), Refusal> {
-        let requested = negotiated_fps(format).unwrap_or(0);
-        self.set_consumer_framerate(session, owner, requested, output_refresh_hz)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn refresh_millihz_rounds_to_whole_hz_and_non_positive_is_unknown() {
+        assert_eq!(refresh_hz_from_millihz(59_940), 60);
+        assert_eq!(refresh_hz_from_millihz(59_499), 59);
+        assert_eq!(refresh_hz_from_millihz(60_000), 60);
+        assert_eq!(refresh_hz_from_millihz(144_000), 144);
+        assert_eq!(refresh_hz_from_millihz(0), 0);
+        assert_eq!(refresh_hz_from_millihz(-1), 0);
+    }
 
     const A: &str = "/org/freedesktop/portal/desktop/session/flamewm/aa";
     const B: &str = "/org/freedesktop/portal/desktop/session/flamewm/bb";

@@ -184,6 +184,21 @@ impl ShellLoop {
                 }
             }
         }
+        // Runs after this tick's results so the cache clear below also drops rasters applied
+        // above from the old index. A tick with no swap costs one atomic load.
+        if self
+            .icon_loader
+            .as_mut()
+            .is_some_and(IconLoader::observe_index_change)
+        {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.borrow().forget_named_cached_records();
+            }
+            async_projection::invalidate_icon_cache();
+            // Same re-request path as an icon theme switch (settings.rs).
+            self.task_icon_prime_armed = true;
+            self.start_icons_stale = true;
+        }
         for handle in dirty_panels {
             let _ = runtime.redraw(handle);
         }

@@ -30,6 +30,8 @@ use session::{
 };
 use stream::{NoConnection, StreamBackend, StreamTable};
 
+pub use stream::refresh_hz_from_millihz;
+
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
 pub const MEMBERS: [&str; 3] = ["CreateSession", "SelectSources", "Start"];
 pub const REFUSAL: &str = "ScreenCast is not supported: no PipeWire stream owner in FlameWM";

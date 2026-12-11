@@ -161,6 +161,36 @@ impl Image {
     }
 }
 
+/// Refresh in millihertz of the first active CRTC on the X11 root, from its RandR mode timing
+/// (dot clock over total pixels per frame). `None` without an X11 server or an active mode.
+pub fn output_refresh_millihz() -> Option<i32> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let resources = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    for crtc in resources.crtcs.iter() {
+        let info = conn
+            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+            .ok()?
+            .reply()
+            .ok()?;
+        if info.mode == 0 {
+            continue;
+        }
+        let mode = resources.modes.iter().find(|mode| mode.id == info.mode)?;
+        let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
+        if pixels == 0 || mode.dot_clock == 0 {
+            continue;
+        }
+        let millihz = u64::from(mode.dot_clock) * 1000 / pixels;
+        return i32::try_from(millihz).ok();
+    }
+    None
+}
+
 /// Full X11 root: the `XWayland` root on a Wayland session, for callers without a window selection.
 pub fn capture_root() -> Result<Image> {
     let (conn, screen) = x11rb::connect(None).map_err(|e| format!("X11 connection failed: {e}"))?;

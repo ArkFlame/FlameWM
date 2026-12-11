@@ -316,3 +316,10 @@ Source-only summary of the 16 commits from `6ea49ec2f^..HEAD` (HEAD `c2e53eff6`)
 - Runtime verification plan (not run). Env flags confirmed present in source: `FLAMEWM_CADENCE_DIAG=1` (`drm/cadence_diag.rs`, `drm/mod.rs`), `FLAMEWM_FLIP_TRACE=1` (`drm/events.rs`, `drm/frame_timing.rs`), `FLAMEWM_DEBUG_CURSOR=1` (`cursor.rs`), `FLAMEWM_PARANOID_DAMAGE=1` (`flamewm-render-x11/src/app/paranoid_damage.rs`, `app/render.rs`). Run each once when builds are authorized, with the same clip and duration per run, and read the output before reporting any result.
 
 Status: docs only. Nothing above is tested.
+
+### Screencast refresh feed (UNBUILT, UNTESTED, source only)
+- Mechanism: the portal (`n --portal`) reads the output refresh on each ScreenCast `Start`. Wayland: `wl_output.mode` with the `current` flag (`refresh` in mHz) through `wayland::output_refresh_millihz`. X11 (no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`): RandR dot clock over total pixels through `capture::output_refresh_millihz`. Converted by `refresh_hz_from_millihz` and stored with `Backend::set_output_refresh_hz`. `start_session` paces at `min(60, refresh)`; unknown (0) paces at 60.
+- Removed: `Backend::apply_negotiated_format` (no caller, and no Format pod source exists in this crate; `StreamBackend` has no negotiated-format hook). `set_consumer_framerate` stays as the consumer entry point.
+- Producer gap: the consumer's requested fps is still never supplied. Production uses `StreamTable` with `NoConnection`, so no real stream opens and `consumer_fps(requested, _)` only ever sees 0. A real PipeWire `StreamBackend` needs a `param_changed` hook that feeds the Format pod to `negotiated_fps`, then `set_consumer_framerate`.
+- Dependency edge: `flamewm-screenshot` no longer uses `flamewm-pipewire` (only `stream.rs` did, and that use is removed). Dropping the `Cargo.toml` line from `b8876318d` is outside the screenshot `src` paths and is left for the owner of `crates/flamewm-screenshot/Cargo.toml`.
+- Risk: no compile or test run was done (source-only). Wayland mode dispatch and RandR field names need a `cargo test -p flamewm-screenshot` once builds are authorized.

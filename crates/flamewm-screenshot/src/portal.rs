@@ -289,8 +289,31 @@ fn answer(request: &Request) -> (u32, Option<String>) {
     }
 }
 
+/// Refresh of the output a screencast paces against, in whole Hz; 0 when unknown. Wayland is asked
+/// under a Wayland session and X11 otherwise, so a session never reads XWayland's timing by mistake.
+fn current_output_refresh_hz() -> u32 {
+    let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some();
+    let millihz = if wayland_session {
+        wayland::output_refresh_millihz()
+    } else {
+        capture::output_refresh_millihz()
+    };
+    millihz.map_or(0, screencast::refresh_hz_from_millihz)
+}
+
 /// Messages on the portal object: `ScreenCast` calls first, then Screenshot.
 fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> MessageDisposition {
+    // A `Start` reads the output's mode now, so the session paces against the current refresh and
+    // a mode change applies to the next session. An unknown refresh stores 0 and paces at 60.
+    let is_start = message
+        .interface()
+        .is_some_and(|i| &*i == screencast::INTERFACE)
+        && message.member().is_some_and(|m| &*m == "Start");
+    if is_start {
+        let refresh_hz = current_output_refresh_hz();
+        screencast.borrow_mut().set_output_refresh_hz(refresh_hz);
+    }
     let screencast_answer = screencast.borrow_mut().answer(message);
     if let Some(screencast_answer) = screencast_answer {
         return screencast_reply(message, screencast_answer);

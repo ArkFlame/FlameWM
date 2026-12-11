@@ -145,6 +145,9 @@ struct Client {
     /// `copy`, cleared on that frame's `ready` or `failed`: screencopy never promises a
     /// `wl_buffer.release`, so the frame event is the only reliable end of use.
     busy_buffer: Option<ObjectId>,
+    /// Refresh of the output's `current` mode, in millihertz, as the last `wl_output.mode` with the
+    /// current flag reported it. `None` until such an event arrives.
+    output_refresh_millihz: Option<i32>,
 }
 
 /// Geometry and format a cached shm slot was created for. A slot is reused only on an exact match.
@@ -273,6 +276,15 @@ impl Screencopy {
             spare: Vec::new(),
             slot: None,
         }))
+    }
+
+    /// Refresh of the captured output in millihertz. One roundtrip delivers the `wl_output.mode`
+    /// events queued after the bind. `None` when the compositor sent no current mode.
+    fn refresh_millihz(&mut self) -> Option<i32> {
+        self.queue.roundtrip(&mut self.client).ok()?;
+        self.client
+            .output_refresh_millihz
+            .filter(|millihz| *millihz > 0)
     }
 
     /// Captures one full output on the existing connection.
@@ -412,6 +424,14 @@ pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
 
 /// The probed output: the session and its pixel size, or `None` when no output is available.
 type ProbeOutput = Result<Option<(Screencopy, (u32, u32))>, ScreencopyError>;
+
+/// Refresh of the Wayland output in millihertz, for pacing a screencast. `None` when there is no
+/// Wayland connection, no screencopy or output global, or no current mode; the caller then paces
+/// at its default.
+pub fn output_refresh_millihz() -> Option<i32> {
+    let mut session = Screencopy::connect().ok()??;
+    session.refresh_millihz()
+}
 
 pub fn probe_output() -> ProbeOutput {
     let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
@@ -727,13 +747,19 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for Client {
 
 impl Dispatch<WlOutput, ()> for Client {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlOutput,
-        _: wl_output::Event,
+        event: wl_output::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Only the current mode sets the refresh; advertised non-current modes are ignored.
+        if let wl_output::Event::Mode { flags, refresh, .. } = event
+            && matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current))
+        {
+            state.output_refresh_millihz = Some(refresh);
+        }
     }
 }
 
