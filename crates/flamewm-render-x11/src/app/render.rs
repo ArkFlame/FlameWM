@@ -34,6 +34,10 @@ use super::damage_plan::{
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
 
+fn desktop_tile_damage_enabled(role: X11WindowRole, override_value: Option<&str>) -> bool {
+    role == X11WindowRole::Desktop && tile_damage_enabled(true, override_value)
+}
+
 /// Commands for one surface when its blurred backdrop belongs to the compositor.
 ///
 /// A translucent X11 popup publishes a corner radius and clears its own backdrop so the compositor
@@ -371,7 +375,7 @@ impl X11App {
                 // strips replace the bounding box that `plan_damage_paint` measures when stroke strips
                 // are empty. Region is already enabled here (`plan_region_paint` returned Region).
                 if let Some(tile) = tile_damage_strips(
-                    tile_damage_enabled(true, tile_damage_env_override()),
+                    desktop_tile_damage_enabled(self.role, tile_damage_env_override()),
                     previous.as_ref().map(|cached| cached.commands.as_slice()),
                     &fresh,
                     (self.width, self.height),
@@ -558,10 +562,21 @@ pub(crate) fn surface_clear_pixel(role: X11WindowRole, depth: i32) -> std::os::r
 
 #[cfg(test)]
 mod tests {
-    use super::{background_bind_plan, paint_commands_for_surface, popup_mask_spans};
+    use super::{
+        background_bind_plan, desktop_tile_damage_enabled, paint_commands_for_surface,
+        popup_mask_spans,
+    };
     use crate::X11WindowRole;
     use crate::xshape::{clip_spans, rounded_mask_spans};
     use flamewm_render_core::{Color, PaintCommand, Rect};
+
+    #[test]
+    fn tile_damage_requires_desktop_role_and_opt_in() {
+        assert!(desktop_tile_damage_enabled(X11WindowRole::Desktop, Some("1")));
+        assert!(!desktop_tile_damage_enabled(X11WindowRole::Desktop, None));
+        assert!(!desktop_tile_damage_enabled(X11WindowRole::Desktop, Some("0")));
+        assert!(!desktop_tile_damage_enabled(X11WindowRole::PopupMenu, Some("1")));
+    }
 
     fn node_backdrop() -> PaintCommand {
         PaintCommand::NodeBackdrop {

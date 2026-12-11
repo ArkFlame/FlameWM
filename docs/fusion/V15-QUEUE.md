@@ -14,3 +14,12 @@ drm/init.rs: pure lock_poll_decision (KeepPolling/Relaunch/Stop); exit latched (
 
 ## V15-004 sleep-hold timer generation (native a2edc7273b5e2e93e) UNBUILT
 drm/init.rs: held-sleep timer carries a generation captured at Prepare; Resumed arm bumps the counter first; timer drops itself when stale; pure sleep_generation_current(armed,current) + sleep_generation_tests. Flags unchanged. Reviewer mxict2dd finding 3 (X11 tile plan Desktop-role gate) -> Terra mxicynia-158852 running.
+
+## V15-005..010 Terra writers done, all UNBUILT/UNVERIFIED
+- dock_backdrop (mxicuzs3): overlapping-element Vec alloc removed (direct indexed compare). SKIPPED: front-scene sharing (different scene prefixes), deadline repaint (timer ownership unclear).
+- render/mod.rs (mxicv1u2): on_output already a HashSet (2624-2625); NO change. BLOCKED: hover-hit reuse needs the input-private hit cache exposed (cross-owner, input/ + render/mod.rs).
+- xwayland.rs (mxicv3w0): clears event_driven before removing a failed watcher (1384). SKIPPED: bounded-drain rescheduling (reconnect lifecycle unclear).
+- widgets samples.rs (mxicvlc9): /proc buffer reused (131-153). render clone removal skipped (borrow restructure).
+- screenshot (mxicvne9): wayland.rs:505 contiguous-row batching + pure tests (~839); byte equivalence unverified. X11 frame recycle needs record.rs return path (unowned). NOTE: worker invoked scripts/version which ran python (banned by repo rule): check scripts/version and avoid it.
+- render-x11 render.rs (mxicynia): Desktop-role gate on tile plan + regression test.
+## Next: record.rs X11 frame recycle; input-hit-cache export for render/mod.rs; xwayland bounded drain (needs design); scouts running mxiczwap (cadence vs vendor), mxiczyqy (renderers), mxid016l (power/session).
