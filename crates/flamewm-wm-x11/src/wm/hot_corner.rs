@@ -1,7 +1,8 @@
 //! `hotCorner.*` dispatch. Pointer position feeds the pure dwell state from `flamewm-shell-core`.
 //! The pointer is sampled on `XInput2` raw motion selected on the root, because core pointer motion
-//! is not delivered to the root while a client window covers the corner. The only timer is the one
-//! pending dwell deadline, which the event loop folds into its wait. Raw motion is selected only
+//! is not delivered to the root while a client window covers the corner. The timers are the pending
+//! dwell deadline and a trailing sample that rate-limits `QueryPointer` to one per 20 ms; the
+//! event loop folds the earlier of the two into its wait. Raw motion is selected only
 //! while a corner has an action, and no polling runs while idle.
 
 use std::time::{Duration, Instant};
@@ -16,11 +17,19 @@ use crate::live_settings;
 /// A pointer within this many pixels of an output corner counts as being in that corner.
 const CORNER_PX: i32 = 2;
 
+/// Minimum spacing between two raw-motion `QueryPointer` round trips, in milliseconds.
+const SAMPLE_GAP_MS: u64 = 20;
+
 pub(super) struct HotCornerState {
     dwell: CornerDwell,
     /// Origin of the dwell clock; `CornerDwell` takes milliseconds since this instant.
     epoch: Instant,
     /// Wake-up for a pending dwell. `None` while no dwell is pending.
+    dwell_deadline: Option<Instant>,
+    /// Wake-up for a gated trailing sample (`last_sample + SAMPLE_GAP_MS`). `None` unless gated.
+    sample_wake: Option<Instant>,
+    /// Earliest of `dwell_deadline` and `sample_wake`: the wake-up the event loop folds into its
+    /// wait.
     pub(super) deadline: Option<Instant>,
     /// Whether the root currently selects `XI_RawMotion` (hot corners or shake-to-locate).
     pub(super) root_motion: bool,
@@ -29,6 +38,8 @@ pub(super) struct HotCornerState {
     /// A raw motion record arrived since the last sample. Samples are taken once per loop turn, not
     /// per record: each sample is a blocking `QueryPointer` round trip to the X server.
     pub(super) sample_pending: bool,
+    /// When the last `QueryPointer` sample was taken. `None` before the first sample.
+    last_sample: Option<Instant>,
 }
 
 impl HotCornerState {
@@ -36,18 +47,36 @@ impl HotCornerState {
         Self {
             dwell: CornerDwell::default(),
             epoch: Instant::now(),
+            dwell_deadline: None,
+            sample_wake: None,
             deadline: None,
             root_motion: false,
             corners: false,
             sample_pending: false,
+            last_sample: None,
         }
+    }
+
+    /// Recomputes the folded wake-up from the dwell and trailing-sample deadlines.
+    fn refresh_deadline(&mut self) {
+        self.deadline = match (self.dwell_deadline, self.sample_wake) {
+            (Some(dwell), Some(sample)) => Some(dwell.min(sample)),
+            (one, None) | (None, one) => one,
+        };
     }
 }
 
-/// Whether this loop turn owes a pointer sample: a raw motion record since the last one, or a dwell
-/// that came due. Many records in one turn share one round trip.
-pub(super) fn sample_owed(pending: bool, due: bool) -> bool {
-    pending || due
+/// Whether this loop turn takes a pointer sample. A due dwell always samples, so dwell timing is
+/// never gated. A raw motion record samples only once `since_ms` reaches `gap_ms` after the last
+/// sample; a gated record stays pending for a trailing sample. Many records in one turn share one
+/// round trip.
+pub(super) fn sample_due(pending: bool, due: bool, since_ms: u64, gap_ms: u64) -> bool {
+    due || (pending && since_ms >= gap_ms)
+}
+
+/// Milliseconds from `earlier` to `now`, saturating; used for the sample rate limit.
+fn millis_since(earlier: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Corner containing the point, if it is within `CORNER_PX` of two edges of `output`.
@@ -148,29 +177,51 @@ impl<C: Connection> Wm<'_, C> {
                 self.send_root_xi_select(opcode, motion)?;
             }
         }
+        let now = Instant::now();
         let due = self
             .hot_corner
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline);
+            .dwell_deadline
+            .is_some_and(|deadline| now >= deadline);
         let pending = std::mem::take(&mut self.hot_corner.sample_pending);
-        if sample_owed(pending, due) {
+        let since_ms = self
+            .hot_corner
+            .last_sample
+            .map_or(u64::MAX, |last| millis_since(last, now));
+        if sample_due(pending, due, since_ms, SAMPLE_GAP_MS) {
+            self.hot_corner.last_sample = Some(now);
+            self.hot_corner.sample_wake = None;
+            self.hot_corner.refresh_deadline();
             self.hot_corner_sample()?;
+        } else if let (true, Some(last)) = (pending, self.hot_corner.last_sample) {
+            // Gated: keep the sample owed and wake when the gap ends, so the loop neither drops
+            // the record nor spins on it.
+            self.hot_corner.sample_pending = true;
+            self.hot_corner.sample_wake = Some(last + Duration::from_millis(SAMPLE_GAP_MS));
+            self.hot_corner.refresh_deadline();
         }
         Ok(())
     }
 
     fn hot_corner_update(&mut self, corner: Option<Corner>) -> Result<(), ReplyError> {
         let now_ms = u64::try_from(self.hot_corner.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match self.hot_corner.dwell.update(corner, now_ms) {
-            Dwell::Idle => self.hot_corner.deadline = None,
+        let fired = match self.hot_corner.dwell.update(corner, now_ms) {
+            Dwell::Idle => {
+                self.hot_corner.dwell_deadline = None;
+                None
+            }
             Dwell::Pending { deadline_ms, .. } => {
-                self.hot_corner.deadline =
+                self.hot_corner.dwell_deadline =
                     Some(self.hot_corner.epoch + Duration::from_millis(deadline_ms));
+                None
             }
             Dwell::Fire(corner) => {
-                self.hot_corner.deadline = None;
-                self.run_hot_corner(corner)?;
+                self.hot_corner.dwell_deadline = None;
+                Some(corner)
             }
+        };
+        self.hot_corner.refresh_deadline();
+        if let Some(corner) = fired {
+            self.run_hot_corner(corner)?;
         }
         Ok(())
     }
@@ -250,16 +301,60 @@ mod tests {
             pending = true;
         }
         let taken = std::mem::take(&mut pending);
-        if sample_owed(taken, false) {
+        if sample_due(taken, false, u64::MAX, SAMPLE_GAP_MS) {
             samples += 1;
         }
         assert_eq!(samples, 1, "one QueryPointer per turn, not per record");
         assert!(!pending, "the flag is consumed by the turn");
         assert!(
-            !sample_owed(false, false),
+            !sample_due(false, false, u64::MAX, SAMPLE_GAP_MS),
             "no record and no dwell: no round trip"
         );
-        assert!(sample_owed(false, true), "a due dwell still samples");
+        assert!(
+            sample_due(false, true, 0, SAMPLE_GAP_MS),
+            "a due dwell still samples"
+        );
+    }
+
+    #[test]
+    fn sample_due_table() {
+        // (pending, due, since_ms, gap_ms, expected)
+        let rows: [(bool, bool, u64, u64, bool); 10] = [
+            (false, false, u64::MAX, 20, false),
+            (false, false, 0, 20, false),
+            (true, false, u64::MAX, 20, true),
+            (true, false, 0, 20, false),
+            (true, false, 19, 20, false),
+            (true, false, 20, 20, true),
+            (true, false, 250, 20, true),
+            (false, true, 0, 20, true),
+            (false, true, 0, 0, true),
+            (true, true, 0, 20, true),
+        ];
+        for (pending, due, since_ms, gap_ms, expected) in rows {
+            assert_eq!(
+                sample_due(pending, due, since_ms, gap_ms),
+                expected,
+                "pending={pending} due={due} since_ms={since_ms} gap_ms={gap_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_deadline_is_the_earlier_of_dwell_and_trailing_sample() {
+        let now = Instant::now();
+        let at = |ms: u64| Some(now + Duration::from_millis(ms));
+        let mut state = HotCornerState::new();
+        state.dwell_deadline = at(300);
+        state.sample_wake = at(10);
+        state.refresh_deadline();
+        assert_eq!(state.deadline, at(10));
+        state.sample_wake = None;
+        state.refresh_deadline();
+        assert_eq!(state.deadline, at(300));
+        state.dwell_deadline = None;
+        state.refresh_deadline();
+        assert_eq!(state.deadline, None);
     }
 
     #[test]
