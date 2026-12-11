@@ -64,6 +64,9 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                 tracing::warn!("icon queue empty; skip tick (blast radius: waiter stays pending)");
                 continue;
             };
+            // Loaded before the lookup so a swap that lands after this load
+            // tags the hit as older than the epoch the purge runs under.
+            let theme_epoch = shared.theme_epoch.load(Ordering::Acquire);
             if let Some(hit) = result_cache.lock().ok().and_then(|mut c| c.get(&front_key)) {
                 let queued = if queue.high.front().is_some_and(|q| q.key == front_key) {
                     queue.high.pop_front()
@@ -82,6 +85,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                     key: queued.key,
                     result: hit,
                     completed_at: std::time::Instant::now(),
+                    theme_epoch,
                 }))
             } else {
                 let Some(queued) = queue.high.pop_front().or_else(|| queue.low.pop_front()) else {
@@ -138,6 +142,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                         result,
                         key,
                         completed_at: std::time::Instant::now(),
+                        theme_epoch: epoch,
                     })
                     .is_err()
                 {

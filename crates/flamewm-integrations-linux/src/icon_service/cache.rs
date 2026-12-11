@@ -131,6 +131,27 @@ impl ResultCache {
         }
         true
     }
+
+    /// Drops every entry that is not a plain theme hit (errors and packaged
+    /// fallbacks). Called when a new theme generation is installed, so an icon
+    /// that was missing or fell back before the theme change is looked up again
+    /// and a newly installed theme icon replaces it.
+    pub(super) fn drop_unresolved(&mut self) {
+        let stale: Vec<Arc<IconKey>> = self
+            .entries
+            .iter()
+            .filter(|(_, value)| !is_non_fallback(value))
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        for key in stale {
+            if let Some(removed) = self.entries.remove(&*key) {
+                self.bytes -= result_memory(&removed);
+            }
+            if let Some(stamp) = self.stamp.remove(&key) {
+                self.order.remove(&stamp);
+            }
+        }
+    }
 }
 
 pub(super) fn is_non_fallback(result: &Result<Rgba8Raster, IconError>) -> bool {
@@ -164,7 +185,7 @@ mod tests {
 
     use super::*;
     use crate::icon_service::test_support::*;
-    use crate::icons::IconOrigin;
+    use crate::icons::{IconOrigin, RasterError};
 
     #[test]
     fn high_replaces_queued_low_but_full_high_queue_returns_job() {
@@ -218,6 +239,7 @@ mod tests {
                 fallback_reason: None,
             }),
             completed_at: Instant::now(),
+            theme_epoch: 0,
         };
         // Large rasters: 128 x 256 KiB = 32 MiB offered to a 16 MiB budget.
         for index in 0..128 {
@@ -260,6 +282,7 @@ mod tests {
                 fallback_reason: None,
             }),
             completed_at: Instant::now(),
+            theme_epoch: 0,
         };
         service.finish(&raster("hot"));
         for index in 0..128 {
@@ -297,9 +320,52 @@ mod tests {
                 fallback_reason: None,
             }),
             completed_at: Instant::now(),
+            theme_epoch: 0,
         };
         service.finish(&oversized);
         assert_eq!(service.result_cache_len(), 0, "oversized result not cached");
         assert_eq!(service.result_cache_bytes(), 0, "byte bound stays absolute");
+    }
+
+    #[test]
+    fn drop_unresolved_keeps_successes_and_drops_errors_and_fallbacks() {
+        let raster = |fallback: Option<RasterError>| Rgba8Raster {
+            source: "icon".into(),
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4].into(),
+            origin: IconOrigin::PackagedFlame,
+            fallback_reason: fallback,
+        };
+        let mut cache = ResultCache::default();
+        cache.insert(Arc::new(key("ok")), Ok(raster(None)));
+        cache.insert(
+            Arc::new(key("err")),
+            Err(IconError::InvalidSize {
+                logical: 0,
+                physical: 0,
+            }),
+        );
+        cache.insert(
+            Arc::new(key("fallback")),
+            Ok(raster(Some(RasterError::InvalidSize {
+                logical: 1,
+                physical: 1,
+            }))),
+        );
+        assert_eq!(cache.bytes, (4 + 96) + 96 + (4 + 96));
+
+        cache.drop_unresolved();
+
+        assert_eq!(cache.entries.len(), 1, "only the plain theme hit survives");
+        assert!(cache.entries.contains_key(&key("ok")));
+        assert_eq!(cache.bytes, 4 + 96, "byte total follows the survivor");
+        assert_eq!(cache.stamp.len(), 1, "recency index in step");
+        assert_eq!(cache.order.len(), 1, "LRU order in step");
+        // The survivor is still reachable through the LRU path, and nothing stale remains.
+        assert!(cache.evict_least_recent());
+        assert!(!cache.evict_least_recent(), "no stale LRU slot left");
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
     }
 }

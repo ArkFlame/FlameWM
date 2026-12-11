@@ -50,6 +50,11 @@ pub struct IconResult {
     /// Worker completion envelope timestamp. `drain_ready`/`take_ready`
     /// record `icon.result.wake_to_apply` from this instant to apply.
     pub completed_at: std::time::Instant,
+    /// Theme epoch the result was produced under (loaded before the lookup or
+    /// before the resolve). `finish` refuses to cache an unresolved result whose
+    /// epoch is older than the current one, so a job that straddled a theme swap
+    /// cannot re-cache a stale error or fallback.
+    theme_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,7 +302,16 @@ impl<R: IconResolve> IconService<R> {
             generation = slot.generation;
         }
         if installed {
+            // Bump the epoch before purging: `finish` checks the epoch while
+            // holding the cache lock, so a result that lands after the purge
+            // sees the new epoch and is refused, and one that lands before the
+            // purge is removed by it.
             self.shared.theme_epoch.fetch_add(1, Ordering::Release);
+            // Negative and fallback results were decided against the old theme
+            // tree; forget them so a newly installed icon is resolved again.
+            if let Ok(mut cache) = self.result_cache.lock() {
+                cache.drop_unresolved();
+            }
         }
         generation
     }
@@ -445,6 +459,13 @@ impl<R: IconResolve> IconService<R> {
             .pending
             .remove(&result.key);
         if let Ok(mut cache) = self.result_cache.lock() {
+            // An unresolved result from before the current theme epoch was
+            // decided against a replaced theme tree: hand it back, don't cache it.
+            if !is_non_fallback(&result.result)
+                && result.theme_epoch < self.shared.theme_epoch.load(Ordering::Acquire)
+            {
+                return;
+            }
             // Final shared result cache: bounded by entries and bytes.
             let cost = result_memory(&result.result);
             // A single decoded result larger than the whole budget is handed
