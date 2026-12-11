@@ -625,6 +625,7 @@ mod image_replace_tests {
 #[cfg(test)]
 mod idempotent_mutation_tests {
     use super::*;
+    use std::sync::Arc;
 
     fn fixture() -> RuntimeDocument {
         fixture_document(
@@ -869,23 +870,23 @@ mod idempotent_mutation_tests {
 
     #[test]
     fn fresh_same_arc_is_unchanged_without_revision_bump() {
-        let mut doc = image_doc();
+        let mut doc = fixture();
         let pixels = Arc::new(vec![1, 2, 3, 255]);
         doc.replace_image_for_node_fresh_shared("icon", "n".to_string(), 1, 1, Arc::clone(&pixels))
             .expect("first replace");
         let revision = doc.revision();
-        let image_revision = doc.image_revision_for_node(0);
+        let image_revision = doc.image_revision_for_node(3);
         let _ = doc.take_damage();
         doc.replace_image_for_node_fresh_shared("icon", "n".to_string(), 1, 1, Arc::clone(&pixels))
             .expect("same Arc");
         assert_eq!(doc.revision(), revision);
-        assert_eq!(doc.image_revision_for_node(0), image_revision);
+        assert_eq!(doc.image_revision_for_node(3), image_revision);
         assert_eq!(doc.peek_damage(), SurfaceDamage::None);
     }
 
     #[test]
     fn fresh_new_arc_with_equal_content_is_changed() {
-        let mut doc = image_doc();
+        let mut doc = fixture();
         doc.replace_image_for_node_fresh_shared(
             "icon",
             "n".to_string(),
@@ -895,7 +896,7 @@ mod idempotent_mutation_tests {
         )
         .expect("first replace");
         let revision = doc.revision();
-        let image_revision = doc.image_revision_for_node(0);
+        let image_revision = doc.image_revision_for_node(3);
         let _ = doc.take_damage();
         doc.replace_image_for_node_fresh_shared(
             "icon",
@@ -907,7 +908,7 @@ mod idempotent_mutation_tests {
         .expect("equal content, new Arc");
         assert_eq!(doc.revision(), revision.wrapping_add(1));
         assert_eq!(
-            doc.image_revision_for_node(0),
+            doc.image_revision_for_node(3),
             image_revision.wrapping_add(1)
         );
     }
