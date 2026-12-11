@@ -63,3 +63,7 @@ QUEUED (drm slot): stop vetoing scanout while switcher open; composite only when
 ## Alt+Enter (agent a56a61d0d7324a6b0) UNBUILT
 platform shortcuts.rs: ACTION_WINDOW_TRUE_FULLSCREEN (not a registry default: X11 passively grabs every registry chord, would eat games' Alt+Enter). keyboard.rs: bare Alt+Return/KP_Enter matched pre-registry; forwarded when focused window is Fullscreen+X11; repeat guard. shortcuts.rs: toggle_true_fullscreen (zero-size refused, set_fullscreen_id). model.rs: detach sets fullscreen_restore_* to detached rect (+2 tests).
 RISKS: Alt+Return is consumed in ALL non-fullscreen-X11 windows (apps that use Alt+Enter, e.g. properties dialogs, terminals) - REVIEW; no Wayland shortcuts-inhibitor tracking; restore from Maximized returns to maximized rect; smithay ModifiersState field names assumed.
+
+## Scanout veto / Desktop row (agent a191579f407205b52) UNBUILT
+A: scanout_overlay_veto.rs switcher_card_overlaps (+tests); drm/mod.rs scanout_candidate routes via helper passing None (behaviour unchanged). No gain until shell publishes the card rect to the WM (card is centred on the fullscreen output, so veto must hold anyway) -> NEXT UNIT: publish card rect / own hardware plane.
+B: reveal_desktop early return removed: Desktop minimises fullscreen windows (mode kept, restore exact), refocus + capture_owner_transition run. RISK: game exit/restore path on minimise; no model test.
