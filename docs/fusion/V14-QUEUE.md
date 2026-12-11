@@ -100,3 +100,6 @@ drm/mod.rs scanout_eligible checks fullscreen first (not_fullscreen truthful, +t
 Managed.fullscreen_requested sticky, asked_fullscreen(), note_fullscreen_requested; handlers.rs set_fullscreen_requested marks on client request, set_fullscreen_id saves/restores so compositor toggles never set it; keyboard.rs reads it. OPEN: state/mod.rs:1461 output-return re-request calls set_fullscreen_requested(on=true) and could flag a compositor-toggled window; model.remove on unmap not traced; shortcuts_inhibited still hardcoded false.
 ## VT/lock capture release (a8f0eed19f9872524) UNBUILT
 drm/events.rs: drop_capture_for_pause on Pause, refresh_capture on Resume/Activate; session_lock.rs lock() calls capture_owner_transition; focus.rs pin_focus_to_lock runs on_keyboard_focus_changed + capture_owner_transition. output_power: no edit needed (pending/in_flight intact when paused, every Apply reaches finish_apply). Trade-off: pause clears hidden-cursor owner, so a game regains hide only after resending its cursor. CHECK borrow in focus.rs.
+
+## Scene element pooling (ac20720f8edfa8214) UNBUILT
+render/mod.rs SCENE_BUFFER take/give (+test); dock_backdrop.rs scene_beneath and per-window occluder build use pooled buffer. NOT done: reuse check before scene_beneath (stamp needs elements; needs test), HashMap/front_to_back rebuild, overlapping Vec.
