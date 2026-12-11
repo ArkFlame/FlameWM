@@ -5,6 +5,12 @@ pub use flamewm_render_core::lower::{MAX_BLUR_RADIUS_PX, blur_radius_px};
 /// already cheap, so it stays at full resolution.
 pub(crate) const BLUR_DOWNSCALE: u32 = 4;
 
+/// Whether `radius` blurs the snapshot shrunk by [`BLUR_DOWNSCALE`]. Both entry points share this
+/// test, so the owned and borrowed forms can never pick different paths.
+fn blurs_downscaled(radius: f32) -> bool {
+    radius >= 2.0 * BLUR_DOWNSCALE as f32
+}
+
 /// Opaque ARGB32 words (0xFFRRGGBB) for a straight RGBA8 snapshot, blurred per
 /// [`blur_radius_px`]. Takes ownership so the blur runs in place without a copy.
 /// Blur failure keeps the unblurred pixels.
@@ -21,7 +27,7 @@ pub fn blurred_argb_words(
         return Vec::new();
     }
     let radius = blur_radius_px(opacity_percent, blur_percent);
-    if radius >= 2.0 * BLUR_DOWNSCALE as f32 {
+    if blurs_downscaled(radius) {
         // Large radii blur the shrunk snapshot on either painter. `blur_in_place_slice` offers the
         // small image to the GPU first, so the GPU moves a 1/16-size image, not the full one.
         let (mut small, small_w, small_h) = box_downscale(&rgba, width, height, BLUR_DOWNSCALE);
@@ -55,7 +61,7 @@ pub(crate) fn blurred_argb_words_borrowed(
         return Vec::new();
     }
     let radius = blur_radius_px(opacity_percent, blur_percent);
-    if radius >= 2.0 * BLUR_DOWNSCALE as f32 {
+    if blurs_downscaled(radius) {
         let (mut small, small_w, small_h) = box_downscale(rgba, width, height, BLUR_DOWNSCALE);
         blur_in_place_slice(&mut small, small_w, small_h, radius / BLUR_DOWNSCALE as f32);
         return bilinear_argb_words(&small, small_w, small_h, width, height);
@@ -341,5 +347,24 @@ mod tests {
         blur_in_place_slice(&mut small, small_w, small_h, radius / BLUR_DOWNSCALE as f32);
         let reference = bilinear_argb_words_reference(&small, small_w, small_h, width, height);
         assert!(max_channel_diff(&fast, &reference) <= 2);
+    }
+
+    /// The borrowed form must equal the owned form on every branch: empty snapshot, zero radius,
+    /// the small-radius copy path and the downscaled path, with odd sizes for the edge blocks.
+    #[test]
+    fn borrowed_blur_matches_owned_blur() {
+        for (width, height, blur) in [
+            (0u32, 5u32, 50u8),
+            (5, 0, 50),
+            (17, 9, 0),
+            (17, 9, 3),
+            (301, 213, 100),
+            (303, 131, 60),
+        ] {
+            let rgba = synthetic_rgba(width, height, width ^ height ^ u32::from(blur));
+            let owned = blurred_argb_words(width, height, rgba.clone(), 0, blur);
+            let borrowed = blurred_argb_words_borrowed(width, height, &rgba, 0, blur);
+            assert_eq!(owned, borrowed, "{width}x{height} blur {blur}");
+        }
     }
 }

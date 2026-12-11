@@ -552,9 +552,9 @@ fn node_mask(key: MaskKey) -> Vec<bool> {
     bits
 }
 
-/// Blurred premultiplied ARGB words for the clipped capture `rgba` (`clip` size), masked by the
-/// node's rounded rect. The opaque input is premultiplied by `opacity` inside the shape;
-/// both alpha and RGB are zero outside it. `None` for blur 0 or zero opacity.
+/// Blurred ARGB words for the clipped capture `rgba` (`clip` size), masked by the node's rounded
+/// rect: opaque (0xFF alpha) inside the shape, all zero outside it. `opacity` is not applied here;
+/// the caller's translucent fill supplies it. `None` for blur 0 or zero opacity.
 pub(crate) fn node_backdrop_words(
     rgba: &[u8],
     clip: (i32, i32, u32, u32),
