@@ -571,7 +571,6 @@ fn oversized_raster_does_not_evict_or_escape_byte_budget() {
     let key = |name: &str| RasterKey {
         path: PathBuf::from(name),
         physical: 2,
-        origin: IconOrigin::ExplicitPath,
     };
     let raster = |size: usize| {
         Ok(Rgba8Raster {
@@ -907,7 +906,6 @@ fn raster_key(name: &str) -> RasterKey {
     RasterKey {
         path: PathBuf::from(name),
         physical: 16,
-        origin: IconOrigin::SystemTheme,
     }
 }
 

@@ -437,7 +437,8 @@ impl PathListingCache {
     }
 }
 
-/// Bounded decoded-raster LRU keyed by path + physical size + origin.
+/// Bounded decoded-raster LRU keyed by path + physical size. Origin does not
+/// change pixels, so it is applied to the cached raster on read.
 /// Budget defaults to 8 MiB of pixel bytes.
 /// Recency is lazy: `order` holds `(key, stamp)` records, and a record is live only
 /// while its stamp equals the entry's stamp. A hit refreshes the stamp in place and
@@ -463,7 +464,6 @@ struct RasterEntry {
 struct RasterKey {
     path: PathBuf,
     physical: u32,
-    origin: IconOrigin,
 }
 
 impl Default for RasterCache {

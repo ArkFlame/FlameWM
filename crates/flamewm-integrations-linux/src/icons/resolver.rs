@@ -354,22 +354,9 @@ impl IconResolver {
         } else {
             resolve(&mut *self)
         };
-        // Warm path: seed the bounded raster LRU so the repeat request needs
-        // no FS probe or decode even before the request-level entry is hit.
-        if let Ok(raster) = &result {
-            let raster_key = RasterKey {
-                path: PathBuf::from(&*raster.source),
-                physical: raster.height.max(raster.width),
-                origin: raster.origin,
-            };
-            self.raster.insert(
-                raster_key,
-                Ok(Rgba8Raster {
-                    fallback_reason: None,
-                    ..raster.clone()
-                }),
-            );
-        }
+        // Decoded rasters are already in the raster LRU under their real path key
+        // (`cached_rasterize`). The builtin glyph is never cached by path, so it
+        // is recomputed only after the request-level entry misses.
         self.cache_put(key, result.clone());
         self.enforce_request_bound();
         result
@@ -381,13 +368,17 @@ impl IconResolver {
         size: IconSize,
         origin: IconOrigin,
     ) -> Result<Rgba8Raster, RasterError> {
+        // Origin is metadata, not an input to the pixels: one decode serves every
+        // origin, and the hit is re-stamped with the requested origin below.
         let key = RasterKey {
             path: path.to_path_buf(),
             physical: size.physical,
-            origin,
         };
         if let Some(hit) = self.raster.get(&key) {
-            return hit;
+            return hit.map(|mut raster| {
+                raster.origin = origin;
+                raster
+            });
         }
         let _r = flamewm_profiler::ProfilePoint::new("icon.rasterize").start();
         let result = rasterize_path_with_origin(path, size, origin);
