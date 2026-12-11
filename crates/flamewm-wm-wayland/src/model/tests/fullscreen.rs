@@ -385,11 +385,11 @@ fn inferred_cover_round_trip_restores_borderless_cover() {
     assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
     assert!(model.get(1).unwrap().fullscreen_restore_borderless);
 
-    // Alt+Return out: the cover returns at its pre-cover rect, band-free.
+    // Alt+Return out: the cover returns at its cover rect, band-free.
     assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
     let window = model.get(1).unwrap();
     assert_eq!(window.mode, Mode::Normal);
-    assert_eq!(window.rect, floating());
+    assert_eq!(window.rect, RECT_A);
     assert!(window.borderless_detached());
     assert!(window.borderless_cover());
     assert!(!window.decorated(), "exit from a cover must not draw a band");
@@ -401,7 +401,28 @@ fn inferred_cover_round_trip_restores_borderless_cover() {
     let window = model.get(1).unwrap();
     assert!(window.borderless_cover());
     assert!(!window.decorated());
-    assert_eq!(window.rect, floating());
+    assert_eq!(window.rect, RECT_A);
+}
+
+#[test]
+fn cover_round_trip_ignores_pre_cover_snapped_rect() {
+    // A cover built over a snapped window must not return to the snapped rect on Alt+Return out.
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating());
+    let snapped = model.get(1).unwrap().clone();
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless));
+    assert!(model.get(1).unwrap().borderless_cover());
+
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+    assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert!(window.borderless_cover());
+    assert!(!window.decorated());
+    assert_eq!(window.rect, RECT_A);
+    assert_ne!(window.rect, snapped.rect);
 }
 
 #[test]

@@ -200,6 +200,11 @@ pub struct Managed {
     /// on every fullscreen entry, read on exit: the exit restores the cover, band-free, instead of a
     /// decorated `Normal` window. Cleared with the other fullscreen state.
     pub fullscreen_restore_borderless: bool,
+    /// Placement of the borderless cover at the moment it entered fullscreen through Alt+Return.
+    /// Kept apart from `fullscreen_restore_*`, which holds the layout underneath the cover, so
+    /// leaving fullscreen returns the cover itself rather than the pre-cover snapped or floating rect.
+    pub cover_restore_mode: Mode,
+    pub cover_restore_rect: Rect,
     /// The client has ever asked for fullscreen (xdg `set_fullscreen`, or X11
     /// `_NET_WM_STATE_FULLSCREEN` add). Set only by client requests, never by a compositor toggle,
     /// and cleared only when the window is removed on unmap. Alt+Return reads it to admit a windowed
@@ -242,6 +247,8 @@ impl Managed {
         self.fullscreen_restore_mode = Mode::Normal;
         self.fullscreen_restore_rect = self.restore;
         self.fullscreen_restore_borderless = false;
+        self.cover_restore_mode = Mode::Normal;
+        self.cover_restore_rect = self.restore;
     }
 
     /// Frame rectangle as drawn: no band when the window is fullscreen or titlebars are off.
@@ -624,6 +631,8 @@ impl WindowModel {
             fullscreen_owner: None,
             detached_borderless: false,
             fullscreen_restore_borderless: false,
+            cover_restore_mode: Mode::Normal,
+            cover_restore_rect: rect,
             fullscreen_requested: false,
         });
         self.bump_revision();
@@ -1316,15 +1325,19 @@ impl WindowModel {
         };
         let changed = match (window.mode, on) {
             (Mode::Fullscreen, false) => {
-                window.mode = window.fullscreen_restore_mode;
-                // The rect captured at fullscreen entry is the exact pre-fullscreen placement for every
-                // restore mode. `restore` is only refreshed on maximize, so it can be stale for a
-                // Normal window that was moved or resized before going fullscreen.
-                window.rect = window.fullscreen_restore_rect;
                 // A cover entered fullscreen through Alt+Return: leaving it returns the cover, with no
                 // band and no client fullscreen state (no ack to wait for, so the phase is settled).
-                let back_to_cover =
-                    window.fullscreen_restore_borderless && window.mode == Mode::Normal;
+                let back_to_cover = window.fullscreen_restore_borderless;
+                if back_to_cover {
+                    window.mode = window.cover_restore_mode;
+                    window.rect = window.cover_restore_rect;
+                } else {
+                    window.mode = window.fullscreen_restore_mode;
+                    // The rect captured at fullscreen entry is the exact pre-fullscreen placement for
+                    // every restore mode. `restore` is only refreshed on maximize, so it can be stale
+                    // for a Normal window that was moved or resized before going fullscreen.
+                    window.rect = window.fullscreen_restore_rect;
+                }
                 window.detached_borderless = back_to_cover;
                 window.fullscreen_restore_borderless = false;
                 window.fullscreen_phase = if back_to_cover {
@@ -1356,8 +1369,11 @@ impl WindowModel {
                     }
                     retarget || rect_changed
                 } else {
-                    // Entering from a cover remembers the borderless placement for the exit.
+                    // Entering from a cover remembers the cover placement itself for the exit. The
+                    // `fullscreen_restore_*` pair still holds the layout underneath the cover.
                     window.fullscreen_restore_borderless = true;
+                    window.cover_restore_mode = window.mode;
+                    window.cover_restore_rect = window.rect;
                     window.detached_borderless = false;
                     window.mode = Mode::Fullscreen;
                     window.rect = output;
