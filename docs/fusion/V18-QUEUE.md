@@ -11,4 +11,5 @@
 Next: when a scout reports, assign a writer per confirmed finding (disjoint paths), then an independent reviewer.
 | A01 | P3 | finder placeholder tick paints while obscured (V18-scout-idle.md F1; shared Rc<Cell<bool>> set by the Visibility event, skip paint when obscured, repaint on uncover) | unassigned | READY (low value, open window only) | flamewm-finder lib.rs |
 | A03 | P3 | dock_bounce stale after dock hidden (V18-scout-idle.md F2) | dock writer (shell app/dock.rs) | READY | flamewm-shell app/dock.rs |
-| TERM/START-GHOST/WIDGETS/DOCK-REGION | P0/P1 | scouts and writers running (terminal, start ghost, widgets, dock hover) | native agents | WRITING/DISCOVERY | see agents |
+| T01-T05 | P1 | terminal scout done (V18-scout-terminal.md); writer assigned for T1,T2,T5 | native agent | WRITING | flamewm-terminal wake.rs, main.rs, app.rs |
+| START-GHOST/WIDGETS/DOCK-REGION | P0/P1 | scouts and writers running | native agents | WRITING/DISCOVERY | see agents |
