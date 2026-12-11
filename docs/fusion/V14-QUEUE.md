@@ -109,3 +109,6 @@ shell app/dock.rs: dock_idle extracted from sync_dock; DockStage.pointer_last; p
 
 ## Output-return fullscreen flag (a3b48d2e66c4526d7) UNBUILT
 handlers.rs: set_fullscreen_requested marks then delegates to reapply_fullscreen_on (no mark); state/mod.rs:1461 uses reapply_fullscreen_on. model.remove drops the record on unmap (traced). set_fullscreen_id still relies on save/restore (cleaner: switch it to reapply_fullscreen_on).
+
+## Cursor max-size wiring (af8e5e40138c809b1) UNBUILT
+OutputSurface.cursor_verdict set in outputs.rs from probe; cursor-only plan loop calls verdict_for_image and log_software_reason_once. Log only; plane programming unchanged (HW cursor explicit programming still OPEN).
