@@ -398,3 +398,6 @@ window_backdrop.rs: ConfigureKey(x,y,w,h,above) + configure_requires_refresh(pre
 
 ## X11 zoom early-out (a737583612e9520d9) UNBUILT
 wm-x11 zoom_transform.rs: IDENTITY/is_identity/needs_apply(level,last_sent_identity,force); apply() returns early at level 1.0 once identity was sent (skips get_geometry + query_pointer every reactor turn), clears LAST on that path; return to 1.0 sends identity once; 5 tests. No geometry cache at zoom!=1.0 (unsafe without ConfigureNotify hook). Scout ad1f55a0aa38d09a8 ranks 3-5 writers a4479293bc3360c11 (pointer queries), a38550f738a16ed22 (desktop metadata echo + geometry cookies) running.
+
+## Desktop-metadata echo + geometry cookies (a38550f738a16ed22): NO EDIT, correct
+lib.rs:265 get_geometry(..).is_ok() only reports queueing (cookie dropped), not blocking; pipelining would add a reply wait and change results. events.rs:616-637 cookies already pipelined (one RTT); PropertyNotify carries no value so an echo is indistinguishable from an external write without reading. Scout items 3 and 4 dropped.
