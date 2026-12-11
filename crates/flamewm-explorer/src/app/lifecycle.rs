@@ -49,14 +49,14 @@ impl ExplorerApp {
         true
     }
 
-    /// Window visibility. A covered window keeps its decoded rows through one short grace (a quick
-    /// alt-tab back stays warm), then drops the cache and abandons queued decodes. One long-lived
-    /// timer lane is reused for every hidden period, so no thread is spawned per event and no poll
-    /// wake is added while the window is covered.
     /// Focus loss can drop the button release, so an open rubber-band drag is cancelled here.
     pub(crate) fn focus_lost(&mut self) {
         if self.rubber.take().is_some() { self.model.tab_mut().band_cancel(); }
     }
+    /// Window visibility. A covered window keeps its decoded rows through one short grace (a quick
+    /// alt-tab back stays warm), then drops the cache and abandons queued decodes. One long-lived
+    /// timer lane is reused for every hidden period, so no thread is spawned per event and no poll
+    /// wake is added while the window is covered.
     pub(crate) fn visibility(&mut self,obscured:bool) {
         self.hidden.set_hidden(obscured,Instant::now());
         if !obscured {
