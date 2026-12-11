@@ -446,10 +446,10 @@ impl OutputFrames {
         self.sync_waited_ms = 0;
     }
 
-    /// Opt-in prepaint answer (`FLAMEWM_PREPAINT_CALLBACK=1`): whether this vblank should answer
-    /// the output's owed frame callbacks before the paint, so a callback-driven client can commit
-    /// in time for the next vblank. Off by default, and at most one answer per vblank: the
-    /// sequence that was answered is remembered.
+    /// Prepaint answer (on by default; `FLAMEWM_PREPAINT_CALLBACK=0` disables it): whether this vblank
+    /// should answer the output's owed frame callbacks before the paint, so a callback-driven client
+    /// can commit in time for the next vblank. At most one answer per vblank: the sequence that was
+    /// answered is remembered.
     pub fn prepaint_due(&mut self, presented: bool, sequence: Option<u32>) -> bool {
         let due = prepaint_answer(
             prepaint_callback_enabled(),
@@ -464,9 +464,8 @@ impl OutputFrames {
     }
 }
 
-/// Opt-in gate for answering frame callbacks at the vblank before the paint.
-/// `FLAMEWM_PREPAINT_CALLBACK=1` turns it on; read once. Unset or any other value keeps the default
-/// behaviour.
+/// Gate for answering frame callbacks at the vblank before the paint. On by default;
+/// `FLAMEWM_PREPAINT_CALLBACK=0` turns it off; read once. Unset or any other value keeps it on.
 fn prepaint_callback_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {

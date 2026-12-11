@@ -318,8 +318,10 @@ fn full_damage(width: u32, height: u32) -> (u32, u32, u32, u32) {
 }
 
 /// Keeps only queued copies whose frame resource is still alive, so detached clients are skipped.
-fn live_pending<T>(pending: Vec<T>, is_alive: impl Fn(&T) -> bool) -> Vec<T> {
-    pending.into_iter().filter(|item| is_alive(item)).collect()
+/// Filters in place: the queue's allocation is reused, not replaced by a second Vec.
+fn live_pending<T>(mut pending: Vec<T>, is_alive: impl Fn(&T) -> bool) -> Vec<T> {
+    pending.retain(|item| is_alive(item));
+    pending
 }
 
 /// Drops queued copies whose frame died (client destroyed it or disconnected), keeping order. The
@@ -448,11 +450,12 @@ fn xrgb_rows_into(
             .iter_mut()
             .zip(line.as_chunks::<BPP>().0.iter())
         {
-            // Little-endian `Xrgb8888` stores B, G, R, X.
-            dst_px[0] = px[2];
-            dst_px[1] = px[1];
-            dst_px[2] = px[0];
-            dst_px[3] = 0xff;
+            // Source word (little endian) is R | G<<8 | B<<16 | A<<24. Little-endian `Xrgb8888`
+            // stores B, G, R, X, so R and B swap places and the top byte becomes 0xff. One word
+            // operation per pixel, same bytes as the byte-by-byte copy it replaces.
+            let v = u32::from_le_bytes(*px);
+            let word = (v & 0x0000_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16) | 0xff00_0000;
+            *dst_px = word.to_le_bytes();
         }
     }
     true

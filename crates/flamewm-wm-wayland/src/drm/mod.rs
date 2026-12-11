@@ -3310,8 +3310,9 @@ impl Drm {
                         out.vrr_enabled = false;
                         out.vrr_candidate = false;
                         out.vrr_exit_left = 0;
-                        // A modeset makes every earlier scanout refusal stale.
-                        out.failed_scanout.clear();
+                        // Scanout refusals survive this reset on purpose: they expire on their own (FAILURE_WINDOW,
+                        // 2 s), and clearing them here re-offered the same refused buffer in the repeat pass,
+                        // so every refused frame cost a second device reset and a second full pass.
                         // A held fence frame belongs to the old atomic state: cancel its watch first.
                         cancel_fence_watch(&self.handle, out);
                         if let Err(error) = out.compositor.reset_state() {
@@ -3760,6 +3761,11 @@ impl Drm {
                                     out.frames.wake_keep_flips();
                                 }
                             } else {
+                                // Read before feedback collection so the render-budget sample is the paint alone,
+                                // not paint plus the feedback tree walk (the walk is not render work).
+                                let paint_elapsed = render_started.elapsed();
+                                // Feeds the per-output adaptive retry budget (the clock's render reserve).
+                                out.render_budget.record(paint_elapsed);
                                 // Captured at render time, before any fence wait: a client commit handled while
                                 // the fence is pending must not join this frame's presentation feedback.
                                 let feedback = submission_feedback::SubmissionFeedback::new(
@@ -3782,9 +3788,6 @@ impl Drm {
                                         }
                                     }
                                 }
-                                let paint_elapsed = render_started.elapsed();
-                                // Feeds the per-output adaptive retry budget (the clock's render reserve).
-                                out.render_budget.record(paint_elapsed);
                                 // G2 / legacy wait cap: time to the next flip deadline, only read when either flag is on.
                                 let flip_now = Instant::now();
                                 let until_flip = if sync::early_callback_enabled() || sync::legacy_wait_cap_enabled() {
@@ -4403,9 +4406,9 @@ impl Drm {
             }
         }
         self.arm_cursor_refresh(drm, index);
-        // Opt-in prepaint answer (`FLAMEWM_PREPAINT_CALLBACK=1`): send this output's owed frame
-        // callbacks at the vblank, before the paint, so a callback-driven client can commit in time
-        // for the next one. Same output/visibility filtering as the paint path; off by default.
+        // Prepaint answer (on by default; `FLAMEWM_PREPAINT_CALLBACK=0` disables it): send this output's
+        // owed frame callbacks at the vblank, before the paint, so a callback-driven client can commit in
+        // time for the next one. Same output/visibility filtering as the paint path.
         let prepaint_sequence = vblank.map(|m| m.sequence);
         self.vblank_sequence = prepaint_sequence;
         let prepaint_presented = matches!(disposition, VblankDisposition::Presented);

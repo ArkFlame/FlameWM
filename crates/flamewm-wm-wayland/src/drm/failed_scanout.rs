@@ -8,8 +8,9 @@
 //! surface is a new attempt. A surface whose fresh buffers keep being refused is backed off: once
 //! `MAX_FAILURES` refusals land within `FAILURE_WINDOW`, that surface is refused without a test
 //! commit for a cooldown. Refused keys also expire, so a changed plane state can be retried.
-//! The cache is cleared on modeset and hotplug (the output is rebuilt, or the device state is
-//! reset), because the kernel's answer depends on them.
+//! The cache is cleared on modeset and hotplug (the output is rebuilt), because the kernel's answer
+//! depends on them. A device-state reset after a refused scanout does NOT clear it: the refusal
+//! expires within `FAILURE_WINDOW`, and keeping it stops the repeat pass from re-offering the buffer.
 
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,7 @@ impl FailedScanoutCache {
     }
 
     /// Forgets every refusal and every backoff. Called on modeset and hotplug.
+    #[allow(dead_code)] // no live caller since the device-reset path stopped clearing it; kept for modeset/hotplug
     pub(crate) fn clear(&mut self) {
         self.refused.clear();
         self.budgets.clear();

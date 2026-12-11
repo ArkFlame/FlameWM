@@ -775,6 +775,13 @@ fn step_covered_streaks(
     covered: &[WindowId],
     streaks: &mut HashMap<WindowId, u32>,
 ) -> Vec<WindowId> {
+    // No covered window: `covered_throttle_step` returns `(false, 0)` for every toplevel, so every streak
+    // ends at zero and the map ends empty. Clearing it gives the same result as the full walk below
+    // (no popup probe, no id list, no per-window lookup) on the common pass with nothing above a window.
+    if covered.is_empty() {
+        streaks.clear();
+        return Vec::new();
+    }
     let popups_open = state.toplevels.iter().any(|(_, top)| {
         PopupManager::popups_for_surface(top.wl_surface())
             .next()
