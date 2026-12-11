@@ -57,7 +57,7 @@ pub struct PendingCopy {
 }
 
 /// One output's export ring: the slot book plus the dmabuf published into each slot, with the
-/// inode of that buffer so a returned fd can be matched to the slot it leases.
+/// inode of that buffer. Releases go by the lease token a frame carries, not by inode.
 #[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
 struct OutputExport {
     book: SlotBook,
@@ -194,11 +194,11 @@ impl DmabufExport {
             .outputs
             .get_mut(name)
             .ok_or_else(|| format!("unknown output {name}"))?;
-        let slot = export.book.lease(locked).map_err(|error| match error {
+        let token = export.book.lease(locked).map_err(|error| match error {
             LeaseError::Locked => "session is locked".to_owned(),
             LeaseError::NoFrame => format!("no frame published for {name}"),
         })?;
-        let lent = match export.slots.get(slot).and_then(Option::as_ref) {
+        let lent = match export.slots.get(token.slot()).and_then(Option::as_ref) {
             Some((buffer, _)) => buffer
                 .fd
                 .try_clone()
@@ -208,12 +208,13 @@ impl DmabufExport {
                     height: buffer.height,
                     stride: buffer.stride,
                     modifier: buffer.modifier,
+                    lease: Some(token),
                 })
                 .map_err(|error| error.to_string()),
             None => Err("published slot has no buffer".to_owned()),
         };
         if lent.is_err() {
-            export.book.release(slot);
+            export.book.release(token);
         }
         lent
     }
@@ -233,19 +234,13 @@ impl DmabufFrameSource for DmabufExport {
     }
 
     fn release(&mut self, frame: DmabufFrame) {
-        // The returned fd is a dup of a leased buffer, so its inode names the lease. If the inode
-        // cannot be read the lease stays held: the slot is never overwritten rather than risked.
-        let Some(ino) = inode_of(&frame.fd) else {
-            return;
-        };
-        for export in self.outputs.values_mut() {
-            let slot = export
-                .slots
-                .iter()
-                .position(|entry| matches!(entry, Some((_, slot_ino)) if *slot_ino == ino));
-            if let Some(slot) = slot {
-                export.book.release(slot);
-                break;
+        // The frame carries the token its lease was granted under. A frame without one, a double
+        // release or a stale token matches no live lease in any book, so nothing else is ended.
+        if let Some(token) = frame.lease {
+            for export in self.outputs.values_mut() {
+                if export.book.release(token) {
+                    break;
+                }
             }
         }
         // `frame.fd` closes here.
@@ -775,6 +770,7 @@ mod tests {
             height: 2,
             stride: 16,
             modifier: 0,
+            lease: None,
         }
     }
 

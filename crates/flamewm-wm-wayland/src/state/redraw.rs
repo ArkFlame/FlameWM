@@ -398,15 +398,23 @@ impl State {
             |_, (), state| {
                 let _span = crate::profile::timer();
                 state.resize_paint_timer_armed.set(false);
-                let mut gate = state.resize_pacing.get();
                 let now = std::time::Instant::now();
-                if gate.remaining(now).is_some_and(|left| left.is_zero()) {
+                let mut gate = state.resize_pacing.get();
+                // Repaint only for a due trailing slot or an owed scene build; any other wake is a
+                // no-change tick and must not cost a frame.
+                if resize_timer_repaints(gate.remaining(now), state.scene_dirty.get()) {
                     let _ = gate.take_due(now);
+                    state.resize_pacing.set(gate);
+                    state.redraw_dirty.set(true);
+                    state.request_winit_frame();
+                    state.ping_drm();
+                } else {
+                    state.resize_pacing.set(gate);
                 }
-                state.resize_pacing.set(gate);
-                state.redraw_dirty.set(true);
-                state.request_winit_frame();
-                state.ping_drm();
+                // A trailing slot still queued after this wake keeps its own deadline.
+                if let Some(left) = state.resize_pacing.get().remaining(now) {
+                    state.arm_resize_paint_timer(left);
+                }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
         );
@@ -645,6 +653,47 @@ pub(crate) fn consume_scene_boundary(
         (boundary, None)
     } else {
         (None, boundary)
+    }
+}
+
+/// Pure rule for a resize paint timer wake. Repaints only when the trailing gate slot is due
+/// (`remaining` reached zero, so `take_due` will return it) or a deferred scene build is owed
+/// (`scene_dirty`, set by `defer_scene_build`). Any other wake, such as a ticking retry while a
+/// client still owes an ack, repaints nothing.
+pub(crate) fn resize_timer_repaints(remaining: Option<Duration>, scene_owed: bool) -> bool {
+    scene_owed || remaining.is_some_and(|left| left.is_zero())
+}
+
+#[cfg(test)]
+mod resize_timer_tests {
+    use super::resize_timer_repaints;
+    use std::time::Duration;
+
+    #[test]
+    fn a_due_trailing_slot_repaints() {
+        assert!(resize_timer_repaints(Some(Duration::ZERO), false));
+    }
+
+    #[test]
+    fn an_idle_wake_with_nothing_owed_does_not_repaint() {
+        assert!(!resize_timer_repaints(None, false));
+    }
+
+    #[test]
+    fn a_wake_before_the_trailing_deadline_does_not_repaint() {
+        assert!(!resize_timer_repaints(
+            Some(Duration::from_millis(4)),
+            false
+        ));
+    }
+
+    #[test]
+    fn an_owed_scene_build_repaints_even_without_a_due_slot() {
+        assert!(resize_timer_repaints(None, true));
+        assert!(resize_timer_repaints(
+            Some(Duration::from_millis(4)),
+            true
+        ));
     }
 }
 

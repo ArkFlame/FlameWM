@@ -1561,9 +1561,8 @@ impl State {
             return;
         };
         if self.resize_configure_held(id) {
-            // The client still owes the ack for its last size: keep the newest geometry queued and
-            // re-check on the next paced tick (at most 60/s), so it goes out once the ack arrives.
-            self.arm_resize_paint_timer(resize_pacing::RESIZE_PAINT_INTERVAL);
+            // The client still owes the ack for its last size: keep the newest geometry queued. No
+            // poll timer: the next flush comes from the ack's paint or the geometry deadline timer.
             return;
         }
         self.pending_configure = None;

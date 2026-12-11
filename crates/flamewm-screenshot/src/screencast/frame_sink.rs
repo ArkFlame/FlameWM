@@ -648,6 +648,7 @@ mod tests {
                 height: 1080,
                 stride: 7680,
                 modifier: self.frame_modifier,
+                lease: None,
             })
         }
 

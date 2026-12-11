@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 
 pub mod book;
 
-pub use book::{DamageRect, LeaseError, PublishError, SlotBook};
+pub use book::{DamageRect, LeaseError, LeaseToken, PublishError, SlotBook};
 
 /// A buffer layout a sink can accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,8 @@ pub trait DmabufFrameSource {
 }
 
 /// One exported dmabuf. `fd` owns the buffer; `modifier` is the DRM format modifier it was
-/// allocated with; `stride` is bytes per row.
+/// allocated with; `stride` is bytes per row. `lease` names the lease the producer granted for
+/// this frame, so `release` ends exactly that lease; `None` when the producer granted none.
 #[derive(Debug)]
 pub struct DmabufFrame {
     pub fd: OwnedFd,
@@ -38,6 +39,7 @@ pub struct DmabufFrame {
     pub height: u32,
     pub stride: u32,
     pub modifier: u64,
+    pub lease: Option<LeaseToken>,
 }
 
 /// Why a dmabuf's declared geometry does not fit the buffer behind its fd.
@@ -162,6 +164,7 @@ mod tests {
             height: 2,
             stride: 16,
             modifier: 0,
+            lease: None,
         };
         assert_eq!(frame.validate_size(32), Ok(()));
         assert!(frame.validate_size(31).is_err());
