@@ -113,14 +113,18 @@ impl ExplorerApp {
             self.model.status="Terminal unavailable".into();
             return;
         };
-        self.model.status=match Command::new(executable.as_str()).args(&argv[1..]).current_dir(&directory).spawn() {
+        let mut command=Command::new(executable.as_str());
+        command.args(&argv[1..]).current_dir(&directory);
+        self.model.status=match flamewm_applications::spawn_reaped(&mut command) {
             Ok(_)=>"Opened terminal".into(),
             Err(e)=>format!("Terminal failed: {e}"),
         };
     }
 
     pub(crate) fn spawn_ark(&mut self, args:&[&str], path:&Path) {
-        match Command::new("ark").args(args).arg(path).spawn() {
+        let mut command=Command::new("ark");
+        command.args(args).arg(path);
+        match flamewm_applications::spawn_reaped(&mut command) {
             Ok(_)=>self.model.status="Opened Ark".into(),
             Err(e)=>self.model.status=format!("Ark unavailable: {e}"),
         }
@@ -197,7 +201,9 @@ impl ExplorerApp {
 
     /// Desktop notification through the same `notify-send` path the file-operation jobs use.
     fn notify_desktop(title:&str,body:&str) {
-        if let Err(e)=Command::new("notify-send").arg("--app-name=FlameWM Explorer").arg(title).arg(body).spawn() {
+        let mut command=Command::new("notify-send");
+        command.arg("--app-name=FlameWM Explorer").arg(title).arg(body);
+        if let Err(e)=flamewm_applications::spawn_reaped(&mut command) {
             eprintln!("flamewm-explorer: notification unavailable: {e}");
         }
     }
@@ -212,7 +218,9 @@ impl ExplorerApp {
             Ok(args)=>args,
             Err(e)=>{self.model.status=e;return;}
         };
-        match Command::new("ark").args(&args).spawn() {
+        let mut command=Command::new("ark");
+        command.args(&args);
+        match flamewm_applications::spawn_reaped(&mut command) {
             Ok(_)=>self.model.status=format!("Compressing to {}",archive.display()),
             Err(e)=>self.model.status=format!("Ark unavailable: {e}"),
         }

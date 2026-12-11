@@ -601,8 +601,10 @@ impl ExplorerApp {
                 self.access_from_batch(&report,action);
                 if report.completed>0 {
                     let title=if report.failed>0 {"File operation partially completed"}else{"File operation completed"};
-                    let _=Command::new("notify-send").arg("--app-name=FlameWM Explorer")
-                        .arg(title).arg(format!("{} succeeded, {} failed",report.completed,report.failed)).spawn();
+                    let mut command=Command::new("notify-send");
+                    command.arg("--app-name=FlameWM Explorer")
+                        .arg(title).arg(format!("{} succeeded, {} failed",report.completed,report.failed));
+                    let _=flamewm_applications::spawn_reaped(&mut command);
                 }
             }
             WorkerResult::PasteResolved(resolved)=>self.apply_paste(resolved),
@@ -625,7 +627,9 @@ impl ExplorerApp {
                 self.model.status.clone_from(&message);
                 self.progress=None;
                 if good {
-                    if let Err(e)=Command::new("notify-send").arg("--app-name=FlameWM Explorer").arg("File operation completed").spawn() {
+                    let mut command=Command::new("notify-send");
+                    command.arg("--app-name=FlameWM Explorer").arg("File operation completed");
+                    if let Err(e)=flamewm_applications::spawn_reaped(&mut command) {
                         eprintln!("flamewm-explorer: notification unavailable: {e}");
                     }
                     self.scan();

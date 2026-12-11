@@ -444,7 +444,9 @@ impl Finder {
     }
 
     pub(super) fn open_path(&self, target: &Path) {
-        if let Err(error) = Process::new("xdg-open").arg(target).spawn() {
+        let mut command = Process::new("xdg-open");
+        command.arg(target);
+        if let Err(error) = flamewm_applications::spawn_reaped(&mut command) {
             eprintln!("flamewm-finder: open failed: {}: {error}", target.display());
         }
     }

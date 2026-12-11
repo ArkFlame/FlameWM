@@ -17,7 +17,9 @@ impl ExplorerApp {
                 Ok(AddressTarget::Local(path))=>self.commit_local_address(path),
                 Ok(AddressTarget::Remote(url))=>self.navigate(remote::to_path(&url)),
                 Ok(AddressTarget::ExternalUri(uri))=>{
-                    match Command::new("xdg-open").arg(&uri).spawn() {
+                    let mut command=Command::new("xdg-open");
+                    command.arg(&uri);
+                    match flamewm_applications::spawn_reaped(&mut command) {
                         Ok(_)=>self.model.status="Remote URL passed to the installed system handler".into(),
                         Err(e)=>self.model.status=format!("Remote handler unavailable: {e}"),
                     }
