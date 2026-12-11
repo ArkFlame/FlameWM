@@ -1,2 +1,12 @@
 # V14 queue (UNBUILT). Lanes G (gaming), M (marquee), I (input), F (fullscreen), B (badge), E (efficiency E001-E200 seeds)
 Dispatched wave 1: see V14-CHECKPOINT.md for agent ids/status.
+
+## Wave-1 scout results (static, UNBUILT)
+FULLSCREEN (agent a38bf61948828735e):
+- Meta-drag of a fullscreen window (input/buttons.rs:186-200,230 -> state/mod.rs:541-580 move_window -> model.rs:909 set_rect) keeps Mode::Fullscreen while rect moves; window_fit (xwayland.rs:1136) stretches client into the moved rect; restore state inconsistent; capture.rs:194 still treats it as captured. USER LIKES this feature: fix must keep borderless detached behaviour (needs a borderless/detached flag; decorated() model.rs:232 only drops chrome for Fullscreen) and clear fullscreen-only optimization eligibility. DESIGN DECISION pending.
+- game fast path (state/redraw.rs:843 can_fast_path, :1039) does NOT check fullscreen coverage: add fullscreen_exact fact. Only caller drm/mod.rs:1913; gated FLAMEWM_GAME_FAST_PATH (:809).
+- Alt+Enter: no compositor binding (default fullscreen Super+Shift+F, flamewm-platform shortcuts.rs:340; dispatch input/shortcuts.rs:102). Forward Alt+Return to focused fullscreen X11 client instead of consuming.
+- Top snap is already work-area maximize (window-core lib.rs:127-131, input/snap.rs:99-123). Chrome policy for snapped-maximized borderless-origin undecided.
+- Yellow: no yellow literal in render/drm; likely uncovered backdrop; unconfirmed.
+BADGE: flamewm-shell/src/launch_feedback.rs: animation 120 ms x4 frames (:27,:401); static = pin frame 0 + skip indicator_deadline; game_mode.rs:23/36 focused_fullscreen/observe exist but have no callers -> wire to hide badge.
+MARQUEE desktop side (agent a9622e2e50db95eab): per-motion doc/tile writes already 0 with compositor band; fallback path (no capability) writes node per motion; sync_selection_visuals full BTreeSet eq per call; refresh_all every flush (refresh.rs:220) suspect; Ctrl-drag first step may replace selection (confirm intent). Added 3 tests rubber.rs (UNBUILT).
