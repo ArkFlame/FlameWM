@@ -436,18 +436,17 @@ impl State {
         // too: each ring motion is a cursor-slice repaint, one per frame. Cursor-only motion with a
         // clean scene and no ring stays unpaced.
         let ring_visible = self.snap_preview.is_visible() || self.desktop_marquee.is_visible();
-        if cursor_paint_paced(
-            matches!(self.grab, Some(Grab::Resize { .. })),
-            self.scene_dirty.get(),
-            ring_visible,
-        ) {
+        let resizing = matches!(self.grab, Some(Grab::Resize { .. }));
+        if cursor_paint_paced(resizing, self.scene_dirty.get(), ring_visible) {
             let now = std::time::Instant::now();
             let mut gate = self.resize_pacing.get();
             gate.set_interval(self.paint_interval());
             let decision = gate.note(now, ());
             if let super::resize_pacing::PaintDecision::Wait(due) = decision {
-                // A scene rebuild lands on the vblank grid; cursor and drag deadlines stay exact.
-                let target = gate.wait_target(due, self.scene_dirty.get());
+                // A resize scene rebuild lands on the vblank grid, as before. Every other deadline
+                // (pixel commits, hover, popups, ring and cursor) stays exact: see `wait_target`.
+                let snap = resizing && self.scene_dirty.get();
+                let target = gate.wait_target(due, snap);
                 self.resize_pacing.set(gate);
                 self.arm_resize_paint_timer(target.saturating_duration_since(now));
                 return;
@@ -478,7 +477,8 @@ impl State {
     /// the vblank grid anchor for every paced repaint, and a trailing paint whose deadline already
     /// passed is served on this flip instead of waiting for the armed timer. Coalesced: a flip with
     /// nothing due costs one gate write and no redraw request.
-    #[allow(dead_code)] // Called by the drm flip hook once docs/fusion/hunks/resize-pacing.md lands.
+    // Called from `drm/events.rs` on every VBlank event; that caller exists only with the `drm` feature.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn note_output_flip(&self, at: std::time::Instant) {
         let mut gate = self.resize_pacing.get();
         gate.note_output_flip(at);

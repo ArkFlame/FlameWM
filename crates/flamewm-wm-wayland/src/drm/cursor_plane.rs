@@ -16,6 +16,8 @@
 
 #![allow(dead_code)] // `Rect::union` is used by tests only so far.
 
+use smithay::backend::renderer::utils::CommitCounter;
+
 use crate::cursor::CursorPath;
 
 /// `DRM_FORMAT_ARGB8888` (`'AR24'`). Cursor planes take ARGB, so the pointer image must be ARGB too.
@@ -135,6 +137,10 @@ pub struct CursorSnapshot {
     pub origin: (i32, i32),
     /// Whether the compositor should show the image at all. Build it with [`CursorSnapshot::new`].
     pub visible: bool,
+    /// The path this pointer was last shown with on this output, `None` when not yet recorded (a
+    /// fresh snapshot compares as if the path were unchanged). Set with [`CursorSnapshot::on_path`]
+    /// when the snapshot is stored as displayed; a switch between hardware and software is not Idle.
+    pub path: Option<CursorPath>,
 }
 
 impl CursorSnapshot {
@@ -150,6 +156,15 @@ impl CursorSnapshot {
             image,
             origin,
             visible: visible && !pointer_locked && image.is_some(),
+            path: None,
+        }
+    }
+
+    /// The same snapshot, recording the path it is shown with.
+    pub fn on_path(self, path: CursorPath) -> Self {
+        Self {
+            path: Some(path),
+            ..self
         }
     }
 
@@ -175,6 +190,7 @@ impl CursorSnapshot {
             image: self.image,
             origin: self.origin,
             visible: self.visible && on_output,
+            path: self.path,
         }
     }
 }
@@ -232,9 +248,31 @@ pub enum CursorPlan {
 /// Every plan here is cursor-only: none asks for a scene rebuild, so pointer motion (including under
 /// pointer lock, where `next.visible` is false) never rebuilds the scene.
 pub fn plan_update(path: CursorPath, prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
+    if prev.path.is_some_and(|shown| shown != path) {
+        return plan_path_switch(prev, next);
+    }
     match path {
         CursorPath::Hardware => plan_hardware(prev, next),
         CursorPath::Software => plan_software(prev, next),
+    }
+}
+
+/// A pointer that changes between hardware and software on one output. The old representation is
+/// not the new one (a plane image versus scene pixels), so an unchanged pose is not Idle here: the
+/// old and new rectangles are damaged and the caller repaints through the render path, which also
+/// drops the plane image it no longer needs.
+fn plan_path_switch(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
+    match (prev.rect(), next.rect()) {
+        (None, None) => CursorPlan::Idle,
+        (Some(old), None) | (None, Some(old)) => CursorPlan::SoftwareDamage {
+            rects: DamageRects::one(old),
+        },
+        (Some(old), Some(new)) if old == new => CursorPlan::SoftwareDamage {
+            rects: DamageRects::one(new),
+        },
+        (Some(old), Some(new)) => CursorPlan::SoftwareDamage {
+            rects: DamageRects::two(old, new),
+        },
     }
 }
 
@@ -427,6 +465,78 @@ pub fn verdict_for_image(verdict: CursorPlaneVerdict, image: CursorImage) -> Cur
         }
         other => other,
     }
+}
+
+/// A logical layout rectangle in physical pixels at `scale`. Each edge is rounded on its own, so
+/// neighbouring outputs stay flush at fractional scales.
+pub fn physical_rect(rect: Rect, scale: f64) -> Rect {
+    let edge = |logical: i32| (f64::from(logical) * scale).round() as i32;
+    let x0 = edge(rect.x);
+    let y0 = edge(rect.y);
+    Rect {
+        x: x0,
+        y: y0,
+        w: edge(rect.x + rect.w) - x0,
+        h: edge(rect.y + rect.h) - y0,
+    }
+}
+
+/// Output-local physical top-left for a pointer origin given in global physical pixels. The origin is
+/// taken back to layout (logical) units at `global_scale`, the scale it was produced at, then placed
+/// at `output_scale` relative to the output's logical origin. Equal scales reduce to a plain offset.
+/// A non-positive scale returns the origin unchanged.
+pub fn output_local_origin(
+    origin: (i32, i32),
+    global_scale: f64,
+    output: Rect,
+    output_scale: f64,
+) -> (i32, i32) {
+    if global_scale <= 0.0 || output_scale <= 0.0 {
+        return origin;
+    }
+    let local = |global: i32, output_origin: i32| {
+        ((f64::from(global) / global_scale - f64::from(output_origin)) * output_scale).round()
+            as i32
+    };
+    (local(origin.0, output.x), local(origin.1, output.y))
+}
+
+/// Revision of the cursor image for a client cursor surface. Its protocol id and the commit counter of
+/// every element it renders (the surface and its subsurfaces) form the identity: a same-size commit
+/// with new pixels, or a different surface, gets a new revision. Revisions start at 1 and never set the
+/// top bit, which the caller reserves for named shapes. An unchanged identity returns the same value.
+pub fn surface_revision(protocol_id: u32, commits: impl Iterator<Item = CommitCounter>) -> u64 {
+    static STATE: std::sync::Mutex<SurfaceRevisions> = std::sync::Mutex::new(SurfaceRevisions {
+        protocol_id: None,
+        commits: Vec::new(),
+        scratch: Vec::new(),
+        revision: 0,
+    });
+    let mut guard = STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = &mut *guard;
+    let mut changed = state.protocol_id != Some(protocol_id);
+    state.scratch.clear();
+    for commit in commits {
+        changed |= state.commits.get(state.scratch.len()) != Some(&commit);
+        state.scratch.push(commit);
+    }
+    changed |= state.scratch.len() != state.commits.len();
+    if changed {
+        std::mem::swap(&mut state.commits, &mut state.scratch);
+        state.protocol_id = Some(protocol_id);
+        state.revision = (state.revision + 1) & (u64::MAX >> 1);
+    }
+    state.revision
+}
+
+/// The single-slot memory behind [`surface_revision`]: the surface last seen and the commits it rendered.
+struct SurfaceRevisions {
+    protocol_id: Option<u32>,
+    commits: Vec<CommitCounter>,
+    scratch: Vec<CommitCounter>,
+    revision: u64,
 }
 
 /// (output, reason) pairs already written to the log, so a pair that repeats every frame is printed once.
@@ -935,5 +1045,128 @@ mod tests {
         };
         assert_eq!(a.union(empty), a);
         assert_eq!(empty.union(b), b);
+    }
+
+    #[test]
+    fn path_switch_is_never_idle_even_at_the_same_pose() {
+        let shown = CursorSnapshot::new(Some(image(1)), (10, 10), true, false)
+            .on_path(CursorPath::Hardware);
+        let same_pose_software = CursorSnapshot::new(Some(image(1)), (10, 10), true, false);
+        let plan = plan_update(CursorPath::Software, &shown, &same_pose_software);
+        assert_eq!(
+            plan,
+            CursorPlan::SoftwareDamage {
+                rects: DamageRects::one(Rect {
+                    x: 10,
+                    y: 10,
+                    w: 24,
+                    h: 24
+                })
+            }
+        );
+        let back = CursorSnapshot::new(Some(image(1)), (10, 10), true, false)
+            .on_path(CursorPath::Software);
+        assert_ne!(
+            plan_update(
+                CursorPath::Hardware,
+                &back,
+                &CursorSnapshot::new(Some(image(1)), (10, 10), true, false)
+            ),
+            CursorPlan::Idle
+        );
+    }
+
+    #[test]
+    fn path_switch_with_nothing_shown_stays_idle_and_unrecorded_path_is_unchanged() {
+        let hidden = CursorSnapshot::new(None, (10, 10), true, false).on_path(CursorPath::Hardware);
+        let hidden_next = CursorSnapshot::new(None, (10, 10), true, false);
+        assert_eq!(
+            plan_update(CursorPath::Software, &hidden, &hidden_next),
+            CursorPlan::Idle
+        );
+        let fresh = CursorSnapshot::new(Some(image(1)), (10, 10), true, false);
+        assert_eq!(
+            plan_update(CursorPath::Hardware, &fresh, &fresh),
+            CursorPlan::Idle
+        );
+    }
+
+    #[test]
+    fn physical_rect_scales_edges_and_stays_flush() {
+        let secondary = Rect {
+            x: 1920,
+            y: 0,
+            w: 1280,
+            h: 1024,
+        };
+        assert_eq!(
+            physical_rect(secondary, 1.25),
+            Rect {
+                x: 2400,
+                y: 0,
+                w: 1600,
+                h: 1280
+            }
+        );
+        let left = Rect {
+            x: 0,
+            y: 0,
+            w: 1001,
+            h: 10,
+        };
+        let right_start = physical_rect(left, 1.5).x + physical_rect(left, 1.5).w;
+        assert_eq!(right_start, physical_rect(Rect { x: 1001, ..left }, 1.5).x);
+    }
+
+    #[test]
+    fn output_local_origin_subtracts_the_output_and_rescales() {
+        let secondary = Rect {
+            x: 1920,
+            y: 0,
+            w: 1280,
+            h: 1024,
+        };
+        // Global physical (2500, 100) at scale 1.25 is logical (2000, 80): 80 logical past the
+        // secondary origin on x, 80 on y (the secondary sits at y=0).
+        assert_eq!(
+            output_local_origin((2500, 100), 1.25, secondary, 1.0),
+            (80, 80)
+        );
+        assert_eq!(
+            output_local_origin((2500, 100), 1.25, secondary, 1.25),
+            (100, 100)
+        );
+        // Equal scales reduce to a plain offset, and a degenerate scale is passed through.
+        let origin_out = Rect {
+            x: 10,
+            y: 5,
+            w: 1,
+            h: 1,
+        };
+        assert_eq!(
+            output_local_origin((30, 40), 1.0, origin_out, 1.0),
+            (20, 35)
+        );
+        assert_eq!(output_local_origin((30, 40), 0.0, secondary, 1.0), (30, 40));
+    }
+
+    #[test]
+    fn surface_revision_changes_only_with_identity_or_commit() {
+        let a = surface_revision(9001, [CommitCounter::from(1usize)].into_iter());
+        let same = surface_revision(9001, [CommitCounter::from(1usize)].into_iter());
+        assert_eq!(a, same);
+        let recommitted = surface_revision(9001, [CommitCounter::from(2usize)].into_iter());
+        assert_ne!(a, recommitted, "same surface, new commit is a new image");
+        let subsurface = surface_revision(
+            9001,
+            [CommitCounter::from(2usize), CommitCounter::from(0usize)].into_iter(),
+        );
+        assert_ne!(
+            recommitted, subsurface,
+            "an added subsurface element changes the image"
+        );
+        let other = surface_revision(9002, [CommitCounter::from(2usize)].into_iter());
+        assert_ne!(subsurface, other, "another surface is a new image");
+        assert_eq!(a & (1 << 63), 0, "top bit is reserved for named shapes");
     }
 }

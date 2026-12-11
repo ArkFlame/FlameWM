@@ -137,14 +137,19 @@ impl<T: Copy> ResizePaintGate<T> {
     }
 
     /// Takes the trailing payload once its deadline elapsed. The flush consumes the next slot.
+    /// The slot is booked at its scheduled deadline, not at the wake: a late wake must not move the
+    /// next deadline, or every late wake would push the whole cadence out by its lateness and paint
+    /// a 60 Hz panel slightly slower and, over time, skip a vblank. A stall of a full interval or more
+    /// books the slot at `now`, so it cannot be followed by a burst of paints.
     #[must_use]
     pub(super) fn take_due(&mut self, now: Instant) -> Option<T> {
-        if self.trailing.as_ref().is_some_and(|(due, _)| now >= *due) {
-            self.last_paint = Some(now);
-            self.trailing.take().map(|(_, geometry)| geometry)
-        } else {
-            None
-        }
+        let due = match self.trailing {
+            Some((due, _)) if now >= due => due,
+            _ => return None,
+        };
+        let late = now.saturating_duration_since(due);
+        self.last_paint = Some(if late < self.interval { due } else { now });
+        self.trailing.take().map(|(_, geometry)| geometry)
     }
 
     /// Remaining time until a queued trailing paint. `None` while idle, so no timer is armed.
@@ -182,12 +187,14 @@ impl<T: Copy> ResizePaintGate<T> {
         self.output_flip.or(self.last_paint)
     }
 
-    /// Timer deadline for a queued trailing paint. A scene rebuild (`scene_dirty`) snaps onto the
-    /// vblank grid. A cursor or drag repaint keeps its exact deadline, so pointer feedback is never
-    /// delayed by alignment.
+    /// Timer deadline for a queued trailing paint. `snap` asks for vblank alignment; the caller sets
+    /// it only for a scene rebuild during a pointer resize (`redraw.rs`), which keeps its grid.
+    /// Every other deadline stays exact: a timer wake is always a few microseconds late, and
+    /// snapping that late deadline (`due = last_paint + interval`) to the grid pushes it a whole
+    /// vblank out, so a 60 Hz client committing every frame is painted every other vblank.
     #[must_use]
-    pub(super) fn wait_target(&self, due: Instant, scene_dirty: bool) -> Instant {
-        if scene_dirty {
+    pub(super) fn wait_target(&self, due: Instant, snap: bool) -> Instant {
+        if snap {
             snap_to_vblank_grid(due, self.anchor(), self.interval)
         } else {
             due
@@ -378,6 +385,34 @@ mod tests {
         };
         assert_eq!(gate.wait_target(gate_due, false), gate_due);
         assert!(gate.wait_target(gate_due, true) >= gate_due);
+    }
+
+    #[test]
+    fn a_late_timer_deadline_is_not_pushed_a_vblank_out_without_resize() {
+        let start = Instant::now();
+        let period = frame_period(60_000);
+        let mut gate = ResizePaintGate::<()>::default();
+        gate.set_interval(period);
+        gate.note_output_flip(start);
+        assert_eq!(gate.note(start, ()), PaintDecision::Now);
+        // First commit inside the interval waits for the first grid slot; the timer wakes 50 us late.
+        let PaintDecision::Wait(first_due) = gate.note(start + Duration::from_millis(8), ()) else {
+            panic!("a commit inside the interval must wait");
+        };
+        assert_eq!(first_due, start + period);
+        let fired = first_due + Duration::from_micros(50);
+        gate.note_output_flip(start + period);
+        assert!(gate.take_due(fired).is_some());
+        // The next commit inside the interval: the slot stays on the scheduled grid, one period after
+        // the previous deadline. The 50 us late wake must not push it out.
+        let PaintDecision::Wait(due) = gate.note(fired + Duration::from_millis(8), ()) else {
+            panic!("a commit inside the interval must wait");
+        };
+        assert_eq!(due, first_due + period);
+        // The exact deadline is `due`. The resize grid snap is a no-op here: the flip anchor sits on
+        // the same grid, so snapping does not add a vblank.
+        assert_eq!(gate.wait_target(due, false), due);
+        assert_eq!(gate.wait_target(due, true), due);
     }
 
     #[test]

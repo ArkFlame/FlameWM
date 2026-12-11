@@ -180,6 +180,9 @@ mod edid;
 mod failed_scanout;
 mod flip_ts;
 mod frame_clock;
+// Feedback ownership for one rendered submission. The alias keeps it apart from `crate::presentation_scale`.
+#[path = "presentation_scale.rs"]
+mod submission_feedback;
 mod vrr;
 // `sync::render_budget` is a function and this is a module: separate namespaces. Call sites that
 // mean the function say `sync::render_budget(...)`; the estimator is `render_budget::RenderBudget`.
@@ -952,7 +955,7 @@ fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
         .map(|element| element.geometry(smithay::utils::Scale::from(scale)))
         .reduce(smithay::utils::Rectangle::merge);
     let image = geometry.map(|geometry| cursor_plane::CursorImage {
-        id: cursor_image_id(&state.cursor_status),
+        id: cursor_image_id(&state.cursor_status, elements),
         width: geometry.size.w,
         height: geometry.size.h,
         scale_milli: (scale * 1000.0).round() as u32,
@@ -961,14 +964,19 @@ fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
     cursor_plane::CursorSnapshot::new(image, origin, true, pointer_locked(state))
 }
 
-/// Identity of the pointer shape: a surface's protocol id, or a hash of the named cursor.
-fn cursor_image_id(status: &smithay::input::pointer::CursorImageStatus) -> u64 {
+/// Identity of the pointer shape: a client surface's revision (protocol id plus the commit counter of
+/// every element it renders, so a same-size new commit is a new image), or a hash of the named cursor.
+fn cursor_image_id<E: smithay::backend::renderer::element::Element>(
+    status: &smithay::input::pointer::CursorImageStatus,
+    elements: &[E],
+) -> u64 {
     use smithay::input::pointer::CursorImageStatus;
     use std::hash::{Hash, Hasher};
     match status {
-        CursorImageStatus::Surface(surface) => {
-            u64::from(smithay::reexports::wayland_server::Resource::id(surface).protocol_id())
-        }
+        CursorImageStatus::Surface(surface) => cursor_plane::surface_revision(
+            smithay::reexports::wayland_server::Resource::id(surface).protocol_id(),
+            elements.iter().map(|element| element.current_commit()),
+        ),
         other => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             // A named icon hashes its value; the Debug string this used to build allocated on every paint.
@@ -1275,7 +1283,9 @@ fn flip_clock_now_ns(out: &OutputSurface, now: Instant) -> Option<u64> {
 }
 
 /// Delay until the render for the next vblank the budget can make should start. `None` before
-/// the first real flip, so the caller keeps the fixed fallback.
+/// the first real flip, so the caller keeps the fixed fallback. The retry path plans through
+/// `clock_retry_at` now; this stays as the pure delay the unit tests pin.
+#[cfg_attr(not(test), allow(dead_code))]
 fn clock_retry_delay(
     clock: &frame_clock::FrameClock,
     now_ns: u64,
@@ -1289,12 +1299,31 @@ fn clock_retry_delay(
     ))
 }
 
-/// Retry instant for an output that owes a paint: its render start on the vblank clock.
-fn clock_retry_at(out: &OutputSurface, now: Instant) -> Option<Instant> {
+/// Retry instant for an output that owes a paint: its render start on the vblank clock. A fixed-refresh
+/// frame keeps the presentation target it was first planned for: a late wake moves the render start
+/// (`rescheduled_render_start`) but not the vblank, so the frame is not pushed a whole interval later.
+/// Only an absent or expired target is planned anew. VRR keeps planning from the clock every time.
+fn clock_retry_at(out: &mut OutputSurface, now: Instant) -> Option<Instant> {
     let now_ns = flip_clock_now_ns(out, now)?;
+    out.frame_clock.last_flip()?;
+    let budget = out.render_budget.budget();
     let safety = Duration::from_nanos(out.frame_clock.interval_ns() / 4);
-    let delay = clock_retry_delay(&out.frame_clock, now_ns, out.render_budget.budget(), safety)?;
-    Some(now + delay)
+    let fixed = matches!(out.frame_clock.mode(), frame_clock::Mode::Fixed { .. });
+    if fixed {
+        if let Some(target) = out.frame_clock.held_target() {
+            if let Some(wake_ns) =
+                render_budget::rescheduled_render_start(now_ns, target, budget, safety)
+            {
+                return Some(now + Duration::from_nanos(wake_ns.saturating_sub(now_ns)));
+            }
+        }
+    }
+    let plan = out
+        .frame_clock
+        .plan(now_ns, saturating_ns(budget), saturating_ns(safety));
+    out.frame_clock
+        .set_held_target(fixed.then_some(plan.present_at_ns));
+    Some(now + Duration::from_nanos(plan.render_start_ns.saturating_sub(now_ns)))
 }
 
 /// Next vblank of the output's clock as an instant. `None` before the first real flip.
@@ -1595,6 +1624,9 @@ struct OutputSurface {
     /// `Instant`). The retry timer wakes it exactly then, not on the vblank clock; cleared on every
     /// paint pass.
     pacing_until: Option<Instant>,
+    /// Feedback captured when the watched frame was rendered, moved to its flip by `submit_held_frame`.
+    /// Cleared with every watch cancel and when the held frame is not submitted.
+    held_feedback: Option<submission_feedback::SubmissionFeedback<OutputPresentationFeedback>>,
     /// Pending-frame tracker: noted on each accepted `queue_frame`, cleared by each vblank. Consulted
     /// by the paint loop only under `FLAMEWM_PENDING_FRAMES=1`.
     pending_frames: pacing::PendingFrameTracker,
@@ -1791,6 +1823,9 @@ pub(super) fn cancel_fence_watch(handle: &LoopHandle<'static, State>, out: &mut 
         handle.remove(token);
     }
     out.render_fence.cancel();
+    // The cancelled frame's feedback must not be attributed to a later flip, and its target is stale.
+    out.held_feedback = None;
+    out.frame_clock.set_held_target(None);
 }
 
 /// Watches the render fence of one frame on the loop and returns its source token. The tracker
@@ -1867,25 +1902,21 @@ fn on_render_fence(
     } else {
         Readiness::Errored
     };
-    resolve_held_frame(state, d, index, drm, readiness);
+    resolve_held_frame(d, index, drm, readiness);
 }
 
 /// Decides what a finished watch does with the frame its output still holds: submit it or repaint.
 /// The caller has removed the watch source and cleared its deadline. A repaint is the fallback whenever
 /// the held frame cannot be submitted, so an output is never left owed nothing.
-fn resolve_held_frame(
-    state: &State,
-    d: &mut Drm,
-    index: usize,
-    drm: &Rc<RefCell<Drm>>,
-    readiness: Readiness,
-) {
+fn resolve_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>, readiness: Readiness) {
     let must_wait = commit_errno::fence_state().must_wait();
     if held_frame_action(readiness, must_wait) == HeldFrame::Queue
-        && submit_held_frame(state, d, index, drm)
+        && submit_held_frame(d, index, drm)
     {
         return;
     }
+    // Not submitted: this frame's feedback must never be attached to a later flip.
+    d.surfaces[index].held_feedback = None;
     arm_fence_repaint(&d.handle, drm, &mut d.surfaces[index]);
 }
 
@@ -1893,20 +1924,20 @@ fn resolve_held_frame(
 /// drop it, smithay `render_frame`). Mirrors the success arm of `draw_pass`. Returns `false` when smithay
 /// refused the commit or had no frame (`EmptyFrame`); the output is then owed a bounded retry and the
 /// caller repaints.
-fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool {
+fn submit_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool {
     let ready = d.first_frame.ready();
     let crtc = u32::from(d.surfaces[index].crtc);
     let submitted = {
         let out = &mut d.surfaces[index];
-        match out
-            .compositor
-            .queue_frame(Some(presentation_scale::collect_feedback(
-                state,
-                &out.output,
-            ))) {
+        // Feedback was captured when this frame was rendered; no held feedback means no frame to submit.
+        let Some(feedback) = out.held_feedback.take() else {
+            return false;
+        };
+        match out.compositor.queue_frame(Some(feedback.into_inner())) {
             Ok(()) => {
                 commit_errno::note_queued();
                 out.frames.queue();
+                out.frame_clock.set_held_target(None);
                 let queued_ns = flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
                 out.pending_frames.note_queued(queued_ns);
                 // The held frame was rendered before its watch ended, so damage that arrived meanwhile is not
@@ -2009,7 +2040,7 @@ fn arm_hung_fence_guard(
     let again = Rc::clone(drm);
     match handle.insert_source(
         Timer::from_duration(HUNG_FENCE_GUARD),
-        move |_, (), state| {
+        move |_, (), _state| {
             let Ok(mut guard) = again.try_borrow_mut() else {
                 return TimeoutAction::ToDuration(Duration::from_millis(1));
             };
@@ -2048,7 +2079,7 @@ fn arm_hung_fence_guard(
                         );
                         out.frames.wake_keep_flips();
                         // Hung maps to Repaint: the fence is unsignaled, so queuing would break the in-fence contract.
-                        resolve_held_frame(&*state, d, index, &again, Readiness::Hung);
+                        resolve_held_frame(d, index, &again, Readiness::Hung);
                     }
                     TimeoutAction::Drop
                 }
@@ -2758,12 +2789,17 @@ impl Drm {
                 // The pointer as this output shows it: hidden unless it overlaps this output, so an output
                 // the pointer never touches plans Idle and is not repainted for this motion.
                 let rect = state.output_rect_on(&out.output.name());
-                let here = pointer_next.clipped_to(cursor_plane::Rect {
-                    x: rect.x,
-                    y: rect.y,
-                    w: rect.w,
-                    h: rect.h,
-                });
+                // The pointer origin is physical at the pointer scale, so the output rectangle is brought to the
+                // same physical space before the overlap test (identical at scale 1).
+                let here = pointer_next.clipped_to(cursor_plane::physical_rect(
+                    cursor_plane::Rect {
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                    },
+                    state.output_scale(),
+                ));
                 // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
                 // The same verdict picks the path that is planned, so an oversize pointer never plans a plane move.
                 let out_path = match pointer_next.image {
@@ -2777,6 +2813,8 @@ impl Drm {
                     },
                     None => path,
                 };
+                // Record the path this pointer is shown with, so the next diff sees a hardware/software switch.
+                let here = here.on_path(out_path);
                 // A flip still in flight owns the snapshot: it describes what is scanned out, not what was
                 // requested. Advancing it here and clearing `dirty` on the next idle compare would leave the
                 // screen on the old pointer position until another motion (V12 lost-demand bug).
@@ -2811,7 +2849,26 @@ impl Drm {
                         out.frames.queued,
                         vrr_changing,
                     ) {
-                        let location = Point::<i32, Physical>::from(origin);
+                        // The plane takes output-local physical pixels: the global origin less this output's
+                        // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
+                        let out_name = out.output.name();
+                        let output_scale = crate::output_layout::scale_for_output(
+                            &state.output_scales,
+                            Some(out_name.as_str()),
+                            state.output_scale(),
+                        );
+                        let local = cursor_plane::output_local_origin(
+                            origin,
+                            state.output_scale(),
+                            cursor_plane::Rect {
+                                x: rect.x,
+                                y: rect.y,
+                                w: rect.w,
+                                h: rect.h,
+                            },
+                            output_scale,
+                        );
+                        let location = Point::<i32, Physical>::from(local);
                         match out.compositor.move_cursor_plane(location) {
                             Ok(moved) => plane_moved = moved,
                             Err(error) => {
@@ -2820,6 +2877,9 @@ impl Drm {
                         }
                     }
                 }
+                // The snapshot stays at the new pose even when the plan goes to the render path: that repaint draws
+                // `state.pointer`. Restoring `previous` made a return to the older pose plan Idle with the screen
+                // still showing the newer one (stuck cursor).
                 // An output still owed a callback or a retry keeps its paint: skipping it would stall the
                 // client waiting on that frame callback.
                 if (plan == cursor_plane::CursorPlan::Idle || plane_moved)
@@ -3432,6 +3492,8 @@ impl Drm {
                             }
                             if result.is_empty {
                                 out.frames.empty(false, &out.flips);
+                                // Nothing to present: no planned target survives into the next frame.
+                                out.frame_clock.set_held_target(None);
                                 // Only reached while no flip was ever queued this session (`queued_count` is the
                                 // lifetime count, and flips are pushed only with a queue). So this output's FIFO
                                 // is empty and `wake_keep_flips` equals `empty` plus dirty: keep depth-1 behaviour.
@@ -3439,6 +3501,11 @@ impl Drm {
                                     out.frames.wake_keep_flips();
                                 }
                             } else {
+                                // Captured at render time, before any fence wait: a client commit handled while
+                                // the fence is pending must not join this frame's presentation feedback.
+                                let feedback = submission_feedback::SubmissionFeedback::new(
+                                    presentation_scale::collect_feedback(state, &out.output),
+                                );
                                 // DMA-BUF feedback follows what KMS actually did, per output.
                                 if let Some(mode) = out.output.current_mode() {
                                     let identity = scanout_identity(
@@ -3488,8 +3555,28 @@ impl Drm {
                                     ) {
                                         Ok(watch) => {
                                             out.render_watch = Some(watch);
+                                            out.held_feedback = Some(feedback);
                                             arm_hung_fence_guard(&self.handle, drm, out);
                                             out.frames.wake_keep_flips();
+                                            // The watched frame is not waited on here, so an owed callback is answered
+                                            // now rather than at the final pass. Same per-sequence and output checks.
+                                            let answered_this_sequence = self.vblank_sequence.is_some()
+                                                && self.vblank_sequence == out.frames.prepaint_vblank;
+                                            let owed = callbacks.get(index).copied().unwrap_or(false);
+                                            if callback_before_wait_due(
+                                                callback_before_wait_enabled(),
+                                                true,
+                                                answered_this_sequence,
+                                                owed,
+                                            ) {
+                                                let rect = state.output_rect_on(&out.output.name());
+                                                send_frame_callbacks(
+                                                    state,
+                                                    self.occluded.as_deref().unwrap_or_default(),
+                                                    Some(&[rect]),
+                                                );
+                                                out.frames.prepaint_vblank = self.vblank_sequence;
+                                            }
                                         }
                                         Err(error) => {
                                             // No loop source: the bounded retry repaints this output instead.
@@ -3542,9 +3629,10 @@ impl Drm {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
                                         let carried_in_fence = sync::in_fence_carried(&result);
-                                        match out.compositor.queue_frame(Some(
-                                        presentation_scale::collect_feedback(state, &out.output),
-                                    )) {
+                                        match out
+                                            .compositor
+                                            .queue_frame(Some(feedback.into_inner()))
+                                        {
                                         Ok(()) => {
                                             commit_errno::note_queued();
                                             crate::profile::phase_between(
@@ -3553,6 +3641,7 @@ impl Drm {
                                                 crate::profile::phase_start(),
                                             );
                                             out.frames.queue();
+                                            out.frame_clock.set_held_target(None);
                                             out.flips.push(out.generation, Instant::now());
                                             let queued_ns =
                                                 flip_clock_now_ns(out, Instant::now()).unwrap_or(0);

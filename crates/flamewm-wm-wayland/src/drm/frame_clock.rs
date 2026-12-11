@@ -105,6 +105,9 @@ pub(crate) struct FrameClock {
     anchor: Option<Flip>,
     missed: u64,
     resyncs: u64,
+    /// Presentation target of the frame planned for the next paint. A late wake reschedules its render
+    /// start against this target instead of planning a new vblank. Cleared on submit, cancel and mode change.
+    held_target_ns: Option<u64>,
 }
 
 impl FrameClock {
@@ -114,7 +117,18 @@ impl FrameClock {
             anchor: None,
             missed: 0,
             resyncs: 0,
+            held_target_ns: None,
         }
+    }
+
+    /// The presentation target of the planned frame, or `None` when no frame is held.
+    pub(crate) fn held_target(&self) -> Option<u64> {
+        self.held_target_ns
+    }
+
+    /// Stores (`Some`) or clears (`None`) the presentation target of the frame being planned.
+    pub(crate) fn set_held_target(&mut self, target_ns: Option<u64>) {
+        self.held_target_ns = target_ns;
     }
 
     /// Fixed-mode flips whose timestamp drifted off the predicted grid point by more than a
@@ -194,6 +208,7 @@ impl FrameClock {
         if mode != self.mode {
             self.mode = mode;
             self.anchor = None;
+            self.held_target_ns = None;
         }
     }
 

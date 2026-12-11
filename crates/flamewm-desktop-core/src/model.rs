@@ -96,7 +96,14 @@ impl DesktopModel {
         // The converter publishes atomically; suppress only its private
         // in-progress files, not user-created dotfiles in general.
         entries.retain(|entry| !is_temporary_convert_name(&entry.file_name()));
-        entries.sort_by_key(std::fs::DirEntry::file_name);
+        // Placement depends on name order, so sort. Skip the sort when the listing is already in
+        // order, and compute each name key once instead of once per comparison.
+        if !entries
+            .windows(2)
+            .all(|pair| pair[0].file_name() <= pair[1].file_name())
+        {
+            entries.sort_by_cached_key(std::fs::DirEntry::file_name);
+        }
 
         // Stored cells are reserved before any unstored entry is placed, so a
         // new entry never takes the cell of a stored entry that sorts after it.
@@ -153,13 +160,15 @@ impl DesktopModel {
             let cell = grids
                 .get(&position.output)
                 .map_or(position.cell, |grid| grid.clamp_cell(position.cell));
-            self.positions.insert(
-                path.clone(),
-                StoredPosition {
-                    output: position.output.clone(),
-                    cell,
-                },
-            );
+            // Rewrite the stored position only when it differs: an unchanged listing then costs no
+            // path clone and no map node churn.
+            let stored = StoredPosition {
+                output: position.output.clone(),
+                cell,
+            };
+            if self.positions.get(&path) != Some(&stored) {
+                self.positions.insert(path.clone(), stored);
+            }
             rebuilt.insert(
                 id.clone(),
                 DesktopItem {
@@ -173,8 +182,12 @@ impl DesktopModel {
             );
         }
 
+        // Keep the existing map (and its allocations) when the rebuild is equal: same contents, so
+        // every caller sees the same model either way.
         let changed = rebuilt != self.items;
-        self.items = rebuilt;
+        if changed {
+            self.items = rebuilt;
+        }
         Ok(changed)
     }
 
