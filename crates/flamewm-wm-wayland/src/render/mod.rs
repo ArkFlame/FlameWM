@@ -602,20 +602,28 @@ fn client_stretch(
 
 /// Solid black letterbox bars of a fitted fullscreen window. Opaque, painted behind the client rect
 /// (the client never overlaps them), and keyed per bar so element identity is stable across frames.
+thread_local! {
+    /// Bar rects of the window being built. Cleared and refilled per window, so the buffer keeps its
+    /// capacity across frames instead of allocating a fresh Vec for every fitted window.
+    static LETTERBOX_BARS: RefCell<Vec<(i32, i32, i32, i32)>> = const { RefCell::new(Vec::new()) };
+}
+
 fn letterbox_elements(state: &State, id: crate::model::WindowId, scale: f64) -> Vec<Elem> {
     const LETTERBOX_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-    state
-        .window_letterbox_bars(id)
-        .into_iter()
-        .enumerate()
-        .map(|(index, (x, y, w, h))| {
-            let origin = physical_point(x, y, scale);
-            let end = physical_point(x + w, y + h, scale);
-            let geometry = Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into());
-            let key = SolidKey::Letterbox(id, u8::try_from(index).unwrap_or(u8::MAX));
-            Elem::Solid(stable_solid(key, geometry, LETTERBOX_COLOR))
-        })
-        .collect()
+    LETTERBOX_BARS.with(|cell| {
+        let mut bars = cell.borrow_mut();
+        state.window_letterbox_bars_into(id, &mut bars);
+        bars.iter()
+            .enumerate()
+            .map(|(index, &(x, y, w, h))| {
+                let origin = physical_point(x, y, scale);
+                let end = physical_point(x + w, y + h, scale);
+                let geometry = Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into());
+                let key = SolidKey::Letterbox(id, u8::try_from(index).unwrap_or(u8::MAX));
+                Elem::Solid(stable_solid(key, geometry, LETTERBOX_COLOR))
+            })
+            .collect()
+    })
 }
 
 /// The output the client elements are drawn into: render space is the layout space, so the origin is
@@ -2498,6 +2506,9 @@ struct CallbackScratch {
     on_output: std::collections::HashSet<crate::model::WindowId>,
     occlusion: OcclusionCache,
     layout: Vec<(crate::model::Rect, String)>,
+    /// Bumped only when `layout` is rebuilt with different contents. Keys the primary-output cache
+    /// in `scene`, which then compares one integer per window instead of the whole layout.
+    layout_stamp: u64,
     groups: HashMap<usize, Vec<SurfaceCallback>>,
     pool: Vec<Vec<SurfaceCallback>>,
 }
@@ -2698,6 +2709,7 @@ fn send_frame_callbacks(state: &State) {
             on_output,
             occlusion,
             layout,
+            layout_stamp,
             groups,
             pool,
         } = &mut *scratch;
@@ -2738,14 +2750,23 @@ fn send_frame_callbacks(state: &State) {
                     *rect != *live_rect || name.as_str() != live_name.as_str()
                 });
         if changed {
-            layout.clear();
-            layout.extend(
-                state
-                    .pointer_layout
-                    .iter()
-                    .zip(state.layout_outputs.iter())
-                    .map(|(rect, name)| (*rect, name.clone())),
-            );
+            // The stamp moves with the contents, so the scene cache drops its homes exactly when the
+            // layout it was computed against is replaced.
+            *layout_stamp = layout_stamp.wrapping_add(1);
+            // Same rows as the zipped `extend` this replaces (length is the shorter of the two lists),
+            // but each existing name buffer is reused through `clone_from` instead of being dropped and
+            // reallocated. Only a layout change reaches this branch.
+            let rows = state.pointer_layout.len().min(state.layout_outputs.len());
+            layout.resize_with(rows, || {
+                (crate::model::Rect::new(0, 0, 0, 0), String::new())
+            });
+            for (row, (rect, name)) in layout
+                .iter_mut()
+                .zip(state.pointer_layout.iter().zip(state.layout_outputs.iter()))
+            {
+                row.0 = *rect;
+                row.1.clone_from(name);
+            }
         }
         // One group per output. A surface straddling two outputs is attributed to the one holding most
         // of it, so it gets one callback per frame rather than one from each output it touches.
@@ -2766,6 +2787,7 @@ fn send_frame_callbacks(state: &State) {
             let surface = top.wl_surface();
             let index = crate::scene::primary_output_for(
                 smithay::reexports::wayland_server::Resource::id(surface),
+                *layout_stamp,
                 layout.as_slice(),
                 frame,
             );
@@ -2811,6 +2833,7 @@ fn send_frame_callbacks(state: &State) {
             );
             let index = crate::scene::primary_output_for(
                 smithay::reexports::wayland_server::Resource::id(&surface),
+                *layout_stamp,
                 layout.as_slice(),
                 frame,
             );
@@ -2829,6 +2852,7 @@ fn send_frame_callbacks(state: &State) {
             let rect = crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h);
             let index = crate::scene::primary_output_for(
                 smithay::reexports::wayland_server::Resource::id(&surface),
+                *layout_stamp,
                 layout.as_slice(),
                 rect,
             );

@@ -5,8 +5,14 @@ use super::*;
 
 /// True when `incoming` has settings the cache has not applied yet. A derived-only snapshot keeps
 /// its revision while changing a value, so equality, not revision order, decides whether to apply.
+///
+/// The revision test runs first and is O(1). Reordering is exact: both operands are pure reads of
+/// `current` and `incoming`, so `A && B` and `B && A` return the same bool. A stale revision
+/// (`incoming.revision < cached.revision`) short-circuits before the deep `!=`, which returns
+/// `false` either way. A missing cache gives `true` for the revision test and, since `None !=
+/// Some(_)`, the deep test is also `true`, so the result is unchanged.
 fn snapshot_needs_apply(current: Option<&SettingsSnapshot>, incoming: &SettingsSnapshot) -> bool {
-    current != Some(incoming) && current.is_none_or(|cached| incoming.revision >= cached.revision)
+    current.is_none_or(|cached| incoming.revision >= cached.revision) && current != Some(incoming)
 }
 
 /// Only a real revision bump advances the key other subsystems use to gate their caches.

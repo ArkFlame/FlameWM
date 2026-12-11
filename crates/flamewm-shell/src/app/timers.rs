@@ -345,9 +345,11 @@ impl ShellLoop {
                     .autohide
                     .as_ref()
                     .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden),
+                self.shell.snapshot().windows.len(),
                 now,
             ),
             self.dock_bounce
+                .filter(|(_, bounce)| !bounce.arrived(self.shell.snapshot().windows.len()))
                 .filter(|_| {
                     self.dock_stage
                         .autohide
@@ -464,14 +466,23 @@ fn clock_boundary_delay(now_epoch_ms: u64, with_seconds: bool) -> std::time::Dur
 /// dock is hidden, so a hidden hop must not keep the reactor waking every frame. Re-showing the
 /// dock republishes this deadline from `dock_pointer`/`publish_wake`, so the rest of the hop still
 /// paints at the same times and the visible result is unchanged.
+/// A window that arrived during the hop must settle the icon back to rest. That settle write runs
+/// only inside `tick_dock_bounce`, so an arrived hop returns an immediate one-shot deadline (even
+/// while hidden): the wake runs the tick, which clears `dock_bounce`, and then nothing is armed.
 fn dock_bounce_deadline(
     bounce: Option<flamewm_shell_core::dock::LaunchBounce>,
     hidden: bool,
+    windows_now: usize,
     now: Instant,
 ) -> Option<Instant> {
-    bounce
-        .filter(|_| !hidden)
-        .and_then(|bounce| bounce.deadline(now))
+    let bounce = bounce?;
+    if bounce.arrived(windows_now) {
+        return Some(now);
+    }
+    if hidden {
+        return None;
+    }
+    bounce.deadline(now, windows_now)
 }
 
 #[cfg(test)]
@@ -537,15 +548,45 @@ mod tests {
         let bounce = LaunchBounce::start(t0, 0);
         // A visible hop keeps its frame cadence; a hidden one is not painting, so it is idle.
         assert_eq!(
-            super::dock_bounce_deadline(Some(bounce), false, t0),
+            super::dock_bounce_deadline(Some(bounce), false, 0, t0),
             Some(t0 + BOUNCE_FRAME)
         );
-        assert_eq!(super::dock_bounce_deadline(Some(bounce), true, t0), None);
+        assert_eq!(super::dock_bounce_deadline(Some(bounce), true, 0, t0), None);
         // The hop's own end and an absent bounce still arm nothing, even when visible.
         assert_eq!(
-            super::dock_bounce_deadline(Some(bounce), false, t0 + BOUNCE_PERIOD),
+            super::dock_bounce_deadline(Some(bounce), false, 0, t0 + BOUNCE_PERIOD),
             None
         );
-        assert_eq!(super::dock_bounce_deadline(None, false, t0), None);
+        assert_eq!(super::dock_bounce_deadline(None, false, 0, t0), None);
+    }
+
+    #[test]
+    fn dock_bounce_frames_stop_once_the_window_arrives() {
+        use flamewm_shell_core::dock::{LaunchBounce, BOUNCE_FRAME};
+        use std::time::Instant;
+
+        let t0 = Instant::now();
+        let bounce = LaunchBounce::start(t0, 1);
+        // Visible and mid-hop, no window yet: normal frame cadence.
+        assert_eq!(
+            super::dock_bounce_deadline(Some(bounce), false, 1, t0),
+            Some(t0 + BOUNCE_FRAME)
+        );
+        // The launched window arrived: one immediate wake so the settle write runs once.
+        let mid = t0 + BOUNCE_FRAME * 3;
+        assert_eq!(
+            super::dock_bounce_deadline(Some(bounce), false, 2, mid),
+            Some(mid)
+        );
+        // The same settle wake applies while hidden, so the state cannot stay lifted.
+        assert_eq!(
+            super::dock_bounce_deadline(Some(bounce), true, 2, mid),
+            Some(mid)
+        );
+        // Hidden and not arrived stays idle.
+        assert_eq!(
+            super::dock_bounce_deadline(Some(bounce), true, 1, mid),
+            None
+        );
     }
 }

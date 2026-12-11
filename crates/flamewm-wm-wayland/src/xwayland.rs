@@ -1140,6 +1140,32 @@ pub fn spawn_xwayland(
     Ok(client)
 }
 
+/// Every input `State::window_fit` reads, so a memo hit is exactly the value a recompute would give:
+/// the fullscreen flag, the drawn surface size, the managed rect and the `fullscreenScaling` policy.
+#[derive(Clone, Copy, PartialEq)]
+struct FitKey {
+    fullscreen: bool,
+    drawn: Option<(i32, i32)>,
+    rect: (i32, i32, i32, i32),
+    scaling: flamewm_api::settings::FullscreenScaling,
+}
+
+#[derive(Clone, Copy)]
+struct FitEntry {
+    key: FitKey,
+    fit: Option<crate::presentation::FullscreenFit>,
+}
+
+/// Guard on the memo size. Entries are replaced in place when a window's inputs change, so the cap only
+/// matters for windows that close and are never looked up again.
+const FIT_MEMO_LIMIT: usize = 256;
+
+thread_local! {
+    /// Last `window_fit` result per window. The compositor runs on one thread, so this needs no lock.
+    static FIT_MEMO: std::cell::RefCell<std::collections::HashMap<crate::model::WindowId, FitEntry>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 impl State {
     /// X11 is optional: one failure record, an explicit autostart skip, and a session that keeps
     /// serving Wayland clients. Autostart lives in `xwayland_ready`, which can never run after this,
@@ -1186,12 +1212,25 @@ impl State {
     /// window that keeps the 1:1 path). Render, pointer, scene and capture all read this one value.
     pub fn window_fit(&self, id: WindowId) -> Option<crate::presentation::FullscreenFit> {
         let managed = self.model.get(id)?;
-        let drawn = self
-            .window_wl_surface(id)
-            .and_then(|surface| crate::render::drawn_surface_size(&surface));
+        let drawn = self.drawn_surface_size_of(id);
         let r = managed.rect;
-        crate::fullscreen_stretch::fullscreen_fit_for(
-            managed.mode == crate::model::Mode::Fullscreen,
+        let key = FitKey {
+            fullscreen: managed.mode == crate::model::Mode::Fullscreen,
+            drawn,
+            rect: (r.x, r.y, r.w, r.h),
+            scaling: self.fullscreen_scaling,
+        };
+        let hit = FIT_MEMO.with(|memo| {
+            memo.borrow()
+                .get(&id)
+                .filter(|entry| entry.key == key)
+                .map(|entry| entry.fit)
+        });
+        if let Some(fit) = hit {
+            return fit;
+        }
+        let fit = crate::fullscreen_stretch::fullscreen_fit_for(
+            key.fullscreen,
             drawn,
             (
                 f64::from(r.x),
@@ -1199,8 +1238,29 @@ impl State {
                 f64::from(r.w),
                 f64::from(r.h),
             ),
-            crate::fullscreen_stretch::aspect_policy(self.fullscreen_scaling),
-        )
+            crate::fullscreen_stretch::aspect_policy(key.scaling),
+        );
+        FIT_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.len() >= FIT_MEMO_LIMIT && !memo.contains_key(&id) {
+                memo.clear();
+            }
+            memo.insert(id, FitEntry { key, fit });
+        });
+        fit
+    }
+
+    /// The size smithay draws for a managed window (`render::drawn_surface_size` of its surface). A
+    /// toplevel's surface is borrowed in place; only the X11 path, whose accessor returns an owned
+    /// surface, clones. Same surface choice as `window_wl_surface`: toplevel first, then X11.
+    fn drawn_surface_size_of(&self, id: WindowId) -> Option<(i32, i32)> {
+        match self.toplevel(id) {
+            Some(top) => crate::render::drawn_surface_size(top.wl_surface()),
+            None => {
+                let surface = self.x11_window(id)?.wl_surface()?;
+                crate::render::drawn_surface_size(&surface)
+            }
+        }
     }
 
     /// Canonical placement of a fitted fullscreen X11 window (G06). `Some` exactly when `window_fit` is
@@ -1247,22 +1307,33 @@ impl State {
 
     /// Letterbox bars of a fitted fullscreen window, as integer logical rects, for render to paint
     /// solid black. Empty for every window that is not letterboxed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn window_letterbox_bars(&self, id: WindowId) -> Vec<(i32, i32, i32, i32)> {
+        let mut bars = Vec::new();
+        self.window_letterbox_bars_into(id, &mut bars);
+        bars
+    }
+
+    /// [`Self::window_letterbox_bars`] into a caller-owned buffer, which is cleared first. Per-frame
+    /// callers keep one buffer and avoid the allocation in the steady state.
+    pub fn window_letterbox_bars_into(&self, id: WindowId, out: &mut Vec<(i32, i32, i32, i32)>) {
+        out.clear();
         let Some(fit) = self.window_fit(id) else {
-            return Vec::new();
+            return;
         };
         if !fit.letterboxed {
-            return Vec::new();
+            return;
         }
         let Some(rect) = self.model.get(id).map(|managed| managed.rect) else {
-            return Vec::new();
+            return;
         };
         let loc = fit.rect.loc;
         let size = fit.rect.size;
-        crate::fullscreen_stretch::letterbox_bars(
+        crate::fullscreen_stretch::letterbox_bars_into(
             (rect.x, rect.y, rect.w, rect.h),
             (loc.x, loc.y, size.w, size.h),
-        )
+            out,
+        );
     }
 
     /// The canonical presentation of a stretched window on `output` (G06, hunk 5): the committed

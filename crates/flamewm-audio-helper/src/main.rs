@@ -24,7 +24,15 @@ use session::{Backend, READY_WAIT, Requests, serve};
 
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 
-type Stdout = Arc<Mutex<io::Stdout>>;
+/// Stdout plus the last block actually written. Every publish path (subscription callback,
+/// request reconcile, absence record) goes through [`publish`], so comparing against `last` never
+/// reads a stale copy: it compares with what the window manager already received.
+struct Emitter {
+    out: io::Stdout,
+    last: Option<String>,
+}
+
+type Stdout = Arc<Mutex<Emitter>>;
 
 struct AudioBackend {
     adapter: PulseAdapter,
@@ -158,15 +166,27 @@ impl Requests for RequestQueue {
     }
 }
 
+/// Writes one snapshot block unless it is byte-identical to the last block written. The bytes on
+/// the wire are unchanged; only repeats are dropped, and the client already dedupes them too.
 fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
-    if let Ok(mut out) = stdout.lock() {
-        let _ = out.write_all(encode_snapshot(snapshot).as_bytes());
-        let _ = out.flush();
+    let Ok(mut emitter) = stdout.lock() else {
+        return;
+    };
+    let block = encode_snapshot(snapshot);
+    if emitter.last.as_deref() == Some(block.as_str()) {
+        return;
+    }
+    let written = emitter.out.write_all(block.as_bytes()).is_ok();
+    if written && emitter.out.flush().is_ok() {
+        emitter.last = Some(block);
     }
 }
 
 fn main() -> ExitCode {
-    let stdout: Stdout = Arc::new(Mutex::new(io::stdout()));
+    let stdout: Stdout = Arc::new(Mutex::new(Emitter {
+        out: io::stdout(),
+        last: None,
+    }));
     let publisher = Arc::clone(&stdout);
     let wake = Arc::new((Mutex::new(()), Condvar::new()));
     let callback_wake = Arc::clone(&wake);

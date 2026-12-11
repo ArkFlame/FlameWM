@@ -532,9 +532,17 @@ impl LaunchBounce {
         self.started + BOUNCE_PERIOD
     }
 
-    /// Next redraw while the hop runs; `None` once it has ended.
+    /// Next redraw while the hop runs; `None` once it has ended or a window has arrived.
+    /// The icon is settled at that point, so no frame is worth waking for.
     #[must_use]
-    pub fn deadline(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+    pub fn deadline(
+        &self,
+        now: std::time::Instant,
+        windows_now: usize,
+    ) -> Option<std::time::Instant> {
+        if self.arrived(windows_now) {
+            return None;
+        }
         self.lift(now).map(|_| now + BOUNCE_FRAME)
     }
 }
@@ -552,19 +560,29 @@ mod launch_bounce_tests {
         let mid = bounce.lift(t0 + BOUNCE_PERIOD / 2).expect("mid hop");
         assert!((mid - BOUNCE_HEIGHT_PX).abs() < 1e-9);
         assert!(bounce.lift(t0 + BOUNCE_PERIOD).is_none());
-        assert!(bounce.deadline(t0 + BOUNCE_PERIOD).is_none());
+        assert!(bounce.deadline(t0 + BOUNCE_PERIOD, 0).is_none());
     }
 
     #[test]
     fn pending_hop_schedules_frames_only_until_it_ends() {
         let t0 = Instant::now();
         let bounce = LaunchBounce::start(t0, 2);
-        assert_eq!(bounce.deadline(t0), Some(t0 + BOUNCE_FRAME));
+        assert_eq!(bounce.deadline(t0, 2), Some(t0 + BOUNCE_FRAME));
         assert_eq!(
-            bounce.deadline(t0 + BOUNCE_PERIOD.saturating_sub(BOUNCE_FRAME)),
+            bounce.deadline(t0 + BOUNCE_PERIOD.saturating_sub(BOUNCE_FRAME), 2),
             Some(t0 + BOUNCE_PERIOD)
         );
-        assert_eq!(bounce.deadline(t0 + BOUNCE_PERIOD), None);
+        assert_eq!(bounce.deadline(t0 + BOUNCE_PERIOD, 2), None);
+    }
+
+    #[test]
+    fn arrived_window_stops_frames_before_the_period_ends() {
+        let t0 = Instant::now();
+        let bounce = LaunchBounce::start(t0, 2);
+        // A window appearing mid-hop settles the icon, so no further frame is scheduled.
+        assert!(bounce.deadline(t0 + BOUNCE_PERIOD / 2, 3).is_none());
+        // The visual lift is unchanged by the wake rule: the hop still reads its arc.
+        assert!(bounce.lift(t0 + BOUNCE_PERIOD / 2).is_some());
     }
 
     #[test]

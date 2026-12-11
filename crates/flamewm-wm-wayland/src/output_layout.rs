@@ -148,6 +148,11 @@ impl<K: Eq + std::hash::Hash> SurfaceOutputs<K> {
         self.map.get(key).map(String::as_str)
     }
 
+    /// True when no surface has an output entry; lets per-frame sweeps skip their work.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Drops entries on outputs not in `live`, so those surfaces fall back to the primary output.
     pub(crate) fn retain_outputs(&mut self, live: &[String]) {
         self.map.retain(|_, output| live.contains(output));

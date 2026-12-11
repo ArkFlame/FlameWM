@@ -149,8 +149,13 @@ fn t21_settled_resize_is_delivered_on_the_reactor_turn_that_drains_the_queue() {
         flush < gate,
         "the settled size must reach the explorer before the paint that shows it"
     );
+    // Match single-line fragments only: rustfmt may re-wrap the multi-line condition.
     assert!(
-        source.contains("!self.pending_damage.is_empty() || self.pending_window_resize.is_some()"),
+        source.contains("!self.pending_damage.is_empty() && !self.paint_gated_by_visibility()"),
+        "reactor wait must not zero-timeout on damage that the visibility gate holds"
+    );
+    assert!(
+        source.contains("|| self.pending_window_resize.is_some()"),
         "a pending settled size must keep the reactor wait at zero timeout"
     );
     let events = include_str!("../../events.rs");

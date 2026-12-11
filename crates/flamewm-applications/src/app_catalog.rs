@@ -147,17 +147,27 @@ impl ApplicationCatalog {
         &self,
         identity: &WindowApplicationIdentity,
     ) -> Option<&DesktopEntry> {
+        // Class names are usually already lowercase: borrow those instead of allocating per
+        // window event. Only mixed-case values get an owned lowercased copy.
         let candidates = [
             identity.wm_instance.as_str(),
             identity.wm_class.as_str(),
             identity.executable_basename.as_str(),
         ]
-        .map(|value| (!value.trim().is_empty()).then(|| value.to_ascii_lowercase()));
+        .map(|value| {
+            (!value.trim().is_empty()).then(|| {
+                if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(value.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(value)
+                }
+            })
+        });
         // Priorities: StartupWMClass, then desktop-file id stem (e.g. "firefox" from
         // "org.mozilla.firefox.desktop"), then Exec basename; all exact, case-insensitive.
         for index_map in [&self.by_wm_class, &self.by_stem, &self.by_exec] {
             for needle in candidates.iter().flatten() {
-                if let Some(index) = index_map.get(needle) {
+                if let Some(index) = index_map.get(&**needle) {
                     return self.applications.get(*index);
                 }
             }
@@ -274,19 +284,23 @@ impl CatalogInputs {
             }
             #[cfg(test)]
             PARSE_READS.with(|reads| reads.set(reads.get() + 1));
-            match read_parsed_desktop_entry(path, id.clone()) {
-                Ok(parsed) => {
-                    cache.insert(
-                        id.clone(),
-                        CachedEntry {
-                            path: path.clone(),
-                            stamp: stamp.clone(),
-                            parsed,
-                        },
-                    );
+            let parsed = match read_parsed_desktop_entry(path, id.clone()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    // Remember the failed read under the same stamp: an unreadable file was
+                    // re-read and re-logged on every rescan. A changed stamp still retries it.
+                    eprintln!("skip desktop entry {}: {error}", path.display());
+                    None
                 }
-                Err(error) => eprintln!("skip desktop entry {}: {error}", path.display()),
-            }
+            };
+            cache.insert(
+                id.clone(),
+                CachedEntry {
+                    path: path.clone(),
+                    stamp: stamp.clone(),
+                    parsed,
+                },
+            );
         }
     }
 }

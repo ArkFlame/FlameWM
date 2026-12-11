@@ -102,6 +102,10 @@ impl State {
     /// resolved by id, so one sweep per paint bounds this map to live surfaces.
     pub fn prune_dead_surface_outputs(&mut self) {
         use smithay::reexports::wayland_server::Resource as _;
+        // Nothing to sweep: skip the display handle clone and the (empty) retain pass.
+        if self.surface_outputs.is_empty() {
+            return;
+        }
         let display = self.display.clone();
         self.surface_outputs.retain_keys(|key| {
             WlSurface::from_id(&display, key.clone()).is_ok_and(|s| s.is_alive())
@@ -199,6 +203,12 @@ impl State {
                     rect,
                     &self.primary_name,
                 );
+                // Already homed on `name`: `set_surface_output` would return at once, so skip the
+                // surface clone and name allocation. Unmapped surfaces (no entry) still get homed.
+                let key = smithay::reexports::wayland_server::Resource::id(top.wl_surface());
+                if self.surface_outputs.output_of(&key) == Some(name) {
+                    return None;
+                }
                 Some((top.wl_surface().clone(), name.to_owned()))
             })
             .collect();

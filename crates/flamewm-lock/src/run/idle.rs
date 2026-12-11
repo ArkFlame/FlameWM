@@ -88,6 +88,9 @@ impl LockLoop {
             return;
         }
         let Some(frames) = self.frames.as_mut() else {
+            // Frames were dropped (output rebuild) while the phase stayed RibbonsActive. Nothing
+            // can be drawn, so the cadence must stop here instead of waking the reactor at frame rate.
+            self.frame_pacer.set_running(false);
             return;
         };
         self.next_frame = now + FRAME_INTERVAL;

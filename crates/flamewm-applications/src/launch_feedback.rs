@@ -148,20 +148,7 @@ impl Sequences {
     pub fn accept(&mut self, mut message: StartupMessage, now: Instant) {
         let id = message.values["ID"].clone();
         if message.kind == MessageKind::Remove {
-            self.pending_changes.remove(&id);
-            if self.active.remove(&id).is_some() {
-                self.counters.completed += 1;
-            }
-            self.tombstones.insert(id, now);
-            if self.tombstones.len() > MAX_TOMBSTONES
-                && let Some(oldest) = self
-                    .tombstones
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(key, _)| key.clone())
-            {
-                self.tombstones.remove(&oldest);
-            }
+            self.finish(id, now);
             return;
         }
         if self.tombstoned(&id, now) {
@@ -241,16 +228,29 @@ impl Sequences {
                         .map(|s| s.id.clone())
                 })
             });
-        if let Some(id) = match_id.as_deref() {
-            self.accept(
-                StartupMessage {
-                    kind: MessageKind::Remove,
-                    values: BTreeMap::from([("ID".into(), id.into())]),
-                },
-                Instant::now(),
-            );
+        if let Some(id) = &match_id {
+            // Same removal as a Remove message, without building a throwaway StartupMessage.
+            self.finish(id.clone(), Instant::now());
         }
         match_id
+    }
+    /// Ends `id`: drops its pending change, counts it completed if it was active, and leaves a
+    /// tombstone so late startup messages for it are ignored.
+    fn finish(&mut self, id: String, now: Instant) {
+        self.pending_changes.remove(&id);
+        if self.active.remove(&id).is_some() {
+            self.counters.completed += 1;
+        }
+        self.tombstones.insert(id, now);
+        if self.tombstones.len() > MAX_TOMBSTONES
+            && let Some(oldest) = self
+                .tombstones
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            self.tombstones.remove(&oldest);
+        }
     }
     fn tombstoned(&self, id: &str, now: Instant) -> bool {
         self.tombstones

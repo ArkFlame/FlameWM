@@ -80,12 +80,12 @@ fn app_index(applications: &[DesktopApplication]) -> HashMap<&str, &DesktopAppli
 /// listed there. Single owner of the listing rule for states, counts and windows.
 fn listed_task<'a>(
     entry: &TaskEntry,
-    windows: &WindowIndex<'a>,
+    lookup: impl Fn(WindowRef) -> Option<&'a WindowSnapshot>,
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Option<(Option<WindowRef>, Option<&'a WindowSnapshot>)> {
     let mut window = entry_window(entry);
-    let mut snapshot = window.and_then(|reference| windows.get(&reference).copied());
+    let mut snapshot = window.and_then(|reference| lookup(reference));
     let elsewhere = snapshot.is_some_and(|item| {
         output.is_some_and(|output| &item.output != output)
             || workspace.is_some_and(|index| {
@@ -124,7 +124,12 @@ pub fn task_visual_states_on_output_and_workspace(
         .tasks
         .iter()
         .filter_map(|entry| {
-            let (window, snapshot) = listed_task(entry, &window_index, output, workspace)?;
+            let (window, snapshot) = listed_task(
+                entry,
+                |reference| window_index.get(&reference).copied(),
+                output,
+                workspace,
+            )?;
             // The icon name is cloned because `TaskVisualState::icon_name` is an owned `String`.
             let icon_name = app_index
                 .get(entry.app_id.as_str())
@@ -149,7 +154,8 @@ pub fn task_visual_states_on_output_and_workspace(
 /// Number of task slots [`task_visual_states_on_output_and_workspace`] would list,
 /// without building the visual states. Slot counts run on every task-drag motion and
 /// panel geometry pass, which read only the length, so this skips the per-entry
-/// `TaskEntryId`/`DesktopAppId`/icon clones and the application lookup.
+/// `TaskEntryId`/`DesktopAppId`/icon clones, the application lookup and the window index
+/// allocation. Window lookup is a first-match linear scan, the same winner as the index.
 #[must_use]
 pub fn task_slot_count_on_output_and_workspace(
     panels: &PanelsSnapshot,
@@ -157,11 +163,18 @@ pub fn task_slot_count_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> usize {
-    let window_index = window_index(windows);
     panels
         .tasks
         .iter()
-        .filter(|entry| listed_task(entry, &window_index, output, workspace).is_some())
+        .filter(|entry| {
+            listed_task(
+                entry,
+                |reference| windows.iter().find(|item| item.reference == reference),
+                output,
+                workspace,
+            )
+            .is_some()
+        })
         .count()
 }
 
@@ -174,12 +187,17 @@ pub fn task_slot_windows_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Vec<Option<WindowRef>> {
-    let window_index = window_index(windows);
     panels
         .tasks
         .iter()
         .filter_map(|entry| {
-            listed_task(entry, &window_index, output, workspace).map(|(window, _)| window)
+            listed_task(
+                entry,
+                |reference| windows.iter().find(|item| item.reference == reference),
+                output,
+                workspace,
+            )
+            .map(|(window, _)| window)
         })
         .collect()
 }

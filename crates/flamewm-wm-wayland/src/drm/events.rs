@@ -578,6 +578,19 @@ fn toplevel_throttle(covered: bool, millihertz: i32) -> Option<Duration> {
     })
 }
 
+/// The primary scan-out output smithay compares a surface against when it sends its callback. A surface on
+/// the refresh throttle is visible here, so it is primary on `on` and answered every pass, as before. A
+/// surface on the occluded throttle (covered or hidden) has no primary output, so smithay answers it only
+/// when `frame_overdue` (the 1 s interval). Keyed on the same flag as `toplevel_throttle`, so the two never
+/// disagree. The compositor does not record smithay's `update_surface_primary_scanout_output` anywhere, so
+/// reading that record would return `None` for every visible window too.
+fn callback_primary(
+    limited: bool,
+    on: &smithay::output::Output,
+) -> Option<smithay::output::Output> {
+    (!limited).then(|| on.clone())
+}
+
 /// The throttle for a refresh in millihertz (`60_000` is 60 Hz). Split out so the arithmetic is testable.
 fn throttle_for_millihertz(millihertz: i32) -> Duration {
     let period_ns = 1_000_000_000_000 / u64::try_from(millihertz.max(1)).unwrap_or(60_000);
@@ -1043,19 +1056,20 @@ fn send_frame_callbacks_with(
         };
         let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
-        let throttle = toplevel_throttle(hidden || throttled.contains(id), output_millihertz(&on));
-        cadence_diag::note_throttled(|| {
-            (hidden || throttled.contains(id)) && has_pending_frame_callback(surface)
-        });
+        let limited = hidden || throttled.contains(id);
+        let throttle = toplevel_throttle(limited, output_millihertz(&on));
+        cadence_diag::note_throttled(|| limited && has_pending_frame_callback(surface));
         // Only a surface that owes a callback is visited: smithay stamps its throttle `last` on every
         // surface it walks, so an unowed visit would push back the next owed callback.
         if has_pending_frame_callback(surface) {
-            send_frames_surface_tree(surface, &on, time, throttle, |_, _| Some(on.clone()));
+            send_frames_surface_tree(surface, &on, time, throttle, |_, _| {
+                callback_primary(limited, &on)
+            });
         }
         for (popup, _) in PopupManager::popups_for_surface(surface) {
             if has_pending_frame_callback(popup.wl_surface()) {
                 send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
-                    Some(on.clone())
+                    callback_primary(limited, &on)
                 });
             }
         }
@@ -1074,7 +1088,9 @@ fn send_frame_callbacks_with(
         }
         let on = state.output_handle_of(&surface);
         let throttle = toplevel_throttle(is_covered, output_millihertz(&on));
-        send_frames_surface_tree(&surface, &on, time, throttle, |_, _| Some(on.clone()));
+        send_frames_surface_tree(&surface, &on, time, throttle, |_, _| {
+            callback_primary(is_covered, &on)
+        });
     }
     // Every output's layer shells, not only the primary's: a panel or background on a second output
     // (`state.output_handles`) needs its callbacks too. Each layer is sent against its own output, since

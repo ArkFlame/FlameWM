@@ -55,16 +55,16 @@ impl LockLoop {
 
     /// Feeds one event to the power reducer; a requested action runs on a worker thread.
     pub(super) fn power_event(&mut self, event: PowerEvent) {
-        // A tick only changes the power view while an error message is on screen (TTL expiry).
-        let visible_change = !matches!(event, PowerEvent::Tick(_))
-            || self
-                .shown_power
-                .as_ref()
-                .is_some_and(|shown| !shown.message.is_empty());
-        if visible_change {
+        // Only a capability change or a reducer state change moves the power view. Escape on an
+        // empty field, a tick with no expiry and a no-op click leave it alone: no revision bump,
+        // no projection. The compare is allocation-free; the clone runs only on a real change.
+        let capabilities = matches!(event, PowerEvent::Capabilities(_));
+        let effect = self.power.handle(event);
+        if capabilities || self.power.state() != &self.power_state_seen {
+            self.power_state_seen = self.power.state().clone();
             self.power_revision += 1;
         }
-        if let PowerEffect::Perform(action) = self.power.handle(event) {
+        if let PowerEffect::Perform(action) = effect {
             power::perform_on_worker(action, self.power_tx.clone(), self.waker.clone());
         }
     }

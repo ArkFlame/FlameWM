@@ -94,6 +94,7 @@ pub fn aspect_policy(scaling: flamewm_api::settings::FullscreenScaling) -> Aspec
 /// integer `(x, y, w, h)` logical rects. Edges round once each, so bars and client tile without gaps.
 /// Left/right bars span the full height; top/bottom bars span the full width. Empty when nothing is left.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn letterbox_bars(
     target: (i32, i32, i32, i32),
     fitted: (f64, f64, f64, f64),

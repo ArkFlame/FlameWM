@@ -25,6 +25,11 @@ pub const POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
 /// One minute keeps that fallback at one wakeup per minute. Never shorter than 30 s.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Fallback cadence while a system battery reports `Full` (on AC, charge complete). Nothing moves
+/// until the cable or the charge changes, and a change there also reaches the uevent source, so the
+/// timer can wait five minutes without a visible lag on hosts that have netlink.
+pub const POLL_INTERVAL_AC_FULL: Duration = Duration::from_secs(300);
+
 /// A battery that reads as absent is held for one poll before the indicator hides, so a transient
 /// `present=0` during an ACPI re-probe does not flicker the tray.
 const ABSENT_READS_TO_HIDE: u8 = 2;
@@ -298,8 +303,9 @@ impl SysfsPower {
         }
     }
 
-    /// Reads the root now and schedules the next poll `POLL_INTERVAL` later. Returns whether the
-    /// published snapshot changed.
+    /// Reads the root now and schedules the next fallback poll: `POLL_INTERVAL` later, or
+    /// `POLL_INTERVAL_AC_FULL` while the battery is full on AC. Returns whether the published
+    /// snapshot changed.
     pub fn poll(&mut self, now: Instant) -> bool {
         let fresh = read_power_supply(&self.root);
         let next = if fresh.present {
@@ -317,7 +323,12 @@ impl SysfsPower {
             self.absent_reads = ABSENT_READS_TO_HIDE;
             fresh
         };
-        let plan = fallback_plan(self.event_driven, now, POLL_INTERVAL);
+        let interval = if next.present && next.state == PowerState::Full {
+            POLL_INTERVAL_AC_FULL
+        } else {
+            POLL_INTERVAL
+        };
+        let plan = fallback_plan(self.event_driven, now, interval);
         self.next_poll = plan.next_poll;
         self.resubscribe |= plan.resubscribe;
         let changed = next != self.snapshot;

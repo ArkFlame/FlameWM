@@ -27,9 +27,13 @@ pub fn clock_timer_plan(format: &str, now_epoch_ms: u64) -> ClockTimerPlan {
 }
 #[must_use]
 pub fn clock_shows_seconds(format: &str) -> bool {
-    ["%S", "%T", "%X", "%r"]
-        .iter()
-        .any(|token| format.contains(token))
+    // `%c` (`%a %b %e %T %Y`), `%+` (ISO 8601 with seconds) and `%s` (epoch seconds) also render
+    // seconds; a format using them must tick each second or the displayed seconds go stale.
+    [
+        "%S", "%T", "%X", "%r", "%c", "%+", "%s", "%OS", "%EX", "%Ec",
+    ]
+    .iter()
+    .any(|token| format.contains(token))
 }
 /// Milliseconds until the next second (`with_seconds == true`) or minute
 /// boundary after `now_epoch_ms`. Mirrors the `flamewm-reactor` wall-clock

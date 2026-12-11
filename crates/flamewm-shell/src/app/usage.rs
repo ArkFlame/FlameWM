@@ -239,8 +239,12 @@ impl ShellLoop {
         // Clone the wake writer only when a fetch actually starts, not on every tick:
         // the usage card is usually closed and most ticks start no worker.
         let wake = &self.result_wake;
-        // Credentials are read only by a fetch, and a fetch starts only while the popup is open.
-        self.usage.set_needed(self.surfaces.is_usage_open());
+        // Credentials are read only by a fetch, and a fetch starts only while the popup is open and
+        // the taskbar usage item is on. A hidden item keeps the network and credential reads off.
+        let item_on =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+        self.usage
+            .set_needed(self.surfaces.is_usage_open() && item_on);
         let changed = self.usage.tick(now, |providers| {
             flamewm_shell::usage_host::spawn_usage_fetch(providers, wake.waker())
         });
@@ -338,6 +342,10 @@ impl ShellLoop {
     fn apply_usage_widget_visible(&mut self, runtime: &mut SurfaceRuntime, visible: bool) {
         if !crate::entry::settings_projection::set_usage_widget_visible(visible) {
             return;
+        }
+        if visible {
+            // The widget came back: drop any failure backoff so the next fetch is not held by a cap.
+            self.usage.reset_backoff();
         }
         let snapshot = self.shell.snapshot_rc();
         let tray = flamewm_shell::runtime::ChangedDomains {

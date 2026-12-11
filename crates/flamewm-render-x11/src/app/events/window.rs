@@ -31,7 +31,8 @@ impl X11App {
             let stall_wait = self.xdnd_stall_wait();
             let timeout = reactor_wait_timeout(
                 unsafe { XEventsQueued(self.display, 0) } > 0,
-                !self.pending_damage.is_empty() || self.pending_window_resize.is_some(),
+                (!self.pending_damage.is_empty() && !self.paint_gated_by_visibility())
+                    || self.pending_window_resize.is_some(),
                 match (backdrop_wait, stall_wait) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),

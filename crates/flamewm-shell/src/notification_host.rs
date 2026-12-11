@@ -87,6 +87,15 @@ pub(super) struct NotificationHost {
     game_deferred: bool,
 }
 
+/// Template ids of the toast's action buttons, in client order. Fixed ids: a projection borrows
+/// them instead of formatting one `String` per button. The array length ties them to
+/// `MAX_VISIBLE_ACTIONS`, so raising that cap without adding ids fails to compile.
+const TOAST_ACTION_IDS: [&str; notifications::MAX_VISIBLE_ACTIONS] = [
+    "notification-action-1",
+    "notification-action-2",
+    "notification-action-3",
+];
+
 /// How long a toast waits for its named icon before keeping the fallback glyph.
 const ICON_WAIT_LIMIT: Duration = Duration::from_secs(2);
 
@@ -1021,14 +1030,13 @@ impl NotificationHost {
                     )?;
                     document.text("notification-body", display_text(&notification.body, 500))?;
                     document.visible("notification-actions", !notification.actions.is_empty())?;
-                    for index in 0..notifications::MAX_VISIBLE_ACTIONS {
-                        let id = format!("notification-action-{}", index + 1);
+                    for (index, id) in TOAST_ACTION_IDS.into_iter().enumerate() {
                         match notification.actions.get(index) {
                             Some(action) => {
-                                document.visible(&id, true)?;
-                                document.text(&id, display_text(&action.label, 24))?;
+                                document.visible(id, true)?;
+                                document.text(id, display_text(&action.label, 24))?;
                             }
-                            None => document.visible(&id, false)?,
+                            None => document.visible(id, false)?,
                         }
                     }
                     document.visible("notification-progress", notification.progress.is_some())?;

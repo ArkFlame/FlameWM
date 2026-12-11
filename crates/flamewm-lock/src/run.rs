@@ -24,7 +24,9 @@ use flamewm_ui_x11::{
 use crate::document;
 use crate::native_time::{local_now, minute_timer_delay};
 use crate::pam::{self, Outcome};
-use crate::power::{self, Effect as PowerEffect, POWER_ORDER, PowerEvent, PowerUi, PowerView};
+use crate::power::{
+    self, Effect as PowerEffect, POWER_ORDER, PowerEvent, PowerState, PowerUi, PowerView,
+};
 use crate::preview::PreviewInput;
 use crate::ribbons::{FRAME_INTERVAL, RibbonFrames};
 use crate::screensaver::{Phase, Screensaver};
@@ -188,6 +190,7 @@ fn lock_on(
         power_tx,
         power_rx,
         shown_power: None,
+        power_state_seen: PowerState::Idle,
         painted_key: None,
         settings_revision: 0,
         power_revision: 0,
@@ -351,6 +354,9 @@ struct LockLoop {
     power_tx: Sender<PowerEvent>,
     power_rx: Receiver<PowerEvent>,
     shown_power: Option<PowerView>,
+    /// Power state the reducer was last seen in. The power view depends only on this state and
+    /// the capabilities, so a reducer event that leaves it unchanged must not bump the revision.
+    power_state_seen: PowerState,
     /// Inputs of the last successful paint; `shown` is reset to `None` to force a repaint.
     painted_key: Option<PaintKey>,
     settings_revision: u32,

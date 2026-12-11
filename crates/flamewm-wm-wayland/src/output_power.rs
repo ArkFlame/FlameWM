@@ -354,7 +354,8 @@ impl PowerRegistry {
     /// Idle timer fired. Turns off every on output, unless an inhibitor is active. Outputs already
     /// off keep their reason, so a client-off is never re-labelled as idle.
     pub fn idle_timeout(&mut self) -> Vec<Apply> {
-        if self.idle_inhibited() {
+        // Same filter as the collection below: with no controllable on output there is nothing to turn off.
+        if self.idle_inhibited() || !self.has_idle_candidates() {
             return Vec::new();
         }
         let names: Vec<String> = self
@@ -368,6 +369,11 @@ impl PowerRegistry {
 
     /// Input arrived. Wakes outputs that went off because of idle. Client-off outputs stay off.
     pub fn input_activity(&mut self) -> Vec<Apply> {
+        // Runs on every input event: when no output is idle-off there is nothing to wake, so skip
+        // the name collection. Same predicate as `wakes_on_input`.
+        if !self.wakes_on_input() {
+            return Vec::new();
+        }
         let names: Vec<String> = self
             .outputs
             .iter()

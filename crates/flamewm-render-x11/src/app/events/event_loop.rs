@@ -287,10 +287,16 @@ impl X11App {
                     // Latch the Full repaint instead of painting per run: a drained batch of Expose
                     // runs paints once at the queue-empty point below. mark_full keeps damage
                     // pending, so the reactor wait stays at zero until that paint consumes it.
-                    if unsafe { event.xexpose.count } == 0
-                        && !self.exposure_restored_by_background()
-                    {
-                        self.mark_full();
+                    if unsafe { event.xexpose.count } == 0 {
+                        // An Expose means pixels are visible again: clear a stale fully-obscured flag
+                        // so a paint gated by a lost VisibilityNotify cannot freeze the window.
+                        if self.visibility_fully_obscured {
+                            self.update_obscured(false, self.state_hidden);
+                            self.mark_full();
+                        }
+                        if !self.exposure_restored_by_background() {
+                            self.mark_full();
+                        }
                     }
                 }
                 VISIBILITY_NOTIFY => {
@@ -298,7 +304,21 @@ impl X11App {
                     // window-level hand-offs below, so the host sees the latest verdict per turn.
                     // SAFETY: type_ selects the XVisibilityEvent variant of the union.
                     let state = unsafe { event.xvisibility.state };
-                    self.update_obscured(state == VISIBILITY_FULLY_OBSCURED, self.state_hidden);
+                    let was_covered = self.visibility_fully_obscured;
+                    let fully_obscured = state == VISIBILITY_FULLY_OBSCURED;
+                    // The uncover is the recovery point for the hidden flag: re-read it so a missed
+                    // PropertyNotify cannot keep a painted-out window gated.
+                    let hidden = if !fully_obscured && self.state_hidden {
+                        unsafe { self.read_state_hidden() }.unwrap_or(self.state_hidden)
+                    } else {
+                        self.state_hidden
+                    };
+                    self.update_obscured(fully_obscured, hidden);
+                    if was_covered && !self.visibility_fully_obscured {
+                        // Paints skipped while covered left their damage latched; the uncover
+                        // repaints the whole scene once.
+                        self.mark_full();
+                    }
                 }
                 PROPERTY_NOTIFY if self.net_wm_state != 0 => {
                     // SAFETY: PropertyNotify has the XPropertyEvent layout.
@@ -342,6 +362,14 @@ impl X11App {
                     // Native presenter: MapNotify advances Painted -> Mapped.
                     // Stray MapNotify in any other state is ignored, never an error.
                     let _ = self.note_mapped();
+                    // A map starts the window uncovered until the server reports otherwise, so the
+                    // first paint after a remap is never gated by a stale covered flag from before
+                    // the unmap. The server's VisibilityNotify after the map corrects it.
+                    // SAFETY: the XMapEvent prefix is the common XAnyEvent window field.
+                    if unsafe { event.xany.window } == self.window {
+                        let hidden = unsafe { self.read_state_hidden() }.unwrap_or(false);
+                        self.update_obscured(false, hidden);
+                    }
                 }
                 CONFIGURE_NOTIFY => {
                     // Any configure may be a move: the cached root origin is stale until re-queried.

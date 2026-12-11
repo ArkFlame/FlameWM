@@ -549,6 +549,11 @@ pub fn drop_output_locks<S>(
 /// dead locker leaves an opaque placeholder on its output rather than unlocking. Returns whether
 /// anything was removed.
 pub fn prune_dead_locks(state: &mut State) -> bool {
+    // Common case: every locker is alive. Nothing to cover, drop or re-focus, so skip the scratch
+    // Vec and the sort. Same result as the full pass below, which would remove nothing.
+    if state.locked_outputs.iter().all(|l| l.surface.alive()) {
+        return false;
+    }
     let before = state.locked_outputs.len();
     let mut dead_outputs: Vec<String> = state
         .locked_outputs

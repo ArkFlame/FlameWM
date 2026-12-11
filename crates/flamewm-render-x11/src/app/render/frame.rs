@@ -65,6 +65,27 @@ impl X11App {
         scrolled
     }
 
+    /// Whether a paint may wait while the window is fully obscured by the server. Only the safe
+    /// subset gates: a window that has already painted once (the first map paint always runs), no
+    /// settled size hand-off in flight, and no override-redirect popup or overlay. Only
+    /// `VisibilityNotify` drives the gate: `_NET_WM_STATE_HIDDEN` is not selected for normal windows
+    /// (no PropertyChangeMask), so a flag read from it could stay stale and freeze a visible window.
+    /// The uncover path (`VisibilityNotify` no longer fully obscured, or an Expose) clears the flag
+    /// and latches a Full repaint, so the gated damage is never dropped.
+    pub(crate) fn paint_gated_by_visibility(&self) -> bool {
+        let covered = self.visibility_fully_obscured;
+        let overlay_role = matches!(
+            self.role,
+            crate::config::X11WindowRole::PopupMenu
+                | crate::config::X11WindowRole::DropdownMenu
+                | crate::config::X11WindowRole::Overlay
+        );
+        covered
+            && self.cached_paint.is_some()
+            && self.pending_window_resize.is_none()
+            && !overlay_role
+    }
+
     /// Paint only when damage is latched or the document revision moved
     /// past the retained cache; otherwise skip the frame.
     pub(crate) unsafe fn redraw_if_dirty(
@@ -85,6 +106,13 @@ impl X11App {
             .as_ref()
             .is_none_or(|cached| cached.revision != document.revision());
         if self.pending_damage.is_empty() && !stale && !input {
+            return Ok(false);
+        }
+        if self.paint_gated_by_visibility() {
+            // Covered or hidden: skip the paint but keep every latch (pending damage, the Full
+            // request, the stale revision and the input flag). The uncover handler in
+            // event_loop.rs marks Full, so the next paint after uncover repaints the whole scene.
+            self.input_repaint = input;
             return Ok(false);
         }
         if explicit_full {

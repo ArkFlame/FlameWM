@@ -47,7 +47,13 @@ impl LockCover {
         if !self.outputs.contains(output) {
             return false;
         }
-        self.covers.insert(output.to_owned(), CoverKind::Surface);
+        // Overwrite in place when an entry exists, so a repeat cover allocates no key.
+        match self.covers.get_mut(output) {
+            Some(kind) => *kind = CoverKind::Surface,
+            None => {
+                self.covers.insert(output.to_owned(), CoverKind::Surface);
+            }
+        }
         true
     }
 
@@ -57,9 +63,11 @@ impl LockCover {
         if !self.outputs.contains(output) {
             return false;
         }
-        self.covers
-            .entry(output.to_owned())
-            .or_insert(CoverKind::Placeholder);
+        // Check first so an output that is already covered allocates no key.
+        if !self.covers.contains_key(output) {
+            self.covers
+                .insert(output.to_owned(), CoverKind::Placeholder);
+        }
         true
     }
 

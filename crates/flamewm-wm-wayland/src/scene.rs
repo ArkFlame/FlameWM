@@ -48,10 +48,15 @@ struct PrimaryHome {
 /// Bounded LRU cache of surface -> primary output. An output layout change clears every entry; a
 /// moved surface only recomputes its own entry. Generic over the key so the policy is testable
 /// without a Wayland server.
+///
+/// Layout validity is a stamp, not a slice compare: the caller bumps it whenever the layout
+/// contents change, and equal stamps promise an equal layout. That keeps the per-window check at
+/// one integer compare instead of a string compare over every output.
 #[derive(Debug)]
 pub(crate) struct PrimaryOutputs<K> {
     homes: HashMap<K, PrimaryHome>,
-    layout: Vec<(Rect, String)>,
+    /// Stamp of the layout the cached homes were computed against; `None` before the first call.
+    layout_stamp: Option<u64>,
     seq: u64,
 }
 
@@ -59,7 +64,7 @@ impl<K> Default for PrimaryOutputs<K> {
     fn default() -> Self {
         Self {
             homes: HashMap::new(),
-            layout: Vec::new(),
+            layout_stamp: None,
             seq: 0,
         }
     }
@@ -67,12 +72,18 @@ impl<K> Default for PrimaryOutputs<K> {
 
 impl<K: Eq + Hash + Clone> PrimaryOutputs<K> {
     /// Primary output index for `key` at `geometry`, recomputed only when the geometry or the
-    /// output layout changed.
-    pub(crate) fn index_for(&mut self, key: K, layout: &OutputLayout, geometry: Rect) -> usize {
-        if self.layout.as_slice() != layout {
+    /// output layout changed. `stamp` must change whenever the contents of `layout` change.
+    pub(crate) fn index_for(
+        &mut self,
+        key: K,
+        stamp: u64,
+        layout: &OutputLayout,
+        geometry: Rect,
+    ) -> usize {
+        if self.layout_stamp != Some(stamp) {
             // Outputs were added, removed or moved: every cached largest-overlap answer is stale.
             self.homes.clear();
-            self.layout = layout.to_vec();
+            self.layout_stamp = Some(stamp);
         }
         self.seq += 1;
         let seq = self.seq;
@@ -122,9 +133,15 @@ thread_local! {
         RefCell::new(PrimaryOutputs::default());
 }
 
-/// Cached primary output for one surface. `layout` is built once per frame by the caller.
-pub(crate) fn primary_output_for(key: ObjectId, layout: &OutputLayout, geometry: Rect) -> usize {
-    PRIMARY_OUTPUTS.with(|cache| cache.borrow_mut().index_for(key, layout, geometry))
+/// Cached primary output for one surface. `layout` and its `stamp` are built once per frame by the
+/// caller; the stamp changes only when the layout contents change.
+pub(crate) fn primary_output_for(
+    key: ObjectId,
+    stamp: u64,
+    layout: &OutputLayout,
+    geometry: Rect,
+) -> usize {
+    PRIMARY_OUTPUTS.with(|cache| cache.borrow_mut().index_for(key, stamp, layout, geometry))
 }
 
 /// Output whose rect overlaps most of `rect`, with ties going to the lower index (the rule already
@@ -590,10 +607,16 @@ mod tests {
     fn moving_a_surface_recomputes_only_its_own_home() {
         let outputs = layout();
         let mut cache = PrimaryOutputs::<u32>::default();
-        assert_eq!(cache.index_for(1, &outputs, Rect::new(0, 0, 80, 80)), 0);
-        assert_eq!(cache.index_for(2, &outputs, Rect::new(120, 0, 80, 80)), 1);
+        assert_eq!(cache.index_for(1, 1, &outputs, Rect::new(0, 0, 80, 80)), 0);
+        assert_eq!(
+            cache.index_for(2, 1, &outputs, Rect::new(120, 0, 80, 80)),
+            1
+        );
         // The same surface moved to the other output: its entry follows the new geometry.
-        assert_eq!(cache.index_for(1, &outputs, Rect::new(120, 0, 80, 80)), 1);
+        assert_eq!(
+            cache.index_for(1, 1, &outputs, Rect::new(120, 0, 80, 80)),
+            1
+        );
         assert!(cache.contains(&2));
     }
 
@@ -602,18 +625,41 @@ mod tests {
         let outputs = layout();
         let mut cache = PrimaryOutputs::<u32>::default();
         // x=60..160 overlaps "right" by 60 px against 40 px on "left": home index 1.
-        assert_eq!(cache.index_for(1, &outputs, Rect::new(60, 0, 100, 100)), 1);
-        assert_eq!(cache.index_for(2, &outputs, Rect::new(10, 0, 80, 100)), 0);
+        assert_eq!(
+            cache.index_for(1, 1, &outputs, Rect::new(60, 0, 100, 100)),
+            1
+        );
+        assert_eq!(
+            cache.index_for(2, 1, &outputs, Rect::new(10, 0, 80, 100)),
+            0
+        );
         // "right" moves away, so both frames lose their layout overlap and fall back to primary.
+        // The layout changed, so its stamp did too.
         let moved = vec![(Rect::new(200, 0, 100, 100), "right".into())];
         assert_eq!(
-            cache.index_for(1, &moved, Rect::new(60, 0, 100, 100)),
+            cache.index_for(1, 2, &moved, Rect::new(60, 0, 100, 100)),
             PRIMARY_OUTPUT
         );
         assert_eq!(
-            cache.index_for(2, &moved, Rect::new(10, 0, 80, 100)),
+            cache.index_for(2, 2, &moved, Rect::new(10, 0, 80, 100)),
             PRIMARY_OUTPUT
         );
+    }
+
+    #[test]
+    fn an_unchanged_stamp_keeps_cached_homes_without_comparing_the_layout() {
+        let outputs = layout();
+        let mut cache = PrimaryOutputs::<u32>::default();
+        assert_eq!(
+            cache.index_for(1, 5, &outputs, Rect::new(60, 0, 100, 100)),
+            1
+        );
+        // Same stamp: the home is served from the cache, which is the contract the caller keeps.
+        assert_eq!(
+            cache.index_for(1, 5, &outputs, Rect::new(60, 0, 100, 100)),
+            1
+        );
+        assert!(cache.contains(&1));
     }
 
     #[test]
@@ -621,7 +667,7 @@ mod tests {
         let outputs = layout();
         let mut cache = PrimaryOutputs::<u32>::default();
         for id in 0..300 {
-            cache.index_for(id, &outputs, Rect::new(0, 0, 80, 80));
+            cache.index_for(id, 1, &outputs, Rect::new(0, 0, 80, 80));
         }
         assert!(cache.len() <= 256, "one eviction per insert over the bound");
         assert!(cache.contains(&299));

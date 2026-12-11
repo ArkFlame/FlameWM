@@ -157,13 +157,27 @@ impl UsageHost {
             return;
         }
         self.failures = self.failures.saturating_add(1);
-        let shift = u32::from(self.failures.min(5));
-        let delay = self
-            .interval
-            .saturating_mul(1_u32 << shift)
-            .clamp(USAGE_RETRY_MIN, USAGE_BACKOFF_CAP);
-        self.retry_at = Some(now + delay);
+        self.retry_at = Some(now + retry_delay(self.interval, self.failures));
     }
+
+    /// Clears the failure backoff so the next due check may fetch at once. Called when the widget
+    /// becomes visible, so a credential that appeared while hidden is picked up without waiting out
+    /// a capped retry.
+    pub fn reset_backoff(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+}
+
+/// Retry delay after `failures` consecutive unusable refreshes: the interval doubled per failure,
+/// clamped to `[USAGE_RETRY_MIN, USAGE_BACKOFF_CAP]`. The shift stops at 5, so the multiply never
+/// overflows even for a long failure streak.
+#[must_use]
+fn retry_delay(interval: Duration, failures: u8) -> Duration {
+    let shift = u32::from(failures.min(5));
+    interval
+        .saturating_mul(1_u32 << shift)
+        .clamp(USAGE_RETRY_MIN, USAGE_BACKOFF_CAP)
 }
 
 /// True when two fetch results carry the same provider states in the same order. `updated_at` is
@@ -396,6 +410,30 @@ mod tests {
             host.next_deadline(),
             Some(retry_at + USAGE_REFRESH_INTERVAL)
         );
+    }
+
+    #[test]
+    fn retry_delay_doubles_per_failure_then_caps_at_thirty_minutes() {
+        let interval = USAGE_REFRESH_INTERVAL;
+        assert_eq!(retry_delay(interval, 1), interval * 2);
+        assert_eq!(retry_delay(interval, 2), interval * 4);
+        assert_eq!(retry_delay(interval, 3), USAGE_BACKOFF_CAP);
+        assert_eq!(retry_delay(interval, u8::MAX), USAGE_BACKOFF_CAP);
+        assert_eq!(retry_delay(Duration::ZERO, 1), USAGE_RETRY_MIN);
+    }
+
+    #[test]
+    fn reset_backoff_lets_the_next_due_check_fetch_at_once() {
+        let mut host = UsageHost::default();
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        host.set_needed(true);
+        host.tick(start, |_| rx);
+        tx.send(vec![snapshot(UsageProvider::Claude)]).unwrap();
+        host.tick(start, |_| panic!("inside interval"));
+        assert!(!host.due(start + USAGE_REFRESH_INTERVAL));
+        host.reset_backoff();
+        assert!(host.due(start + USAGE_REFRESH_INTERVAL));
     }
 
     #[test]
