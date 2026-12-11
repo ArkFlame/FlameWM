@@ -202,6 +202,7 @@ impl BlurredCanvas {
 
     /// [`Self::crop`] at `origin`, reusing `previous`, the same-sized crop at `previous_origin`:
     /// the overlap is copied and only the newly exposed strips are computed.
+    #[cfg(test)]
     #[must_use]
     pub fn recrop(
         &self,

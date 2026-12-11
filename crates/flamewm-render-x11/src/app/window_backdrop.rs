@@ -20,7 +20,6 @@ use flamewm_render_core::RuntimeDocument;
 /// An output rect in root coordinates (`x, y, width, height`).
 type OutputRect = (i32, i32, u32, u32);
 
-/// Per-window state: the spec, the desktop canvas and the uploaded snapshot.
 /// Window geometry a ConfigureNotify reports: `(x, y, width, height, above_sibling)`. The backdrop
 /// snapshot is cropped from the root at this origin and stacking position, so any change to it
 /// must refresh the snapshot.
@@ -32,6 +31,7 @@ pub(crate) fn configure_requires_refresh(prev: Option<ConfigureKey>, new: Config
     prev != Some(new)
 }
 
+/// Per-window state: the spec, the desktop canvas and the uploaded snapshot.
 #[derive(Debug)]
 pub(crate) struct WindowBackdropState {
     pub(crate) spec: WindowBackdrop,
