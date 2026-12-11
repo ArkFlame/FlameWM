@@ -359,3 +359,6 @@ control/switcher.rs: pure card_bound_for_focus(fullscreen, focus_rect, outputs) 
 ## Cross-review round (aa588607d127241df) UNBUILT
 FIXED by me: keyboard.rs fallback_tests import clear_stale_swallow (compile error); borderless coverage arm now requires Mode::Normal (maximized/snapped Wayland terminals keep Alt+Enter). OPEN low: (a) Forward route returns before shortcut-registry lookup so a user Alt+Return binding is dead when Forward; (b) set_focus forget_swallowed_keys during Toggle can orphan the Alt+Return release to the new client; (c) unverified whether XWayland/XGrabKeyboard auto-creates a shortcuts inhibitor for games (would Forward Alt+Enter): grep X11 grab path.
 ## Scout shell/desktop (a15bd21362dbc4244): 8 ranked findings; writers dispatched: widgets samples-only redraw, slots/refresh gating, dock revision + icon ids.
+
+## Desktop slots/refresh gating (a050138c7dc4e9f91): NO EDITS, scout ranks 2/7/8 largely already cheap
+launcher_icon/desktop_item_label borrow (no alloc), SlotInputs::matches allocation-free, sync_menu/conversion_preview/poll_persist early-out. Residual: sync_rename_editor and sync_drag_ghost write visible(false) every sync while closed; a last-hidden flag needs DesktopState (main.rs owner). Low share; deferred.
