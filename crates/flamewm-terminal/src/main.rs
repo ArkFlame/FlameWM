@@ -142,7 +142,7 @@ fn run() -> Result<(), String> {
     // Compute the backdrop before the snapshot moves into the app, so no owned snapshot is cloned.
     let root = flamewm_api::paths::workspace_packaged_root();
     let backdrop = backdrop_for(snapshot.as_ref(), &root, config.background_opacity);
-    settings::prewarm_mono_fonts();
+    flamewm_terminal::settings::prewarm_mono_fonts();
     let mut app = App::new(
         config,
         config_path,
