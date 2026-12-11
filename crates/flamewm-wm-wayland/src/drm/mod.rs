@@ -982,6 +982,8 @@ fn sync_frame_clock(out: &mut OutputSurface) {
     // origin and triple-buffer hysteresis (`set_mode` drops the clock phase on any mode change).
     if out.frame_clock.interval_ns() != before || out.frame_clock.mode() != before_mode {
         out.pacing = pacing::PacingState::default();
+        // A new mode restarts the flip sequence on this output: the old in-flight count is stale.
+        out.pending_frames.reset();
     }
     // Render budget bounds follow the vblank of the mode the output runs in now (2 ms floor,
     // 2 vblanks ceiling). Samples are kept across a refresh change.
@@ -1611,6 +1613,8 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
             Ok(()) => {
                 commit_errno::note_queued();
                 out.frames.queue();
+                let queued_ns = flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
+                out.pending_frames.note_queued(queued_ns);
                 // The held frame was rendered before its watch ended, so damage that arrived meanwhile is not
                 // in it. Keep the output owed a paint: the vblank that presents this frame paints the next one.
                 out.frames.dirty = true;
@@ -1634,7 +1638,11 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
                 commit_errno::note_action(action);
                 match action {
                     // Device gone: a counted failure, so the bounded retry escalates.
-                    commit_errno::CommitAction::DeviceLost => out.frames.fail(),
+                    commit_errno::CommitAction::DeviceLost => {
+                        // No vblank will come from a lost device: drop the in-flight count with it.
+                        out.pending_frames.reset();
+                        out.frames.fail();
+                    }
                     _ => out.frames.defer_sync(0),
                 }
                 eprintln!(
@@ -2035,6 +2043,8 @@ impl Drm {
         for out in &mut self.surfaces {
             out.generation = generation;
             out.frames.park();
+            // Pending-frame counter: the flips in flight are gone with the session (resume follows a pause).
+            out.pending_frames.reset();
             // The flip is gone with the session, so its stall is not ours to report any more.
             out.flip_queued_at = None;
             out.flip_generation = None;
@@ -2914,7 +2924,12 @@ impl Drm {
                 )
             };
             // Only an output owed a paint is planned; an idle output costs nothing here.
-            let wanted = out.frames.dirty && !out.frames.queued && !self.paused;
+            // Queued-frame gate: one flip in flight by default. Only `FLAMEWM_PENDING_FRAMES>=2` lets a second be
+            // planned while the pending counter is under its cap; the default (cap 1) is unchanged.
+            let queue_open = !out.frames.queued
+                || (pacing::pending_frames_max() >= 2
+                    && out.pending_frames.can_start_with(pacing::pending_frames_max()));
+            let wanted = out.frames.dirty && queue_open && !self.paused;
             if let Some(flip_now) = flip_clock_now_ns(out, now)
                 .filter(|_| wanted && !vrr && sync::pacing_hold_enabled())
             {
@@ -2957,7 +2972,9 @@ impl Drm {
             }
             // Opt-in pending-frame gate (`FLAMEWM_PENDING_FRAMES=1`). Skipped paint keeps `dirty` and takes
             // the retry debt, so the bounded retry repaints once the vblank clears the tracker. Off: no effect.
-            if pacing::pending_frames_enabled() && !out.pending_frames.can_start_next() {
+            if pacing::pending_frames_enabled()
+                && !out.pending_frames.can_start_with(pacing::pending_frames_max())
+            {
                 out.frames.needs_retry = true;
                 continue;
             }
@@ -3172,7 +3189,11 @@ impl Drm {
                                             commit_errno::note_action(action);
                                             match action {
                                                 // Device gone: a counted failure, so the bounded retry escalates.
-                                                commit_errno::CommitAction::DeviceLost => out.frames.fail(),
+                                                commit_errno::CommitAction::DeviceLost => {
+                                                    // Lost device: no vblank will come, drop the count.
+                                                    out.pending_frames.reset();
+                                                    out.frames.fail();
+                                                }
                                                 // VT not master or a refused commit: skip the frame, keep the output.
                                                 _ => out.frames.defer_sync(0),
                                             }
@@ -3508,6 +3529,8 @@ impl Drm {
                         out.output.name()
                     );
                     cadence_diag::on_failed();
+                    // A failed submission carries no completed flip: nothing left to wait for.
+                    out.pending_frames.reset();
                     let disposition = apply_vblank(
                         &mut out.frames,
                         &mut out.flip_queued_at,

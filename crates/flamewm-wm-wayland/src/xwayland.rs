@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use flamewm_profiler::CounterPoint;
 use smithay::delegate_xwayland_shell;
@@ -181,6 +182,19 @@ pub struct Props {
     /// XIDs whose `_NET_WM_STATE` property changed since the last drain. Filled by the watcher
     /// drain, emptied by the event callback, so a same-geometry configure never has to guess.
     state_dirty: HashSet<X11Window>,
+    /// `_GTK_FRAME_EXTENTS` non-zero verdict per watched XID. Only filled and used while the
+    /// property event source is live; a `PropertyNotify` for the atom drops the entry.
+    gtk_extents: std::cell::RefCell<HashMap<X11Window, bool>>,
+    /// When the polling-fallback Dock read last ran; see [`dock_poll_due`].
+    last_dock_poll: std::cell::Cell<Option<Instant>>,
+}
+
+/// Minimum gap between polling-fallback Dock reads (only used while the event source is down).
+const DOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a polling-fallback Dock read may run at `now`, given the previous read at `last`.
+fn dock_poll_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
 }
 
 /// Outcome of the `_NET_WM_CM_S0` claim on the private `XWayland` display.
@@ -319,6 +333,8 @@ impl Props {
             configures: std::cell::RefCell::new(HashMap::new()),
             fullscreen_records: std::cell::RefCell::new(HashMap::new()),
             state_dirty: HashSet::new(),
+            gtk_extents: std::cell::RefCell::new(HashMap::new()),
+            last_dock_poll: std::cell::Cell::new(None),
             conn,
         };
         Ok(props)
@@ -385,6 +401,8 @@ impl Props {
         if self.watched_docks.contains(&window) {
             return Ok(());
         }
+        // A newly selected XID starts with no cached GTK verdict.
+        self.gtk_extents.borrow_mut().remove(&window);
         EVENT_MASK_SELECTIONS.hit();
         self.conn.change_window_attributes(
             window,
@@ -405,6 +423,7 @@ impl Props {
         if !self.watched_docks.remove(&window) {
             return;
         }
+        self.gtk_extents.borrow_mut().remove(&window);
         EVENT_MASK_SELECTIONS.hit();
         // Fire and forget: this runs on the compositor thread while the window is being torn
         // down, and a blocking `check()` here waits on XWayland, which can itself be waiting on
@@ -482,6 +501,8 @@ impl Props {
                     affected
                         .get_or_insert_with(HashSet::new)
                         .insert(event.window);
+                } else if event.atom == self.gtk_frame_extents {
+                    self.gtk_extents.borrow_mut().remove(&event.window);
                 }
             }
         }
@@ -637,14 +658,6 @@ impl Props {
             .contains(&self.fullscreen)
     }
 
-    /// Stadium corner radius the Dock published, in device px; zero when it is square or unset.
-    pub fn corner_radius(&self, window: X11Window) -> u32 {
-        self.read32(window, self.corner_radius, AtomEnum::CARDINAL)
-            .first()
-            .copied()
-            .unwrap_or(0)
-    }
-
     /// The floating taskbar band a Dock published as `_FLAMEWM_DOCK_BAND` (window px). `None` when
     /// unset or malformed: the Dock is then a whole-window surface.
     pub fn dock_band(&self, window: X11Window) -> Option<[u32; 4]> {
@@ -655,12 +668,43 @@ impl Props {
         }
     }
 
-    /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD).
+    /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD). With the
+    /// property source live the verdict is cached until its `PropertyNotify` drains; otherwise every
+    /// call reads, as before.
     pub fn gtk_frame_extents_nonzero(&self, window: X11Window) -> bool {
-        self.read32(window, self.gtk_frame_extents, AtomEnum::CARDINAL)
+        let live = self.event_driven.get();
+        if live && let Some(cached) = self.gtk_extents.borrow().get(&window).copied() {
+            return cached;
+        }
+        let nonzero = self
+            .read32(window, self.gtk_frame_extents, AtomEnum::CARDINAL)
             .iter()
             .take(4)
-            .any(|edge| *edge != 0)
+            .any(|edge| *edge != 0);
+        if live {
+            self.gtk_extents.borrow_mut().insert(window, nonzero);
+        }
+        nonzero
+    }
+
+    /// Dock kind from a window's `_NET_WM_WINDOW_TYPE` values.
+    fn kind_of_types(&self, types: &[u32]) -> Kind {
+        if types.contains(&self.dock) {
+            Kind::Dock
+        } else if types.contains(&self.desktop) {
+            Kind::Desktop
+        } else {
+            Kind::Other
+        }
+    }
+
+    /// Claims the polling-fallback Dock read slot at `now`; `false` when the last one was too recent.
+    fn claim_dock_poll(&self, now: Instant) -> bool {
+        let due = dock_poll_due(self.last_dock_poll.get(), now, DOCK_POLL_INTERVAL);
+        if due {
+            self.last_dock_poll.set(Some(now));
+        }
+        due
     }
 
     pub fn window_material(&self, window: X11Window) -> (u8, u8) {
@@ -692,10 +736,13 @@ impl Props {
         let fullscreen = reply_u32s(&state).contains(&self.fullscreen);
         let gtk_nonzero = reply_u32s(&gtk).iter().take(4).any(|edge| *edge != 0);
         let material = parse_window_material(&reply_u32s(&material));
-        let menu_like = fullscreen::has_menu_like_type(&reply_u32s(&types), &self.menu_types);
+        let types = reply_u32s(&types);
+        let kind = self.kind_of_types(&types);
+        let menu_like = fullscreen::has_menu_like_type(&types, &self.menu_types);
         let raw_titles =
             [name, legacy].map(|reply| reply.map(|reply| reply.value).unwrap_or_default());
         MapProperties {
+            kind,
             fullscreen,
             menu_like,
             gtk_frame_extents_nonzero: gtk_nonzero,
@@ -720,14 +767,23 @@ impl Props {
         (explicit, menu_like)
     }
 
-    pub fn kind(&self, window: X11Window) -> Kind {
-        let types = self.read32(window, self.window_type, AtomEnum::ATOM);
-        if types.contains(&self.dock) {
-            Kind::Dock
-        } else if types.contains(&self.desktop) {
-            Kind::Desktop
-        } else {
-            Kind::Other
+    /// Kind, fullscreen evidence and corner radius of an override-redirect window, read in one
+    /// pipelined batch: one round trip where the map path used to need three.
+    fn window_facts(&self, window: X11Window) -> WindowFacts {
+        let values: [Vec<u32>; 3] = self
+            .read32_many(&[
+                (window, self.window_type, AtomEnum::ATOM),
+                (window, self.net_wm_state, AtomEnum::ATOM),
+                (window, self.corner_radius, AtomEnum::CARDINAL),
+            ])
+            .try_into()
+            .unwrap_or_else(|_| [Vec::new(), Vec::new(), Vec::new()]);
+        let [types, state, corner] = values;
+        WindowFacts {
+            kind: self.kind_of_types(&types),
+            explicit_fullscreen: state.contains(&self.fullscreen),
+            menu_like: fullscreen::has_menu_like_type(&types, &self.menu_types),
+            corner_radius: corner.first().copied().unwrap_or(0),
         }
     }
 
@@ -762,12 +818,23 @@ impl Props {
 /// Per-map facts `manage_x11` reads for a managed window, gathered in a single round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapProperties {
+    /// Dock, desktop or other, from `_NET_WM_WINDOW_TYPE`; decides the map route.
+    pub kind: Kind,
     pub fullscreen: bool,
     /// The window type is menu-like; never a fullscreen candidate.
     pub menu_like: bool,
     pub gtk_frame_extents_nonzero: bool,
     pub material: (u8, u8),
     pub title: Option<String>,
+}
+
+/// Map-time facts of an override-redirect window, gathered in one batch by [`Props::window_facts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowFacts {
+    kind: Kind,
+    explicit_fullscreen: bool,
+    menu_like: bool,
+    corner_radius: u32,
 }
 
 /// The 32-bit values of a property reply; a missing or non-32-bit reply reads as empty.
@@ -1339,12 +1406,6 @@ impl State {
         }
     }
 
-    fn kind_of(&self, window: &X11Surface) -> Kind {
-        self.props
-            .as_ref()
-            .map_or(Kind::Other, |props| props.kind(window.window_id()))
-    }
-
     /// `XWayland` is serving: keep the WM and the properties connection, then start the session clients.
     pub fn xwayland_ready(&mut self, wm: X11Wm, display: u32) {
         self.props = match Props::connect(display) {
@@ -1462,7 +1523,12 @@ impl State {
     /// Fullscreen intent for a window, its edge, and the placed rect when fullscreen. The previous
     /// intent comes from the shared record and the new one is written back, so every fullscreen path
     /// (map, configure, state property) sees one history. Menus never qualify.
-    fn or_fullscreen_step(&self, window: &X11Surface) -> (Option<Rect>, fullscreen::Edge) {
+    /// `evidence` is `(explicit fullscreen state, menu-like type)`, supplied by the caller's read.
+    fn or_fullscreen_step(
+        &self,
+        window: &X11Surface,
+        evidence: (bool, bool),
+    ) -> (Option<Rect>, fullscreen::Edge) {
         let geometry = window.geometry();
         let xid = window.window_id();
         let probe = Rect::new(
@@ -1471,10 +1537,7 @@ impl State {
             geometry.size.w,
             geometry.size.h,
         );
-        let (explicit, menu_like) = self
-            .props
-            .as_ref()
-            .map_or((false, false), |props| props.fullscreen_evidence(xid));
+        let (explicit, menu_like) = evidence;
         let transient = window.is_transient_for().is_some();
         let (previous, last_size) = self
             .props
@@ -1495,9 +1558,11 @@ impl State {
         (placed, edge)
     }
 
-    /// Placed output rect for an override-redirect window that is fullscreen by intent, else `None`.
-    fn or_fullscreen_placement(&self, window: &X11Surface) -> Option<Rect> {
-        self.or_fullscreen_step(window).0
+    /// `(explicit fullscreen state, menu-like type)` for an override-redirect window, one read.
+    fn or_evidence(&self, xid: X11Window) -> (bool, bool) {
+        self.props
+            .as_ref()
+            .map_or((false, false), |props| props.fullscreen_evidence(xid))
     }
 
     /// A raw `_NET_WM_STATE` change on an override-redirect window: re-decide it now, whatever its
@@ -1611,7 +1676,7 @@ impl State {
                 return;
             }
         }
-        let (next, edge) = self.or_fullscreen_step(window);
+        let (next, edge) = self.or_fullscreen_step(window, self.or_evidence(wid));
         self.unmanaged[index].placement_key = Some((probe, output));
         if next != placed {
             self.unmanaged[index].placed = next;
@@ -1622,7 +1687,8 @@ impl State {
         }
     }
 
-    fn manage_x11(&mut self, window: X11Surface) {
+    /// `properties` is the batch `map_window_request` already read for this map (one round trip).
+    fn manage_x11(&mut self, window: X11Surface, properties: Option<MapProperties>) {
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
         let cascade = self.model.cascade_rect(workspace);
@@ -1632,11 +1698,6 @@ impl State {
         } else {
             (cascade.w, cascade.h)
         };
-        // One pipelined batch for the map facts and both title properties.
-        let properties = self
-            .props
-            .as_ref()
-            .map(|props| props.map_properties(window.window_id()));
         // Fullscreen set before the map arrives as state, not as a later request, or implied by an
         // exact cover of its output. Menus never qualify.
         let explicit = window.is_fullscreen()
@@ -1724,7 +1785,14 @@ impl State {
         self.set_focus(Some(id));
     }
 
-    fn map_unmanaged(&mut self, window: X11Surface, kind: Kind, placed: Option<Rect>) {
+    /// `corner_radius` is the override-redirect window's batched value; `None` for Docks and desktops.
+    fn map_unmanaged(
+        &mut self,
+        window: X11Surface,
+        kind: Kind,
+        placed: Option<Rect>,
+        corner_radius: Option<u32>,
+    ) {
         let wid = window.window_id();
         // Docks and override-redirect windows are watched: a Dock for its strut and band, an
         // override-redirect window for `_NET_WM_STATE` changes that carry no configure.
@@ -1742,7 +1810,7 @@ impl State {
                 .pop()
                 .unwrap_or((None, 0, None)),
             (Kind::Desktop, _) => (None, 0, None),
-            (_, Some(props)) => (None, props.corner_radius(wid), None),
+            (_, Some(_)) => (None, corner_radius.unwrap_or(0), None),
             _ => (None, 0, None),
         };
         self.unmanaged
@@ -1780,6 +1848,14 @@ impl State {
         {
             return;
         }
+        // Polling fallback: at most one blocking Dock read per interval, however many input presses.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.claim_dock_poll(Instant::now()))
+        {
+            return;
+        }
         let docks: Vec<_> = self
             .unmanaged
             .iter()
@@ -1796,6 +1872,14 @@ impl State {
             .props
             .as_ref()
             .is_some_and(|props| props.event_driven.get())
+        {
+            return;
+        }
+        // Same polling-fallback throttle as `refresh_dock_struts`.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.claim_dock_poll(Instant::now()))
         {
             return;
         }
@@ -2208,10 +2292,14 @@ impl XwmHandler for State {
             // window that never entered the model.
             props.note_lifecycle(xid, SurfaceLifecycleEvent::Remove);
         }
-        let kind = self.kind_of(&window);
+        // One batch serves both the route (kind) and the managed map's own facts and titles.
+        let properties = self.props.as_ref().map(|props| props.map_properties(xid));
+        let kind = properties
+            .as_ref()
+            .map_or(Kind::Other, |properties| properties.kind);
         match kind {
-            Kind::Dock | Kind::Desktop => self.map_unmanaged(window, kind, None),
-            Kind::Other => self.manage_x11(window),
+            Kind::Dock | Kind::Desktop => self.map_unmanaged(window, kind, None, None),
+            Kind::Other => self.manage_x11(window, properties),
         }
     }
 
@@ -2226,15 +2314,21 @@ impl XwmHandler for State {
         {
             return;
         }
-        let kind = self.kind_of(&window);
+        // Type, fullscreen state and corner radius come from one batch (one round trip). The batch
+        // runs before `map_unmanaged` selects property notifications, as the separate reads did.
+        let facts = self.props.as_ref().map(|props| props.window_facts(xid));
+        let kind = facts.map_or(Kind::Other, |facts| facts.kind);
+        let evidence = facts.map_or((false, false), |facts| {
+            (facts.explicit_fullscreen, facts.menu_like)
+        });
         // An override-redirect game that is fullscreen by intent is placed on its output; menus and
         // every other untyped-fullscreen window keep their own geometry.
         let placed = if kind == Kind::Other {
-            self.or_fullscreen_placement(&window)
+            self.or_fullscreen_step(&window, evidence).0
         } else {
             None
         };
-        self.map_unmanaged(window, kind, placed);
+        self.map_unmanaged(window, kind, placed, facts.map(|facts| facts.corner_radius));
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
@@ -2512,6 +2606,30 @@ mod selection_tests {
                 "{selection:?} unfocused read"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dock_poll_tests {
+    use super::{DOCK_POLL_INTERVAL, dock_poll_due};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_polling_read_is_always_due() {
+        assert!(dock_poll_due(None, Instant::now(), DOCK_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn polling_reads_are_spaced_by_the_interval() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(250);
+        assert!(!dock_poll_due(
+            Some(start),
+            start + Duration::from_millis(249),
+            interval
+        ));
+        assert!(dock_poll_due(Some(start), start + interval, interval));
+        assert_eq!(DOCK_POLL_INTERVAL, interval);
     }
 }
 
