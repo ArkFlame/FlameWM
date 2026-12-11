@@ -264,7 +264,7 @@ pub fn test_reset_icon_bindings() {
 
 /// Whether the live binding already names this key under the current loader generation.
 /// Every paint path records its binding, so a match means the node already shows this key.
-fn shows_key(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) -> bool {
+pub(crate) fn shows_key(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) -> bool {
     bindings()
         .lock()
         .ok()
@@ -296,6 +296,20 @@ pub(crate) fn schedule_visible(
     w: u32,
     h: u32,
 ) -> Result<(), String> {
+    schedule_visible_reporting_cache(document, icon_id, loader, target, name, w, h).map(|_| ())
+}
+
+/// `schedule_visible` that also reports whether the node now shows the cached raster for this
+/// key (`true`, a cache hit was painted) or the placeholder path ran (`false`).
+pub(crate) fn schedule_visible_reporting_cache(
+    document: &mut impl UiDocumentAccess,
+    icon_id: &str,
+    loader: &mut Option<&mut IconLoader>,
+    target: IconTarget,
+    name: &str,
+    w: u32,
+    h: u32,
+) -> Result<bool, String> {
     if let Some(hit) = cached_image(name, w, h) {
         paint_raster(document, icon_id, hit)?;
         // The node now shows this key: bind it so a late completion for an
@@ -303,7 +317,7 @@ pub(crate) fn schedule_visible(
         if let Some(loader) = loader.as_deref_mut() {
             record_binding(target, name, w, h, loader.generation());
         }
-        return Ok(());
+        return Ok(true);
     }
     // Miss: last-valid is absent (caller cache missed); pending worker
     // results arrive as neutral packaged/system rasters via
@@ -317,7 +331,7 @@ pub(crate) fn schedule_visible(
         if loader.is_pending(target, name, w, h)
             && shows_key(target, name, w, h, loader.generation())
         {
-            return Ok(());
+            return Ok(false);
         }
     }
     document.image_rgb8(icon_id, empty_image(w, h))?;
@@ -330,7 +344,7 @@ pub(crate) fn schedule_visible(
         // matching completion may mutate it.
         record_binding(target, name, w, h, generation);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

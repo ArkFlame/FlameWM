@@ -73,6 +73,22 @@ impl ShellLoop {
         let action = event.action.action.as_str();
         // never activate on Secondary.
         let button = PointerButton::from_raw_x(event.action.button);
+        // Hover over a task or tray item node. Every later stage ignores it: the press-target
+        // clear keeps non-release phases, `route_start_app_drag` and `route_task_drag` only mutate
+        // for Motion/Press/Release (or a Hover while a task drag is armed, excluded here), wheel
+        // branches match on the button so a wheel tick is excluded, and the remaining handlers
+        // are release, key or prefix-specific. The media focus reset below still runs.
+        if event.action.phase == ActionPhase::Hover
+            && !matches!(button, PointerButton::WheelUp | PointerButton::WheelDown)
+            && self.task_drag.is_none()
+            && (slot_of(action, "task.slot.").is_some()
+                || action.starts_with(flamewm_shell::tray_host::SLOT_ACTION_PREFIX))
+        {
+            if !self.surfaces.is_media_open() {
+                self.media_focus = None;
+            }
+            return Ok(());
+        }
         if event.action.phase == ActionPhase::Press {
             if let Some(slot) = slot_of(action, "task.slot.") {
                 self.capture_task_target_for_output(slot, &output);

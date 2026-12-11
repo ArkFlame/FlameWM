@@ -121,6 +121,16 @@ impl ShellLoop {
                                 async_projection::apply_cached_binding(document, res.target, edge)
                             }
                         });
+                        if matches!(applied, Ok(true)) {
+                            // This panel's tray node now shows the completed raster, so its
+                            // cached-raster record for the slot no longer describes the node.
+                            if let (IconTarget::TraySlot(slot), Some(tray)) =
+                                (res.target, self.tray.as_ref())
+                            {
+                                tray.borrow()
+                                    .forget_named_slot_record(*handle, usize::from(slot));
+                            }
+                        }
                         if matches!(applied, Ok(true)) && !dirty_panels.contains(handle) {
                             dirty_panels.push(*handle);
                         }

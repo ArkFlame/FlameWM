@@ -22,7 +22,7 @@ use flamewm_ui_x11::{
     UiDocumentAccess,
 };
 
-use crate::async_projection::schedule_visible;
+use crate::async_projection::{schedule_visible_reporting_cache, shows_key};
 use crate::icon_loader::{IconLoader, IconTarget};
 use crate::projection::project_tray_button;
 use crate::taskbar_scale;
@@ -595,6 +595,36 @@ impl TrayHost {
         self.paints.borrow_mut().clear();
     }
 
+    /// Demotes one panel's `NamedCached` record for one tray slot to `Named`. Call after a
+    /// completion or cached repaint wrote that slot's node in this panel: the node then shows the
+    /// raster the binding named at that moment, which the record may no longer match. `Named` is
+    /// never skipped, so the next projection of the panel re-runs the named path for the slot.
+    /// Other record states are left as they are.
+    pub fn forget_named_slot_record(&self, panel: SurfaceHandle, slot: usize) {
+        let mut paints = self.paints.borrow_mut();
+        if let Some(record) = paints
+            .get_mut(&panel)
+            .and_then(|paint| paint.slots.get_mut(slot))
+        {
+            if matches!(record, Some(SlotPaint::NamedCached { .. })) {
+                *record = Some(SlotPaint::Named);
+            }
+        }
+    }
+
+    /// Demotes every panel's `NamedCached` record, for all tray slots, to `Named`. Call when the
+    /// icon index changes what a name resolves to: the cached rasters are then stale for a name
+    /// whose key and generation did not move, so each slot must re-run the named path.
+    pub fn forget_named_cached_records(&self) {
+        for paint in self.paints.borrow_mut().values_mut() {
+            for record in &mut paint.slots {
+                if matches!(record, Some(SlotPaint::NamedCached { .. })) {
+                    *record = Some(SlotPaint::Named);
+                }
+            }
+        }
+    }
+
     fn project_into(
         &self,
         paint: &mut PanelTrayPaint,
@@ -633,7 +663,7 @@ impl TrayHost {
             };
             if !matches!(
                 paint.slots[slot],
-                Some(SlotPaint::Pixmap(_) | SlotPaint::Named)
+                Some(SlotPaint::Pixmap(_) | SlotPaint::Named | SlotPaint::NamedCached { .. })
             ) {
                 document.visible(&slot_id, true)?;
                 project_tray_button(document, &slot_id, true)?;
@@ -657,9 +687,38 @@ impl TrayHost {
             } else {
                 props.icon_name.as_str()
             };
-            // The named path is always re-run: its cache can gain the raster between projections
-            // without a node repaint, and `schedule_visible` already skips pending placeholders.
-            schedule_visible(
+            // A slot that already shows this cached raster for the same name, edge and loader
+            // generation is not repainted: the node holds that exact image. A theme change bumps
+            // the generation and so re-runs the path. A placeholder is never recorded as cached,
+            // so a raster that arrives later is still picked up on the next projection. The live
+            // binding must still name this key: another panel's projection or a late completion
+            // can rebind the shared tray target and repaint this panel's node.
+            let generation = loader.as_deref().map(IconLoader::generation);
+            if let Some(SlotPaint::NamedCached {
+                name: shown,
+                edge: shown_edge,
+                generation: shown_generation,
+            }) = &paint.slots[slot]
+            {
+                if shown.as_str() == name
+                    && *shown_edge == edge
+                    && *shown_generation == generation
+                    && generation.is_some_and(|generation| {
+                        shows_key(
+                            IconTarget::TraySlot(slot as u8),
+                            name,
+                            edge,
+                            edge,
+                            generation,
+                        )
+                    })
+                {
+                    continue;
+                }
+            }
+            // Otherwise the named path re-runs; `schedule_visible_reporting_cache` already skips
+            // pending placeholders.
+            let cached = schedule_visible_reporting_cache(
                 document,
                 &icon_id,
                 &mut loader.as_deref_mut(),
@@ -668,7 +727,15 @@ impl TrayHost {
                 edge,
                 edge,
             )?;
-            paint.slots[slot] = Some(SlotPaint::Named);
+            paint.slots[slot] = Some(if cached {
+                SlotPaint::NamedCached {
+                    name: name.to_owned(),
+                    edge,
+                    generation,
+                }
+            } else {
+                SlotPaint::Named
+            });
         }
         let chevron = window.chevron;
         if paint.chevron != Some(chevron) {
@@ -688,8 +755,15 @@ enum SlotPaint {
     Hidden,
     /// Shown with the converted pixmap of this cache key.
     Pixmap(IconCacheKey),
-    /// Shown through the named or fallback icon path.
+    /// Shown through the named or fallback icon path (placeholder or pending).
     Named,
+    /// Shown through the named path with the cached raster of `name` at `edge`, under this loader
+    /// generation (`None` without a loader). Identical bindings are not rewritten.
+    NamedCached {
+        name: String,
+        edge: u32,
+        generation: Option<u64>,
+    },
 }
 
 /// One panel document's applied tray state. `scale` is the UI factor the sizes were written with.
