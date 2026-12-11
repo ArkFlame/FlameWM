@@ -543,7 +543,7 @@ fn cheap_stamp(
                 }
                 let geometry = entry.placed_geometry();
                 probe_tree(
-                    wl,
+                    &wl,
                     physical_point(geometry.loc.x, geometry.loc.y, scale).to_f64(),
                     CheapOwner::Unmanaged(*index),
                     scale,

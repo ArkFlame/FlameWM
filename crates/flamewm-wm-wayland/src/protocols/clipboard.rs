@@ -373,7 +373,9 @@ impl State {
                     }
                     return Ok(PostAction::Remove);
                 }
-                let kept = match read_turn(reader, &mut bytes, &mut chunk, READ_TURN_BYTES) {
+                // `NoIoDrop` only derefs to the file; `&File` implements `Read`, so read through it.
+                let mut source: &File = reader.as_ref();
+                let kept = match read_turn(&mut source, &mut bytes, &mut chunk, READ_TURN_BYTES) {
                     // Drained for now, or this turn spent its budget: the source fires again.
                     Turn::Blocked | Turn::Yield => return Ok(PostAction::Continue),
                     Turn::Eof => Some(std::mem::take(&mut bytes)),

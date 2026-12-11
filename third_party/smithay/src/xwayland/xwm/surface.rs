@@ -888,7 +888,7 @@ impl X11Surface {
 
     fn string_from_property_cookie(
         &self,
-        cookie: Cookie<'_, RustConnection, GetPropertyReply>,
+        cookie: Cookie<'_, Arc<RustConnection>, GetPropertyReply>,
     ) -> Result<Option<String>, ConnectionError> {
         let reply = match cookie.reply_unchecked() {
             Ok(Some(reply)) => reply,

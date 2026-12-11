@@ -161,7 +161,7 @@ fn file_item_semantic_icon_is_packaged_document_not_brand_fallback() {
         "packaged document icon missing on disk: {}",
         expected.display()
     );
-    assert_eq!(Path::new(&raster.source), expected.as_path());
+    assert_eq!(Path::new(&*raster.source), expected.as_path());
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn directory_item_icon_resolves_to_packaged_folder_not_document_edit() {
         .prepare_semantic(name, IconSize::new(ICON_TILE_PX, ICON_TILE_PX))
         .expect("directory icon must resolve");
     assert_eq!(
-        Path::new(&raster.source),
+        Path::new(&*raster.source),
         packaged_root.join("assets/web/breeze/folder.svg").as_path(),
         "directory must render folder.svg, not the file pencil"
     );

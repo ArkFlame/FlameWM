@@ -1336,14 +1336,20 @@ impl ShellLoop {
             return;
         };
         // At most two writes (previous and hovered icon): a stack array, no per-hover Vec.
-        let mut writes: [Option<(usize, (i32, i32, u32, u32))>; 2] = [None; 2];
+        let mut writes: [Option<(usize, (f32, f32, f32, f32))>; 2] = [None; 2];
         let mut count = 0;
         for (index, scaled) in [(self.dock_hover, false), (hovered, true)] {
             let Some(i) = index else { continue };
             let (Some(slot), Some(icon)) = (frame.slots.get(i), frame.icons.get(i)) else {
                 continue;
             };
-            let base = (icon.x - slot.x, icon.y - slot.y, icon.w, icon.h);
+            #[allow(clippy::cast_precision_loss)]
+            let base = (
+                (icon.x - slot.x) as f32,
+                (icon.y - slot.y) as f32,
+                icon.w as f32,
+                icon.h as f32,
+            );
             let rect = if scaled {
                 hover_scaled_rect(base, HOVER_SCALE, frame.edge)
             } else {

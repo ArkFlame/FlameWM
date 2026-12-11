@@ -1,5 +1,6 @@
 use super::gpu_select::{Failure, RenderApi};
 use super::*;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 
 /// The error type is `Box<dyn Error>` because this crate has no `anyhow` dependency; `main` only

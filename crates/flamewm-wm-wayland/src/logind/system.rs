@@ -107,7 +107,7 @@ mod tests {
         let path = object_path(session).expect("valid session path");
         for (member, text) in [("Lock", "Lock"), ("Unlock", "Unlock")] {
             let rule = session_signal_rule(path.clone(), member);
-            let text_rule = rule.to_string();
+            let text_rule = rule.match_str();
             assert!(text_rule.contains(&format!("interface='{SESSION_IF}'")));
             assert!(text_rule.contains(&format!("member='{text}'")));
             assert!(text_rule.contains(&format!("path='{session}'")));

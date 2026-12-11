@@ -20,7 +20,9 @@ use smithay::backend::renderer::gles::{
     UniformType, UniformValue,
 };
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::backend::renderer::{Bind, ErasedContextId, ExportMem, Frame, Offscreen, Renderer};
+use smithay::backend::renderer::{
+    Bind, ErasedContextId, ExportMem, Frame, Offscreen, Renderer, RendererSuper,
+};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
 
@@ -149,7 +151,7 @@ pub(crate) fn cached_slot_value<T, E>(taken: Result<Option<T>, E>) -> Option<T> 
 /// the target must be cleared here or the readback and the composite would show stale pixels.
 pub(crate) fn clear_target(
     renderer: &mut GlowRenderer,
-    target: &mut <GlowRenderer as Renderer>::Framebuffer<'_>,
+    target: &mut <GlowRenderer as RendererSuper>::Framebuffer<'_>,
     size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn Error>> {
     let full: Rectangle<i32, Physical> = Rectangle::from_size(size);
