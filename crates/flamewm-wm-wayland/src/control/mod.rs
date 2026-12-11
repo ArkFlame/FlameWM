@@ -310,40 +310,76 @@ pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
             Ok(PostAction::Continue)
         },
     )?;
-    // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC state change) is the
-    // signal to read sysfs, so the battery costs no wakeup while nothing changes. The poll below stays
-    // as a slow fallback for hosts without netlink, and it is the only source when the socket cannot
-    // be opened.
-    if let Ok(uevents) = flamewm_integrations_linux::device_watch::open_kernel_uevents() {
-        state.loop_handle.insert_source(
-            Generic::new(uevents, Interest::READ, Mode::Level),
-            |_, socket, state| {
-                if flamewm_integrations_linux::device_watch::drain_power_supply(socket)
-                    && let Some(service) = state.control.clone()
-                {
-                    service.drain_power_uevent();
-                }
-                Ok(PostAction::Continue)
-            },
-        )?;
-    }
-    // Battery: first read now, then one reactor timer per sysfs poll interval (no thread, no busy turn).
-    state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(
-            flamewm_integrations_linux::power_sysfs::POLL_INTERVAL,
-        ),
-        |_, (), state| {
+    // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC state change) is
+    // the signal to read sysfs. While that source is live the sysfs timer is not armed at all,
+    // as in the X11 runtime. Without netlink, or after the socket fails, the timer is the only
+    // source and runs at the poll's own deadline.
+    let uevents_live = match flamewm_integrations_linux::device_watch::open_kernel_uevents() {
+        Ok(uevents) => {
+            state.loop_handle.insert_source(
+                Generic::new(uevents, Interest::READ, Mode::Level),
+                |readiness, socket, state| {
+                    if readiness.error {
+                        // The kernel socket failed: drop it and fall back to the sysfs timer.
+                        if let Some(service) = state.control.clone() {
+                            service.power_sysfs.borrow_mut().set_event_driven(false);
+                        }
+                        if let Err(error) = insert_power_fallback(&state.loop_handle) {
+                            eprintln!("flamewm-wayland: battery fallback timer failed: {error}");
+                        }
+                        return Ok(PostAction::Remove);
+                    }
+                    if flamewm_integrations_linux::device_watch::drain_power_supply(socket)
+                        && let Some(service) = state.control.clone()
+                    {
+                        service.drain_power_uevent();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )?;
             if let Some(service) = state.control.clone() {
-                service.drain_power();
+                service.power_sysfs.borrow_mut().set_event_driven(true);
             }
-            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
-                flamewm_integrations_linux::power_sysfs::POLL_INTERVAL,
-            )
-        },
-    )?;
+            true
+        }
+        Err(_) => false,
+    };
+    if !uevents_live {
+        insert_power_fallback(&state.loop_handle)?;
+    }
     // Starts the first reconcile, which publishes the initial network state.
     service.drain_network();
     service.drain_bluetooth();
     service.drain_power();
     Ok(())
+}
+
+/// Arms the sysfs battery timer: a read now and then one reactor timer per poll deadline. The timer
+/// reschedules to `next_poll_in`, so the 300 s AC-full cadence applies, and it is dropped when the
+/// poll reports event-driven (no deadline), so an idle session with netlink has no battery wakeup.
+fn insert_power_fallback(
+    handle: &smithay::reexports::calloop::LoopHandle<'static, State>,
+) -> Result<(), Box<dyn Error>> {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    handle.insert_source(
+        Timer::from_duration(flamewm_integrations_linux::power_sysfs::POLL_INTERVAL),
+        |_, (), state| {
+            let Some(service) = state.control.clone() else {
+                return TimeoutAction::Drop;
+            };
+            service.drain_power();
+            match service.power_poll_delay() {
+                Some(delay) => TimeoutAction::ToDuration(delay),
+                None => TimeoutAction::Drop,
+            }
+        },
+    )?;
+    Ok(())
+}
+
+impl Service {
+    /// Time until the next sysfs battery poll; `None` while the kernel uevent source is live.
+    fn power_poll_delay(&self) -> Option<std::time::Duration> {
+        self.power_sysfs.borrow().next_poll_in(Instant::now())
+    }
 }
