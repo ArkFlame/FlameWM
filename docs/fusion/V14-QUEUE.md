@@ -291,3 +291,6 @@ Live Full gate (static): damage_plan.rs:915 (exact_area*2 > output_area) reached
 
 ## Remaining pointer paths audit (ab6f6e0ecadb4c3d1) static
 F1 window destroy/unmap of last hidden-cursor owner: handlers.rs:1191-1194 and xwayland.rs:2015-2017 set focused=None then refocus(); set_focus(None) skips capture_owner_transition (focus.rs:255,294) so HIDDEN_CURSOR keeps dead surface, desktop cursor stays invisible until a client sends an image (constraint itself fine: smithay drops on destroy). F2 fullscreen exit (handlers.rs:1126, xwayland.rs:2357, reapply_fullscreen_on 1263-1291): windowed X11 window keeps hidden cursor neither drawn nor captured. F3 minimize ok; F4 DPMS clean; F5 Alt+Tab commit clean (edge: pick destroyed between prune and Activate -> F1); F6 no deferred re-activation. NOT AUDITED: output unplug (drm/events.rs:350), X11 fullscreen request (xwayland.rs ~1551), idle_notify.rs:79. Fix writer dispatched.
+
+## Destroy / fullscreen-exit cursor fix (ab65cf3ea657b7936) UNBUILT, F1 done, F2 partial
+F1: capture_owner_transition() after refocus() in handlers.rs ~1193 and xwayland.rs forget_x11 ~2015. F2: capture_owner_transition() in reapply_fullscreen_on !on branch only; the cursor reset needs hidden_capture_ok (capture.rs:189, private) exposed; `owner` in that fn is an output name not a WindowId. Finisher dispatched (capture.rs + handlers.rs).
