@@ -26,7 +26,6 @@ pub fn borderless_cover_opt_in() -> bool {
 /// Opt-in gate for letting a shell panel on the Top layer skip the scanout veto while a true
 /// fullscreen window is the candidate. Default OFF. Set `FLAMEWM_SCANOUT_IGNORE_PANEL=1` to enable.
 #[must_use]
-#[allow(dead_code)] // Not wired yet: the drm/mod.rs top-layer caller must call it.
 pub fn ignore_panel_opt_in() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -63,20 +62,33 @@ pub fn scanout_candidate(
     occluded: bool,
     interactive_grab: bool,
 ) -> bool {
-    if mode != Mode::Fullscreen {
-        return false;
-    }
     match intent {
-        FullscreenIntent::Requested => true,
+        FullscreenIntent::Requested => mode == Mode::Fullscreen,
+        // The model stores a borderless cover as `Mode::Normal` with detached placement and
+        // `FullscreenIntent::Borderless` (model.rs `set_fullscreen_on`), never as `Mode::Fullscreen`.
         FullscreenIntent::Borderless => {
-            borderless_cover_enabled && !occluded && !interactive_grab && rect == output
+            mode == Mode::Normal
+                && borderless_cover_enabled
+                && !occluded
+                && !interactive_grab
+                && rect == output
         }
     }
 }
 
+/// Layer-shell namespace the shell panel surface is expected to use. No client in this repo sets
+/// it yet (the panel is a `.rwr` artifact, not a layer client), so the exemption is inert until a
+/// panel surface is created with this namespace. Unverified against a running shell.
+pub const SHELL_PANEL_NAMESPACE: &str = "flamewm-panel";
+
+/// Whether a layer-shell surface with this namespace is the shell panel.
+#[must_use]
+pub fn is_shell_panel(namespace: &str) -> bool {
+    namespace == SHELL_PANEL_NAMESPACE
+}
+
 /// Which layer-shell tier a visible surface sits on, for the panel exemption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Not wired yet, see `panel_ignored_for_scanout`.
 pub enum LayerTier {
     Top,
     Overlay,
@@ -85,10 +97,8 @@ pub enum LayerTier {
 /// Whether a visible layer surface must NOT veto scanout. Only a shell panel on the Top tier is
 /// exempt, and only while the candidate is a true (requested) fullscreen window: the panel is then
 /// hidden or covered anyway. Overlay-tier surfaces, lock surfaces and every other surface keep
-/// vetoing. Not yet called: the caller in `drm/mod.rs` (`top_layer_intersects`, around line 777)
-/// must pass `is_shell_panel` and wire this in before it has any effect.
+/// vetoing. Called from `drm/mod.rs` `scanout_candidate` behind `FLAMEWM_SCANOUT_IGNORE_PANEL`.
 #[must_use]
-#[allow(dead_code)]
 pub fn panel_ignored_for_scanout(
     ignore_panel_enabled: bool,
     tier: LayerTier,
@@ -225,7 +235,7 @@ mod tests {
         let call = |enabled, rect, occluded, grab| {
             scanout_candidate(
                 enabled,
-                Mode::Fullscreen,
+                Mode::Normal,
                 FullscreenIntent::Borderless,
                 rect,
                 OUT,

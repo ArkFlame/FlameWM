@@ -824,14 +824,33 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
     // inside `unoccluded` (the scene walk), so they are reported false here to avoid double counting.
     let top_layer_intersects = {
         let map = smithay::desktop::layer_map_for_output(output);
+        // Opt-in (FLAMEWM_SCANOUT_IGNORE_PANEL): a shell panel on the Top tier does not veto while the
+        // candidate is a requested (true) fullscreen. Default off, so the veto is unchanged.
+        let ignore_panel = crate::scanout_overlay_veto::ignore_panel_opt_in();
+        let true_fullscreen = top.as_ref().is_some_and(|top| {
+            top.window.fullscreen_intent == crate::model::FullscreenIntent::Requested
+        });
         // Only mapped layers (`layer_geometry` is `None` for an unmapped one) that are visible on this
         // output count: a hidden or zero-size panel must not veto a fullscreen game.
         map.layers().any(|layer| {
-            matches!(
-                layer.layer(),
-                smithay::wayland::shell::wlr_layer::Layer::Top
-                    | smithay::wayland::shell::wlr_layer::Layer::Overlay
-            ) && map.layer_geometry(layer).is_some_and(|geo| {
+            let tier = match layer.layer() {
+                smithay::wayland::shell::wlr_layer::Layer::Top => {
+                    crate::scanout_overlay_veto::LayerTier::Top
+                }
+                smithay::wayland::shell::wlr_layer::Layer::Overlay => {
+                    crate::scanout_overlay_veto::LayerTier::Overlay
+                }
+                _ => return false,
+            };
+            if crate::scanout_overlay_veto::panel_ignored_for_scanout(
+                ignore_panel,
+                tier,
+                crate::scanout_overlay_veto::is_shell_panel(layer.namespace()),
+                true_fullscreen,
+            ) {
+                return false;
+            }
+            map.layer_geometry(layer).is_some_and(|geo| {
                 crate::scanout_overlay_veto::layer_intersects_output(
                     (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
                     output_rect.w,
