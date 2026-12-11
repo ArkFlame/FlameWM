@@ -190,6 +190,7 @@ mod gpu_failure;
 mod gpu_select;
 mod render_budget;
 mod resume;
+mod scanout_hidden_layer;
 use resume::*;
 
 pub(crate) mod acquire;
@@ -1039,6 +1040,21 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
                 }
                 _ => return false,
             };
+            // A Top layer under an exact-output requested fullscreen window is held back beneath
+            // it by the scene (scene.rs 3b): it is not drawn above the game, so it cannot veto.
+            if scanout_hidden_layer::hidden_by_fullscreen(
+                tier,
+                top.as_ref().map(|top| {
+                    (
+                        top.window.mode,
+                        top.window.fullscreen_intent,
+                        top.window.rect,
+                    )
+                }),
+                output_rect,
+            ) {
+                return false;
+            }
             if crate::scanout_overlay_veto::panel_ignored_for_scanout(
                 ignore_panel,
                 tier,
