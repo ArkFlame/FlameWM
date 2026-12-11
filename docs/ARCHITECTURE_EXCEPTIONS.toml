@@ -553,3 +553,17 @@ capability = "raw-ffi-boundary"
 reason = "`libvulkan.so.1` is loaded with `dlopen`/`dlsym` at run time so hosts without a Vulkan driver still start; the symbols resolve into the raw types in ffi.rs."
 canonical_target = "crates/flamewm-vulkan-sys/src/lib.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-lock/src/main.rs"
+capability = "renderer-symbol"
+reason = "The lock frame closure caches the decoded `RuntimeDocument` template and one applied document per output size (about 200 ms of blurred wallpaper per repaint saved); the lock screen already renders through renderer-core under the renderer-dependency exception, so the cache must name the type."
+canonical_target = "crates/flamewm-lock/src/document.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-shell/src/app/usage.rs"
+capability = "j11-g08-prefixed-env"
+reason = "The AI usage card reads the third-party tools' own settings: `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `COMMAND_CODE_API_KEY` are those tools' names, not FlameWM settings."
+canonical_target = "crates/flamewm-shell/src/app/usage.rs"
+remove_by = "0.3.0"
