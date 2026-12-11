@@ -495,7 +495,7 @@ pub fn main() -> Result<(), String> {
                         } else {
                             state.downloads.resume_wake();
                         }
-                        widgets::set_obscured(document, &mut state, *obscured)
+                        widgets::set_covered(document, &mut state, *obscured)
                     }
                 };
                 event_watch.set(menus_open(&state.menu_rects));
@@ -549,6 +549,11 @@ pub fn main() -> Result<(), String> {
                 }
                 let state_cell = &flush_cell;
                 let mut state = state_cell.borrow_mut();
+                // Game mode arrives on the control signal, not as a UI event: fold it into the suspend
+                // edge here. A no-op unless the combined coverage/game verdict changed.
+                if let Err(error) = widgets::apply_suspend_sources(document, &mut state) {
+                    eprintln!("desktop: widget suspend failed (continuing): {error}");
+                }
                 // Menu-popup actions arrive from their own connection; run them like window events.
                 let popup_actions = state
                     .menu_popup
@@ -802,6 +807,21 @@ fn register_workspace_signals(
                                 let mut state = state_cell.borrow_mut();
                                 state.weather = snapshot;
                                 state.weather_visual_dirty = true;
+                            }
+                            flamewm_control_wire::ControlSignal::WindowsSnapshotChanged {
+                                windows,
+                                ..
+                            } => {
+                                // Same fact as the shell's game_mode::focused_fullscreen: a focused
+                                // fullscreen window. Every snapshot is complete, so the flag is
+                                // replaced, never accumulated.
+                                let game_mode = windows.iter().any(|window| {
+                                    window.focused
+                                        && window.state
+                                            == flamewm_api::window::WindowState::Fullscreen
+                                });
+                                let mut state = state_cell.borrow_mut();
+                                widgets::set_game_mode_flag(&mut state, game_mode);
                             }
                             _ => {}
                         }

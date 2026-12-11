@@ -66,7 +66,9 @@ mod sampling;
 
 pub(crate) use actions::{cancel_transient, handle_action, handle_text_input, is_widget_action};
 pub(crate) use gesture::{apply_pending_drag, widget_metrics};
-pub(crate) use lifecycle::{is_obscured, poll, refresh_media, set_obscured};
+pub(crate) use lifecycle::{
+    apply_suspend_sources, is_obscured, poll, refresh_media, set_covered, set_game_mode_flag,
+};
 pub(crate) use panels::{hide_panels, open_gallery, place_config, place_gallery, widget_menu_rows};
 pub(crate) use render::{assign_layers, sync_widgets};
 
@@ -231,7 +233,13 @@ pub(crate) struct WidgetState {
     /// Inputs of the last document sync; an equal key skips the sync.
     sync_key: Option<SyncKey>,
     /// True while the desktop window is fully obscured: sampling and document sync are suspended.
+    /// This is the combined verdict `covered || game_mode`, the single edge `set_obscured` gates on.
     obscured: bool,
+    /// Raw X11 coverage verdict from `UiControllerEvent::Visibility`.
+    covered: bool,
+    /// Shell game mode: a focused fullscreen window (`WindowsSnapshotChanged`), which suspends the
+    /// widgets even when no window fully covers the desktop.
+    game_mode: bool,
     /// Latest drag pointer position, applied once per event flush.
     pending_pointer: Option<(f32, f32)>,
     rings: [Option<RingKey>; MAX_WIDGETS],

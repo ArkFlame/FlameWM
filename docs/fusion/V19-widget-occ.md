@@ -20,16 +20,33 @@
 - Change in this unit: `refresh_after_change` (widget actions, e.g. an action arriving via control while covered)
   no longer runs a sampler read while `obscured`. arm and sync were already no-ops there.
 
-## Gap: game mode is not visible to the desktop
+## Game mode reaches the desktop (no new protocol field)
 
-Game mode covers fullscreen-focused windows. Fullscreen covers the desktop, so X11 Visibility normally
-fires too. Game mode without a covering window (for example a fullscreen window that does not fully obscure
-the desktop, or an unmapped desktop) still lets widget timers run. The protocol field needed:
+Game mode is `focused && state == Fullscreen` over the window snapshot. That snapshot already reaches the
+desktop: `ControlSignal::WindowsSnapshotChanged { revision, windows: Vec<WindowSnapshot> }`
+(`crates/flamewm-control-wire/src/signal.rs`), where `WindowSnapshot.focused` and `.state: WindowState`
+are in `crates/flamewm-api/src/window.rs`. The desktop subscribes unscoped (`ControlSignalClient::connect`),
+so it already receives the signal and previously dropped it in the `_ => {}` arm.
 
-- Field: `desktop_suspended: bool` (or `game_mode: bool`) in the shell to desktop state snapshot,
-  set from `GameModeState::active()`.
-- The desktop then folds it into `widgets::set_obscured` (or a parallel `suspended` flag checked by `arm`).
-- Not implemented: no existing WM or shell to desktop message carries it, and inventing one is out of scope.
+Mechanism (source-only, not built or run):
+
+- `main.rs` signal handler: `WindowsSnapshotChanged` sets `widgets::set_game_mode_flag(state, any(focused && Fullscreen))`.
+  Each snapshot is complete, so the flag is replaced.
+- `main.rs` Visibility arm: `widgets::set_covered(document, state, obscured)` stores the raw X11 verdict.
+- `widgets::apply_suspend_sources` (called on every flush turn, `main.rs`) sets the single `obscured` edge to
+  `covered || game_mode`. `set_obscured` is edge-gated, so suspend runs once on entry and resume runs once on
+  the turn both sources are clear. A covered desktop never resumes because game mode ended, and the reverse.
+- Fields: `WidgetState.covered`, `WidgetState.game_mode` (`widgets/mod.rs`, initialized in `widgets/sampling.rs`).
+
+Risks:
+
+- The predicate is duplicated in the desktop (`flamewm-desktop` does not depend on `flamewm-shell`). It must
+  match `flamewm-shell/src/game_mode.rs::focused_fullscreen`. A follow-up could move it into `flamewm-api`.
+- Game mode is global (any focused fullscreen window), as in the shell. It is not scoped to the desktop's output.
+- The flag is applied on the flush turn. If the flush closure does not run after a control signal with no UI
+  event, the suspend is late by one turn. Verify with a real session.
+- Download wake and marquee wake are still keyed on X11 coverage only (the Visibility arm). Game mode does not
+  suspend them yet.
 
 ## Not changed
 

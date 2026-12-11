@@ -18,6 +18,8 @@ impl WidgetState {
             sample_due: None,
             sync_key: None,
             obscured: false,
+            covered: false,
+            game_mode: false,
             pending_pointer: None,
             rings: [None; MAX_WIDGETS],
             graphs: std::array::from_fn(|_| None),

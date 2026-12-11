@@ -22,6 +22,31 @@ pub(crate) fn is_obscured(state: &DesktopState) -> bool {
     state.widgets.obscured
 }
 
+/// Records the X11 coverage verdict and folds it into the suspend edge.
+pub(crate) fn set_covered(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+    covered: bool,
+) -> Result<(), String> {
+    state.widgets.covered = covered;
+    apply_suspend_sources(document, state)
+}
+
+/// Records the shell game-mode fact. The edge runs in `apply_suspend_sources` on the next turn.
+pub(crate) fn set_game_mode_flag(state: &mut DesktopState, active: bool) {
+    state.widgets.game_mode = active;
+}
+
+/// Suspends while covered or in game mode. `set_obscured` is an edge gate, so calling this on every
+/// turn suspends once on entry and resumes once, on the turn where both sources are clear.
+pub(crate) fn apply_suspend_sources(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+) -> Result<(), String> {
+    let suspended = state.widgets.covered || state.widgets.game_mode;
+    set_obscured(document, state, suspended)
+}
+
 /// Applies a `VisibilityNotify` verdict. While obscured, no sampling and no document sync run and
 /// the wake deadline is dropped, so the reactor does not spin on a past deadline. On uncover the
 /// cached sync key is discarded: writes made while covered bypass the key, so the resume sync
