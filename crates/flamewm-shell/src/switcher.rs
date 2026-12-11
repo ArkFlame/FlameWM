@@ -404,8 +404,13 @@ pub struct SwitcherController {
     dirty: bool,
     surface: Option<SurfaceHandle>,
     /// The frame whose rows the document last painted. Resolved entries carry no pixel bytes, so
-    /// keeping this copy costs only labels and shared handles.
+    /// keeping this copy costs only labels and shared handles. A highlight-only paint leaves it
+    /// alone: the rows on screen are unchanged, so the copy still describes them.
     painted: Option<SwitcherFrame>,
+    /// Settings last projected into the document. A selection move repeats with the same settings,
+    /// so the projection runs only when they change or the surface is new. Compared by value, not by
+    /// revision: a derived value such as `wallpaperMeanRgb` changes with the revision unchanged.
+    projected_settings: Option<SettingsSnapshot>,
 }
 
 impl SwitcherController {
@@ -458,8 +463,22 @@ impl SwitcherController {
             .painted
             .as_ref()
             .is_none_or(|painted| !painted.same_rows(&frame));
-        let result = self.paint_and_show(runtime, &frame, rows_changed, target, settings, icons);
-        self.painted = result.is_ok().then(|| frame.clone());
+        // Taken out so the paint can read the rows already on screen while `self` is borrowed.
+        let painted = self.painted.take();
+        let result = self.paint_and_show(
+            runtime,
+            &frame,
+            rows_changed,
+            painted.as_ref(),
+            target,
+            settings,
+            icons,
+        );
+        self.painted = match result {
+            Ok(()) if rows_changed => Some(frame.clone()),
+            Ok(()) => painted,
+            Err(_) => None,
+        };
         self.frame = Some(frame);
         result
     }
@@ -505,11 +524,15 @@ impl SwitcherController {
         false
     }
 
+    /// `previous` is the frame whose rows the document shows, used to skip rewriting thumbnails
+    /// the document already holds. Only read when `rows_changed` is set.
+    #[allow(clippy::too_many_arguments)]
     fn paint_and_show(
         &mut self,
         runtime: &mut SurfaceRuntime,
         frame: &SwitcherFrame,
         rows_changed: bool,
+        previous: Option<&SwitcherFrame>,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
         icons: SwitcherIcons<'_>,
@@ -520,6 +543,7 @@ impl SwitcherController {
         } else {
             let surface = create(runtime)?;
             self.surface = Some(surface);
+            self.projected_settings = None;
             surface
         };
         let scale = runtime.apply_output_scale(surface, scale)?;
@@ -528,15 +552,20 @@ impl SwitcherController {
         let height = (height as f32 * scale).round() as i32;
         let card = placement(output, width, height);
         if let Some(settings) = settings {
-            runtime.with_document(surface, |document| {
-                settings_projection::project(document, settings, SurfaceKind::Switcher)
-            })?;
+            // The projection is a pure function of the settings, so unchanged settings leave the
+            // document as it is and the cycle skips the whole-document rewrite.
+            if self.projected_settings.as_ref() != Some(settings) {
+                runtime.with_document(surface, |document| {
+                    settings_projection::project(document, settings, SurfaceKind::Switcher)
+                })?;
+                self.projected_settings = Some(settings.clone());
+            }
             let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
         runtime.with_document(surface, |document| {
             if rows_changed {
-                paint(document, frame, icons)
+                paint(document, frame, previous, icons)
             } else {
                 // Same rows: only the highlight moved, so the row nodes keep what they show.
                 paint_highlight(document, frame)
@@ -612,9 +641,22 @@ fn paint_highlight(
     )
 }
 
+/// The preview the row in `slot` shows in `previous`, the frame painted last. `None` when that row
+/// showed an icon or no row.
+fn shown_preview(previous: Option<&SwitcherFrame>, slot: usize) -> Option<&SwitcherPreview> {
+    let previous = previous?;
+    let window = visible_window(previous.entries.len(), previous.selected);
+    let index = window.start + slot;
+    if index >= window.end {
+        return None;
+    }
+    previous.previews.get(index).and_then(Option::as_ref)
+}
+
 fn paint(
     document: &mut impl UiDocumentAccess,
     frame: &SwitcherFrame,
+    previous: Option<&SwitcherFrame>,
     icons: SwitcherIcons<'_>,
 ) -> Result<(), String> {
     paint_highlight(document, frame)?;
@@ -641,15 +683,24 @@ fn paint(
                 document.visible(state_id, hidden)?;
                 if let Some(preview) = frame.previews.get(index).and_then(Option::as_ref) {
                     let (w, h) = thumb_fit(preview.width, preview.height);
-                    // Shared pixels: the document keeps the same buffer, so an unchanged preview
-                    // is not copied or re-uploaded on the next repaint.
-                    document.image_rgba8_shared(
-                        thumb_id,
-                        preview.source(),
-                        preview.width,
-                        preview.height,
-                        Arc::clone(&preview.pixels),
-                    )?;
+                    // The slot already holds this exact buffer when the last paint showed the same
+                    // `Arc` at the same size: it is written once per buffer, not once per paint.
+                    let already_shown = shown_preview(previous, slot).is_some_and(|shown| {
+                        shown.width == preview.width
+                            && shown.height == preview.height
+                            && Arc::ptr_eq(&shown.pixels, &preview.pixels)
+                    });
+                    if !already_shown {
+                        // Shared pixels: the document keeps the same buffer, so the upload never
+                        // copies preview bytes.
+                        document.image_rgba8_shared(
+                            thumb_id,
+                            preview.source(),
+                            preview.width,
+                            preview.height,
+                            Arc::clone(&preview.pixels),
+                        )?;
+                    }
                     document.size(thumb_id, w, h)?;
                     document.visible(icon_id, false)?;
                     document.visible(thumb_id, true)?;
@@ -813,7 +864,7 @@ mod tests {
             applications: &[],
             loader: None,
         };
-        paint(&mut doc, &frame, no_icons).expect("paint");
+        paint(&mut doc, &frame, None, no_icons).expect("paint");
         let rec = &doc.recorded;
         assert_eq!(rec.opacities.get("switcher-row-1-thumb"), Some(&1.0));
         assert_eq!(
@@ -1139,7 +1190,7 @@ mod tests {
             applications: &applications,
             loader: Some(&mut loader),
         };
-        paint(&mut doc, &frame, icons).expect("paint");
+        paint(&mut doc, &frame, None, icons).expect("paint");
         assert!(loader.is_pending(
             IconTarget::SwitcherRow(1),
             "switcher-test-files-icon",
@@ -1178,7 +1229,7 @@ mod tests {
             applications: &[],
             loader: Some(&mut loader),
         };
-        paint(&mut doc, &frame, icons).expect("paint");
+        paint(&mut doc, &frame, None, icons).expect("paint");
         assert!(loader.is_pending(
             IconTarget::SwitcherRow(1),
             GENERIC_APP_ICON,

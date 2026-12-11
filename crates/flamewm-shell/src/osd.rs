@@ -279,6 +279,10 @@ pub struct OsdController {
     /// Level of the last painted level card. `None` before the first paint and after a workspace
     /// card, when the next paint must write every visibility instead of only what changed.
     painted: Option<Level>,
+    /// Settings last projected into the document. A held key repaints with the same settings, so
+    /// the projection runs only when they change or the surface is new. Compared by value, not by
+    /// revision: a derived value such as `wallpaperMeanRgb` changes with the revision unchanged.
+    projected_settings: Option<SettingsSnapshot>,
 }
 
 impl OsdController {
@@ -336,17 +340,24 @@ impl OsdController {
         let (work, scale) = target();
         let surface = self.ensure_surface(runtime)?;
         self.workspace_card = false;
-        let previous = self.painted;
+        // Taken before the document write: after a part-way failure no level is trusted, so the
+        // next paint writes every visibility.
+        let previous = self.painted.take();
         let scale = runtime.apply_output_scale(surface, scale)?;
         let card = placement(work, scale);
+        let project =
+            settings.filter(|settings| self.projected_settings.as_ref() != Some(*settings));
         // One document pass for styles and values: the backdrop is a runtime property, so it
         // needs no second document borrow per show.
         runtime.with_document(surface, |document| {
-            if let Some(settings) = settings {
+            if let Some(settings) = project {
                 settings_projection::project(document, settings, SurfaceKind::Osd)?;
             }
             paint(document, level, previous)
         })?;
+        if let Some(settings) = project {
+            self.projected_settings = Some(settings.clone());
+        }
         self.painted = Some(level);
         if let Some(settings) = settings {
             let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
@@ -395,14 +406,20 @@ impl OsdController {
         let surface = self.ensure_surface(runtime)?;
         let scale = runtime.apply_output_scale(surface, scale)?;
         let card = placement(work, scale);
+        let project =
+            settings.filter(|settings| self.projected_settings.as_ref() != Some(*settings));
+        // The workspace card hides the level rows, so the next level paint must write them all.
+        // Cleared before the write so a failed workspace paint cannot leave a level to skip against.
+        self.painted = None;
         runtime.with_document(surface, |document| {
-            if let Some(settings) = settings {
+            if let Some(settings) = project {
                 settings_projection::project(document, settings, SurfaceKind::Osd)?;
             }
             paint_workspace(document, &label)
         })?;
-        // The workspace card hid the level rows, so the next level paint must write them all.
-        self.painted = None;
+        if let Some(settings) = project {
+            self.projected_settings = Some(settings.clone());
+        }
         // Same glass material as the level card: the root fill's blur needs the backdrop beneath.
         match settings {
             Some(settings) => {
@@ -432,18 +449,20 @@ impl OsdController {
         }
         let surface = create(runtime)?;
         self.surface = Some(surface);
+        self.projected_settings = None;
         Ok(surface)
     }
 
     /// Hides the card once the single deadline has fully elapsed. A workspace card destroys its
-    /// surface, so an idle shell keeps no OSD surface after a switch card.
+    /// surface, so an idle shell keeps no OSD surface after a switch card. The deadline advances
+    /// even with no surface, so a failed create never leaves a past deadline to wake on.
     fn expire(&mut self, runtime: &mut SurfaceRuntime, now: Instant) -> Result<(), UiBackendError> {
-        let Some(surface) = self.surface else {
-            return Ok(());
-        };
         if !self.state.expire(now) {
             return Ok(());
         }
+        let Some(surface) = self.surface else {
+            return Ok(());
+        };
         if self.workspace_card {
             self.workspace_card = false;
             self.surface = None;
