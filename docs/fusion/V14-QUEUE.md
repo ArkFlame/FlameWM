@@ -251,3 +251,6 @@ logind.rs: SessionLockEvent moved here, SessionLockQueue, Bus::subscribe_session
 
 ## Review round 4 fixes (af0f8886b3392d110) UNBUILT
 cadence_diag.rs on_failed() + shared retire_in_flight (saturating) + test; drm/mod.rs ~3340 Err branch calls it; stream.rs doc caveat (1080p budget 16,588,800 B rejects 4K 33,177,600 B until set_mode wired). Finding 1 needed no code: stream.rs line 9 has #![cfg_attr(not(test), allow(dead_code))] module-wide. Pending: marquee non-blocking first probe (ac9d9957184d32390). Not reviewed in full: rubber.rs bulk, dock.rs bulk, drm/events.rs/mod.rs bulk, redraw.rs bulk, gpu_select.rs bulk.
+
+## Marquee non-blocking probe (ac9d9957184d32390) UNBUILT
+rubber.rs: ensure_capable only STARTS probe on a `marquee-probe` worker thread (spawn_probe, mpsc, one send/probe, probe_inflight single receiver) or picks up answer on later call; in flight => capable None => node path, no latch; worker opens its own session connection; dead worker = failed probe. Backoff/recheck/exact-release unchanged. Tests rewritten + probe_in_flight_is_started_once_and_answers_once, dead_probe_worker_reads_as_a_failed_probe (hold_probes/release_held seam). Compile risks: `let _ = spawned;` in spawn_probe; cfg(not(test)) probe_capability placement. Caveat: first bus SEND on UI thread still connects lazily if no client cached (follow-up).
