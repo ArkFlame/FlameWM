@@ -614,8 +614,13 @@ impl ExplorerApp {
             WorkerResult::ResizeFlush=>self.flush_resize(),
             WorkerResult::SpringLoadDue{generation}=>self.spring_due(generation),
             WorkerResult::HiddenCacheDue=>{
-                let Some(queue)=self.thumb_queue.as_ref() else {return};
-                let _=self.hidden.check(Instant::now(),&mut self.thumbs.borrow_mut(),queue);
+                let now=Instant::now();
+                if let Some(queue)=self.thumb_queue.as_ref() {
+                    let _=self.hidden.check(now,&mut self.thumbs.borrow_mut(),queue);
+                }
+                // The grace has elapsed for this covered period (dropped now, or dropped earlier): park the
+                // display-only scans too. `is_due` covers a run without a thumbnail queue.
+                if self.hidden.is_dropped() || self.hidden.is_due(now) {self.set_display_scans_paused(true);}
             },
             // A decode that finished after the grace dropped the cache is not cached: a covered window holds no
             // pixels. Its key leaves the pending set, so the uncover projection requests it again.

@@ -21,7 +21,7 @@ use flamewm_explorer::view::{self,Column,ColumnSort};
 use flamewm_explorer::thumbs::{self,Lookup,ThumbKey,Thumbnails,THUMB_SIZE};
 use flamewm_explorer::columns::{Divider,Widths};
 use flamewm_explorer::scroll::{self,Resize,ResizeGate,RowGlide};
-use flamewm_explorer::{archive,properties,refresh::DirWatch,search::{SearchEvent,SearchWorker},trash,places as bookmarks};
+use flamewm_explorer::{archive,properties,refresh::DirWatch,scan_gate::ScanOwner,search::{SearchEvent,SearchWorker},trash,places as bookmarks};
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::Arc;
 use flamewm_integrations_linux::device_watch::DeviceWatch;
@@ -297,7 +297,7 @@ enum Pending {
 }
 /// One modal at a time. Buttons map to fixed slots: primary, secondary, tertiary, cancel.
 enum Dialog {
-    Properties {props:properties::Properties, size:Option<u64>, cancel:Arc<AtomicBool>},
+    Properties {props:properties::Properties, size:Option<u64>, cancel:ScanOwner},
     Conflicts {sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize},
     Confirm {title:String, lines:Vec<String>, pending:Pending},
     /// Unknown host key: `prompt` is `None` while the key is being fetched.

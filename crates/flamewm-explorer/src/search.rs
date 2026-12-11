@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
+use crate::scan_gate::ScanGate;
+
 /// Walker threads per search job.
 const MAX_THREADS: usize = 4;
 /// Hits sent to the UI per batch.
@@ -168,7 +170,7 @@ fn walk(
     root: &Path,
     query: &str,
     show_hidden: bool,
-    cancel: &AtomicBool,
+    gate: &ScanGate,
     threads: usize,
     sink: &(dyn Fn(Vec<SearchHit>) + Sync),
 ) -> (bool, bool) {
@@ -184,7 +186,7 @@ fn walk(
     let visits = AtomicUsize::new(0);
     let hits = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
-    let stop = || cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed);
+    let stop = || gate.is_cancelled() || truncated.load(Ordering::Relaxed);
     thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
@@ -219,6 +221,11 @@ fn walk(
                     if let Ok(read) = fs::read_dir(&dir) {
                         for item in read {
                             if stop() {
+                                break;
+                            }
+                            // Covered window: park between entries. `read` keeps its position, so the
+                            // resumed walk visits the same entries and the same hits.
+                            if gate.park() {
                                 break;
                             }
                             let Ok(item) = item else { continue };
@@ -282,21 +289,13 @@ fn walk(
             });
         }
     });
-    (
-        truncated.load(Ordering::Relaxed),
-        cancel.load(Ordering::Relaxed),
-    )
+    (truncated.load(Ordering::Relaxed), gate.is_cancelled())
 }
 
 /// Synchronous search built on the parallel walker (tests and one-shot callers).
-pub fn search_tree(
-    root: &Path,
-    query: &str,
-    show_hidden: bool,
-    cancel: &AtomicBool,
-) -> SearchOutcome {
+pub fn search_tree(root: &Path, query: &str, show_hidden: bool, gate: &ScanGate) -> SearchOutcome {
     let collected = Mutex::new(Vec::new());
-    let (truncated, cancelled) = walk(root, query, show_hidden, cancel, MAX_THREADS, &|batch| {
+    let (truncated, cancelled) = walk(root, query, show_hidden, gate, MAX_THREADS, &|batch| {
         collected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -316,7 +315,7 @@ struct SearchJob {
     root: PathBuf,
     query: String,
     show_hidden: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<ScanGate>,
 }
 
 /// Streamed progress of the active search job. `Done` ends it.
@@ -333,12 +332,15 @@ pub enum SearchEvent {
     },
 }
 
-/// One worker thread that runs each job's parallel walk. Starting or cancelling a job sets its cancel flag;
+/// One worker thread that runs each job's parallel walk. Starting or cancelling a job cancels its scan gate;
 /// events from stale jobs are filtered by `id` in `poll`.
 pub struct SearchWorker {
     jobs: Sender<SearchJob>,
     events: Receiver<SearchEvent>,
-    current: Option<Arc<AtomicBool>>,
+    current: Option<Arc<ScanGate>>,
+    /// Whether the walk should park (window covered). Applied to the running job and to every job
+    /// started while it is set, so a search started under a cover waits until the window is uncovered.
+    paused: bool,
     /// Set by the walker when a wake is already queued, so a fast walk that publishes many batches in a
     /// burst costs the UI one repaint instead of one per 64 hits. Cleared at the start of `poll`.
     wake_pending: Arc<AtomicBool>,
@@ -396,9 +398,19 @@ impl SearchWorker {
             jobs: jobs_tx,
             events: events_rx,
             current: None,
+            paused: false,
             wake_pending,
             next_id: 0,
         })
+    }
+
+    /// Parks (`true`) or resumes (`false`) the walk. Covered windows park; uncover resumes with no lost
+    /// progress. Takes effect on the running job now and on jobs started later.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if let Some(gate) = self.current.as_ref() {
+            gate.set_paused(paused);
+        }
     }
 
     /// Cancels any running search and queues a new one. Returns the job id.
@@ -409,7 +421,7 @@ impl SearchWorker {
         show_hidden: bool,
     ) -> Result<u64, String> {
         self.cancel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(ScanGate::new(self.paused));
         self.current = Some(Arc::clone(&cancel));
         let id = self.next_id;
         self.jobs
@@ -426,8 +438,8 @@ impl SearchWorker {
 
     /// Cancels the running search and marks it stale so its events are ignored.
     pub fn cancel(&mut self) {
-        if let Some(flag) = self.current.take() {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(gate) = self.current.take() {
+            gate.cancel();
         }
         self.next_id += 1;
     }
@@ -530,7 +542,7 @@ mod tests {
     #[test]
     fn walks_recursively_with_parent_paths_skipping_hidden_and_symlink_loops() {
         let root = tree("walk");
-        let cancel = AtomicBool::new(false);
+        let cancel = ScanGate::new(false);
         let outcome = search_tree(&root, "report", false, &cancel);
         let mut names: Vec<_> = outcome.hits.iter().map(|h| h.name.clone()).collect();
         names.sort();
@@ -554,7 +566,8 @@ mod tests {
     #[test]
     fn cancellation_stops_walk_immediately() {
         let root = tree("cancel");
-        let cancel = AtomicBool::new(true);
+        let cancel = ScanGate::new(false);
+        cancel.cancel();
         let outcome = search_tree(&root, "report", false, &cancel);
         assert!(outcome.cancelled);
         assert_eq!(outcome.hits.len(), 0);

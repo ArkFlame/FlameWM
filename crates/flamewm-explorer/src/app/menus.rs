@@ -342,14 +342,15 @@ impl ExplorerApp {
             Ok(props)=>props,
             Err(error)=>{self.model.status=format!("Properties: {error}");return;},
         };
-        let cancel=Arc::new(AtomicBool::new(false));
+        // Dropping the dialog cancels its size walk; a covered window parks it (see `set_display_scans_paused`).
+        let cancel=ScanOwner::new(self.hidden.is_dropped());
         let is_dir=props.is_dir;
         let size=(!is_dir).then_some(props.size);
         if is_dir {
             // Recursive size runs on its own thread so the UI and file worker stay responsive.
             let events=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?)));
             if let Some((tx,mut wake))=events {
-                let (flag,target)=(Arc::clone(&cancel),props.path.clone());
+                let (flag,target)=(cancel.handle(),props.path.clone());
                 aux_pool().submit(move||{
                     let bytes=properties::recursive_size(&target,&flag);
                     if tx.send(WorkerResult::SizeReady{path:target,bytes}).is_ok() {let _=wake.write_all(&[1]);}

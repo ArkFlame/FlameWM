@@ -1,12 +1,13 @@
 //! Metadata and permission logic behind the Properties dialog.
-//! Recursive size runs on a worker thread and honours a cancel flag.
+//! Recursive size runs on a worker thread and honours a scan gate (pause while covered, cancel on close).
 use flamewm_applications::DesktopFileDetails;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+use crate::scan_gate::ScanGate;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Properties {
@@ -54,12 +55,14 @@ pub fn read(path: &Path) -> io::Result<Properties> {
 }
 
 /// Total bytes under `path` without following symlinks. Unreadable children are skipped.
-/// Returns `ErrorKind::Interrupted` when `cancel` is set.
-pub fn recursive_size(path: &Path, cancel: &AtomicBool) -> io::Result<u64> {
+/// Parks between directories while the gate is paused (window covered); `total` and `pending` are
+/// kept across the park, so a resumed walk finishes with the same sum. Returns
+/// `ErrorKind::Interrupted` when the gate is cancelled.
+pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
     let mut total = 0u64;
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if gate.park() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let Ok(meta) = fs::symlink_metadata(&dir) else {
@@ -209,14 +212,34 @@ mod tests {
         fs::write(dir.join("a"), vec![0u8; 100]).unwrap();
         fs::write(dir.join("sub/b"), vec![0u8; 250]).unwrap();
 
-        let idle = AtomicBool::new(false);
+        let idle = ScanGate::new(false);
         let size = recursive_size(&dir, &idle).unwrap();
         // Directory entries also contribute their own metadata length on Linux, so only lower-bound the sum.
         assert!(size >= 350, "size was {size}");
 
-        let cancelled = AtomicBool::new(true);
+        let cancelled = ScanGate::new(false);
+        cancelled.cancel();
         let err = recursive_size(&dir, &cancelled).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recursive_size_resumes_after_pause_with_same_total() {
+        let dir = std::env::temp_dir().join(format!("flame-props-pause-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("sub/b"), vec![0u8; 250]).unwrap();
+
+        let reference = recursive_size(&dir, &ScanGate::new(false)).unwrap();
+        // Paused before the walk starts: it parks at the first entry, then resumes to the same sum.
+        let gate = std::sync::Arc::new(ScanGate::new(true));
+        let walker = std::sync::Arc::clone(&gate);
+        let root = dir.clone();
+        let handle = std::thread::spawn(move || recursive_size(&root, &walker));
+        gate.set_paused(false);
+        assert_eq!(handle.join().unwrap().unwrap(), reference);
         fs::remove_dir_all(&dir).unwrap();
     }
 

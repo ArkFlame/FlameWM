@@ -73,6 +73,8 @@ impl ExplorerApp {
         let was_hidden=self.hidden.is_hidden();
         self.hidden.set_hidden(obscured,Instant::now());
         if !obscured {
+            // Uncover resumes any display scan that the grace parked. A parked walk keeps its progress.
+            self.set_display_scans_paused(false);
             self.relist_deferred_if_idle();
             return;
         }
@@ -87,6 +89,14 @@ impl ExplorerApp {
         }
         if was_hidden {return;}
         if let Some(timer)=self.hidden_timer.as_ref() {let _=timer.send(());}
+    }
+
+    /// Parks or resumes the display-only scans: the filename search walk and the Properties folder size.
+    /// Called with `true` only after the hidden-cache grace (see `HiddenCacheDue`), so a quick alt-tab
+    /// never parks them. File operations (copy, move, delete, extract, remote) are not touched here.
+    pub(crate) fn set_display_scans_paused(&mut self,paused:bool) {
+        if let Some(search)=self.search.as_mut() {search.set_paused(paused);}
+        if let Some(Dialog::Properties{cancel,..})=self.dialog.as_ref() {cancel.set_paused(paused);}
     }
 
     /// Lists unmounted devices on a worker. Remounting remembered drives is the session's job, not the explorer's.

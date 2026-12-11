@@ -416,7 +416,8 @@ impl ExplorerApp {
         }
         let Some(dialog)=self.dialog.take() else {return};
         match (dialog,slot) {
-            (Dialog::Properties{cancel,..},_)=>cancel.store(true,Ordering::SeqCst),
+            // Closing Properties drops its `ScanOwner`, which cancels the folder-size walk.
+            (Dialog::Properties{..},_)=>{},
             (Dialog::Confirm{pending,..},"primary")=>self.run_pending(pending),
             (Dialog::Confirm{..},_)=>{},
             (Dialog::HostKey{url,prompt:Some(prompt)},"primary")=>self.save_host_key(url,prompt),

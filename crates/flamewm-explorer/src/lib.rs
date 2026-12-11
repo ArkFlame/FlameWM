@@ -26,6 +26,7 @@ pub mod probe;
 pub mod remote;
 pub mod properties;
 pub mod refresh;
+pub mod scan_gate;
 pub mod scroll;
 pub mod search;
 pub mod thumbs;
