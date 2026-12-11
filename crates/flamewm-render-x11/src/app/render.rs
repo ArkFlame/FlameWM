@@ -27,7 +27,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
-    log_redraw_counters, plan_damage_paint, plan_region_paint, planning_base_after_paint,
+    log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
+    planning_base_after_paint,
     pointer_gesture_ended, region_translucent, stroke_coverage_xor, tile_damage_enabled,
     tile_damage_env_override, tile_damage_strips,
 };
@@ -300,6 +301,9 @@ impl X11App {
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
         let mut strips: Vec<PixelRegion> = Vec::new();
+        // True when `strips` are the exact tile union: they must paint as they are, not via the cost
+        // model's bounding-box `MergedRegion`.
+        let mut tile_exact = false;
         let mut draw_cost = 0u64;
         if !cache_valid {
             self.ensure_xft();
@@ -383,6 +387,7 @@ impl X11App {
                     &strips,
                 ) {
                     strips = tile;
+                    tile_exact = true;
                 }
             }
             // Real scene complexity for one command-replay pass, measured from the same rebuilt
@@ -415,15 +420,27 @@ impl X11App {
         if let RedrawPlan::Region(region) = plan {
             // Real base freshness, real command count and the frame role feed the §8.6 cost model;
             // it keeps precise rings, merges them, or sends the frame to the full painter.
-            let paint_plan = plan_damage_paint(
-                region,
-                strips,
-                (self.width, self.height),
-                damage_buffer_from_base(base_valid),
-                draw_cost,
-                interaction_only,
-                force_full,
-            );
+            let paint_plan = if tile_exact {
+                plan_exact_strip_paint(
+                    region,
+                    strips,
+                    (self.width, self.height),
+                    damage_buffer_from_base(base_valid),
+                    draw_cost,
+                    interaction_only,
+                    force_full,
+                )
+            } else {
+                plan_damage_paint(
+                    region,
+                    strips,
+                    (self.width, self.height),
+                    damage_buffer_from_base(base_valid),
+                    draw_cost,
+                    interaction_only,
+                    force_full,
+                )
+            };
             match paint_plan {
                 DamagePaintPlan::Regions(regions) => {
                     self.region_base_valid = false;

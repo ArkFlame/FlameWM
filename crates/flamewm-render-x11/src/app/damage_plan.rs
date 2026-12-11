@@ -953,9 +953,15 @@ pub(crate) fn plan_damage_paint(
     DamagePaintPlan::Regions(regions)
 }
 
-/// Label and selection outline slack around a changed tile, in device pixels.
+/// Extra slack around a changed command's bounds, in device pixels. Zero: `command_bounds` already
+/// pads every supported command (rect fills and strokes by `reach + 2`, text rows by a full line,
+/// shadows by their blur pad), so a second 24 px halo only widened a marquee outline into a solid box.
 #[allow(dead_code)]
-pub(crate) const TILE_DAMAGE_MARGIN_PX: i32 = 24;
+pub(crate) const TILE_DAMAGE_MARGIN_PX: i32 = 0;
+
+/// Most exact strips the tile path paints directly. Above this the cost model chooses the strategy.
+#[allow(dead_code)]
+const TILE_EXACT_MAX_STRIPS: usize = 64;
 
 /// A tile plan whose exact union covers more than this share of the viewport falls back to Full.
 #[allow(dead_code)]
@@ -1056,28 +1062,61 @@ fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option
     )
 }
 
-/// Repeatedly merges intersecting rects into their bounding box until the set is disjoint.
+/// `a` minus `b` as at most four disjoint rects: the bands above and below the overlap, then the
+/// left and right pieces beside it. Returns `a` unchanged when the two do not intersect.
 #[allow(dead_code)]
-fn merge_overlapping(mut rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
-    let mut merged = true;
-    while merged {
-        merged = false;
-        'scan: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                if rects[i].intersects(rects[j]) {
-                    rects[i] = merge_region(Some(rects[i]), rects[j]);
-                    rects.swap_remove(j);
-                    merged = true;
-                    break 'scan;
-                }
-            }
+fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
+    if !a.intersects(b) {
+        return vec![a];
+    }
+    let (ax1, ay1) = (a.x + a.width as i32, a.y + a.height as i32);
+    let (bx1, by1) = (b.x + b.width as i32, b.y + b.height as i32);
+    let (ix0, iy0) = (a.x.max(b.x), a.y.max(b.y));
+    let (ix1, iy1) = (ax1.min(bx1), ay1.min(by1));
+    let mut out = Vec::with_capacity(4);
+    for (x0, y0, x1, y1) in [
+        (a.x, a.y, ax1, iy0),
+        (a.x, iy1, ax1, ay1),
+        (a.x, iy0, ix0, iy1),
+        (ix1, iy0, ax1, iy1),
+    ] {
+        if x1 > x0 && y1 > y0 {
+            out.push(PixelRegion {
+                x: x0,
+                y: y0,
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            });
         }
     }
-    rects
+    out
+}
+
+/// Exact disjoint decomposition of the union of `rects`. Each new rect contributes only the part no
+/// earlier rect covers, so the output covers exactly the union and no pixel is painted twice (a
+/// translucent region paint must not blend twice). Unlike a bounding-box merge, two thin outline
+/// edges that touch at a corner stay two edges, not the solid box between them.
+#[allow(dead_code)]
+fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
+    let mut out: Vec<PixelRegion> = Vec::with_capacity(rects.len());
+    for rect in rects {
+        if rect.area() == 0 {
+            continue;
+        }
+        let mut pieces = vec![rect];
+        for existing in &out {
+            pieces = pieces
+                .iter()
+                .flat_map(|piece| subtract_region(*piece, *existing))
+                .collect();
+        }
+        out.extend(pieces);
+    }
+    out
 }
 
 /// Exact union of the changed tiles: each changed command's bounds grown by
-/// [`TILE_DAMAGE_MARGIN_PX`], clipped to the viewport, with overlaps merged. `Some(vec![])` for equal
+/// [`TILE_DAMAGE_MARGIN_PX`], clipped to the viewport, as disjoint pieces ([`disjoint_union`]). `Some(vec![])` for equal
 /// lists. `None` when the diff is not expressible: a changed clip command, a command without bounds
 /// (unsupported or off-viewport), or an LCS over the cap.
 #[allow(dead_code)]
@@ -1107,7 +1146,7 @@ pub(crate) fn changed_tile_strips(
         let bounds = command_bounds(command, viewport)?;
         rects.push(grow_region(bounds, TILE_DAMAGE_MARGIN_PX, viewport)?);
     }
-    Some(merge_overlapping(rects))
+    Some(disjoint_union(rects))
 }
 
 /// Tile-state repaint plan for the Desktop role. Backdrop refresh forces Full (a backdrop samples
@@ -1179,7 +1218,44 @@ pub(crate) fn tile_damage_strips(
     };
     let mut all = tile;
     all.extend_from_slice(stroke);
-    Some(merge_overlapping(all))
+    Some(disjoint_union(all))
+}
+
+/// Paint plan for exact strips from the tile path. Those strips already cover exactly the changed
+/// pixels, so they are painted as they are: the cost model's `MergedRegion` would replace them with
+/// one bounding box, which is the widening this path exists to remove. The §8.6 Full gate still
+/// applies (exact area above half the viewport), and so does the fallback to [`plan_damage_paint`]
+/// for a non-fresh base, a final frame or too many strips. Callers only use this after
+/// `tile_damage_strips` returned `Some`.
+#[allow(dead_code)]
+pub(crate) fn plan_exact_strip_paint(
+    region: PixelRegion,
+    strips: Vec<PixelRegion>,
+    viewport: (u32, u32),
+    buffer: DamageBuffer,
+    draw_cost: u64,
+    cursor_only: bool,
+    final_frame: bool,
+) -> DamagePaintPlan {
+    // `damage_buffer_from_base` yields only `Valid` (fresh) or `Invalid`, so `Valid` is the fresh test.
+    let fresh = matches!(buffer, DamageBuffer::Valid { .. });
+    if final_frame || !fresh || strips.is_empty() || strips.len() > TILE_EXACT_MAX_STRIPS {
+        return plan_damage_paint(
+            region,
+            strips,
+            viewport,
+            buffer,
+            draw_cost,
+            cursor_only,
+            final_frame,
+        );
+    }
+    let output_area = u64::from(viewport.0) * u64::from(viewport.1);
+    let exact_area: u64 = strips.iter().map(|strip| strip.area()).sum();
+    if exact_area * 2 > output_area {
+        return DamagePaintPlan::Full;
+    }
+    DamagePaintPlan::Regions(strips)
 }
 
 /// Smallest region that covers both, for accumulating a damage plan.
@@ -2994,21 +3070,21 @@ mod tile_damage_tests {
     }
 
     #[test]
-    fn changed_tile_union_is_its_rect_plus_margin() {
+    fn changed_tile_union_is_its_command_bounds_without_margin() {
         let old = [
             tile(0.0, 0.0, 255),
             tile(500.0, 0.0, 255),
             tile(1000.0, 500.0, 255),
         ];
         let new = [tile(0.0, 0.0, 255), tile(500.0, 0.0, 128), tile(1000.0, 500.0, 255)];
-        // Bounds of the 100x100 tile at x=500 are {498,0,104,102}; margin 24 gives {474,0,152,126}.
+        // `command_bounds` of the 100x100 tile at x=500 is {498,0,104,102}; no extra margin.
         assert_eq!(
             plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
             TileDamage::Strips(vec![PixelRegion {
-                x: 474,
+                x: 498,
                 y: 0,
-                width: 152,
-                height: 126,
+                width: 104,
+                height: 102,
             }])
         );
     }
@@ -3038,25 +3114,50 @@ mod tile_damage_tests {
     }
 
     #[test]
-    fn overlapping_changed_tiles_merge_into_one_strip() {
-        // Tile at x=0 grows to {0,0,126,126}; tile at x=50 grows to {24,0,152,126}. They overlap,
-        // so the union is their bounding box {0,0,176,126}.
+    fn overlapping_changed_tiles_split_into_disjoint_strips() {
+        // Tile at x=0 bounds {0,0,102,102}; tile at x=50 bounds {48,0,104,102}. The union is exact:
+        // the first rect plus the part of the second to its right, {102,0,50,102}. No bounding box.
         let old = [tile(0.0, 0.0, 255), tile(50.0, 0.0, 255)];
         let new = [tile(0.0, 0.0, 128), tile(50.0, 0.0, 128)];
         assert_eq!(
             plan_tile_damage(&old, &new, VIEW, false, TILE_DAMAGE_MAX_PERCENT),
-            TileDamage::Strips(vec![PixelRegion {
-                x: 0,
-                y: 0,
-                width: 176,
-                height: 126,
-            }])
+            TileDamage::Strips(vec![
+                PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: 102,
+                    height: 102,
+                },
+                PixelRegion {
+                    x: 102,
+                    y: 0,
+                    width: 50,
+                    height: 102,
+                },
+            ])
         );
     }
 
     #[test]
+    fn disjoint_union_covers_exactly_the_union() {
+        let a = PixelRegion { x: 0, y: 0, width: 10, height: 10 };
+        let b = PixelRegion { x: 5, y: 5, width: 10, height: 10 };
+        let out = disjoint_union(vec![a, b]);
+        // Inclusion-exclusion: 100 + 100 - 25 = 175, and no two pieces overlap.
+        assert_eq!(out.iter().map(|r| r.area()).sum::<u64>(), 175);
+        for (i, p) in out.iter().enumerate() {
+            for q in &out[i + 1..] {
+                assert!(!p.intersects(*q));
+            }
+        }
+        // A corner touch is not an overlap and keeps both pieces as they are.
+        let c = PixelRegion { x: 10, y: 10, width: 5, height: 5 };
+        assert_eq!(disjoint_union(vec![a, c]).len(), 2);
+    }
+
+    #[test]
     fn strips_above_percent_of_viewport_fall_back_to_full() {
-        // Small viewport: the clipped tile strip {0,0,126,100} is 12600 of 20000 px (63%).
+        // Small viewport: the clipped tile bounds {0,0,102,100} are 10200 of 20000 px (51%).
         let small = (200, 100);
         let old = [tile(0.0, 0.0, 255)];
         let new = [tile(0.0, 0.0, 128)];
@@ -3200,5 +3301,79 @@ mod tile_strip_wiring_tests {
                 assert!(!a.intersects(*b), "strips must be disjoint");
             }
         }
+    }
+
+    fn covers(strips: &[PixelRegion], x: i32, y: i32) -> bool {
+        strips
+            .iter()
+            .any(|s| x >= s.x && y >= s.y && x < s.x + s.width as i32 && y < s.y + s.height as i32)
+    }
+
+    #[test]
+    fn marquee_outline_move_damages_its_edges_not_the_interior() {
+        // A 100x80 outline moved 10 px right. Only the four edges of each outline change; the
+        // interior point (150,140) is painted identically in both frames and must stay undamaged.
+        const BIG: (u32, u32) = (400, 300);
+        let outline = |dx: f32| {
+            vec![
+                fill(100.0 + dx, 100.0, 100.0, 1.0, 255),
+                fill(100.0 + dx, 179.0, 100.0, 1.0, 255),
+                fill(100.0 + dx, 100.0, 1.0, 80.0, 255),
+                fill(199.0 + dx, 100.0, 1.0, 80.0, 255),
+            ]
+        };
+        let (old, new) = (outline(0.0), outline(10.0));
+        let strips = tile_damage_strips(true, Some(&old[..]), &new, BIG, true, &[])
+            .expect("marquee move is expressible as tiles");
+        assert!(!covers(&strips, 150, 140), "interior must not be damaged");
+        let area: u64 = strips.iter().map(|s| s.area()).sum();
+        let box_area = 115u64 * 85;
+        assert!(area * 2 < box_area, "edges only: {area} px against a {box_area} px box");
+        for (i, a) in strips.iter().enumerate() {
+            for b in &strips[i + 1..] {
+                assert!(!a.intersects(*b), "strips must be disjoint");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_strips_paint_as_they_are_below_the_gate() {
+        let region = PixelRegion { x: 0, y: 0, width: 200, height: 100 };
+        let strips = vec![
+            PixelRegion { x: 10, y: 10, width: 8, height: 8 },
+            PixelRegion { x: 150, y: 70, width: 8, height: 8 },
+        ];
+        assert_eq!(
+            plan_exact_strip_paint(
+                region,
+                strips.clone(),
+                VIEW,
+                DamageBuffer::Valid { age_frames: 0 },
+                0,
+                false,
+                false,
+            ),
+            DamagePaintPlan::Regions(strips)
+        );
+    }
+
+    #[test]
+    fn exact_strips_over_half_the_viewport_go_full_and_stale_bases_defer() {
+        let region = PixelRegion { x: 0, y: 0, width: 200, height: 100 };
+        let big = vec![PixelRegion { x: 0, y: 0, width: 200, height: 60 }];
+        assert_eq!(
+            plan_exact_strip_paint(region, big.clone(), VIEW, DamageBuffer::Valid { age_frames: 0 }, 0, false, false),
+            DamagePaintPlan::Full
+        );
+        // A final frame or an invalid base is handled by the cost model, which chooses Full.
+        let small = vec![PixelRegion { x: 10, y: 10, width: 8, height: 8 }];
+        assert_eq!(
+            plan_exact_strip_paint(region, small.clone(), VIEW, DamageBuffer::Invalid, 0, false, false),
+            DamagePaintPlan::Full
+        );
+        assert_eq!(
+            plan_exact_strip_paint(region, small, VIEW, DamageBuffer::Valid { age_frames: 0 }, 0, false, true),
+            DamagePaintPlan::Full
+        );
     }
 }
