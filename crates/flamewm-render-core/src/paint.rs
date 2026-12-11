@@ -228,13 +228,13 @@ pub fn build_paint_commands_with_scroll(
                         let shade = shadow.map(|shadow| {
                             apply_opacity(document.resolve_color(shadow.color), style.opacity)
                         });
-                        for (line_index, line) in laid.lines.into_iter().enumerate() {
+                        for (line_index, line) in laid.lines.iter().enumerate() {
                             if line.text.is_empty() {
                                 continue;
                             }
                             let y = rect.y + laid.line_height * line_index as f32 + style.font_size;
-                            // One allocation per laid-out line; every emitted command shares it by refcount.
-                            let text: Arc<str> = Arc::from(line.text);
+                            // The laid-out line already owns a shared Arc<str>; reuse it by refcount.
+                            let text = Arc::clone(&line.text);
                             if let (Some(shadow), Some(shade)) = (shadow, shade) {
                                 if shade.a != 0 {
                                     if shadow.blur_radius > 0.0 {

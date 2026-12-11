@@ -146,8 +146,9 @@ pub enum FullscreenPhase {
     RestorePending,
 }
 
-/// Why a fullscreen placement exists. An explicit request (advertised to the client as xdg
-/// `fullscreen`) is not the same as a borderless intent, which covers the output without that state.
+/// Why an output-covering placement exists. An explicit request (advertised to the client as xdg
+/// `fullscreen`) is not the same as a borderless intent, which covers the output without that
+/// state and stays a movable, resizable `Normal` window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FullscreenIntent {
     #[default]

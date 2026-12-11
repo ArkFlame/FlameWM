@@ -1,13 +1,24 @@
 use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::glyphs;
 use crate::model::{TextOverflow, TextWrap};
 
 /// One laid-out line: collapsed text plus its advance width in px.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextLine {
-    pub text: String,
+    pub text: Arc<str>,
     pub width: f32,
+}
+
+impl Default for TextLine {
+    fn default() -> Self {
+        Self {
+            text: Arc::from(""),
+            width: 0.0,
+        }
+    }
 }
 
 /// Owned result of [`layout_text`]: lines plus the measured block size.
@@ -144,7 +155,7 @@ pub fn layout_text(
     avail_width: f32,
     wrap: TextWrap,
     break_anywhere: bool,
-) -> TextLayout {
+) -> Rc<TextLayout> {
     layout_text_weighted(
         text,
         font_size,
@@ -167,7 +178,7 @@ pub fn layout_text_weighted(
     avail_width: f32,
     wrap: TextWrap,
     break_anywhere: bool,
-) -> TextLayout {
+) -> Rc<TextLayout> {
     layout_styled(
         text,
         font_size,
@@ -195,6 +206,40 @@ struct LayoutKey {
     measure: MeasureSource,
 }
 
+/// Borrowed form of [`LayoutKey`]: lookup hashes and compares these fields without owning text.
+#[derive(Clone, Copy, Debug, Hash)]
+struct LayoutKeyRef<'a> {
+    text: &'a str,
+    size_bits: u32,
+    weight: u16,
+    avail_bits: u32,
+    wrap: TextWrap,
+    break_anywhere: bool,
+    overflow: TextOverflow,
+    measure: MeasureSource,
+}
+
+impl LayoutKeyRef<'_> {
+    /// True when this borrowed key names exactly the stored key.
+    fn matches(&self, key: &LayoutKey) -> bool {
+        self.text == key.text
+            && self.size_bits == key.size_bits
+            && self.weight == key.weight
+            && self.avail_bits == key.avail_bits
+            && self.wrap == key.wrap
+            && self.break_anywhere == key.break_anywhere
+            && self.overflow == key.overflow
+            && self.measure == key.measure
+    }
+}
+
+fn hash_key(key: &LayoutKeyRef<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Which measure produced a cached layout. Scoped measures are named by their install token, never
 /// by an address, so a freed closure's address cannot alias a later one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -204,10 +249,61 @@ enum MeasureSource {
     Fontdue,
 }
 
+struct CacheEntry {
+    key: LayoutKey,
+    stamp: u64,
+    layout: Rc<TextLayout>,
+}
+
 #[derive(Default)]
 struct LayoutCache {
-    entries: std::collections::HashMap<LayoutKey, (u64, TextLayout)>,
+    /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys.
+    entries: std::collections::HashMap<u64, Vec<CacheEntry>>,
+    len: usize,
     clock: u64,
+}
+
+impl LayoutCache {
+    fn get(&mut self, key: &LayoutKeyRef<'_>, hash: u64, now: u64) -> Option<Rc<TextLayout>> {
+        let entry = self
+            .entries
+            .get_mut(&hash)?
+            .iter_mut()
+            .find(|entry| key.matches(&entry.key))?;
+        entry.stamp = now;
+        Some(Rc::clone(&entry.layout))
+    }
+
+    fn insert(&mut self, key: LayoutKey, hash: u64, layout: Rc<TextLayout>, now: u64) {
+        if self.len >= LAYOUT_CACHE_CAPACITY {
+            self.evict_oldest();
+        }
+        self.entries.entry(hash).or_default().push(CacheEntry {
+            key,
+            stamp: now,
+            layout,
+        });
+        self.len += 1;
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(&hash, bucket)| bucket.iter().map(move |entry| (hash, entry.stamp)))
+            .min_by_key(|&(_, stamp)| stamp);
+        let Some((hash, stamp)) = oldest else {
+            return;
+        };
+        let bucket = self.entries.get_mut(&hash).expect("bucket for evicted hash");
+        if let Some(position) = bucket.iter().position(|entry| entry.stamp == stamp) {
+            bucket.swap_remove(position);
+        }
+        if bucket.is_empty() {
+            self.entries.remove(&hash);
+        }
+        self.len -= 1;
+    }
 }
 
 thread_local! {
@@ -253,9 +349,9 @@ pub fn layout_styled(
     wrap: TextWrap,
     break_anywhere: bool,
     overflow: TextOverflow,
-) -> TextLayout {
-    let key = LayoutKey {
-        text: text.to_owned(),
+) -> Rc<TextLayout> {
+    let key = LayoutKeyRef {
+        text,
         size_bits: font_size.to_bits(),
         weight,
         avail_bits: avail_width.to_bits(),
@@ -264,16 +360,16 @@ pub fn layout_styled(
         overflow,
         measure: measure_source(),
     };
+    let hash = hash_key(&key);
     LAYOUT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.clock += 1;
         let now = cache.clock;
-        if let Some((stamp, layout)) = cache.entries.get_mut(&key) {
-            *stamp = now;
-            return layout.clone();
+        if let Some(layout) = cache.get(&key, hash, now) {
+            return layout;
         }
         LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
-        let layout = layout_styled_uncached(
+        let layout = Rc::new(layout_styled_uncached(
             text,
             font_size,
             weight,
@@ -281,18 +377,18 @@ pub fn layout_styled(
             wrap,
             break_anywhere,
             overflow,
-        );
-        if cache.entries.len() >= LAYOUT_CACHE_CAPACITY {
-            if let Some(oldest) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
-                .map(|(key, _)| key.clone())
-            {
-                cache.entries.remove(&oldest);
-            }
-        }
-        cache.entries.insert(key, (now, layout.clone()));
+        ));
+        let owned = LayoutKey {
+            text: text.to_owned(),
+            size_bits: key.size_bits,
+            weight: key.weight,
+            avail_bits: key.avail_bits,
+            wrap: key.wrap,
+            break_anywhere: key.break_anywhere,
+            overflow: key.overflow,
+            measure: key.measure,
+        };
+        cache.insert(owned, hash, Rc::clone(&layout), now);
         layout
     })
 }
@@ -341,7 +437,7 @@ fn layout_styled_uncached(
                 if !current.is_empty() {
                     lines.push(TextLine {
                         width: *current_w,
-                        text: std::mem::take(current),
+                        text: Arc::from(std::mem::take(current)),
                     });
                 }
                 *current_w = 0.0;
@@ -434,7 +530,7 @@ fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail:
 fn push_measured(lines: &mut Vec<TextLine>, text: String, font_size: f32, weight: u16) {
     lines.push(TextLine {
         width: text_width(&text, font_size, weight),
-        text,
+        text: Arc::from(text),
     });
 }
 
@@ -527,7 +623,7 @@ mod tests {
     }
 
     fn texts(layout: &TextLayout) -> Vec<&str> {
-        layout.lines.iter().map(|l| l.text.as_str()).collect()
+        layout.lines.iter().map(|l| &*l.text).collect()
     }
 
     #[test]
@@ -572,7 +668,7 @@ mod tests {
     fn degenerate_single_char_wider_than_avail_is_allowed() {
         let layout = layout_text("a", 10.0, 1.0, TextWrap::Wrap, false);
         assert_eq!(layout.lines.len(), 1);
-        assert_eq!(layout.lines[0].text, "a");
+        assert_eq!(&*layout.lines[0].text, "a");
     }
 
     #[test]
@@ -705,7 +801,7 @@ mod tests {
         });
         assert_eq!(layout.lines.len(), 1);
         let line = &layout.lines[0];
-        assert_eq!(line.text, text);
+        assert_eq!(&*line.text, text);
         assert!(
             (line.width - fake(&line.text, 13.0, 400)).abs() < 0.5,
             "line width {} vs whole-line measure {}",
@@ -717,7 +813,7 @@ mod tests {
     #[test]
     fn break_anywhere_fills_chars() {
         let layout = layout_text("aa bb", 10.0, 3.0 * 10.0 * 0.58, TextWrap::Wrap, true);
-        let joined: String = layout.lines.iter().map(|l| l.text.as_str()).collect();
+        let joined: String = layout.lines.iter().map(|l| &*l.text).collect();
         assert_eq!(joined, "aa bb");
         assert!(layout.lines.len() > 1);
     }
@@ -776,7 +872,7 @@ mod tests {
             false,
             TextOverflow::Ellipsis,
         );
-        assert_eq!(fitting.lines[0].text, "readme");
+        assert_eq!(&*fitting.lines[0].text, "readme");
         let clipped = layout_styled(
             "flamemc_vs_paper_160",
             13.0,
@@ -786,7 +882,7 @@ mod tests {
             false,
             TextOverflow::Clip,
         );
-        assert_eq!(clipped.lines[0].text, "flamemc_vs_paper_160");
+        assert_eq!(&*clipped.lines[0].text, "flamemc_vs_paper_160");
     }
 
     #[test]
@@ -848,7 +944,7 @@ mod tests {
                             "{text:?} at {font_size}px avail {avail} split into {:?}",
                             laid.lines
                                 .iter()
-                                .map(|l| l.text.as_str())
+                                .map(|l| &*l.text)
                                 .collect::<Vec<_>>()
                         );
                     }
@@ -929,7 +1025,7 @@ mod tests {
             // Keep `hot` recent so it survives eviction.
             layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         }
-        let len = LAYOUT_CACHE.with(|cache| cache.borrow().entries.len());
+        let len = LAYOUT_CACHE.with(|cache| cache.borrow().len);
         assert!(len <= LAYOUT_CACHE_CAPACITY);
         let before = layout_pass_count();
         layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);

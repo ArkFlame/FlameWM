@@ -171,6 +171,8 @@ struct AdvanceEntry {
 const GLYPH_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 const SHAPED_SLOTS: u64 = 256;
+const SHAPED_WAYS: u64 = 2;
+const SHAPED_SETS: u64 = SHAPED_SLOTS / SHAPED_WAYS;
 const SHAPED_TEXT_CAP: usize = 512;
 const SHAPED_MASK_CAP: usize = 16 * 1024;
 const FALLBACK_FACE_CAP: usize = 32;
@@ -223,12 +225,100 @@ struct ShapedRun {
     origins: Arc<Vec<f32>>,
     // Relative to a rounded pen at (0, 0); position is not part of the cache key.
     mask: OnceLock<TextMask>,
+    /// Per-character steps, measured only when this run is stitched into a longer one.
+    steps: OnceLock<Arc<RunSteps>>,
+}
+
+/// The f32 operations one shaped run performs, in order, so a stitched run can replay them
+/// instead of re-associating prefix sums (f32 addition is not associative).
+struct RunSteps {
+    /// Kern between char `i` and `i + 1`, for every adjacent pair inside the run.
+    kerns: Vec<f32>,
+    /// Advance of each char.
+    advances: Vec<f32>,
 }
 
 struct ShapedEntry {
     key: RunKey,
     text: Box<str>,
     run: Arc<ShapedRun>,
+}
+
+/// Two-way set-associative shaped cache with one LRU bit per set.
+///
+/// A direct-mapped table re-shaped both strings whenever two hot ones collided in its slot; two
+/// ways keep both, and the bit names the way used last so the other one is the victim.
+#[derive(Default)]
+struct ShapedCache {
+    /// Entries keyed by `set * SHAPED_WAYS + way`.
+    entries: FastMap<u64, ShapedEntry>,
+    /// Bit `set` is set when way 1 of that set was used more recently than way 0.
+    mru: u128,
+}
+
+impl ShapedCache {
+    fn hash(&self, key: &RunKey, text: &str) -> u64 {
+        self.entries.hasher().hash_one((key, text))
+    }
+
+    fn set(&self, hash: u64) -> u64 {
+        (hash ^ (hash >> 32)) % SHAPED_SETS
+    }
+
+    fn way_is_mru(&self, set: u64) -> bool {
+        self.mru & (1u128 << set) != 0
+    }
+
+    fn mark_mru(&mut self, set: u64, way: u64) {
+        if way == 1 {
+            self.mru |= 1u128 << set;
+        } else {
+            self.mru &= !(1u128 << set);
+        }
+    }
+
+    fn get(&mut self, hash: u64, key: &RunKey, text: &str) -> Option<Arc<ShapedRun>> {
+        let set = self.set(hash);
+        let base = set * SHAPED_WAYS;
+        let first = if self.way_is_mru(set) { 1 } else { 0 };
+        for way in [first, 1 - first] {
+            let slot = base + way;
+            let hit = self
+                .entries
+                .get(&slot)
+                .filter(|entry| entry.key == *key && entry.text.as_ref() == text)
+                .map(|entry| Arc::clone(&entry.run));
+            if let Some(run) = hit {
+                self.mark_mru(set, way);
+                return Some(run);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, entry: ShapedEntry) {
+        let set = self.set(hash);
+        let base = set * SHAPED_WAYS;
+        let lru = if self.way_is_mru(set) { 0 } else { 1 };
+        let empty = (0..SHAPED_WAYS).find(|way| !self.entries.contains_key(&(base + *way)));
+        let way = empty.unwrap_or(lru);
+        self.entries.insert(base + way, entry);
+        self.mark_mru(set, way);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.mru = 0;
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 struct FontCache {
@@ -248,8 +338,8 @@ struct FontCache {
     /// the same glyph in `fontdue` and re-rasterizes nothing. Entries are fixed-size and capped by
     /// `CACHE_LIMIT`, so this table is already byte-bounded.
     advances: FastMap<GlyphKey, AdvanceEntry>,
-    /// Bounded direct-mapped table scoped to this loaded font generation.
-    shaped: FastMap<u64, ShapedEntry>,
+    /// Bounded two-way set-associative table scoped to this loaded font generation.
+    shaped: ShapedCache,
     /// Monotonic use counter shared by both tables; wrapping only costs eviction order.
     uses: u64,
 }
@@ -266,18 +356,43 @@ fn evict_for_glyph(
         return false;
     }
     while glyphs.len() >= CACHE_LIMIT || glyph_bytes.saturating_add(incoming) > GLYPH_BYTE_CAP {
-        let Some(key) = glyphs
-            .iter()
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(key, _)| key.clone())
-        else {
+        let evicted = evict_cold_batch(glyphs, |entry| entry.used);
+        if evicted.is_empty() {
             break;
-        };
-        if let Some(entry) = glyphs.remove(&key) {
+        }
+        for (_, entry) in evicted {
             *glyph_bytes = glyph_bytes.saturating_sub(entry.mask.coverage.len());
         }
     }
     true
+}
+
+/// Removes the coldest eighth of a table (at least one entry) in a single scan.
+///
+/// A full table used to scan every entry for each insert; evicting a batch amortizes that scan
+/// over the next inserts while keeping the same coldest-first order. Returns the removed entries
+/// so callers can update byte accounting.
+fn evict_cold_batch<K, V>(map: &mut FastMap<K, V>, used: impl Fn(&V) -> u64) -> Vec<(K, V)>
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let batch = (map.len() / 8).max(1);
+    let mut coldest: Vec<(u64, K)> = map
+        .iter()
+        .map(|(key, value)| (used(value), key.clone()))
+        .collect();
+    coldest.select_nth_unstable_by_key(batch - 1, |entry| entry.0);
+    coldest.truncate(batch);
+    let mut evicted = Vec::with_capacity(coldest.len());
+    for (_, key) in coldest {
+        if let Some(value) = map.remove(&key) {
+            evicted.push((key, value));
+        }
+    }
+    evicted
 }
 
 impl FontCache {
@@ -290,7 +405,7 @@ impl FontCache {
             fallbacks: FastMap::default(),
             glyphs: FastMap::default(),
             advances: FastMap::default(),
-            shaped: FastMap::default(),
+            shaped: ShapedCache::default(),
             uses: 0,
             glyph_bytes: 0,
         }
@@ -366,13 +481,7 @@ fn evict_for_advance(advances: &mut FastMap<GlyphKey, AdvanceEntry>) {
     if advances.len() < CACHE_LIMIT {
         return;
     }
-    if let Some(key) = advances
-        .iter()
-        .min_by_key(|(_, entry)| entry.used)
-        .map(|(key, _)| key.clone())
-    {
-        advances.remove(&key);
-    }
+    let _ = evict_cold_batch(advances, |entry| entry.used);
 }
 
 static FONT: Mutex<Option<Option<FontCache>>> = Mutex::new(None);
@@ -714,31 +823,88 @@ impl Run<'_> {
         width
     }
 
+    /// Origins of `text`, cached when it fits, stitched from cached chunks when it does not.
+    ///
+    /// `None` only for a long run with no safe split point, where the caller streams the walk.
     fn shape(&mut self, text: &str) -> Option<Arc<ShapedRun>> {
-        if text.len() > SHAPED_TEXT_CAP {
-            return None;
+        if text.len() <= SHAPED_TEXT_CAP {
+            return Some(self.shape_chunk(text));
         }
+        self.shape_long(text)
+    }
+
+    /// One cached shaped run for `text`, which must fit [`SHAPED_TEXT_CAP`].
+    fn shape_chunk(&mut self, text: &str) -> Arc<ShapedRun> {
         let key = &self.style.key;
-        let hash = self.cache.shaped.hasher().hash_one((key, text));
-        let slot = (hash ^ (hash >> 32)) % SHAPED_SLOTS;
-        if let Some(entry) = self.cache.shaped.get(&slot) {
-            if entry.key == *key && entry.text.as_ref() == text {
-                return Some(Arc::clone(&entry.run));
-            }
+        let hash = self.cache.shaped.hash(key, text);
+        if let Some(run) = self.cache.shaped.get(hash, key, text) {
+            return run;
         }
         let run = Arc::new(ShapedRun {
             origins: Arc::new(shape_origins(text, self)),
             mask: OnceLock::new(),
+            steps: OnceLock::new(),
         });
         self.cache.shaped.insert(
-            slot,
+            hash,
             ShapedEntry {
                 key: self.style.key.clone(),
                 text: text.into(),
                 run: Arc::clone(&run),
             },
         );
-        Some(run)
+        run
+    }
+
+    /// Stitches a long run from cached chunks split at safe boundaries.
+    ///
+    /// Each chunk's cached steps are replayed in order, so the assembled origins are the exact
+    /// f32 values one sequential walk produces. `None` when no safe boundary exists in the prefix.
+    fn shape_long(&mut self, text: &str) -> Option<Arc<ShapedRun>> {
+        let mut origins = Vec::with_capacity(text.chars().count() + 1);
+        let mut pen = 0.0f32;
+        let mut prev: Option<char> = None;
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (chunk, tail) = if rest.len() <= SHAPED_TEXT_CAP {
+                (rest, "")
+            } else {
+                let split =
+                    chunk_split(rest, SHAPED_TEXT_CAP, |left, right| self.kern(left, right))?;
+                (&rest[..split], &rest[split..])
+            };
+            let shaped = self.shape_chunk(chunk);
+            let steps =
+                Arc::clone(shaped.steps.get_or_init(|| Arc::new(self.measure_steps(chunk))));
+            let boundary = match (prev, chunk.chars().next()) {
+                (Some(left), Some(first)) => self.kern(left, first),
+                _ => 0.0,
+            };
+            replay_chunk(&mut origins, &mut pen, boundary, &steps);
+            prev = chunk.chars().last();
+            rest = tail;
+        }
+        origins.push(pen);
+        Some(Arc::new(ShapedRun {
+            origins: Arc::new(origins),
+            mask: OnceLock::new(),
+            steps: OnceLock::new(),
+        }))
+    }
+
+    /// Measures the pen steps of `text` in the same order [`walk_origins`] applies them.
+    fn measure_steps(&mut self, text: &str) -> RunSteps {
+        let mut kerns = Vec::new();
+        let mut advances = Vec::new();
+        let mut prev = None;
+        for character in text.chars() {
+            if let Some(left) = prev {
+                kerns.push(self.kern(left, character));
+            }
+            advances.push(self.advance(character));
+            prev = Some(character);
+        }
+        RunSteps { kerns, advances }
     }
 
     fn mask(&mut self, text: &str, coverage: &mut Vec<u8>) -> (i32, i32, u32, u32) {
@@ -880,6 +1046,44 @@ fn shape_origins(text: &str, run: &mut Run<'_>) -> Vec<f32> {
     let mut origins = Vec::with_capacity(text.chars().count() + 1);
     walk_origins(text, run, |_, pen| origins.push(pen));
     origins
+}
+
+/// Largest char boundary at or before `limit` where `text` may be split.
+///
+/// Both neighbours must be ASCII: grapheme cluster extensions are non-ASCII, and CR LF is the
+/// only ASCII pair inside one cluster. The pair must also kern by zero, so a chunk boundary never
+/// separates a kerned pair. `None` when the prefix has no such boundary.
+fn chunk_split(text: &str, limit: usize, kern: impl Fn(char, char) -> f32) -> Option<usize> {
+    let mut split = None;
+    let mut prev: Option<char> = None;
+    for (index, character) in text.char_indices() {
+        if index > limit {
+            break;
+        }
+        if let Some(left) = prev
+            && left.is_ascii()
+            && character.is_ascii()
+            && !(left == '\r' && character == '\n')
+            && kern(left, character) == 0.0
+        {
+            split = Some(index);
+        }
+        prev = Some(character);
+    }
+    split
+}
+
+/// Appends one chunk's origins, continuing `pen` with the same f32 operations as [`walk_origins`].
+fn replay_chunk(origins: &mut Vec<f32>, pen: &mut f32, boundary_kern: f32, steps: &RunSteps) {
+    for (index, &advance) in steps.advances.iter().enumerate() {
+        *pen += if index == 0 {
+            boundary_kern
+        } else {
+            steps.kerns[index - 1]
+        };
+        origins.push(*pen);
+        *pen += advance;
+    }
 }
 
 /// Advance width of `text` at `size` px, in fractional px. `None` when no font is installed.
@@ -1175,7 +1379,16 @@ mod tests {
             assert!(run.shape(&format!("label {i}")).is_some());
         }
         assert!(run.cache.shaped.len() <= SHAPED_SLOTS as usize);
-        assert!(run.shape(&"W".repeat(SHAPED_TEXT_CAP + 1)).is_none());
+        let long = "W".repeat(SHAPED_TEXT_CAP + 1);
+        let mut reference = Vec::new();
+        walk_origins(&long, &mut run, |_, pen| reference.push(pen));
+        match run.shape(&long) {
+            Some(shaped) => assert_eq!(shaped.origins.as_slice(), reference.as_slice()),
+            // No zero-kern ASCII boundary in this face: the long run keeps streaming.
+            None => assert!(
+                chunk_split(&long, SHAPED_TEXT_CAP, |left, right| run.kern(left, right)).is_none()
+            ),
+        }
         let text = "W".repeat(100);
         let shaped = run.shape(&text).expect("small text");
         let mut coverage = Vec::new();
@@ -1570,13 +1783,20 @@ mod tests {
             glyphs.insert(glyph_key('a', index as u32), entry);
         }
         assert!(evict_for_glyph(&mut glyphs, &mut bytes, 1));
-        assert_eq!(glyphs.len(), CACHE_LIMIT - 1, "entry cap restored");
+        assert_eq!(
+            glyphs.len(),
+            CACHE_LIMIT - CACHE_LIMIT / 8,
+            "one batch below the entry cap"
+        );
         assert!(
             !glyphs.contains_key(&glyph_key('a', 0)),
             "lowest tick evicted"
         );
-        assert!(glyphs.contains_key(&glyph_key('a', 1)));
-        assert_eq!(bytes, CACHE_LIMIT - 1);
+        assert!(
+            glyphs.contains_key(&glyph_key('a', CACHE_LIMIT as u32 - 1)),
+            "hottest tick survives the batch"
+        );
+        assert_eq!(bytes, glyphs.len(), "byte count follows the survivors");
     }
 
     #[test]
@@ -1604,15 +1824,15 @@ mod tests {
                 },
             );
         }
-        // At the cap, another measured character must evict the coldest entry, not grow the table.
+        // At the cap, another measured character must evict the coldest entries, not grow the table.
         evict_for_advance(&mut advances);
-        assert_eq!(advances.len(), CACHE_LIMIT - 1);
+        assert_eq!(advances.len(), CACHE_LIMIT - CACHE_LIMIT / 8);
         assert!(
             !advances.contains_key(&glyph_key('a', 0)),
             "coldest measurement evicted"
         );
         assert!(
-            advances.contains_key(&glyph_key('a', 1)),
+            advances.contains_key(&glyph_key('a', CACHE_LIMIT as u32 - 1)),
             "recent measurements survive"
         );
         advances.insert(
@@ -1626,6 +1846,111 @@ mod tests {
             advances.len() <= CACHE_LIMIT,
             "measurement table is bounded"
         );
+    }
+
+    fn fake_run(origins: Vec<f32>) -> Arc<ShapedRun> {
+        Arc::new(ShapedRun {
+            origins: Arc::new(origins),
+            mask: OnceLock::new(),
+            steps: OnceLock::new(),
+        })
+    }
+
+    fn run_key(size: u32) -> RunKey {
+        RunKey {
+            size,
+            scale: 1.0f32.to_bits(),
+            language: None,
+        }
+    }
+
+    fn shaped_entry(key: &RunKey, text: &str) -> ShapedEntry {
+        ShapedEntry {
+            key: key.clone(),
+            text: text.into(),
+            run: fake_run(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn shaped_cache_keeps_colliding_runs_two_ways_deep() {
+        let mut cache = ShapedCache::default();
+        let key = run_key(12);
+        let hash = 0x1234_5678;
+        cache.insert(hash, shaped_entry(&key, "one"));
+        cache.insert(hash, shaped_entry(&key, "two"));
+        assert!(cache.get(hash, &key, "one").is_some(), "first way survives");
+        assert!(cache.get(hash, &key, "two").is_some(), "second way survives");
+        assert_eq!(cache.len(), 2);
+        // "one" was just used; a third colliding run must evict "two".
+        let _ = cache.get(hash, &key, "one");
+        cache.insert(hash, shaped_entry(&key, "three"));
+        assert!(cache.get(hash, &key, "one").is_some());
+        assert!(cache.get(hash, &key, "three").is_some());
+        assert!(cache.get(hash, &key, "two").is_none(), "LRU way evicted");
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.get(hash, &run_key(13), "one").is_none(),
+            "style is part of the key"
+        );
+    }
+
+    #[test]
+    fn long_text_split_stops_at_safe_ascii_boundaries() {
+        let text = "ab cd ef";
+        assert_eq!(chunk_split(text, 5, |_, _| 0.0), Some(5));
+        // A kerned pair at 4 falls back to the last zero-kern boundary.
+        assert_eq!(
+            chunk_split(text, 4, |left, right| if left == 'c' && right == 'd' {
+                1.0
+            } else {
+                0.0
+            }),
+            Some(3)
+        );
+        // No zero-kern boundary at all: the run stays uncached.
+        assert_eq!(chunk_split(text, 5, |_, _| 1.0), None);
+        // A boundary inside one grapheme cluster is never chosen: CR LF and non-ASCII.
+        assert_eq!(chunk_split("a\r\nb", 2, |_, _| 0.0), Some(1));
+        assert_eq!(chunk_split("aé b", 3, |_, _| 0.0), None);
+    }
+
+    #[test]
+    fn chunk_replay_matches_one_walk_bit_for_bit() {
+        let advances = [0.1f32, 0.2, 0.3, 0.4];
+        let kerns = [0.05f32, 0.0, 0.07];
+        let mut walk = Vec::new();
+        let mut pen = 0.0f32;
+        for (index, &advance) in advances.iter().enumerate() {
+            if index > 0 {
+                pen += kerns[index - 1];
+            }
+            walk.push(pen);
+            pen += advance;
+        }
+        walk.push(pen);
+        let mut stitched = Vec::new();
+        let mut pen = 0.0f32;
+        replay_chunk(
+            &mut stitched,
+            &mut pen,
+            0.0,
+            &RunSteps {
+                kerns: kerns[..1].to_vec(),
+                advances: advances[..2].to_vec(),
+            },
+        );
+        replay_chunk(
+            &mut stitched,
+            &mut pen,
+            kerns[1],
+            &RunSteps {
+                kerns: kerns[2..].to_vec(),
+                advances: advances[2..].to_vec(),
+            },
+        );
+        stitched.push(pen);
+        assert_eq!(stitched, walk, "stitching preserves the f32 addition order");
     }
 }
 

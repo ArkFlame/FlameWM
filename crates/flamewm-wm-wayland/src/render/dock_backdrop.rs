@@ -491,11 +491,8 @@ fn cheap_stamp(
     for item in below {
         match item {
             SceneItem::Layer { surface, origin } => {
-                let Some(wl) = surface.wl_surface() else {
-                    continue;
-                };
                 probe_tree(
-                    wl,
+                    surface.wl_surface(),
                     physical_point(origin.x, origin.y, scale).to_f64(),
                     CheapOwner::Layer,
                     scale,
@@ -510,7 +507,12 @@ fn cheap_stamp(
                 let Some(wl) = entry.surface.wl_surface() else {
                     continue;
                 };
-                let geometry = entry.surface.geometry();
+                // A stretched fullscreen surface scales its tree by more than `scale`, which the
+                // probe rect does not model.
+                if entry.placed_stretch().is_some() {
+                    return false;
+                }
+                let geometry = entry.placed_geometry();
                 probe_tree(
                     wl,
                     physical_point(geometry.loc.x, geometry.loc.y, scale).to_f64(),

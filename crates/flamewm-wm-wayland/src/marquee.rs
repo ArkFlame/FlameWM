@@ -75,6 +75,7 @@ pub(crate) enum MarqueeDamage {
 
 impl MarqueeDamage {
     /// Bounding union of the exact pieces, or `None` when there is nothing to paint.
+    #[must_use]
     pub(crate) fn union(&self) -> Option<Piece> {
         match self {
             Self::Edges(pieces) => union(pieces),
@@ -84,6 +85,7 @@ impl MarqueeDamage {
 }
 
 /// Positive-area intersection of `piece` with `output`; `None` when they do not overlap.
+#[must_use]
 pub(crate) fn clip_piece(piece: Piece, output: OutputRect) -> Option<Piece> {
     let x0 = piece.0.max(output.0);
     let y0 = piece.1.max(output.1);
@@ -93,6 +95,7 @@ pub(crate) fn clip_piece(piece: Piece, output: OutputRect) -> Option<Piece> {
 }
 
 /// Bounding union of `pieces`, ignoring empty ones. `None` when nothing has area.
+#[must_use]
 pub(crate) fn union(pieces: &[Piece]) -> Option<Piece> {
     let mut rects = pieces.iter().copied().filter(|p| p.2 > 0 && p.3 > 0);
     let first = rects.next()?;
@@ -144,7 +147,12 @@ impl MarqueeLayer {
     /// Shows the ring and reports the exact stroke damage of the change, clipped to `output`.
     /// `Whole` is the safe fallback when the old outline is unknown: the first frame, a desktop
     /// origin change, or a different output. A no-op repeat reports nothing.
-    pub fn show_in(&mut self, rect: Rect, desktop: (i32, i32), output: OutputRect) -> MarqueeDamage {
+    pub(crate) fn show_in(
+        &mut self,
+        rect: Rect,
+        desktop: (i32, i32),
+        output: OutputRect,
+    ) -> MarqueeDamage {
         if self.shown == Some(rect) {
             return MarqueeDamage::None;
         }
@@ -158,7 +166,7 @@ impl MarqueeLayer {
 
     /// Hides the ring and reports the removed outline, clipped to `output`. Gesture end keeps the
     /// exact old edges; an unknown old outline keeps the current whole-ring repaint.
-    pub fn hide_in(&mut self, desktop: (i32, i32), output: OutputRect) -> MarqueeDamage {
+    pub(crate) fn hide_in(&mut self, desktop: (i32, i32), output: OutputRect) -> MarqueeDamage {
         if self.shown.is_none() {
             return MarqueeDamage::None;
         }

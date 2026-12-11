@@ -315,8 +315,8 @@ impl Service {
             // Show, move, resize and hide all run through the shared stroke damage. A known old
             // outline scopes the paint to the union of the changed outline edges; an unknown one
             // (first frame, output or desktop-origin change) keeps the whole-ring cursor repaint.
-            // The band lives in the cursor slice, so no scene rebuild and no `mirror_dirty` is owed:
-            // it is not part of the shell snapshot.
+            // The band lives in the cursor slice, so no `mirror_dirty` is owed: it is not part of
+            // the shell snapshot.
             match marquee_repaint(&damage) {
                 MarqueeRepaint::None => {}
                 MarqueeRepaint::Cursor => state.request_cursor_paint(),

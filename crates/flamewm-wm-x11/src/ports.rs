@@ -52,7 +52,8 @@ fn is_destroyed_window_kind(kind: ErrorKind) -> bool {
 
 /// Classifies a failed X request: a destroyed-window race is skipped, everything else
 /// (notably `ConnectionError`, a dead X connection) is fatal.
-fn classify_reply_error(error: ReplyError) -> WindowSnapshotError {
+fn classify_reply_error(error: impl Into<ReplyError>) -> WindowSnapshotError {
+    let error: ReplyError = error.into();
     let raced = matches!(
         &error,
         ReplyError::X11Error(x11) if is_destroyed_window_kind(x11.error_kind)
@@ -171,7 +172,10 @@ impl X11Desktop {
 
     /// Stage 2 of a snapshot: awaits the tree reply (a round trip only the first time it is
     /// read in a batch) and sends the geometry request for the frame or the client itself.
-    fn locate_window<'a>(&'a self, queried: QueriedWindow<'a>) -> FlameResult<LocatedWindow<'a>> {
+    fn locate_window<'a>(
+        &'a self,
+        queried: QueriedWindow<'a>,
+    ) -> Result<LocatedWindow<'a>, WindowSnapshotError> {
         let parent = queried.tree.reply().map_err(classify_reply_error)?.parent;
         let geometry_window = if parent == self.root {
             queried.window

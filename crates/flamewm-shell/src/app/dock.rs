@@ -86,7 +86,7 @@ pub(crate) struct DockStage {
     pub(crate) catalog_revision: Option<u64>,
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
-    layout: Option<DockLayoutCache>,
+    layout_cache: Option<DockLayoutCache>,
 }
 
 /// Inputs that can change the dock layout or frame. Deliberately excludes the menu open state:
@@ -98,7 +98,7 @@ struct DockLayoutKey {
     /// Shared catalog revision the pinned-app fallback was built from.
     catalog: Option<u64>,
     /// Output rect and UI scale percent the dock is placed on.
-    output: (i32, i32, u32, u32, u16),
+    output: (i32, i32, i32, i32, u16),
     /// Auto-hide animation state: eased offset bits and whether it is fully hidden.
     autohide: (u32, bool),
     /// Hovered slot, whose scale is projected from the cached frame.

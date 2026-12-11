@@ -1526,8 +1526,8 @@ fn note_constraint_region(surface: &WlSurface, pointer: &PointerHandle<State>) {
         regions.retain(|(seen, _)| {
             with_pointer_constraint(seen, pointer, |constraint| constraint.is_some())
         });
-        match regions.iter_mut().find(|(seen, _)| *seen == *surface) {
-            Some((_, fingerprint)) => *fingerprint = region,
+        match regions.iter().position(|(seen, _)| *seen == *surface) {
+            Some(index) => regions[index].1 = region,
             None => regions.push((surface.clone(), region)),
         }
     });
@@ -1539,9 +1539,8 @@ impl State {
     /// `apply_pointer_capture` keeps the focus-owned capture rules: it captures only a
     /// keyboard-owned window and never revives a released owner.
     fn recheck_constraint_region(&mut self, surface: &WlSurface) {
-        let tracked = CONSTRAINT_REGIONS.with(|regions| {
-            regions.borrow().iter().any(|(seen, _)| seen == surface)
-        });
+        let tracked = CONSTRAINT_REGIONS
+            .with(|regions| regions.borrow().iter().any(|(seen, _)| seen == surface));
         if !tracked {
             return;
         }
