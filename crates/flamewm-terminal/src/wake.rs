@@ -16,7 +16,9 @@ pub const OUTPUT_BUDGET: usize = 256 * 1024;
 
 /// Wall time one dispatch may spend parsing. Parsing is far slower than a memcpy, so a byte budget alone can hold the
 /// loop for many milliseconds on dense escape-heavy output; this bound returns to the event loop (input, resize,
-/// expose, repaint) well inside one frame. At least one event is always applied, so progress is guaranteed.
+/// expose, repaint) well inside one frame. At least one event is always applied, so progress is guaranteed. The check
+/// runs between events, and the reader caps each `Output` event at `session::BATCH_BYTES` (8 KiB), so the overrun past
+/// this bound is at most one such event; events are never split or re-queued here, so no byte is reordered or lost.
 pub const DISPATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
 
 /// The tab an event belongs to; `None` for ticks.

@@ -82,6 +82,13 @@ impl X11App {
         if regions.is_empty() {
             return Ok(0);
         }
+        // Defence in depth: the planner already refuses these, but a scaled region must never run on
+        // the GPU whole-frame path or the tile plan, whose bounds are not device-exact.
+        if !super::damage_plan::region_scale_allowed(scale)
+            || (scale != 1.0 && super::damage_plan::scaled_paint_path_active())
+        {
+            return Err("region paint refused at this scale".to_string());
+        }
         // Validate before touching the backbuffer: bailing out after the clear below would leave
         // the region blank, so an unsupported command must fall back with the pixels intact.
         {
@@ -92,7 +99,7 @@ impl X11App {
                 .ok_or("region paint has no cached scene")?;
             if cached.commands.iter().any(|command| {
                 !super::damage_plan::no_pixel_command(command)
-                    && command_bounds(command, viewport).is_none()
+                    && super::damage_plan::command_bounds_at(command, viewport, scale).is_none()
             }) {
                 return Err("unsupported command in region paint".to_string());
             }
@@ -224,7 +231,8 @@ impl X11App {
             // stack and ordering match the Full path.
             let always = super::damage_plan::no_pixel_command(command);
             if !always {
-                let Some(bounds) = command_bounds(command, viewport) else {
+                let bounds = super::damage_plan::command_bounds_at(command, viewport, scale);
+                let Some(bounds) = bounds else {
                     return Err("unsupported command in region paint".to_string());
                 };
                 if !bounds.intersects(region) {

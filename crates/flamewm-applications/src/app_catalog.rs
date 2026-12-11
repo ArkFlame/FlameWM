@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
@@ -57,6 +58,27 @@ impl ApplicationCatalog {
 
     pub fn from_dirs(dirs: &[PathBuf]) -> FlameResult<Self> {
         Self::from_dirs_with_visibility(dirs, false)
+    }
+
+    /// Same catalog as [`Self::from_dirs`], but repeated calls over unchanged dirs return the
+    /// cached `Arc` after a stat-only check. The zero revalidation window keeps freshness
+    /// identical to `from_dirs`: every call sees the same changes an uncached scan would see.
+    /// Keeps up to eight root sets; a ninth clears the map.
+    pub fn from_dirs_shared(dirs: &[PathBuf]) -> FlameResult<Arc<Self>> {
+        const MAX_ROOT_SETS: usize = 8;
+        static CACHE: OnceLock<Mutex<BTreeMap<Vec<PathBuf>, CatalogRefresh>>> = OnceLock::new();
+        let mut cache = CACHE
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.contains_key(dirs) {
+            if cache.len() >= MAX_ROOT_SETS {
+                cache.clear();
+            }
+            cache.insert(dirs.to_vec(), CatalogRefresh::default());
+        }
+        let refresh = cache.get_mut(dirs).expect("root set inserted above");
+        refresh.view(dirs, false, Duration::ZERO, false)
     }
 
     pub(super) fn from_dirs_with_visibility(dirs: &[PathBuf], handlers: bool) -> FlameResult<Self> {
@@ -329,6 +351,19 @@ fn catalog_entries(cache: &ParsedEntries, handlers: bool) -> Vec<DesktopEntry> {
 
 const FILE_REVALIDATE_WINDOW: Duration = Duration::from_secs(1);
 
+/// Environment that filters the built views: `XDG_CURRENT_DESKTOP`, `DESKTOP_SESSION` (for
+/// `OnlyShowIn`/`NotShowIn`) and `PATH` (for `TryExec`). Locale is not an input: `Name` is kept
+/// unlocalized in the catalog, so a locale change never alters a view.
+type CatalogEnv = [Option<OsString>; 3];
+
+fn catalog_env() -> CatalogEnv {
+    [
+        std::env::var_os("XDG_CURRENT_DESKTOP"),
+        std::env::var_os("DESKTOP_SESSION"),
+        std::env::var_os("PATH"),
+    ]
+}
+
 #[derive(Debug, Default)]
 struct CatalogRefresh {
     inputs: Option<CatalogInputs>,
@@ -336,6 +371,8 @@ struct CatalogRefresh {
     validated: Option<Instant>,
     views: [Option<Arc<ApplicationCatalog>>; 2],
     dirty_views: [bool; 2],
+    /// Environment the current views were filtered with; a change rebuilds the views only.
+    env: Option<CatalogEnv>,
 }
 
 impl CatalogRefresh {
@@ -368,6 +405,11 @@ impl CatalogRefresh {
             self.validated = Some(checked);
         } else if !stamps_fresh {
             self.validated = Some(checked);
+        }
+        let env = catalog_env();
+        if self.env.as_ref() != Some(&env) {
+            self.dirty_views.fill(true);
+            self.env = Some(env);
         }
         let slot = usize::from(handlers);
         let view = &mut self.views[slot];

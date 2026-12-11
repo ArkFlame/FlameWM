@@ -29,6 +29,16 @@ pub(crate) fn spawn(
     selection: &'static str,
     payloads: Vec<(&'static str, Arc<[u8]>)>,
 ) -> Result<(), String> {
+    spawn_owned(display, selection, payloads).map(|_| ())
+}
+
+/// Like [`spawn`], but returns the owner window id so the caller can recognise its own
+/// `XFixes` notification for the selection it just took.
+pub(crate) fn spawn_owned(
+    display: Option<String>,
+    selection: &'static str,
+    payloads: Vec<(&'static str, Arc<[u8]>)>,
+) -> Result<u32, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("flamewm-clipboard-owner".into())
@@ -101,7 +111,7 @@ fn run(
     display: Option<&str>,
     selection_name: &'static str,
     payloads: Vec<(&'static str, Arc<[u8]>)>,
-    ready: &mpsc::Sender<Result<(), String>>,
+    ready: &mpsc::Sender<Result<u32, String>>,
 ) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(display).map_err(err)?;
     let mut names = vec![
@@ -143,7 +153,7 @@ fn run(
     if owner != window {
         return Err("another client kept CLIPBOARD".into());
     }
-    ready.send(Ok(())).map_err(err)?;
+    ready.send(Ok(window)).map_err(err)?;
 
     let served = Served {
         targets: atoms[1],

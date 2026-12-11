@@ -63,6 +63,15 @@ impl NetworkManagerSlot {
         }
     }
 
+    /// Revision of the published snapshot. `Unavailable` never changes, so it stays `0`.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Connected(provider) => provider.revision(),
+            Self::Unavailable(_) => 0,
+        }
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> NetworkSnapshot {
         match self {

@@ -375,18 +375,23 @@ impl ShortcutGrabs {
         Ok(())
     }
 
-    /// Ungrabs the active set, grabs the staged set, and then makes it active.
-    /// A grab already held by another client is logged once and that binding is
-    /// skipped, even when it is not optional. Other failures on a required grab
-    /// release the partial grabs, re-grab the previous set, and return the error.
+    /// Makes the staged set active, touching only the grabs that differ. A grab the active set
+    /// already holds is left alone; new grabs are requested and grabs the staged set no longer
+    /// wants are released after the new set is in place, so no kept key is ever ungrabbed. A
+    /// commit that changes nothing issues no X request and keeps the generation. A grab already
+    /// held by another client is logged once and that binding is skipped, even when it is not
+    /// optional. Other failures on a required grab undo this commit's new grabs, restore any
+    /// active grab they displaced, and return the error with the previous set still active.
     pub fn commit(&mut self, backend: &mut dyn GrabBackend) -> FlameResult<()> {
         let next = self.staged.take().ok_or_else(|| {
             FlameError::new(ErrorCode::InvalidArgument, "no shortcut set is staged")
         })?;
-        for entry in self.active.iter().filter(|entry| entry.server_grab) {
-            backend.ungrab(entry.grab);
-        }
+        // After a degraded commit some active grabs are not held, so none is trusted as held.
+        let trust_active = !self.degraded;
         let mut granted: Vec<Entry> = Vec::new();
+        // Every grab this commit requested, including those a later binding drops; undo and
+        // the final release both work from this list.
+        let mut added: Vec<Grab> = Vec::new();
         for binding in next {
             let start = granted.len();
             for entry in binding {
@@ -394,24 +399,31 @@ impl ShortcutGrabs {
                     granted.push(entry);
                     continue;
                 }
+                let held = trust_active
+                    && self
+                        .active
+                        .iter()
+                        .any(|old| old.server_grab && old.grab == entry.grab);
+                if held {
+                    granted.push(entry);
+                    continue;
+                }
                 match backend.grab(entry.grab) {
-                    Ok(()) => granted.push(entry),
+                    Ok(()) => {
+                        added.push(entry.grab);
+                        granted.push(entry);
+                    }
                     Err(error) if entry.optional || error.code == ErrorCode::Conflict => {
                         eprintln!(
                             "flamewm: shortcut for {} was not grabbed: {}",
                             entry.action, error.message
                         );
                         // Drop this chord's variants, not other chords for the same action.
-                        for dropped in granted.drain(start..).filter(|g| g.server_grab) {
-                            backend.ungrab(dropped.grab);
-                        }
+                        granted.truncate(start);
                         break;
                     }
                     Err(error) => {
-                        for granted_entry in granted.iter().filter(|g| g.server_grab) {
-                            backend.ungrab(granted_entry.grab);
-                        }
-                        let restored = self.regrab_active(backend);
+                        let restored = self.revert_commit(backend, &added);
                         return Err(match restored {
                             Ok(()) => error,
                             Err(restore_error) => {
@@ -426,8 +438,29 @@ impl ShortcutGrabs {
                 }
             }
         }
+        // Release what the new set no longer wants: previously active grabs and grabs this
+        // commit requested then dropped. A key the new set keeps is never released here.
+        let wanted: Vec<(u8, u16)> = granted
+            .iter()
+            .filter(|entry| entry.server_grab)
+            .map(|entry| (entry.grab.keycode, entry.grab.modifiers))
+            .collect();
+        let unwanted = |grab: &Grab| !wanted.contains(&(grab.keycode, grab.modifiers));
+        for old in self.active.iter().filter(|entry| entry.server_grab) {
+            if unwanted(&old.grab) {
+                backend.ungrab(old.grab);
+            }
+        }
+        for grab in &added {
+            if unwanted(grab) {
+                backend.ungrab(*grab);
+            }
+        }
+        let changed = granted != self.active;
         self.active = granted;
-        self.generation = self.generation.wrapping_add(1);
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.degraded = false;
         Ok(())
     }
@@ -468,6 +501,27 @@ impl ShortcutGrabs {
         }
         failure.map_or(Ok(()), Err)
     }
+
+    /// Undoes a failed commit: releases every grab it requested, then re-requests the active
+    /// grabs those releases could have dropped. The server keeps one grab per key and modifier
+    /// pair, so a new grab with a different sync flag displaces the active one. A degraded
+    /// state re-requests every active grab, since none is known to be held.
+    fn revert_commit(&self, backend: &mut dyn GrabBackend, added: &[Grab]) -> FlameResult<()> {
+        for grab in added {
+            backend.ungrab(*grab);
+        }
+        let mut failure: Option<FlameError> = None;
+        for old in self.active.iter().filter(|entry| entry.server_grab) {
+            let displaced = self.degraded
+                || added.iter().any(|grab| {
+                    grab.keycode == old.grab.keycode && grab.modifiers == old.grab.modifiers
+                });
+            if displaced && let Err(error) = backend.grab(old.grab) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 fn build_staged(
@@ -475,7 +529,9 @@ fn build_staged(
     lookup: &dyn KeycodeLookup,
 ) -> FlameResult<Vec<Vec<Entry>>> {
     let mut staged = Vec::new();
-    let mut owners: BTreeMap<Grab, (String, u32)> = BTreeMap::new();
+    // Keyed by keycode and modifiers, not the full `Grab`: the server keeps one grab per pair, so
+    // two actions on one chord must conflict even when only their sync flag differs.
+    let mut owners: BTreeMap<(u8, u16), (String, u32)> = BTreeMap::new();
     for (action, binding) in desired {
         let Some(value) = binding.0.as_deref() else {
             continue;
@@ -487,7 +543,7 @@ fn build_staged(
         // keep the earlier action and skip this one instead of dropping every shortcut.
         if let Some((other, _)) = entries
             .iter()
-            .find_map(|entry| owners.get(&entry.grab))
+            .find_map(|entry| owners.get(&(entry.grab.keycode, entry.grab.modifiers)))
             .filter(|(_, keysym)| *keysym != chord.keysym)
         {
             eprintln!(
@@ -496,7 +552,8 @@ fn build_staged(
             continue;
         }
         for entry in &entries {
-            if let Some((other, _)) = owners.insert(entry.grab, (action.clone(), chord.keysym)) {
+            let pair = (entry.grab.keycode, entry.grab.modifiers);
+            if let Some((other, _)) = owners.insert(pair, (action.clone(), chord.keysym)) {
                 return Err(FlameError::new(
                     ErrorCode::Conflict,
                     format!("shortcut for {action} conflicts with {other}"),
@@ -508,13 +565,9 @@ fn build_staged(
     // Match Wayland: Alt+F4 closes only when no configured binding owns the chord.
     let fallback = parse_binding("Alt+F4")?;
     if let Ok(entries) = resolve(ACTION_WINDOW_CLOSE, fallback, lookup)
-        && entries.iter().all(|entry| {
-            !owners.contains_key(&entry.grab)
-                && !owners.contains_key(&Grab {
-                    sync: true,
-                    ..entry.grab
-                })
-        })
+        && entries
+            .iter()
+            .all(|entry| !owners.contains_key(&(entry.grab.keycode, entry.grab.modifiers)))
     {
         staged.push(entries);
     }
@@ -630,6 +683,7 @@ mod tests {
         held: BTreeSet<Grab>,
         fail_on: Option<Grab>,
         grab_calls: usize,
+        ungrab_calls: usize,
     }
 
     impl GrabBackend for FakeBackend {
@@ -646,6 +700,7 @@ mod tests {
         }
 
         fn ungrab(&mut self, grab: Grab) {
+            self.ungrab_calls += 1;
             self.held.remove(&grab);
         }
     }
@@ -786,11 +841,18 @@ mod tests {
             &[(ACTION_WINDOW_CLOSE, "Super+Q")],
         );
 
+        let grabs_before = backend.grab_calls;
+        let ungrabs_before = backend.ungrab_calls;
         grabs
             .prepare(&desired(&[("WindowClose", "Ctrl+Super+Up")]), &lookup)
             .unwrap();
         grabs.commit(&mut backend).unwrap();
 
+        // Only the four Ctrl+Super+Up variants are requested and only the four Super+q
+        // variants are released; the unchanged Alt+F4 fallback is not touched.
+        assert_eq!(backend.grab_calls - grabs_before, 4);
+        assert_eq!(backend.ungrab_calls - ungrabs_before, 4);
+        assert!(backend.held.contains(&base_grab(70, MOD_ALT)));
         assert!(!backend.held.contains(&base_grab(24, MOD_SUPER)));
         assert!(
             backend
@@ -803,6 +865,36 @@ mod tests {
         );
         assert_eq!(grabs.action_for_key(24, MOD_SUPER), None);
         assert_eq!(grabs.action_for_key(70, MOD_ALT), Some(ACTION_WINDOW_CLOSE));
+    }
+
+    #[test]
+    fn commit_of_an_unchanged_set_issues_no_x_requests() {
+        let lookup = FakeLookup::standard();
+        let mut backend = FakeBackend::default();
+        let mut grabs = ShortcutGrabs::new();
+        let pairs = [(ACTION_WINDOW_CLOSE, "Super+Q"), ("WorkspaceLeft", "Ctrl+Super+Left")];
+        install(&mut grabs, &mut backend, &pairs);
+        let held_before = backend.held.clone();
+        let active_before = grabs.active().to_vec();
+        let generation_before = grabs.generation();
+        let grabs_before = backend.grab_calls;
+        let ungrabs_before = backend.ungrab_calls;
+
+        grabs.prepare(&desired(&pairs), &lookup).unwrap();
+        grabs.commit(&mut backend).unwrap();
+
+        // Same keys in the same staged set: the backend sees no grab and no ungrab, so the
+        // hotkeys are never released, and the active set and its generation are unchanged.
+        assert_eq!(backend.grab_calls, grabs_before);
+        assert_eq!(backend.ungrab_calls, ungrabs_before);
+        assert_eq!(backend.held, held_before);
+        assert_eq!(grabs.active(), active_before.as_slice());
+        assert_eq!(grabs.generation(), generation_before);
+        assert_eq!(grabs.action_for_key(24, MOD_SUPER), Some(ACTION_WINDOW_CLOSE));
+        assert_eq!(
+            grabs.action_for_key(113, MOD_CONTROL | MOD_SUPER),
+            Some("WorkspaceLeft")
+        );
     }
 
     #[test]
@@ -903,6 +995,22 @@ mod tests {
                 &lookup,
             )
             .expect_err("two actions on one chord must conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!grabs.has_staged());
+    }
+
+    #[test]
+    fn duplicate_chord_with_different_sync_flag_is_still_a_conflict() {
+        // KeyboardMove grabs with a sync flag, WindowClose does not; the server keeps one grab
+        // per key and modifier pair, so the two must not both be staged.
+        let lookup = FakeLookup::standard();
+        let mut grabs = ShortcutGrabs::new();
+        let error = grabs
+            .prepare(
+                &desired(&[(ACTION_KEYBOARD_MOVE, "Alt+F4"), ("WindowClose", "Alt+F4")]),
+                &lookup,
+            )
+            .expect_err("one chord bound to two actions must conflict");
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(!grabs.has_staged());
     }

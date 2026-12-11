@@ -312,6 +312,27 @@ pub(super) fn desktop_sections(
     sections
 }
 
+/// Borrowed key/value pairs of the `[Desktop Entry]` group only. Same line rules as
+/// [`desktop_sections`] (CR trimming, `#` comments, repeated headers merge, keys before the
+/// first header ignored), but other groups such as `Desktop Action` are skipped without allocating.
+pub(super) fn desktop_entry_group(text: &str) -> BTreeMap<&str, &str> {
+    let mut values = BTreeMap::new();
+    let mut in_entry = false;
+    for line in text.lines().map(|line| line.trim_end_matches('\r').trim()) {
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = &line[1..line.len() - 1] == "Desktop Entry";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim(), value.trim());
+        }
+    }
+    values
+}
+
 /// One `[Desktop Action <id>]` block from a desktop file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopActionDetails {
@@ -448,9 +469,10 @@ pub(super) fn read_parsed_desktop_entry(
     let text = fs::read_to_string(path).map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
     })?;
-    let mut values = desktop_sections(&text)
-        .remove("Desktop Entry")
-        .unwrap_or_default();
+    let mut values: BTreeMap<String, String> = desktop_entry_group(&text)
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     if values.get("Type").map_or("Application", String::as_str) != "Application"
         || is_true(values.get("Hidden"))
         || !values.contains_key("Exec")

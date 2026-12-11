@@ -18,10 +18,15 @@ const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Upper bound on how long the reader sleeps before rechecking `shutdown`. Stop actions arrive
-/// on the bus fd and wake the wait at once. `Drop` (a recording ended without a stop click) does
-/// not wait: the detached reader notices `shutdown` within this interval and exits on its own.
-const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest single bus wait. The reader has no polling interval: it blocks on the bus fd and wakes
+/// for a stop action or for the `Wake` that `Drop` sends. `libdbus` takes this as milliseconds in
+/// an `int`, so `i32::MAX` (about 24 days) is the largest value that is not a sentinel.
+const WAIT_FOREVER: Duration = Duration::from_millis(i32::MAX as u64);
+/// Unicast no-reply call that `Drop` sends to the reader's unique name. Its only job is to make
+/// the reader's bus fd readable so a blocked `listen_for_stop` returns at once.
+const WAKE_PATH: &str = "/org/flamewm/ScreenshotStop";
+const WAKE_INTERFACE: &str = "org.flamewm.ScreenshotStop";
+const WAKE_MEMBER: &str = "Wake";
 
 /// Builds an `org.freedesktop.Notifications.Notify` call. `actions` is a flat key/label list.
 fn notify_call(
@@ -71,17 +76,51 @@ fn close_call(id: u32) -> Result<Message, String> {
     )
 }
 
+/// Sent to the reader's unique name from a second connection. `no_reply` keeps the reader from
+/// owing an answer; the reader consumes it in its handler.
+fn wake_call(reader: &str) -> Result<Message, String> {
+    let mut wake = Message::new_method_call(reader, WAKE_PATH, WAKE_INTERFACE, WAKE_MEMBER)?;
+    wake.set_no_reply(true);
+    Ok(wake)
+}
+
+fn is_shutdown_wake(message: &Message) -> bool {
+    message.msg_type() == MessageType::MethodCall
+        && message
+            .interface()
+            .is_some_and(|iface| &*iface == WAKE_INTERFACE)
+        && message
+            .member()
+            .is_some_and(|member| &*member == WAKE_MEMBER)
+}
+
+/// Matches every freedesktop Notifications signal, so both `ActionInvoked` and `NotificationClosed`
+/// reach the reader. Each handler filters by member and by our notification id.
 fn watch_actions_call() -> Result<Message, String> {
     Ok(
-        Message::new_method_call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "AddMatch")?.append1(
-            "type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'",
-        ),
+        Message::new_method_call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "AddMatch")?
+            .append1("type='signal',interface='org.freedesktop.Notifications'"),
     )
 }
 
 /// `None` covers a missing daemon (no reply), an error reply, or a malformed reply.
 fn notification_id(reply: Option<&Message>) -> Option<u32> {
     reply.and_then(|reply| reply.read1::<u32>().ok())
+}
+
+/// `NotificationClosed` reason 2: dismissed by the user. Closing it from our own `Drop` or stop
+/// path has reason 3 (`CloseNotification`), so only a user dismissal counts as a stop request.
+fn is_dismissal(message: &Message, id: u32) -> bool {
+    message.msg_type() == MessageType::Signal
+        && message
+            .interface()
+            .is_some_and(|iface| &*iface == NOTIFY_NAME)
+        && message
+            .member()
+            .is_some_and(|member| &*member == "NotificationClosed")
+        && message
+            .read2::<u32, u32>()
+            .is_ok_and(|(closed, reason)| closed == id && reason == 2)
 }
 
 /// Only an `ActionInvoked` signal for our id with the `stop` key counts as a stop request.
@@ -128,12 +167,16 @@ pub fn captured(saved: Option<&Path>, copied: bool) {
 /// A single session-bus client sends `Notify`/`CloseNotification` and receives `ActionInvoked`.
 pub struct StopIndicator {
     id: u32,
+    /// Unique bus name of the reader's connection, the target of the shutdown `Wake`.
+    reader_peer: String,
     shutdown: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
 pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
     let pump = BusPump::connect(BusKind::Session).ok()?;
+    // Without a unique name nothing can address the reader to wake it, so no indicator.
+    let reader_peer = pump.unique_name()?.to_owned();
     let watch = watch_actions_call().ok()?;
     pump.call(watch, REPLY_TIMEOUT).ok()?;
     let notify = notify_call(
@@ -152,6 +195,7 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
     let reader = thread::spawn(move || listen_for_stop(pump, id, stop, worker_shutdown));
     Some(StopIndicator {
         id,
+        reader_peer,
         shutdown,
         reader: Some(reader),
     })
@@ -160,18 +204,23 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
 /// Owns the connection for the whole recording. Stops on a matching action, on shutdown, or
 /// on I/O failure. A stop click removes the notification here; on shutdown `Drop` already sent
 /// the close, so the reader stays quiet and never fires `stop` after the recording ended.
+/// The wait is event-driven: it returns only for bus traffic, and `Drop` sends a `Wake` after it
+/// sets `shutdown`, so the loop condition is always rechecked after the wake.
 fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
-    while !shutdown.load(Ordering::Relaxed) {
-        if pump.wait_ready(SHUTDOWN_CHECK_INTERVAL).is_err() {
+    while !shutdown.load(Ordering::Acquire) {
+        if pump.wait_ready(WAIT_FOREVER).is_err() {
             break;
         }
         let mut invoked = false;
         if pump
             .on_ready(|message| {
-                if is_stop_action(message, id) {
-                    // A click that lands after `Drop` set `shutdown` is stale: the recording
-                    // it would stop has already finished.
-                    if !shutdown.load(Ordering::Relaxed) {
+                if is_shutdown_wake(message) {
+                    return MessageDisposition::Handled;
+                }
+                // A Stop click or a user dismissal both request a stop. Either one that lands
+                // after `Drop` set `shutdown` is stale: the recording has already finished.
+                if is_stop_action(message, id) || is_dismissal(message, id) {
+                    if !shutdown.load(Ordering::Acquire) {
                         stop.store(true, Ordering::Relaxed);
                     }
                     invoked = true;
@@ -188,7 +237,7 @@ fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<
             break;
         }
     }
-    if shutdown.load(Ordering::Relaxed) {
+    if shutdown.load(Ordering::Acquire) {
         return;
     }
     if let Ok(close) = close_call(id) {
@@ -196,27 +245,30 @@ fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<
     }
 }
 
-/// Fire-and-forget `CloseNotification` on a fresh connection, flushed like `captured`: the
-/// recording thread never waits for the notification service.
-fn close_detached(id: u32) {
+/// Fire-and-forget on a fresh connection, flushed like `captured`: the recording thread never
+/// waits for the notification service. Sends `CloseNotification`, then the `Wake` that releases
+/// the reader's blocked bus wait. Both go out in one flush.
+fn close_and_wake(id: u32, reader: &str) {
     let Ok(pump) = BusPump::connect(BusKind::Session) else {
         return;
     };
-    let Ok(call) = close_call(id) else {
-        return;
-    };
-    if pump.send(call).is_ok() {
-        let _ = pump.wait_ready(Duration::ZERO);
+    if let Ok(close) = close_call(id) {
+        let _ = pump.send(close);
     }
+    if let Ok(wake) = wake_call(reader) {
+        let _ = pump.send(wake);
+    }
+    let _ = pump.wait_ready(Duration::ZERO);
 }
 
 impl Drop for StopIndicator {
     fn drop(&mut self) {
-        // Set first so the reader ignores any stop action that races the close below.
-        self.shutdown.store(true, Ordering::Relaxed);
-        close_detached(self.id);
-        // Detached, not joined. The reader exits within SHUTDOWN_CHECK_INTERVAL and nothing
-        // waits for it, so process exit cannot hang on it.
+        // Set first (Release pairs with the reader's Acquire) so the reader ignores any stop
+        // action that races the close below and exits when the wake arrives.
+        self.shutdown.store(true, Ordering::Release);
+        close_and_wake(self.id, &self.reader_peer);
+        // Detached, not joined. The reader returns as soon as its `Wake` is dispatched, and
+        // nothing waits for it, so process exit cannot hang on it.
         drop(self.reader.take());
     }
 }
@@ -239,6 +291,14 @@ mod tests {
         Message::new_method_return(&call)
             .expect("method return")
             .append1(42_u32)
+    }
+
+    #[test]
+    fn shutdown_wake_is_recognised_and_is_not_a_stop_action() {
+        let wake = wake_call(":1.42").expect("valid wake call");
+        assert!(is_shutdown_wake(&wake));
+        assert!(!is_stop_action(&wake, 7));
+        assert!(!is_shutdown_wake(&signal(7, "stop", NOTIFY_NAME, "ActionInvoked")));
     }
 
     #[test]
@@ -339,8 +399,21 @@ mod tests {
         let mut args = watch.iter_init();
         assert_eq!(
             args.get::<&str>(),
-            Some("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'")
+            Some("type='signal',interface='org.freedesktop.Notifications'")
         );
         assert!(!args.next());
+    }
+
+    #[test]
+    fn dismissal_requires_our_id_and_reason_two() {
+        let closed = |id: u32, reason: u32| {
+            Message::new_signal(NOTIFY_PATH, NOTIFY_NAME, "NotificationClosed")
+                .expect("valid signal")
+                .append2(id, reason)
+        };
+        assert!(is_dismissal(&closed(7, 2), 7));
+        assert!(!is_dismissal(&closed(7, 3), 7)); // closed by CloseNotification
+        assert!(!is_dismissal(&closed(8, 2), 7)); // another notification
+        assert!(!is_dismissal(&signal(7, "stop", NOTIFY_NAME, "ActionInvoked"), 7));
     }
 }

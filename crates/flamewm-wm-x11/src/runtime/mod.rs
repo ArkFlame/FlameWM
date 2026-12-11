@@ -63,9 +63,13 @@ type SharedSettingsObserver = Rc<RefCell<Option<SettingsObserver>>>;
 /// the first turn always publishes; an equal revision means `snapshot()` would return the same content.
 #[derive(Clone, Copy, Default)]
 struct PublishedIntegrationRevisions {
+    network: Option<u64>,
+    power: Option<u64>,
     power_profiles: Option<u64>,
     bluetooth: Option<u64>,
     media: Option<u64>,
+    /// Panels revision and live Dock reserve the window manager's output work areas were last computed at.
+    panels: Option<(u64, Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>)>,
 }
 
 /// Wake source for a settings owner (for example the `XSettings` manager). `fd`
@@ -186,7 +190,7 @@ fn run_session(
                     if flamewm_integrations_linux::device_watch::drain_power_supply(source)
                         && let Some(runtime) = integrations_for_uevent.borrow_mut().as_mut()
                     {
-                        runtime.refresh_power_sysfs(Instant::now());
+                        runtime.refresh_power_sysfs_uevent(Instant::now());
                     }
                     FdAction::Continue
                 },
@@ -398,6 +402,8 @@ fn run_session(
     let battery_menu_open_for_hook = Rc::new(Cell::new(false));
     let battery_menu_open_for_clone = Rc::clone(&battery_menu_open_for_hook);
     let power_cpu_due_for_hook = Rc::new(Cell::new(None::<Instant>));
+    // Backlight freshness deadline: the panel is re-read only once it has passed (None reads now).
+    let brightness_read_due_for_hook = Rc::new(Cell::new(None::<Instant>));
     let published_revisions_for_hook = Rc::new(Cell::new(PublishedIntegrationRevisions::default()));
     let host_for_hook = Rc::clone(&host);
     let control_for_hook = Rc::clone(&control);
@@ -539,24 +545,32 @@ fn run_session(
             }
             // ProviderDirty network/media domains: reconcile event-coalesced state
             // without polling; snapshots only refresh on reported change.
+            // Time until the armed backlight re-read is due; `None` when that read ran this turn.
+            let mut brightness_due_in = None;
             if let Some(integrations) = integrations_for_hook.borrow_mut().as_mut() {
                 let reconciled = integrations.reconcile()?;
                 // Sysfs battery poll, armed as a reactor wake below; a no-op until it is due.
                 integrations.poll_power_sysfs(Instant::now());
-                // Network replies (access points, profiles) land after reconcile
-                // queues its requests, so the network snapshot is compared on every
-                // turn; `update_network` dedupes, so unchanged state emits nothing.
-                let network = integrations.network_snapshot();
-                if host.system_mut().update_network(network) {
-                    emit_system_signals(host, &control_for_hook);
-                }
-                let power = integrations.power_snapshot();
-                if host.system_mut().update_power(power) {
-                    emit_system_signals(host, &control_for_hook);
-                }
                 // Snapshots are rebuilt only when their revision moved since the last publish;
-                // an equal revision means the update would be a no-op.
+                // an equal revision means the update would be a no-op. The first turn always
+                // publishes because the stored revisions start as `None`.
                 let mut published = published_revisions_for_hook.get();
+                let network_revision = integrations.network_revision();
+                if published.network != Some(network_revision) {
+                    let network = integrations.network_snapshot();
+                    if host.system_mut().update_network(network) {
+                        emit_system_signals(host, &control_for_hook);
+                    }
+                    published.network = Some(network_revision);
+                }
+                let power_revision = integrations.power_revision();
+                if published.power != Some(power_revision) {
+                    let power = integrations.power_snapshot();
+                    if host.system_mut().update_power(power) {
+                        emit_system_signals(host, &control_for_hook);
+                    }
+                    published.power = Some(power_revision);
+                }
                 let power_profiles_revision = integrations.power_profiles_revision();
                 if published.power_profiles != Some(power_profiles_revision) {
                     let power_profiles = integrations.power_profiles_snapshot();
@@ -573,9 +587,24 @@ fn run_session(
                     }
                     published.bluetooth = Some(bluetooth_revision);
                 }
-                let brightness = integrations.brightness_snapshot();
-                if host.system_mut().update_brightness(brightness) {
-                    emit_system_signals(host, &control_for_hook);
+                // The panel backlight is a sysfs read (open/read/close), so it runs only when the
+                // ~1 s freshness deadline has passed. A brightness key already publishes its own
+                // observed level in the key handler below, so the key path is not delayed by this.
+                let brightness_now = Instant::now();
+                match brightness_read_due_for_hook.get() {
+                    // Not due yet: wake at the deadline so an external change is still picked up
+                    // within ~1 s without a periodic timer (no wake is armed while no turn runs).
+                    Some(due) if brightness_now < due => {
+                        brightness_due_in = Some(due - brightness_now);
+                    }
+                    _ => {
+                        brightness_read_due_for_hook
+                            .set(Some(brightness_now + std::time::Duration::from_secs(1)));
+                        let brightness = integrations.brightness_snapshot();
+                        if host.system_mut().update_brightness(brightness) {
+                            emit_system_signals(host, &control_for_hook);
+                        }
+                    }
                 }
                 if reconciled {
                     let media_revision = integrations.media_revision();
@@ -705,7 +734,18 @@ fn run_session(
                 emit_control(&control_for_hook, &signal);
             }
             flush_wm_changes(host, &control_for_hook, &integrations_for_hook, changes)?;
-            let areas = host.output_work_areas();
+            // Output work areas come from panels state plus the live Dock reserve (`set_output_work_areas`
+            // applies it). Recompute them when either moved since the last hand-off to the window manager
+            // (first turn always runs). A Dock setting change does not move the panels revision.
+            let panels_key = (host.panels_revision(), crate::live_settings::dock_reserve());
+            let mut published_panels = published_revisions_for_hook.get();
+            let areas = if published_panels.panels == Some(panels_key) {
+                None
+            } else {
+                published_panels.panels = Some(panels_key);
+                published_revisions_for_hook.set(published_panels);
+                Some(host.output_work_areas())
+            };
             let mut wait =
                 crate::wm::next_wait_timeout(now_ms, host.display_transaction_deadline_ms());
             // A scheduled blue-light filter flips on the clock, not on an event: arm the boundary as
@@ -732,6 +772,10 @@ fn run_session(
             if let Some(delay) = power_poll_in {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
+            // Backlight freshness deadline armed by the gated read above; none when it ran this turn.
+            if let Some(delay) = brightness_due_in {
+                wait = Some(wait.map_or(delay, |current| current.min(delay)));
+            }
             // Armed only by a close request: the one ping deadline, never a periodic timer.
             if let Some(delay) = wm.ping_wait_timeout(std::time::Instant::now()) {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
@@ -742,7 +786,9 @@ fn run_session(
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             drop(host_guard);
-            wm.set_output_work_areas(areas)?;
+            if let Some(areas) = areas {
+                wm.set_output_work_areas(areas)?;
+            }
             // Wake the reactor at the pending display revert deadline; None when nothing is pending.
             Ok(wait)
         },

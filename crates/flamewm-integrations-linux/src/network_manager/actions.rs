@@ -54,7 +54,19 @@ pub(super) fn secret_submit_plan(prompt: &SecretPrompt) -> SecretSubmitPlan {
 
 impl NetworkManagerProvider {
     /// Queue supported `NetworkManager` requests. Native signals remain sole snapshot authority.
+    /// Actions can move controller state (pending flags, secret prompts), so the cached snapshot
+    /// is refreshed after every request, whether or not it was accepted.
     pub fn perform_action(
+        &mut self,
+        action: SystemAction,
+        snapshot: &NetworkSnapshot,
+    ) -> FlameResult<()> {
+        let result = self.perform_action_request(action, snapshot);
+        self.refresh_snapshot_cache();
+        result
+    }
+
+    fn perform_action_request(
         &mut self,
         action: SystemAction,
         snapshot: &NetworkSnapshot,

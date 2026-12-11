@@ -234,6 +234,11 @@ pub struct NetworkManagerProvider {
     /// Generation and un-normalised status of the last successful controller injection. Equal
     /// state re-injected by a reply that changed nothing is skipped (see `publish_status`).
     last_injected: Option<(u64, NetworkStatus)>,
+    /// Last built controller snapshot. Rebuilt only after a native event or action (see
+    /// `refresh_snapshot_cache`), never on a reactor turn that saw no change.
+    snapshot_cache: NetworkSnapshot,
+    /// Bumped only when `snapshot_cache` content changes. Read via [`Self::revision`].
+    revision: u64,
 }
 
 impl NetworkManagerProvider {
@@ -242,7 +247,7 @@ impl NetworkManagerProvider {
     }
 
     fn with_pump(pump: BusPump) -> Self {
-        Self {
+        let mut provider = Self {
             pump,
             controller: NetworkController::default(),
             status: NetworkStatus::default(),
@@ -259,6 +264,20 @@ impl NetworkManagerProvider {
             vpn_active: BTreeSet::new(),
             secret_agent_owner: crate::sender_pin::OwnerPin::default(),
             last_injected: None,
+            snapshot_cache: NetworkSnapshot::default(),
+            revision: 0,
+        };
+        provider.snapshot_cache = provider.controller.snapshot();
+        provider
+    }
+
+    /// Rebuilds the controller snapshot and bumps the revision only when its content differs
+    /// from the cached one. Called after every native event batch, action and lifecycle change.
+    fn refresh_snapshot_cache(&mut self) {
+        let next = self.controller.snapshot();
+        if next != self.snapshot_cache {
+            self.snapshot_cache = next;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -297,6 +316,7 @@ impl NetworkManagerProvider {
         self.secret_context = None;
         self.attempts.clear();
         self.last_injected = None;
+        self.refresh_snapshot_cache();
     }
 
     #[must_use]
@@ -314,9 +334,16 @@ impl NetworkManagerProvider {
         self.controller.generation()
     }
 
+    /// The cached controller snapshot. Equal [`Self::revision`] values mean the content is unchanged.
     #[must_use]
     pub fn snapshot(&self) -> NetworkSnapshot {
-        self.controller.snapshot()
+        self.snapshot_cache.clone()
+    }
+
+    /// Counter of published network-state changes; see [`Self::snapshot`].
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
@@ -431,6 +458,7 @@ impl NetworkManagerProvider {
             return Err(error);
         }
         dispatch_incoming(incoming.into_inner(), |event| self.apply(event));
+        self.refresh_snapshot_cache();
         let _ = self.reconcile()?;
         Ok(count)
     }

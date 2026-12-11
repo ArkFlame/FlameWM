@@ -206,6 +206,12 @@ impl LinuxIntegrationRuntime {
         self.network_manager.snapshot()
     }
 
+    /// Network revision: equal values mean `network_snapshot()` would return the same content.
+    #[must_use]
+    pub fn network_revision(&self) -> u64 {
+        self.network_manager.revision()
+    }
+
     #[must_use]
     pub fn media_snapshot(&self) -> MediaSnapshot {
         self.mpris.snapshot()
@@ -221,6 +227,15 @@ impl LinuxIntegrationRuntime {
     #[must_use]
     pub fn power_snapshot(&self) -> PowerSnapshot {
         merge_power(self.power_sysfs.snapshot(), self.power.snapshot())
+    }
+
+    /// Battery revision: sum of the two monotonic source revisions, so it moves whenever either
+    /// source publishes a change. Equal values mean `power_snapshot()` would return the same content.
+    #[must_use]
+    pub fn power_revision(&self) -> u64 {
+        self.power_sysfs
+            .revision()
+            .wrapping_add(self.power.revision())
     }
 
     /// Reads sysfs when its poll deadline has passed. Returns true when the battery changed.
@@ -239,6 +254,14 @@ impl LinuxIntegrationRuntime {
 
     /// Reads sysfs now, for a kernel `power_supply` uevent instead of the timer.
     pub fn refresh_power_sysfs(&mut self, now: std::time::Instant) -> bool {
+        self.power_sysfs.poll(now)
+    }
+
+    /// Reads sysfs now for a kernel `power_supply` uevent. A uevent can mean a battery was added
+    /// or removed, so the cached battery listing is dropped first and re-listed by this poll.
+    /// The periodic fallback must keep using [`Self::poll_power_sysfs`], which reuses the listing.
+    pub fn refresh_power_sysfs_uevent(&mut self, now: std::time::Instant) -> bool {
+        self.power_sysfs.invalidate_listing();
         self.power_sysfs.poll(now)
     }
 

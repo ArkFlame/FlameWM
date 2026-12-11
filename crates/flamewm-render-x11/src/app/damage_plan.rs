@@ -184,14 +184,75 @@ fn opaque_fill(command: &PaintCommand) -> bool {
     )
 }
 
-/// Conservative device pixels a supported command may write.
-pub(crate) fn command_bounds(command: &PaintCommand, viewport: (u32, u32)) -> Option<PixelRegion> {
+/// Guard, in device pixels, around a rect scaled by a non-unit factor. Each scaled edge is rounded
+/// once (`snap_device_rect`, fill rounding), so it can move by at most half a pixel; one pixel covers it.
+pub(crate) const DEVICE_RECT_GUARD_PX: f32 = 1.0;
+
+/// Guard for a rect drawn at `scale`: none at unit scale, where the logical reach already covers rounding.
+fn device_guard(scale: f32) -> f32 {
+    if scale == 1.0 {
+        0.0
+    } else {
+        DEVICE_RECT_GUARD_PX
+    }
+}
+
+/// Device pixels for a logical rect drawn at `scale`: the rect is scaled, rounded outward (floor min,
+/// ceil max), grown by [`DEVICE_RECT_GUARD_PX`] at non-unit scale, and clipped to the viewport.
+/// `None` for an unusable scale or an empty result.
+pub(crate) fn device_pixel_region(
+    rect: Rect,
+    scale: f32,
+    viewport: (u32, u32),
+) -> Option<PixelRegion> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let guard = device_guard(scale);
+    let device = scale_rect(rect, scale);
+    pixel_region(
+        Rect {
+            x: device.x - guard,
+            y: device.y - guard,
+            width: device.width + 2.0 * guard,
+            height: device.height + 2.0 * guard,
+        },
+        viewport,
+    )
+}
+
+/// The device rect of a logical rect at `scale`, grown by `reach` device pixels plus the two-pixel
+/// anti-aliasing margin. At unit scale this is exactly the logical grow used before scaling existed.
+fn device_grown(rect: Rect, scale: f32, reach: f32) -> Rect {
+    let device = scale_rect(rect, scale);
+    let pad = reach.ceil() + 2.0;
+    Rect {
+        x: device.x - pad,
+        y: device.y - pad,
+        width: device.width + 2.0 * pad,
+        height: device.height + 2.0 * pad,
+    }
+}
+
+/// Conservative device pixels a supported command may write when drawn at `scale`. Each arm mirrors
+/// the device geometry `paint` uses: origins and sizes scaled, radii and widths in device pixels,
+/// image boxes scaled before the one-pixel pad, and the text shadow blur clamped in device space.
+/// `None` means the command is outside the region-paint subset, or the scale is unusable.
+pub(crate) fn command_bounds_at(
+    command: &PaintCommand,
+    viewport: (u32, u32),
+    scale: f32,
+) -> Option<PixelRegion> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
     if let PaintCommand::PushClip { rect } = command {
-        return pixel_region(*rect, viewport);
+        return device_pixel_region(*rect, scale, viewport);
     }
     if let PaintCommand::Text { x, y, size, .. } = command {
-        // Glyph ink lies between the ascent (about `size` above the baseline) and the descent;
-        // a run may extend to the window's right edge, so the bound spans the whole row.
+        // `paint` scales the origin and size. Glyph ink lies between the ascent (about `size` above
+        // the baseline) and the descent; a run may extend to the window's right edge.
+        let (x, y, size) = (x * scale, y * scale, size * scale);
         let rect = Rect {
             x: x - size,
             y: y - size,
@@ -201,15 +262,15 @@ pub(crate) fn command_bounds(command: &PaintCommand, viewport: (u32, u32)) -> Op
         return pixel_region(rect, viewport);
     }
     if let PaintCommand::Image { rect, .. } = command {
-        // Device pixels are the logical rect at scale 1 (region paint requires it); one pixel
-        // of padding covers the edge rounding.
-        let r = *rect;
+        // `paint` blits the snapped device box. The scaled edges round by at most half a pixel each,
+        // so one device pixel of padding covers them (at unit scale: the logical box grown by one).
+        let device = scale_rect(*rect, scale);
         return pixel_region(
             Rect {
-                x: r.x - 1.0,
-                y: r.y - 1.0,
-                width: r.width + 2.0,
-                height: r.height + 2.0,
+                x: device.x - 1.0,
+                y: device.y - 1.0,
+                width: device.width + 2.0,
+                height: device.height + 2.0,
             },
             viewport,
         );
@@ -222,10 +283,12 @@ pub(crate) fn command_bounds(command: &PaintCommand, viewport: (u32, u32)) -> Op
         ..
     } = command
     {
-        // Mirrors `paint_text_shadow`: the coverage mask extends `pad` beyond the glyph box on
-        // every side, plus a few pixels of slack for the glyph origin rounding.
-        let (x, y, size) = (*x, *y, *size);
-        let pad = (blur_radius.clamp(0.0, 8.0) * 3.0).ceil() + 8.0;
+        // Mirrors `paint_text_shadow`, which takes the device origin, size and blur (radius clamped to
+        // 8 in device pixels). The coverage mask extends `pad` beyond the glyph box on every side,
+        // plus a few pixels of slack for the glyph origin rounding.
+        let (x, y, size) = (x * scale, y * scale, size * scale);
+        let radius = (blur_radius * scale).clamp(0.0, 8.0);
+        let pad = (radius * 3.0).ceil() + 8.0;
         let rect = Rect {
             x: x - size - pad,
             y: y - size - pad,
@@ -234,15 +297,27 @@ pub(crate) fn command_bounds(command: &PaintCommand, viewport: (u32, u32)) -> Op
         };
         return pixel_region(rect, viewport);
     }
-    let (rect, reach) = supported_bounds(command)?;
-    let pad = reach.ceil() + 2.0;
-    let grown = Rect {
-        x: rect.x - pad,
-        y: rect.y - pad,
-        width: rect.width + 2.0 * pad,
-        height: rect.height + 2.0 * pad,
+    // Reach is in device pixels: the radius and the stroke width are both scaled by `paint`. A stroke is
+    // drawn inside its rect, so `max(width, radius)` in device space bounds its ring and AA edge.
+    let (rect, reach) = match command {
+        PaintCommand::FillRect { rect, radius, .. } => (*rect, radius * scale),
+        PaintCommand::StrokeRect {
+            rect,
+            width,
+            radius,
+            ..
+        } => (*rect, (width * scale).max(radius * scale)),
+        // The thumb is drawn at 3 device pixels of radius (`paint`: `3.0 * scale`) inside this box.
+        PaintCommand::ScrollbarThumb { rect, .. } => (*rect, 3.0 * scale),
+        _ => return None,
     };
-    pixel_region(grown, viewport)
+    pixel_region(device_grown(rect, scale, reach), viewport)
+}
+
+/// [`command_bounds_at`] for an unscaled frame (scale 1.0), where device and logical pixels agree.
+#[allow(dead_code)]
+pub(crate) fn command_bounds(command: &PaintCommand, viewport: (u32, u32)) -> Option<PixelRegion> {
+    command_bounds_at(command, viewport, 1.0)
 }
 
 /// Opaque text: a run in a solid colour. Translucent runs need a stable backdrop, like fills.
@@ -289,13 +364,41 @@ pub(crate) fn region_supported_all(commands: &[PaintCommand], translucent: bool)
 /// or a clip push or pop. Node backdrops stay on the Full path. Translucent fills, translucent
 /// text, images and text shadows need `translucent` (a stable backdrop).
 ///
-/// `scale != 1.0` stays Full on purpose. `command_bounds` and `pixel_region` treat logical
-/// coordinates as device pixels, and Xft text is cropped by hand. Outward rounding of `rect * scale`
-/// would bound the fills, but the text, image and shadow bounds (glyph size, 1 px image pad, blur
-/// pad) and the XRender clip paths would also need device-space proofs that are not written. Until
-/// those exist, a scaled frame repaints Full (it is still opt-in via `FLAMEWM_RENDER_REGION=1`).
+/// A scale other than 1.0 is admitted only by [`region_scale_allowed`], which is opt-in via
+/// `FLAMEWM_RENDER_REGION_SCALED=1`. The command bounds are device-space at every scale (see
+/// [`command_bounds_at`]), and the planner refuses scaled regions on the GPU and tile paths
+/// ([`scaled_paint_path_active`]).
 pub(crate) fn region_eligible(commands: &[PaintCommand], scale: f32, translucent: bool) -> bool {
-    scale == 1.0 && !commands.is_empty() && region_supported_all(commands, translucent)
+    region_scale_allowed(scale)
+        && !commands.is_empty()
+        && region_supported_all(commands, translucent)
+}
+
+/// Unit scale is always admitted. Any other finite positive scale is admitted only when
+/// `FLAMEWM_RENDER_REGION_SCALED=1`; with the variable unset the planner stays `Full` at that scale.
+pub(crate) fn region_scale_allowed(scale: f32) -> bool {
+    scale == 1.0 || (scale.is_finite() && scale > 0.0 && region_scaled_enabled())
+}
+
+/// Kill-switch parse for `FLAMEWM_RENDER_REGION_SCALED`: only the exact value `1` opts in.
+pub(crate) fn region_scaled_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `FLAMEWM_RENDER_REGION_SCALED`, read once at startup; default off.
+pub(crate) fn region_scaled_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        region_scaled_from_env(std::env::var("FLAMEWM_RENDER_REGION_SCALED").ok().as_deref())
+    })
+}
+
+/// True when a frame at a non-unit scale would be painted by a path the region planner does not bound
+/// at that scale: the GPU whole-frame painter (`paint_full_gpu`, reached whenever the acceleration
+/// mode is GPU) or the desktop tile plan (its strips are bounded at scale 1).
+pub(crate) fn scaled_paint_path_active() -> bool {
+    crate::accel::render_acceleration() == crate::accel::RenderAcceleration::Gpu
+        || tile_damage_env_override().is_some()
 }
 
 /// Inputs to the region-paint decision for one redraw.
@@ -362,21 +465,23 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     // reproduce the same pixels. This is only safe when interaction was the sole reason for the
     // redraw: if the document changed or damage was latched, an identical command list is not proof
     // that the pixels are current (a retained asset can change without its command fields changing).
-    // Compare once up front: `diff_region` walks the same pair list, so an identical list would
-    // otherwise be compared twice.
-    if old == input.new {
-        if input.interaction_only {
-            if plan_debug_enabled() {
-                eprintln!("FLAMEWM_PLAN skip reason=identical_commands");
+    // One walk decides both questions: identical lists (skip candidate) and, when they differ, the
+    // changed bounds. Equal-length lists used to be compared by `==` and then walked again by the
+    // diff; `diff_commands_at` does both in a single pass.
+    let region = match diff_commands_at(old, input.new, input.viewport, input.scale) {
+        CommandDiff::Identical => {
+            if input.interaction_only {
+                if plan_debug_enabled() {
+                    eprintln!("FLAMEWM_PLAN skip reason=identical_commands");
+                }
+                return RedrawPlan::Skip;
             }
-            return RedrawPlan::Skip;
+            return full("no_local_diff");
         }
-        return full("no_local_diff");
-    }
-    let Some(region) = diff_region_any(old, input.new, input.viewport) else {
+        CommandDiff::Changed(Some(region)) => region,
         // `None` means no command changed bounds or an unsupported command appeared.
         // Only equal lists may skip.
-        return full("no_local_diff");
+        CommandDiff::Changed(None) => return full("no_local_diff"),
     };
     // Region painting is opt-in; the live default is a Full repaint of a real diff.
     if !input.enabled {
@@ -397,6 +502,10 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
             );
         }
         return RedrawPlan::Full;
+    }
+    // A scaled frame that would run on the GPU whole-frame painter or the tile plan is never a region.
+    if input.scale != 1.0 && scaled_paint_path_active() {
+        return full("scaled_paint_path");
     }
     if !region_supported_all(old, input.translucent) {
         return full("old_commands_ineligible");
@@ -752,6 +861,7 @@ fn rasterize_coverage(
 /// the same AA coverage and source-over order as the painter, then compared premultiplied channel
 /// by channel. Only unequal pixels are emitted as bands; the old-or-new bounding box is never used
 /// as a substitute. Toggles need no command pairing, and identical lists damage nothing.
+#[cfg(test)]
 pub(crate) fn stroke_coverage_xor(
     old: &[PaintCommand],
     new: &[PaintCommand],
@@ -759,13 +869,29 @@ pub(crate) fn stroke_coverage_xor(
     region: PixelRegion,
     viewport: (u32, u32),
 ) -> Option<Vec<PixelRegion>> {
+    let mut out = Vec::new();
+    stroke_coverage_xor_into(old, new, scale, region, viewport, &mut out)?;
+    Some(out)
+}
+
+/// [`stroke_coverage_xor`] into a caller-owned buffer: `out` is cleared first and holds exactly the
+/// same rects on `Some`. `None` (unsupported command, rasterize failure) leaves `out` empty.
+pub(crate) fn stroke_coverage_xor_into(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    scale: f32,
+    region: PixelRegion,
+    viewport: (u32, u32),
+    out: &mut Vec<PixelRegion>,
+) -> Option<()> {
+    out.clear();
     let Some(region) = bounded_region(region, viewport) else {
-        return Some(Vec::new());
+        return Some(());
     };
     let old_pixels = rasterize_coverage(old, scale, region)?;
     let new_pixels = rasterize_coverage(new, scale, region)?;
     if old_pixels == new_pixels {
-        return Some(Vec::new());
+        return Some(());
     }
     // Emit merged horizontal runs, not one 1x1 rect per changed pixel: coalesce_bands then sorts
     // O(runs) bands instead of O(changed pixels) rects, with the same exact pixel union.
@@ -795,7 +921,7 @@ pub(crate) fn stroke_coverage_xor(
             });
         }
     }
-    Some(
+    out.extend(
         coalesce_bands(&bands)
             .into_iter()
             .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
@@ -804,9 +930,9 @@ pub(crate) fn stroke_coverage_xor(
                 y: rect.y as i32,
                 width: rect.width as u32,
                 height: rect.height as u32,
-            })
-            .collect(),
-    )
+            }),
+    );
+    Some(())
 }
 
 /// Test adapter for the historical strip choice; production calls [`plan_damage_paint`] with real
@@ -1215,6 +1341,7 @@ pub(crate) fn tile_damage_env_override() -> Option<&'static str> {
 /// widens it. `plan_tile_damage` returns `None`-equivalent (`Full`) above its share cap, and then the
 /// caller keeps the bounding-box path. The strips it returns come from changed commands' bounds plus
 /// `TILE_DAMAGE_MARGIN_PX`, so no changed pixel lies outside them.
+#[cfg(test)]
 pub(crate) fn tile_damage_strips(
     enabled: bool,
     old: Option<&[PaintCommand]>,
@@ -1223,21 +1350,41 @@ pub(crate) fn tile_damage_strips(
     translucent: bool,
     stroke: &[PixelRegion],
 ) -> Option<Vec<PixelRegion>> {
+    let mut out = Vec::new();
+    tile_damage_strips_into(enabled, old, new, viewport, translucent, stroke, &mut out)
+        .then_some(out)
+}
+
+/// [`tile_damage_strips`] into a caller-owned buffer. Returns `true` with `out` holding the same
+/// strips as `Some`; returns `false` (and leaves `out` empty) where the wrapper returns `None`.
+pub(crate) fn tile_damage_strips_into(
+    enabled: bool,
+    old: Option<&[PaintCommand]>,
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    translucent: bool,
+    stroke: &[PixelRegion],
+    out: &mut Vec<PixelRegion>,
+) -> bool {
+    out.clear();
     if !enabled {
-        return None;
+        return false;
     }
-    let old = old?;
+    let Some(old) = old else {
+        return false;
+    };
     if !(region_supported_all(old, translucent) && region_supported_all(new, translucent)) {
-        return None;
+        return false;
     }
     let TileDamage::Strips(tile) =
         plan_tile_damage(old, new, viewport, false, TILE_DAMAGE_MAX_PERCENT)
     else {
-        return None;
+        return false;
     };
     let mut all = tile;
     all.extend_from_slice(stroke);
-    Some(disjoint_union(all))
+    out.extend(disjoint_union(all));
+    true
 }
 
 /// Paint plan for exact strips from the tile path. Those strips already cover exactly the changed
@@ -1299,10 +1446,11 @@ fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion 
 /// Smallest region that covers every command whose old or new form differs. Equal command
 /// lists give `None`. Pixels outside the region see the same sequence of covering commands
 /// in both lists, so they are unchanged.
-pub(crate) fn diff_region(
+pub(crate) fn diff_region_at(
     old: &[PaintCommand],
     new: &[PaintCommand],
     viewport: (u32, u32),
+    scale: f32,
 ) -> Option<PixelRegion> {
     if old.len() != new.len() {
         return None;
@@ -1313,7 +1461,7 @@ pub(crate) fn diff_region(
             continue;
         }
         for command in [before, after] {
-            let bounds = command_bounds(command, viewport)?;
+            let bounds = command_bounds_at(command, viewport, scale)?;
             union = Some(merge_region(union, bounds));
         }
     }
@@ -1324,13 +1472,14 @@ pub(crate) fn diff_region(
 /// marquee toggle shifts every later command, so index pairing would report the whole tail.
 /// Equal prefix and suffix commands are trimmed; the region covers every command left on
 /// either side, so a pixel outside it is covered by the same command sequence in both lists.
-pub(crate) fn diff_region_any(
+pub(crate) fn diff_region_any_at(
     old: &[PaintCommand],
     new: &[PaintCommand],
     viewport: (u32, u32),
+    scale: f32,
 ) -> Option<PixelRegion> {
     if old.len() == new.len() {
-        return diff_region(old, new, viewport);
+        return diff_region_at(old, new, viewport, scale);
     }
     let mut start = 0;
     while start < old.len() && start < new.len() && old[start] == new[start] {
@@ -1357,10 +1506,265 @@ pub(crate) fn diff_region_any(
     }
     let mut union: Option<PixelRegion> = None;
     for command in old[start..end_old].iter().chain(&new[start..end_new]) {
-        let bounds = command_bounds(command, viewport)?;
+        let bounds = command_bounds_at(command, viewport, scale)?;
         union = Some(merge_region(union, bounds));
     }
     union
+}
+
+/// Outcome of comparing the backbuffer's command list with the rebuilt one, for the planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandDiff {
+    /// Same commands in the same order: the backbuffer already shows them.
+    Identical,
+    /// Commands differ. `None` when a changed command has no supported bounds, or (unequal lengths)
+    /// a clip push or pop sits in the changed span, so the caller must repaint Full.
+    Changed(Option<PixelRegion>),
+}
+
+/// Equivalent to `old == new` followed by [`diff_region_any_at`], in one walk. For equal-length
+/// lists the pairs are compared once and the bounds of the differing pairs are unioned in the same
+/// pass; the result equals [`diff_region_at`] for the differing case and `Identical` for the equal
+/// case. Unequal lengths are always `Changed`, which is what `==` reports for them too.
+pub(crate) fn diff_commands_at(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    scale: f32,
+) -> CommandDiff {
+    if old.len() != new.len() {
+        return CommandDiff::Changed(diff_region_any_at(old, new, viewport, scale));
+    }
+    let mut union: Option<PixelRegion> = None;
+    let mut changed = false;
+    for (before, after) in old.iter().zip(new) {
+        if before == after {
+            continue;
+        }
+        changed = true;
+        for command in [before, after] {
+            let Some(bounds) = command_bounds_at(command, viewport, scale) else {
+                return CommandDiff::Changed(None);
+            };
+            union = Some(merge_region(union, bounds));
+        }
+    }
+    if changed {
+        CommandDiff::Changed(union)
+    } else {
+        CommandDiff::Identical
+    }
+}
+
+/// [`diff_region_at`] for an unscaled frame.
+#[allow(dead_code)]
+pub(crate) fn diff_region(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+) -> Option<PixelRegion> {
+    diff_region_at(old, new, viewport, 1.0)
+}
+
+/// [`diff_region_any_at`] for an unscaled frame.
+#[allow(dead_code)]
+pub(crate) fn diff_region_any(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+) -> Option<PixelRegion> {
+    diff_region_any_at(old, new, viewport, 1.0)
+}
+
+#[cfg(test)]
+mod device_bounds_tests {
+    use super::*;
+    use flamewm_render_core::{Color, ImageTreatment};
+
+    const VIEW: (u32, u32) = (200, 100);
+
+    fn logical(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn region(x: i32, y: i32, width: u32, height: u32) -> PixelRegion {
+        PixelRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn ink() -> Color {
+        Color {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        }
+    }
+
+    #[test]
+    fn device_pixel_region_rounds_outward_at_each_scale() {
+        let rect = logical(10.0, 10.0, 20.0, 10.0);
+        // Unit scale is the logical rect with no guard.
+        assert_eq!(
+            device_pixel_region(rect, 1.0, VIEW),
+            Some(region(10, 10, 20, 10))
+        );
+        // 1.25: {12.5, 12.5, 25, 12.5} grown by the 1 px guard -> {11.5, 11.5, 27, 14.5}.
+        assert_eq!(
+            device_pixel_region(rect, 1.25, VIEW),
+            Some(region(11, 11, 28, 15))
+        );
+        // 1.5: {15, 15, 30, 15} grown by the guard -> {14, 14, 32, 17}.
+        assert_eq!(
+            device_pixel_region(rect, 1.5, VIEW),
+            Some(region(14, 14, 32, 17))
+        );
+        // 2.0: {20, 20, 40, 20} grown by the guard -> {19, 19, 42, 22}.
+        assert_eq!(
+            device_pixel_region(rect, 2.0, VIEW),
+            Some(region(19, 19, 42, 22))
+        );
+    }
+
+    #[test]
+    fn device_pixel_region_handles_fractional_rects() {
+        // 3.3 * 1.5 = 4.95 and 1.1 * 1.5 = 1.65: the guarded span 3.95..7.6 rounds to columns 3..8.
+        // 2.0 * 1.5 = 3.0 and 1.0 * 1.5 = 1.5: the guarded span 2.0..5.5 rounds to rows 2..6.
+        assert_eq!(
+            device_pixel_region(logical(3.3, 2.0, 1.1, 1.0), 1.5, VIEW),
+            Some(region(3, 2, 5, 4))
+        );
+        // A rect that starts left of the window is clipped to the viewport origin.
+        assert_eq!(
+            device_pixel_region(logical(-5.0, -5.0, 10.0, 10.0), 1.0, VIEW),
+            Some(region(0, 0, 5, 5))
+        );
+    }
+
+    #[test]
+    fn device_pixel_region_refuses_unusable_scale_and_empty_results() {
+        let rect = logical(10.0, 10.0, 20.0, 10.0);
+        assert_eq!(device_pixel_region(rect, 0.0, VIEW), None);
+        assert_eq!(device_pixel_region(rect, -1.0, VIEW), None);
+        assert_eq!(device_pixel_region(rect, f32::NAN, VIEW), None);
+        assert_eq!(
+            device_pixel_region(logical(300.0, 300.0, 5.0, 5.0), 1.25, VIEW),
+            None
+        );
+    }
+
+    #[test]
+    fn unit_scale_bounds_match_the_logical_pads() {
+        let fill = PaintCommand::FillRect {
+            rect: logical(10.0, 10.0, 20.0, 10.0),
+            color: ink(),
+            radius: 0.0,
+        };
+        // Pad 2 px: {8, 8, 24, 14}, the same value the logical formula produced before scaling.
+        assert_eq!(command_bounds(&fill, VIEW), Some(region(8, 8, 24, 14)));
+        assert_eq!(
+            command_bounds_at(&fill, VIEW, 1.0),
+            command_bounds(&fill, VIEW)
+        );
+    }
+
+    #[test]
+    fn fill_and_stroke_bounds_follow_the_device_rect() {
+        let fill = PaintCommand::FillRect {
+            rect: logical(10.0, 10.0, 20.0, 10.0),
+            color: ink(),
+            radius: 0.0,
+        };
+        // 1.5: device {15, 15, 30, 15}, pad 2 -> {13, 13, 34, 19}.
+        assert_eq!(
+            command_bounds_at(&fill, VIEW, 1.5),
+            Some(region(13, 13, 34, 19))
+        );
+        let stroke = PaintCommand::StrokeRect {
+            rect: logical(10.0, 10.0, 20.0, 10.0),
+            color: ink(),
+            width: 1.0,
+            radius: 0.0,
+        };
+        // 0.5: device {5, 5, 10, 5}; reach max(0.5, 0) = 0.5 -> pad 3 -> {2, 2, 16, 11}.
+        assert_eq!(
+            command_bounds_at(&stroke, VIEW, 0.5),
+            Some(region(2, 2, 16, 11))
+        );
+    }
+
+    #[test]
+    fn text_bounds_use_the_device_size_and_origin() {
+        let run = PaintCommand::Text {
+            x: 10.0,
+            y: 50.0,
+            color: ink(),
+            size: 10.0,
+            weight: 400,
+            text: "xyz".into(),
+            family: None,
+        };
+        // 1.25: origin (12.5, 62.5), size 12.5 -> top 50, height 37.5 -> bottom 88; the run runs to
+        // the right edge of the 200 px window.
+        assert_eq!(
+            command_bounds_at(&run, VIEW, 1.25),
+            Some(region(0, 50, 200, 38))
+        );
+    }
+
+    #[test]
+    fn shadow_pad_uses_the_device_blur_radius() {
+        let shadow = |blur: f32| PaintCommand::TextShadow {
+            x: 50.0,
+            y: 60.0,
+            color: ink(),
+            size: 12.0,
+            weight: 400,
+            blur_radius: blur,
+            text: "label".into(),
+        };
+        // Unit scale: radius 2 -> pad ceil(6) + 8 = 14 around origin (50, 60), size 12 -> (24, 34).
+        let unit = command_bounds_at(&shadow(2.0), VIEW, 1.0).expect("unit shadow");
+        assert_eq!((unit.x, unit.y), (24, 34));
+        // 2.0: device radius 4 -> pad 12 + 8 = 20 around origin (100, 120), size 24 -> (56, 76).
+        let scaled = command_bounds_at(&shadow(2.0), VIEW, 2.0).expect("scaled shadow");
+        assert_eq!((scaled.x, scaled.y), (56, 76));
+    }
+
+    #[test]
+    fn image_bounds_scale_the_box_before_the_pad() {
+        let image = PaintCommand::Image {
+            rect: logical(10.4, 20.0, 30.0, 16.0),
+            asset: 0,
+            node: 0,
+            revision: 0,
+            treatment: ImageTreatment::Original,
+            tint: None,
+        };
+        // 2.0: device box {20.8, 40, 60, 32}, one pixel of pad -> columns 19..82, rows 39..73.
+        assert_eq!(
+            command_bounds_at(&image, VIEW, 2.0),
+            Some(region(19, 39, 63, 34))
+        );
+    }
+
+    #[test]
+    fn scaled_region_gate_is_opt_in() {
+        assert!(!region_scaled_from_env(None));
+        assert!(!region_scaled_from_env(Some("0")));
+        assert!(region_scaled_from_env(Some("1")));
+        assert!(region_scale_allowed(1.0));
+        assert_eq!(region_scale_allowed(1.25), region_scaled_enabled());
+    }
 }
 
 #[cfg(test)]

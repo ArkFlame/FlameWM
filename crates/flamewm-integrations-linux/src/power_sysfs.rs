@@ -344,6 +344,8 @@ pub struct SysfsPower {
     listed_at: Option<Instant>,
     /// Reused per-poll battery readings, so steady polls do not allocate.
     readings: Vec<Battery>,
+    /// Bumped only when a poll changes `snapshot`. Read via [`Self::revision`].
+    revision: u64,
 }
 
 /// One fallback tick's plan: keep the degraded timer and ask the owner to retry the kernel
@@ -382,7 +384,14 @@ impl SysfsPower {
             batteries: Vec::new(),
             listed_at: None,
             readings: Vec::new(),
+            revision: 0,
         }
+    }
+
+    /// Counter of published-snapshot changes. Equal values mean `snapshot()` is unchanged.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Forces the next poll to re-list `root`. The owner calls this on a power-supply uevent, so a
@@ -476,7 +485,10 @@ impl SysfsPower {
         self.next_poll = plan.next_poll;
         self.resubscribe |= plan.resubscribe;
         let changed = next != self.snapshot;
-        self.snapshot = next;
+        if changed {
+            self.snapshot = next;
+            self.revision = self.revision.wrapping_add(1);
+        }
         changed
     }
 

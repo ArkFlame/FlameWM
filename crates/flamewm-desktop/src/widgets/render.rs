@@ -394,16 +394,24 @@ fn sync_card_content(
             slot,
             widget,
         )?,
-        WidgetKind::Custom => {
-            if let Some(buffer) = editing {
-                document.text(
-                    &format!("{id}-editor"),
-                    projection::caret_text(buffer, true),
-                )?;
-            } else if let Some(placeholders) = placeholders {
-                sync_custom(document, id, widget, placeholders)?;
-            }
-        }
+        WidgetKind::Custom => sync_custom_card(document, id, widget, editing, placeholders)?,
+    }
+    Ok(())
+}
+
+/// Custom card text: the live editor buffer while the template is being edited, otherwise the
+/// expanded template. Reads no `DesktopState`, so callers can pass a borrowed widget.
+fn sync_custom_card(
+    document: &mut impl UiDocumentAccess,
+    id: &str,
+    widget: &Widget,
+    editing: Option<&str>,
+    placeholders: Option<&Placeholders>,
+) -> Result<(), String> {
+    if let Some(buffer) = editing {
+        document.text(&format!("{id}-editor"), projection::caret_text(buffer, true))?;
+    } else if let Some(placeholders) = placeholders {
+        sync_custom(document, id, widget, placeholders)?;
     }
     Ok(())
 }
@@ -448,13 +456,14 @@ fn sync_wall_time_slots(
                 sync_clock(document, id, widget, time, accent)?;
             }
             WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
+            // A clock template draws from the borrow too: its text needs no `&mut state`, so the
+            // per-second path does not clone the widget.
+            WidgetKind::Custom => {
+                let editing = editing_buffer(state, widget);
+                sync_custom_card(document, id, widget, editing.as_deref(), placeholders)?;
+            }
             _ => {
                 let widget = widget.clone();
-                let editing = if widget.kind == WidgetKind::Custom {
-                    editing_buffer(state, &widget)
-                } else {
-                    None
-                };
                 sync_card_content(
                     document,
                     state,

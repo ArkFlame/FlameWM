@@ -26,10 +26,11 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 }
 
 use super::damage_plan::{
-    DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
+    DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
-    planning_base_after_paint, pointer_gesture_ended, region_translucent, stroke_coverage_xor,
-    tile_damage_enabled, tile_damage_env_override, tile_damage_strips,
+    planning_base_after_paint, pointer_gesture_ended, region_translucent,
+    stroke_coverage_xor_into, tile_damage_enabled, tile_damage_env_override,
+    tile_damage_strips_into,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -299,7 +300,10 @@ impl X11App {
         let base_valid = std::mem::take(&mut self.region_plan_base_valid);
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
-        let mut strips: Vec<PixelRegion> = Vec::new();
+        // Scratch buffers from the previous redraw: taken here, cleared by the `_into` fills, and handed
+        // back below on every path that does not consume them.
+        let mut strips: Vec<PixelRegion> = std::mem::take(&mut self.region_strips_scratch);
+        strips.clear();
         // True when `strips` are the exact tile union: they must paint as they are, not via the cost
         // model's bounding-box `MergedRegion`.
         let mut tile_exact = false;
@@ -365,29 +369,44 @@ impl X11App {
             plan = plan_region_paint(plan_input);
             if let RedrawPlan::Region(region) = plan {
                 if let Some(old) = previous.as_ref() {
-                    strips = stroke_coverage_xor(
+                    // On `None` the fill leaves `strips` empty, as `unwrap_or_default` did.
+                    let _ = stroke_coverage_xor_into(
                         &old.commands,
                         &fresh,
                         scale,
                         region,
                         (self.width, self.height),
-                    )
-                    .unwrap_or_default();
+                        &mut strips,
+                    );
                 }
                 // Desktop tile plan (`FLAMEWM_RENDER_TILE_DAMAGE=1`, default off): exact changed-tile
                 // strips replace the bounding box that `plan_damage_paint` measures when stroke strips
                 // are empty. Region is already enabled here (`plan_region_paint` returned Region).
-                if let Some(tile) = tile_damage_strips(
+                // The tile fill goes into the second scratch; on success the two swap, so `strips`
+                // holds the tile union and the stroke buffer is kept for the next frame.
+                let mut tile_strips = std::mem::take(&mut self.tile_strips_scratch);
+                if tile_damage_strips_into(
                     desktop_tile_damage_enabled(self.role, tile_damage_env_override()),
                     previous.as_ref().map(|cached| cached.commands.as_slice()),
                     &fresh,
                     (self.width, self.height),
                     translucent,
                     &strips,
+                    &mut tile_strips,
                 ) {
-                    strips = tile;
+                    std::mem::swap(&mut strips, &mut tile_strips);
                     tile_exact = true;
                 }
+                self.tile_strips_scratch = tile_strips;
+            }
+            if !matches!(plan, RedrawPlan::Region(_)) {
+                // No region paint consumes `strips`: keep the buffer for the next redraw.
+                self.region_strips_scratch = std::mem::take(&mut strips);
+            }
+            // The previous list has been diffed; hand its buffer back so the next hover rebuild
+            // fills it instead of allocating a new command list.
+            if let Some(old) = previous {
+                self.paint_nodes.recycle_commands(old.commands);
             }
             // Real scene complexity for one command-replay pass, measured from the same rebuilt
             // list the region painter will borrow; not a zero placeholder.
@@ -452,6 +471,8 @@ impl X11App {
                             eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}");
                         }
                     }
+                    // The region rects were only borrowed by the paint: keep their buffer for the next frame.
+                    self.region_strips_scratch = regions;
                 }
                 // A final frame, stale base or cheaper full repaint goes through paint_full below,
                 // which always presents and restores the full-base latch.

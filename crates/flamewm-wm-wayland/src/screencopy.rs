@@ -504,12 +504,18 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// when its buffer cannot take the pixels; a `copy_with_damage` frame also gets a full-frame
 /// `damage` event between `flags` and `ready`, as in wlroots and jay. Dead frames are skipped.
 pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
+    // Dead frames take no pixels, so a readback whose copies all died skips the frame-sized
+    // conversion entirely.
+    let live = live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive());
+    if live.is_empty() {
+        return;
+    }
     XRGB_SCRATCH.with_borrow_mut(|xrgb| {
         if !xrgb_rows_into(rgba, width, height, flip_rows, xrgb) {
-            fail(pending);
+            fail(live);
             return;
         }
-        for copy in live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive()) {
+        for copy in live {
             match write_buffer(&copy.buffer, width, height, xrgb.as_slice()) {
                 Ok(()) => {
                     let (hi, lo, nsec) = timestamp();

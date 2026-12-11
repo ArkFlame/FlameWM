@@ -157,6 +157,8 @@ pub struct PowerProvider {
     cpu: CpuSampler,
     menu_open: bool,
     started: bool,
+    /// Bumped only when `snapshot` content changes. Read via [`Self::revision`].
+    revision: u64,
 }
 
 impl PowerProvider {
@@ -182,7 +184,25 @@ impl PowerProvider {
             cpu: CpuSampler::default(),
             menu_open: false,
             started: false,
+            revision: 0,
         })
+    }
+
+    /// Counter of published-state changes. Equal values mean `snapshot()` is unchanged.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The single write point for the published `UPower` snapshot. Bumps the revision only when
+    /// the content differs. Returns whether it changed.
+    fn publish(&mut self, next: PowerSnapshot) -> bool {
+        if next == self.snapshot {
+            return false;
+        }
+        self.snapshot = next;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// Subscribes to `DisplayDevice` property changes and requests one full property read.
@@ -306,7 +326,11 @@ impl PowerProvider {
 
     fn clear_cpu(&mut self) {
         self.cpu.reset();
-        self.snapshot.cpu_percent = None;
+        let next = PowerSnapshot {
+            cpu_percent: None,
+            ..self.snapshot
+        };
+        self.publish(next);
     }
 
     /// One CPU sample tick, called only by the reactor-owned timer while the menu is open.
@@ -316,19 +340,20 @@ impl PowerProvider {
             return false;
         }
         let percent = read_cpu_ticks().and_then(|ticks| self.cpu.sample(ticks));
-        if self.snapshot.cpu_percent == percent {
-            return false;
-        }
-        self.snapshot.cpu_percent = percent;
-        true
+        let next = PowerSnapshot {
+            cpu_percent: percent,
+            ..self.snapshot
+        };
+        self.publish(next)
     }
 
     fn mark_unavailable(&mut self) {
-        self.snapshot = PowerSnapshot {
+        let next = PowerSnapshot {
             available: ServiceAvailability::Unavailable,
             cpu_percent: self.snapshot.cpu_percent,
             ..PowerSnapshot::default()
         };
+        self.publish(next);
     }
 
     fn apply_properties(&mut self, item: Option<&MessageItem>) {
@@ -361,7 +386,7 @@ impl PowerProvider {
             snapshot.power_rate_mw = None;
         }
         snapshot.available = ServiceAvailability::Available;
-        self.snapshot = snapshot;
+        self.publish(snapshot);
     }
 }
 

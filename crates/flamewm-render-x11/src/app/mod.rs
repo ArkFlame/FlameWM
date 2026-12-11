@@ -436,6 +436,11 @@ pub(crate) struct X11App {
     /// backdrop). A region paint may reuse the backbuffer's backdrop only while it matches the
     /// installed one. Stale values are harmless: every paint records the current pixmap.
     pub(crate) surface_backdrop_painted: Option<Pixmap>,
+    /// Reused region-rect buffer for the redraw planner (stroke strips, then the paint clips).
+    /// Taken with `mem::take` at the top of `redraw` and handed back on every path.
+    pub(crate) region_strips_scratch: Vec<damage_plan::PixelRegion>,
+    /// Second reused buffer: the tile-damage fill, swapped with the stroke buffer on success.
+    pub(crate) tile_strips_scratch: Vec<damage_plan::PixelRegion>,
     pub(crate) node_backdrops: surface_backdrop::NodeBackdropCache,
     /// Initial stand-alone window stays unmapped until the first complete scene copy.
     initial_map_pending: bool,
@@ -929,6 +934,8 @@ impl X11App {
             shadow_images: Default::default(),
             window_backdrop_painted: None,
             surface_backdrop_painted: None,
+            region_strips_scratch: Vec::new(),
+            tile_strips_scratch: Vec::new(),
             window_backdrop: config
                 .backdrop
                 .clone()

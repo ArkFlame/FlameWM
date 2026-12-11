@@ -13,8 +13,6 @@ pub(super) const STARTUP_HEAP_TRIM_DELAY: std::time::Duration = std::time::Durat
 /// CPU sample cadence while the battery menu is open.
 pub(super) const POWER_CPU_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Returns `(sample_now, next_due)`. The deadline is `None` unless the battery menu is open, and
-/// the first open samples immediately so the CPU baseline starts without waiting a full interval.
 /// Runs one battery-menu CPU tick: the sampler is called only when the gate says a sample is due.
 /// Returns whether the published CPU sample changed, plus the next deadline to arm.
 pub(super) fn tick_power_cpu(
@@ -27,6 +25,8 @@ pub(super) fn tick_power_cpu(
     (sample_due && sample(), next)
 }
 
+/// Returns `(sample_now, next_due)`. The deadline is `None` unless the battery menu is open, and
+/// the first open samples immediately so the CPU baseline starts without waiting a full interval.
 pub(super) fn advance_power_cpu_sampling(
     menu_open: bool,
     next_due: Option<Instant>,

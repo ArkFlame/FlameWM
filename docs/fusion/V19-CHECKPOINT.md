@@ -165,3 +165,45 @@ Each is independent unless noted. A brief that needs a build says so and waits f
 - Carried corrections: the "no caller of `note_output_flip`" claim (30fps doc) is false; `pacing_hold_enabled` lives in `drm/sync.rs`; the cursor and idle docs may have read a smithay source that is not the build input.
 - Tests in slices 7, 8 and 14 were written in earlier sessions and have never run. No new tests were written in this pass.
 - Carried from the previous ledger, not re-verified: `drm/events.rs:554-556` doc comment (item 21).
+
+## 9. Segment 3 slices (UNBUILT, UNTESTED)
+
+Source: `git log` and `git status` at this pass, plus the user's slice list. Mechanisms are summaries, not line-verified. Every slice is UNBUILT and UNTESTED. "Review" means no independent review is recorded; the author's own read is the only check so far.
+
+| slice | files | mechanism | risk | review |
+|---|---|---|---|---|
+| Pulse incremental enumeration (committed 1e6d244a2) | integrations-linux `pulse.rs` | Per-object incremental enumeration, 20 ms coalesce, epoch guard, emit dedupe. | Missed removal if the epoch guard is wrong; up to 20 ms added latency. | Open. Section 2a asks for a separate `pulse.rs` review (+724/-277). |
+| Shortcuts diff-grab commit | x11-desktop `shortcuts.rs` | Commits the diff-grab shortcut path. | Shortcut routing regression if the grab is not released. | Not reviewed. |
+| Clipboard keeper own-window adoption | clipboard `keeper.rs`, `owner.rs` | Keeper adopts selection ownership for its own window. | Ownership loop or lost selection on owner change. | Not reviewed. |
+| Occlusion thread_local scratch | wm-wayland `model/occlusion.rs` | `occluded_into` / `with_occluded` reuse a thread_local buffer instead of allocating. | Reentrant borrow panic if a call nests. | Not reviewed. |
+| X11 brightness 1 s gate, `brightness_due_in` wake | integrations-linux power/backlight files (exact file not confirmed in this pass) | Brightness reads at most once per second; a wake fires when the next read is due. | Stale brightness up to 1 s; a missed wake leaves the value stale. | Not reviewed. |
+| Notify wake via bus method call, NotificationClosed dismissal | screenshot `notify.rs` (owner to confirm) | Wakes via a bus method call; handles NotificationClosed dismissal. | Dismissed notifications not cleared if the signal is missed. | Not reviewed. |
+| Render-x11 scroll buffer recycle; region/tile strip `_into` scratch | render-x11 `app/scroll.rs`, `app/render.rs`, `app/render/paint_region.rs`, `app/damage_plan.rs` | Recycles the scroll buffer; region and tile strips fill caller scratch via `_into`. | Stale pixels if a recycled buffer is not cleared to the new size. | Not reviewed. |
+| Tar writer scratch + Prefetch | archiver `writer.rs` | Reuses writer scratch; prefetches the next entry. | Prefetch read past a corrupt entry; scratch aliasing. | Not reviewed. |
+| Downloads settle `noted` gating; vanished-name ignore fix | desktop `downloads.rs` | Gates on a `noted` flag after the settle period; ignores names that vanish. | A download shown too early or never shown. | Not reviewed. |
+| Network/power revision gating (snapshot_cache, PublishedIntegrationRevisions, panels_revision work-area gate) | integrations-linux `network_manager/actions.rs`, `network_manager/mod.rs`, `network_slot.rs`, `power.rs`, `power_sysfs.rs`; `panels_revision` location not in this pass's status list | Publishes only when the revision changes; work-area recompute gated on `panels_revision`. | A skipped publish when the revision is not bumped on a real change. | Not reviewed. |
+| dbus signature Cow / from_slice | control-dbus `lib.rs` | Borrows signatures as Cow; parses with `from_slice`. | Borrowed data outliving its source. | Not reviewed. |
+| Snapshot signal content dedupe (PublishedState; NameOwnerChanged reset) | integrations-linux or shell `runtime/state.rs` (owner to confirm) | Suppresses a signal whose content equals the last published state; a NameOwnerChanged resets the state. | A suppressed change after a service restart if the reset is missed. | Not reviewed. |
+| Scanout: software-cursor eligibility (`no_software_cursor`, hidden-pointer exempt) | wm-wayland `drm/mod.rs`, `drm/events.rs` | A hidden pointer is exempt from the software-cursor eligibility check. | Cursor drawn or missing on a plane that cannot take it. | Not reviewed. |
+| Scanout: opaque_region ARGB opaque candidate | wm-wayland `drm/mod.rs`, `render/mod.rs` | An ARGB surface with an opaque region is a scanout candidate. | Alpha artifacts if the opaque region is wrong. | Not reviewed. |
+| Scanout: REJECTION_REASONS 20 slots | wm-wayland `drm/mod.rs` | Expands the rejection reason table to 20 slots. | Index overflow if a reason is added past 20. | Not reviewed. |
+| Scanout: scanout_hold reset on plane_not_assigned | wm-wayland `drm/mod.rs` | Clears `scanout_hold` when the plane is not assigned. | Hold cleared too early and scanout flaps. | Not reviewed. |
+| Applications catalog `from_dirs_shared`, borrowing `desktop_entry_group`, env-keyed view cache | applications `app_catalog.rs`, `desktop_entry.rs` | Shares directory scans; borrows the entry group; caches the view keyed on the environment. | Stale view when the environment changes but the key does not. | Not reviewed. |
+| icon_service `drop_unresolved` on theme install | integrations-linux `icon_service.rs`, `icon_service/cache.rs` | Drops unresolved cache entries when a theme is installed. | Extra lookups after install only. | Not reviewed. |
+| Switcher `AppliedSwitcher::record`, highlight-only repaint; Arc rgba change (in flight) | shell `switcher.rs` | Records the applied switcher state; repaints only the highlight. Arc rgba change still in flight. | Highlight drawn without the rest of the list if the record is stale. | Not reviewed; in flight. |
+| Terminal BATCH_BYTES 8 KiB | terminal `session.rs`, `wake.rs` | Caps batched output at 8 KiB per wake. | Latency under heavy output; throughput change unmeasured. | Not reviewed. |
+| Desktop widgets: resume `media_dirty` clear; `sync_custom_card` | desktop `widgets/lifecycle.rs`, `widgets/render.rs` | Clears `media_dirty` on resume; syncs the custom card. | Media card stale after resume if the clear runs too early. | Not reviewed. |
+| Desktop main.rs marquee widget-poll spin fix (in flight) | desktop `main.rs` (not in the visible status list) | Stops a marquee widget poll from spinning. | Still in flight; no effect verified. | Not reviewed; in flight. |
+| Screencopy ShmSlot reuse keyed on frame Ready/Failed and announced format | wm-wayland `screencopy.rs` | Reuses a ShmSlot only after its frame is Ready or Failed and the format matches the announced one. | Reuse of a slot still in use if the state is wrong. | Not reviewed. |
+| Screenshot recording zero-fill removal | screenshot `wayland.rs` | Removes the zero-fill of the recording buffer. | Stale or uninitialised frame content if the writer does not overwrite the full buffer. | Not reviewed. |
+
+## 10. Open / next
+
+- Runtime verification of 30 fps and the roughly 20 px cursor offset. Needs builds and an authorized capture; neither has run.
+- Hover restyle scope audit (`docs/fusion/V19-hover-restyle.md`).
+- Start menu ghost (section 3c).
+- wm-x11 switcher: damage watches kept alive while the switcher is closed.
+- `region_covers`: compare surface size, not only position.
+- `settings_dict`: deep-clone API.
+- BOM handling in `.desktop` parsing.
+- WindowsSnapshot consumers: list and check each one.

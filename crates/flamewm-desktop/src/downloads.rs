@@ -167,6 +167,8 @@ struct Tracked {
     stat: Option<(u64, Option<SystemTime>)>,
     changed_at: Instant,
     finished: bool,
+    /// A note for this name arrived since the last stat pass, so it must be stat'ed now.
+    noted: bool,
 }
 
 pub struct Organizer {
@@ -427,16 +429,28 @@ impl Organizer {
                 stat: None,
                 changed_at: now,
                 finished: false,
+                noted: false,
             });
             entry.finished |= finished;
+            entry.noted = true;
         }
         *self.queue.borrow_mut() = notes;
 
-        // Stat each pending file in place; only names that need a move or a removal are copied
-        // out, so a settle poll allocates nothing for downloads that are still arriving.
+        // Stat only the files that need it: new or noted names, finished names, and names whose
+        // stability deadline has passed. A file still inside its quiet window with no note is
+        // left alone; growth is caught by the stat at its deadline, which only ever delays a move.
+        // Only names that need a move or a removal are copied out, so a settle pass allocates
+        // nothing for downloads that are still arriving.
         let mut due = Vec::new();
         let mut vanished = Vec::new();
         for (name, entry) in &mut self.tracked {
+            let settled_due = entry.finished
+                || now.saturating_duration_since(entry.changed_at) >= STABLE_AFTER;
+            let needs_stat = entry.noted || entry.stat.is_none() || settled_due;
+            entry.noted = false;
+            if !needs_stat {
+                continue;
+            }
             let stat = match fs::symlink_metadata(self.dir.join(name)) {
                 Ok(metadata) if metadata.file_type().is_file() => {
                     (metadata.len(), metadata.modified().ok())
@@ -497,7 +511,12 @@ impl Organizer {
                 Ok(_) => self.announce_first_move(),
                 Err(error) => {
                     eprintln!("desktop: downloads organizer left {name} in place: {error}");
-                    self.ignored.insert(name);
+                    // Only a file that is still there is a failed move. One that vanished between the
+                    // stat and the rename must not be ignored, or a file recreated under the same
+                    // name would have its notes dropped at ingest and never be organised.
+                    if fs::symlink_metadata(self.dir.join(&name)).is_ok() {
+                        self.ignored.insert(name);
+                    }
                 }
             }
         }
@@ -568,6 +587,12 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
             let Some(name) = event.name.and_then(|name| name.to_str()) else {
                 continue;
             };
+            // Partials (.crdownload, .part), hidden, temp and path-like names are never tracked or
+            // moved, so their events are dropped before a String is built. Browsers emit several
+            // notes per partial; this keeps those out of the queue entirely.
+            if !is_candidate_name(name) {
+                continue;
+            }
             let finished = event
                 .mask
                 .intersects(EventMask::CLOSE_WRITE | EventMask::MOVED_TO);

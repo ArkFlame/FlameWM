@@ -292,11 +292,14 @@ fn build_clipped(
     layout: &mut LayoutResult,
     interaction: Interaction,
     scratch: &mut PaintScratch,
+    mut out: Vec<PaintCommand>,
     mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>),
 ) -> Vec<PaintCommand> {
     let any_clip = clip_chains(document, layout, interaction, scratch);
     let full_order = std::mem::take(&mut layout.z_order);
-    let mut out = Vec::with_capacity(full_order.len());
+    // `out` is a recycled buffer from the caller; its contents are rebuilt from scratch.
+    out.clear();
+    out.reserve(full_order.len());
     {
         let PaintScratch {
             visible,
@@ -393,6 +396,7 @@ pub(crate) fn build_scrolled_paint(
         layout,
         interaction,
         &mut PaintScratch::default(),
+        Vec::new(),
         |layout, nodes, out| {
             layout.z_order.clear();
             layout.z_order.extend_from_slice(nodes);
@@ -415,6 +419,9 @@ pub(crate) struct PaintNodeCache {
     /// Boxed: most nodes of a large pooled document are hidden and keep only an empty slot.
     nodes: Vec<Option<Box<NodeEntry>>>,
     scratch: PaintScratch,
+    /// Command buffer handed back by the caller after the previous frame's list was diffed.
+    /// The next build fills it instead of allocating a fresh list on every hover.
+    spare: Vec<PaintCommand>,
     /// Document revision of the previous build: while it is unchanged, only was/is hovered,
     /// active or focused nodes can resolve a different style.
     revision: Option<u64>,
@@ -423,6 +430,17 @@ pub(crate) struct PaintNodeCache {
     hits: usize,
     #[cfg(test)]
     misses: usize,
+}
+
+impl PaintNodeCache {
+    /// Returns a command list that the caller no longer needs so the next build can reuse its
+    /// capacity. Keeps whichever buffer is larger.
+    pub(crate) fn recycle_commands(&mut self, mut buf: Vec<PaintCommand>) {
+        buf.clear();
+        if buf.capacity() > self.spare.capacity() {
+            self.spare = buf;
+        }
+    }
 }
 
 struct NodeEntry {
@@ -565,11 +583,13 @@ pub(crate) fn build_scrolled_paint_cached(
         cache.variables.clone_from(&document.variable_values);
     }
     let mut scratch = std::mem::take(&mut cache.scratch);
+    let spare = std::mem::take(&mut cache.spare);
     let out = build_clipped(
         document,
         layout,
         interaction,
         &mut scratch,
+        spare,
         |layout, nodes, out| {
             paint_memo(document, cache, interaction, layout, nodes, out);
         },

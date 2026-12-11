@@ -123,7 +123,9 @@ fn xrgb_to_rgba(src: &[u8], width: u32, height: u32, y_invert: bool) -> Option<V
 /// What the compositor announced and reported for one frame.
 #[derive(Default)]
 struct Frame {
-    format: Option<(u32, u32, u32)>,
+    /// Width, height, stride and the announced `wl_shm` format. The buffer must be created with
+    /// exactly this format: the compositor rejects a copy into a buffer whose format differs.
+    format: Option<(u32, u32, u32, Format)>,
     buffer_seen: bool,
     buffer_done: bool,
     y_invert: bool,
@@ -139,6 +141,36 @@ struct Client {
     frame: Frame,
     active_frame: Option<ObjectId>,
     available: bool,
+    /// The cached `wl_buffer` the compositor was asked to fill and has not finished with. Set before
+    /// `copy`, cleared on that frame's `ready` or `failed`: screencopy never promises a
+    /// `wl_buffer.release`, so the frame event is the only reliable end of use.
+    busy_buffer: Option<ObjectId>,
+}
+
+/// Geometry and format a cached shm slot was created for. A slot is reused only on an exact match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotKey {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: Format,
+    len: usize,
+}
+
+/// The shm file and `wl_buffer` kept across captures of one session. The pool is destroyed at
+/// creation: a `wl_buffer` stays valid after its pool is destroyed.
+struct ShmSlot {
+    key: SlotKey,
+    file: File,
+    buffer: WlBuffer,
+}
+
+/// Destroys the cached `wl_buffer` (if any) and forgets its busy state. The file closes on drop.
+fn retire(slot: &mut Option<ShmSlot>, client: &mut Client) {
+    if let Some(old) = slot.take() {
+        old.buffer.destroy();
+    }
+    client.busy_buffer = None;
 }
 
 impl Client {
@@ -191,6 +223,14 @@ pub struct Screencopy {
     shm: WlShm,
     /// Recycled RGBA buffer for region captures, handed back through [`Screencopy::recycle`].
     spare: Vec<u8>,
+    /// Shm file and buffer reused by every capture whose geometry matches.
+    slot: Option<ShmSlot>,
+}
+
+impl Drop for Screencopy {
+    fn drop(&mut self) {
+        retire(&mut self.slot, &mut self.client);
+    }
 }
 
 impl Screencopy {
@@ -231,6 +271,7 @@ impl Screencopy {
             output,
             shm,
             spare: Vec::new(),
+            slot: None,
         }))
     }
 
@@ -327,6 +368,7 @@ impl Screencopy {
         let image = receive(
             &mut self.queue,
             &mut self.client,
+            &mut self.slot,
             &self.shm,
             &self.qh,
             &frame,
@@ -341,6 +383,7 @@ impl Screencopy {
             }
             Err(error) => {
                 self.client.invalidate();
+                retire(&mut self.slot, &mut self.client);
                 eprintln!("flamewm-screenshot: screencopy failed ({error}); clearing session");
                 Err(error)
             }
@@ -399,6 +442,7 @@ where
 fn receive<T>(
     queue: &mut EventQueue<Client>,
     client: &mut Client,
+    slot: &mut Option<ShmSlot>,
     shm: &WlShm,
     qh: &QueueHandle<Client>,
     frame: &ZwlrScreencopyFrameV1,
@@ -431,25 +475,46 @@ fn receive<T>(
             break;
         }
     }
-    let (width, height, stride) = client
+    let (width, height, stride, format) = client
         .frame
         .format
         .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
     let len = frame_len(width, height, stride)?;
-    let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
-    let pool: WlShmPool = shm.create_pool(file.as_fd(), len as i32, qh, ());
-    let buffer: WlBuffer = pool.create_buffer(
-        0,
-        width as i32,
-        height as i32,
-        stride as i32,
-        Format::Xrgb8888,
-        qh,
-        (),
-    );
-    pool.destroy();
-    frame.copy(&buffer);
-    let result = (|| {
+    let key = SlotKey {
+        width,
+        height,
+        stride,
+        format,
+        len,
+    };
+    // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
+    // clearing. It is reused only when the compositor has released its buffer; otherwise it is
+    // replaced, which costs the old allocation but never shows stale pixels.
+    let reusable = slot.as_ref().is_some_and(|cached| {
+        cached.key == key && client.busy_buffer != Some(cached.buffer.id())
+    });
+    if !reusable {
+        retire(slot, client);
+        let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
+        let pool: WlShmPool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+        let buffer: WlBuffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            qh,
+            (),
+        );
+        pool.destroy();
+        *slot = Some(ShmSlot { key, file, buffer });
+    }
+    let cached = slot
+        .as_ref()
+        .ok_or_else(|| ScreencopyError::Failed("shm slot missing".into()))?;
+    client.busy_buffer = Some(cached.buffer.id());
+    frame.copy(&cached.buffer);
+    (|| {
         while !client.frame.ready && !client.frame.failed {
             if !dispatch_until(queue, client, stop, deadline)? {
                 return Ok(None);
@@ -463,10 +528,8 @@ fn receive<T>(
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        readback(&file, (width, height, len), client.frame.y_invert).map(Some)
-    })();
-    buffer.destroy();
-    result
+        readback(&cached.file, (width, height, len), client.frame.y_invert).map(Some)
+    })()
 }
 
 fn frame_len(width: u32, height: u32, stride: u32) -> Result<usize, ScreencopyError> {
@@ -504,7 +567,8 @@ fn read_region_with(
     let stride = width as usize * BPP;
     let row_bytes = rect.w as usize * BPP;
     let total = row_bytes * rect.h as usize;
-    buf.clear();
+    // Every byte of `buf` is overwritten by the reads below, so only the length change needs work:
+    // a recycled buffer of the same size is reused without a full-frame zero fill.
     buf.resize(total, 0);
     if row_bytes == stride {
         let first = if y_invert { rect.h - 1 } else { 0 };
@@ -699,13 +763,17 @@ impl Dispatch<WlShmPool, ()> for Client {
 
 impl Dispatch<WlBuffer, ()> for Client {
     fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wl_buffer::Event,
+        state: &mut Self,
+        proxy: &WlBuffer,
+        event: wl_buffer::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Only the release of the buffer we last copied into frees it for reuse.
+        if matches!(event, wl_buffer::Event::Release) && state.busy_buffer == Some(proxy.id()) {
+            state.busy_buffer = None;
+        }
     }
 }
 
@@ -732,16 +800,22 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
                 stride,
             } => {
                 frame.buffer_seen = true;
-                if matches!(format, WEnum::Value(Format::Xrgb8888 | Format::Argb8888)) {
-                    frame.format = Some((width, height, stride));
+                if let WEnum::Value(format @ (Format::Xrgb8888 | Format::Argb8888)) = format {
+                    frame.format = Some((width, height, stride, format));
                 }
             }
             Event::BufferDone => frame.buffer_done = true,
             Event::Flags {
                 flags: WEnum::Value(flags),
             } => frame.y_invert = flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
-            Event::Ready { .. } => frame.ready = true,
-            Event::Failed => frame.failed = true,
+            Event::Ready { .. } => {
+                frame.ready = true;
+                state.busy_buffer = None;
+            }
+            Event::Failed => {
+                frame.failed = true;
+                state.busy_buffer = None;
+            }
             _ => {}
         }
     }

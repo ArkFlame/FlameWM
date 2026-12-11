@@ -6,6 +6,7 @@ pub use mutation_queue::MutationDispatcher;
 #[cfg(test)]
 pub use mutation_queue::drain_queue_inline;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::time::Duration;
@@ -34,7 +35,7 @@ pub struct ControlServer {
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
-    published: RefCell<PublishedRevisions>,
+    published: RefCell<PublishedState>,
 }
 
 impl ControlServer {
@@ -46,7 +47,7 @@ impl ControlServer {
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
-            published: RefCell::new(PublishedRevisions::default()),
+            published: RefCell::new(PublishedState::default()),
         })
     }
 
@@ -65,6 +66,11 @@ impl ControlServer {
         let marquee_owner = &self.marquee_owner;
         let published = &self.published;
         pump.on_ready(|message| {
+            // Any owner change (a subscriber joined, left or was replaced) clears the payload cache,
+            // so the next snapshot reaches the new peer instead of being dropped as a repeat.
+            if is_name_owner_changed(message) {
+                *published.borrow_mut() = PublishedState::default();
+            }
             if let Some(name) = name_owner_lost(message) {
                 release_lost_capture_owner(dispatcher, host, capture_owner, &name);
                 if marquee_owner.borrow_mut().owner_lost(&name) {
@@ -380,6 +386,17 @@ mod marquee_owner_tests {
 
 const OWNER_CHANGED_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
+/// `true` for any `NameOwnerChanged` signal from the bus daemon.
+fn is_name_owner_changed(message: &Message) -> bool {
+    message.msg_type() == MessageType::Signal
+        && message
+            .interface()
+            .is_some_and(|interface| interface == "org.freedesktop.DBus")
+        && message
+            .member()
+            .is_some_and(|member| member == "NameOwnerChanged")
+}
+
 /// Returns the unique name when a `NameOwnerChanged` signal reports that name lost its owner.
 fn name_owner_lost(message: &Message) -> Option<String> {
     if message.msg_type() != MessageType::Signal
@@ -400,83 +417,98 @@ fn name_owner_lost(message: &Message) -> Option<String> {
     }
 }
 
-/// Snapshot revisions already written on this bus connection, per signal family.
+/// Payloads already written on this bus connection, per signal family.
 ///
-/// A snapshot signal carries the snapshot's compare-and-swap revision, which moves exactly when the
-/// content changes. Duplicates still reach this layer more than once (a panel snapshot queued by
-/// the window flush and again by the panel flush, a system snapshot from two provider updates in one
-/// turn). Writing it again re-marshals the whole dictionary for every subscriber with no state
-/// change, so a repeated revision is dropped before encoding. State lives per connection: a fresh
-/// connection publishes its first snapshot, and clients fetch their initial state on connect.
-#[derive(Debug, Default, Clone, Copy)]
-struct PublishedRevisions {
+/// Panels, topology, system and weather carry a revision that moves exactly when their content
+/// changes, so a repeated revision is dropped before encoding. Window, workspace and display
+/// snapshots are compared structurally against the last payload written: their revisions do not
+/// cover the whole content (window snapshots carry a max `state_generation`, workspace occupancy is
+/// derived from cached windows), so an equal revision can still mean new content. The full
+/// `ControlSignal` is kept, so an identical payload (revision included) is dropped and any real
+/// change is sent. Settings snapshots have derived keys published without a revision bump and always
+/// send.
+///
+/// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
+/// any new or replaced subscriber receive their first snapshot.
+#[derive(Debug, Default, Clone)]
+struct PublishedState {
     panels: Option<u64>,
     topology: Option<u64>,
     system: Option<u64>,
     weather: Option<u64>,
+    windows: Option<ControlSignal>,
+    workspaces: Option<ControlSignal>,
+    displays: Option<ControlSignal>,
 }
 
-impl PublishedRevisions {
-    /// Records `key` in `slot`; `true` when that same revision was already published.
-    fn seen(slot: &mut Option<u64>, key: u64) -> bool {
-        if *slot == Some(key) {
-            return true;
-        }
-        *slot = Some(key);
-        false
-    }
-
-    /// `true` when this signal repeats a snapshot revision already published on this connection.
-    ///
-    /// Only snapshots whose revision is proven to cover the whole payload are coalesced. Window
-    /// snapshots carry a max `state_generation` and workspace snapshots derive `occupancy` from the
-    /// cached windows, so equal revisions can still mean new content; settings snapshots have
-    /// derived keys that are published without a revision bump. Those always send.
-    fn already_published(&mut self, signal: &ControlSignal) -> bool {
+impl PublishedState {
+    /// `true` when `signal` repeats a payload already written on this connection.
+    fn is_repeat(&self, signal: &ControlSignal) -> bool {
         match signal {
             ControlSignal::PanelsSnapshotChanged { snapshot } => {
-                Self::seen(&mut self.panels, snapshot.revision)
+                self.panels == Some(snapshot.revision)
             }
-            ControlSignal::TopologyChanged { generation } => {
-                Self::seen(&mut self.topology, *generation)
-            }
+            ControlSignal::TopologyChanged { generation } => self.topology == Some(*generation),
             ControlSignal::SystemSnapshotChanged { snapshot } => {
-                Self::seen(&mut self.system, snapshot.revision)
+                self.system == Some(snapshot.revision)
             }
             ControlSignal::WeatherFeedChanged { snapshot } => {
-                Self::seen(&mut self.weather, snapshot.revision)
+                self.weather == Some(snapshot.revision)
             }
+            ControlSignal::WindowsSnapshotChanged { .. } => self.windows.as_ref() == Some(signal),
+            ControlSignal::WorkspacesSnapshotChanged { .. } => {
+                self.workspaces.as_ref() == Some(signal)
+            }
+            ControlSignal::DisplaysSnapshotChanged { .. } => self.displays.as_ref() == Some(signal),
             _ => false,
         }
     }
+
+    /// Remembers `signal` as the payload now on the wire. Called only after its send succeeded.
+    fn record(&mut self, signal: &ControlSignal) {
+        match signal {
+            ControlSignal::PanelsSnapshotChanged { snapshot } => {
+                self.panels = Some(snapshot.revision);
+            }
+            ControlSignal::TopologyChanged { generation } => self.topology = Some(*generation),
+            ControlSignal::SystemSnapshotChanged { snapshot } => {
+                self.system = Some(snapshot.revision);
+            }
+            ControlSignal::WeatherFeedChanged { snapshot } => {
+                self.weather = Some(snapshot.revision);
+            }
+            ControlSignal::WindowsSnapshotChanged { .. } => self.windows = Some(signal.clone()),
+            ControlSignal::WorkspacesSnapshotChanged { .. } => {
+                self.workspaces = Some(signal.clone());
+            }
+            ControlSignal::DisplaysSnapshotChanged { .. } => self.displays = Some(signal.clone()),
+            _ => {}
+        }
+    }
 }
 
-/// Encodes and writes one signal unless it repeats a snapshot revision already published.
+/// Encodes and writes one signal unless it repeats a payload already written.
 fn publish_signal(
     pump: &BusPump,
-    published: &RefCell<PublishedRevisions>,
+    published: &RefCell<PublishedState>,
     signal: &ControlSignal,
 ) -> FlameResult<()> {
     publish_with(published, signal, || send_signal(pump, signal))
 }
 
-/// Records the revision only after `send` succeeds. A failed send restores the prior cache so the
-/// next identical state is delivered instead of being dropped as a repeat.
+/// Records the payload only after `send` succeeds, so a failed send leaves the cache untouched and
+/// the next identical state is delivered instead of being dropped as a repeat.
 fn publish_with(
-    published: &RefCell<PublishedRevisions>,
+    published: &RefCell<PublishedState>,
     signal: &ControlSignal,
     send: impl FnOnce() -> FlameResult<()>,
 ) -> FlameResult<()> {
-    // Snapshot before `already_published` advances the slot, so a failed send can restore it.
-    let before = *published.borrow();
-    if published.borrow_mut().already_published(signal) {
+    if published.borrow().is_repeat(signal) {
         return Ok(());
     }
-    let result = send();
-    if result.is_err() {
-        *published.borrow_mut() = before;
-    }
-    result
+    send()?;
+    published.borrow_mut().record(signal);
+    Ok(())
 }
 
 fn send_signal(pump: &BusPump, signal: &ControlSignal) -> FlameResult<()> {
@@ -687,27 +719,44 @@ fn check_shape(value: &WireValue) -> FlameResult<()> {
     }
 }
 
-/// The D-Bus type of one encoded value. An empty array keeps the dict-row default.
-fn value_signature(value: &WireValue) -> String {
+/// The D-Bus type of one encoded value. An empty array keeps the dict-row default. Scalars borrow
+/// a static signature, so a snapshot's thousands of `{sv}` rows do not allocate one `String` each.
+fn value_signature(value: &WireValue) -> Cow<'static, str> {
     match value {
-        WireValue::Bool(_) => "b".to_owned(),
-        WireValue::U32(_) => "u".to_owned(),
-        WireValue::U64(_) => "t".to_owned(),
-        WireValue::I32(_) => "i".to_owned(),
-        WireValue::I64(_) => "x".to_owned(),
-        WireValue::String(_) => "s".to_owned(),
-        WireValue::StringArray(_) => "as".to_owned(),
-        WireValue::Bytes(_) => "ay".to_owned(),
-        WireValue::Array(items) => format!("a{}", element_signature(items)),
-        WireValue::Dict(_) => DICT_SIGNATURE.to_owned(),
+        WireValue::Bool(_) => Cow::Borrowed("b"),
+        WireValue::U32(_) => Cow::Borrowed("u"),
+        WireValue::U64(_) => Cow::Borrowed("t"),
+        WireValue::I32(_) => Cow::Borrowed("i"),
+        WireValue::I64(_) => Cow::Borrowed("x"),
+        WireValue::String(_) => Cow::Borrowed("s"),
+        WireValue::StringArray(_) => Cow::Borrowed("as"),
+        WireValue::Bytes(_) => Cow::Borrowed("ay"),
+        WireValue::Array(items) => Cow::Owned(format!("a{}", element_signature(items))),
+        WireValue::Dict(_) => Cow::Borrowed(DICT_SIGNATURE),
+    }
+}
+
+/// NUL-terminated signature of a non-container value. `Signature::from_slice` borrows it, where
+/// `Signature::new` would copy, append the terminator and reallocate for every boxed value.
+fn scalar_signature_z(value: &WireValue) -> Option<&'static str> {
+    match value {
+        WireValue::Bool(_) => Some("b\0"),
+        WireValue::U32(_) => Some("u\0"),
+        WireValue::U64(_) => Some("t\0"),
+        WireValue::I32(_) => Some("i\0"),
+        WireValue::I64(_) => Some("x\0"),
+        WireValue::String(_) => Some("s\0"),
+        WireValue::StringArray(_) => Some("as\0"),
+        WireValue::Bytes(_) => Some("ay\0"),
+        WireValue::Array(_) | WireValue::Dict(_) => None,
     }
 }
 
 /// The element type of an array: the first item's type, or the dict-row default when empty.
-fn element_signature(items: &[WireValue]) -> String {
+fn element_signature(items: &[WireValue]) -> Cow<'static, str> {
     items
         .first()
-        .map_or_else(|| DICT_SIGNATURE.to_owned(), value_signature)
+        .map_or(Cow::Borrowed(DICT_SIGNATURE), value_signature)
 }
 
 fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
@@ -738,8 +787,8 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
             // `append_dict` with the key and value signatures: `Signature::new("{sv}")` is
             // rejected by libdbus validation ("Dict entry not inside array") because a dict
             // entry is only valid inside an array.
-            let key_sig = Signature::new("s")?;
-            let value_sig = Signature::new("v")?;
+            let key_sig = Signature::from_slice("s\0")?;
+            let value_sig = Signature::from_slice("v\0")?;
             let mut result: Result<(), String> = Ok(());
             out.append_dict(&key_sig, &value_sig, |dict| {
                 for (key, item) in entries {
@@ -759,7 +808,10 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
 }
 
 fn append_variant(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
-    let inner = Signature::new(value_signature(value))?;
+    let inner = match scalar_signature_z(value) {
+        Some(zero_terminated) => Signature::from_slice(zero_terminated)?,
+        None => Signature::new(value_signature(value))?,
+    };
     let mut result: Result<(), String> = Ok(());
     out.append_variant(&inner, |boxed| result = append_value(boxed, value));
     result
@@ -800,14 +852,15 @@ fn read_value(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
 }
 
 fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
-    let signature = iter.signature().to_string();
-    if signature == "ay" {
+    // Borrow the signature through `Deref<str>`: the owned copy is not needed to compare it.
+    let signature = iter.signature();
+    if &*signature == "ay" {
         let bytes = iter
             .get::<&[u8]>()
             .ok_or_else(|| FlameError::invalid("D-Bus byte array is malformed"))?;
         return Ok(WireValue::Bytes(bytes.to_vec()));
     }
-    if signature == "as" {
+    if &*signature == "as" {
         // A non-string element from a client fails the get; it is an error, never a panic.
         let strings = iter
             .get::<Vec<String>>()
@@ -957,7 +1010,7 @@ mod tests {
 
     #[test]
     fn failed_send_leaves_cache_unadvanced_and_retries_identical_signal() {
-        let published = RefCell::new(PublishedRevisions::default());
+        let published = RefCell::new(PublishedState::default());
         let panels = |revision| ControlSignal::PanelsSnapshotChanged {
             snapshot: flamewm_api::panels::PanelsSnapshot {
                 revision,
@@ -995,9 +1048,25 @@ mod tests {
         );
     }
 
+    /// Publishes through the real cache and reports whether the signal reached the send step.
+    fn publish_counted(
+        published: &RefCell<PublishedState>,
+        signal: &ControlSignal,
+        sent: &RefCell<usize>,
+    ) -> bool {
+        let before = *sent.borrow();
+        publish_with(published, signal, || {
+            *sent.borrow_mut() += 1;
+            Ok(())
+        })
+        .expect("publish");
+        *sent.borrow() != before
+    }
+
     #[test]
     fn repeated_snapshot_revision_is_coalesced_before_encoding() {
-        let mut published = PublishedRevisions::default();
+        let published = RefCell::new(PublishedState::default());
+        let sent = RefCell::new(0);
         let panels = |revision| ControlSignal::PanelsSnapshotChanged {
             snapshot: flamewm_api::panels::PanelsSnapshot {
                 revision,
@@ -1006,14 +1075,74 @@ mod tests {
                 pinned_apps: Vec::new(),
             },
         };
-        assert!(!published.already_published(&panels(3)));
-        assert!(published.already_published(&panels(3)));
+        assert!(publish_counted(&published, &panels(3), &sent));
+        assert!(!publish_counted(&published, &panels(3), &sent));
         // A newer revision is a real state change and is published again.
-        assert!(!published.already_published(&panels(4)));
+        assert!(publish_counted(&published, &panels(4), &sent));
         // Requests and request-style signals carry no content revision, so they always send.
         let request = ControlSignal::LauncherToggleRequested;
-        assert!(!published.already_published(&request));
-        assert!(!published.already_published(&request));
+        assert!(publish_counted(&published, &request, &sent));
+        assert!(publish_counted(&published, &request, &sent));
+    }
+
+    #[test]
+    fn identical_window_workspace_and_display_payloads_are_coalesced() {
+        use flamewm_api::display::DisplaySnapshot;
+        use flamewm_api::workspace::WorkspaceSnapshot;
+        let published = RefCell::new(PublishedState::default());
+        let sent = RefCell::new(0);
+        let workspaces = |revision, occupancy: Vec<usize>| {
+            ControlSignal::WorkspacesSnapshotChanged {
+                snapshot: WorkspaceSnapshot {
+                    revision,
+                    count: 2,
+                    active_index: 0,
+                    last_index: None,
+                    occupancy,
+                    names: Vec::new(),
+                },
+            }
+        };
+        let displays = |generation| ControlSignal::DisplaysSnapshotChanged {
+            snapshot: DisplaySnapshot {
+                generation,
+                outputs: Vec::new(),
+                pending: None,
+            },
+        };
+        let windows = |revision| ControlSignal::WindowsSnapshotChanged {
+            revision,
+            windows: Vec::new(),
+        };
+
+        // First publish of each family always sends.
+        assert!(publish_counted(&published, &workspaces(5, vec![1, 0]), &sent));
+        assert!(publish_counted(&published, &displays(1), &sent));
+        assert!(publish_counted(&published, &windows(9), &sent));
+        // Exact repeats are dropped.
+        assert!(!publish_counted(&published, &workspaces(5, vec![1, 0]), &sent));
+        assert!(!publish_counted(&published, &displays(1), &sent));
+        assert!(!publish_counted(&published, &windows(9), &sent));
+        // Same revision with different content is a real change and must send.
+        assert!(publish_counted(&published, &workspaces(5, vec![0, 1]), &sent));
+        // A changed revision with identical content still sends: the revision is part of the payload.
+        assert!(publish_counted(&published, &windows(10), &sent));
+        assert!(publish_counted(&published, &displays(2), &sent));
+    }
+
+    #[test]
+    fn cleared_cache_resends_the_current_snapshot_to_a_new_peer() {
+        let published = RefCell::new(PublishedState::default());
+        let sent = RefCell::new(0);
+        let windows = ControlSignal::WindowsSnapshotChanged {
+            revision: 2,
+            windows: Vec::new(),
+        };
+        assert!(publish_counted(&published, &windows, &sent));
+        assert!(!publish_counted(&published, &windows, &sent));
+        // What a NameOwnerChanged does on the live connection.
+        *published.borrow_mut() = PublishedState::default();
+        assert!(publish_counted(&published, &windows, &sent));
     }
 
     #[test]
@@ -1241,7 +1370,7 @@ mod tests {
                     width: 64,
                     height: 36,
                     generation: 3,
-                    rgba: Vec::new(),
+                    rgba: std::sync::Arc::new(Vec::new()),
                 }),
             }],
         });

@@ -18,7 +18,7 @@ use x11rb::protocol::xfixes::{
 use x11rb::protocol::xproto::{Atom, Window};
 
 use crate::history::ClipHistory;
-use crate::{Clipboard, GET_TIMEOUT, err, intern};
+use crate::{Clipboard, GET_TIMEOUT, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
@@ -92,6 +92,9 @@ struct Keeper {
     history: ClipHistory,
     live: bool,
     kept: Option<(Window, u32)>,
+    /// Owner window of the text this keeper last re-served. Its `XFixes` notification is the
+    /// keeper's own echo, so it is adopted instead of re-reading the text it already holds.
+    own: Option<Window>,
 }
 
 impl Keeper {
@@ -100,6 +103,7 @@ impl Keeper {
             history: ClipHistory::new(),
             live: false,
             kept: None,
+            own: None,
         }
     }
 
@@ -110,8 +114,13 @@ impl Keeper {
                 self.history.clear();
                 self.live = false;
                 self.kept = None;
+                self.own = None;
             }
-            Action::Reserve => self.kept = None,
+            // The owner is gone, so the keeper's own window can no longer be the owner either.
+            Action::Reserve => {
+                self.kept = None;
+                self.own = None;
+            }
             Action::Skip | Action::Fetch => {}
         }
         pending
@@ -179,7 +188,14 @@ fn run(display: Option<&str>) -> Result<(), String> {
         }
         match state.advance(&note) {
             Action::Skip => continue,
+            // The keeper's own re-serve echoes back. The newest history item is that exact text,
+            // so adopt the generation and skip the TARGETS and text read-back.
+            Action::Fetch if state.live && state.own == Some(note.owner) => {
+                state.kept = Some((note.owner, note.selection_timestamp));
+            }
             Action::Fetch => {
+                // A foreign owner replaced the keeper's re-served text, so the echo guard no longer applies.
+                state.own = None;
                 let owner_targets = advertised(&clipboard, targets);
                 let text = if keepable(owner_targets.as_deref(), hint) {
                     clipboard.get_text().ok().flatten()
@@ -196,10 +212,18 @@ fn run(display: Option<&str>) -> Result<(), String> {
             }
             Action::Forget => {}
             Action::Reserve => {
-                if let Some(text) = state.history.iter().next().filter(|_| state.live)
-                    && let Err(error) = clipboard.set_text(text)
-                {
-                    eprintln!("flamewm: clipboard keeper could not re-serve text: {error}");
+                if let Some(text) = state.history.iter().next().filter(|_| state.live) {
+                    // Same owner as `Clipboard::set_text`, but keeps the window id for the echo above.
+                    match owner::spawn_owned(
+                        clipboard.display.clone(),
+                        "CLIPBOARD",
+                        codec::text_payloads(text),
+                    ) {
+                        Ok(window) => state.own = Some(window),
+                        Err(error) => {
+                            eprintln!("flamewm: clipboard keeper could not re-serve text: {error}");
+                        }
+                    }
                 }
             }
         }
@@ -283,11 +307,22 @@ mod tests {
     #[test]
     fn explicit_clear_forgets_history_and_generation() {
         let mut state = live_state(42, 7);
+        state.own = Some(9);
         let note = notify(NONE, SelectionEvent::SET_SELECTION_OWNER, 1, 7);
         assert_eq!(state.advance(&note), Action::Forget);
         assert_eq!(state.kept, None);
+        assert_eq!(state.own, None);
         assert!(!state.live);
         assert_eq!(state.history.iter().count(), 0);
+    }
+
+    #[test]
+    fn destroyed_owner_clears_the_own_window() {
+        let mut state = live_state(42, 7);
+        state.own = Some(42);
+        let note = notify(42, SelectionEvent::SELECTION_WINDOW_DESTROY, 42, 7);
+        assert_eq!(state.advance(&note), Action::Reserve);
+        assert_eq!(state.own, None);
     }
 
     #[test]

@@ -87,7 +87,8 @@ impl ApplicationSettings {
             .iter()
             .map(|p| p.join("applications"))
             .collect();
-        ApplicationCatalog::from_dirs(&dirs)
+        // Shared snapshot cache (same freshness as `from_dirs`); clone keeps the owned return type.
+        ApplicationCatalog::from_dirs_shared(&dirs).map(|catalog| (*catalog).clone())
     }
 
     /// Higher-priority desktop files mask lower-priority files, including Hidden entries.

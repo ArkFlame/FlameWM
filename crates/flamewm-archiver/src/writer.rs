@@ -20,8 +20,9 @@ use crate::progress::{COPY_BUFFER, Reporter, Tracked, copy_tracked};
 pub enum Writer {
     /// Zip with an optional AES-256 password applied to every file entry.
     Zip(zip::ZipWriter<File>, Option<String>),
-    /// Every tar variant shares this one builder; only `Sink` differs by compression.
-    Tar(tar::Builder<Sink>),
+    /// Every tar variant shares this one builder; only `Sink` differs by compression. The second
+    /// field is the read-ahead buffer, allocated once per archive and reused by every entry.
+    Tar(tar::Builder<Sink>, Vec<u8>),
 }
 
 impl Writer {
@@ -29,7 +30,10 @@ impl Writer {
         let file = File::create(path)?;
         Ok(match format {
             Format::Zip => Self::Zip(zip::ZipWriter::new(file), password.map(str::to_owned)),
-            other => Self::Tar(tar::Builder::new(Sink::create(other, file)?)),
+            other => Self::Tar(
+                tar::Builder::new(Sink::create(other, file)?),
+                vec![0; COPY_BUFFER],
+            ),
         })
     }
 
@@ -39,7 +43,7 @@ impl Writer {
                 let options = SimpleFileOptions::default().unix_permissions(mode & 0o777);
                 zip.add_directory(zip_name(name)?, options)?;
             }
-            Self::Tar(tar) => tar_dir(tar, name, mode)?,
+            Self::Tar(tar, _) => tar_dir(tar, name, mode)?,
         }
         Ok(())
     }
@@ -63,7 +67,7 @@ impl Writer {
                 zip.start_file(zip_name(name)?, options)?;
                 copy_tracked(data, zip, rep)?;
             }
-            Self::Tar(tar) => tar_file(tar, name, data, size, mode, rep)?,
+            Self::Tar(tar, scratch) => tar_file(tar, scratch, name, data, size, mode, rep)?,
         }
         Ok(())
     }
@@ -73,7 +77,7 @@ impl Writer {
             Self::Zip(zip, _) => {
                 zip.finish()?;
             }
-            Self::Tar(mut tar) => {
+            Self::Tar(mut tar, _) => {
                 tar.finish()?;
                 tar.into_inner()?.finish()?;
             }
@@ -193,8 +197,41 @@ fn tar_dir(tar: &mut tar::Builder<Sink>, name: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Read-ahead over a buffer the archive owns. `tar` copies each entry through a small internal
+/// chunk; refilling this buffer from the tracked source turns that into `COPY_BUFFER` reads, cutting
+/// the read syscalls per entry. The buffer is reused across entries, so no entry allocates.
+struct Prefetch<'a> {
+    inner: &'a mut dyn Read,
+    buf: &'a mut [u8],
+    pos: usize,
+    filled: usize,
+}
+
+impl Read for Prefetch<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.filled {
+            self.filled = loop {
+                match self.inner.read(&mut self.buf[..]) {
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            };
+            self.pos = 0;
+            if self.filled == 0 {
+                return Ok(0);
+            }
+        }
+        let n = (self.filled - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 fn tar_file(
     tar: &mut tar::Builder<Sink>,
+    scratch: &mut [u8],
     name: &Path,
     data: &mut dyn Read,
     size: u64,
@@ -202,12 +239,16 @@ fn tar_file(
     rep: &mut Reporter<'_>,
 ) -> Result<()> {
     let mut header = tar_header(tar::EntryType::Regular, size, mode & 0o777);
-    let tracked = Tracked::new(data, rep);
-    // `tar` copies through a small internal chunk. A buffered reader in front of the tracked
-    // source turns that into `COPY_BUFFER` prefetches, cutting the read syscalls per entry.
-    let mut buffered = io::BufReader::with_capacity(COPY_BUFFER, tracked);
-    let appended = tar.append_data(&mut header, name, &mut buffered);
-    drop(buffered);
+    let appended = {
+        let mut tracked = Tracked::new(data, rep);
+        let mut prefetch = Prefetch {
+            inner: &mut tracked,
+            buf: scratch,
+            pos: 0,
+            filled: 0,
+        };
+        tar.append_data(&mut header, name, &mut prefetch)
+    };
     appended.map_err(|err| rep.fail(err))?;
     Ok(())
 }

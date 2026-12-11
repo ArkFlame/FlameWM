@@ -173,8 +173,10 @@ impl Drop for ExitNotice {
 pub const FRAME: Duration = Duration::from_millis(16);
 
 /// Bytes one `Output` event may carry. Data the kernel already holds is merged into one event, so a flood costs one
-/// allocation, one channel message and one banner check per batch instead of one per few-KiB read.
-const BATCH_BYTES: usize = 32 * 1024;
+/// allocation, one channel message and one banner check per batch instead of one per few-KiB read. It is also the
+/// unit the UI's dispatch time budget is checked against: the budget is tested between events, so one event is the
+/// largest unchecked slice of parsing. At 8 KiB a dense escape-heavy batch parses in well under the 4 ms budget.
+const BATCH_BYTES: usize = 8 * 1024;
 /// Output bytes allowed in flight to the UI before the reader pauses (about 16 ms of a fast flood).
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// Kernel read size. Matches `BATCH_BYTES`, so one full batch is one `read` with no re-slicing on the flood path.
@@ -195,7 +197,7 @@ fn poll_budget(unsent: bool, last_wake: Option<Instant>, now: Instant) -> Option
 }
 
 /// Batches at or below this size sample the line-discipline flags: smaller output is where a prompt echo arrives, and
-/// a flood batch would otherwise pay an ioctl per 32 KiB just to read flags a running program is not changing.
+/// a flood batch would otherwise pay an ioctl per batch just to read flags a running program is not changing.
 const PROMPT_SAMPLE_BYTES: usize = 4096;
 
 /// Reads the PTY and forwards batches to the UI loop, writing the wake byte at most once per `FRAME`.
@@ -335,6 +337,14 @@ mod pacing_tests {
         assert_eq!(READ_BYTES, BATCH_BYTES);
         assert!(MAX_QUEUED_BYTES >= BATCH_BYTES * 2);
     }
+
+    /// One event is the largest span the dispatch budget cannot interrupt, so batches stay small enough that a
+    /// dispatch's byte budget still spans many events (fine-grained time checks) and one event stays under 8 KiB.
+    #[test]
+    fn a_batch_is_small_enough_for_the_dispatch_time_budget_to_bite() {
+        assert!(BATCH_BYTES <= 8 * 1024);
+        assert!(crate::wake::OUTPUT_BUDGET / BATCH_BYTES >= 16);
+    }
 }
 
 #[cfg(test)]
@@ -417,7 +427,7 @@ mod tests {
             pixel_height: 0,
         };
         let session = Session::start(1, &launch, size, 0, events_tx, writer).expect("start flood");
-        // The reader fills toward the cap (32 KiB batches), then pauses.
+        // The reader fills toward the cap (BATCH_BYTES batches), then pauses.
         std::thread::sleep(Duration::from_secs(2));
         let before = session.queued.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(300));

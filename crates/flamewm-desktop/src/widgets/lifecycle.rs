@@ -44,6 +44,9 @@ pub(crate) fn set_obscured(
             state.widgets.obscured = false;
             // Media was only drained while covered: reconcile and publish it before the sample.
             refresh_media(state);
+            // The full sync below reads the reconciled media, so the dirty flag it set is spent;
+            // leaving it set made the next poll run one more no-op sync.
+            state.widgets.media_dirty = false;
             state.widgets.sync_key = None;
             state.widgets.sample();
             state.widgets.arm(Instant::now());
