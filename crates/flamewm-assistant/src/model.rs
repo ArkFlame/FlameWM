@@ -168,6 +168,16 @@ pub struct Row<'a> {
     pub text: &'a str,
 }
 
+/// Layout of the streaming reply kept between deltas. Text up to the last line break is finished:
+/// a break ends its paragraph, so that paragraph's line count never changes as more text arrives.
+/// `done` bytes of the pending text are counted in `lines`; only the open paragraph is laid out
+/// again on each delta.
+#[derive(Debug, Default, Clone, Copy)]
+struct StreamLayout {
+    done: usize,
+    lines: usize,
+}
+
 /// Loaded slice of the chat (`lo..hi` in seq numbers), the viewport, and the streaming reply.
 #[derive(Debug, Default)]
 pub struct History {
@@ -183,6 +193,8 @@ pub struct History {
     pending: Option<String>,
     /// Bubble heights by seq: `(text length, pixels)`.
     heights: RefCell<HashMap<u64, (usize, usize)>>,
+    /// Line count of the finished paragraphs of `pending`; reset whenever `pending` is replaced.
+    stream: RefCell<StreamLayout>,
 }
 
 impl History {
@@ -199,6 +211,7 @@ impl History {
             follow: true,
             pending: None,
             heights: RefCell::default(),
+            stream: RefCell::default(),
         };
         history.top = history.max_top();
         Ok(history)
@@ -221,11 +234,57 @@ impl History {
         self.msgs.len().saturating_sub(count)
     }
 
+    /// Height of the streaming bubble. Equal to `bubble_px(text)`, but the finished paragraphs are
+    /// counted once: a delta lays out only the text after the last line break, not the whole reply.
     fn pending_height(&self) -> usize {
-        self.pending
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .map_or(0, bubble_px)
+        let Some(text) = self.pending.as_deref().filter(|text| !text.is_empty()) else {
+            return 0;
+        };
+        let mut stream = self.stream.borrow_mut();
+        if stream.done > text.len() || !text.is_char_boundary(stream.done) {
+            *stream = StreamLayout::default();
+        }
+        let done = stream.done;
+        let mut lines = stream.lines;
+        let mut end = done;
+        if let Some(at) = text[done..].rfind('\n') {
+            let finished_end = done + at + 1;
+            let finished = &text[done..finished_end];
+            if !finished.contains('\r') {
+                // `finished` ends with the break: its last piece is the empty start of the next line.
+                let body = &finished[..finished.len() - 1];
+                lines += body
+                    .split('\n')
+                    .map(|paragraph| {
+                        flamewm_render_core::layout_text(
+                            paragraph,
+                            BODY_PX,
+                            BUBBLE_TEXT_PX,
+                            flamewm_render_core::TextWrap::Wrap,
+                            false,
+                        )
+                        .lines
+                        .len()
+                    })
+                    .sum::<usize>();
+                end = finished_end;
+            }
+        }
+        // A carriage return changes where paragraphs break, so text holding one is measured whole.
+        if text[end..].contains('\r') {
+            return bubble_px(text);
+        }
+        let tail = flamewm_render_core::layout_text(
+            &text[end..],
+            BODY_PX,
+            BUBBLE_TEXT_PX,
+            flamewm_render_core::TextWrap::Wrap,
+            false,
+        );
+        stream.done = end;
+        stream.lines = lines;
+        let height = tail.line_height * (lines + tail.lines.len()) as f32;
+        height.ceil() as usize + BUBBLE_PAD_PX
     }
 
     /// Records a message that was just appended to the store with seq `msg.seq`.
@@ -254,6 +313,7 @@ impl History {
     /// Replaces the streaming text. `None` ends the turn.
     pub fn set_pending(&mut self, text: Option<String>) {
         self.pending = text;
+        *self.stream.get_mut() = StreamLayout::default();
         if self.follow {
             self.top = self.max_top();
         }
@@ -269,6 +329,7 @@ impl History {
     /// Ends the streaming turn and returns the text streamed so far.
     pub fn take_pending(&mut self) -> Option<String> {
         let text = self.pending.take();
+        *self.stream.get_mut() = StreamLayout::default();
         if self.follow {
             self.top = self.max_top();
         }
@@ -448,6 +509,30 @@ mod tests {
             .into_iter()
             .map(|row| row.text.to_owned())
             .collect()
+    }
+
+    #[test]
+    fn streamed_bubble_height_matches_the_whole_text_layout() {
+        let mut history = History::default();
+        history.set_pending(Some(String::new()));
+        let mut whole = String::new();
+        let deltas = [
+            "Hello there,\n",
+            "a reply that is long enough to wrap across several lines of the bubble ",
+            "and keeps going\n\n",
+            "\n",
+            "tail with   spaces",
+            "\nlast",
+        ];
+        for delta in deltas {
+            history.append_pending(delta);
+            whole.push_str(delta);
+            assert_eq!(
+                history.pending_height(),
+                bubble_px(&whole),
+                "after {whole:?}"
+            );
+        }
     }
 
     #[test]

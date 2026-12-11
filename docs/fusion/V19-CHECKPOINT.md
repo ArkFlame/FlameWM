@@ -207,3 +207,37 @@ Source: `git log` and `git status` at this pass, plus the user's slice list. Mec
 - `settings_dict`: deep-clone API.
 - BOM handling in `.desktop` parsing.
 - WindowsSnapshot consumers: list and check each one.
+
+## 11. Segment 4 slices (UNBUILT, UNTESTED)
+
+Source: commit messages (`18142e348`, `568889b6c`, `3fbf28c53`), the uncommitted status list, and the user's slice list for this pass. File lists are the owner's stated files where given; they are not line-verified here. Every slice is UNBUILT and UNTESTED. "Review" means no independent review is recorded.
+
+| slice | files | mechanism | risk | review |
+|---|---|---|---|---|
+| Icon service epoch refusal (committed 18142e348) | integrations-linux `icon_service.rs`, `icon_service/cache.rs` | Refuses unresolved results whose epoch is stale; drops unresolved results on theme install. | A valid unresolved result refused by a wrong epoch costs only extra lookups. | Not reviewed. |
+| Hover relayout + `hover_moves_layout` get() guard (committed 568889b6c) | desktop/shell hover path (exact files per commit 568889b6c, not listed in this pass) | Relayouts on a layout-moving `:hover`; the get() guard limits when that runs. | Hover jitter or relayout thrash if the guard misses a case. | Not reviewed. |
+| Pointer-busy 100 ms background floor (committed 568889b6c) | background service scheduling (files per 568889b6c, not listed in this pass) | Background work runs at most every 100 ms while the pointer is busy. | Up to 100 ms added latency for background updates while the pointer is busy. | Not reviewed. |
+| Lock displays bootstrap, newest-generation ordering (committed 568889b6c) | lock display bootstrap (files per 568889b6c, not listed in this pass) | Bootstraps lock displays and orders them by newest generation. The generation floor was removed after review. | An older generation accepted if ordering is wrong; the floor removal is the reviewed change. | Reviewed; generation floor removed after review. |
+| `.desktop` BOM strip + PATH index TTL (committed 568889b6c) | desktop entry parsing and PATH index (files per 568889b6c, not listed in this pass) | Strips a UTF-8 BOM from `.desktop` files; caches the PATH index with a TTL. | A newly installed binary missing from the PATH index until the TTL expires. | Not reviewed. |
+| Shared `Arc<Vec<u8>>` thumbnails + `WireValue::Bytes` Arc (committed 3fbf28c53) | shell switcher thumbnails, wire value type (files per 3fbf28c53) | Thumbnail bytes are shared end to end via `Arc`, avoiding copies. | A stale thumbnail if the cache key does not change with the content. | Not reviewed. |
+| Launch feedback: cached X session + mime failure cache (committed 3fbf28c53) | launch feedback path (files per 3fbf28c53) | Reuses the X session; caches mime lookup failures. | A cached mime failure suppresses retries after the fault is fixed until the cache resets. | Not reviewed. |
+| Explorer status-count gate (committed 3fbf28c53) | explorer status bar (files per 3fbf28c53) | Gates the status-count update on a changed count. | Status count stale if a change does not alter the count gate input. | Not reviewed. |
+| Start reopen scroll/selection reset before projection (committed 3fbf28c53) | Start menu (files per 3fbf28c53) | Resets scroll and selection on reopen, before the projection is built. | Projection built from stale selection if the order is wrong. | Not reviewed. |
+| Widgets split-borrow `CardCaches` + `NodeId` (uncommitted) | desktop `widgets/render.rs`, `widgets/sync.rs` | Splits the borrow of card caches; keys cache entries by `NodeId`. | Stale card after a node is reused under the same id. | Not reviewed. |
+| Platform settings `snapshot_cache` (uncommitted) | platform `services/settings.rs` | Caches the settings snapshot. | Stale settings if invalidation is missed. | Not reviewed. |
+| Assistant `StreamLayout` height cache (uncommitted) | assistant `model.rs` | Caches the streamed layout height. | Wrong height after streamed content changes without an invalidation. | Not reviewed. |
+| Terminal `FIND_LABEL` + generation-keyed `FIND_HIGHLIGHT` cache (uncommitted) | terminal `screen.rs`, `app/overlay.rs` | Caches the find label; keys highlight cache on a generation counter. | Stale highlight if the generation is not bumped on change. | Not reviewed. |
+| Explorer debug env `OnceLock` (uncommitted) | explorer `app/input.rs` | Reads the debug env var once. | Debug setting ignored if changed after first read. Debug path only. | Not reviewed. |
+| Surface controller reopen-mid-slide repaint (uncommitted) | render-x11 `surface_controller.rs`, `surface_controller/slide.rs` | Repaints when a surface is reopened mid-slide. | Missed or extra repaint during the slide. | Not reviewed. |
+| Screencopy `live_copies` early skip (uncommitted) | wm-wayland `screencopy.rs` | Skips work early when there are no live copies. | A needed copy skipped if `live_copies` is wrong. | Not reviewed. |
+| DRM hysteresis `held_frames` fix (uncommitted) | wm-wayland DRM hysteresis (`held_frames`; exact file not confirmed in this pass) | Corrects how held frames count toward scanout hysteresis. | Scanout flapping if the count is still wrong. | Not reviewed. |
+| `events.rs` frame-callback throttle (uncommitted) | wm-wayland `drm/events.rs` | Throttles frame callbacks. | Callback starvation on an idle output; see open items. | Not reviewed. |
+
+Open items carried into this segment:
+
+- Covered-layer and toplevel callback starvation on an idle output needs a re-arm timer in `drm/mod.rs`. Smithay's `last` only moves on send, so the throttle alone cannot re-arm.
+- Cursor offset candidate: hardware plane `output_local_origin` versus the software path scale. Needs the user's answer on single versus multi output, and hardware versus software cursor.
+- Tray hover Full-plan reason needs a live run with `FLAMEWM_DEBUG_PLAN=1`. NodeBackdrop is suspected but not confirmed.
+- x11 switcher damage keepalive design is in `docs/fusion/V19-x11-switcher-damage.md`.
+- `encode.rs` `settings_dict` double clone remains.
+- Explorer rubber-band per-frame coalescing needs a controller change.

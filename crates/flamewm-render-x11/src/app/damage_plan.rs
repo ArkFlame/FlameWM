@@ -389,7 +389,11 @@ pub(crate) fn region_scaled_from_env(value: Option<&str>) -> bool {
 pub(crate) fn region_scaled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        region_scaled_from_env(std::env::var("FLAMEWM_RENDER_REGION_SCALED").ok().as_deref())
+        region_scaled_from_env(
+            std::env::var("FLAMEWM_RENDER_REGION_SCALED")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
