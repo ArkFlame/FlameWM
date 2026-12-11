@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Queues `value` as the latest write for `key`, replacing any earlier unacknowledged value.
+fn queue_latest<V>(pending: &mut Vec<(String, V)>, key: &str, value: V) {
+    pending.retain(|(queued, _)| queued.as_str() != key);
+    pending.push((key.to_owned(), value));
+}
+
+/// Removes the queued entry an acknowledgement settles. Only an exact key and value match counts.
+fn remove_acknowledged<V: PartialEq>(pending: &mut Vec<(String, V)>, key: &str, value: &V) {
+    if let Some(index) = pending
+        .iter()
+        .position(|(queued, queued_value)| queued.as_str() == key && queued_value == value)
+    {
+        pending.remove(index);
+    }
+}
+
 impl<T: ControlTransport> SettingsApplication<T> {
     /// Starts a lock or screensaver preview on a worker thread. The control call can wait out the bus timeout, so the
     /// outcome comes back through `pending_open` and `poll_open_uri` reports any failure on a later frame.
@@ -379,8 +395,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 .map_err(control_error)?;
             return Ok(false);
         };
-        self.drag_pending.retain(|(queued, _)| queued.as_str() != key);
-        self.drag_pending.push((key.to_owned(), value.clone()));
+        queue_latest(&mut self.drag_pending, key, value.clone());
         if writer.send(key, value) {
             return Ok(true);
         }
@@ -426,21 +441,31 @@ impl<T: ControlTransport> SettingsApplication<T> {
         (changed, errors)
     }
 
-    /// Blocks until every queued drag write is acknowledged, so a synchronous write that follows
-    /// never carries a stale revision.
+    /// Blocks until the writer reports `Idle`, so a synchronous write that follows never carries
+    /// a stale revision. A writer that stays silent for `DRAG_FLUSH_TIMEOUT` is finished here.
+    /// Refused writes land in `self.error`; they never abort the unrelated caller.
     pub(crate) fn flush_drag_writes(&mut self) -> Result<(), String> {
-        while !self.drag_pending.is_empty() {
-            let Some(writer) = self.drag_writer.as_ref() else {
+        loop {
+            let reply = {
+                let Some(writer) = self.drag_writer.as_ref() else {
+                    break;
+                };
+                writer.recv_timeout(crate::control::DRAG_FLUSH_TIMEOUT)
+            };
+            let Some(reply) = reply else {
+                if let Err(error) = self.fall_back_to_sync_drag_writes() {
+                    self.error = Some(error);
+                }
                 break;
             };
-            let Some(reply) = writer.recv() else {
-                return self.fall_back_to_sync_drag_writes();
-            };
+            if matches!(reply, crate::control::DragWriteReply::Idle) {
+                break;
+            }
             let mut changed = false;
             let mut errors = Vec::new();
             self.absorb_drag_reply(reply, &mut changed, &mut errors);
             if let Some(error) = errors.into_iter().next() {
-                return Err(error);
+                self.error = Some(error);
             }
         }
         Ok(())
@@ -454,8 +479,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) {
         use crate::control::DragWriteReply;
         use flamewm_settings_core::DragWriteOutcome;
+        if matches!(reply, DragWriteReply::Idle) {
+            return;
+        }
         *changed = true;
         match reply {
+            DragWriteReply::Idle => {}
             DragWriteReply::Unavailable(_) => {
                 // The writer never connected or stopped: finish its queue synchronously.
                 if let Err(error) = self.fall_back_to_sync_drag_writes() {
@@ -472,6 +501,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             DragWriteReply::Outcome(DragWriteOutcome::Failed { key, value, error }) => {
                 self.settle_drag_pending(&key, &value);
+                // The refused value may have left the cache behind the server: resync it.
+                let _ = self.client.refresh_settings();
                 errors.push(error);
             }
         }
@@ -480,13 +511,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Forgets an acknowledged value unless a newer one was queued behind it. The preview is
     /// released once nothing is queued and the drag has ended.
     fn settle_drag_pending(&mut self, key: &str, value: &SettingValue) {
-        if let Some(index) = self
-            .drag_pending
-            .iter()
-            .position(|(queued, queued_value)| queued.as_str() == key && queued_value == value)
-        {
-            self.drag_pending.remove(index);
-        }
+        remove_acknowledged(&mut self.drag_pending, key, value);
         if self.drag_pending.is_empty() && self.drag_write.is_none() {
             self.drag_preview = None;
         }
@@ -642,6 +667,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         {
             if target != current {
                 let target = u8::try_from(target).map_err(|_| "glass slider value out of range")?;
+                self.flush_drag_writes()?;
                 self.client
                     .apply_setting(slider.key, SettingValue::Percent(target))
                     .map_err(control_error)?;
@@ -650,6 +676,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         let mut captured_key = false;
         if event.phase == UiKeyPhase::Release && self.hotkey_armed {
+            self.flush_drag_writes()?;
             if let Some(binding) = bare_super_binding(event) {
                 self.finish_hotkey_capture(binding)?;
                 captured_key = true;
@@ -707,6 +734,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             let mut wallpaper_changed = false;
             match result {
                 Ok(Some(path)) => {
+                    self.flush_drag_writes()?;
                     let applied = match import_for_setting(self.chooser_target.media_kind(), &path)
                     {
                         Ok(managed) => match self.chooser_target {
@@ -1562,5 +1590,24 @@ mod drag_write_tests {
         let sent = Some(("opacity", 0));
         assert!(!drag_write_is_due(sent, "opacity", 50));
         assert!(drag_release_writes(false, sent.is_some()));
+    }
+
+    /// Sequence A, B, A: the second A supersedes the first in the queue, and every
+    /// acknowledgement removes only its own entry, so the queue drains once all three land.
+    #[test]
+    fn settle_sequence_a_b_a_drains_the_queue() {
+        let mut pending: Vec<(String, u8)> = Vec::new();
+        queue_latest(&mut pending, "a", 1);
+        queue_latest(&mut pending, "b", 2);
+        queue_latest(&mut pending, "a", 1);
+        assert_eq!(pending, vec![("b".to_owned(), 2), ("a".to_owned(), 1)]);
+        // The first A is acknowledged while B and the second A are still queued.
+        remove_acknowledged(&mut pending, "a", &1);
+        assert_eq!(pending, vec![("b".to_owned(), 2)]);
+        remove_acknowledged(&mut pending, "b", &2);
+        assert!(pending.is_empty());
+        // A stale acknowledgement for a value no longer queued changes nothing.
+        remove_acknowledged(&mut pending, "a", &1);
+        assert!(pending.is_empty());
     }
 }

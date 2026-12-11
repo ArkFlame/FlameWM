@@ -167,6 +167,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn apply_text(&mut self, key: &str, value: String) -> Result<(), String> {
+        self.flush_drag_writes()?;
         // Accent has no switch: choosing one turns its progressive-disclosure switch on in the same
         // transaction, so the chosen colour applies (switch off resolves accent to the default).
         if key == "accent" && !self.bool_setting("accentCustom") {

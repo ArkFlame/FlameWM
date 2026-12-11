@@ -1,6 +1,7 @@
 use std::os::fd::RawFd;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::Duration;
 
 use flamewm_api::FlameResult;
 use flamewm_api::settings::SettingValue;
@@ -110,12 +111,19 @@ pub fn reproject_scope(signal: &ControlSignal, known: KnownRevisions) -> Option<
     }
 }
 
+/// How long a synchronous flush waits for the writer to go idle before it finishes the queue
+/// on the UI thread.
+pub(crate) const DRAG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What the drag writer thread publishes. `Unavailable` means the thread could not connect (or
 /// lost its connection) and has stopped; the UI then finishes the queued writes synchronously.
+/// `Idle` follows a batch's outcomes once no command is waiting, so a flush ends only after
+/// every command sent before it has been answered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DragWriteReply {
     Outcome(DragWriteOutcome),
     Unavailable(String),
+    Idle,
 }
 
 /// Off-thread writer for live slider drags. The thread opens its own control connection inside
@@ -145,9 +153,9 @@ impl DragWriter {
         self.replies.try_recv()
     }
 
-    /// Blocks for the next reply. `None` once the writer thread has exited.
-    pub fn recv(&self) -> Option<DragWriteReply> {
-        self.replies.recv().ok()
+    /// Blocks for the next reply up to `timeout`. `None` on timeout or once the writer has exited.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<DragWriteReply> {
+        self.replies.recv_timeout(timeout).ok()
     }
 }
 
@@ -164,13 +172,26 @@ fn run_drag_writer(commands: &Receiver<(String, SettingValue)>, replies: &Sender
         return unavailable(format!("{}: {}", error.name, error.message));
     }
     let mut queue = DragWriteQueue::new(client.settings().map_or(0, |s| s.revision));
-    while let Ok(first) = commands.recv() {
+    let Ok(first) = commands.recv() else {
+        return;
+    };
+    let mut next = Some(first);
+    while let Some(first) = next.take() {
         // A synchronous control on the UI thread may have moved the revision since the last batch,
         // so each batch starts from the server's view. A failed read surfaces as a refused write.
         let _ = client.refresh_settings();
         let batch = std::iter::once(first).chain(commands.try_iter());
         for outcome in apply_drag_batch(&mut client, &mut queue, batch) {
             publish_background_completion(replies, DragWriteReply::Outcome(outcome));
+        }
+        // `Idle` only when nothing arrived during the batch; a late command is served first.
+        match commands.try_recv() {
+            Ok(late) => next = Some(late),
+            Err(TryRecvError::Empty) => {
+                publish_background_completion(replies, DragWriteReply::Idle);
+                next = commands.recv().ok();
+            }
+            Err(TryRecvError::Disconnected) => return,
         }
     }
 }
