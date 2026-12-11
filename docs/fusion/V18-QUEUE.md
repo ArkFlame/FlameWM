@@ -9,3 +9,6 @@
 | E01-E05 | P1 | Explorer live marquee: Tab band_begin/update/cancel/release (symmetric-difference rows, base frozen at press), 11 tests written not run | integrator | LANDED-UNBUILT (risks: each band-row crossing runs a full app.project(); press now clears selection at once; external-change check is a length compare; Ctrl-additive hook unused) | flamewm-explorer lib.rs, app/input.rs, main.rs |
 
 Next: when a scout reports, assign a writer per confirmed finding (disjoint paths), then an independent reviewer.
+| A01 | P3 | finder placeholder tick paints while obscured (V18-scout-idle.md F1; shared Rc<Cell<bool>> set by the Visibility event, skip paint when obscured, repaint on uncover) | unassigned | READY (low value, open window only) | flamewm-finder lib.rs |
+| A03 | P3 | dock_bounce stale after dock hidden (V18-scout-idle.md F2) | dock writer (shell app/dock.rs) | READY | flamewm-shell app/dock.rs |
+| TERM/START-GHOST/WIDGETS/DOCK-REGION | P0/P1 | scouts and writers running (terminal, start ghost, widgets, dock hover) | native agents | WRITING/DISCOVERY | see agents |
