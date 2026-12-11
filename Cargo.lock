@@ -1297,7 +1297,6 @@ dependencies = [
  "flamewm-dbus-reactor",
  "flamewm-integrations-linux",
  "flamewm-reactor",
- "flamewm-integrations-linux",
  "flamewm-session-core",
  "flamewm-wm-x11",
  "flamewm-xsettings",

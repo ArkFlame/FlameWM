@@ -58,6 +58,11 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     let capture_application = Rc::clone(&application);
     let wake_application = Rc::clone(&application);
     let wake_queue = Rc::clone(&wakes);
+    // Sections whose bus signal arrived while hidden. Their reads run once, on the next event or
+    // the uncover turn, so a hidden window spends no control round trip per signal.
+    let deferred = Rc::new(RefCell::new(Vec::<SettingsScope>::new()));
+    let event_deferred = Rc::clone(&deferred);
+    let wake_deferred = Rc::clone(&deferred);
     run_with_controller_events_role_and_two_readable_fds(
         // Focus yields to a text field or recorder. A busy application answers "captured".
         document.with_keyboard_capture(move || {
@@ -85,6 +90,13 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
             let mut application = event_application.borrow_mut();
             // Request failures are shown inline and never end the window loop.
             if let Err(message) = application.poll_background(document) {
+                application.report_error(document, message);
+            }
+            // Actions and keys see authoritative state, as they always did. The uncover event
+            // flushes while still obscured, so the settle below projects fresh data.
+            if let Err(message) =
+                application.flush_deferred_scopes(&mut *event_deferred.borrow_mut(), document)
+            {
                 application.report_error(document, message);
             }
             let result = match event {
@@ -119,8 +131,14 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
                 return Ok(());
             }
             let mut application = wake_application.borrow_mut();
+            let mut deferred = wake_deferred.borrow_mut();
+            if !application.is_obscured()
+                && let Err(message) = application.flush_deferred_scopes(&mut deferred, document)
+            {
+                application.report_error(document, message);
+            }
             for wake in pending {
-                if let Err(message) = apply_wake(&mut *application, document, wake) {
+                if let Err(message) = apply_wake(&mut *application, document, &mut deferred, wake) {
                     application.report_error(document, message);
                 }
             }
@@ -133,15 +151,72 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
 fn apply_wake<T: ControlTransport>(
     application: &mut SettingsApplication<T>,
     document: &mut impl UiDocumentAccess,
+    deferred: &mut Vec<SettingsScope>,
     wake: SettingsWake,
 ) -> Result<(), String> {
     match wake {
         SettingsWake::Lost(message) => Err(format!("settings live updates stopped: {message}")),
         SettingsWake::Signal(signal) => {
             match reproject_scope(&signal, known_revisions(application)) {
+                // A hidden window defers the read. Settings stays immediate: its read is already
+                // off the reactor thread, and its uncover adoption must not project stale data.
+                Some(scope) if scope != SettingsScope::Settings && application.is_obscured() => {
+                    defer_scope(deferred, scope);
+                    Ok(())
+                }
                 Some(scope) => application.reproject(scope, document),
                 None => Ok(()),
             }
+        }
+    }
+}
+
+/// Queues one section for the uncover read. A section already queued needs no second read.
+fn defer_scope(deferred: &mut Vec<SettingsScope>, scope: SettingsScope) {
+    if !deferred.contains(&scope) {
+        deferred.push(scope);
+    }
+}
+
+impl<T: ControlTransport> SettingsApplication<T> {
+    /// Performs the authoritative reads deferred while hidden. Each section is read once however
+    /// many signals arrived. The document settles once, and only when the window is visible.
+    pub(crate) fn flush_deferred_scopes(
+        &mut self,
+        deferred: &mut Vec<SettingsScope>,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if deferred.is_empty() {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        let mut refreshed = false;
+        for scope in std::mem::take(&mut *deferred) {
+            let result = match scope {
+                SettingsScope::Settings => {
+                    if let Err(message) = self.request_settings_refresh(document) {
+                        errors.push(message);
+                    }
+                    continue;
+                }
+                SettingsScope::Displays => self.client_mut().refresh_displays(),
+                SettingsScope::Shortcuts => self.client_mut().refresh_shortcuts(),
+                SettingsScope::Panels => self.client_mut().refresh_panels(),
+            };
+            match result {
+                Ok(()) => refreshed = true,
+                Err(error) => errors.push(crate::control_error(error)),
+            }
+        }
+        if refreshed && !self.is_obscured() {
+            if let Err(message) = self.settle(document) {
+                errors.push(message);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 }
@@ -222,6 +297,18 @@ mod tests {
             Some(&1),
             Some(&2)
         ));
+    }
+
+    #[test]
+    fn hidden_signals_queue_each_section_once() {
+        let mut deferred = Vec::new();
+        super::defer_scope(&mut deferred, SettingsScope::Panels);
+        super::defer_scope(&mut deferred, SettingsScope::Panels);
+        super::defer_scope(&mut deferred, SettingsScope::Displays);
+        assert_eq!(
+            deferred,
+            vec![SettingsScope::Panels, SettingsScope::Displays]
+        );
     }
 
     #[test]
