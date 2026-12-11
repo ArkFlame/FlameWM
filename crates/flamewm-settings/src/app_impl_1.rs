@@ -300,8 +300,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return self.sync_animation_speed(document);
         }
         self.drag_preview = None;
-        self.drag_write = None;
-        if changed {
+        let sent = self.drag_write.take().is_some();
+        if drag_release_writes(changed, sent) {
             self.client
                 .apply_setting("animationSpeed", SettingValue::Integer(speed))
                 .map_err(control_error)?;
@@ -342,8 +342,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return self.sync_glass_rows(document);
         }
         self.drag_preview = None;
-        self.drag_write = None;
-        if changed {
+        let sent = self.drag_write.take().is_some();
+        if drag_release_writes(changed, sent) {
             let value = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
             self.client
                 .apply_setting(slider.key, SettingValue::Percent(value))
@@ -356,10 +356,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// throttled, so the final value is always written.
     fn drag_write_due(&mut self, key: &'static str) -> bool {
         let now = monotonic_now_ms();
-        if let Some((last_key, last_ms)) = self.drag_write
-            && last_key == key
-            && now.wrapping_sub(last_ms) < SLIDER_WRITE_INTERVAL_MS
-        {
+        if !drag_write_is_due(self.drag_write, key, now) {
             return false;
         }
         self.drag_write = Some((key, now));
@@ -1349,5 +1346,65 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::OpenUri(uri) => self.start_open_uri(uri)?,
         }
         Ok(())
+    }
+}
+
+/// Whether a live Motion sample may send its coalesced write now. `last` is the key and time of
+/// the previous write in this drag. Another key, or no earlier write, is always due.
+fn drag_write_is_due(last: Option<(&str, u64)>, key: &str, now: u64) -> bool {
+    match last {
+        Some((last_key, last_ms)) if last_key == key => {
+            now.wrapping_sub(last_ms) >= SLIDER_WRITE_INTERVAL_MS
+        }
+        _ => true,
+    }
+}
+
+/// Whether a drag Release writes. A throttled Motion sample changes no cache, so a drag that
+/// already sent a write must still send its final value: the cached snapshot may match the
+/// final value while the authoritative setting holds an earlier sample.
+fn drag_release_writes(changed: bool, sent_during_drag: bool) -> bool {
+    changed || sent_during_drag
+}
+
+#[cfg(test)]
+mod drag_write_tests {
+    use super::*;
+
+    #[test]
+    fn first_sample_of_a_drag_is_always_due() {
+        assert!(drag_write_is_due(None, "animationSpeed", 1_000));
+    }
+
+    #[test]
+    fn samples_inside_the_interval_coalesce_and_the_interval_edge_is_due() {
+        let last = Some(("opacity", 1_000));
+        let edge = 1_000 + SLIDER_WRITE_INTERVAL_MS;
+        assert!(!drag_write_is_due(last, "opacity", 1_000));
+        assert!(!drag_write_is_due(last, "opacity", edge - 1));
+        assert!(drag_write_is_due(last, "opacity", edge));
+    }
+
+    #[test]
+    fn a_different_key_is_never_throttled_by_another_slider() {
+        let last = Some(("opacity", 1_000));
+        assert!(drag_write_is_due(last, "blur", 1_000));
+    }
+
+    #[test]
+    fn release_writes_when_the_snapshot_changed_or_a_drag_write_was_sent() {
+        assert!(drag_release_writes(true, false));
+        assert!(drag_release_writes(false, true));
+        assert!(!drag_release_writes(false, false));
+    }
+
+    #[test]
+    fn release_after_throttled_samples_still_writes_the_final_value() {
+        // A write of 60 went out at t=0 and the cached snapshot still says 40, so the Release
+        // value 40 matches the cache (changed=false). A throttled sample at t=50 changed nothing.
+        // Release must still write, because the authoritative setting holds 60.
+        let sent = Some(("opacity", 0));
+        assert!(!drag_write_is_due(sent, "opacity", 50));
+        assert!(drag_release_writes(false, sent.is_some()));
     }
 }

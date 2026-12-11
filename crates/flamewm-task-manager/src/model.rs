@@ -93,6 +93,14 @@ pub fn slow_due(pid: u32, tick: u64) -> bool {
     tick % SLOW_TICKS == u64::from(pid) % SLOW_TICKS
 }
 
+/// Whether a pid's `status` (uid) and `cmdline` are read on this sample. The `stat` read that
+/// feeds CPU and RSS is unaffected. A new pid (or a recycled one) always reads its detail. A
+/// known pid reads it only while it is in the hot (top-CPU) set and its cached detail is stale.
+/// A cold known pid keeps its last detail, and a stale one refreshes once it climbs into the set.
+pub fn detail_due(known: bool, hot: bool, stale: bool) -> bool {
+    !known || (hot && stale)
+}
+
 /// CPU percent of one process over the span of global CPU ticks since its last `stat` read.
 /// A zero span (no time passed) reports 0 rather than dividing by zero.
 pub fn cpu_percent(process_ticks: u64, span_ticks: u64, cpu_count: f64) -> f64 {
@@ -661,7 +669,7 @@ impl Sampler {
         drop(stat);
         let identity_changed = !known || cached.stat_mtime != mtime;
         let stale = identity_changed || hard_due || cached.name != task.name;
-        if stale {
+        if detail_due(known, hot, stale) {
             if identity_changed || hard_due {
                 let status = read_proc_prefix(
                     &mut self.scratch,
@@ -1229,5 +1237,36 @@ mod sampling_schedule_tests {
         processes.truncate(3);
         hot_pids_into(&mut hot, &mut ranked, &processes);
         assert_eq!(hot.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod detail_due_tests {
+    use super::*;
+
+    #[test]
+    fn new_pids_always_read_detail_even_when_cold() {
+        assert!(detail_due(false, false, true));
+        assert!(detail_due(false, true, true));
+    }
+
+    #[test]
+    fn cold_known_pids_keep_cached_detail_even_when_stale() {
+        assert!(!detail_due(true, false, true));
+        assert!(!detail_due(true, false, false));
+    }
+
+    #[test]
+    fn hot_known_pids_read_detail_only_when_stale() {
+        assert!(detail_due(true, true, true));
+        assert!(!detail_due(true, true, false));
+    }
+
+    #[test]
+    fn hot_set_rotation_refreshes_a_cold_pid_that_climbs_in() {
+        // A cold pid keeps `stale` true from its missed deadline, so its first hot tick reads.
+        let stale_while_cold = true;
+        assert!(!detail_due(true, false, stale_while_cold));
+        assert!(detail_due(true, true, stale_while_cold));
     }
 }

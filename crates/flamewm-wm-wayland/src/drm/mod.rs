@@ -444,6 +444,10 @@ struct ScanoutEligibility {
     /// First overlay reason from `scanout_overlay_veto` (lock cover, top layer, popup, OSD), gathered
     /// per output. Any `Some` drops scanout on the same frame.
     overlay_veto: Option<&'static str>,
+    /// Overlay-plane scanout is requested for this frame: `FLAMEWM_OVERLAY_SCANOUT` and
+    /// `FLAMEWM_SCANOUT_IGNORE_PANEL` are on, a shell panel on Top is visible, and no other veto
+    /// holds. Always false with the env unset. Consumed by `frame_flags` only with `scanout`.
+    overlay_plane_requested: bool,
 }
 
 /// True when a pending screencopy copy vetoes direct scanout on `output`. `targets` holds one entry per
@@ -966,7 +970,8 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
     let output_rect = state.output_rect_on(&output.name());
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
     // inside `unoccluded` (the scene walk), so they are reported false here to avoid double counting.
-    let top_layer_intersects = {
+    let overlay_opt_in = crate::scanout_overlay_veto::overlay_scanout_opt_in();
+    let (top_layer_intersects, ignore_panel, top_panel_visible) = {
         let map = smithay::desktop::layer_map_for_output(output);
         // Opt-in (FLAMEWM_SCANOUT_IGNORE_PANEL): a shell panel on the Top tier does not veto while the
         // candidate is a requested (true) fullscreen. Default off, so the veto is unchanged.
@@ -976,7 +981,7 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         });
         // Only mapped layers (`layer_geometry` is `None` for an unmapped one) that are visible on this
         // output count: a hidden or zero-size panel must not veto a fullscreen game.
-        map.layers().any(|layer| {
+        let any_layer = map.layers().any(|layer| {
             let tier = match layer.layer() {
                 smithay::wayland::shell::wlr_layer::Layer::Top => {
                     crate::scanout_overlay_veto::LayerTier::Top
@@ -1001,7 +1006,25 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
                     output_rect.h,
                 )
             })
-        })
+        });
+        // Only evaluated when the overlay opt-in is on: a visible shell panel on Top, whether or not
+        // it was just ignored by the panel veto above. Off, this scan is skipped entirely.
+        let top_panel_visible = overlay_opt_in
+            && ignore_panel
+            && map.layers().any(|layer| {
+                matches!(
+                    layer.layer(),
+                    smithay::wayland::shell::wlr_layer::Layer::Top
+                ) && crate::scanout_overlay_veto::is_shell_panel(layer.namespace())
+                    && map.layer_geometry(layer).is_some_and(|geo| {
+                        crate::scanout_overlay_veto::layer_intersects_output(
+                            (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
+                            output_rect.w,
+                            output_rect.h,
+                        )
+                    })
+            });
+        (any_layer, ignore_panel, top_panel_visible)
     };
     // The shell centres the card on the focused fullscreen window's output (see `switcher_card_bound`).
     // `None` (no focused fullscreen window) keeps the veto; a bound on another output lets scanout stay.
@@ -1021,8 +1044,15 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
             notification_or_osd: false,
             popup_visible: false,
         });
+    let overlay_plane_requested = crate::scanout_overlay_veto::overlay_plane_requested(
+        overlay_opt_in,
+        ignore_panel,
+        top_panel_visible,
+        overlay_veto,
+    );
     ScanoutEligibility {
         overlay_veto,
+        overlay_plane_requested,
         topmost_is_buffer: top
             .as_ref()
             .and_then(|top| state.window_wl_surface(top.id))
@@ -1278,17 +1308,37 @@ fn presented_cursor_change(state: CursorChange) -> CursorChange {
     }
 }
 
+/// Logs once per process that overlay-plane scanout was requested through the opt-in. The KMS
+/// acceptance of that request is TEST_ONLY and unverified, so the line says so.
+fn note_overlay_scanout_requested() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        eprintln!(
+            "flamewm: FLAMEWM_OVERLAY_SCANOUT=1: overlay-plane scanout requested \
+             (TEST_ONLY, KMS acceptance unverified)"
+        );
+    });
+}
+
 /// Render flags for one paint. The primary-plane bit is granted only when `scanout` is true, which
 /// needs an eligible fullscreen candidate; every other frame keeps the compositor's rounded corners,
 /// backdrops, decorations and colour processing in the primary framebuffer. The overlay-plane bit is
-/// cleared on every frame, regardless of `scanout`: overlay-plane scanout is never requested. The cursor
+/// granted only when `scanout && overlay`; `overlay` is requested solely behind the
+/// `FLAMEWM_OVERLAY_SCANOUT` opt-in (see `scanout_overlay_veto::overlay_plane_requested`). The cursor
 /// bit follows the pointer path independently, so hardware cursors survive both fast and composited frames.
-pub(super) fn frame_flags(path: crate::cursor::CursorPath, scanout: bool) -> FrameFlags {
+pub(super) fn frame_flags(
+    path: crate::cursor::CursorPath,
+    scanout: bool,
+    overlay: bool,
+) -> FrameFlags {
     let mut flags = FrameFlags::DEFAULT;
     // COSMIC (`.vendor/cosmic-epoch/cosmic-comp/src/backend/kms/surface/mod.rs:1053-1055`) clears
-    // the overlay bit to save a KMS TEST_ONLY per frame. Here it is cleared unconditionally (not only
-    // for fullscreen frames); the primary bit below is the only scanout grant.
+    // the overlay bit to save a KMS TEST_ONLY per frame. It is cleared by default; the only grant is
+    // a fullscreen frame that also asked for overlay scanout through the opt-in.
     flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    if scanout && overlay {
+        flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
     if !scanout {
         flags.remove(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT);
     }
@@ -1305,11 +1355,11 @@ mod frame_flag_tests {
 
     #[test]
     fn hardware_allows_the_cursor_plane_and_software_does_not() {
-        let hardware = frame_flags(CursorPath::Hardware, true);
+        let hardware = frame_flags(CursorPath::Hardware, true, false);
         assert!(hardware.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
         assert!(hardware.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
         assert!(!hardware.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
-        let software = frame_flags(CursorPath::Software, true);
+        let software = frame_flags(CursorPath::Software, true, false);
         assert!(!software.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
         assert!(software.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
         assert!(!software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
@@ -1317,7 +1367,7 @@ mod frame_flag_tests {
 
     #[test]
     fn ineligible_frames_keep_compositing_and_the_hardware_cursor() {
-        let flags = frame_flags(CursorPath::Hardware, false);
+        let flags = frame_flags(CursorPath::Hardware, false, false);
         assert!(!flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
         assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
         assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
@@ -1329,9 +1379,25 @@ mod frame_flag_tests {
     fn fullscreen_scanout_drops_the_overlay_plane_fallback() {
         assert!(FrameFlags::DEFAULT.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
         for path in [CursorPath::Hardware, CursorPath::Software] {
-            let flags = frame_flags(path, true);
+            let flags = frame_flags(path, true, false);
             assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
             assert!(flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        }
+    }
+
+    /// Overlay scanout is granted only when the frame is a scanout frame AND was requested. A request
+    /// on a composited frame, or a scanout frame without a request, keeps the overlay bit cleared.
+    #[test]
+    fn overlay_bit_needs_scanout_and_an_explicit_request() {
+        for path in [CursorPath::Hardware, CursorPath::Software] {
+            let granted = frame_flags(path, true, true);
+            assert!(granted.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(granted.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+            let composited = frame_flags(path, false, true);
+            assert!(!composited.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(!composited.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+            let not_requested = frame_flags(path, true, false);
+            assert!(!not_requested.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
         }
     }
 }
@@ -3153,6 +3219,10 @@ impl Drm {
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
             let candidate = scanout_candidate(state, &out.output);
+            let overlay_requested = candidate.overlay_plane_requested;
+            if overlay_requested {
+                note_overlay_scanout_requested();
+            }
             let candidate_key = scanout_key(state, &out.output);
             let eligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
                 // The kernel already refused this exact candidate: composite instead of asking again.
@@ -3173,7 +3243,7 @@ impl Drm {
             // The decision drives both the plane permission and VRR. Ineligibility drops both on this
             // frame; only re-entry waits for SCANOUT_ENTER_FRAMES.
             let scanout = out.scanout_hold.update(eligible, now);
-            let flags = frame_flags(cursor_path, scanout);
+            let flags = frame_flags(cursor_path, scanout, overlay_requested);
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);
             }
@@ -4087,6 +4157,7 @@ mod tests {
             blue_light_off: true,
             no_switcher_overlay: true,
             overlay_veto: None,
+            overlay_plane_requested: false,
         };
         assert_eq!(scanout_eligible(eligible), Ok(()));
         let cases = [
@@ -4194,7 +4265,7 @@ mod tests {
             ..eligible
         };
         assert_eq!(scanout_eligible(no_top), Err("not_fullscreen"));
-        let flags = frame_flags(crate::cursor::CursorPath::Hardware, false);
+        let flags = frame_flags(crate::cursor::CursorPath::Hardware, false, true);
         assert!(!flags.intersects(
             FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
         ));
