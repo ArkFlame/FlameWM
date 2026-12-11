@@ -224,6 +224,8 @@ pub(crate) struct WidgetState {
     media_dirty: bool,
     wake: WakeDeadline,
     due: Option<Instant>,
+    /// Tick rate chosen by the last `arm`; `None` when no widget shows a clock.
+    tick: Option<TickRate>,
     /// Next sampler refresh; `None` when no widget reads CPU, memory, uptime or network.
     sample_due: Option<Instant>,
     /// Inputs of the last document sync; an equal key skips the sync.

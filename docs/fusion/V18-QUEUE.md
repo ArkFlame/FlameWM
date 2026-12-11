@@ -13,3 +13,6 @@ Next: when a scout reports, assign a writer per confirmed finding (disjoint path
 | A03 | P3 | dock_bounce stale after dock hidden (V18-scout-idle.md F2) | dock writer (shell app/dock.rs) | READY | flamewm-shell app/dock.rs |
 | T01-T05 | P1 | terminal scout done (V18-scout-terminal.md); writer assigned for T1,T2,T5 | native agent | WRITING | flamewm-terminal wake.rs, main.rs, app.rs |
 | START-GHOST/WIDGETS/DOCK-REGION | P0/P1 | scouts and writers running | native agents | WRITING/DISCOVERY | see agents |
+| W-OCC | P1 | widgets never learn of a Wayland fullscreen cover: only X11 VisibilityNotify reaches set_obscured (main.rs:489). Needs compositor to mark the desktop X window hidden/iconic + render-x11 to map it to Visibility{obscured}. Writer found no widget-side fix. | unassigned | READY (compositor+render-x11) | wm-wayland scene.rs/occlusion, render-x11 event_loop |
+| W-TICK | P1 | custom widget clock placeholders tick per minute not per second | widgets writer | LANDED-UNBUILT | flamewm-desktop widgets |
+| START-GHOST | P1 | region path traced, no stale-pixel mechanism found by reading (V18 scout); likely backdrop snapshot or surface split. Needs runtime A/B with FLAMEWM_RENDER_REGION=0 + FLAMEWM_DEBUG_PLAN=1 (deferred: no runs authorized) | deferred | DEFERRED-RUNTIME | render-x11 window_backdrop/surface_backdrop |

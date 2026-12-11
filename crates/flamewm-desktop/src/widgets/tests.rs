@@ -1,3 +1,4 @@
+use super::sampling::{CustomNeeds, custom_needs};
 use super::sync::{ellipsize, fitted_font_size, history_pixels};
 use super::*;
 
@@ -59,17 +60,50 @@ fn custom_template_without_placeholders_neither_ticks_nor_samples() {
 }
 
 #[test]
-fn custom_clock_placeholder_ticks_by_second_without_sampling() {
-    let mut state = custom_state("<gray>%date% · %TIME%</gray>");
+fn custom_clock_placeholders_tick_by_minute_without_sampling() {
+    // Every clock placeholder renders at minute or coarser resolution, so none may wake the 1 Hz tick.
+    for template in [
+        "<gray>%date% · %TIME%</gray>",
+        "%weekday%",
+        "%day%",
+        "%DATE%",
+    ] {
+        let mut state = custom_state(template);
+        state.arm(Instant::now());
+        assert_eq!(
+            state.tick,
+            Some(TickRate::Minute),
+            "{template:?} is minute resolution and must not wake the second tick"
+        );
+        assert!(state.due.is_some(), "{template:?} needs a minute deadline");
+        assert_eq!(state.sample_due, None, "{template:?} reads no procfs stats");
+    }
+}
+
+#[test]
+fn custom_clock_and_stat_placeholders_sample_without_second_tick() {
+    let mut state = custom_state("%time% · CPU %cpu%");
     state.arm(Instant::now());
-    assert!(
-        state.due.is_some(),
-        "a clock placeholder needs the second tick"
-    );
+    assert_eq!(state.tick, Some(TickRate::Minute));
+    assert!(state.sample_due.is_some());
+}
+
+#[test]
+fn custom_needs_reads_only_named_placeholders() {
+    let clock = custom_needs("%time% %DATE% %weekday% %day%");
+    assert!(clock.clock);
+    assert!(!clock.any_sample());
+
+    let stats = custom_needs("%cpu% %RAM% %uptime%");
+    assert!(!stats.clock);
+    assert!(stats.cpu && stats.memory && stats.uptime);
+
+    // Static and unknown names need nothing; an unknown `%nope%` does not swallow a following `%time%`.
     assert_eq!(
-        state.sample_due, None,
-        "a clock placeholder reads no procfs stats"
+        custom_needs("%hostname% and %nope% text"),
+        CustomNeeds::default()
     );
+    assert!(custom_needs("%nope%time%").clock);
 }
 
 #[test]

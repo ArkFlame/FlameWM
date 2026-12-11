@@ -14,6 +14,7 @@ impl WidgetState {
             media_dirty: false,
             wake: WakeDeadline::default(),
             due: None,
+            tick: None,
             sample_due: None,
             sync_key: None,
             obscured: false,
@@ -48,11 +49,13 @@ impl WidgetState {
                 | WidgetKind::Ring
                 | WidgetKind::History
                 | WidgetKind::Network => sampling = true,
-                // A custom card wakes only for the placeholders its template names.
+                // A custom card wakes only for the placeholders its template names. Every clock
+                // placeholder renders at minute (or coarser) resolution, so it needs the minute
+                // tick, never the 1 Hz one.
                 WidgetKind::Custom => {
                     let needs = custom_needs(&widget.template);
                     sampling |= needs.any_sample();
-                    second |= needs.clock;
+                    minute |= needs.clock;
                 }
                 WidgetKind::Clock => {
                     if widget.flag("showSeconds") || is_analog(widget) {
@@ -73,6 +76,7 @@ impl WidgetState {
         } else {
             None
         };
+        self.tick = rate;
         self.due = rate.map(|rate| {
             let epoch_ms = (flamewm_api::clock::unix_nanos() / 1_000_000) as u64;
             // Anchor the monotonic deadline after the wall-clock read. Reading it first can put
