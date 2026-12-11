@@ -1,10 +1,16 @@
-# V14 checkpoint (no-build phase)
-- HEAD local docs commits atop e7312b16d; ALL source edits below are UNCOMMITTED, UNBUILT, working tree only (git diff --stat ~20 files).
-- Wave 1 done: input capture transition+resync stamp; fence same-frame submit (opt-in) + watch cancel on all resets; marquee latch/backoff + render-x11 repaint gating + 3 tests; static launch badge; fullscreen Meta-drag detach (on motion) + fullscreen_exact fast path; Alt+Return toggle; switcher cheap wins + Desktop row; early-callback/G2 budget cap (FLAMEWM_EARLY_CALLBACK=1, off).
-- Next: cross-review diffs for compile errors (read-only reviewers), then queue: card-rect publish, X11 thumb XRender, hover position flag, marquee fallback send(), historical gaps scouts.
-- When user lifts ban: cargo fmt, test -p wm-wayland --features drm, shell, desktop, render-x11, wm-x11, platform; A/B capture cadence flag; then commit+version.
+# V14 checkpoint: 2026-12-10 snapshot (no-build phase)
 
-## Checkpoint (static-only pass, all UNBUILT, no writers running)
-Done statically this pass: shortcuts-inhibit, fullscreen-request record, VT/lock capture release, hung-fence Repaint mapping, cursor oversize verdict (log only), XRender thumbs, marquee scoped paint (opt-in, no consumer yet), dock/desktop IPC reductions, client settings off UI thread, audio publish+backoff, GPU diagnostics logging, screencopy monotonic stamp, launch tombstones, two cross-review rounds.
-Needs build/hardware (queued in V14-QUEUE.md): A/B cadence capture (FLAMEWM_EARLY_CALLBACK, ASYNC_FENCE, PACING), per-output screencopy veto, screencopy repaint/readback cost + wl_output/cursor, HW cursor plane programming, cross-GPU copy avoidance, iGPU detection, plane scaling, IN_FENCE re-arm, dock_backdrop reuse-before-build, desktop recapture region, scene damage consumer, portal consent/ScreenCast.
-On ban lift: cargo fmt; tests wm-wayland (--features drm), shell, desktop, render-x11, wm-x11, platform, applications, integrations-linux, audio-helper, finder, imageviewer, explorer; then cadence capture; then commit source, version, package, copy to KINGSTON with sha256.
+Counts verified from docs/fusion/V14-QUEUE.md on 2026-12-10 (grep -c):
+- Lines in queue: 397
+- `##` headings: 128
+- `##` headings tagged UNBUILT: 96 (the other 32 are scout, review, decision, delivery or note headings)
+- Queue is append-only; not edited by this snapshot.
+
+State:
+- HEAD local docs commits atop e7312b16d. ALL source edits from V14 are UNCOMMITTED, UNBUILT, working tree only.
+- Ban in force: no cargo, no builds, no git writes. Session of 2026-12-10 was docs-only (HANDOFF and CHECKPOINT rewritten; no source touched).
+- Wave 1 (static) covered: input capture transition + resync stamp; fence same-frame submit (opt-in); marquee latch/probe thread + render-x11 repaint gating; static launch badge; fullscreen Meta-drag detach + fullscreen_exact; Alt+Return toggle; switcher cheap wins; early-callback and legacy wait cap (opt-in).
+- Later static passes covered: pointer/lock/resume audits, lock launcher and relaunch, GPU select and GS-3 wiring, screencopy per-output routing, screencast hardening, audio publish and backoff, desktop widgets samples-only and O(1) key, dock revision, X11 backdrop damage filter and crop reuse, switcher card output.
+- Not yet built: all of the above. Gates A1-A9 deferred until the ban lifts.
+
+Next on ban lift: see docs/fusion/V14-HANDOFF.md section 3 (first-build checklist), in order.
