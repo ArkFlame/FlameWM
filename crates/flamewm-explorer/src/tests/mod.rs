@@ -95,7 +95,7 @@
         assert!(is_archive(Path::new("photo.zip")));
         assert!(!is_archive(Path::new("photo.png")));
         let mut tab=Tab::new(PathBuf::from("/tmp"));
-        tab.entries=(0..6).map(|i|Entry::new(PathBuf::from(format!("/tmp/file{i}")),format!("file{i}"),false,false,0,None)).collect();
+        tab.set_entries((0..6).map(|i|Entry::new(PathBuf::from(format!("/tmp/file{i}")),format!("file{i}"),false,false,0,None)).collect());
         tab.select_vertical_band(1,3,ROW_SLOTS);
         assert_eq!(tab.selected_paths.len(),3);
         assert!(tab.selected_paths.contains(Path::new("/tmp/file2")));
@@ -112,7 +112,7 @@
     #[test]
     fn mouse_selection_ctrl_toggle_shift_anchor_and_ctrl_shift_union() {
         let mut tab=Tab::new(PathBuf::from("/tmp"));
-        tab.entries=(0..6).map(|i| Entry::new(PathBuf::from(format!("/tmp/item{i}")),format!("item{i}"),false,false,0,None)).collect();
+        tab.set_entries((0..6).map(|i| Entry::new(PathBuf::from(format!("/tmp/item{i}")),format!("item{i}"),false,false,0,None)).collect());
         let item=|index| PathBuf::from(format!("/tmp/item{index}"));
         tab.select_one(item(1));
         tab.toggle_selection(item(5));
@@ -134,7 +134,7 @@
     #[test] fn scroll_window_follows_viewport_and_keeps_indices() {
         let mut tab=Tab::new(PathBuf::from("/tmp"));
         tab.loading=false;
-        tab.entries=(0..100).map(|n| Entry::new(PathBuf::from(format!("/tmp/item-{n:03}")),format!("item-{n:03}"),false,false,n,None)).collect();
+        tab.set_entries((0..100).map(|n| Entry::new(PathBuf::from(format!("/tmp/item-{n:03}")),format!("item-{n:03}"),false,false,n,None)).collect());
         let rows=12;
         tab.scroll_by(20,rows);
         assert_eq!(tab.scroll,20);
@@ -166,7 +166,7 @@
         let mut tab=Tab::new(PathBuf::from("/tmp"));
         tab.loading=false;
         let item=|n:usize| Entry::new(PathBuf::from(format!("/tmp/f{n:02}")),format!("f{n:02}"),false,false,0,None);
-        tab.entries=(0..19).map(item).collect();
+        tab.set_entries((0..19).map(item).collect());
         // A fresh tab starts at the top, and so does a window that fits every row.
         assert_eq!(tab.scroll,0);
         assert_eq!(tab.window_start(13),0);
@@ -205,7 +205,7 @@
     }
     #[test] fn keyboard_range_toggle_and_select_all_follow_filtered_order() {
         let mut tab=Tab::new(PathBuf::from("/tmp"));
-        tab.entries=(0..8).map(|i|Entry::new(PathBuf::from(format!("/tmp/file{i}")),format!("file{i}"),false,false,0,None)).collect();
+        tab.set_entries((0..8).map(|i|Entry::new(PathBuf::from(format!("/tmp/file{i}")),format!("file{i}"),false,false,0,None)).collect());
         tab.select_one(PathBuf::from("/tmp/file1"));
         tab.select_range_to(PathBuf::from("/tmp/file4"));
         assert_eq!(tab.selected_paths.len(),4);

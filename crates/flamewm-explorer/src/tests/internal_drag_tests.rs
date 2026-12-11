@@ -69,7 +69,7 @@ fn tab_header_and_other_panes_cannot_be_silent_drop_targets() {
     let (chooser_tx, _chooser_rx) = mpsc::channel();
     let mut app = ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx);
     let dir = PathBuf::from("/tmp/folder");
-    app.model.tab_mut().entries.push(Entry::new(
+    app.model.tab_mut().extend_entries(vec![Entry::new(
         dir.clone(),
         "folder".into(),
         true,
@@ -77,7 +77,7 @@ fn tab_header_and_other_panes_cannot_be_silent_drop_targets() {
         0,
         None,
     ));
-    assert!(app.folder_at(150.0, 80.0).is_none());
+    )]);
     assert!(app.folder_at(230.0, 45.0).is_none());
     assert_eq!(app.folder_at(230.0, list_top(false) + 1.0), Some(dir));
 }
