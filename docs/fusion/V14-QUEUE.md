@@ -134,3 +134,6 @@ B: NameWindowPixmap already used (switcher_thumb_x11.rs:72-89); cost = full GetI
 
 ## Late startup settings guard (aa03249ed01c4aa9c) UNBUILT
 imageviewer live_settings_seen + startup_settings_apply (+test); explorer same via Rc<Cell<bool>> (+tests); finder has no live subscription so no guard (race can't occur; add when live settings wired). Check Cell capture in Fn/FnMut wake closure. NOTE: docs/fusion/hunks/APPLIED.md says scene-damage Hunk A already reads scene_damage in drm/mod.rs; the scoped-paint writer found PAINT_DAMAGE unread: reconcile which consumer is live.
+
+## XRender scaled switcher thumb (aa15e2124d946a9f0) UNBUILT
+wm-x11 switcher_thumb_x11.rs capture_redirected_scaled (RENDER composite into thumb-sized pixmap, get_image dst only), falls back to capture_redirected; scale_matrix pure fn + test + ignored Xvfb test; Cargo.toml x11rb gains "render". FOLLOW-UP: hoist per-capture version/format/geometry queries into a cache; fidelity vs box filter unmeasured.
