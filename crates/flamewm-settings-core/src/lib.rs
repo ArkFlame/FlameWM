@@ -747,5 +747,168 @@ fn missing_snapshot(name: &str) -> ControlError {
     }
 }
 
+/// One coalesced live-drag write and the revision it must be checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragWrite {
+    pub key: String,
+    pub value: SettingValue,
+    pub revision: u64,
+}
+
+/// Latest-value-wins queue for live slider drags. Pure: it owns no transport, so a writer
+/// thread (or the UI thread) feeds it and drains it.
+///
+/// `offer` keeps one pending value per key, replacing the older sample. At most one write is in
+/// flight: `take_next` hands out the oldest pending key with its latest value and holds the slot
+/// until `complete`. A value offered while a write is in flight stays queued, so the release
+/// value is sent after the in-flight write and is never dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragWriteQueue {
+    pending: Vec<(String, SettingValue)>,
+    in_flight: bool,
+    revision: u64,
+}
+
+impl DragWriteQueue {
+    #[must_use]
+    pub fn new(revision: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            in_flight: false,
+            revision,
+        }
+    }
+
+    /// Replaces the queued value for `key`, or queues it behind the other keys.
+    pub fn offer(&mut self, key: impl Into<String>, value: SettingValue) {
+        let key = key.into();
+        if let Some(slot) = self.pending.iter_mut().find(|(queued, _)| *queued == key) {
+            slot.1 = value;
+        } else {
+            self.pending.push((key, value));
+        }
+    }
+
+    /// Takes the oldest pending key with its latest value, if no write is in flight.
+    pub fn take_next(&mut self) -> Option<DragWrite> {
+        if self.in_flight || self.pending.is_empty() {
+            return None;
+        }
+        let (key, value) = self.pending.remove(0);
+        self.in_flight = true;
+        Some(DragWrite {
+            key,
+            value,
+            revision: self.revision,
+        })
+    }
+
+    /// Releases the in-flight slot. `Some(revision)` adopts the snapshot revision the server
+    /// returned. `None` means the write failed: it is not re-queued, because the UI reports the
+    /// error as it does today, but any newer value offered for another write stays pending.
+    pub fn complete(&mut self, revision: Option<u64>) {
+        self.in_flight = false;
+        if let Some(revision) = revision {
+            self.revision = revision;
+        }
+    }
+
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// True when nothing is queued and nothing is in flight.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        !self.in_flight && self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod drag_queue_tests {
+    use super::{DragWrite, DragWriteQueue, SettingValue};
+
+    fn int(value: i64) -> SettingValue {
+        SettingValue::Integer(value)
+    }
+
+    #[test]
+    fn samples_coalesce_to_the_latest_value() {
+        let mut queue = DragWriteQueue::new(7);
+        queue.offer("animationSpeed", int(10));
+        queue.offer("animationSpeed", int(20));
+        queue.offer("animationSpeed", int(30));
+        assert_eq!(queue.pending_count(), 1);
+        let write = queue.take_next().expect("one coalesced write");
+        assert_eq!(
+            write,
+            DragWrite {
+                key: "animationSpeed".to_owned(),
+                value: int(30),
+                revision: 7,
+            }
+        );
+        assert!(queue.take_next().is_none());
+    }
+
+    #[test]
+    fn only_one_write_is_in_flight_at_a_time() {
+        let mut queue = DragWriteQueue::new(1);
+        queue.offer("opacity", int(10));
+        assert!(queue.take_next().is_some());
+        queue.offer("opacity", int(50));
+        assert!(queue.take_next().is_none(), "second write waits for the first");
+        queue.complete(Some(2));
+        let write = queue.take_next().expect("latest sample after completion");
+        assert_eq!(write.value, int(50));
+        assert_eq!(write.revision, 2);
+    }
+
+    #[test]
+    fn release_value_offered_during_flight_is_sent_last() {
+        let mut queue = DragWriteQueue::new(3);
+        queue.offer("blur", int(5));
+        let first = queue.take_next().expect("first write");
+        assert_eq!(first.value, int(5));
+        queue.offer("blur", int(9));
+        queue.complete(Some(4));
+        let last = queue.take_next().expect("final value must be sent");
+        assert_eq!(last.value, int(9));
+        assert_eq!(last.revision, 4);
+        queue.complete(Some(5));
+        assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn keys_keep_their_first_come_order_with_their_own_latest_value() {
+        let mut queue = DragWriteQueue::new(0);
+        queue.offer("opacity", int(1));
+        queue.offer("blur", int(2));
+        queue.offer("opacity", int(3));
+        assert_eq!(queue.pending_count(), 2);
+        let first = queue.take_next().expect("opacity first");
+        assert_eq!((first.key.as_str(), first.value), ("opacity", int(3)));
+        queue.complete(Some(1));
+        let second = queue.take_next().expect("blur second");
+        assert_eq!((second.key.as_str(), second.value), ("blur", int(2)));
+    }
+
+    #[test]
+    fn failed_write_frees_the_slot_without_requeueing_it() {
+        let mut queue = DragWriteQueue::new(1);
+        queue.offer("opacity", int(1));
+        let _ = queue.take_next();
+        queue.complete(None);
+        assert!(queue.is_idle());
+        assert_eq!(queue.revision(), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests;
