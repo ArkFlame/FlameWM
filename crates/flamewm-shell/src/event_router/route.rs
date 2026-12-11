@@ -576,6 +576,7 @@ impl ShellLoop {
                     _ => {}
                 }
             } else if event.action.phase == ActionPhase::Hover {
+                self.start_view.cancel_hover();
                 self.reset_start_selection(runtime)?;
             }
             return Ok(());

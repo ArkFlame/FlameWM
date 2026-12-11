@@ -42,6 +42,9 @@ impl ShellLoop {
                     };
                 let slot = flamewm_ui_x11::surface_drag_target(event)
                     .and_then(|target| slot_of(target, "task.slot."));
+                // Only a change of the hovered entry restarts the hold and needs a wake. Repeated
+                // Over events on the same entry keep the armed poll as it is.
+                let before = self.drag_hover.hovered();
                 match (slot, output) {
                     (Some(slot), Some(output)) => {
                         self.drag_hover_output = Some(output);
@@ -49,7 +52,9 @@ impl ShellLoop {
                     }
                     _ => self.drag_hover.pointer_over(None, hold_ms(now)),
                 }
-                self.arm_drag_hover(now);
+                if self.drag_hover.hovered() != before {
+                    self.arm_drag_hover(now);
+                }
             }
             Some(UiDragEvent::Leave | UiDragEvent::Drop { .. }) => self.cancel_drag_hover(),
             None => {}

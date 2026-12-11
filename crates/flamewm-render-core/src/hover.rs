@@ -22,6 +22,15 @@ impl HoverChange {
     /// the node it last heard about, and the enter of the node the pointer is over now.
     #[must_use]
     pub fn then(self, later: HoverChange) -> HoverChange {
+        // The later leave names the node this change enters. Its enter was never delivered, so
+        // the owner never heard of that node: both halves cancel, and the owner keeps the leave
+        // of the node it last heard about.
+        if self.enter.is_some() && later.leave == self.enter {
+            return HoverChange {
+                leave: self.leave,
+                enter: later.enter,
+            };
+        }
         HoverChange {
             leave: self.leave.or(later.leave),
             enter: later.enter,
@@ -137,6 +146,26 @@ mod tests {
         let change = hover_transition(Some(3), None);
         assert_eq!(
             change,
+            HoverChange {
+                leave: Some(3),
+                enter: None
+            }
+        );
+    }
+
+    /// Regression: an enter that was never delivered must not produce a leave when the pointer
+    /// leaves that node before the owner hears of it.
+    #[test]
+    fn leave_of_an_undelivered_enter_is_cancelled() {
+        let enter = hover_transition(None, Some(4));
+        let leave = hover_transition(Some(4), None);
+        assert!(enter.then(leave).is_empty());
+
+        // Row 3 was delivered, then the pointer moved to 4 and off it before delivery: the owner
+        // still needs the leave of 3 and nothing for 4.
+        let first = hover_transition(Some(3), Some(4));
+        assert_eq!(
+            first.then(hover_transition(Some(4), None)),
             HoverChange {
                 leave: Some(3),
                 enter: None

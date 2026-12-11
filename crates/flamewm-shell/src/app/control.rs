@@ -103,6 +103,8 @@ impl ShellLoop {
     /// popups are left alone.
     pub(crate) fn end_start_session(&mut self) {
         end_start_session_fields(&mut self.start_open, &mut self.start_query);
+        // Invalidate the noted hover so a reopen on the same row is projected, not swallowed.
+        self.start_view.cancel_hover();
         self.reset_start_view();
     }
 

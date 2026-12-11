@@ -4,7 +4,7 @@
 |---|---|---|---|---|---|
 | G01-G28 | P0 | gaming scout done (V18-scout-gaming.md); F1 panel veto and F3 borderless admission already exist as opt-in flags (FLAMEWM_SCANOUT_IGNORE_PANEL, FLAMEWM_SCANOUT_BORDERLESS_COVER); defaulting them is a policy change needing hardware proof, so NO source change | integrator | NO-CHANGE-SOURCE-EVIDENCE (F6 callback-vs-vblank timestamp: instrument-only candidate) | scanout_overlay_veto.rs, drm/events.rs |
 | G15-G18 | P0 | frame lifecycle scout done; scene-skip dirty clear fixed (drm/mod.rs ~2576) | integrator | LANDED-UNBUILT (test owed; doc fix mod.rs:31-41 owed) | drm/mod.rs |
-| H01-H15, S01-S09 | P0/P1 | hover scout done (V18-scout-hover.md). H02/H11 F3 pending-hover flushed before LEAVE_NOTIFY: LANDED-UNBUILT. READY next: F1 dock region paint, F5 wire cancel_hover, F4 hover fold, F2 per-owner hover flag | integrator | PARTIAL-UNBUILT | render-x11 event_loop.rs |
+| H01-H15, S01-S09 | P0/P1 | hover scout done (V18-scout-hover.md). H02/H11 F3 pending-hover flushed before LEAVE_NOTIFY: LANDED-UNBUILT. F4, F5, F7 LANDED-UNBUILT (reviewed by reading). READY next: F1 dock region paint, F2 per-owner hover flag | integrator | PARTIAL-UNBUILT | render-x11 event_loop.rs |
 | W01-W10, T01-T05, A01-A05 | P1 | widgets idle scout done (see V18-scout-widgets.md); first check: Wayland set_obscured callers | unassigned | READY | desktop widgets, task-manager |
 | E01-E05 | P1 | Explorer live marquee (scout done, see V18-scout-explorer.md) | unassigned | READY | flamewm-explorer input.rs, lib.rs, projection.rs, main.rs |
 
