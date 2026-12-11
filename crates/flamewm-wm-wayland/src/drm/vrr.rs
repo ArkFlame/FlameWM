@@ -54,10 +54,14 @@ impl VrrRange {
     pub(crate) fn resolve(mode_refresh_mhz: u32, edid_hz: Option<(u32, u32)>) -> Self {
         let mode = effective_refresh_mhz(mode_refresh_mhz);
         if let Some((lo, hi)) = edid_hz {
-            let sane = lo >= MIN_EDID_HZ && lo <= hi && hi <= MAX_SANE_HZ;
+            let sane = edid_sane(lo, hi);
             let max_mhz = hi.saturating_mul(MHZ_PER_HZ);
-            // The range must reach the mode refresh, within 1 Hz, or the mode cannot run as VRR.
-            if sane && max_mhz.saturating_add(MHZ_PER_HZ) >= mode {
+            // The range must reach the mode refresh, within 1 Hz, and must not start above it, or the
+            // mode cannot run as VRR.
+            if sane
+                && max_mhz.saturating_add(MHZ_PER_HZ) >= mode
+                && lo.saturating_mul(MHZ_PER_HZ) <= mode
+            {
                 return Self {
                     min_mhz: lo * MHZ_PER_HZ,
                     max_mhz,
@@ -99,17 +103,31 @@ pub(crate) fn vrr_active(inputs: &VrrInputs) -> bool {
 }
 
 /// The clock mode for this output. VRR bounds when active, otherwise fixed on the mode refresh.
+/// A sane EDID window that starts above the active refresh (a 120-144 Hz panel at 60 Hz) cannot
+/// run this mode in VRR, so the clock stays fixed instead of getting a minimum above the mode.
 pub(crate) fn clock_mode(inputs: &VrrInputs) -> Mode {
-    if vrr_active(inputs) {
+    let refresh_mhz = effective_refresh_mhz(inputs.mode_refresh_mhz);
+    if vrr_active(inputs) && !edid_window_above(inputs.edid_hz, refresh_mhz) {
         let range = VrrRange::resolve(inputs.mode_refresh_mhz, inputs.edid_hz);
         Mode::Vrr {
             min_mhz: range.min_mhz,
             max_mhz: range.max_mhz,
         }
     } else {
-        Mode::Fixed {
-            refresh_mhz: effective_refresh_mhz(inputs.mode_refresh_mhz),
-        }
+        Mode::Fixed { refresh_mhz }
+    }
+}
+
+/// Whether an EDID `(min, max)` Hz range passes the sanity rules: `min` in `1..=max`, `max` <= 1000.
+fn edid_sane(lo: u32, hi: u32) -> bool {
+    lo >= MIN_EDID_HZ && lo <= hi && hi <= MAX_SANE_HZ
+}
+
+/// True when a sane EDID window's minimum is above the mode refresh (mHz): VRR cannot run this mode.
+fn edid_window_above(edid_hz: Option<(u32, u32)>, mode_mhz: u32) -> bool {
+    match edid_hz {
+        Some((lo, hi)) => edid_sane(lo, hi) && lo.saturating_mul(MHZ_PER_HZ) > mode_mhz,
+        None => false,
     }
 }
 
@@ -251,6 +269,39 @@ mod tests {
                 refresh_mhz: 60_000
             }
         );
+    }
+
+    #[test]
+    fn edid_window_above_active_mode_is_rejected_by_resolve() {
+        let range = VrrRange::resolve(60_000, Some((120, 144)));
+        assert_eq!(range.source, RangeSource::ModeFallback);
+        assert!(range.min_mhz <= 60_000 && range.max_mhz == 60_000);
+    }
+
+    #[test]
+    fn edid_window_above_active_mode_runs_fixed() {
+        let mode = clock_mode(&VrrInputs {
+            connector_vrr_capable: Some(1),
+            crtc_vrr_enabled: Some(1),
+            mode_refresh_mhz: 60_000,
+            edid_hz: Some((120, 144)),
+        });
+        assert_eq!(
+            mode,
+            Mode::Fixed {
+                refresh_mhz: 60_000
+            }
+        );
+    }
+
+    #[test]
+    fn edid_window_predicate_covers_only_windows_starting_above_mode() {
+        assert!(edid_window_above(Some((120, 144)), 60_000));
+        assert!(!edid_window_above(Some((48, 144)), 60_000));
+        assert!(!edid_window_above(Some((120, 144)), 120_000));
+        assert!(!edid_window_above(None, 60_000));
+        // Insane window (upper bound above 1000 Hz) never counts as a range above the mode.
+        assert!(!edid_window_above(Some((120, 1_001)), 60_000));
     }
 
     #[test]

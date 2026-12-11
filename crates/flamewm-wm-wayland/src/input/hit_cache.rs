@@ -348,6 +348,52 @@ mod tests {
     }
 
     #[test]
+    fn peek_only_returns_answers_inside_the_current_region() {
+        let mut model = two_windows();
+        let mut cache = HitCache::default();
+        let point = Point::<f64, Logical>::from((400.0, 300.0));
+        let inside = Point::<f64, Logical>::from((400.25, 300.0));
+        let outside = Point::<f64, Logical>::from((690.0, 300.0));
+
+        assert_eq!(cache.peek(&model, point), None);
+        assert_eq!(
+            at(&mut cache, &model, point.x, point.y),
+            model.hit(point.x, point.y)
+        );
+        assert_eq!(
+            cache.peek(&model, inside),
+            Some(model.hit(inside.x, inside.y))
+        );
+        assert_eq!(cache.peek(&model, outside), None);
+        assert_eq!(
+            at(&mut cache, &model, inside.x, inside.y),
+            model.hit(inside.x, inside.y)
+        );
+        let before = model.revision();
+        model.raise(1);
+        assert_ne!(model.revision(), before);
+        assert_eq!(cache.peek(&model, inside), None);
+    }
+
+    #[test]
+    fn hover_lookup_handles_cached_empty_hits_and_borrow_conflicts() {
+        let model = two_windows();
+        let point = Point::<f64, Logical>::from((-100.0, -100.0));
+        invalidate_managed_hit();
+        assert_eq!(hover_managed_hit(&model, point), None);
+        assert_eq!(
+            cached_managed_hit(&model, point),
+            model.hit(point.x, point.y)
+        );
+        assert_eq!(hover_managed_hit(&model, point), Some(None));
+        MANAGED_HIT.with(|cache| {
+            let _borrow = cache.borrow_mut();
+            assert_eq!(hover_managed_hit(&model, point), None);
+        });
+        invalidate_managed_hit();
+    }
+
+    #[test]
     fn raising_a_window_invalidates_the_cached_hit() {
         let mut model = two_windows();
         let mut cache = HitCache::default();

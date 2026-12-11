@@ -26,3 +26,7 @@ drm/init.rs: held-sleep timer carries a generation captured at Prepare; Resumed 
 
 ## V15-011 hover hit sharing (native a865e20561eb0ae23 proof, a004a65256e02017e wiring) UNBUILT
 Soundness proven statically: hit_cache cached answer == model.hit when Generation (revision, model ptr, len, workspace, top window) matches and point is in the proven region. Wired: input/hit_cache.rs HitCache::peek + pub(crate) hover_managed_hit (outer None = miss, try_borrow); input/mod.rs re-export; render/mod.rs:~1556 uses it with model.hit fallback. peek had no test -> Terra tests/review dispatched.
+
+## V15-012 output lifecycle (native a7280fecae16c9d2c) UNBUILT
+output_power.rs: disconnect() drops queued Applies; hardware_reset() keeps desired power (applied On, drops old-surface writes, returns catch-up commit) + 3 tests. drm/outputs.rs: drop_outputs no longer disconnects power; scan_connectors calls reset_fullscreen_on_gone_outputs(live names) after the add pass (hotplug). resume.rs rebuild: disconnects outputs that did not return, hardware_reset per live output + enqueues catch-up apply. vrr.rs: EDID window above active refresh -> Fixed clock mode, resolve rejects; edid_sane/edid_window_above + 3 tests. Skipped: generation fence (power_commit synchronous). outputs.rs changed under the writer: re-read on merge (idle-timer writer mxid40py also touches it).
+## Running: idle mxid40py, switcher thumbs mxid433w, GLES pool mxid45cn, hit_cache tests mxid39iz. Done: X11 rec recycle mxid0g5t (capture.rs 3-buffer pool, record.rs returns frames; byte equality unverified).

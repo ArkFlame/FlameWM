@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uint, c_void};
 use std::ptr;
 
@@ -37,6 +38,7 @@ enum Blend {
     Premultiplied,
 }
 
+#[derive(Clone, Copy)]
 struct RenderTarget {
     texture: GlUint,
     framebuffer: GlUint,
@@ -59,6 +61,8 @@ pub(crate) struct GpuBlur {
     quad: GlUint,
     /// Reused readback buffer; the caller's frame is replaced only after a successful GL pass.
     readback: Vec<u8>,
+    targets: RefCell<Vec<RenderTarget>>,
+    context_lost: Cell<bool>,
     max_texture_size: i32,
     renderer: String,
 }
@@ -196,6 +200,8 @@ impl GpuBlur {
             image: Program::empty(),
             backdrop: Program::empty(),
             readback: Vec::new(),
+            targets: RefCell::new(Vec::new()),
+            context_lost: Cell::new(false),
             quad: 0,
             max_texture_size,
             renderer,
@@ -317,6 +323,13 @@ impl GpuBlur {
     unsafe fn check(&self, stage: &str) -> Result<(), String> {
         // SAFETY: a context is current.
         let error = unsafe { (self.gl.get_error)() };
+        if error == 0x0507 {
+            self.context_lost.set(true);
+            for target in self.targets.borrow_mut().drain(..) {
+                // SAFETY: the owned context is current; lost-context destruction also frees handles.
+                unsafe { self.delete_target(&target) };
+            }
+        }
         if error == GL_NO_ERROR {
             Ok(())
         } else {
@@ -368,6 +381,30 @@ impl GpuBlur {
     ) -> Result<RenderTarget, String> {
         // SAFETY: a context is current; `pixels` is NULL or points to width*height RGBA8 bytes.
         unsafe {
+            let cached = {
+                let mut targets = self.targets.borrow_mut();
+                targets
+                    .iter()
+                    .position(|target| target.width == width && target.height == height)
+                    .map(|index| targets.remove(index))
+            };
+            if let Some(target) = cached {
+                (self.gl.bind_texture)(GL_TEXTURE_2D, target.texture);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                if !pixels.is_null() {
+                    (self.gl.tex_image_2d)(
+                        GL_TEXTURE_2D, 0, GL_RGBA as GlInt, width, height, 0, GL_RGBA,
+                        GL_UNSIGNED_BYTE, pixels,
+                    );
+                }
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
+                if (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                    self.delete_target(&target);
+                    return Err("RGBA8 framebuffer is incomplete".to_owned());
+                }
+                return Ok(target);
+            }
             let texture = self.upload_texture(width, height, pixels, GL_LINEAR);
             let mut framebuffer = 0;
             (self.gl.gen_framebuffers)(1, &mut framebuffer);
@@ -386,7 +423,7 @@ impl GpuBlur {
                 height,
             };
             if (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-                self.release(&target);
+                self.delete_target(&target);
                 return Err("RGBA8 framebuffer is incomplete".to_owned());
             }
             Ok(target)
@@ -394,6 +431,21 @@ impl GpuBlur {
     }
 
     unsafe fn release(&self, target: &RenderTarget) {
+        if !self.context_lost.get() {
+            let mut targets = self.targets.borrow_mut();
+            if targets.len() == 4 {
+                let evicted = targets.remove(0);
+                // SAFETY: the evicted target is no longer in use and belongs to this context.
+                unsafe { self.delete_target(&evicted) };
+            }
+            targets.push(*target);
+        } else {
+            // SAFETY: the target belongs to this context and will not be reused.
+            unsafe { self.delete_target(target) };
+        }
+    }
+
+    unsafe fn delete_target(&self, target: &RenderTarget) {
         // SAFETY: a context is current and both handles were created by `target`.
         unsafe {
             (self.gl.delete_framebuffers)(1, &target.framebuffer);
@@ -529,20 +581,29 @@ impl Drop for GpuBlur {
     fn drop(&mut self) {
         // SAFETY: every handle below was created on this display/context, which is made current first.
         unsafe {
-            (self.egl.make_current)(self.display, self.surface, self.surface, self.context);
-            if self.quad != 0 {
-                (self.gl.delete_buffers)(1, &self.quad);
+            let current =
+                (self.egl.make_current)(self.display, self.surface, self.surface, self.context) != 0;
+            if current {
+                for target in self.targets.get_mut().drain(..) {
+                    (self.gl.delete_framebuffers)(1, &target.framebuffer);
+                    (self.gl.delete_textures)(1, &target.texture);
+                }
             }
-            for program in [
-                self.copy.id,
-                self.blur.id,
-                self.rounded.id,
-                self.mask.id,
-                self.image.id,
-                self.backdrop.id,
-            ] {
-                if program != 0 {
-                    (self.gl.delete_program)(program);
+            if current {
+                if self.quad != 0 {
+                    (self.gl.delete_buffers)(1, &self.quad);
+                }
+                for program in [
+                    self.copy.id,
+                    self.blur.id,
+                    self.rounded.id,
+                    self.mask.id,
+                    self.image.id,
+                    self.backdrop.id,
+                ] {
+                    if program != 0 {
+                        (self.gl.delete_program)(program);
+                    }
                 }
             }
             (self.egl.make_current)(

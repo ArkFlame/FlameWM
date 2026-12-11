@@ -196,6 +196,21 @@ impl PowerRegistry {
     /// Forgets an output on real disconnect. This is the only path that drops power state.
     pub fn disconnect(&mut self, output: &str) {
         self.outputs.remove(output);
+        // Queued writes name the connector, not the surface: a re-plug under the same name would
+        // otherwise receive a write aimed at the output that went away.
+        self.pending.retain(|apply| apply.output != output);
+    }
+
+    /// The hardware came back lit from a fresh modeset (device rebuild). The desired power and its
+    /// reason are kept; the applied state becomes On, writes queued for the old surface are dropped,
+    /// and the commit that brings the hardware to the target, if any, is returned.
+    pub fn hardware_reset(&mut self, output: &str) -> Option<Apply> {
+        self.pending.retain(|apply| apply.output != output);
+        let state = self.outputs.get_mut(output)?;
+        state.in_flight = false;
+        state.applied = PowerMode::On;
+        state.applied_reason = None;
+        next_apply(output, state)
     }
 
     /// Power the hardware last confirmed.
@@ -837,5 +852,49 @@ mod tests {
         assert!(!reg.frame_allowed("DP-1"), "frames stay gated until commit");
         reg.take_pending();
         assert!(!reg.has_pending());
+    }
+
+    #[test]
+    fn disconnect_discards_queued_writes_for_that_output_only() {
+        let mut reg = registry(&[
+            ("DP-1", Capability::ConnectorDpms),
+            ("HDMI-A-1", Capability::ConnectorDpms),
+        ]);
+        let stale = reg
+            .request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap()
+            .unwrap();
+        let other = reg
+            .request("HDMI-A-1", PowerMode::Off, OffReason::Client)
+            .unwrap()
+            .unwrap();
+        reg.enqueue(vec![stale, other.clone()]);
+        reg.disconnect("DP-1");
+        reg.register("DP-1", Capability::ConnectorDpms);
+        assert_eq!(reg.take_pending(), vec![other]);
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+    }
+
+    #[test]
+    fn hardware_reset_keeps_client_off_and_queues_the_wake_back_to_target() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        // The rebuilt modeset lights the panel, so the hardware is On while the client wants Off.
+        let apply = reg
+            .hardware_reset("DP-1")
+            .expect("target Off differs from fresh On hardware");
+        assert_eq!(apply.mode, PowerMode::Off);
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+        assert!(!reg.frame_allowed("DP-1"));
+    }
+
+    #[test]
+    fn hardware_reset_with_matching_target_issues_nothing() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        assert_eq!(reg.hardware_reset("DP-1"), None);
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+        assert_eq!(reg.hardware_reset("HDMI-A-1"), None);
     }
 }

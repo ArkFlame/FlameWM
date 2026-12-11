@@ -58,6 +58,10 @@ pub fn set_inhibited(state: &mut State, inhibited: bool) {
     state.idle_notify.set_is_inhibited(inhibited);
 }
 
+pub(crate) const fn idle_timer_arm_allowed(inhibited: bool, wanted: bool) -> bool {
+    !inhibited && wanted
+}
+
 /// Idle-off timer callback. Shared shape with the DRM arm path (`drm/outputs.rs`), which should
 /// delegate here (see `docs/fusion/hunks/dpms-hooks.md`).
 ///
@@ -108,9 +112,26 @@ pub fn reschedule_idle_timer(state: &mut State) {
         .ok();
 }
 
-/// Called after the inhibitor set is published. Only the last-inhibitor-gone edge reschedules.
+/// Called after the inhibitor set is published.
 pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
-    if inhibit_released(was, now) {
+    if !was && now {
+        if let Some(token) = state.idle_timer.take() {
+            state.loop_handle.remove(token);
+        }
+    } else if inhibit_released(was, now) {
         reschedule_idle_timer(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idle_timer_arm_allowed;
+
+    #[test]
+    fn idle_timer_arm_requires_no_inhibitor_and_a_wanted_timer() {
+        assert!(idle_timer_arm_allowed(false, true));
+        assert!(!idle_timer_arm_allowed(true, true));
+        assert!(!idle_timer_arm_allowed(false, false));
+        assert!(!idle_timer_arm_allowed(true, false));
     }
 }

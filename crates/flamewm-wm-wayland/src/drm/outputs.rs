@@ -125,12 +125,14 @@ impl State {
     /// Starts the idle-off clock when it is enabled and not already running. Called at startup
     /// and on input, so an untouched session still idles its outputs off.
     pub(crate) fn arm_idle_timer(&mut self) {
-        // No timer when idle-off is disabled, one is already armed, or every output is already off
-        // (or cannot be powered): such a timer would wake the loop only to do nothing.
-        if !idle_timer_wanted(
-            self.idle_timer.is_some(),
-            self.idle_off_after,
-            self.output_power.has_idle_candidates(),
+        // No timer while inhibited, disabled, already armed, or without powerable outputs.
+        if !crate::idle_notify::idle_timer_arm_allowed(
+            self.output_power.idle_inhibited(),
+            idle_timer_wanted(
+                self.idle_timer.is_some(),
+                self.idle_off_after,
+                self.output_power.has_idle_candidates(),
+            ),
         ) {
             return;
         }
@@ -388,6 +390,10 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
             }
         }
     }
+    // Added and removed connectors are final now: leave fullscreen on every output that is gone,
+    // whether it left in this scan (hotplug) or in the rebuild that called us.
+    let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
+    reset_fullscreen_on_gone_outputs(state, &live_names);
     Ok(())
 }
 
@@ -992,8 +998,8 @@ pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
         d.cancel_surface_timers(&mut out);
         state.forget_lock_output(&out.output.name());
         // Dropped for a session re-acquire or device event, then rebuilt with a fresh modeset that
-        // lights the panel, so the old applied power is stale. Forget it; the rebuild registers On.
-        state.output_power.disconnect(&out.output.name());
+        // lights the panel. The desired power and reason stay in the registry; the rebuild reconciles
+        // the applied state with `PowerRegistry::hardware_reset` (a client-off output stays off).
         if let Some(global) = out.global {
             state.display.remove_global::<State>(global);
         }

@@ -132,6 +132,7 @@ pub(super) fn rebuild(
         );
     }
     // Scanout buffers of the old device have to go before the old GBM device does.
+    let previous: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     drop_outputs(&mut d, state);
     d.device = device;
     d.gbm = gbm;
@@ -157,8 +158,19 @@ pub(super) fn rebuild(
     })?;
     d.set_drm_event_token(token);
     scan_connectors(&mut d, state)?;
-    // Leave fullscreen only on outputs that did not come back in the rebuilt set.
+    // Leave fullscreen only on outputs that did not come back in the rebuilt set (scan_connectors
+    // already does this; the call stays as the rebuild's own contract).
     let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
+    // Outputs that did not come back are forgotten. The ones that did keep the client's desired power,
+    // and the fresh modeset's On is reconciled with it (a client-off output is turned off again).
+    for name in previous.iter().filter(|name| !live_names.contains(*name)) {
+        state.output_power.disconnect(name);
+    }
+    for name in &live_names {
+        if let Some(apply) = state.output_power.hardware_reset(name) {
+            state.output_power.enqueue(vec![apply]);
+        }
+    }
     reset_fullscreen_on_gone_outputs(state, &live_names);
     // `refresh_feedback` above cleared the stale snapshot and bumped the epoch; now that the new
     // output rung and renderer formats are known, publish the Scanout preference once more.
