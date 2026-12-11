@@ -787,9 +787,16 @@ fn unescape_uri(raw:&str)->Option<PathBuf>{
 fn favorite(name:&str,path:PathBuf,icon:&'static str)->Place {
     Place{name:name.into(),path,removable:false,group:PlaceGroup::Places,icon,device:None}
 }
-/// Sidebar places: built-in folders, bookmarks, mounted removable media (from mountinfo) and
-/// removable block devices that are present but not mounted (from `lsblk`, passed in by the caller).
-pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
+/// First-frame sidebar: the base places plus the unmounted devices already known. It reads no mount
+/// table and no GVFS share list, so it cannot block on a hung network mount; `places` completes it.
+pub fn places_quick(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
+    let mut list=base_places(home);
+    list.extend(unmounted.iter().map(unmounted_place));
+    list
+}
+
+/// Built-in folders, Local Disk and bookmarks: the part of the sidebar that needs no mount table.
+fn base_places(home:&Path) -> Vec<Place> {
     // One config-root and one `user-dirs.dirs` read for the whole sidebar build; each user
     // directory used to open and parse the same file again.
     let config=config_base(home);
@@ -809,6 +816,13 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
             }
         }
     }
+    places
+}
+
+/// Sidebar places: built-in folders, bookmarks, mounted removable media (from mountinfo) and
+/// removable block devices that are present but not mounted (from `lsblk`, passed in by the caller).
+pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
+    let mut places=base_places(home);
     // One mountinfo snapshot feeds both the removable and the network sections.
     let mountinfo=fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     for device in places::parse_mountinfo(&mountinfo) {

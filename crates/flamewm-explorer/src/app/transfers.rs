@@ -22,6 +22,35 @@ pub(crate) fn source_facts_from(paths:&[PathBuf], listed:&[crate::Entry], mut st
     }).collect()
 }
 
+/// How many `sources` carry a name that `taken` reports as already present in the destination.
+/// A source without a file name never clashes.
+pub(crate) fn count_clashes(sources:&[PathBuf],mut taken:impl FnMut(&std::ffi::OsStr)->bool)->usize {
+    sources.iter().filter(|s|s.file_name().is_some_and(|n|taken(n))).count()
+}
+
+#[cfg(test)]
+mod clash_count_tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_sources_whose_name_is_taken() {
+        let sources=vec![PathBuf::from("/a/x"),PathBuf::from("/a/y"),PathBuf::from("/a/.hidden")];
+        let mut asked=Vec::new();
+        let count=count_clashes(&sources,|n|{
+            asked.push(n.to_os_string());
+            n.to_str()==Some("x") || n.to_str()==Some(".hidden")
+        });
+        assert_eq!(count,2);
+        assert_eq!(asked.len(),3);
+    }
+
+    #[test]
+    fn a_source_without_a_file_name_never_clashes() {
+        assert_eq!(count_clashes(&[PathBuf::from("/")],|_|true),0);
+        assert_eq!(count_clashes(&[],|_|true),0);
+    }
+}
+
 #[cfg(test)]
 mod source_facts_tests {
     use super::*;
@@ -180,24 +209,55 @@ impl ExplorerApp {
             Verdict::Refuse(message)=>{self.model.status=message.into();return;},
         };
         // Existing names need one answer for the whole batch; the default keeps both. A paste into
-        // the folder on screen already knows its rows, so a multi-item selection costs no per-source
-        // stat on the UI thread; other destinations still stat, and the worker re-checks each target.
-        // The rows answer only once the listing is complete: a loading tab shows streamed batches,
-        // so a name missing from it may still exist on disk (an overwrite would go unprompted).
-        let count={
+        // the folder on screen answers from its rows (hidden names still stat). Any other folder is
+        // stat'ed on the aux pool and `transfer_checked` resumes with the count. The rows answer only
+        // once the listing is complete: a loading tab shows streamed batches, so a name missing from
+        // it may still exist on disk (an overwrite would go unprompted).
+        let on_screen={
             let current=self.model.tab();
             if directory.as_path()==current.path() && !current.loading {
                 let existing:HashSet<&str>=current.entries.iter().map(|entry|entry.name.as_str()).collect();
-                sources.iter().filter(|s|s.file_name().is_some_and(|n|{
+                Some(count_clashes(&sources,|n|{
                     let name=n.to_string_lossy();
                     // Hidden rows are not listed, so only they still need a real stat.
                     if name.starts_with('.') {crate::probe::symlink_metadata(&directory.join(n)).is_ok()}
                     else {existing.contains(name.as_ref())}
-                })).count()
-            } else {
-                sources.iter().filter(|s|s.file_name().is_some_and(|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok())).count()
-            }
+                }))
+            } else {None}
         };
+        let Some(count)=on_screen else {
+            if self.events.is_some() {self.check_clashes_async(sources,directory,move_it);}
+            else {
+                let count=count_clashes(&sources,|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok());
+                self.plan_transfer(sources,directory,move_it,count);
+            }
+            return;
+        };
+        self.plan_transfer(sources,directory,move_it,count);
+    }
+
+    /// Counts the existing names of `sources` in `directory` on the aux pool; the answer returns as
+    /// `WorkerResult::TransferChecked`. A hung mount holds one aux lane, not the UI thread.
+    fn check_clashes_async(&mut self,sources:Vec<PathBuf>,directory:PathBuf,move_it:bool) {
+        self.model.status="Checking existing names…".into();
+        self.spawn_background(move||{
+            let count=count_clashes(&sources,|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok());
+            WorkerResult::TransferChecked{sources,directory,move_it,count}
+        });
+    }
+
+    /// Resumes a transfer whose name check ran on the aux pool. A dialog or another operation that
+    /// started meanwhile wins, so the stale answer is dropped rather than shown over it.
+    pub(crate) fn transfer_checked(&mut self,sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize) {
+        if self.busy || self.dialog.is_some() {
+            self.model.status="Transfer cancelled: another operation started first".into();
+            return;
+        }
+        self.plan_transfer(sources,directory,move_it,count);
+    }
+
+    /// Once the clash count is known: ask about existing names, confirm a move, or start the copy.
+    pub(crate) fn plan_transfer(&mut self,sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize) {
         if count>0 {self.dialog=Some(Dialog::Conflicts{sources,directory,move_it,count});return;}
         if move_it {
             let title=if sources.len()==1 {"Move file?"} else {"Move items?"};
