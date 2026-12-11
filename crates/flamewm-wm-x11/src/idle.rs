@@ -21,7 +21,8 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use calloop::RegistrationToken;
@@ -41,15 +42,15 @@ const MAX_IDLE_RECHECK: Duration = Duration::from_secs(30);
 /// counter and re-runs the idle policy, covering resume if the alarms missed it.
 const ALARM_WATCHDOG_RECHECK: Duration = Duration::from_secs(300);
 
-const EDGE_NONE: u8 = 0;
-const EDGE_POSITIVE: u8 = 1;
-const EDGE_NEGATIVE: u8 = 2;
+/// Maximum queued alarm edges. When full, the oldest edge is dropped.
+const EDGE_CAP: usize = 8;
 
 /// Alarm ids currently armed (0 when none). Set by `publish_pair`.
 static POSITIVE_ALARM: AtomicU32 = AtomicU32::new(0);
 static NEGATIVE_ALARM: AtomicU32 = AtomicU32::new(0);
-/// Last alarm edge seen in the event stream, consumed by the next `turn`.
-static LAST_EDGE: AtomicU8 = AtomicU8::new(EDGE_NONE);
+/// Alarm ids of edges seen in the event stream, oldest first, drained by the
+/// next `alarm_turn`. Ids are resolved to edges at drain time, not at push time.
+static EDGES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 static LIVE_LOCK_TIMEOUT_MINUTES: AtomicU16 = AtomicU16::new(0);
 
@@ -129,9 +130,9 @@ pub(crate) fn alarm_action(lock_requested: bool, edge: AlarmEdge) -> IdleDecisio
     }
 }
 
-/// Pure check run on the counter value read right after arming. Alarms do not
-/// fire for a counter that is already past the threshold at creation, so this
-/// is the decision for the state that already exists.
+/// Alias of `idle_decision`, used for the check right after arming. Alarms do not
+/// fire for a counter already past the threshold at creation, so this decides
+/// the state that already exists.
 pub(crate) fn initial_check(
     timeout_minutes: u16,
     idle_ms: u64,
@@ -156,28 +157,66 @@ pub(crate) fn int64_ms(hi: i32, lo: u32) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-/// Records an alarm event from the event stream. Ids that are not the currently
-/// armed pair (stale, destroyed, or foreign) are ignored.
-pub(crate) fn note_alarm_notify(alarm: u32) {
-    if alarm == 0 {
-        return;
-    }
-    let code = if alarm == POSITIVE_ALARM.load(Ordering::Relaxed) {
-        EDGE_POSITIVE
-    } else if alarm == NEGATIVE_ALARM.load(Ordering::Relaxed) {
-        EDGE_NEGATIVE
-    } else {
-        return;
-    };
-    LAST_EDGE.store(code, Ordering::Relaxed);
-}
-
-fn take_edge() -> Option<AlarmEdge> {
-    match LAST_EDGE.swap(EDGE_NONE, Ordering::Relaxed) {
-        EDGE_POSITIVE => Some(AlarmEdge::Positive),
-        EDGE_NEGATIVE => Some(AlarmEdge::Negative),
+/// Pure resolution of a queued alarm id against the armed pair. Ids matching
+/// neither alarm (stale, destroyed, or re-created since queueing) resolve to `None`.
+pub(crate) fn resolve_edge(alarm: u32, positive: u32, negative: u32) -> Option<AlarmEdge> {
+    match alarm {
+        0 => None,
+        id if id == positive => Some(AlarmEdge::Positive),
+        id if id == negative => Some(AlarmEdge::Negative),
         _ => None,
     }
+}
+
+/// Pure drain policy: the decision for each edge, in order, with the latch
+/// threaded through as `apply` does. `[Positive, Negative]` yields
+/// `[RequestLock, Rearm]`, so the lock is requested before the latch clears.
+pub(crate) fn drain_decisions(lock_requested: bool, edges: &[AlarmEdge]) -> Vec<IdleDecision> {
+    let mut latched = lock_requested;
+    edges
+        .iter()
+        .map(|&edge| {
+            let decision = alarm_action(latched, edge);
+            match decision {
+                IdleDecision::RequestLock => latched = true,
+                IdleDecision::Rearm => latched = false,
+                IdleDecision::Nothing => {}
+            }
+            decision
+        })
+        .collect()
+}
+
+fn lock_edges() -> MutexGuard<'static, Vec<u32>> {
+    EDGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records an alarm event from the event stream. Ids that are not the currently
+/// armed pair are ignored here; the queue is bounded at `EDGE_CAP`.
+pub(crate) fn note_alarm_notify(alarm: u32) {
+    if alarm == 0
+        || (alarm != POSITIVE_ALARM.load(Ordering::Relaxed)
+            && alarm != NEGATIVE_ALARM.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    let mut edges = lock_edges();
+    if edges.len() == EDGE_CAP {
+        edges.remove(0);
+    }
+    edges.push(alarm);
+}
+
+/// Drains every queued id, oldest first, resolving each against the pair armed
+/// now. Ids that resolve to nothing are dropped.
+fn take_edges() -> Vec<AlarmEdge> {
+    let queued = std::mem::take(&mut *lock_edges());
+    let positive = POSITIVE_ALARM.load(Ordering::Relaxed);
+    let negative = NEGATIVE_ALARM.load(Ordering::Relaxed);
+    queued
+        .into_iter()
+        .filter_map(|alarm| resolve_edge(alarm, positive, negative))
+        .collect()
 }
 
 fn publish_pair(pair: Option<AlarmPair>) {
@@ -212,6 +251,7 @@ fn alarm_aux(counter: u32, timeout_minutes: u16, test: TESTTYPE) -> CreateAlarmA
         .value_type(VALUETYPE::ABSOLUTE)
         .value(threshold_int64(timeout_minutes))
         .test_type(test)
+        .delta(Int64 { hi: 0, lo: 0 })
         .events(1_u32)
 }
 
@@ -370,16 +410,17 @@ impl IdleLock {
             // The one-shot has fired and its source is gone; forget the token.
             self.timer = None;
         }
-        let edge = take_edge();
+        let edges = take_edges();
         let stale = pair.map(|p| p.timeout) != Some(timeout);
-        if !(watchdog_fired || stale || edge.is_some()) {
+        if !(watchdog_fired || stale || !edges.is_empty()) {
             if self.timer.is_none() {
                 self.start_timer(reactor, ALARM_WATCHDOG_RECHECK);
             }
             return true;
         }
-        if let Some(edge) = edge {
-            let decision = alarm_action(self.lock_requested, edge);
+        // Applied in arrival order: a lock request is always issued before a
+        // later rearm clears the latch.
+        for decision in drain_decisions(self.lock_requested, &edges) {
             self.apply(decision);
         }
         self.drop_alarms(conn);
@@ -641,19 +682,34 @@ mod tests {
     }
 
     #[test]
-    fn initial_check_matches_polling_policy_on_queried_counter() {
-        for &(timeout, idle_ms, latched) in &[
-            (1_u16, 0_u64, false),
-            (1, MINUTE_MS, false),
-            (1, MINUTE_MS, true),
-            (1, 2 * MINUTE_MS, true),
-            (0, 5 * MINUTE_MS, false),
-            (5, 0, true),
-        ] {
-            assert_eq!(
-                initial_check(timeout, idle_ms, latched),
-                idle_decision(timeout, idle_ms, latched)
-            );
-        }
+    fn drain_positive_then_negative_requests_lock_before_rearm() {
+        assert_eq!(
+            drain_decisions(false, &[AlarmEdge::Positive, AlarmEdge::Negative]),
+            vec![IdleDecision::RequestLock, IdleDecision::Rearm]
+        );
+    }
+
+    #[test]
+    fn drain_negative_then_positive_rearms_before_lock() {
+        assert_eq!(
+            drain_decisions(false, &[AlarmEdge::Negative, AlarmEdge::Positive]),
+            vec![IdleDecision::Rearm, IdleDecision::RequestLock]
+        );
+    }
+
+    #[test]
+    fn drain_latched_positive_is_absorbed() {
+        assert_eq!(
+            drain_decisions(true, &[AlarmEdge::Positive, AlarmEdge::Negative]),
+            vec![IdleDecision::Nothing, IdleDecision::Rearm]
+        );
+    }
+
+    #[test]
+    fn resolve_drops_stale_and_zero_ids() {
+        assert_eq!(resolve_edge(3, 3, 4), Some(AlarmEdge::Positive));
+        assert_eq!(resolve_edge(4, 3, 4), Some(AlarmEdge::Negative));
+        assert_eq!(resolve_edge(9, 3, 4), None);
+        assert_eq!(resolve_edge(0, 0, 0), None);
     }
 }
