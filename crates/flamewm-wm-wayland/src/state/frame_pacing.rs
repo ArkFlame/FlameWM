@@ -495,7 +495,9 @@ pub(crate) fn callback_before_wait_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         callback_before_wait_flag_from_env(
-            std::env::var("FLAMEWM_CALLBACK_BEFORE_WAIT").ok().as_deref(),
+            std::env::var("FLAMEWM_CALLBACK_BEFORE_WAIT")
+                .ok()
+                .as_deref(),
         )
     })
 }

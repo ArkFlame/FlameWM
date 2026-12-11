@@ -12,9 +12,8 @@ pub(crate) use frame_pacing::scene_owed_to_output;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::{
     FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
-    callback_before_wait_due, callback_before_wait_enabled,
-    SceneBuild, SyncWait, VblankDisposition, VblankSubmission, apply_vblank, next_generation,
-    pick_gpu,
+    SceneBuild, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
+    callback_before_wait_due, callback_before_wait_enabled, next_generation, pick_gpu,
     plan_frame_not_before, present_not_before, retry_owed, retry_owed_not_before, scan_failed,
     scene_build, sync_wait_budget, sync_wait_decision, sync_wait_decision_with_budget,
     timer_generation_matches,

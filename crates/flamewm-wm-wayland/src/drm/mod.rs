@@ -3140,6 +3140,9 @@ impl Drm {
                             }
                             if result.is_empty {
                                 out.frames.empty(false, &out.flips);
+                                // Only reached while no flip was ever queued this session (`queued_count` is the
+                                // lifetime count, and flips are pushed only with a queue). So this output's FIFO
+                                // is empty and `wake_keep_flips` equals `empty` plus dirty: keep depth-1 behaviour.
                                 if self.first_frame.queued_count() == 0 {
                                     out.frames.wake_keep_flips();
                                 }
@@ -3745,6 +3748,8 @@ impl Drm {
             send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
         }
         self.paint(state, drm);
+        // The field is set for this vblank only: the paint above is the last reader.
+        self.vblank_sequence = None;
     }
 
     /// Schedules one bounded wake on the output's vblank grid while a cursor update is in flight.

@@ -331,8 +331,10 @@ fn xsettings_input_with_cursor_env(
     input
 }
 
-/// Settings keys read by [`xsettings_input_from_snapshot`]. Other keys cannot change
-/// the published input, so the observer's unchanged check ignores them.
+/// Settings keys read by [`xsettings_input_from_snapshot`]. Other keys are not part of the
+/// observer's unchanged check. That check does not cover everything the input reads: the env
+/// and disk probes (GTK3 theme, icon and cursor theme resolution) are not re-run until a key
+/// in this list changes, so an installed theme change alone is not picked up until then.
 const XSETTINGS_INPUT_KEYS: [&str; 7] = [
     "cursorTheme",
     "appearance",
@@ -355,7 +357,9 @@ struct RawSettingsKey {
 }
 
 /// Pure key for the observer's skip check. `revision` and keys outside
-/// [`XSETTINGS_INPUT_KEYS`] are excluded, so unrelated settings edits do not re-probe.
+/// [`XSETTINGS_INPUT_KEYS`] are excluded, so unrelated settings edits do not re-probe. This is a
+/// behaviour change: the installed-theme probes are skipped until a feeding key or the pinned
+/// appearance or session `XCURSOR_*` env changes.
 fn raw_settings_key(
     snapshot: &SettingsSnapshot,
     pinned: Option<AppearanceMode>,
@@ -393,7 +397,10 @@ mod raw_settings_key_tests {
 
     #[test]
     fn revision_and_unrelated_keys_do_not_change_the_key() {
-        let base = snapshot(1, &[("cursorTheme", SettingValue::Text("Breeze".to_owned()))]);
+        let base = snapshot(
+            1,
+            &[("cursorTheme", SettingValue::Text("Breeze".to_owned()))],
+        );
         let edited = snapshot(
             2,
             &[
@@ -413,7 +420,10 @@ mod raw_settings_key_tests {
         let changed = snapshot(1, &[("cursorTheme", SettingValue::Text("B".to_owned()))]);
         let key = raw_settings_key(&base, None, "", "");
         assert_ne!(key, raw_settings_key(&changed, None, "", ""));
-        assert_ne!(key, raw_settings_key(&base, Some(AppearanceMode::Dark), "", ""));
+        assert_ne!(
+            key,
+            raw_settings_key(&base, Some(AppearanceMode::Dark), "", "")
+        );
         assert_ne!(key, raw_settings_key(&base, None, "Adwaita", ""));
         assert_ne!(key, raw_settings_key(&base, None, "", "/usr/share/icons"));
     }

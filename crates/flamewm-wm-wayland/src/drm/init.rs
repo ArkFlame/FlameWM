@@ -328,6 +328,9 @@ pub(super) fn init_backend(
             UdevEvent::Removed { device_id } => (device_id, hotplug::UdevKind::Removed),
         };
         let primary = udev_drm.borrow().primary_dev;
+        // An ignored event arms no settle timer, so nothing else would consume `pool_dirty`.
+        let ignored =
+            hotplug::primary_action(kind, device_id == primary) == hotplug::PrimaryAction::Ignore;
         #[cfg(feature = "multi-gpu")]
         {
             let is_render = match &event {
@@ -347,13 +350,22 @@ pub(super) fn init_backend(
                         d.gpu.invalidate();
                         d.render_nodes.clear();
                     }
+                } else if ignored {
+                    // No settle timer is armed for this event: apply the pool change now, as before.
+                    if let Ok(mut d) = udev_drm.try_borrow_mut() {
+                        d.gpu.invalidate();
+                        d.render_nodes.clear();
+                    } else {
+                        // The Drm is busy: the next armed settle consumes the flag instead.
+                        pool_dirty.set(true);
+                    }
                 } else {
                     // Added and changed nodes are applied by the settle callback, which owns the Drm borrow.
                     pool_dirty.set(true);
                 }
             }
         }
-        if hotplug::primary_action(kind, device_id == primary) == hotplug::PrimaryAction::Ignore {
+        if ignored {
             return;
         }
         // A removal marks the burst as lost and a re-add inside the same burst clears it again, so only a
