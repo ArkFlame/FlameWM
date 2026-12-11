@@ -341,11 +341,12 @@ impl X11App {
             let previous = self.cached_paint.take();
             // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
             // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
-            // pixmap, not its mere presence, forces Full.
-            let surface_backdrop_unchanged = self
-                .surface_backdrop
-                .as_ref()
-                .is_none_or(|backdrop| self.surface_backdrop_painted == Some(backdrop.pixmap));
+            // pixmap, not its mere presence, forces Full. Removing a backdrop the backbuffer was painted
+            // over is a change too: the pixels outside the region would keep the removed snapshot.
+            let surface_backdrop_unchanged = match self.surface_backdrop.as_ref() {
+                Some(backdrop) => self.surface_backdrop_painted == Some(backdrop.pixmap),
+                None => self.surface_backdrop_painted.is_none(),
+            };
             let plan_input = RegionInput {
                 old: previous.as_ref().map(|cached| cached.commands.as_slice()),
                 new: &fresh,

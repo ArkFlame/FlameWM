@@ -371,39 +371,78 @@ fn region_supported(command: &PaintCommand, translucent: bool) -> bool {
 /// Whether every `NodeBackdrop` in `new` may replay its cached blur (`paint_node_backdrop_cached`)
 /// instead of sampling the backbuffer.
 ///
-/// A blur reads the scene painted beneath its node at the node's z-stage, and a region paint does
-/// not repaint commands outside the region. So a cached blur stays exact only while every command
-/// before the node is unchanged: each differing pair must sit after the last node backdrop. The
-/// base (surface and window backdrop) is already proven unchanged by the caller. Images carry their
+/// A blur reads only the pixels inside its clipped capture rect (its node rect clipped to the scene),
+/// and the cache entry is exact when those pixels equal the ones the blur was computed from. So a
+/// node backdrop stays replayable while no earlier pixel it samples has changed. Walking the lists in
+/// paint order, `affected` is the device bounds that may now paint differently: every changed command
+/// (old and new bounds) and every unchanged command that paints over `affected`. A glass whose clip
+/// misses `affected` samples unchanged pixels, so its cached blur is exact even when commands after
+/// it changed. A glass whose clip hits `affected`, or a changed glass, is refused.
+///
+/// The base (surface and window backdrop) is already proven unchanged by the caller. Images carry their
 /// asset `revision`, so a changed asset is a changed command; the proof is still limited to
 /// interaction-only redraws, the same condition `Skip` relies on.
 ///
-/// The cache entry was blurred by the last Full frame that painted this node, not by `old`. The
-/// chain holds because a glass present in `old` and `new` sits at the same index, and the prefix
-/// before it is equal (the `first_changed` check covers that index). A frame without glass returns
-/// early, but then the next frame cannot contain the glass at the same index, so it is refused. The
-/// GPU whole-frame painter and the tile plan refuse every glass here through
-/// `scaled_paint_path_active`, so their skipped `finish_node_backdrops` never feeds a replay.
+/// The cache entry was blurred by the last Full frame that painted this node, not by `old`. Each
+/// region step keeps the sampled pixels equal to that Full frame's, by the same argument per step:
+/// pixels outside `affected` are equal between `old` and `new` after every command before the glass.
+/// A list without glass returns early, but then the next frame cannot contain the glass at the same
+/// index, so it is refused. The GPU whole-frame painter and the tile plan refuse every glass here
+/// through `scaled_paint_path_active`, so their skipped `finish_node_backdrops` never feeds a replay.
 fn node_backdrops_replayable(
     old: &[PaintCommand],
     new: &[PaintCommand],
     interaction_only: bool,
+    viewport: (u32, u32),
+    scale: f32,
 ) -> bool {
-    let Some(last) = new
+    if !new
         .iter()
-        .rposition(|command| matches!(command, PaintCommand::NodeBackdrop { .. }))
-    else {
+        .any(|command| matches!(command, PaintCommand::NodeBackdrop { .. }))
+    {
         return true;
-    };
+    }
     if !interaction_only || scaled_paint_path_active() {
         return false;
     }
-    let first_changed = old
-        .iter()
-        .zip(new)
-        .position(|(before, after)| before != after)
-        .unwrap_or(old.len().min(new.len()));
-    first_changed > last
+    let mut affected: Option<PixelRegion> = None;
+    for index in 0..old.len().max(new.len()) {
+        let (before, after) = (old.get(index), new.get(index));
+        if before != after {
+            for command in [before, after].into_iter().flatten() {
+                if no_pixel_command(command) {
+                    return false;
+                }
+                let Some(bounds) = command_bounds_at(command, viewport, scale) else {
+                    return false;
+                };
+                affected = Some(merge_region(affected, bounds));
+            }
+            // A changed glass has a new blur geometry or opacity: its cached entry cannot be replayed.
+            if matches!(after, Some(PaintCommand::NodeBackdrop { .. })) {
+                return false;
+            }
+            continue;
+        }
+        let Some(command) = after else { continue };
+        let Some(region) = affected else { continue };
+        if no_pixel_command(command) {
+            continue;
+        }
+        let Some(bounds) = command_bounds_at(command, viewport, scale) else {
+            return false;
+        };
+        if !bounds.intersects(region) {
+            continue;
+        }
+        // A glass that samples pixels changed by an earlier command samples a different scene.
+        if matches!(command, PaintCommand::NodeBackdrop { .. }) {
+            return false;
+        }
+        // An unchanged command over changed pixels writes pixels that may differ too.
+        affected = Some(merge_region(Some(region), bounds));
+    }
+    true
 }
 
 /// Whether every command in `commands` is region-safe (see [`region_eligible`]).
@@ -565,7 +604,13 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     if input.scale != 1.0 && scaled_paint_path_active() {
         return full("scaled_paint_path");
     }
-    if !node_backdrops_replayable(old, input.new, input.interaction_only) {
+    if !node_backdrops_replayable(
+        old,
+        input.new,
+        input.interaction_only,
+        input.viewport,
+        input.scale,
+    ) {
         return full("node_backdrop_unreplayable");
     }
     if !region_supported_all(old, input.translucent) {
@@ -4150,31 +4195,105 @@ mod node_backdrop_replay_tests {
         );
     }
 
-    /// Only a change strictly after the last node backdrop keeps its cached blur exact.
+    fn fill_at(x: f32, y: f32) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect {
+                x,
+                y,
+                width: 4.0,
+                height: 4.0,
+            },
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            radius: 0.0,
+        }
+    }
+
+    const VIEW: (u32, u32) = (200, 100);
+
+    /// A change after the glass is replayable. A change before it is refused only when its pixels
+    /// reach the glass clip (10..110 x 10..50): that is what the cached blur samples.
     #[test]
-    fn replay_needs_every_change_after_the_glass() {
+    fn replay_refuses_only_changes_that_reach_the_glass_clip() {
         let old = vec![fill(0.0), glass(), fill(20.0)];
         let mut after = old.clone();
         after[2] = fill(40.0);
-        assert!(node_backdrops_replayable(&old, &after, true));
-        assert!(!node_backdrops_replayable(&old, &after, false));
+        assert!(node_backdrops_replayable(&old, &after, true, VIEW, 1.0));
+        assert!(!node_backdrops_replayable(&old, &after, false, VIEW, 1.0));
 
+        // Disjoint from the glass clip (y 0..4 is above it): the blur samples unchanged pixels.
         let mut below = old.clone();
         below[0] = fill(1.0);
-        assert!(!node_backdrops_replayable(&old, &below, true));
+        assert!(node_backdrops_replayable(&old, &below, true, VIEW, 1.0));
 
-        let mut moved = old.clone();
-        moved[1] = fill(5.0);
-        assert!(!node_backdrops_replayable(&old, &moved, true));
+        // Overlapping the glass clip: the blur would sample changed pixels.
+        let mut over = old.clone();
+        over[0] = fill_at(12.0, 12.0);
+        assert!(!node_backdrops_replayable(&old, &over, true, VIEW, 1.0));
+
+        // A glass whose geometry changed has a new blur: never replayed.
+        let mut resized = old.clone();
+        if let PaintCommand::NodeBackdrop { rect, .. } = &mut resized[1] {
+            rect.width = 60.0;
+        }
+        assert!(!node_backdrops_replayable(&old, &resized, true, VIEW, 1.0));
 
         let mut inserted = old.clone();
         inserted.insert(1, fill(3.0));
-        assert!(!node_backdrops_replayable(&old, &inserted, true));
+        assert!(!node_backdrops_replayable(&old, &inserted, true, VIEW, 1.0));
+    }
+
+    /// A change disjoint from the glass clip still refuses the replay when an unchanged command painted
+    /// over it reaches the glass: that command's pixels now differ, and the glass samples them.
+    #[test]
+    fn unchanged_command_over_changed_pixels_propagates_to_the_glass() {
+        let block = |x: f32, y: f32, w: f32, h: f32| PaintCommand::FillRect {
+            rect: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            radius: 0.0,
+        };
+        // Index 0 changes at the top-left corner, far from the glass clip (10..110 x 10..50).
+        // Index 1 is unchanged but spans from that corner into the glass clip, so it paints
+        // changed pixels there. Index 2 is the glass.
+        let old = vec![
+            block(0.0, 0.0, 4.0, 4.0),
+            block(2.0, 2.0, 40.0, 40.0),
+            glass(),
+        ];
+        let mut new = old.clone();
+        new[0] = block(0.0, 0.0, 4.0, 5.0);
+        assert!(!node_backdrops_replayable(&old, &new, true, VIEW, 1.0));
+
+        // Without the spanning command the same change stays disjoint and replays.
+        let old = vec![block(0.0, 0.0, 4.0, 4.0), glass()];
+        let mut new = old.clone();
+        new[0] = block(0.0, 0.0, 4.0, 5.0);
+        assert!(node_backdrops_replayable(&old, &new, true, VIEW, 1.0));
     }
 
     /// Lists without a node backdrop never need the cached blur.
     #[test]
     fn lists_without_glass_are_always_replayable() {
-        assert!(node_backdrops_replayable(&[fill(0.0)], &[fill(1.0)], false));
+        assert!(node_backdrops_replayable(
+            &[fill(0.0)],
+            &[fill(1.0)],
+            false,
+            VIEW,
+            1.0
+        ));
     }
 }
