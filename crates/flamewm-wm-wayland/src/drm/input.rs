@@ -100,11 +100,16 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     state.drain_capture_resync();
     // A queued report can outlive the lock it was taken under. Under an active lock the cursor is
     // frozen and the device reports already reached the client in `handle_input`.
-    if state.pointer_locked() {
+    // One constraint read serves both the locked early-out and the lock/confine behaviour of the
+    // absolute path below. Nothing mutates the constraint between the two uses, so this is the same
+    // answer `pointer_locked()` followed by a second `motion_constraint()` call gave.
+    let constrained = state.motion_constraint();
+    if constrained
+        .as_ref()
+        .is_some_and(|(_, constraint)| constraint.is_locked())
+    {
         return;
     }
-    // One constraint read decides the lock/confine behaviour of the absolute path below.
-    let constrained = state.motion_constraint();
     // A lock that just ended may owe the cursor its committed position hint: settle that before the
     // delta is applied, so this motion starts from the hinted cursor, as the client expects. The
     // motion path below no longer settles it a second time.
