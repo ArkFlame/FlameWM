@@ -138,6 +138,7 @@ pub(super) fn on_pageflip_stall(
         return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW - elapsed);
     }
     d.surfaces[index].stall_token = None;
+    // Kept on the single flag: defer_sync/park can clear it while FIFO entries remain (depth>=2 unverified).
     let in_flight = d.surfaces[index].frames.queued;
     let recoveries = d.surfaces[index].recoveries;
     let action = stall_action(in_flight, recoveries);

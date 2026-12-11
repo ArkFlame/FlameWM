@@ -2437,6 +2437,7 @@ impl Drm {
                 // A flip still in flight owns the snapshot: it describes what is scanned out, not what was
                 // requested. Advancing it here and clearing `dirty` on the next idle compare would leave the
                 // screen on the old pointer position until another motion (V12 lost-demand bug).
+                // Depth>=2: keep the single flag; defer_sync/park clear it while FIFO entries may remain.
                 if out.frames.queued {
                     continue;
                 }
@@ -2458,6 +2459,7 @@ impl Drm {
                     let identity = out.output.current_transform() == Transform::Normal;
                     // A pending VRR transition (wanted and accepted state differ) is a guard, not a fact to ignore.
                     let vrr_changing = out.vrr_candidate != out.vrr_enabled;
+                    // Any flip in flight blocks a plane move at every depth: a cursor commit beside a queued flip is unproven.
                     if cursor_plane::plane_move_may_bypass(
                         cursor_plane::plane_move_opt_in(),
                         path,
@@ -2688,6 +2690,7 @@ impl Drm {
                         // Refused twice: nothing is queued, so no vblank will come. Hand the still-owed outputs
                         // to the bounded retry instead of leaving them waiting for the next input event.
                         for out in &mut self.surfaces {
+                            // `queued` is true while any flip is in flight, so a vblank still answers this at depth>=2.
                             if out.frames.dirty && !out.frames.queued {
                                 out.frames.needs_retry = true;
                             }
