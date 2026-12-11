@@ -137,3 +137,7 @@ imageviewer live_settings_seen + startup_settings_apply (+test); explorer same v
 
 ## XRender scaled switcher thumb (aa15e2124d946a9f0) UNBUILT
 wm-x11 switcher_thumb_x11.rs capture_redirected_scaled (RENDER composite into thumb-sized pixmap, get_image dst only), falls back to capture_redirected; scale_matrix pure fn + test + ignored Xvfb test; Cargo.toml x11rb gains "render". FOLLOW-UP: hoist per-capture version/format/geometry queries into a cache; fidelity vs box filter unmeasured.
+
+## Shell/desktop review fixes (a010d5adb5ccc9b20) UNBUILT
+render-x11 event_loop.rs: drag path mark_input_repaint restored when fired (coverage unproven); wm-x11 switcher.rs: fullscreen grab clients stacked BELOW via frame with sibling(target frame) (matches stack_layer.rs:113); shell dock.rs dock_idle: catalog read last in && chain. Cross-review (abb693c1455aa16ff) found no compile error; shared ControlClient safe (serial match).
+## wm-wayland review (a175ec1e2280effef): findings dispatched to a62c44b088d059846: Hung readiness must map to Repaint (arm_hung_fence_guard queued with unsignaled fence), set_focus/pin_focus_to_lock capture_owner_transition reentrancy trace, cursor log dedupe on (output,reason), stale inhibit comment.
