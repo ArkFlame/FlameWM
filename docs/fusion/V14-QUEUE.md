@@ -381,3 +381,7 @@ drm/mod.rs: Drm gains render_decision, cross_failure_streaks, cross_failure_gene
 
 ## Streak reset (a5254ef180ac1a18c) UNBUILT
 outputs.rs drop_outputs (cfg multi-gpu): clears cross_failure_streaks, cross_failure_generation = next_surface_generation(); resume.rs rebuild already goes through drop_outputs, kept_fd_resume keeps surfaces. GS-3 source-complete pending first build.
+
+## Backdrop damage filter + crop reuse (a49d5d4560f4c3c7b) UNBUILT
+live_backdrop.rs: damage notify reads drawable via XDamageNotifyFields; pure damage_relevant skips note_damage when the cached frame rect misses the backdrop (unknown rect stays relevant); canvas.rs CropScratch + crop_into_with (Scaled path reuses taps/line buffers) with reused-scratch equality test; desktop.rs DesktopLayer scratch + crop_into (crop kept as allocating wrapper). NOT DONE: XGetImage readback skip on empty damage (unsafe: stack/geometry changes; capture_drawable_rect in backdrop/mod.rs); caller backdrop_shape.rs:131 still uses crop (writer dispatched). Unverified: drawable == frame assumption (if wrong the event stays relevant: safe).
+## Scout render.rs/event_loop (ad1e64491b3f7036c): ranked ConfigureNotify refresh, hover rebuild, Full fallback, motion dispatch. Writers: event_loop (a0fec6de40f20d048), hover delta design (a7eda2f095f21e55c).
