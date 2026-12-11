@@ -263,7 +263,7 @@ fn empty_render_without_dirty_arms_no_timer() {
         ..OutputFrames::default()
     };
     assert_eq!(frames.plan(false, false), FrameDecision::Draw);
-    frames.empty(false);
+    frames.empty(false, &super::frame_pacing::FlipFifo::default());
     assert!(!frames.needs_retry);
     assert!(!arm_retry(frames.needs_retry, frames.dirty, false));
     // Only a real sync or buffer error earns the bounded retry, and never while paused.

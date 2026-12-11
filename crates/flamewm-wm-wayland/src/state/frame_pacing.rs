@@ -364,10 +364,13 @@ impl OutputFrames {
         self.sync_waited_ms = 0;
     }
 
-    /// The renderer drew nothing: no vblank follows, and nothing is in flight to synchronize with, so
-    /// no retry may be armed (`empty(false)`). An idle output arms no timer.
-    pub fn empty(&mut self, needs_sync: bool) {
-        self.queued = false;
+    /// The renderer drew nothing: no vblank follows for this pass, so it adds no flip to the FIFO. Flips
+    /// already in flight are not abandoned, so `queued` follows the FIFO exactly as `defer_sync` does: it
+    /// stays set while any of them is still owed. At depth 1 that FIFO is empty whenever a draw is
+    /// planned, so `queued` is false, as before. An idle output with nothing in flight arms no timer
+    /// (`empty(false, ..)`).
+    pub fn empty(&mut self, needs_sync: bool, flips: &FlipFifo) {
+        self.queued = !flips.is_empty();
         self.dirty = false;
         self.needs_retry = needs_sync;
         self.sync_waited_ms = 0;
@@ -1382,12 +1385,12 @@ mod wake_invariant_tests {
             }
             Op::EmptyIdle => {
                 if m.plan() == FrameDecision::Draw {
-                    m.frames.empty(false);
+                    m.frames.empty(false, &m.flips);
                 }
             }
             Op::EmptySync => {
                 if m.plan() == FrameDecision::Draw {
-                    m.frames.empty(true);
+                    m.frames.empty(true, &m.flips);
                 }
             }
             Op::DeferSync => {
@@ -1421,7 +1424,7 @@ mod wake_invariant_tests {
             }
             Op::RetryTick => {
                 if arm_retry(m.frames.needs_retry, m.frames.dirty, false) {
-                    m.frames.empty(false);
+                    m.frames.empty(false, &m.flips);
                 }
             }
         }
@@ -1550,7 +1553,7 @@ mod wake_invariant_tests {
         f.defer_sync(SYNC_WAITED_MS, &FlipFifo::default());
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
         assert!(retry_owed(f.needs_retry, f.dirty, f.sync_waited_ms, false));
-        f.empty(false);
+        f.empty(false, &FlipFifo::default());
         assert_eq!(f.plan(false, false), FrameDecision::Idle);
         assert_eq!(
             retry_deadline(
@@ -1559,6 +1562,21 @@ mod wake_invariant_tests {
             ),
             None
         );
+    }
+
+    /// An empty pass while an older flip is still in flight keeps `queued` set until that flip's vblank
+    /// retires it, so the output is not planned as idle over a flip the kernel still owes.
+    #[test]
+    fn empty_pass_keeps_queued_while_a_flip_is_in_flight() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        flips.push(1, Instant::now());
+        frames.dirty = true;
+        frames.empty(false, &flips);
+        assert!(frames.queued);
+        assert!(!frames.dirty);
+        frames.presented(&mut flips);
+        assert!(!frames.queued);
     }
 
     /// L15: once the last frame is presented there is no pending work, so the output is Idle and

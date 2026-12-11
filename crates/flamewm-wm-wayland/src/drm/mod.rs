@@ -256,6 +256,19 @@ fn dirty_scope(
     DirtyScope::Cursor
 }
 
+/// Splits queued screencopy copies into those an awake output can still serve and those whose output is
+/// asleep. No paint draws a dark output, so a copy for one would park until its wake. The second list is
+/// failed by the caller through `screencopy::fail`, the same path a locked session takes.
+fn split_copies_by_power<T>(
+    pending: Vec<T>,
+    output_of: impl Fn(&T) -> &str,
+    asleep: impl Fn(&str) -> bool,
+) -> (Vec<T>, Vec<T>) {
+    pending
+        .into_iter()
+        .partition(|copy| !asleep(output_of(copy)))
+}
+
 /// Whether a cursor-only paint has to touch `output`: the one it left and the one it is on now are
 /// the only two that can show an old or a new cursor. Gamescope keeps hardware and software cursor
 /// changes as separate scheduled states; here both share the same bounded pair of outputs.
@@ -344,6 +357,37 @@ mod dpms_wake_tests {
     fn full_scene_wakes_skip_dark_outputs() {
         assert_eq!(awake_mask(&[false, true, false]), vec![true, false, true]);
         assert_eq!(awake_mask(&[]), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn a_copy_for_a_dark_output_does_not_force_a_full_paint() {
+        use super::{DirtyScope, dirty_scope};
+        // Arguments: redraw, scene_dirty, cached, motion_pending, locked, dump_pending, readback_pending,
+        // sync_pending. A clean cached repaint with no readback is a cursor repaint.
+        assert_eq!(
+            dirty_scope(true, false, true, false, false, false, false, false),
+            DirtyScope::Cursor
+        );
+        assert_eq!(
+            dirty_scope(true, false, true, false, false, false, true, false),
+            DirtyScope::Full
+        );
+        assert_eq!(
+            dirty_scope(false, false, true, false, false, false, false, false),
+            DirtyScope::Idle
+        );
+    }
+
+    #[test]
+    fn copies_for_dark_outputs_are_split_out_in_order() {
+        use super::split_copies_by_power;
+        let pending = vec![("a", 1), ("b", 2), ("a", 3)];
+        let (servable, dark) = split_copies_by_power(pending, |copy| copy.0, |name| name == "b");
+        assert_eq!(servable, vec![("a", 1), ("a", 3)]);
+        assert_eq!(dark, vec![("b", 2)]);
+        let (servable, dark) = split_copies_by_power(vec![("a", 1)], |copy| copy.0, |_| false);
+        assert_eq!(servable, vec![("a", 1)]);
+        assert!(dark.is_empty());
     }
 }
 
@@ -2083,6 +2127,10 @@ impl Drm {
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
         outputs::commit_power(self, state);
+        // Not an early return when every output is asleep: the paint still has to run `flush_pending_configure`
+        // (client configures are not held by a dark output), consumes `take_scene_dirty` and `take_redraw`, applies
+        // pending motion and answers owed dumps. Skipping the scene build here would lose those flags, so the
+        // all-asleep case keeps the full pass; the per-output DPMS gate below is what keeps dark outputs silent.
         // Same condition as the gate below: a paint on an active session clears the suspension.
         crate::watchdog::set_suspended(self.paused || !self.session.is_active());
         // The gate is reported on every transition, so a session that was taken away can never look
@@ -2225,6 +2273,19 @@ impl Drm {
                     .iter()
                     .any(|name| state.output_overlaps_window(name, id))
             });
+        // A copy for an output that is asleep (DPMS off, or its power change in flight) can never be served by
+        // a paint: the gate below skips that output. It is failed here instead of parking until a wake, and it
+        // does not force a Draw. The copies left in `screencopy_pending` are the ones an awake output serves.
+        let (servable_copies, dark_copies) = split_copies_by_power(
+            std::mem::take(&mut state.screencopy_pending),
+            |copy| copy.output.as_str(),
+            |name| {
+                state.output_power.applied_mode(name).is_some()
+                    && !state.output_power.frame_allowed(name)
+            },
+        );
+        state.screencopy_pending = servable_copies;
+        crate::screencopy::fail(dark_copies);
         let scope = dirty_scope(
             dirty,
             scene_dirty,
@@ -3078,7 +3139,7 @@ impl Drm {
                                 }
                             }
                             if result.is_empty {
-                                out.frames.empty(false);
+                                out.frames.empty(false, &out.flips);
                                 if self.first_frame.queued_count() == 0 {
                                     out.frames.wake_keep_flips();
                                 }
