@@ -1,0 +1,6 @@
+# V18 scout: widgets and idle work (static, partial coverage, UNVERIFIED; saved by the integrator from the scout's reply)
+
+- Panel clock/calendar/CPU/RAM are gated on obscured state (`crates/flamewm-desktop/src/widgets/lifecycle.rs:19-40`); the task-manager sampler parks while hidden (`flamewm-task-manager/src/lib.rs:166-180`). NOT confirmed: whether the Wayland path ever sets the obscured flag, so the fullscreen-game case is open (check `set_obscured` callers).
+- CPU/RAM are sampled twice from /proc: desktop widgets every 4 s (`widgets/mod.rs:147`, `sampling.rs:91-101`) and task manager every 1 s. One shared sampler would remove a set of reads (cross-process sharing may cost more than it saves; evaluate).
+- Explorer marquee does no per-motion scan: motion moves an overlay rect (`flamewm-explorer/src/app/input.rs:131-133`, `projection.rs:334-345`); selection is computed once on release. See V18-scout-explorer.md.
+- Open checks: `custom_needs` (`sampling.rs:173`) may wake a 1 Hz tick for minute-resolution templates; `rubber_snapshot` (`rubber.rs:120`) per motion vs gesture start; dock bounce timer 16 ms (`flamewm-shell-core/src/dock.rs:490-492`) stops at end of bounce?; tray 2 s D-Bus timeout (`flamewm-tray/src/watcher.rs:799`); terminal, settings, autohide not read.
