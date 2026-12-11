@@ -124,3 +124,6 @@ redraw.rs: invalidate() routes SurfaceLocalPixels/Decoration via request_paint_i
 
 ## Shortcuts-inhibit (adbf056467d30b030) UNBUILT
 state/mod.rs keyboard_shortcuts_inhibit + active inhibitor; handlers.rs handler impl + delegate macro, focus_changed sync; keyboard.rs alt_return_focus reads inhibited-for-focus, inhibited_press_forwards (+test), all chords forwarded while inhibited except Escape. Global was NOT created before (now created in new()); verify sandbox filter still hides it (PRIVILEGED_INTERFACES). Third_party smithay vs registry smithay-0.7.0 path: confirm module exists in vendored copy.
+
+## Client settings off UI thread (a0516e3a1c34100cf) UNBUILT
+finder (lib.rs, state.rs accept_settings) and imageviewer now use defaults for first paint and a settings worker; task-manager and archiver already off-thread (no change). RISK: late startup snapshot may overwrite a newer SettingsSnapshotChanged (explorer pattern too); backdrop/wallpaper now applies after snapshot, not first paint. NEXT: guard with a 'live snapshot seen' flag in finder/imageviewer (and explorer).
