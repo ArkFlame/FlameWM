@@ -82,7 +82,7 @@ impl Element for BlurElement {
         let (w, h) = match &self.texture {
             Some(texture) => {
                 let size = texture.size();
-                (size.w as f64, size.h as f64)
+                (f64::from(size.w), f64::from(size.h))
             }
             None => (1.0, 1.0),
         };

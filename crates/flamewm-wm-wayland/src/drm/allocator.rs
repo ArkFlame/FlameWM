@@ -66,6 +66,7 @@ pub(crate) fn anchor_copy_format(outputs: &[OutputFormat], allocator: u64) -> Op
 
 /// What a selection change does to the pool on resume or hotplug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub(crate) enum Migration {
     /// Same selection: the pool and its render nodes stay.
     Keep,
@@ -75,6 +76,7 @@ pub(crate) enum Migration {
     DropToLocal,
 }
 
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub(crate) fn migrate(
     old: Option<RenderGpuSelection>,
     new: Option<RenderGpuSelection>,

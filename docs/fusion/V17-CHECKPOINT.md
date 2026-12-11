@@ -6,3 +6,6 @@ NOT GREEN / LIMITS: clippy -D warnings cannot pass on this host toolchain (rustc
 Behaviour notes: launcher catalog may take up to 1 s to notice a new .desktop file (V16 directory-stamp window; tests adjusted). dbus Dict encoding fixed (append_dict). Backdrop move-patch direction fixed. Blue-light LUT uses exact f64.
 Open next: clippy triage on changed files; push (pre-push hook uses python3 -I tools/architecture_guard.py); live soak of the watchdog; V17-010/011 scout items.
 PUSHED: wip/overnight-v15 -> origin (new branch) through the normal pre-push hook (fmt check + architecture guard, after adding two explicit ARCHITECTURE_EXCEPTIONS entries). Commits after the built SHA 3fa4d23ea are docs only (checkpoint, exceptions).
+
+## Post-delivery slice (after built SHA 3fa4d23ea)
+Clippy triage over 133 changed files: crate warnings 1118 -> 600 (host rustc 1.97 vs repo 1.89, so -D warnings still not green). cargo check --workspace --all-features --all-targets exit 0; cargo test --workspace --all-features --all-targets: 9951 passed, 0 failed (was 9984; 33 fewer because a duplicate `mod xwayland_fullscreen` in wayland main.rs was removed). Source changed after the delivered .deb, which is NOT rebuilt; the next package must include this slice.

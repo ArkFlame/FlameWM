@@ -15,7 +15,6 @@ use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 mod geometry;
 pub mod occlusion;
 mod shortcuts;
-pub(crate) use geometry::clamp_point_into;
 use geometry::*;
 pub use geometry::{ResizeEdge, resize_edge_at};
 #[cfg(test)]
@@ -278,18 +277,18 @@ impl Managed {
 
 /// Client-side default for an xdg toplevel, by whether it has bound an `xdg-decoration` object.
 ///
-/// Mirrors KWin's `ClientPreference` policy (`.vendor/kwin-master` `XdgToplevelWindow::
+/// Mirrors `KWin`'s `ClientPreference` policy (`.vendor/kwin-master` `XdgToplevelWindow::
 /// preferredDecorationMode`): a toplevel that never creates a decoration object draws its own
 /// frame, so Flame adds no band. GTK3 (Firefox) never binds `zxdg_decoration` and draws its own CSD.
-/// A created object with no request resolves to server-side (KWin `Undefined` -> `Server`).
+/// A created object with no request resolves to server-side (`KWin` `Undefined` -> `Server`).
 #[must_use]
 pub(crate) const fn xdg_client_side(decoration_object_bound: bool) -> bool {
     !decoration_object_bound
 }
 
-/// Client-side decision for an X11 (XWayland) window from its Motif and GTK hints.
+/// Client-side decision for an X11 (`XWayland`) window from its Motif and GTK hints.
 ///
-/// Mirrors `flamewm-wm-x11` `decoration_policy` and KWin `X11Window::isClientSideDecorated`:
+/// Mirrors `flamewm-wm-x11` `decoration_policy` and `KWin` `X11Window::isClientSideDecorated`:
 /// `_MOTIF_WM_HINTS` with `decorations == 0`, or non-zero `_GTK_FRAME_EXTENTS`, means the client
 /// owns the frame.
 #[must_use]
@@ -698,6 +697,8 @@ impl WindowModel {
     }
 
     /// Visible (current workspace, not minimized) windows, topmost first.
+    // Retained API; no non-test caller yet.
+    #[allow(dead_code)]
     pub fn visible_top_first(&self) -> Vec<WindowId> {
         self.visible_top_first_iter().collect()
     }
@@ -1509,6 +1510,8 @@ impl WindowModel {
 
     /// Topmost fullscreen window that fills `output` among the windows of `workspace`, if any.
     /// Minimised and suspended windows do not own their output. Two outputs answer independently.
+    // Retained API; no non-test caller yet.
+    #[allow(dead_code)]
     pub fn fullscreen_owner_on(&self, output: &str, workspace: usize) -> Option<WindowId> {
         self.windows
             .iter()

@@ -13,7 +13,7 @@
 //!   or older flip is ignored.
 //! * Present deadline = next grid vblank - render estimate - safety margin. A frame whose render
 //!   cannot finish before the nearest vblank moves to the next grid vblank, never to a fixed
-//!   16 ms retry. The render estimate is clamped to 2 vblanks, as KWin does.
+//!   16 ms retry. The render estimate is clamped to 2 vblanks, as `KWin` does.
 //! * VRR: a flip may land at any instant in `[last + min_gap, last + max_gap]`. The shortest gap
 //!   comes from the highest refresh, the forced-refresh deadline from the lowest.
 //!
@@ -35,7 +35,7 @@ const DRIFT_RESYNC_DIVISOR: u64 = 4;
 /// Output mode as the clock sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Fixed refresh in millihertz (60 Hz = 60_000, 59.94 Hz = 59_940).
+    /// Fixed refresh in millihertz (60 Hz = `60_000`, 59.94 Hz = `59_940`).
     Fixed { refresh_mhz: u32 },
     /// Variable refresh. The panel accepts flips whose cadence lies in `[min_mhz, max_mhz]`.
     Vrr { min_mhz: u32, max_mhz: u32 },
@@ -230,7 +230,7 @@ impl FrameClock {
         } else {
             // Step whole vblanks until the render fits again: the next grid vblank, not a timer.
             let deficit = earliest_ok - first;
-            let steps = (deficit + step - 1) / step;
+            let steps = deficit.div_ceil(step);
             (first.saturating_add(steps.saturating_mul(step)), steps)
         };
         Plan {
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(c.on_flip_u32(0, 2 * v), FlipOutcome::Advanced { missed: 0 });
         assert_eq!(c.on_flip_u32(2, 4 * v), FlipOutcome::Advanced { missed: 1 });
         assert_eq!(c.missed_flips(), 1);
-        assert_eq!(c.last_flip().unwrap().seq, (u32::MAX as u64) + 3);
+        assert_eq!(c.last_flip().unwrap().seq, (u64::from(u32::MAX)) + 3);
     }
 
     #[test]

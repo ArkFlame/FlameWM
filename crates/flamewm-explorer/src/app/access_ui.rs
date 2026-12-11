@@ -89,6 +89,7 @@ impl ExplorerApp {
     }
 
     /// Routes a failed local create/rename (text-only result) to the popup. Returns true when shown.
+    #[allow(dead_code)] // no caller wired yet; the text-only completion route is not connected
     pub(crate) fn access_from_completed(&mut self,message:&str)->bool {
         if !access::message_is_access_denied(message) {return false;}
         let Some((path,operation))=self.op_path.take() else {return false};

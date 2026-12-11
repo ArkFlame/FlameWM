@@ -20,10 +20,10 @@ pub(crate) struct OpenedGpu {
     pub(crate) notifier: DrmDeviceNotifier,
 }
 
-/// Driver-specific behaviour the compositor must not ignore, from KWin's handling of virtual GPUs.
+/// Driver-specific behaviour the compositor must not ignore, from `KWin`'s handling of virtual GPUs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DriverQuirks {
-    /// A virtual GPU. KWin disables atomic KMS when the cursor-hotspot property is refused on a VM
+    /// A virtual GPU. `KWin` disables atomic KMS when the cursor-hotspot property is refused on a VM
     /// (`drm_gpu.cpp` 194-201), because cursor offsets are then wrong and frames arrive late.
     pub(crate) virtual_gpu: bool,
     /// `vmwgfx` skips the implicit buffer wait (`drm_buffer.cpp` 53-56): its fences signal early.
@@ -496,6 +496,7 @@ pub(crate) fn recover_render(decision: &mut RenderDecision, failure: Failure) {
 
 /// Recovery from a failed offload (renderer creation, import or copy): the display card keeps
 /// presenting through the unchanged single-GPU path; no hotplug or resume state is consulted.
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub(crate) fn fallback_selection(selection: RenderGpuSelection) -> RenderGpuSelection {
     match selection {
         RenderGpuSelection::Local { output } => RenderGpuSelection::Local { output },
@@ -506,6 +507,7 @@ pub(crate) fn fallback_selection(selection: RenderGpuSelection) -> RenderGpuSele
 /// Revalidates a selection after a udev change or a session resume. A vanished render card drops
 /// back to local; a vanished output card is reported as `None` so the existing scanout-failure
 /// path remains the one that stops the session.
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub(crate) fn revalidate_selection(
     selection: RenderGpuSelection,
     caps: &[GpuCaps],

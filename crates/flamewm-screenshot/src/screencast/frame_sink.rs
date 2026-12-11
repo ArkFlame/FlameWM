@@ -1,10 +1,10 @@
-//! Frame seam (S2) between a frame producer and a future stream owner (S3, PipeWire).
+//! Frame seam (S2) between a frame producer and a future stream owner (S3, `PipeWire`).
 //!
 //! `record.rs` produces `Image` frames through `FrameSource`. `feed_one` adapts one of those
 //! frames into a `FrameSink` without copying pixels: the sink receives a borrowed view. Delivery
 //! is gated on the session: the frame is pulled only while the session is `Started`, owned by the
-//! caller, and the screen is unlocked. No PipeWire, no native dependency; the production path does
-//! not feed a sink yet.
+//! caller, and the screen is unlocked. No `PipeWire`, no native dependency; the production path
+//! does not feed a sink yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::os::fd::{AsFd, BorrowedFd};
@@ -16,7 +16,7 @@ use crate::record::FrameSource;
 use super::session::{LockState, Refusal, SessionTable};
 
 // The dmabuf seam types live in `flamewm-frame-source` so the compositor can implement them.
-pub use flamewm_frame_source::{DmabufFrame, DmabufFrameSource, FrameFormat};
+pub use flamewm_frame_source::{DmabufFrameSource, FrameFormat};
 
 /// Picks the first format the producer lists (in its preference order) that the sink also
 /// offers. Producers list dmabuf before shm, so a zero-copy path wins when both sides support it.
@@ -86,7 +86,7 @@ impl FramePacer {
 pub enum PullDecision {
     /// Capture one frame now.
     Pull,
-    /// No PipeWire consumer is connected, so nothing would read the frame.
+    /// No `PipeWire` consumer is connected, so nothing would read the frame.
     SkipNoConsumer,
     /// The screen is undamaged, or the last pull is too recent for the consumer's rate.
     SkipPaced,
@@ -235,6 +235,7 @@ pub enum FrameRef<'a> {
         stride: u32,
         bytes: &'a [u8],
     },
+    #[allow(dead_code)] // fd and stride are stored for the dmabuf import path; no reader yet
     Dmabuf {
         fd: BorrowedFd<'a>,
         width: u32,
@@ -375,6 +376,7 @@ pub fn feed_dmabuf<S: DmabufFrameSource + ?Sized>(
 mod tests {
     use super::*;
     use crate::screencast::session::{CaptureGate, CaptureRequest, GateDecision, SelectOpts};
+    use flamewm_frame_source::DmabufFrame;
     use std::os::fd::{AsFd, OwnedFd};
 
     const OWNER: &str = ":1.20";
@@ -523,7 +525,7 @@ mod tests {
             Err(FeedError::Sink(SinkError::NoCommonFormat))
         );
         assert_eq!(source.pulled, 0);
-        assert!(sink.seen.is_empty());
+        assert_eq!(sink.seen.len(), 0);
     }
 
     #[test]
@@ -542,7 +544,7 @@ mod tests {
             feed_one(&mut source, &mut sink, &delivery),
             Err(FeedError::Source("screencopy unavailable".into()))
         );
-        assert!(sink.seen.is_empty());
+        assert_eq!(sink.seen.len(), 0);
     }
 
     #[test]
@@ -579,7 +581,7 @@ mod tests {
             Err(FeedError::Revoked(Refusal::Locked))
         );
         assert_eq!(source.pulled, 0);
-        assert!(sink.seen.is_empty());
+        assert_eq!(sink.seen.len(), 0);
     }
 
     #[test]
@@ -849,7 +851,7 @@ mod tests {
                 "modifier differs from negotiated"
             )))
         );
-        assert!(sink.accepted.is_empty());
+        assert_eq!(sink.accepted.len(), 0);
         assert_eq!(source.released, 1);
     }
 

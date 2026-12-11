@@ -130,39 +130,6 @@ pub(crate) fn snapshot_sink(result:&Sender<WorkerResult>, wake:&UnixStream)->imp
     }
 }
 
-#[cfg(test)]
-mod wake_tests {
-    use super::*;
-    use std::io::{ErrorKind, Write};
-
-    #[test]
-    fn would_block_counts_as_delivered_and_real_errors_do_not() {
-        assert!(wake_result(&Ok(())));
-        assert!(wake_result(&Err(std::io::Error::from(ErrorKind::WouldBlock))));
-        assert!(!wake_result(&Err(std::io::Error::from(ErrorKind::BrokenPipe))));
-    }
-
-    #[test]
-    fn wake_byte_returns_on_a_full_non_blocking_socket() {
-        let (writer, _reader) = UnixStream::pair().expect("socketpair");
-        writer.set_nonblocking(true).expect("nonblocking");
-        let mut queued = 0usize;
-        while (&writer).write(&[1]).is_ok() {
-            queued += 1;
-        }
-        assert!(queued > 0);
-        wake_byte(&writer);
-    }
-
-    #[test]
-    fn claim_tick_lets_one_tick_through_until_the_ui_clears_it() {
-        let pending = std::sync::atomic::AtomicBool::new(false);
-        assert!(claim_tick(&pending));
-        assert!(!claim_tick(&pending));
-        pending.store(false, std::sync::atomic::Ordering::Release);
-        assert!(claim_tick(&pending));
-    }
-}
 
 /// Counts the batch, then runs `body` with the terminal snapshot published from
 /// the outcome. Counting and every byte/entry/item update happen on this worker
@@ -397,5 +364,39 @@ pub(crate) fn worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wa
             }
             WorkerJob::Remote{fs,op}=>remote_job(&fs,op,&mut wake,&result),
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+
+    #[test]
+    fn would_block_counts_as_delivered_and_real_errors_do_not() {
+        assert!(wake_result(&Ok(())));
+        assert!(wake_result(&Err(std::io::Error::from(ErrorKind::WouldBlock))));
+        assert!(!wake_result(&Err(std::io::Error::from(ErrorKind::BrokenPipe))));
+    }
+
+    #[test]
+    fn wake_byte_returns_on_a_full_non_blocking_socket() {
+        let (writer, _reader) = UnixStream::pair().expect("socketpair");
+        writer.set_nonblocking(true).expect("nonblocking");
+        let mut queued = 0usize;
+        while (&writer).write(&[1]).is_ok() {
+            queued += 1;
+        }
+        assert!(queued > 0);
+        wake_byte(&writer);
+    }
+
+    #[test]
+    fn claim_tick_lets_one_tick_through_until_the_ui_clears_it() {
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_tick(&pending));
+        assert!(!claim_tick(&pending));
+        pending.store(false, std::sync::atomic::Ordering::Release);
+        assert!(claim_tick(&pending));
     }
 }

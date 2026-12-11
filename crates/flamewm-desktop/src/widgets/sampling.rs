@@ -121,7 +121,7 @@ impl WidgetState {
     }
 
     /// True when no drawn sample value changed since `key` was taken.
-    pub(super) fn key_is_current(key: &SampleKey, samples: &Samples) -> bool {
+    pub(super) fn key_is_current(key: SampleKey, samples: &Samples) -> bool {
         key.0 == samples.generation
     }
 

@@ -283,14 +283,14 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
+    // Write to a unique temp name, then rename, so readers never see a partial entry.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     // Stream the header and then the raster from the decoded image: staging both in one Vec
     // would duplicate the whole frame (tens of MiB for a 4K wallpaper) before it is freed.
     let mut header = [0u8; HEADER_LEN];
     header[..8].copy_from_slice(&MAGIC[..]);
     header[8..12].copy_from_slice(&image.width.to_le_bytes());
     header[12..16].copy_from_slice(&image.height.to_le_bytes());
-    // Write to a unique temp name, then rename, so readers never see a partial entry.
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let temp = entry.with_extension(format!(
         "rgba.{}.{}.tmp",
         std::process::id(),

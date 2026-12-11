@@ -211,14 +211,13 @@ fn diff_from_basis(
     let index = Rc::clone(&first.gesture);
     // The candidate buffer lives on the shared index: taken here, returned after the step.
     let mut touched = index.scratch.take();
-    match basis {
-        Some(applied) => index.touched(applied.rect, rubber, &mut touched),
-        None => {
-            note_full_pass();
-            touched.clear();
-            touched.extend(0..items.len() as u32);
-        }
-    };
+    if let Some(applied) = basis {
+        index.touched(applied.rect, rubber, &mut touched);
+    } else {
+        note_full_pass();
+        touched.clear();
+        touched.extend(0..items.len() as u32);
+    }
     let mut outcome = Ok(());
     for &position in &touched {
         let item = &items[position as usize];
@@ -565,6 +564,7 @@ impl MarqueeWire {
 /// and reads the capability again. A backend without the capability keeps the document node.
 #[derive(Default)]
 pub(crate) struct MarqueeLink {
+    #[allow(dead_code)] // clippy: never read; the connection is held for its lifetime
     client: Option<flamewm_control_dbus::ControlClient>,
     /// `None` until a definitive reply, and again after a send failure. `Some(false)` is a definitive
     /// "no" from the compositor. A failed or timed-out probe never sets it (see `ensure_capable`).
@@ -679,16 +679,13 @@ impl MarqueeLink {
 
     /// Records one probe answer: a definitive reply is cached, a failed probe backs off.
     fn apply_probe(&mut self, answer: Option<bool>, now: std::time::Instant) {
-        match answer {
-            Some(capable) => {
-                self.capable = Some(capable);
-                self.capable_failures = 0;
-                self.capable_retry_at = (!capable).then_some(now + CAPABILITY_RECHECK);
-            }
-            None => {
-                self.capable_retry_at = Some(now + capability_retry_delay(self.capable_failures));
-                self.capable_failures = self.capable_failures.saturating_add(1);
-            }
+        if let Some(capable) = answer {
+            self.capable = Some(capable);
+            self.capable_failures = 0;
+            self.capable_retry_at = (!capable).then_some(now + CAPABILITY_RECHECK);
+        } else {
+            self.capable_retry_at = Some(now + capability_retry_delay(self.capable_failures));
+            self.capable_failures = self.capable_failures.saturating_add(1);
         }
     }
 
@@ -771,6 +768,7 @@ impl MarqueeLink {
     }
 
     /// When the loop must wake to deliver a deferred rect; `None` when nothing is deferred.
+    #[allow(dead_code)] // clippy: no caller in the library yet; main.rs wake path is pending
     pub(crate) fn next_flush_at(&self) -> Option<std::time::Instant> {
         self.wire.next_flush()
     }
@@ -819,6 +817,7 @@ impl MarqueeLink {
 
     /// Sends one request with no reply expected. `false` when the bus refused it, and the link is
     /// then reset so the next change reconnects.
+    #[cfg_attr(test, allow(dead_code))] // the test build records actions instead of sending
     fn send(&mut self, request: &flamewm_control_core::ControlRequest) -> bool {
         if self.client.is_none() {
             self.client = flamewm_control_dbus::ControlClient::connect(
@@ -1194,7 +1193,7 @@ mod marquee_wire_tests {
     fn selection_changes_visit_only_the_symmetric_difference() {
         let set = |ids: &[&str]| {
             ids.iter()
-                .map(|id| id.to_string())
+                .map(ToString::to_string)
                 .collect::<BTreeSet<String>>()
         };
         let position = |id: &str| match id {
@@ -1213,7 +1212,7 @@ mod marquee_wire_tests {
                 (None, "gone".to_owned(), false),
             ]
         );
-        assert!(selection_changes(&selected, &selected, position).is_empty());
+        assert_eq!(selection_changes(&selected, &selected, position).len(), 0);
     }
 }
 
@@ -1706,7 +1705,7 @@ mod rubber_tests {
         let filled = Rect::new(0, 0, 200, 200);
 
         update(&mut document, &items, &mut selection, empty);
-        assert!(selection.selected().is_empty());
+        assert_eq!(selection.selected().len(), 0);
         assert_eq!(document.writes, 0, "empty marquee writes nothing");
 
         update(&mut document, &items, &mut selection, filled);
@@ -1718,7 +1717,7 @@ mod rubber_tests {
         );
 
         update(&mut document, &items, &mut selection, empty);
-        assert!(selection.selected().is_empty());
+        assert_eq!(selection.selected().len(), 0);
         assert_eq!(
             document.writes, 200,
             "clearing writes one border clear per tile"
@@ -1813,7 +1812,7 @@ mod rubber_tests {
         let mut document = CountingDoc::default();
         let mut selection = SelectionModel::default();
         let mut gate = RubberGate::default();
-        let mut pending: Option<Rect> = None;
+        let mut pending: Option<Rect>;
         let t0 = Instant::now();
         update(
             &mut document,
@@ -2368,7 +2367,7 @@ mod rubber_tests {
         );
         assert_eq!(
             selection.selected(),
-            &reference_hits(&items, Rect::new(2 + 99 % 3, 2 + 99 % 2, 10, 10 - 99 % 4))
+            &reference_hits(&items, Rect::new(2, 2 + 99 % 2, 10, 10 - 99 % 4))
         );
     }
 

@@ -574,7 +574,7 @@ fn a_visible_suggestion_still_accepts_tab_and_stays_inside_its_pane() {
     let mut app = test_app();
     app.history = history;
     let (_first, focused) = split_tab(&mut app, Axis::Columns);
-    let rect = app.pane_rect(focused).expect("focused rect");
+    let _rect = app.pane_rect(focused).expect("focused rect");
     if let Some(pane) = app.focused_pane_mut() {
         pane.input.paste("ls");
         pane.prompt = Some(true);

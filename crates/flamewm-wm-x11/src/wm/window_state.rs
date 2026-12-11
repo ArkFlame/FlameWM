@@ -78,10 +78,18 @@ impl<C: Connection> Wm<'_, C> {
             .ok();
         let motif = motif_cookie
             .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| reply.value32().map(|values| values.collect::<Vec<u32>>()));
+            .and_then(|reply| {
+                reply
+                    .value32()
+                    .map(std::iter::Iterator::collect::<Vec<u32>>)
+            });
         let gtk = gtk_cookie
             .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| reply.value32().map(|values| values.collect::<Vec<u32>>()));
+            .and_then(|reply| {
+                reply
+                    .value32()
+                    .map(std::iter::Iterator::collect::<Vec<u32>>)
+            });
         decoration_policy(&DecorationHints {
             override_redirect: false,
             kind,

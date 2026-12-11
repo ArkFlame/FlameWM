@@ -1,8 +1,9 @@
 //! Pure direct-scanout veto for overlays (remaster G28, G31). `drm/mod.rs` `scanout_eligible` already
 //! vetoes the switcher (`no_switcher_overlay`). Every other surface that is drawn above a fullscreen
 //! window outside the plane it scans out, or that changes the pixels the buffer shows, must drop the
-//! frame to composition. KWin's equivalent is `Effect::blocksDirectScanout` (plugins/blur) checked in
-//! scene/workspacescene.cpp, which vetoes scanout for any effect that paints over the window.
+//! frame to composition. `KWin`'s equivalent is `Effect::blocksDirectScanout` (plugins/blur)
+//! checked in scene/workspacescene.cpp, which vetoes scanout for any effect that paints over
+//! the window.
 
 use std::sync::OnceLock;
 
@@ -38,7 +39,7 @@ pub fn ignore_panel_opt_in() -> bool {
 }
 
 /// Opt-in gate for requesting overlay-plane scanout on a panel-only fullscreen frame. Default OFF.
-/// Set `FLAMEWM_OVERLAY_SCANOUT=1` to enable. TEST_ONLY: the KMS acceptance is not verified yet.
+/// Set `FLAMEWM_OVERLAY_SCANOUT=1` to enable. `TEST_ONLY`: the KMS acceptance is not verified yet.
 #[must_use]
 pub fn overlay_scanout_opt_in() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

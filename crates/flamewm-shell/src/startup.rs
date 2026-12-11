@@ -1,6 +1,5 @@
 use super::notification_host::{
-    bus_retry_delay, display_text, NotificationHost, BUS_RETRY_INTERVAL, NOTIFICATION_ARTIFACT,
-    STARTUP_HEAP_TRIM_DELAY,
+    bus_retry_delay, NotificationHost, BUS_RETRY_INTERVAL, STARTUP_HEAP_TRIM_DELAY,
 };
 use super::*;
 
@@ -100,18 +99,15 @@ fn next_failure_count(failures: u32, lived_for: Option<Duration>) -> u32 {
 /// and arms the first retry.
 fn badge_attach(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle) {
     let current = link.borrow().current.clone();
-    match current {
-        Some(observer) => {
-            if let Err(error) = badge_watch(link, handle, &observer) {
-                // Not registered, so dropping the observer closes nothing the reactor holds.
-                link.borrow_mut().current = None;
-                badge_failed(link, handle, None, &error);
-            }
-        }
-        None => {
-            let error = link.borrow().last_error.clone();
+    if let Some(observer) = current {
+        if let Err(error) = badge_watch(link, handle, &observer) {
+            // Not registered, so dropping the observer closes nothing the reactor holds.
+            link.borrow_mut().current = None;
             badge_failed(link, handle, None, &error);
         }
+    } else {
+        let error = link.borrow().last_error.clone();
+        badge_failed(link, handle, None, &error);
     }
 }
 
@@ -187,18 +183,15 @@ fn badge_failed(
         } else {
             badge_retry_delay(l.failures)
         };
-        match delay {
-            Some(delay) => {
-                eprintln!(
-                    "flamewm-shell: launch feedback reconnect {}/{BADGE_RETRY_LIMIT} in {}ms: {error}",
-                    l.failures,
-                    delay.as_millis()
-                );
-            }
-            None => {
-                l.stopped = true;
-                eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
-            }
+        if let Some(delay) = delay {
+            eprintln!(
+                "flamewm-shell: launch feedback reconnect {}/{BADGE_RETRY_LIMIT} in {}ms: {error}",
+                l.failures,
+                delay.as_millis()
+            );
+        } else {
+            l.stopped = true;
+            eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
         }
         delay
     };
@@ -1294,6 +1287,7 @@ fn profile_interval_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::notification_host::{display_text, NOTIFICATION_ARTIFACT};
     use super::*;
     use flamewm_reactor::WallClockSource;
 

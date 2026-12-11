@@ -403,7 +403,7 @@ mod tests {
             Operation::Open,
         );
         assert_eq!(d.reason, Reason::ReadOnlyFilesystem);
-        assert!(d.fixes.is_empty());
+        assert_eq!(d.fixes.len(), 0);
         assert!(is_access_error(ErrorKind::ReadOnlyFilesystem));
         assert!(!is_access_error(ErrorKind::NotFound));
     }
@@ -419,7 +419,7 @@ mod tests {
             Operation::Open,
         );
         assert_eq!(d.reason, Reason::Unknown);
-        assert!(d.fixes.is_empty());
+        assert_eq!(d.fixes.len(), 0);
     }
 
     #[test]

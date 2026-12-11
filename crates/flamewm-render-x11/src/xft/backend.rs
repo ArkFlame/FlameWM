@@ -11,26 +11,6 @@ fn fontconfig_unavailable_notice(error: &str, bundled_fonts_requested: bool) -> 
     notice
 }
 
-#[cfg(test)]
-mod tests {
-    use super::fontconfig_unavailable_notice;
-
-    #[test]
-    fn missing_fontconfig_notices_unregistered_bundled_fonts() {
-        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", true);
-        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
-        assert!(notice.contains("only system-visible fonts can be used"));
-        assert!(notice.contains("bundled FLAMEWM_RENDER_FONT_FILES not registered"));
-    }
-
-    #[test]
-    fn missing_fontconfig_notice_unchanged_without_bundled_fonts() {
-        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", false);
-        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
-        assert!(!notice.contains("FLAMEWM_RENDER_FONT_FILES"));
-    }
-}
-
 impl XftBackend {
     /// # Safety
     ///
@@ -221,6 +201,8 @@ impl XftBackend {
     ///
     /// # Safety
     /// Same contract as [`Self::draw_text`].
+    // Eight parameters mirror the node-level text draw call; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_text_in(
         &mut self,
         family: &str,
@@ -340,5 +322,25 @@ impl XftBackend {
         if !missing.is_empty() {
             let _ = unsafe { self.render_alpha_masks(&missing) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fontconfig_unavailable_notice;
+
+    #[test]
+    fn missing_fontconfig_notices_unregistered_bundled_fonts() {
+        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", true);
+        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
+        assert!(notice.contains("only system-visible fonts can be used"));
+        assert!(notice.contains("bundled FLAMEWM_RENDER_FONT_FILES not registered"));
+    }
+
+    #[test]
+    fn missing_fontconfig_notice_unchanged_without_bundled_fonts() {
+        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", false);
+        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
+        assert!(!notice.contains("FLAMEWM_RENDER_FONT_FILES"));
     }
 }

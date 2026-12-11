@@ -96,7 +96,7 @@ impl ExplorerApp {
                         }
                     } else if active {
                         let target=self.drop_target_at(e.x,e.y);
-                        self.drop_folder=target.clone();
+                        self.drop_folder.clone_from(&target);
                         self.spring_hover(target);
                     }
                     return;
@@ -234,7 +234,7 @@ impl ExplorerApp {
         }
     }
 
-    /// Publish determinate transfer progress to the shell taskbar through KIO JobView.
+    /// Publish determinate transfer progress to the shell taskbar through KIO `JobView`.
     /// A missing provider is nonfatal: the explorer's own status strip still fills with progress.
     pub(crate) fn publish_task_progress(&mut self,snapshot:&Snapshot) {
         if !snapshot.is_determinate() || snapshot.is_finished() {return;}

@@ -173,7 +173,7 @@ impl ThumbProvider {
     }
 
     /// Refreshes the root lock flag at most once per `LOCK_TTL_MS`. `force` is for the
-    /// PropertyNotify hook and the TOCTOU recheck: both must act on a fresh observation now.
+    /// `PropertyNotify` hook and the TOCTOU recheck: both must act on a fresh observation now.
     pub(crate) fn observe_lock<S: ThumbSource>(&mut self, source: &mut S, force: bool) -> bool {
         let now = source.now_ms();
         if force
@@ -665,7 +665,7 @@ mod tests {
         s.now_ms = LOCK_TTL_MS - 1;
         p.request(key(1));
         assert_eq!(turn(&mut p, &mut s, &mut b), 0, "cached lock within TTL");
-        assert!(s.captures.is_empty());
+        assert_eq!(s.captures, vec![]);
 
         s.now_ms = LOCK_TTL_MS;
         p.request(key(1));

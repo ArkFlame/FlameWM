@@ -23,7 +23,7 @@ use flamewm_x11_desktop::shortcuts::{
 };
 
 const GE_GENERIC_EVENT: u8 = 35;
-/// Lock bits the shortcut lookup ignores (CapsLock, NumLock).
+/// Lock bits the shortcut lookup ignores (`CapsLock`, `NumLock`).
 const LOOKUP_LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 const XI_RAW_KEY_PRESS: u16 = 13;
 const XI_RAW_KEY_RELEASE: u16 = 14;
@@ -241,6 +241,7 @@ impl LookupMemo {
 
     /// Returns the stored action when it belongs to this exact press and generation. The slot is
     /// emptied either way, so a stale entry never survives a second lookup.
+    #[allow(clippy::option_option)] // outer None is a memo miss, inner None is a stored miss
     pub(crate) fn take(
         &mut self,
         time: u32,

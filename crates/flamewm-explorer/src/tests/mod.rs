@@ -15,7 +15,7 @@
             true
         }).unwrap());
         assert_eq!(first,Some(FIRST_BATCH));
-        assert!(rows>=FIRST_BATCH && rows<=FIRST_BATCH+64,"rows={rows}");
+        assert!((FIRST_BATCH..=FIRST_BATCH+64).contains(&rows),"rows={rows}");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn streamed_scan_cancels_even_when_every_entry_is_hidden() {

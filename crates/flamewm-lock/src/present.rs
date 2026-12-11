@@ -349,7 +349,7 @@ mod tests {
     fn pool_keeps_only_its_depth_and_no_empty_buffers() {
         let mut pool = super::PixelPool::default();
         pool.give(Vec::new());
-        assert!(pool.buffers.is_empty());
+        assert_eq!(pool.buffers.len(), 0);
         pool.give(vec![0u8; 8]);
         pool.give(vec![0u8; 8]);
         assert_eq!(pool.buffers.len(), super::POOL_DEPTH);

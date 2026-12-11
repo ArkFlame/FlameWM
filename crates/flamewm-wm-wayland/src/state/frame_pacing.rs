@@ -43,7 +43,7 @@ pub fn plan_frame(queued: bool, dirty: bool, has_callback: bool, paused: bool) -
 /// Present-not-before guard, ported from `.vendor/kwin-master/src/core/renderloop.cpp:37-48`
 /// `RenderLoopPrivate::scheduleNextRepaint`: once a frame is scheduled for `target`, a reschedule
 /// at or after that instant would present later and is ignored; an earlier hint may pull it in.
-/// FlameWM already defers a request made while `queued` to the owning vblank; this is the same rule
+/// `FlameWM` already defers a request made while `queued` to the owning vblank; this is the same rule
 /// for callers that carry an explicit target instant.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn present_not_before(target: Option<Instant>, proposed: Instant) -> Instant {
@@ -99,6 +99,7 @@ pub fn scene_build(cached: bool, scene_dirty: bool) -> SceneBuild {
 /// Only a real sync or buffer error does. An empty frame or a clean output must never arm a timer:
 /// that is what keeps an idle compositor at zero periodic paints.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn arm_retry(needs_retry: bool, dirty: bool, paused: bool) -> bool {
     needs_retry && !dirty && !paused
 }
@@ -140,6 +141,7 @@ pub fn retry_owed_not_before(
 /// cannot move it). A caller that armed a timer on that `Some(target)` would wake an idle output for
 /// nothing. This is the event-driven form: `None` unless the debt is owed.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn retry_deadline(owed: bool, target: Option<Instant>) -> Option<Instant> {
     if owed { target } else { None }
 }
@@ -155,6 +157,7 @@ pub const SYNC_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 /// [`SYNC_WAIT_BUDGET`] in milliseconds, for the pure decision function.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub const SYNC_WAIT_BUDGET_MS: u128 = SYNC_WAIT_BUDGET.as_millis();
 
 /// Cumulative fence waiting after which an output is treated as wedged and left to the retry bound.
@@ -184,6 +187,7 @@ pub enum SyncWait {
 ///
 /// Pure on purpose: the whole sync contract is then testable on a machine without a GPU.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 pub fn sync_wait_decision(needs_sync: bool, waited_ms: u128) -> SyncWait {
     sync_wait_decision_with_budget(needs_sync, waited_ms, SYNC_WAIT_BUDGET_MS)
 }
@@ -215,7 +219,7 @@ pub fn sync_wait_decision_with_budget(
 /// A fixed sliding average (not a per-frame jump) is what keeps the budget from oscillating.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub const RENDER_JOURNAL_CAP: usize = 8;
-/// Sub-millisecond timings are unpredictable, so KWin's 2 ms minimum is kept here too.
+/// Sub-millisecond timings are unpredictable, so `KWin`'s 2 ms minimum is kept here too.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub const MIN_RENDER_ESTIMATE: Duration = Duration::from_millis(2);
 
@@ -264,7 +268,7 @@ impl RenderTimeJournal {
             .saturating_add(vblank / 4)
             .clamp(MIN_RENDER_ESTIMATE, cap);
         if low_power && cap > Duration::from_micros(1) {
-            estimate = estimate.max(cap - Duration::from_micros(1));
+            estimate = estimate.max(cap.checked_sub(Duration::from_micros(1)).unwrap());
         }
         Some(estimate)
     }
@@ -576,6 +580,7 @@ impl FlipFifo {
     }
 
     /// Number of flips in flight.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn len(&self) -> usize {
         self.len
     }
@@ -607,7 +612,7 @@ pub enum VblankDisposition {
 }
 
 /// The generation counter is bumped when surfaces are rebuilt or a flip fails. `wrapping_add` keeps a
-/// long-running session well-defined after u64::MAX rebuilds.
+/// long-running session well-defined after `u64::MAX` rebuilds.
 pub fn next_generation(generation: u64) -> u64 {
     generation.wrapping_add(1)
 }
@@ -764,7 +769,7 @@ mod tests {
         );
     }
 
-    /// KWin present-not-before: a late reschedule keeps the already targeted vblank and the
+    /// `KWin` present-not-before: a late reschedule keeps the already targeted vblank and the
     /// original decision; only an earlier hint may pull the target in.
     #[test]
     fn late_reschedule_is_rejected_without_changing_the_decision() {
@@ -832,7 +837,7 @@ mod tests {
         journal.add(Duration::from_secs(1));
         assert!(journal.estimate(vblank, false).unwrap() <= vblank.saturating_mul(2));
         let low_power = journal.estimate(vblank, true).unwrap();
-        assert!(low_power >= vblank - Duration::from_micros(1));
+        assert!(low_power >= vblank.checked_sub(Duration::from_micros(1)).unwrap());
         assert!(low_power <= vblank.saturating_mul(2));
         assert_eq!(low_power, vblank.saturating_mul(2));
         assert_eq!(

@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(realtime_to_monotonic(u64::MAX, i64::MIN), None);
         assert_eq!(
             realtime_to_monotonic(0, i64::MIN),
-            Some(i64::MIN.unsigned_abs() as u64)
+            Some(i64::MIN.unsigned_abs())
         );
         assert_eq!(
             realtime_to_monotonic(u64::MAX, i64::MAX),

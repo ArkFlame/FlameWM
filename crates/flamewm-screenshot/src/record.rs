@@ -51,6 +51,7 @@ struct PermitGuard {
 
 impl PermitGuard {
     /// `None` means the writer still owns the slot, so this tick must be skipped.
+    #[allow(deprecated)] // fetch_update: deprecated alias of try_update; kept on purpose
     fn take(permits: &Arc<AtomicUsize>) -> Option<Self> {
         permits
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -389,6 +390,7 @@ pub fn frames(
 
 /// No `ffmpeg -version` preflight: the real spawn is the availability check. Recording
 /// degrades with a message; screenshots never need it.
+#[allow(dead_code)] // no caller yet; the real spawn is the check (see above)
 pub fn ffmpeg_available() -> bool {
     true
 }

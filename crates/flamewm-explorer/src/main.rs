@@ -329,7 +329,7 @@ struct ExplorerApp {
     context:Option<(f32,f32)>, edit:Option<EditMode>, field:flamewm_explorer::TextField, rename_target:Option<PathBuf>, /// Folder or file of the last local create/rename, so a refusal can open its popup.
     op_path:Option<(PathBuf,flamewm_explorer::access::Operation)>, theme:ExplorerTheme, window:(f32,f32),
     last_click:Option<(PathBuf,Instant)>, progress:Option<progress::Snapshot>,
-    /// KIO JobView client and the path of the job currently published to the shell taskbar.
+    /// KIO `JobView` client and the path of the job currently published to the shell taskbar.
     /// `None` when the session bus/provider is unavailable; progress still fills the explorer's
     /// own status strip in that case.
     job_view:Option<KioJobClient>, job_path:Option<String>,

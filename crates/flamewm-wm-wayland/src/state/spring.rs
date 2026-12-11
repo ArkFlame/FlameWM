@@ -154,7 +154,7 @@ mod tests {
     fn critically_damped_never_overshoots() {
         let s = spring(1.0, 0.0, 100.0, 0.0);
         let max = (0..2000)
-            .map(|i| s.position_at_secs(i as f64 / 1000.0))
+            .map(|i| s.position_at_secs(f64::from(i) / 1000.0))
             .fold(f64::MIN, f64::max);
         assert!(max <= 100.0 + 1e-6, "critical overshoot {max}");
     }
@@ -163,7 +163,7 @@ mod tests {
     fn underdamped_overshoots_target() {
         let s = spring(0.3, 0.0, 100.0, 0.0);
         let max = (0..2000)
-            .map(|i| s.position_at_secs(i as f64 / 1000.0))
+            .map(|i| s.position_at_secs(f64::from(i) / 1000.0))
             .fold(f64::MIN, f64::max);
         assert!(max > 100.0, "underdamped should overshoot, max {max}");
     }
@@ -173,7 +173,7 @@ mod tests {
         let s = spring(2.0, 0.0, 100.0, 0.0);
         let mut prev = f64::MIN;
         for i in 0..5000 {
-            let x = s.position_at_secs(i as f64 / 1000.0);
+            let x = s.position_at_secs(f64::from(i) / 1000.0);
             assert!(x >= prev - 1e-9, "non-monotonic at step {i}");
             assert!(x <= 100.0 + 1e-6);
             prev = x;

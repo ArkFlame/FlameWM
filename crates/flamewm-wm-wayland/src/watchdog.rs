@@ -372,7 +372,7 @@ pub fn parse_syscall(text: &str) -> SyscallState {
 /// Names the system calls that matter for a stalled main loop. Numbers differ per architecture.
 pub fn syscall_name(nr: i64) -> Option<&'static str> {
     #[cfg(target_arch = "x86_64")]
-    const TABLE: &[(i64, &'static str)] = &[
+    const TABLE: &[(i64, &str)] = &[
         (0, "read"),
         (1, "write"),
         (7, "poll"),
@@ -480,12 +480,10 @@ fn snapshot_thread(tid: u64) -> ThreadSnapshot {
         tid,
         comm: read_trimmed(&format!("{base}/comm")).unwrap_or_else(|| "unreadable".to_owned()),
         state: std::fs::read_to_string(format!("{base}/stat"))
-            .map(|stat| parse_stat_state(&stat))
-            .unwrap_or('?'),
+            .map_or('?', |stat| parse_stat_state(&stat)),
         wchan: read_trimmed(&format!("{base}/wchan")).unwrap_or_else(|| "unreadable".to_owned()),
         syscall: std::fs::read_to_string(format!("{base}/syscall"))
-            .map(|text| parse_syscall(&text))
-            .unwrap_or(SyscallState::Unreadable),
+            .map_or(SyscallState::Unreadable, |text| parse_syscall(&text)),
     }
 }
 
@@ -494,7 +492,7 @@ fn snapshot_thread(tid: u64) -> ThreadSnapshot {
 fn list_tids(main_tid: u64) -> (usize, Vec<u64>) {
     let mut tids: Vec<u64> = std::fs::read_dir("/proc/self/task")
         .map(|dir| {
-            dir.filter_map(|entry| entry.ok())
+            dir.filter_map(Result::ok)
                 .filter_map(|entry| {
                     entry
                         .file_name()
@@ -810,7 +808,7 @@ mod tests {
             parse_syscall("202 0x7f00dead0 0x80 0x2 0x0 0x0 0x0 0x7ffd 0x4010"),
             SyscallState::Blocked {
                 nr: 202,
-                args: [0x7f00dead0, 0x80, 0x2],
+                args: [0x0007_f00d_ead0, 0x80, 0x2],
             }
         );
     }

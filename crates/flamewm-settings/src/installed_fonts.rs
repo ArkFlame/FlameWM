@@ -462,14 +462,13 @@ pub(crate) fn step_family<'a>(families: &'a [String], current: &str, step: i8) -
     let index = families
         .iter()
         .position(|name| name.eq_ignore_ascii_case(current))
-        .map(|index| {
+        .map_or(if step >= 0 { 0 } else { length - 1 }, |index| {
             if step >= 0 {
                 (index + 1) % length
             } else {
                 (index + length - 1) % length
             }
-        })
-        .unwrap_or(if step >= 0 { 0 } else { length - 1 });
+        });
     families.get(index).map(String::as_str)
 }
 
@@ -598,7 +597,7 @@ mod tests {
                 PickerRow::Family("Dotted Sans".to_owned()),
             ]
         );
-        assert!(picker_rows(&fonts, "nothing matches").is_empty());
+        assert_eq!(picker_rows(&fonts, "nothing matches").len(), 0);
     }
 
     #[test]
@@ -613,7 +612,7 @@ mod tests {
         assert_eq!(page_slice(&rows, 2).len(), 21 - 2 * FONT_ROW_SLOTS);
         assert_eq!(page_slice(&rows, 99), page_slice(&rows, 2));
         assert_eq!(page_count(0), 1);
-        assert!(page_slice(&[], 4).is_empty());
+        assert_eq!(page_slice(&[], 4).len(), 0);
     }
 
     #[test]
@@ -773,7 +772,7 @@ mod tests {
     #[test]
     fn unavailable_scan_is_empty_keeps_current_family_and_says_so() {
         let scan = unavailable_scan("Inter");
-        assert!(scan.installed.is_empty());
+        assert_eq!(scan.installed.len(), 0);
         assert_eq!(scan.source, ScanSource::Unavailable);
         assert!(scan.picker.iter().any(|font| font.family == "Inter"));
         let text = status_text(

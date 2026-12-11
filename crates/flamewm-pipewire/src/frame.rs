@@ -2,7 +2,7 @@
 //!
 //! Layout (host byte order): `u32 id` (destination object), `u32 opcode<<24 | size`
 //! (body length in the low 24 bits), `u32 seq`, `u32 n_fds` (file descriptors that
-//! travel with this message as SCM_RIGHTS ancillary data, in order).
+//! travel with this message as `SCM_RIGHTS` ancillary data, in order).
 
 /// Bytes in a message header.
 pub const HEADER_LEN: usize = 16;

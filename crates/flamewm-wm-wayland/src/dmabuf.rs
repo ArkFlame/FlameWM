@@ -204,6 +204,7 @@ impl<T: Clone> ImportCache<T> {
         }
     }
 
+    #[allow(dead_code)] // Retained helper; no caller in this build.
     fn clear(&mut self) {
         self.entries.clear();
         self.clock = 0;
@@ -257,7 +258,7 @@ fn lock_import_state() -> MutexGuard<'static, ImportState> {
     IMPORT_STATE
         .get_or_init(|| Mutex::new(ImportState::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Drops every cached texture and fences late imports from the previous renderer device. Called
@@ -685,10 +686,11 @@ impl FeedbackState {
     /// connectors keep their hints and holds, so switching the primary output no longer clears
     /// them.
     fn retire_stale_identity(&mut self, output: ScanoutOutput) {
-        if let Some(hint) = self.hint_output {
-            if hint.id == output.id && hint != output {
-                self.clear_hint();
-            }
+        if self
+            .hint_output
+            .is_some_and(|hint| hint.id == output.id && hint != output)
+        {
+            self.clear_hint();
         }
         self.clear_stale_holds(output);
     }
@@ -716,10 +718,11 @@ impl FeedbackState {
     fn note_composited(&mut self, output: ScanoutOutput, now: Duration) {
         // A changed identity (transform, geometry) for the hinted output id is a hard invalidation:
         // the advertised hint describes a stale output and must not wait for the drop hold.
-        if let Some(hint) = self.hint_output {
-            if hint.id == output.id && hint != output {
-                self.clear_hint();
-            }
+        if self
+            .hint_output
+            .is_some_and(|hint| hint.id == output.id && hint != output)
+        {
+            self.clear_hint();
         }
         let mut hold = self.holds.get(&output).copied().unwrap_or_default();
         let edge = hold.sample(now, false);
@@ -777,7 +780,7 @@ fn with_feedback_state<R>(f: impl FnOnce(&FeedbackState) -> R) -> R {
     let state = FEEDBACK_STATE
         .get_or_init(|| RwLock::new(FeedbackState::new()))
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&state)
 }
 
@@ -785,7 +788,7 @@ fn with_feedback_state_mut<R>(f: impl FnOnce(&mut FeedbackState) -> R) -> R {
     let mut state = FEEDBACK_STATE
         .get_or_init(|| RwLock::new(FeedbackState::new()))
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut state)
 }
 
@@ -1071,6 +1074,7 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
 
 /// Settles the imports queued while no renderer was reachable from `State` (native backend).
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[allow(dead_code)] // Retained for the native-backend settle path; no caller in this build.
 pub fn settle_pending(state: &mut State, renderer: &mut GlowRenderer) {
     for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {
         settle_import(renderer, &dmabuf, notifier);
@@ -1094,7 +1098,10 @@ pub fn is_cross_device(buffer_device: Option<DevT>, main: DevT) -> bool {
 /// the Glow path is tried. `Ok` means the client was answered (success or cache hit). `Err` hands
 /// the notifier back untouched so the caller can fall back to `settle_import`.
 #[cfg(feature = "multi-gpu")]
-#[allow(dead_code)] // wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+#[allow(dead_code)]
+// wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+// The notifier is returned intact to the caller on failure, so its size is deliberate.
+#[allow(clippy::result_large_err)]
 pub fn settle_cross_gpu(
     renderer: &mut crate::render::multi_gpu::OutputRenderer<'_>,
     dmabuf: &Dmabuf,
@@ -1848,7 +1855,7 @@ mod tests {
                 format(Fourcc::Argb8888, Modifier::Linear),
             ]
         );
-        assert!(intersect_formats(&planes, &[]).is_empty());
+        assert_eq!(intersect_formats(&planes, &[]).len(), 0);
     }
 
     #[test]

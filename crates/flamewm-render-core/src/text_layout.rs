@@ -1058,7 +1058,7 @@ mod tests {
         assert_eq!(epoch_probe_layout(1, &fake), 1);
         let before = layout_pass_count();
         with_measure(&fake, || {
-            layout_styled(
+            let _ = layout_styled(
                 "Epoch probe",
                 13.0,
                 REGULAR_WEIGHT,
@@ -1110,16 +1110,16 @@ mod tests {
     fn cache_is_bounded_and_evicts_least_recently_used() {
         clear_layout_cache();
         let hot = "hot";
-        layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+        let _ = layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         for i in 0..(LAYOUT_CACHE_CAPACITY * 2) {
-            layout_text(&format!("cold {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
+            let _ = layout_text(&format!("cold {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
             // Keep `hot` recent so it survives eviction.
-            layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+            let _ = layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         }
         let len = LAYOUT_CACHE.with(|cache| cache.borrow().len);
         assert!(len <= LAYOUT_CACHE_CAPACITY);
         let before = layout_pass_count();
-        layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+        let _ = layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
         assert_eq!(layout_pass_count() - before, 0);
     }
 

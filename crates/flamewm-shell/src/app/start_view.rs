@@ -181,14 +181,13 @@ impl ShellLoop {
         };
         let scale = runtime.surface_ui_scale(self.surfaces.start)?;
         let work_area = self.surfaces.selected_work_area();
-        let size = match crate::popup_controller::measure_node(
+        let Ok(size) = crate::popup_controller::measure_node(
             runtime,
             self.surfaces.start_flyout,
             async_projection::START_FLYOUT_ROOT,
             work_area,
-        ) {
-            Ok(size) => size,
-            Err(_) => return self.hide_start_flyout(runtime),
+        ) else {
+            return self.hide_start_flyout(runtime);
         };
         let Some(rect) = async_projection::start_flyout_rect(
             rail,

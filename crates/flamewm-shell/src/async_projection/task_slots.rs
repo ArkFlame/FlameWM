@@ -107,11 +107,11 @@ impl TaskIconCache {
         };
         if applied.layout.loader_generation != Some(generation)
             || size != (applied.layout.icon_px, applied.layout.icon_px)
-            || !applied
+            || applied
                 .slots
                 .get(usize::from(slot))
                 .and_then(Option::as_ref)
-                .is_some_and(|slot| slot.row.icon == name)
+                .is_none_or(|slot| slot.row.icon != name)
         {
             return Ok(false);
         }
@@ -665,8 +665,8 @@ mod tests {
             doc.fills.get("task-slot-2-line"),
             Some(&crate::projection::task_accent())
         );
-        assert!(doc.texts.is_empty());
-        assert!(doc.images.is_empty());
+        assert_eq!(doc.texts.len(), 0);
+        assert_eq!(doc.images.len(), 0);
     }
 
     #[test]
@@ -927,12 +927,12 @@ mod tests {
         snapshot.panels.revision += 1;
         project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
         assert_eq!(cache.content.generation, generation);
-        assert!(doc.texts.is_empty());
-        assert!(doc.images.is_empty());
-        assert!(doc.visible.is_empty());
-        assert!(doc.fills.is_empty());
-        assert!(doc.sizes.is_empty());
-        assert!(doc.positions.is_empty());
+        assert_eq!(doc.texts.len(), 0);
+        assert_eq!(doc.images.len(), 0);
+        assert_eq!(doc.visible.len(), 0);
+        assert_eq!(doc.fills.len(), 0);
+        assert_eq!(doc.sizes.len(), 0);
+        assert_eq!(doc.positions.len(), 0);
 
         snapshot.panels.tasks.swap(0, 1);
         project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
@@ -948,9 +948,9 @@ mod tests {
         assert_eq!(doc.texts["task-slot-1-label"], "browser");
         assert_eq!(doc.texts["task-slot-2-label"], "editor");
         assert_eq!(doc.images, ["task-slot-1-icon", "task-slot-2-icon"]);
-        assert!(doc.visible.is_empty());
-        assert!(doc.fills.is_empty());
-        assert!(doc.sizes.is_empty());
+        assert_eq!(doc.visible.len(), 0);
+        assert_eq!(doc.fills.len(), 0);
+        assert_eq!(doc.sizes.len(), 0);
 
         let applied = cache.applied.as_mut().unwrap();
         applied.layout.loader_generation = Some(7);

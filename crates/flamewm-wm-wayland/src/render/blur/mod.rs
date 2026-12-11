@@ -17,7 +17,7 @@
 //!   `GlowRenderer::compile_custom_texture_shader`, keeping the programs with their uniform
 //!   names from `shaders::REQUIRED_UNIFORMS`.
 //! - Apply them per element with `override_default_tex_program` while drawing the pyramid.
-//! - Gate re-blur on the CommitCounter damage cache, so an unchanged backdrop is not
+//! - Gate re-blur on the `CommitCounter` damage cache, so an unchanged backdrop is not
 //!   re-blurred every frame.
 //! - Rounded-corner masking is a separate later slice. It is not part of this module yet.
 //!
@@ -31,11 +31,3 @@ pub mod params;
 pub mod pass;
 pub mod pyramid;
 pub mod shaders;
-
-pub use element::BlurElement;
-pub use params::{BlurSchedule, MAX_PASSES, schedule};
-pub use pass::{
-    BlurInputs, BlurPipeline, BlurPlan, BlurPool, RerunReason, plan_with_budget, rerun_reason,
-};
-pub use pyramid::{PoolAction, PoolKey, pool_action};
-pub use shaders::{DOWNSAMPLE_FRAG, UPSAMPLE_FRAG};

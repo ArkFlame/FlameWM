@@ -235,29 +235,29 @@ pub fn build_paint_commands_with_scroll(
                             let y = rect.y + laid.line_height * line_index as f32 + style.font_size;
                             // The laid-out line already owns a shared Arc<str>; reuse it by refcount.
                             let text = Arc::clone(&line.text);
-                            if let (Some(shadow), Some(shade)) = (shadow, shade) {
-                                if shade.a != 0 {
-                                    if shadow.blur_radius > 0.0 {
-                                        commands.push(PaintCommand::TextShadow {
-                                            x: rect.x + shadow.offset_x,
-                                            y: y + shadow.offset_y,
-                                            color: shade,
-                                            size: style.font_size,
-                                            weight: style.font_weight,
-                                            blur_radius: shadow.blur_radius,
-                                            text: Arc::clone(&text),
-                                        });
-                                    } else {
-                                        commands.push(PaintCommand::Text {
-                                            x: rect.x + shadow.offset_x,
-                                            y: y + shadow.offset_y,
-                                            color: shade,
-                                            size: style.font_size,
-                                            weight: style.font_weight,
-                                            text: Arc::clone(&text),
-                                            family: family.clone(),
-                                        });
-                                    }
+                            if let (Some(shadow), Some(shade)) = (shadow, shade)
+                                && shade.a != 0
+                            {
+                                if shadow.blur_radius > 0.0 {
+                                    commands.push(PaintCommand::TextShadow {
+                                        x: rect.x + shadow.offset_x,
+                                        y: y + shadow.offset_y,
+                                        color: shade,
+                                        size: style.font_size,
+                                        weight: style.font_weight,
+                                        blur_radius: shadow.blur_radius,
+                                        text: Arc::clone(&text),
+                                    });
+                                } else {
+                                    commands.push(PaintCommand::Text {
+                                        x: rect.x + shadow.offset_x,
+                                        y: y + shadow.offset_y,
+                                        color: shade,
+                                        size: style.font_size,
+                                        weight: style.font_weight,
+                                        text: Arc::clone(&text),
+                                        family: family.clone(),
+                                    });
                                 }
                             }
                             commands.push(PaintCommand::Text {

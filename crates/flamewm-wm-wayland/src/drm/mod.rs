@@ -29,12 +29,12 @@
 //! (`PrimaryPlaneElement::Swapchain(element) => element.sync.wait()`).
 //!
 //! The frame's `SyncPoint` (`PrimarySwapchainElement::sync`, `frame_result.rs:435`) is never waited
-//! on by the compositor thread (RENDER_PATH_V2 S3, `docs/fusion/hunks/async-fence.md` Mode A). An
-//! unsignaled `EGLFence` is exported as a sync_file (`EGLFence::export`) and watched by a calloop
+//! on by the compositor thread (`RENDER_PATH_V2` S3, `docs/fusion/hunks/async-fence.md` Mode A). An
+//! unsignaled `EGLFence` is exported as a `sync_file` (`EGLFence::export`) and watched by a calloop
 //! source (`sync::watch_render_fence`); the frame is **not** queued until the fence is ready, because
 //! an atomic commit cannot be retracted once it carries a fence. When the source fires, the held frame
 //! is queued as-is (`submit_held_frame`, same-frame submit, opt-in `FLAMEWM_ASYNC_FENCE=1`); only a
-//! refused or errored submit repaints through the planner at its FrameClock deadline. A hung guard
+//! refused or errored submit repaints through the planner at its `FrameClock` deadline. A hung guard
 //! (fence still unsignaled after `HUNG_FENCE_GUARD`) never queues: it repaints once, because the
 //! unsignaled fence must not be carried by a commit. Only an unexportable fence keeps the
 //! bounded legacy `EGLFence::client_wait` (`sync::frame_sync_wait`). Skipping the fence entirely is
@@ -199,11 +199,11 @@ use crate::render::{self, Elem};
 use crate::stage_line;
 use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
-    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
-    SceneBuild, State, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
-    callback_before_wait_due, callback_before_wait_enabled, next_generation, pick_gpu,
-    plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
-    sync_wait_budget, sync_wait_decision_with_budget, timer_generation_matches,
+    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SceneBuild, State,
+    SyncWait, VblankDisposition, VblankSubmission, apply_vblank, callback_before_wait_due,
+    callback_before_wait_enabled, next_generation, pick_gpu, plan_frame_not_before,
+    retry_owed_not_before, scan_failed, scene_build, sync_wait_budget,
+    sync_wait_decision_with_budget, timer_generation_matches,
 };
 
 /// The feedback of the frame a flip carries, handed back by `frame_submitted` on its vblank.
@@ -898,12 +898,11 @@ fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
     state: &State,
     elements: &[E],
 ) -> cursor_plane::CursorSnapshot {
-    use smithay::backend::renderer::element::Element;
     let scale = state.output_scale();
     let geometry = elements
         .iter()
         .map(|element| element.geometry(smithay::utils::Scale::from(scale)))
-        .reduce(|a, b| a.merge(b));
+        .reduce(smithay::utils::Rectangle::merge);
     let image = geometry.map(|geometry| cursor_plane::CursorImage {
         id: cursor_image_id(&state.cursor_status),
         width: geometry.size.w,
@@ -942,7 +941,7 @@ fn pointer_locked(state: &State) -> bool {
 }
 
 /// Identity of the direct-scanout candidate on `output`: the fullscreen window's surface and the
-/// wl_buffer it currently holds, on plane 0, over the output rectangle. `None` when no window is a
+/// `wl_buffer` it currently holds, on plane 0, over the output rectangle. `None` when no window is a
 /// scanout candidate or its surface has no buffer attached.
 fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::ScanoutKey> {
     let top = crate::scene::fullscreen_top_on(state, output)?;
@@ -1314,7 +1313,7 @@ fn presented_cursor_change(state: CursorChange) -> CursorChange {
 }
 
 /// Logs once per process that overlay-plane scanout was requested through the opt-in. The KMS
-/// acceptance of that request is TEST_ONLY and unverified, so the line says so.
+/// acceptance of that request is `TEST_ONLY` and unverified, so the line says so.
 fn note_overlay_scanout_requested() {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
@@ -1378,7 +1377,7 @@ mod frame_flag_tests {
         assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
     }
 
-    /// Direct scanout drops the overlay fallback (one fewer KMS TEST_ONLY per frame), while the
+    /// Direct scanout drops the overlay fallback (one fewer KMS `TEST_ONLY` per frame), while the
     /// unspecialized default still carries it: only the fullscreen fast path is gated.
     #[test]
     fn fullscreen_scanout_drops_the_overlay_plane_fallback() {
@@ -1639,7 +1638,7 @@ pub struct Drm {
     /// (or before any non-motion input), so clients see at most one motion per frame.
     motion: input::MotionBatch,
     handle: LoopHandle<'static, State>,
-    /// Optional offload pool. `None` selection means the unchanged GlowRenderer path owns every
+    /// Optional offload pool. `None` selection means the unchanged `GlowRenderer` path owns every
     /// frame; any build/import failure invalidates this and falls back to it.
     #[cfg(feature = "multi-gpu")]
     gpu: render::multi_gpu::GpuRuntime,
@@ -1757,7 +1756,7 @@ fn arm_render_fence_watch(
 
 /// Readiness of a watched render fence. The source has already removed itself, so a terminal
 /// outcome only clears the output's token and repaints through the planner, which queues the frame
-/// at its FrameClock deadline and only if the fence is signaled. A fence that errored drops the
+/// at its `FrameClock` deadline and only if the fence is signaled. A fence that errored drops the
 /// frame; neither outcome is device evidence, so nothing resets. A callback whose generation or
 /// token no longer matches is stale and changes nothing.
 fn on_render_fence(
@@ -1999,7 +1998,7 @@ fn arm_hung_fence_guard(
 }
 
 /// Repaints a watched output at its planned deadline: the frame's target when one is planned, else
-/// the next FrameClock vblank. A one-shot timer owned by the output (`fence_repaint`), removed by the
+/// the next `FrameClock` vblank. A one-shot timer owned by the output (`fence_repaint`), removed by the
 /// surface cancel. No retry budget is spent here, so a slow GPU never escalates to a device reset.
 fn arm_fence_repaint(
     handle: &LoopHandle<'static, State>,
@@ -4080,16 +4079,16 @@ impl Drm {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, MAX_RETRIES,
-        RenderTimeJournal, SYNC_WAIT_BUDGET, ScanoutEligibility, SyncWait, VrrSupport,
-        allow_drm_rebuild, callback_owes_paint, cursor_affected, dirty_scope, frame_flags,
-        latch_cursor_change, marquee_touches, next_refresh_deadline, note_cursor_change,
-        note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
-        planned_target, present_not_before, presentation_line, presentation_stats,
-        presented_cursor_change, quiesce_drm_error, retry_delay_from, retry_owed_not_before,
-        scanout_eligible, screencopy_vetoes_output, sweep_dead_surface_outputs, sync_wait_budget,
+        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, RenderTimeJournal,
+        ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint, cursor_affected,
+        dirty_scope, frame_flags, latch_cursor_change, marquee_touches, next_refresh_deadline,
+        note_cursor_change, note_rejection, note_stats, opaque_candidate, pauses_scanout,
+        plan_frame_not_before, planned_target, presentation_line, presentation_stats,
+        presented_cursor_change, retry_delay_from, retry_owed_not_before, scanout_eligible,
+        screencopy_vetoes_output, sweep_dead_surface_outputs, sync_wait_budget,
         sync_wait_decision_with_budget, vrr_decision,
     };
+    use crate::state::{SYNC_WAIT_BUDGET, present_not_before};
     use smithay::reexports::rustix::fs::makedev;
     use std::time::{Duration, Instant};
 

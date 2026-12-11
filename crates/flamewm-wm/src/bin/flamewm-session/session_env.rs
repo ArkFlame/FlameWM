@@ -248,6 +248,7 @@ impl SessionRegistry {
     }
 
     /// Reads every registry file and splits them into (alive, dead) by the injected checks.
+    #[allow(clippy::type_complexity)] // (alive, dead) pairs of (pid, registry name)
     fn partition(
         &self,
         live: impl Fn(u32) -> bool,
@@ -648,7 +649,8 @@ fn current_user_environment() -> Result<String, String> {
 /// - `DisplayApply` (`xrandr --output ... --right-of ...`): input is `DisplayQuery`'s output. It
 ///   reads no session environment, so it shares a wave with `ActivationPublish`.
 ///
-/// Graph: {BusctlProbe, ManagerBaseline, DisplayQuery} -> {ActivationPublish, DisplayApply}.
+/// Graph: {`BusctlProbe`, `ManagerBaseline`, `DisplayQuery`} ->
+/// {`ActivationPublish`, `DisplayApply`}.
 /// The WM starts only after the second wave has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PreWmStep {
@@ -998,7 +1000,7 @@ mod wave_tests {
             vec![vec![ActivationPublish]]
         );
         assert_eq!(pre_wm_waves(&[DisplayApply]), vec![vec![DisplayApply]]);
-        assert!(pre_wm_waves(&[]).is_empty());
+        assert_eq!(pre_wm_waves(&[]).len(), 0);
     }
 
     #[test]
@@ -1047,8 +1049,8 @@ mod wave_tests {
             Some(program_command(program, Vec::<&str>::new()))
         });
         assert_eq!(built, vec![BusctlProbe, ManagerBaseline]);
-        assert!(done.get(&ActivationPublish).is_none());
-        assert!(done.get(&ManagerBaseline).is_some_and(|r| r.is_ok()));
+        assert!(!done.contains_key(&ActivationPublish));
+        assert!(done.get(&ManagerBaseline).is_some_and(Result::is_ok));
     }
 }
 
@@ -1253,7 +1255,7 @@ mod competing_session_tests {
     #[test]
     fn crashed_session_value_is_not_restored_as_previous() {
         // The user manager still holds the dead session's DISPLAY=:1 when this session starts.
-        let dead = vec!["DISPLAY=:1".to_owned()];
+        let dead = ["DISPLAY=:1".to_owned()];
         let mut snapshot = ActivationEnvironmentSnapshot::from_show_environment(
             vec!["DISPLAY".to_owned()],
             "DISPLAY=:1\n",
@@ -1262,7 +1264,7 @@ mod competing_session_tests {
             .previous
             .retain(|assignment| !dead.contains(assignment));
         snapshot.ours = BTreeMap::from([("DISPLAY".to_owned(), ":2".to_owned())]);
-        assert!(snapshot.previous.is_empty());
+        assert_eq!(snapshot.previous.len(), 0);
         let (result, calls) = restore_recording(&mut snapshot, "DISPLAY=:2\n", &BTreeMap::new());
         assert_eq!(result, Ok(()));
         let busctl = calls

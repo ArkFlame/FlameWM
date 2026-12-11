@@ -301,8 +301,14 @@ impl<T: PartialEq> SlotRing<T> {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.tokens.len()
+    }
+
+    #[cfg(test)]
+    fn is_reserved(&self, index: usize) -> bool {
+        self.reserved[index]
     }
 
     /// Reserves the next free slot. `None` means every slot is still held by the compositor.
@@ -343,10 +349,6 @@ impl<T: PartialEq> SlotRing<T> {
         } else {
             false
         }
-    }
-
-    fn is_reserved(&self, index: usize) -> bool {
-        self.reserved[index]
     }
 
     fn all_free(&self) -> bool {
@@ -665,16 +667,14 @@ impl Dispatch<WlBuffer, ()> for LockClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            BufferEvent::Release => {
-                if state.buffers.release(buffer) && state.buffers.deferred {
-                    // A frame was skipped while every buffer was busy. Now that one is free,
-                    // the next loop turn can present the newest state into it.
-                    state.dirty = true;
-                }
-            }
-            // The generated event enum is non-exhaustive; a future event needs no action here.
-            _ => {}
+        // The generated event enum is non-exhaustive; a future event needs no action here.
+        if let BufferEvent::Release = event
+            && state.buffers.release(buffer)
+            && state.buffers.deferred
+        {
+            // A frame was skipped while every buffer was busy. Now that one is free,
+            // the next loop turn can present the newest state into it.
+            state.dirty = true;
         }
     }
 }

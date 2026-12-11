@@ -55,8 +55,8 @@ pub struct Evidence {
     /// Client size in window pixels.
     pub size: (i32, i32),
     /// Whether the window's origin equals the origin of the output it sits on. Managed windows are
-    /// placed by FlameWM, so the caller passes `true` for them; override-redirect windows carry the
-    /// X root position and must match exactly.
+    /// placed by `FlameWM`, so the caller passes `true` for them; override-redirect windows
+    /// carry the X root position and must match exactly.
     pub at_output_origin: bool,
 }
 
@@ -65,6 +65,7 @@ pub struct Evidence {
 /// `output_size` is `None` when no output is known; then only explicit state can make a window
 /// fullscreen.
 #[must_use]
+#[allow(dead_code)] // Classifier kept alongside transition(); no caller in this build.
 pub fn classify(evidence: Evidence, output_size: Option<(i32, i32)>) -> Intent {
     transition(Intent::None, evidence, output_size)
 }
@@ -170,6 +171,7 @@ pub fn remembered_size(edge: Edge, stored: Option<(i32, i32)>, current: (i32, i3
 
 /// Step for an observed window (state property plus geometry), through [`transition`].
 #[must_use]
+#[allow(dead_code)] // Observation step kept for the X11 fullscreen tracker; no caller yet.
 pub fn observed_step(
     previous: Intent,
     evidence: Evidence,
@@ -187,6 +189,7 @@ pub fn observed_step(
 /// a smaller mode and expects letterboxing rather than pinning to the top-left corner. A client
 /// larger than the output is pinned to the origin.
 #[must_use]
+#[allow(dead_code)] // Placement helper kept for the override-redirect path; no caller yet.
 pub fn centered_origin(window: (i32, i32), output: (i32, i32)) -> (i32, i32) {
     (
         (output.0 - window.0).max(0) / 2,

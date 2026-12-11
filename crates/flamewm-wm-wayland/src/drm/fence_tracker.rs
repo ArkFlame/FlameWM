@@ -1,6 +1,6 @@
-//! Non-blocking render-fence readiness tracker (RENDER_PATH_V2 S3).
+//! Non-blocking render-fence readiness tracker (`RENDER_PATH_V2` S3).
 //!
-//! Pure: no DRM, calloop or smithay types. The loop owns the sync_file fd and the registration;
+//! Pure: no DRM, calloop or smithay types. The loop owns the `sync_file` fd and the registration;
 //! this module decides what each poll result and each vblank means for the frame in flight.
 //!
 //! Vocabulary, kept separate on purpose:
@@ -37,12 +37,13 @@ pub(crate) struct FenceToken {
 
 impl FenceToken {
     #[cfg_attr(not(test), allow(dead_code))] // Read by diagnostics and tests only.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) fn frame(self) -> u64 {
         self.frame
     }
 }
 
-/// What one poll of the sync_file fd reported, already reduced to the four cases that matter.
+/// What one poll of the `sync_file` fd reported, already reduced to the four cases that matter.
 #[cfg_attr(not(test), allow(dead_code))] // `DeviceLost` has no producer: calloop reports errors as `error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FencePoll {

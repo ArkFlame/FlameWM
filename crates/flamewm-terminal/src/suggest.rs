@@ -465,6 +465,7 @@ struct StoreWriter {
     jobs: Option<Sender<StoreJob>>,
     worker: Option<JoinHandle<()>>,
     /// Store size above which the writer compacts. Shared so the trigger can be read back.
+    #[allow(dead_code)] // clippy: field never read; the compaction trigger has no reader yet
     compact_at: Arc<AtomicU64>,
 }
 

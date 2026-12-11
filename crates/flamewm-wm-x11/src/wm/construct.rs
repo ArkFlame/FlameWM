@@ -11,7 +11,7 @@ pub(crate) struct StartupFault {
     pub(crate) exit_code: Option<i32>,
 }
 
-/// RandR query outcome, reduced from the extension cookie reply.
+/// `RandR` query outcome, reduced from the extension cookie reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RandrQuery {
     Present,
@@ -55,6 +55,7 @@ pub(crate) const CORE_FALLBACK_EXTENSIONS: &[(&[u8], &str, &str)] = &[
 ];
 
 /// Pure reduction of one optional-extension query to a single failure record.
+#[cfg(test)]
 pub(crate) fn core_fallback_fault(name: &str, detail: &str, present: bool) -> Option<StartupFault> {
     (!present).then(|| missing_extension_fault(name, detail))
 }
@@ -102,7 +103,7 @@ fn query_optional_extension<C: Connection>(conn: &C, name: &[u8]) -> ExtensionQu
     match conn
         .query_extension(name)
         .map_err(ReplyError::from)
-        .and_then(|cookie| cookie.reply())
+        .and_then(x11rb::cookie::Cookie::reply)
     {
         Ok(reply) if reply.present => ExtensionQuery::Present,
         Ok(_) => ExtensionQuery::Absent,
@@ -110,7 +111,7 @@ fn query_optional_extension<C: Connection>(conn: &C, name: &[u8]) -> ExtensionQu
     }
 }
 
-/// Pure: resolve the RandR event stage to live events or a root-geometry fallback,
+/// Pure: resolve the `RandR` event stage to live events or a root-geometry fallback,
 /// recording the reason whenever it degrades.
 pub(crate) fn randr_event_fault(
     query: RandrQuery,
@@ -239,7 +240,7 @@ pub(super) fn become_wm<C: Connection>(conn: &C, screen: &Screen) -> Result<(), 
     let query = match conn
         .query_extension(b"RANDR")
         .map_err(ReplyError::from)
-        .and_then(|cookie| cookie.reply())
+        .and_then(x11rb::cookie::Cookie::reply)
     {
         Ok(reply) if reply.present => RandrQuery::Present,
         Ok(_) => RandrQuery::Absent,
@@ -254,7 +255,7 @@ pub(super) fn become_wm<C: Connection>(conn: &C, screen: &Screen) -> Result<(), 
                     | randr::NotifyMask::CRTC_CHANGE,
             )
             .map_err(ReplyError::from)
-            .and_then(|cookie| cookie.check())
+            .and_then(x11rb::cookie::VoidCookie::check)
             .err()
             .map(|error| error.to_string())
         })

@@ -235,7 +235,7 @@ mod tests {
             .unwrap();
         assert_eq!(book.publish(1, Vec::new(), true), Err(PublishError::Locked));
         assert_eq!(book.current(), None);
-        assert!(book.damage().is_empty());
+        assert_eq!(book.damage().len(), 0);
         // After unlock the pre-lock frame is not served again.
         assert_eq!(book.lease(false), Err(LeaseError::NoFrame));
     }
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(book.publish(0, vec![DamageRect::full(2, 2)], false), Ok(1));
         assert_eq!(book.publish(1, Vec::new(), false), Ok(2));
         assert_eq!(book.seq(), 2);
-        assert!(book.damage().is_empty());
+        assert_eq!(book.damage().len(), 0);
     }
 
     #[test]

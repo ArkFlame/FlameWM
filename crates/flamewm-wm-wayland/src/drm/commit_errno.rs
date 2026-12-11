@@ -45,6 +45,7 @@ pub(crate) enum CommitAction {
     /// Device gone: count the failure so the bounded retry escalates to a rebuild.
     DeviceLost,
     /// The CRTC still holds a flip: retry on the paced clock without spending the retry budget.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     WaitForVblank,
 }
 

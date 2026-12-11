@@ -1,4 +1,4 @@
-//! IconResolver construction, lifecycle and lookup resolution.
+//! `IconResolver` construction, lifecycle and lookup resolution.
 //!
 //! Inherent impls stay attached to the public `IconResolver` declared by the `icons` facade,
 //! so no method visibility or external call site changes.
@@ -172,7 +172,7 @@ impl IconResolver {
     }
 
     /// Evicts the least recently used request (smallest stamp) while over bound.
-    /// The scan is O(max_entries) and runs only after a miss overflowed the bound.
+    /// The scan is O(`max_entries`) and runs only after a miss overflowed the bound.
     pub(super) fn enforce_request_bound(&mut self) {
         while self.cache.len() > self.max_entries {
             let Some(oldest) = self

@@ -4,7 +4,7 @@
 //! - `Native`: content equals the output. No resampling, scanout-eligible.
 //! - `PlaneScale`: the primary/overlay plane scales source to destination. Only when the plane
 //!   exposes scaling AND the rectangle covers the whole output (a letterbox would need a composed
-//!   background). Still scanout-eligible; the atomic TEST_ONLY commit has the final word.
+//!   background). Still scanout-eligible; the atomic `TEST_ONLY` commit has the final word.
 //! - `GpuOnePass`: one textured draw in the composition path into `Rect`. Integer aspect samples
 //!   nearest, the others sample linear. Never a second stage.
 //!

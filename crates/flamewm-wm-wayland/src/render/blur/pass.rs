@@ -221,7 +221,7 @@ fn draw_pass(
     );
     let src_rect = Rectangle::<f64, Buffer>::new(
         Point::from((0.0, 0.0)),
-        Size::from((src_size.w as f64, src_size.h as f64)),
+        Size::from((f64::from(src_size.w), f64::from(src_size.h))),
     );
     let out_size = Size::<i32, Physical>::from((dst_size.w, dst_size.h));
     let out_rect = Rectangle::<i32, Physical>::from_size(out_size);

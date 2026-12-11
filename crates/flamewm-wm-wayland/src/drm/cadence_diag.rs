@@ -130,7 +130,7 @@ impl Counters {
     /// Counts one vblank. Returns true when this vblank closes a summary window.
     pub(crate) fn record_vblank(&mut self) -> bool {
         self.vblanks += 1;
-        self.vblanks % SUMMARY_VBLANKS == 0
+        self.vblanks.is_multiple_of(SUMMARY_VBLANKS)
     }
 
     pub(crate) fn record_present_delta(&mut self, delta: u32) {
@@ -254,7 +254,9 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
 });
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
-    let mut guard = SHARED.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut guard)
 }
 

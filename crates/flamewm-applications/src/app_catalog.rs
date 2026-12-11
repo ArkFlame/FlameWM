@@ -603,7 +603,7 @@ impl SharedApplicationCatalog {
     }
 
     /// Monotonic counter of published snapshots. Equal values mean `current()` still returns the
-    /// same `Arc`, so a reader can skip the RwLock read and clone while the value is unchanged.
+    /// same `Arc`, so a reader can skip the `RwLock` read and clone while the value is unchanged.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision.load(std::sync::atomic::Ordering::Acquire)
@@ -619,7 +619,7 @@ impl SharedApplicationCatalog {
     pub fn invalidate_from_watch(&self, event: CatalogWatchInvalidation<'_>) {
         let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
         match event {
-            CatalogWatchInvalidation::Paths(paths) if paths.is_empty() => return,
+            CatalogWatchInvalidation::Paths([]) => return,
             CatalogWatchInvalidation::Paths(paths) => {
                 refresh
                     .parsed
@@ -1250,7 +1250,7 @@ mod discovery_cache_tests {
         assert_eq!(delta.added, [DesktopAppId::new("renamed-before.desktop")]);
         assert_eq!(PARSE_READS.with(std::cell::Cell::get), 3);
         let current = shared.current();
-        assert!(current.search("nested-before").is_empty());
+        assert_eq!(current.search("nested-before").len(), 0);
         assert_eq!(current.search("renamed-before").len(), 1);
         assert!(shared.refresh_if_dirs_changed(dirs).unwrap().is_empty());
         assert!(Arc::ptr_eq(&current, &shared.current()));
@@ -1389,7 +1389,7 @@ mod discovery_cache_tests {
             "a new generation builds exactly one new index"
         );
         assert_eq!(names_for_search(&next, "second"), ["Second"]);
-        assert!(names_for_search(&next, "first").is_empty());
+        assert_eq!(names_for_search(&next, "first").len(), 0);
         assert_eq!(search_index_builds(), 2);
         fs::remove_dir_all(root).unwrap();
     }

@@ -62,7 +62,7 @@ pub enum Decision<T> {
     /// Screencopy is not available on this session (no Wayland display, no protocol, no output).
     /// The X11 root is the documented fallback for that case only.
     Fallback,
-    /// Screencopy exists but refused or broke. Every X11 root read would show XWayland windows
+    /// Screencopy exists but refused or broke. Every X11 root read would show `XWayland` windows
     /// the compositor is hiding (for example while locked), so the chain must stop here.
     Refuse(ScreencopyError),
 }
@@ -349,6 +349,7 @@ impl Screencopy {
 
     /// False after an error cleared the connection's protocol state.
     #[must_use]
+    #[allow(dead_code)] // clippy: no caller yet
     pub fn is_available(&self) -> bool {
         self.client.available
     }
@@ -366,7 +367,10 @@ pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
     }
 }
 
-pub fn probe_output() -> Result<Option<(Screencopy, (u32, u32))>, ScreencopyError> {
+/// The probed output: the session and its pixel size, or `None` when no output is available.
+type ProbeOutput = Result<Option<(Screencopy, (u32, u32))>, ScreencopyError>;
+
+pub fn probe_output() -> ProbeOutput {
     let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
         return Ok(None);
     };

@@ -7,7 +7,6 @@ use flamewm_control_core::ControlRequest;
 use flamewm_platform::panel::TaskbarFrame;
 use flamewm_shell::async_projection::{self, StartFlyoutNote, StartViewNote};
 use flamewm_shell::icon_loader::{DependentSurface, IconLoader, IconTarget};
-use flamewm_shell::projection::PanelView;
 use flamewm_shell::quick_controls::protocol::OpenResult;
 use flamewm_shell::start::StartCategory;
 use flamewm_shell::taskbar::tasks::icon_geometry::{
@@ -116,6 +115,7 @@ pub(crate) struct ShellLoop {
     pub(crate) drag_hover_at: Option<Instant>,
     pub(crate) start_drag: Option<crate::entry::event_router::StartAppDrag>,
     /// Desktop-shortcut copies finished on background workers, drained by the shell tick.
+    #[allow(clippy::type_complexity)] // the channel pair of (name, copy result) messages
     pub(crate) shortcut_results: (
         std::sync::mpsc::Sender<(String, Result<std::path::PathBuf, String>)>,
         std::sync::mpsc::Receiver<(String, Result<std::path::PathBuf, String>)>,

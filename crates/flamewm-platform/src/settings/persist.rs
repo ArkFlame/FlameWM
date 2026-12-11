@@ -27,6 +27,7 @@ pub(crate) fn is_writable_target(path: &Path) -> bool {
 }
 
 /// Pure sibling temp name used for a write attempt, mirroring the atomic writer's scheme.
+#[allow(dead_code)] // clippy: no caller yet; the atomic writer does not call it
 pub(crate) fn temp_name(path: &Path, pid: u32, sequence: u64) -> Option<PathBuf> {
     let file_name = path.file_name()?;
     let parent = path
@@ -113,6 +114,7 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
 ///
 /// Called only at startup, before the settings writer thread starts, so it cannot race our own
 /// in-flight temp. Other processes keep their own pid and are never touched.
+#[allow(dead_code)] // clippy: startup caller not wired yet; see the note above
 pub(crate) fn cleanup_own_temps(path: &Path, pid: u32) {
     let Some(parent) = path
         .parent()

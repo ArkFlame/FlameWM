@@ -211,7 +211,7 @@ fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
 }
 
 /// Writes the hardware gamma table of one CRTC (V16-121 stage 2). `lut: None` clears it with
-/// blob 0. A TEST_ONLY commit runs first; only if it passes is the real non-blocking commit sent,
+/// blob 0. A `TEST_ONLY` commit runs first; only if it passes is the real non-blocking commit sent,
 /// with no `ALLOW_MODESET`. The blob is destroyed after either commit: the kernel keeps its own
 /// reference once the state is checked, and a failure never leaves a blob behind. Returns the
 /// failing step as a reason string.
@@ -965,7 +965,7 @@ pub(super) fn build_output(
         .iter()
         .copied()
         .collect();
-    let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
+    let renderer_formats: Vec<Format> = d.formats.to_vec();
     let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
@@ -1124,7 +1124,7 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
     // Each output installs from its own planes and its own rung, in surface order. With one output
     // this is the same single pass as before. Each install writes that output's own slot (V16-077);
     // the global snapshot is the primary output's slot and is the default for unbound surfaces.
-    let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
+    let renderer_formats: Vec<Format> = d.formats.to_vec();
     for out in &d.surfaces {
         let Some(rung) = out.scanout_rung else {
             continue;
@@ -1153,7 +1153,7 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
         match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity)
         {
             // `false` keeps the default feedback until debounce completes.
-            Ok(true) | Ok(false) => {}
+            Ok(true | false) => {}
             Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
         }
         // Offload writes the same per-output slot, so it is installed right after this output's
@@ -1322,7 +1322,7 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
         d.surfaces.iter().map(|out| out.output.clone()).collect();
     // One name per driven output: the removal filter compares every old output against them, and
     // `Output::name` builds a fresh `String` each call.
-    let handle_names: Vec<String> = handles.iter().map(|out| out.name()).collect();
+    let handle_names: Vec<String> = handles.iter().map(smithay::output::Output::name).collect();
     let primary = state.output.name();
     let gone: Vec<smithay::output::Output> = state
         .output_handles

@@ -135,7 +135,7 @@ pub(super) fn on_pageflip_stall(
     let elapsed = queued_at.elapsed();
     if elapsed < PAGEFLIP_STALL_WINDOW {
         // A younger flip shares this timer's CRTC: keep the token and wait out the rest of its window.
-        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW - elapsed);
+        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW.checked_sub(elapsed).unwrap());
     }
     d.surfaces[index].stall_token = None;
     // Kept on the single flag: defer_sync/park can clear it while FIFO entries remain (depth>=2 unverified).
@@ -814,7 +814,7 @@ fn layer_overlaps_frame(state: &State, frame: Rect) -> bool {
     })
 }
 
-/// CLOCK_MONOTONIC stamp shared with `presentation_scale`'s `wp_presentation` feedback. Wall clock
+/// `CLOCK_MONOTONIC` stamp shared with `presentation_scale`'s `wp_presentation` feedback. Wall clock
 /// can step backwards and its epoch-ms value wraps the u32 Wayland timestamp every ~49 days.
 fn callback_time() -> Duration {
     smithay::utils::Clock::<smithay::utils::Monotonic>::new()
@@ -1006,7 +1006,7 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
     send_frame_callbacks_with(state, &throttled, answer, callback_time());
 }
 
-/// FLAMEWM_EARLY_CALLBACK path: answers the callbacks owed by the outputs in `answer` at the vblank
+/// `FLAMEWM_EARLY_CALLBACK` path: answers the callbacks owed by the outputs in `answer` at the vblank
 /// `time` (`None`: now), before that output's paint. The covered-streak map is only read here, on a
 /// copy, because the paint pass that follows is the one that advances it: a vblank must not count as a
 /// second pass. A callback sent here is consumed, so the paint pass cannot send it again.

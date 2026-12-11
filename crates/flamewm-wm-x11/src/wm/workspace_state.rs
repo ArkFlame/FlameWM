@@ -59,6 +59,16 @@ pub(super) fn frame_visibility_delta(before: bool, after: bool) -> Option<bool> 
     (before != after).then_some(after)
 }
 
+/// Windows need re-publishing only when a client's visibility flipped across a
+/// workspace switch or the focused window changed; a plain workspace change
+/// emits workspace state only.
+pub(super) fn workspace_switch_touches_windows(
+    visibility_changed: bool,
+    focus_changed: bool,
+) -> bool {
+    visibility_changed || focus_changed
+}
+
 #[cfg(test)]
 mod frame_mapped_delta_tests {
     use super::frame_visibility_delta;
@@ -80,14 +90,4 @@ mod frame_mapped_delta_tests {
         // A restore that lands mid-flight: the frame is unmapped, the target is visible.
         assert_eq!(frame_visibility_delta(false, true), Some(true));
     }
-}
-
-/// Windows need re-publishing only when a client's visibility flipped across a
-/// workspace switch or the focused window changed; a plain workspace change
-/// emits workspace state only.
-pub(super) fn workspace_switch_touches_windows(
-    visibility_changed: bool,
-    focus_changed: bool,
-) -> bool {
-    visibility_changed || focus_changed
 }

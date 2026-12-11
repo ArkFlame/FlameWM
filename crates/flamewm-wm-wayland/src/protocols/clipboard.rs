@@ -477,7 +477,7 @@ impl WriterSlot {
     /// successful compare-and-swap, so concurrent pastes cannot overshoot the cap.
     fn acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < max).then_some(live + 1)
             })
             .ok()
@@ -599,7 +599,7 @@ fn wait_writable(fd: &OwnedFd, budget: Duration) -> rustix::io::Result<()> {
 fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
     rustix::time::Timespec {
         tv_sec: budget.as_secs() as _,
-        tv_nsec: budget.subsec_nanos() as _,
+        tv_nsec: i64::from(budget.subsec_nanos()),
     }
 }
 
@@ -649,11 +649,11 @@ mod tests {
     #[test]
     fn poll_timeout_splits_the_budget_into_seconds_and_nanoseconds() {
         let split = poll_timeout(Duration::from_millis(1500));
-        assert_eq!(split.tv_sec as i64, 1);
-        assert_eq!(split.tv_nsec as i64, 500_000_000);
+        assert_eq!(split.tv_sec, 1);
+        assert_eq!(split.tv_nsec, 500_000_000);
         let sub_second = poll_timeout(Duration::from_micros(250));
-        assert_eq!(sub_second.tv_sec as i64, 0);
-        assert_eq!(sub_second.tv_nsec as i64, 250_000);
+        assert_eq!(sub_second.tv_sec, 0);
+        assert_eq!(sub_second.tv_nsec, 250_000);
     }
 
     #[test]
@@ -955,7 +955,7 @@ mod tests {
             (0..17).map(|_| Ok(vec![b'a'; 64 << 10])).collect();
         let mut reader = Script(steps.into());
         let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 64 << 10];
+        let mut chunk = vec![0_u8; 64 << 10];
         assert_eq!(
             read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
             Turn::Abandon

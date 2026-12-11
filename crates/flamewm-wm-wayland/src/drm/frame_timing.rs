@@ -1,4 +1,4 @@
-//! S0 flip telemetry for RENDER_PATH_V2 (`docs/fusion/RENDER_PATH_V2.md`, stage S0).
+//! S0 flip telemetry for `RENDER_PATH_V2` (`docs/fusion/RENDER_PATH_V2.md`, stage S0).
 //!
 //! Pure bookkeeping with no DRM or smithay types, so every rule runs in host tests. The vblank
 //! handler in `events.rs` feeds one sample per kernel flip event per CRTC. Nothing is read or
@@ -103,10 +103,12 @@ impl FlipRing {
         self.next = (self.next + 1) % RING_CAPACITY;
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
@@ -122,6 +124,7 @@ impl FlipRing {
     }
 
     /// Records from oldest to newest.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn iter(&self) -> impl Iterator<Item = &FlipRecord> {
         let len = self.buf.len();
         let start = if len == RING_CAPACITY { self.next } else { 0 };
@@ -166,14 +169,17 @@ impl OutputTrace {
         }
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn ring(&self) -> &FlipRing {
         &self.ring
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn counters(&self) -> FlipCounters {
         self.counters
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub fn jitter(&self) -> [u64; JITTER_BUCKET_COUNT] {
         self.jitter
     }
@@ -215,7 +221,7 @@ impl OutputTrace {
             FlipPath::Scanout => c.scanout += 1,
         }
 
-        (c.flips % SUMMARY_EVERY == 0).then(|| self.summary())
+        (c.flips.is_multiple_of(SUMMARY_EVERY)).then(|| self.summary())
     }
 
     /// Share of each jitter bucket in percent. Sums to 100 when any interval was recorded.
@@ -357,7 +363,10 @@ mod tests {
         assert_eq!(jitter_bucket(P, P), 0);
         assert_eq!(jitter_bucket(P + Duration::from_micros(30), P), 0);
         assert_eq!(jitter_bucket(P + Duration::from_micros(120), P), 2);
-        assert_eq!(jitter_bucket(P - Duration::from_micros(600), P), 4);
+        assert_eq!(
+            jitter_bucket(P.checked_sub(Duration::from_micros(600)).unwrap(), P),
+            4
+        );
         assert_eq!(jitter_bucket(P + Duration::from_micros(5_000), P), 6);
     }
 
@@ -418,7 +427,7 @@ mod tests {
             t += if i % 7 == 6 {
                 2 * 16_667
             } else {
-                16_667 + (i as u64 % 9) * 40
+                16_667 + (u64::from(i) % 9) * 40
             };
             let path = if i % 3 == 0 {
                 FlipPath::Scanout
@@ -447,7 +456,7 @@ mod tests {
         assert_eq!(trace.jitter_shares(), [0.0; JITTER_BUCKET_COUNT]);
         let mut hits = 0;
         for i in 2..=(SUMMARY_EVERY as u32 * 2) {
-            if rec(&mut trace, i, i as u64 * 16_667).is_some() {
+            if rec(&mut trace, i, u64::from(i) * 16_667).is_some() {
                 hits += 1;
             }
         }

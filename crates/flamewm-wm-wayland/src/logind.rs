@@ -310,6 +310,7 @@ pub(crate) trait Bus {
     /// the caller must stop using it, not retry it in a loop.
     fn pump(&self) -> Result<(), LogindError>;
     /// Whether outgoing data is still queued, so the caller should also watch for writability.
+    #[allow(dead_code)] // Write-interest hook kept for the logind poll loop; no caller yet.
     fn wants_write(&self) -> bool {
         false
     }
@@ -925,6 +926,7 @@ impl LogindSession {
     }
 
     /// Whether a lost bus is still being retried.
+    #[allow(dead_code)] // Reconnect status kept for diagnostics; no caller in this build.
     pub fn reconnecting(&self) -> bool {
         self.inner.borrow().reconnect.is_some()
     }
@@ -1090,6 +1092,7 @@ impl LogindSession {
 
     /// Whether the bus holds queued outgoing data, so the caller should also watch for writability.
     /// Always `false` while the bus is failed or reconnecting.
+    #[allow(dead_code)] // Write-interest probe kept for the bus poll loop; no caller yet.
     pub fn bus_wants_write(&self) -> bool {
         let inner = self.inner.borrow();
         inner.bus_error.is_none() && inner.reconnect.is_none() && inner.bus.wants_write()
@@ -1449,7 +1452,7 @@ mod session_lock_queue_tests {
     #[test]
     fn lock_requests_drain_in_order_and_only_once() {
         let (session, bus) = open(false);
-        assert!(session.take_session_lock_events().is_empty());
+        assert_eq!(session.take_session_lock_events().len(), 0);
         let queue = bus.locks.borrow().clone().expect("lock match subscribed");
         queue.push(SessionLockEvent::Lock);
         queue.push(SessionLockEvent::Unlock);
@@ -1462,14 +1465,14 @@ mod session_lock_queue_tests {
                 SessionLockEvent::Lock
             ]
         );
-        assert!(session.take_session_lock_events().is_empty());
+        assert_eq!(session.take_session_lock_events().len(), 0);
     }
 
     #[test]
     fn a_refused_lock_match_fails_open_with_no_requests() {
         let (session, bus) = open(true);
         assert!(bus.locks.borrow().is_none());
-        assert!(session.take_session_lock_events().is_empty());
+        assert_eq!(session.take_session_lock_events().len(), 0);
     }
 }
 

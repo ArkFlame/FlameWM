@@ -2,7 +2,7 @@
 //!
 //! During a VT switch or a display-manager hand-over the previous owner (greeter, an old compositor)
 //! may still hold the card for a moment, so logind `TakeDevice` or the DRM open answers `EBUSY` or
-//! `EACCES` for a short while and then succeeds. KWin works around the same race by retrying
+//! `EACCES` for a short while and then succeeds. `KWin` works around the same race by retrying
 //! restricted-device acquisition every 100 ms for a few seconds (behavioural reference only, no code
 //! shared). Permanent errors are never retried, and the retry never forces a foreign device.
 //!
@@ -39,7 +39,7 @@ impl RetryPolicy {
         let mut slept = Duration::ZERO;
         let mut next = self.first_interval;
         while slept < self.budget && !next.is_zero() {
-            let wait = next.min(self.budget - slept);
+            let wait = next.min(self.budget.checked_sub(slept).unwrap());
             waits.push(wait);
             slept += wait;
             next = next.saturating_mul(2);
@@ -104,7 +104,7 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Failure {
 /// The errno a D-Bus error name stands for, matched by exact name (never by substring).
 ///
 /// logind reports a refused `TakeDevice` or `Session.Activate` with either a D-Bus error name or a
-/// `System.Error.<ERRNO>` name. Only the names KWin also maps are translated: `AccessDenied` is
+/// `System.Error.<ERRNO>` name. Only the names `KWin` also maps are translated: `AccessDenied` is
 /// `EACCES`, `System.Error.EBUSY` and `System.Error.EACCES` are their errno. Every other name,
 /// `System.Error.EPERM` included, has no errno and stays permanent.
 pub(crate) fn dbus_error_errno(name: &str) -> Option<i32> {
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(slept, Duration::from_millis(140));
     }
 
-    /// The KWIN_LIKE schedule doubles from 20 ms, is non-decreasing, and sums to exactly the 5 s budget.
+    /// The `KWIN_LIKE` schedule doubles from 20 ms, is non-decreasing, and sums to exactly the 5 s budget.
     #[test]
     fn schedule_doubles_from_twenty_ms_within_the_budget() {
         let waits = RetryPolicy::KWIN_LIKE.schedule();
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(attempts.tries, 1);
     }
 
-    /// P3: each D-Bus name that KWin maps to an errno is matched structurally, by exact name.
+    /// P3: each D-Bus name that `KWin` maps to an errno is matched structurally, by exact name.
     #[test]
     fn dbus_names_map_to_their_errno() {
         assert_eq!(

@@ -447,28 +447,29 @@ impl NotificationHistory {
         if self.revision == self.saved_revision {
             return Ok(());
         }
-        if !self.needs_compaction && self.layout == self.saved_layout {
-            if let Some(mut file) = open_history(path, OFlags::WRONLY | OFlags::APPEND) {
-                let metadata = file.metadata()?;
-                if metadata.mode() & 0o777 == 0o600
-                    && metadata.nlink() == 1
-                    && (1..=HISTORY_COMPACT_BYTES).contains(&metadata.len())
+        if !self.needs_compaction
+            && self.layout == self.saved_layout
+            && let Some(mut file) = open_history(path, OFlags::WRONLY | OFlags::APPEND)
+        {
+            let metadata = file.metadata()?;
+            if metadata.mode() & 0o777 == 0o600
+                && metadata.nlink() == 1
+                && (1..=HISTORY_COMPACT_BYTES).contains(&metadata.len())
+            {
+                let append = self.pending_entry_lines();
+                if !append.is_empty()
+                    && metadata.len() + append.len() as u64 <= MAX_HISTORY_FILE_BYTES
                 {
-                    let append = self.pending_entry_lines();
-                    if !append.is_empty()
-                        && metadata.len() + append.len() as u64 <= MAX_HISTORY_FILE_BYTES
+                    if let Err(error) = file
+                        .write_all(append.as_bytes())
+                        .and_then(|()| file.sync_data())
                     {
-                        if let Err(error) = file
-                            .write_all(append.as_bytes())
-                            .and_then(|()| file.sync_data())
-                        {
-                            self.needs_compaction = true;
-                            return Err(error);
-                        }
-                        self.saved_seq = self.next_seq.saturating_sub(1);
-                        self.saved_revision = self.revision;
-                        return Ok(());
+                        self.needs_compaction = true;
+                        return Err(error);
                     }
+                    self.saved_seq = self.next_seq.saturating_sub(1);
+                    self.saved_revision = self.revision;
+                    return Ok(());
                 }
             }
         }
@@ -1400,7 +1401,7 @@ mod tests {
         for index in 0..MAX_MUTED_APPS {
             assert!(loaded.is_app_muted(&format!("legacy-{index:03}")));
         }
-        let dropped = format!("legacy-{:03}", MAX_MUTED_APPS);
+        let dropped = format!("legacy-{MAX_MUTED_APPS:03}");
         assert!(!loaded.is_app_muted(&dropped));
         loaded.record(view("app", "after", NotificationUrgency::Normal), 2);
         loaded.save_file(&path).expect("compact legacy mutes");

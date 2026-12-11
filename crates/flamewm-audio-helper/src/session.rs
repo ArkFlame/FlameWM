@@ -217,7 +217,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "later requests must not wait again"
         );
-        assert!(backend.applied.borrow().is_empty());
+        assert_eq!(backend.applied.borrow().len(), 0);
     }
 
     #[test]
@@ -302,11 +302,11 @@ mod tests {
             Duration::from_secs(1),
             Duration::ZERO,
         );
-        assert!(backend.applied.borrow().is_empty());
+        assert_eq!(backend.applied.borrow().len(), 0);
         // The failed first wait records absence; the rejected write then reconciles the true
         // snapshot. Both are Unavailable, and neither may read as an applied key.
         let published = published.borrow();
-        assert!(!published.is_empty());
+        assert_ne!(published.len(), 0);
         assert!(
             published
                 .iter()
@@ -329,7 +329,7 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(*published.borrow(), vec![ServiceAvailability::Unavailable]);
-        assert!(backend.applied.borrow().is_empty());
+        assert_eq!(backend.applied.borrow().len(), 0);
     }
 
     #[test]
@@ -407,7 +407,7 @@ mod tests {
         let levels = observed_levels(&backend, &[VOLUME_LINE], Duration::ZERO);
         // The failed first wait records absence, then the rejected write reconciles; every
         // snapshot shows the unchanged device level, never the requested one.
-        assert!(!levels.is_empty());
+        assert_ne!(levels.len(), 0);
         assert!(
             levels
                 .iter()
@@ -423,7 +423,7 @@ mod tests {
         backend.device_volume.set(40);
         let levels = observed_levels(&backend, &["volume sink:1 151 1 1"], READY_WAIT);
         assert_eq!(levels, vec![(ServiceAvailability::Available, 40)]);
-        assert!(backend.applied.borrow().is_empty());
+        assert_eq!(backend.applied.borrow().len(), 0);
     }
 
     #[test]

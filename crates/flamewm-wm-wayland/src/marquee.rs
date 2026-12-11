@@ -317,7 +317,7 @@ mod tests {
         layer.show(RECT);
         assert!(layer.hide());
         assert!(!layer.is_visible());
-        assert!(layer.ring_rects((0, 0)).is_empty());
+        assert_eq!(layer.ring_rects((0, 0)).len(), 0);
         assert!(!layer.hide());
     }
 
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(damage_area, area, "hide damages the old ring, no more");
         let mut none = Vec::new();
         layer.stroke_damage_since(&[], (0, 0), &mut none);
-        assert!(none.is_empty());
+        assert_eq!(none.len(), 0);
     }
 
     const OUTPUT: OutputRect = (0, 0, 1000, 800);

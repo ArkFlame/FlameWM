@@ -188,7 +188,7 @@ impl ExplorerApp {
                 Self::notify_desktop("Extraction complete",&format!("Extracted to {name}"));
             },
             Err(error) if error==crate::archive::EXTRACT_CANCELLED=>{
-                self.model.status=error.clone();
+                self.model.status.clone_from(&error);
                 self.activity=Some(error);
             },
             Err(error)=>{

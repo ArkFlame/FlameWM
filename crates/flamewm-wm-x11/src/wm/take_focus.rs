@@ -47,6 +47,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// One synchronous `GetProperty(WM_HINTS)`. Outer `None` is a failed request or reply.
+    #[allow(clippy::option_option)] // outer None is a failed request, inner None is "absent"
     fn fetch_input_hint(&self, client: Window) -> Option<Option<bool>> {
         let reply = self
             .conn

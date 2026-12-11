@@ -163,21 +163,20 @@ impl<C: Connection> Wm<'_, C> {
             raw.memo
                 .take(event.time, event.detail, lookup_state, generation)
         });
-        let matched = match memoized {
-            Some(hit) => hit,
-            None => {
-                let found = crate::shortcut_action_for_key(event.detail, lookup_state);
-                if let Some(raw) = self.raw_keys.as_mut() {
-                    raw.memo.store(
-                        event.time,
-                        event.detail,
-                        lookup_state,
-                        generation,
-                        found.clone(),
-                    );
-                }
-                found
+        let matched = if let Some(hit) = memoized {
+            hit
+        } else {
+            let found = crate::shortcut_action_for_key(event.detail, lookup_state);
+            if let Some(raw) = self.raw_keys.as_mut() {
+                raw.memo.store(
+                    event.time,
+                    event.detail,
+                    lookup_state,
+                    generation,
+                    found.clone(),
+                );
             }
+            found
         };
         if key_diag_enabled() {
             eprintln!(
@@ -1241,7 +1240,7 @@ mod net_wm_state_tests {
 
     #[test]
     fn none_atom_zero_is_ignored() {
-        assert!(plan_net_wm_state([0, 0], &KNOWN).is_empty());
+        assert_eq!(plan_net_wm_state([0, 0], &KNOWN), vec![]);
         assert_eq!(
             plan_net_wm_state([0, 104], &KNOWN),
             vec![StateStep::Fullscreen]

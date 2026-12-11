@@ -84,7 +84,7 @@ fn rescuable_state(released: bool, inner: BlockerState) -> BlockerState {
 /// Called from the compositor commit handler. A committed acquire point becomes a Smithay
 /// transaction `Blocker`, so the buffer's pending state is applied only after the fence signals;
 /// the eventfd source is kept alive in the loop and released when it fires. If eventfd waits are
-/// unavailable we attach nothing and Smithay's implicit EGLFence path remains authoritative.
+/// unavailable we attach nothing and Smithay's implicit `EGLFence` path remains authoritative.
 pub(crate) fn on_commit(surface: &WlSurface) {
     let Some(point) = with_states(surface, |states| {
         let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();

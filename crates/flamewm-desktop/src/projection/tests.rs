@@ -619,6 +619,9 @@ fn transient_visibility_hides_all_transient_nodes_before_first_paint() {
 
 #[test]
 fn transient_ids_exist_in_compiled_document_and_every_authored_overlay_is_covered() {
+    // Overlays authored without `hidden` in ui/desktop/index.html or build.rs. Each must be in
+    // the startup guard, or it paints at the origin on the first frame.
+    const AUTHORED_OVERLAYS: [&str; 2] = ["widget-gallery", "widget-config"];
     let mut document = flamewm_ui_x11::decode_document(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/flamewm-desktop.rwr"
@@ -630,9 +633,6 @@ fn transient_ids_exist_in_compiled_document_and_every_authored_overlay_is_covere
             "TRANSIENT_HIDDEN_IDS entry {id} is missing from the compiled desktop document"
         );
     }
-    // Overlays authored without `hidden` in ui/desktop/index.html or build.rs. Each must be in
-    // the startup guard, or it paints at the origin on the first frame.
-    const AUTHORED_OVERLAYS: [&str; 2] = ["widget-gallery", "widget-config"];
     for id in AUTHORED_OVERLAYS {
         assert!(
             TRANSIENT_HIDDEN_IDS.contains(&id),

@@ -1,9 +1,9 @@
-//! Frame pacing policy ported from KWin's `RenderLoopPrivate::scheduleRepaint`
+//! Frame pacing policy ported from `KWin`'s `RenderLoopPrivate::scheduleRepaint`
 //! (`.vendor/kwin-master/src/core/renderloop.cpp`, lines 37-151).
 //!
 //! Pure arithmetic: no DRM, no timers, no clocks. The caller supplies `now_ns`
 //! and keeps the returned `FrameTiming` / `PacingState` between frames.
-//! Times are monotonic nanoseconds. KWin keeps refresh in millihertz and its
+//! Times are monotonic nanoseconds. `KWin` keeps refresh in millihertz and its
 //! vblank divisor is `1e12 / mHz`; here refresh is whole Hz, so the divisor is
 //! `1e9 / Hz`.
 //!
@@ -15,7 +15,7 @@
 // into the paint loop default-inert (`FLAMEWM_PENDING_FRAMES=1` consults it at cap 1, `>=2` relaxes the cap).
 #![allow(dead_code)]
 
-/// Mirrors KWin's `PresentationMode`.
+/// Mirrors `KWin`'s `PresentationMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PresentationMode {
     /// Pageflips happen only on vblank boundaries.
@@ -105,7 +105,7 @@ impl PendingFrameTracker {
         self.in_flight
     }
 
-    /// KWin's `pendingFrameCount < effectiveMaxPendingFrameCount` gate, with the tracker's own cap.
+    /// `KWin`'s `pendingFrameCount < effectiveMaxPendingFrameCount` gate, with the tracker's own cap.
     pub(crate) fn can_start_next(&self) -> bool {
         can_start_next(self.in_flight, self.max_pending)
     }
@@ -153,7 +153,7 @@ impl PendingFrameTracker {
     }
 }
 
-/// KWin's pending-frame gate. A zero cap still admits one frame so the loop cannot deadlock.
+/// `KWin`'s pending-frame gate. A zero cap still admits one frame so the loop cannot deadlock.
 pub(crate) fn can_start_next(pending_count: u64, max_pending: u64) -> bool {
     pending_count < max_pending.max(1)
 }
@@ -169,13 +169,13 @@ pub(crate) struct PacingInput {
     pub refresh_hz: u32,
     pub mode: PresentationMode,
     /// Earliest useful presentation, e.g. the damage or input time that triggered the repaint.
-    /// `None` means "as soon as possible", which KWin spells as `now`.
+    /// `None` means "as soon as possible", which `KWin` spells as `now`.
     pub present_not_before_ns: Option<u64>,
-    /// Target of the previous scheduled frame (KWin `nextPresentationTimestamp` argument).
+    /// Target of the previous scheduled frame (`KWin` `nextPresentationTimestamp` argument).
     pub last_target_ns: u64,
-    /// Measured render cost plus safety margin (KWin `renderJournal.result() + safetyMargin`).
+    /// Measured render cost plus safety margin (`KWin` `renderJournal.result() + safetyMargin`).
     pub expected_render_ns: u64,
-    /// Upper bound on frames in flight (KWin `maxPendingFrameCount`), at least 1.
+    /// Upper bound on frames in flight (`KWin` `maxPendingFrameCount`), at least 1.
     pub max_pending_frames: u64,
     /// The frame currently scheduled, if any.
     pub pending: Option<ScheduledFrame>,
@@ -184,11 +184,11 @@ pub(crate) struct PacingInput {
 /// Mutable state carried across frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PacingState {
-    /// Timestamp of the last pageflip (KWin `lastPresentationTimestamp`).
+    /// Timestamp of the last pageflip (`KWin` `lastPresentationTimestamp`).
     pub last_presentation_ns: u64,
-    /// Hysteresis flag for triple buffering (KWin `wasTripleBuffering`).
+    /// Hysteresis flag for triple buffering (`KWin` `wasTripleBuffering`).
     pub triple_buffering: bool,
-    /// Frames since the last render-time spike (KWin `doubleBufferingCounter`).
+    /// Frames since the last render-time spike (`KWin` `doubleBufferingCounter`).
     pub double_buffering_counter: u32,
 }
 
@@ -218,11 +218,11 @@ pub(crate) enum Decision {
     KeepExisting { present_not_before_ns: u64 },
 }
 
-/// KWin switches back from triple buffering only after this many calm frames.
+/// `KWin` switches back from triple buffering only after this many calm frames.
 const DOUBLE_BUFFERING_HYSTERESIS: u32 = 10;
-/// KWin treats a gap of more than this many vblanks as a low-power GPU and renders early.
+/// `KWin` treats a gap of more than this many vblanks as a low-power GPU and renders early.
 const LOW_POWER_PAGEFLIP_GAP: u64 = 100;
-/// KWin's `1us`, in nanoseconds.
+/// `KWin`'s `1us`, in nanoseconds.
 const ONE_MICROSECOND_NS: u64 = 1_000;
 
 fn round_div(numerator: u64, denominator: u64) -> u64 {

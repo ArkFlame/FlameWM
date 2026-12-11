@@ -77,27 +77,6 @@ impl KeymapCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::table_first_keysym;
-
-    #[test]
-    fn first_keysym_reads_each_row_start() {
-        // Rows 8 and 9 hold two keysyms each; the first of each row is the answer.
-        let keysyms = [0x61, 0x41, 0x62, 0x42];
-        assert_eq!(table_first_keysym(8, 2, &keysyms, 8), Some(0x61));
-        assert_eq!(table_first_keysym(8, 2, &keysyms, 9), Some(0x62));
-    }
-
-    #[test]
-    fn first_keysym_is_none_outside_the_table() {
-        let keysyms = [0x61, 0x41, 0x62, 0x42];
-        assert_eq!(table_first_keysym(8, 2, &keysyms, 7), None);
-        assert_eq!(table_first_keysym(8, 2, &keysyms, 10), None);
-        assert_eq!(table_first_keysym(8, 2, &[], 8), None);
-    }
-}
-
 fn core_rect(rect: Rect) -> flamewm_api::Rect {
     flamewm_api::Rect::new(rect.x, rect.y, rect.width as i32, rect.height as i32)
 }
@@ -203,5 +182,26 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.ungrab_keyboard(CURRENT_TIME)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_first_keysym;
+
+    #[test]
+    fn first_keysym_reads_each_row_start() {
+        // Rows 8 and 9 hold two keysyms each; the first of each row is the answer.
+        let keysyms = [0x61, 0x41, 0x62, 0x42];
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 8), Some(0x61));
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 9), Some(0x62));
+    }
+
+    #[test]
+    fn first_keysym_is_none_outside_the_table() {
+        let keysyms = [0x61, 0x41, 0x62, 0x42];
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 7), None);
+        assert_eq!(table_first_keysym(8, 2, &keysyms, 10), None);
+        assert_eq!(table_first_keysym(8, 2, &[], 8), None);
     }
 }

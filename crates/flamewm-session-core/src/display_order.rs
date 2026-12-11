@@ -75,35 +75,35 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         .open(&temp)
         .map_err(|e| e.to_string())?;
     if let Err(e) = file.write_all(format!("order={}\n", order.join(",")).as_bytes()) {
-        if let Err(cleanup) = std::fs::remove_file(&temp) {
-            if cleanup.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "flamewm: display-order stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-                );
-            }
+        if let Err(cleanup) = std::fs::remove_file(&temp)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "flamewm: display-order stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+            );
         }
         return Err(e.to_string());
     }
     // Flush the data before the rename so a crash cannot leave the new name pointing at empty data.
     if let Err(e) = file.sync_all() {
         drop(file);
-        if let Err(cleanup) = std::fs::remove_file(&temp) {
-            if cleanup.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "flamewm: display-order stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-                );
-            }
+        if let Err(cleanup) = std::fs::remove_file(&temp)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "flamewm: display-order stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+            );
         }
         return Err(e.to_string());
     }
     drop(file);
     if let Err(e) = std::fs::rename(&temp, &dest) {
-        if let Err(cleanup) = std::fs::remove_file(&temp) {
-            if cleanup.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "flamewm: display-order stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-                );
-            }
+        if let Err(cleanup) = std::fs::remove_file(&temp)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "flamewm: display-order stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+            );
         }
         return Err(e.to_string());
     }

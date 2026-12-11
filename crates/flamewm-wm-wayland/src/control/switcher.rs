@@ -368,43 +368,39 @@ impl Service {
         let mut slot = self.switcher.borrow_mut();
         let mut thumbs = self.thumbs.borrow_mut();
         let mut opened_now = false;
-        let immediate = match slot.as_mut() {
-            Some(switcher) => {
-                prune_gone(switcher, |id| {
-                    id == DESKTOP_ENTRY || state.model.get(id).is_some()
-                });
-                switcher.selected =
-                    advance_selection(switcher.selected, switcher.order.len(), reverse);
-                switcher.queue_highlight(&thumbs, Instant::now());
-                true
+        let immediate = if let Some(switcher) = slot.as_mut() {
+            prune_gone(switcher, |id| {
+                id == DESKTOP_ENTRY || state.model.get(id).is_some()
+            });
+            switcher.selected = advance_selection(switcher.selected, switcher.order.len(), reverse);
+            switcher.queue_highlight(&thumbs, Instant::now());
+            true
+        } else {
+            let order = switcher_list(state.model.switcher_order());
+            if order.is_empty() {
+                return;
             }
-            None => {
-                let order = switcher_list(state.model.switcher_order());
-                if order.is_empty() {
-                    return;
-                }
-                thumbs.begin_open();
-                let origin = state.focused;
-                let mut opened = Switcher {
-                    pending: capture_queue(&order, origin, |id| state.model.is_hidden(id)),
-                    selected: open_selection(order.len(), reverse),
-                    order,
-                    dirty: Vec::new(),
-                    origin,
-                    emit_due: false,
-                };
-                opened.queue_highlight(&thumbs, Instant::now());
-                *slot = Some(opened);
-                // Collected relative motion reaches the game before the switcher takes input.
-                state.flush_relative_motion();
-                // Pointer capture and constraints on managed windows are off while the switcher is up.
-                state.switcher_active = true;
-                opened_now = true;
-                // The render path captures the queued previews on the next frame.
-                state.request_redraw();
-                // First open shows the title/icon card at once; previews arrive later.
-                true
-            }
+            thumbs.begin_open();
+            let origin = state.focused;
+            let mut opened = Switcher {
+                pending: capture_queue(&order, origin, |id| state.model.is_hidden(id)),
+                selected: open_selection(order.len(), reverse),
+                order,
+                dirty: Vec::new(),
+                origin,
+                emit_due: false,
+            };
+            opened.queue_highlight(&thumbs, Instant::now());
+            *slot = Some(opened);
+            // Collected relative motion reaches the game before the switcher takes input.
+            state.flush_relative_motion();
+            // Pointer capture and constraints on managed windows are off while the switcher is up.
+            state.switcher_active = true;
+            opened_now = true;
+            // The render path captures the queued previews on the next frame.
+            state.request_redraw();
+            // First open shows the title/icon card at once; previews arrive later.
+            true
         };
         if slot
             .as_ref()
@@ -972,7 +968,7 @@ mod thumb_tests {
     fn all_windows_gone_leaves_an_empty_switcher() {
         let mut switcher = switcher_over(&[10, 20], 1);
         prune_gone(&mut switcher, |_| false);
-        assert!(switcher.order.is_empty());
+        assert_eq!(switcher.order.len(), 0);
         assert!(switcher.pending.is_empty());
         assert_eq!(switcher.selected, 0);
     }

@@ -68,16 +68,15 @@ pub fn is_system_battery(dir: &Path) -> bool {
     if read_attr(dir, "scope").is_some_and(|scope| scope.eq_ignore_ascii_case("Device")) {
         return false;
     }
-    match read_attr(dir, "type") {
-        Some(kind) => kind.eq_ignore_ascii_case("Battery"),
-        None => {
-            let name = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
-        }
+    if let Some(kind) = read_attr(dir, "type") {
+        kind.eq_ignore_ascii_case("Battery")
+    } else {
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
     }
 }
 

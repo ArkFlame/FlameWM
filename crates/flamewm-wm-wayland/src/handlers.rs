@@ -163,22 +163,19 @@ pub(crate) mod wlr_output_power {
             _handle: &DisplayHandle,
             data_init: &mut DataInit<'_, Self>,
         ) {
-            match request {
-                zwlr_output_power_manager_v1::Request::GetOutputPower { id, output } => {
-                    let obj = data_init.init(id, ());
-                    let name = Output::from_resource(&output).map(|o| o.name());
-                    let mode = name
-                        .as_deref()
-                        .and_then(|n| state.output_power.applied_mode(n));
-                    match (name, mode) {
-                        (Some(name), Some(mode)) => {
-                            obj.mode(wire_mode(mode));
-                            state.output_power_objects.live.push((name, obj));
-                        }
-                        _ => obj.failed(),
+            if let zwlr_output_power_manager_v1::Request::GetOutputPower { id, output } = request {
+                let obj = data_init.init(id, ());
+                let name = Output::from_resource(&output).map(|o| o.name());
+                let mode = name
+                    .as_deref()
+                    .and_then(|n| state.output_power.applied_mode(n));
+                match (name, mode) {
+                    (Some(name), Some(mode)) => {
+                        obj.mode(wire_mode(mode));
+                        state.output_power_objects.live.push((name, obj));
                     }
+                    _ => obj.failed(),
                 }
-                _ => {}
             }
         }
     }
@@ -193,11 +190,8 @@ pub(crate) mod wlr_output_power {
             _handle: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
-            match request {
-                zwlr_output_power_v1::Request::SetMode { mode } => {
-                    set_mode(state, resource, mode);
-                }
-                _ => {}
+            if let zwlr_output_power_v1::Request::SetMode { mode } = request {
+                set_mode(state, resource, mode);
             }
         }
     }
@@ -434,12 +428,9 @@ impl CompositorHandler for State {
         // other commit (toplevel, cursor, subsurface) skips the output and layer-map lookups.
         let layer = if role == Some(LAYER_SURFACE_ROLE) {
             let out = self.output_handle_of(surface);
-            let found = {
-                let map = layer_map_for_output(&out);
-                map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                    .cloned()
-            };
-            found
+            let map = layer_map_for_output(&out);
+            map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned()
         } else {
             None
         };
@@ -560,8 +551,11 @@ pub(crate) fn reimports_on_resize(
 
 /// A region fingerprint: `None` (whole surface) must stay distinct from an empty region,
 /// because an empty input region blocks every pointer hit while `None` allows every hit.
-fn region_facts(region: &Option<RegionAttributes>) -> Option<Vec<(u8, i32, i32, i32, i32)>> {
-    region.as_ref().map(|region| {
+/// One region rectangle as `(kind, x, y, width, height)`.
+type RegionRects = Vec<(u8, i32, i32, i32, i32)>;
+
+fn region_facts(region: Option<&RegionAttributes>) -> Option<RegionRects> {
+    region.map(|region| {
         region
             .rects
             .iter()
@@ -598,8 +592,8 @@ fn transform_id(transform: WlTransform) -> u8 {
 struct SurfaceFacts {
     transform: u8,
     scale: i32,
-    opaque: Option<Vec<(u8, i32, i32, i32, i32)>>,
-    input: Option<Vec<(u8, i32, i32, i32, i32)>>,
+    opaque: Option<RegionRects>,
+    input: Option<RegionRects>,
     delta: Option<(i32, i32)>,
     /// Subsurface location, applied by an ancestor's commit for synchronized children.
     location: Option<(i32, i32)>,
@@ -623,7 +617,8 @@ fn children_changed<T: PartialEq>(previous: Option<&Vec<T>>, next: &[T]) -> bool
 thread_local! {
     /// Scratch child list for one commit: swapped with the recorded list so both buffers stay
     /// warm instead of allocating a Vec and cloning ids on every commit.
-    static CHILDREN_SCRATCH: std::cell::RefCell<Vec<ObjectId>> = std::cell::RefCell::new(Vec::new());
+    static CHILDREN_SCRATCH: std::cell::RefCell<Vec<ObjectId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Compare tree order with the last commit, then exchange buffers: `scratch` leaves holding
@@ -642,8 +637,8 @@ fn surface_facts(states: &SurfaceData) -> SurfaceFacts {
     SurfaceFacts {
         transform: transform_id(attrs.buffer_transform),
         scale: attrs.buffer_scale,
-        opaque: region_facts(&attrs.opaque_region),
-        input: region_facts(&attrs.input_region),
+        opaque: region_facts(attrs.opaque_region.as_ref()),
+        input: region_facts(attrs.input_region.as_ref()),
         delta: attrs.buffer_delta.map(|delta| (delta.x, delta.y)),
         location: Some((location.x, location.y)),
     }
@@ -681,7 +676,11 @@ fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
     CHILDREN_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         scratch.clear();
-        scratch.extend(get_children(surface).iter().map(|child| child.id()));
+        scratch.extend(
+            get_children(surface)
+                .iter()
+                .map(smithay::reexports::wayland_server::Resource::id),
+        );
         with_states(surface, |states| {
             let cell = states
                 .data_map
@@ -764,11 +763,10 @@ fn buffer_format_changed(surface: &WlSurface) -> bool {
     let assigned = with_states(surface, |states| {
         let mut attrs = states.cached_state.get::<SurfaceAttributes>();
         let current = attrs.current();
-        let alpha = match current.buffer.as_ref() {
+        match current.buffer.as_ref() {
             Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer_has_alpha(buffer)),
             _ => None,
-        };
-        alpha
+        }
     });
     let Some(now) = assigned else {
         return false;
@@ -789,7 +787,7 @@ fn buffer_format_changed(surface: &WlSurface) -> bool {
 /// backend keeps the cursor-scope request, because only a host-drawn paint sends its callback.
 fn commit_needs_invalidation(
     kind: InvalidationKind,
-    reason: InvalidationReason,
+    _reason: InvalidationReason,
     _nested: bool,
 ) -> bool {
     // A frame-only commit still owes its client a frame callback, and only a paint answers it. On the tty
@@ -1132,7 +1130,7 @@ impl XdgShellHandler for State {
             // output the window sits on (see `State::fullscreen_target`).
             let requested = output
                 .as_ref()
-                .and_then(|wl| smithay::output::Output::from_resource(wl))
+                .and_then(smithay::output::Output::from_resource)
                 .map(|o| o.name());
             self.set_fullscreen_requested(id, requested.as_deref(), true);
         }
@@ -1265,7 +1263,7 @@ impl State {
 
     /// Fullscreen on or off for `id`, on the output `requested` names when it is a live output and
     /// on the window's own output otherwise. Fullscreen covers the whole output, panels and docks
-    /// included (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
+    /// included (`KWin` `FullScreenArea`), so the client's size matches the mode it asked for.
     pub fn set_fullscreen_requested(
         &mut self,
         id: crate::model::WindowId,
@@ -1353,7 +1351,7 @@ fn resolve_fullscreen_output<'a>(requested: Option<&'a str>, live: &[String]) ->
 delegate_xdg_shell!(State);
 
 impl XdgDecorationHandler for State {
-    /// A created decoration object with no request resolves to server-side (KWin `Undefined` ->
+    /// A created decoration object with no request resolves to server-side (`KWin` `Undefined` ->
     /// `Server`). A toplevel that never creates one has no object and keeps its own frame (see
     /// `new_toplevel`).
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
@@ -1870,7 +1868,7 @@ impl SecurityContextHandler for State {
         });
         let inserted = self
             .loop_handle
-            .insert_source(source, move |stream, _, state| {
+            .insert_source(source, move |stream, (), state| {
                 let data = std::sync::Arc::new(ClientState {
                     kind: kind.clone(),
                     ..Default::default()
@@ -2149,9 +2147,9 @@ mod tests {
     /// `None` means the whole surface is live; an empty region means no pixels or no input.
     #[test]
     fn region_fingerprint_keeps_none_distinct_from_empty() {
-        assert_eq!(region_facts(&None), None);
+        assert_eq!(region_facts(None), None);
         assert_eq!(
-            region_facts(&Some(RegionAttributes::default())),
+            region_facts(Some(&RegionAttributes::default())),
             Some(Vec::new())
         );
     }

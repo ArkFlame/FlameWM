@@ -470,6 +470,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     active_window_published: std::cell::Cell<Option<Window>>,
     /// Inputs of the last `_NET_*` workspace metadata publish (count, screen, work area, dock
     /// reserve); skips rebuilding and rewriting identical payloads.
+    #[allow(clippy::type_complexity)]
+    // keyed cache slot; a type alias would only hide the key fields
     workspace_metadata_published: std::cell::Cell<
         Option<(
             usize,
@@ -515,6 +517,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     applied_dock: Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
     /// Last `work_area()` result keyed by the screen rect and dock reserve it was derived from;
     /// `mark_work_area` clears it when a strut changes.
+    #[allow(clippy::type_complexity)]
+    // keyed cache slot; a type alias would only hide the key fields
     work_area_cache: std::cell::Cell<
         Option<(
             Rect,

@@ -26,6 +26,7 @@ pub(crate) const ENTRY_ROW_IDS: [&str; 6] = [
 ];
 
 /// Rows of the sticky-note menu. Its root `sticky-menu` is hosted by the menu popup window too.
+#[allow(dead_code)] // clippy: no reader in this crate yet
 pub(crate) const STICKY_ROW_IDS: [&str; 6] = [
     "sticky-row-yellow",
     "sticky-row-pink",

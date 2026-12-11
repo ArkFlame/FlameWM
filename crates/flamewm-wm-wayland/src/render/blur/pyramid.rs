@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(PoolKey::new(7, FHD, f64::NAN).scale_milli, 1000);
         assert_eq!(PoolKey::new(7, FHD, -2.0).scale_milli, 1000);
         assert_eq!(PoolKey::new(7, FHD, 0.0).scale_milli, 1000);
-        assert_eq!(a, PoolKey::new(7, FHD, 1.2500001));
+        assert_eq!(a, PoolKey::new(7, FHD, 1.250_000_1));
     }
 
     #[test]

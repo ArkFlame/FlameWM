@@ -11,14 +11,14 @@
 //!   (lines 320-326). The same idea here: a failed attempt that matches last-good reports
 //!   no changed field, so nothing is re-applied.
 //! - `atomic_device_commit` applies a `test_only` commit only through the rollback branch
-//!   (lines 705-709), so a TEST_ONLY probe never promotes state.
+//!   (lines 705-709), so a `TEST_ONLY` probe never promotes state.
 //!
 //! Smithay has the test-only step as well: `DrmSurface::test_state` issues an atomic commit
 //! with `TEST_ONLY` (plus `ALLOW_MODESET` when a modeset is planned), see
 //! `.vendor/smithay-master/src/backend/drm/surface/atomic.rs:694-736`, and
 //! `DrmCompositor::test_state` restores the previous plane state when that test fails,
 //! `.vendor/smithay-master/src/backend/drm/compositor/mod.rs:663-681`. This module is the
-//! connector-level counterpart: `Attempt::test_first` says a TEST_ONLY probe is needed
+//! connector-level counterpart: `Attempt::test_first` says a `TEST_ONLY` probe is needed
 //! before a modeset commit.
 //!
 //! Wiring into `drm/mod.rs` is a separate hunk; see `docs/fusion/hunks/drm-rollback.md`.
@@ -115,7 +115,7 @@ impl<M: Clone + PartialEq> Rollback<M> {
         }
     }
 
-    /// A TEST_ONLY probe failed. Hardware was never touched, so last-good stays as it is.
+    /// A `TEST_ONLY` probe failed. Hardware was never touched, so last-good stays as it is.
     pub(crate) fn test_failed(&mut self) {
         self.pending = None;
     }

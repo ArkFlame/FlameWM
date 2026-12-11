@@ -484,7 +484,7 @@ fn sync_key_matches(
 /// `sync_key_matches` without the wall clock: true when the only changed input is time.
 fn sync_key_inputs_match(key: &SyncKey, state: &DesktopState, widgets: &[Widget]) -> bool {
     sync_key_inputs_match_except_samples(key, state, widgets)
-        && WidgetState::key_is_current(&key.samples, &state.widgets.samples)
+        && WidgetState::key_is_current(key.samples, &state.widgets.samples)
 }
 
 /// Every sync input except the live samples: widgets, surface, accent, weather, media, editing

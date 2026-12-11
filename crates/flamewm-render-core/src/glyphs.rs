@@ -208,14 +208,13 @@ impl TextStyle {
         if size <= 0.0 || scale <= 0.0 || px <= 0.0 || !px.is_finite() {
             return None;
         }
-        if let Some(tag) = language {
-            if tag.len() > 63
+        if let Some(tag) = language
+            && (tag.len() > 63
                 || !tag.split('-').all(|part| {
                     !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
-            {
-                return None;
-            }
+                }))
+        {
+            return None;
         }
         Some(Self {
             key: RunKey {

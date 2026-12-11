@@ -499,6 +499,7 @@ pub fn spawn_lock_client_tracked(command: LockCommand) -> LockSpawnHandle {
 
 /// Fire-and-forget form of [`spawn_lock_client_tracked`] for callers that do not relaunch.
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // Retained spawn entry point; the tracked variant is the one in use.
 pub fn spawn_lock_client(command: LockCommand) {
     let _ = spawn_lock_client_tracked(command);
 }
@@ -835,7 +836,7 @@ mod tests {
         let mut pending = vec![1u8, 2, 3];
         let mut refused = Vec::new();
         drain_pending_copies(&mut pending, |frames| refused.extend(frames));
-        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
         assert_eq!(refused, [1, 2, 3]);
     }
 

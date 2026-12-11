@@ -77,10 +77,11 @@ impl BufPool {
 
     fn put(&self, mut buf: Vec<u8>) {
         buf.clear();
-        if let Ok(mut v) = self.0.try_lock() {
-            if v.len() < BUF_POOL_CAP && buf.capacity() >= CHUNK {
-                v.push(buf);
-            }
+        if let Ok(mut v) = self.0.try_lock()
+            && v.len() < BUF_POOL_CAP
+            && buf.capacity() >= CHUNK
+        {
+            v.push(buf);
         }
     }
 }
@@ -224,7 +225,7 @@ fn pump(mut r: impl Read + Send + 'static, pool: BufPool) -> Receiver<Vec<u8>> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     buf.truncate(n);
-                    let out = std::mem::replace(&mut buf, Vec::new());
+                    let out = std::mem::take(&mut buf);
                     if tx.send(out).is_err() {
                         break;
                     }
@@ -652,7 +653,7 @@ impl Connector for SshConnector {
 
     fn is_alive(&self, key: &ConnKey) -> bool {
         let cmd = self.transport.ssh_command(key, Some("check"), None);
-        self.mux_status(cmd).map_or(false, |status| status == 0)
+        self.mux_status(cmd).is_some_and(|status| status == 0)
     }
 
     fn close(&self, key: &ConnKey) {

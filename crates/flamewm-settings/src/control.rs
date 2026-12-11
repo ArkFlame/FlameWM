@@ -149,11 +149,13 @@ impl DragWriter {
         self.commands.send((key.to_owned(), value)).is_ok()
     }
 
+    #[must_use]
     pub fn try_recv(&self) -> Result<DragWriteReply, TryRecvError> {
         self.replies.try_recv()
     }
 
     /// Blocks for the next reply up to `timeout`. `None` on timeout or once the writer has exited.
+    #[must_use]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DragWriteReply> {
         self.replies.recv_timeout(timeout).ok()
     }

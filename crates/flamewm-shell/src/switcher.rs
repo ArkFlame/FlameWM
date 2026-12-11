@@ -496,9 +496,8 @@ fn paint(
         (highlight as i32 * ROW_HEIGHT) as f32,
     )?;
     let ids = row_node_ids();
-    for slot in 0..ROWS {
+    for (slot, node) in ids.iter().enumerate().take(ROWS) {
         let row = slot + 1;
-        let node = &ids[slot];
         let (row_id, label_id, icon_id, thumb_id, state_id) =
             (&node.row, &node.label, &node.icon, &node.thumb, &node.state);
         let index = window.start + slot;
@@ -866,7 +865,10 @@ mod tests {
         let mut controller = SwitcherController::default();
         let now = Instant::now();
         controller.apply(frame(true, false, 3), now);
-        assert!(!controller.advance_show(now + HOLD_DELAY - Duration::from_millis(1)));
+        let just_before = (now + HOLD_DELAY)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert!(!controller.advance_show(just_before));
         assert!(!controller.visible);
         assert!(controller.advance_show(now + HOLD_DELAY));
         assert!(controller.visible && controller.dirty);

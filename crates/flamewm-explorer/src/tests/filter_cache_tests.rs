@@ -83,7 +83,7 @@ fn filtered_index_slices_follow_query_order_and_listing() {
     assert_eq!(tab.filtered_count(), 3);
     assert_eq!(names(&tab.visible_slice(1, 2)), ["a3", "a5"]);
     assert_eq!(names(&tab.visible_slice(2, 5)), ["a5"]);
-    assert!(tab.visible_slice(3, 5).is_empty());
+    assert_eq!(tab.visible_slice(3, 5).len(), 0);
     assert_eq!(tab.visible_window(2).len(), 2);
     assert_eq!(tab.visible_nth(1).map(|e| e.name.as_str()), Some("a3"));
     assert!(tab.visible_nth(3).is_none());

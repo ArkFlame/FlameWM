@@ -72,7 +72,7 @@ fn wait_readable(fd: &OwnedFd, budget: Duration) -> rustix::io::Result<()> {
 fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
     rustix::time::Timespec {
         tv_sec: budget.as_secs() as _,
-        tv_nsec: budget.subsec_nanos() as _,
+        tv_nsec: budget.subsec_nanos().into(),
     }
 }
 

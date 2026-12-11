@@ -207,8 +207,10 @@ mod generation_tests {
 
     #[test]
     fn quantized_identical_values_keep_the_generation() {
-        let mut samples = Samples::default();
-        samples.memory = memory(8 * 1_048_576, 4 * 1_048_576);
+        let mut samples = Samples {
+            memory: memory(8 * 1_048_576, 4 * 1_048_576),
+            ..Samples::default()
+        };
         samples.net_rx_history = VecDeque::from([100u64, 200]);
         samples.commit();
         let before = samples.generation;
@@ -222,8 +224,10 @@ mod generation_tests {
 
     #[test]
     fn drawn_memory_text_bumps_the_generation() {
-        let mut samples = Samples::default();
-        samples.memory = memory(8 * 1_048_576, 4 * 1_048_576);
+        let mut samples = Samples {
+            memory: memory(8 * 1_048_576, 4 * 1_048_576),
+            ..Samples::default()
+        };
         samples.commit();
         let before = samples.generation;
         samples.memory = memory(8 * 1_048_576, 2 * 1_048_576);

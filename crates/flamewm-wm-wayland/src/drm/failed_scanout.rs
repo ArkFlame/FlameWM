@@ -3,11 +3,11 @@
 //! A scanout frame whose atomic test commit is rejected falls back to composition. Without a cache
 //! the next frame would offer the same buffer on the same plane at the same geometry and be refused
 //! again, every frame. The key is `(surface, buffer, plane, geometry)`, where `buffer` is the
-//! protocol id of the wl_buffer the surface currently holds. A refusal therefore pins one buffer:
+//! protocol id of the `wl_buffer` the surface currently holds. A refusal therefore pins one buffer:
 //! a new buffer (client swapchain rotation or re-commit), another plane or a moved or resized
 //! surface is a new attempt. A surface whose fresh buffers keep being refused is backed off: once
 //! `MAX_FAILURES` refusals land within `FAILURE_WINDOW`, that surface is refused without a test
-//! commit until the cache is cleared. This bounds TEST_ONLY storms from a misbehaving client.
+//! commit until the cache is cleared. This bounds `TEST_ONLY` storms from a misbehaving client.
 //! The cache is cleared on modeset and hotplug (the output is rebuilt, or the device state is
 //! reset), because the kernel's answer depends on them.
 
@@ -27,7 +27,7 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) struct ScanoutKey {
     /// Protocol id of the surface offered for scanout.
     pub surface: u64,
-    /// Protocol id of the wl_buffer the surface held when it was offered.
+    /// Protocol id of the `wl_buffer` the surface held when it was offered.
     pub buffer: u64,
     /// DRM plane index the buffer was offered on (0 is the primary plane).
     pub plane: u32,
@@ -115,6 +115,7 @@ impl FailedScanoutCache {
 
     /// Number of remembered refused buffers.
     #[must_use]
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) fn len(&self) -> usize {
         self.refused.len()
     }

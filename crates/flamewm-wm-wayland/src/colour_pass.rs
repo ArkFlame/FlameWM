@@ -183,10 +183,10 @@ fn take_texture(
 ) -> Result<(TargetKey, GlesTexture), Box<dyn Error>> {
     let key = TargetKey::new(renderer, size, Fourcc::Abgr8888);
     let cached = cached_slot_value(slot.try_with(|cell| cell.borrow_mut().take()));
-    if let Some((cached_key, texture)) = cached {
-        if may_reuse(Some(&cached_key), &key) {
-            return Ok((key, texture));
-        }
+    if let Some((cached_key, texture)) = cached
+        && may_reuse(Some(&cached_key), &key)
+    {
+        return Ok((key, texture));
     }
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let texture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;

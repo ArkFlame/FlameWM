@@ -72,7 +72,7 @@ const KEYSYM_SUPER_L: u32 = 0xffeb;
 const KEYSYM_SUPER_R: u32 = 0xffec;
 /// X11 keysym code of `XK_Escape`.
 const KEYSYM_ESCAPE: u32 = 0xff1b;
-/// XK_Return and XK_KP_Enter: the Alt+Enter chord of the true fullscreen toggle.
+/// `XK_Return` and `XK_KP_Enter`: the Alt+Enter chord of the true fullscreen toggle.
 const KEYSYM_RETURN: u32 = 0xff0d;
 const KEYSYM_KP_ENTER: u32 = 0xff8d;
 

@@ -220,7 +220,7 @@ fn losing_the_owning_output_suspends_and_keeps_the_last_valid_rect() {
         model.get(1).unwrap().fullscreen_phase,
         FullscreenPhase::Pending
     );
-    assert!(model.suspended_fullscreen_on(OUT_B).is_empty());
+    assert_eq!(model.suspended_fullscreen_on(OUT_B).len(), 0);
     assert_eq!(model.fullscreen_owner_on(OUT_B, 0), Some(1));
 }
 
@@ -259,7 +259,7 @@ fn a_windowed_window_is_never_suspended_by_an_output_loss() {
         model.get(1).unwrap().fullscreen_phase,
         FullscreenPhase::Windowed
     );
-    assert!(model.suspended_fullscreen_on(OUT_A).is_empty());
+    assert_eq!(model.suspended_fullscreen_on(OUT_A).len(), 0);
 }
 
 #[test]

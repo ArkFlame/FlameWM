@@ -344,7 +344,7 @@ impl ShellLoop {
                 self.dock_stage
                     .autohide
                     .as_ref()
-                    .is_some_and(|model| model.is_hidden()),
+                    .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden),
                 now,
             ),
             self.bluetooth_agent

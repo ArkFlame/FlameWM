@@ -1,13 +1,13 @@
 //! Desktop CRTC/root-framebuffer state and the temporary-mode hold for fullscreen games
 //! (G17 per-output baseline and owner, G18 framebuffer ordering).
 //!
-//! Model. The desktop baseline is kept per output, keyed by the stable RandR connector name
+//! Model. The desktop baseline is kept per output, keyed by the stable `RandR` connector name
 //! (not the CRTC or output id, which renumber on hotplug). A temporary mode is held only while
 //! an *owner* exists: the focused, visible (current workspace or sticky, not minimized)
 //! fullscreen client, with the output it covers. Fullscreen windows behind an active window,
 //! on another workspace, or minimized never hold anything.
 //!
-//! Policy for each RandR change observed while the owner is evaluated:
+//! Policy for each `RandR` change observed while the owner is evaluated:
 //! - user mode requests (recorded by the X11 display port) win over saved topology: adopted;
 //! - outputs that vanished from the connected set (unplug) are forgotten, not restored;
 //! - outputs that newly appear (hotplug) are adopted;
@@ -19,7 +19,7 @@
 //!   [`MAX_RESTORE_ATTEMPTS`] the live state is adopted as the desktop and the outcome is
 //!   logged, so panels stop fighting a mode that cannot be restored.
 //!
-//! The pure state machine below has no X calls. The WM glue reads RandR only when a topology
+//! The pure state machine below has no X calls. The WM glue reads `RandR` only when a topology
 //! change is pending or a hold needs its owner transition evaluated; never per loop turn.
 
 use super::*;
@@ -27,13 +27,13 @@ use std::collections::BTreeSet;
 
 /// Restore attempts before the live state is adopted as the desktop.
 pub(crate) const MAX_RESTORE_ATTEMPTS: u8 = 3;
-/// Consecutive failed RandR reads before a pending topology change is dropped.
+/// Consecutive failed `RandR` reads before a pending topology change is dropped.
 const MAX_READ_RETRIES: u8 = 3;
 
 /// One active CRTC, keyed by its stable connector `name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrtcMode {
-    /// RandR output name of the CRTC's first output (`DP-1`, `eDP-1`, ...).
+    /// `RandR` output name of the CRTC's first output (`DP-1`, `eDP-1`, ...).
     pub name: String,
     pub crtc: u32,
     pub x: i16,
@@ -50,7 +50,7 @@ pub(crate) struct OwnerEvidence {
     pub output: String,
 }
 
-/// Live RandR state read on a topology change or an owner transition.
+/// Live `RandR` state read on a topology change or an owner transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveState {
     pub crtcs: Vec<CrtcMode>,
@@ -105,7 +105,7 @@ pub(crate) struct DesktopModeTracker {
     hold: Option<Hold>,
     /// Outputs the user asked to change through the display port; adopted on the next observe.
     user_outputs: BTreeSet<String>,
-    /// Self-issued RandR requests whose notifications are still expected. Diagnostic: the
+    /// Self-issued `RandR` requests whose notifications are still expected. Diagnostic: the
     /// restore path waits for each reply, so the notifications carry no new state.
     expected_echoes: u32,
     read_failures: u8,
@@ -118,7 +118,7 @@ impl DesktopModeTracker {
         !self.seeded
     }
 
-    /// Marks the baseline as recorded without a live read (RandR unavailable at startup).
+    /// Marks the baseline as recorded without a live read (`RandR` unavailable at startup).
     pub(crate) fn seed_without_baseline(&mut self) {
         self.seeded = true;
     }
@@ -142,7 +142,7 @@ impl DesktopModeTracker {
         self.user_outputs.extend(outputs);
     }
 
-    /// True when the owner transition needs a RandR read even without a pending topology change:
+    /// True when the owner transition needs a `RandR` read even without a pending topology change:
     /// a hold exists whose owner is no longer the current owner.
     pub(crate) fn needs_observation(&self, owner: Option<&OwnerEvidence>) -> bool {
         match (&self.hold, owner) {
@@ -221,44 +221,40 @@ impl DesktopModeTracker {
             self.expected_echoes = 0;
             return ModeAction::Track;
         }
-        match obs.owner {
-            Some(owner) => {
-                let hold = self.hold.get_or_insert_with(|| Hold {
-                    owner: owner.clone(),
-                    outputs: BTreeSet::new(),
-                    attempts: 0,
-                });
-                hold.owner = owner.clone();
-                hold.outputs.extend(pending);
-                ModeAction::Hold
+        let Some(owner) = obs.owner else {
+            let Some(mut hold) = self.hold.take() else {
+                // Unreachable in practice: an unowned change without a hold was adopted above.
+                self.adopt_live(obs.live, obs.size);
+                return ModeAction::Track;
+            };
+            hold.outputs.extend(pending);
+            if hold.attempts >= MAX_RESTORE_ATTEMPTS {
+                self.adopt_live(obs.live, obs.size);
+                return ModeAction::GiveUp;
             }
-            None => {
-                let Some(mut hold) = self.hold.take() else {
-                    // Unreachable in practice: an unowned change without a hold was adopted above.
-                    self.adopt_live(obs.live, obs.size);
-                    return ModeAction::Track;
-                };
-                hold.outputs.extend(pending);
-                if hold.attempts >= MAX_RESTORE_ATTEMPTS {
-                    self.adopt_live(obs.live, obs.size);
-                    return ModeAction::GiveUp;
-                }
-                hold.attempts += 1;
-                let crtcs: Vec<CrtcMode> = self
-                    .desktop
-                    .iter()
-                    .filter(|entry| hold.outputs.contains(&entry.name))
-                    .cloned()
-                    .collect();
-                let size = self.desktop_size.unwrap_or(obs.size);
-                // One CRTC set per output, plus the root size requests on either side.
-                self.expected_echoes = self
-                    .expected_echoes
-                    .saturating_add(u32::try_from(crtcs.len()).unwrap_or(u32::MAX) + 2);
-                self.hold = Some(hold);
-                ModeAction::Restore(RestorePlan { crtcs, size })
-            }
-        }
+            hold.attempts += 1;
+            let crtcs: Vec<CrtcMode> = self
+                .desktop
+                .iter()
+                .filter(|entry| hold.outputs.contains(&entry.name))
+                .cloned()
+                .collect();
+            let size = self.desktop_size.unwrap_or(obs.size);
+            // One CRTC set per output, plus the root size requests on either side.
+            self.expected_echoes = self
+                .expected_echoes
+                .saturating_add(u32::try_from(crtcs.len()).unwrap_or(u32::MAX) + 2);
+            self.hold = Some(hold);
+            return ModeAction::Restore(RestorePlan { crtcs, size });
+        };
+        let hold = self.hold.get_or_insert_with(|| Hold {
+            owner: owner.clone(),
+            outputs: BTreeSet::new(),
+            attempts: 0,
+        });
+        hold.owner = owner.clone();
+        hold.outputs.extend(pending);
+        ModeAction::Hold
     }
 
     fn adopt_live(&mut self, live: &[CrtcMode], size: (u16, u16)) {
@@ -315,7 +311,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Runs once per loop turn. Returns true while the desktop must not follow a temporary mode.
-    /// RandR is read only when a topology change is pending or the hold's owner changed.
+    /// `RandR` is read only when a topology change is pending or the hold's owner changed.
     pub(crate) fn observe_desktop_mode(&mut self) -> bool {
         if self.desktop_mode.needs_seed() {
             // Seeding is not a topology change: record whatever is live now as the desktop.
@@ -339,15 +335,12 @@ impl<C: Connection> Wm<'_, C> {
         {
             return self.desktop_mode.is_borrowed();
         }
-        let live = match self.read_live_state() {
-            Ok(live) => live,
-            Err(_) => {
-                // Hold the desktop, and retry a bounded number of turns before dropping the change.
-                if self.desktop_mode.read_failed() {
-                    self.display_topology_dirty.mark();
-                }
-                return true;
+        let Ok(live) = self.read_live_state() else {
+            // Hold the desktop, and retry a bounded number of turns before dropping the change.
+            if self.desktop_mode.read_failed() {
+                self.display_topology_dirty.mark();
             }
+            return true;
         };
         let action = self.desktop_mode.observe(Observation {
             live: &live.crtcs,

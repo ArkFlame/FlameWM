@@ -416,7 +416,12 @@ pub fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Optio
     for (index, line) in rgba.chunks_exact(row).enumerate() {
         let target = if flip_rows { rows - 1 - index } else { index };
         let dst = &mut out[target * row..(target + 1) * row];
-        for (dst_px, px) in dst.chunks_exact_mut(BPP).zip(line.chunks_exact(BPP)) {
+        for (dst_px, px) in dst
+            .as_chunks_mut::<BPP>()
+            .0
+            .iter_mut()
+            .zip(line.as_chunks::<BPP>().0.iter())
+        {
             // Little-endian `Xrgb8888` stores B, G, R, X.
             dst_px[0] = px[2];
             dst_px[1] = px[1];
@@ -685,7 +690,7 @@ mod tests {
     }
 
     /// The pre-change algorithm, kept here as the byte-exact oracle for `xrgb_rows`.
-    fn xrgb_rows_reference(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Vec<u8> {
+    fn xrgb_rows_reference(rgba: &[u8], width: u32, _height: u32, flip_rows: bool) -> Vec<u8> {
         let row = width as usize * BPP;
         let mut out = Vec::with_capacity(rgba.len());
         let mut lines: Vec<&[u8]> = rgba.chunks_exact(row).collect();
@@ -693,7 +698,7 @@ mod tests {
             lines.reverse();
         }
         for line in lines {
-            for px in line.chunks_exact(BPP) {
+            for px in line.as_chunks::<BPP>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
             }
         }

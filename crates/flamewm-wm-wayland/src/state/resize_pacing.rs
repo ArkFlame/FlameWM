@@ -4,7 +4,7 @@
 //! per cadence, always paint the last" rule, as a typed gate with an injected clock and no timer of
 //! its own. Reference precedent: `.vendor/smithay-master/smallvil/src/grabs/resize_grab.rs:135`
 //! sends a configure on every motion; `.vendor/cosmic-epoch/cosmic-comp/src/shell/layout/floating/
-//! grabs/resize.rs:177` gates a configure on `latest_size_committed()`. FlameWM already coalesces
+//! grabs/resize.rs:177` gates a configure on `latest_size_committed()`. `FlameWM` already coalesces
 //! configures once per paint, so the gate belongs on the repaint that drives that paint.
 
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ pub(super) const RESIZE_PAINT_INTERVAL: Duration =
     Duration::from_millis(1_000_u64.div_ceil(RESIZE_PAINT_CAP_PER_SEC as u64));
 
 /// Full-scene rebuild ceiling, in mHz. A scene rebuild follows the output refresh up to this cap; the
-/// cap is a CPU budget guard, not a refresh assumption (240 Hz covers every panel FlameWM targets).
+/// cap is a CPU budget guard, not a refresh assumption (240 Hz covers every panel `FlameWM` targets).
 pub(super) const SCENE_PAINT_MAX_MHZ: i32 = 240_000;
 
 /// Pixel-only game fast path ceiling, in mHz. It rebuilds one window's run, so it may follow faster
@@ -340,7 +340,11 @@ mod tests {
         assert_eq!(snap_to_vblank_grid(on_grid, Some(anchor), period), on_grid);
         // A deadline before the anchor lands on the anchor.
         assert_eq!(
-            snap_to_vblank_grid(anchor - Duration::from_millis(1), Some(anchor), period),
+            snap_to_vblank_grid(
+                anchor.checked_sub(Duration::from_millis(1)).unwrap(),
+                Some(anchor),
+                period
+            ),
             anchor
         );
     }

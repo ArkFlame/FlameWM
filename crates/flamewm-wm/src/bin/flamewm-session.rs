@@ -286,102 +286,6 @@ fn home_from_passwd(passwd: &str, uid: u32) -> Option<PathBuf> {
     })
 }
 
-#[cfg(test)]
-mod home_resolution_tests {
-    use super::{ResolvedHome, home_from_passwd, resolve_home, uid_from_status};
-    use std::path::{Path, PathBuf};
-
-    const STATUS: &str = "Name:\tsession\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\n";
-
-    fn temp_file(name: &str, body: &str) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("flamewm-session-{}-{name}", std::process::id()));
-        std::fs::write(&path, body).expect("write temp file");
-        path
-    }
-
-    #[test]
-    fn env_home_wins_and_is_not_a_fallback() {
-        let passwd = temp_file("env-wins-passwd", "");
-        let status = temp_file("env-wins-status", STATUS);
-        assert_eq!(
-            resolve_home(Some("/home/user".into()), &passwd, &status),
-            Ok(ResolvedHome {
-                path: PathBuf::from("/home/user"),
-                from_passwd: false,
-            })
-        );
-        let _ = std::fs::remove_file(passwd);
-        let _ = std::fs::remove_file(status);
-    }
-
-    #[test]
-    fn unset_or_empty_home_uses_passwd_entry_for_current_uid() {
-        let passwd = temp_file(
-            "uid-match-passwd",
-            "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n",
-        );
-        let status = temp_file("uid-match-status", STATUS);
-        let expected = Ok(ResolvedHome {
-            path: PathBuf::from("/home/user"),
-            from_passwd: true,
-        });
-        assert_eq!(resolve_home(None, &passwd, &status), expected);
-        assert_eq!(
-            resolve_home(Some(std::ffi::OsString::new()), &passwd, &status),
-            expected
-        );
-        let _ = std::fs::remove_file(passwd);
-        let _ = std::fs::remove_file(status);
-    }
-
-    #[test]
-    fn fails_when_passwd_has_no_usable_home_and_never_guesses_root() {
-        let passwd = temp_file("no-entry-passwd", "root:x:0:0:root:/root:/bin/sh\n");
-        let status = temp_file("no-entry-status", STATUS);
-        assert!(resolve_home(None, &passwd, &status).is_err());
-        let _ = std::fs::remove_file(passwd);
-        let _ = std::fs::remove_file(status);
-    }
-
-    #[test]
-    fn fails_when_status_is_unreadable() {
-        let passwd = temp_file("no-status-passwd", "user:x:1000:1000::/home/user:/bin/sh\n");
-        let missing = Path::new("/nonexistent/flamewm-status");
-        assert!(resolve_home(None, &passwd, missing).is_err());
-        let _ = std::fs::remove_file(passwd);
-    }
-
-    #[test]
-    fn passwd_parsing_matches_uid_exactly_and_skips_unusable_homes() {
-        let passwd = "a:x:10:10::/home/a:/bin/sh\n\
-                      b:x:1000:1000::relative:/bin/sh\n\
-                      c:x:1000:1000::/home/c:/bin/sh\n\
-                      d:x:100:100::/home/d:/bin/sh\n";
-        assert_eq!(home_from_passwd(passwd, 10), Some(PathBuf::from("/home/a")));
-        assert_eq!(
-            home_from_passwd(passwd, 100),
-            Some(PathBuf::from("/home/d"))
-        );
-        assert_eq!(
-            home_from_passwd(passwd, 1000),
-            Some(PathBuf::from("/home/c"))
-        );
-        assert_eq!(home_from_passwd(passwd, 1), None);
-        assert_eq!(
-            home_from_passwd("x:x:5:5::/:/bin/sh\n", 5),
-            Some(PathBuf::from("/"))
-        );
-        assert_eq!(home_from_passwd("x:x:5:5::", 5), None);
-    }
-
-    #[test]
-    fn real_uid_is_the_first_uid_field() {
-        assert_eq!(uid_from_status(STATUS), Some(1000));
-        assert_eq!(uid_from_status("Name:\tx\n"), None);
-    }
-}
-
 /// Start the window manager with bounded readiness recovery. A WM that exits before EWMH
 /// readiness, or a spawn that fails, is recorded as a typed failure; restarts use the supervisor
 /// backoff, and when the budget is exhausted the next backend (the fallback plan) is started so
@@ -583,4 +487,100 @@ fn execute() -> Result<(), String> {
         (Ok(()), Ok(())) => Ok(()),
     };
     combine_activation_restore_result(session_result, activation_restore_result)
+}
+
+#[cfg(test)]
+mod home_resolution_tests {
+    use super::{ResolvedHome, home_from_passwd, resolve_home, uid_from_status};
+    use std::path::{Path, PathBuf};
+
+    const STATUS: &str = "Name:\tsession\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\n";
+
+    fn temp_file(name: &str, body: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("flamewm-session-{}-{name}", std::process::id()));
+        std::fs::write(&path, body).expect("write temp file");
+        path
+    }
+
+    #[test]
+    fn env_home_wins_and_is_not_a_fallback() {
+        let passwd = temp_file("env-wins-passwd", "");
+        let status = temp_file("env-wins-status", STATUS);
+        assert_eq!(
+            resolve_home(Some("/home/user".into()), &passwd, &status),
+            Ok(ResolvedHome {
+                path: PathBuf::from("/home/user"),
+                from_passwd: false,
+            })
+        );
+        let _ = std::fs::remove_file(passwd);
+        let _ = std::fs::remove_file(status);
+    }
+
+    #[test]
+    fn unset_or_empty_home_uses_passwd_entry_for_current_uid() {
+        let passwd = temp_file(
+            "uid-match-passwd",
+            "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n",
+        );
+        let status = temp_file("uid-match-status", STATUS);
+        let expected = Ok(ResolvedHome {
+            path: PathBuf::from("/home/user"),
+            from_passwd: true,
+        });
+        assert_eq!(resolve_home(None, &passwd, &status), expected);
+        assert_eq!(
+            resolve_home(Some(std::ffi::OsString::new()), &passwd, &status),
+            expected
+        );
+        let _ = std::fs::remove_file(passwd);
+        let _ = std::fs::remove_file(status);
+    }
+
+    #[test]
+    fn fails_when_passwd_has_no_usable_home_and_never_guesses_root() {
+        let passwd = temp_file("no-entry-passwd", "root:x:0:0:root:/root:/bin/sh\n");
+        let status = temp_file("no-entry-status", STATUS);
+        assert!(resolve_home(None, &passwd, &status).is_err());
+        let _ = std::fs::remove_file(passwd);
+        let _ = std::fs::remove_file(status);
+    }
+
+    #[test]
+    fn fails_when_status_is_unreadable() {
+        let passwd = temp_file("no-status-passwd", "user:x:1000:1000::/home/user:/bin/sh\n");
+        let missing = Path::new("/nonexistent/flamewm-status");
+        assert!(resolve_home(None, &passwd, missing).is_err());
+        let _ = std::fs::remove_file(passwd);
+    }
+
+    #[test]
+    fn passwd_parsing_matches_uid_exactly_and_skips_unusable_homes() {
+        let passwd = "a:x:10:10::/home/a:/bin/sh\n\
+                      b:x:1000:1000::relative:/bin/sh\n\
+                      c:x:1000:1000::/home/c:/bin/sh\n\
+                      d:x:100:100::/home/d:/bin/sh\n";
+        assert_eq!(home_from_passwd(passwd, 10), Some(PathBuf::from("/home/a")));
+        assert_eq!(
+            home_from_passwd(passwd, 100),
+            Some(PathBuf::from("/home/d"))
+        );
+        assert_eq!(
+            home_from_passwd(passwd, 1000),
+            Some(PathBuf::from("/home/c"))
+        );
+        assert_eq!(home_from_passwd(passwd, 1), None);
+        assert_eq!(
+            home_from_passwd("x:x:5:5::/:/bin/sh\n", 5),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(home_from_passwd("x:x:5:5::", 5), None);
+    }
+
+    #[test]
+    fn real_uid_is_the_first_uid_field() {
+        assert_eq!(uid_from_status(STATUS), Some(1000));
+        assert_eq!(uid_from_status("Name:\tx\n"), None);
+    }
 }

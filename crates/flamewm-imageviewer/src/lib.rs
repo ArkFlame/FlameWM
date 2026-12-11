@@ -599,11 +599,11 @@ pub fn run() -> Result<(), String> {
         },
         move |doc| {
             let mut app = wake_window.borrow_mut();
-            if let Ok(snapshot) = settings_rx.try_recv() {
-                if startup_settings_apply(app.live_settings_seen) {
-                    doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
-                    app.set_theme(snapshot, doc)?;
-                }
+            if let Ok(snapshot) = settings_rx.try_recv()
+                && startup_settings_apply(app.live_settings_seen)
+            {
+                doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                app.set_theme(snapshot, doc)?;
             }
             if let Some(theme) = incoming.borrow_mut().take() {
                 app.live_settings_seen = true;

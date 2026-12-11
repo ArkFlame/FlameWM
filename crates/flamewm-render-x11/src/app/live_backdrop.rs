@@ -33,7 +33,6 @@ pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 static GAME_MODE_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Sets the live-backdrop pause. Called by the shell on game-mode edges.
-
 pub fn set_live_backdrop_paused(paused: bool) {
     GAME_MODE_PAUSED.store(paused, Ordering::Release);
 }
@@ -330,12 +329,13 @@ pub(crate) enum LiveFrame {
 /// stale frame.
 fn hash_pixels(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut chunks = bytes.chunks_exact(8);
-    let tail = chunks.remainder();
-    let hash = chunks.fold(0xcbf2_9ce4_8422_2325_u64, |hash, chunk| {
-        let word = u64::from_le_bytes(chunk.try_into().expect("chunks_exact yields 8 bytes"));
-        (hash ^ word).wrapping_mul(PRIME)
-    });
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let hash = chunks
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, chunk| {
+            let word = u64::from_le_bytes(*chunk);
+            (hash ^ word).wrapping_mul(PRIME)
+        });
     tail.iter().fold(hash, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
     })

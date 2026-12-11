@@ -235,7 +235,7 @@ enum NotificationStartup {
 /// The one startup decision: `None` keeps the host; `Some(cause)` is the single notice to record
 /// before degrading to `None`. A taken name is not a degradation: the provider keeps its
 /// `NameOwnerChanged` watch and retries takeover when the current owner leaves, which is how a
-/// stale daemon is displaced when FlameWM is the session desktop. Only a missing bus or a failed
+/// stale daemon is displaced when `FlameWM` is the session desktop. Only a missing bus or a failed
 /// request degrades, so either never aborts the shell, WM, panel or dock.
 fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
     match startup {

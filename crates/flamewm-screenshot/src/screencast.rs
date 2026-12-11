@@ -40,6 +40,7 @@ pub const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
 pub const OWNER_WATCH_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''";
 /// Match rule for the screensaver's lock state. The caller adds it at startup next to
 /// `OWNER_WATCH_RULE`; without it no lock transition reaches the backend.
+#[allow(dead_code)] // clippy: no caller in this crate; the startup wiring that adds it is pending
 pub const SCREENSAVER_RULE: &str =
     "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'";
 /// Screensaver interfaces whose `ActiveChanged(b)` drives the capture lock.
@@ -334,14 +335,14 @@ impl Backend {
         self.sweep(Instant::now());
         let owner = message.sender().map(|name| name.to_string());
         if interface == REQUEST_INTERFACE && member == "Close" {
-            let request = message.path().map(|path| (&*path).to_owned())?;
+            let request = message.path().map(|path| (*path).to_owned())?;
             return Some(match owner.as_deref() {
                 Some(owner) => self.request_close(&request, owner),
                 None => unknown_request(),
             });
         }
         if interface == SESSION_INTERFACE && member == "Close" {
-            let session = message.path().map(|path| (&*path).to_owned())?;
+            let session = message.path().map(|path| (*path).to_owned())?;
             if !session.starts_with(session::SESSION_PATH_PREFIX) {
                 return None;
             }
@@ -401,7 +402,7 @@ impl Backend {
         else {
             return refuse("CreateSession", "unexpected arguments");
         };
-        let request = (&**request).to_owned();
+        let request = (**request).to_owned();
         match self.table.create(owner, app_id) {
             Ok(session) => {
                 self.requests
@@ -424,8 +425,8 @@ impl Backend {
         else {
             return refuse("SelectSources", "unexpected arguments");
         };
-        let request = (&**request).to_owned();
-        let session = (&**session).to_owned();
+        let request = (**request).to_owned();
+        let session = (**session).to_owned();
         if !request_slot_free(self.requests_for(&session)) {
             return refuse("SelectSources", "too many requests for this session");
         }
@@ -453,7 +454,7 @@ impl Backend {
         else {
             return refuse("Start", "unexpected arguments");
         };
-        let session = (&**session).to_owned();
+        let session = (**session).to_owned();
         match self.start_session(owner, &session) {
             Ok(node) => {
                 // `Answer` has no variant that carries a node id yet (portal.rs matches it
@@ -494,12 +495,11 @@ impl Backend {
                 }
                 None => table.start(session, owner, &FailClosed)?,
             };
-            match streams.open(session, opts) {
-                Ok(node) => Ok(node),
-                Err(_) => {
-                    table.close(session, owner);
-                    Err(Refusal::StreamUnavailable)
-                }
+            if let Ok(node) = streams.open(session, opts) {
+                Ok(node)
+            } else {
+                table.close(session, owner);
+                Err(Refusal::StreamUnavailable)
             }
         };
         if opened.is_ok() {
@@ -528,22 +528,21 @@ impl Backend {
     /// other message is ignored here.
     pub fn observe_signal(&mut self, message: &Message) {
         let sender = message.sender().map(|name| name.to_string());
-        if message.msg_type() == MessageType::Signal {
-            if let (Some(interface), Some(member)) = (message.interface(), message.member()) {
-                let interface: &str = &interface;
-                let member: &str = &member;
-                if let Some(active) =
-                    screensaver_active_change(interface, member, &message.get_items())
-                {
-                    if let Some(sender) = sender.as_deref() {
-                        let ended = self.screensaver_changed(sender, active);
-                        eprintln!(
-                            "flamewm-screenshot portal: screen {}; ended {ended} session(s)",
-                            if active { "locked" } else { "unlocked" }
-                        );
-                    }
-                    return;
+        if message.msg_type() == MessageType::Signal
+            && let (Some(interface), Some(member)) = (message.interface(), message.member())
+        {
+            let interface: &str = &interface;
+            let member: &str = &member;
+            if let Some(active) = screensaver_active_change(interface, member, &message.get_items())
+            {
+                if let Some(sender) = sender.as_deref() {
+                    let ended = self.screensaver_changed(sender, active);
+                    eprintln!(
+                        "flamewm-screenshot portal: screen {}; ended {ended} session(s)",
+                        if active { "locked" } else { "unlocked" }
+                    );
                 }
+                return;
             }
         }
         let is_owner_signal = message.msg_type() == MessageType::Signal
@@ -967,7 +966,7 @@ mod owner_tests {
             backend.start_session(OWNER, &session),
             Err(Refusal::ConsentDeclined)
         );
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
         assert!(matches!(
             backend.table.phase(&session, OWNER),
             Some(session::Phase::Selected(_))
@@ -991,7 +990,7 @@ mod owner_tests {
             backend.start_session(OWNER, &session),
             Err(Refusal::NoConsentSource)
         );
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
     }
 
     #[test]
@@ -1003,7 +1002,7 @@ mod owner_tests {
             Err(Refusal::StreamUnavailable)
         );
         assert_eq!(backend.table.phase(&session, OWNER), None);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
     }
 
     #[test]
@@ -1015,8 +1014,11 @@ mod owner_tests {
             backend.start(OWNER, &start_call_items(&session)),
             Answer::Refused
         );
-        assert!(backend.streams.is_empty());
-        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+        assert_eq!(backend.streams.len(), 0);
+        assert_eq!(
+            destroyed.0.borrow().as_slice(),
+            std::slice::from_ref(&session)
+        );
         assert_eq!(backend.table.phase(&session, OWNER), None);
     }
 
@@ -1027,9 +1029,12 @@ mod owner_tests {
         let session = started(&mut backend, OWNER, "org.example.Lock");
         assert!(backend.streams.contains(&session));
         assert_eq!(backend.screensaver_changed(":1.61", true), 1);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
         assert_eq!(backend.table.phase(&session, OWNER), None);
-        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+        assert_eq!(
+            destroyed.0.borrow().as_slice(),
+            std::slice::from_ref(&session)
+        );
     }
 
     #[test]
@@ -1050,7 +1055,7 @@ mod owner_tests {
         let mut backend = wired(Box::new(Grant), &destroyed);
         let session = started(&mut backend, OWNER, "org.example.Trusted");
         assert_eq!(backend.set_locked(true), 1);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
         assert_eq!(backend.set_locked(false), 0);
         let again = selected(&mut backend, OWNER, "org.example.Trusted2");
         assert!(backend.start_session(OWNER, &again).is_ok());
@@ -1075,7 +1080,7 @@ mod owner_tests {
         );
         backend.start_session(OWNER, &session).unwrap();
         assert_eq!(backend.request_close(CREATE_REQUEST, OWNER), Answer::Closed);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
         assert_eq!(backend.table.phase(&session, OWNER), None);
         // The request is gone: a second cancel names nothing.
         assert!(matches!(
@@ -1102,7 +1107,7 @@ mod owner_tests {
             Answer::Error { .. }
         ));
         assert!(backend.streams.contains(&session));
-        assert!(destroyed.0.borrow().is_empty());
+        assert_eq!(destroyed.0.borrow().len(), 0);
     }
 
     #[test]
@@ -1160,8 +1165,11 @@ mod owner_tests {
         let session = started(&mut backend, OWNER, "org.example.Idle");
         let later = Instant::now() + session::IDLE_TIMEOUT * 2;
         assert_eq!(backend.sweep(later), 1);
-        assert!(backend.streams.is_empty());
-        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+        assert_eq!(backend.streams.len(), 0);
+        assert_eq!(
+            destroyed.0.borrow().as_slice(),
+            std::slice::from_ref(&session)
+        );
     }
 
     #[test]
@@ -1175,7 +1183,10 @@ mod owner_tests {
         assert!(deadline > Instant::now());
         assert!(deadline <= Instant::now() + session::IDLE_TIMEOUT);
         // Before the deadline the sweep keeps the session and re-arms the poll.
-        assert_eq!(backend.sweep(deadline - Duration::from_secs(1)), 0);
+        assert_eq!(
+            backend.sweep(deadline.checked_sub(Duration::from_secs(1)).unwrap()),
+            0
+        );
         assert!(backend.next_expiry().is_some());
         // At the deadline it ends the session and disarms the poll.
         assert_eq!(backend.sweep(deadline), 1);
@@ -1192,7 +1203,7 @@ mod owner_tests {
             .next_expiry()
             .expect("a started session arms a deadline");
         assert_eq!(backend.sweep(deadline), 1);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
         assert_eq!(destroyed.0.borrow().as_slice(), [session]);
         assert_eq!(backend.next_expiry(), None);
     }
@@ -1210,7 +1221,7 @@ mod owner_tests {
         let mut backend = wired(Box::new(Grant), &destroyed);
         started(&mut backend, OWNER, "org.example.Gone");
         assert_eq!(backend.owner_vanished(OWNER), 1);
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.streams.len(), 0);
     }
 
     fn ring_len(backend: &mut Backend, session: &str) -> usize {
@@ -1391,9 +1402,9 @@ mod tests {
             backend.dispatch("OpenPipeWireRemote", "caller", &[]),
             Answer::Refused
         );
-        assert!(backend.table.is_empty());
-        assert!(backend.requests.is_empty());
-        assert!(backend.streams.is_empty());
+        assert_eq!(backend.table.len(), 0);
+        assert_eq!(backend.requests.len(), 0);
+        assert_eq!(backend.streams.len(), 0);
     }
 
     #[test]
@@ -1752,6 +1763,6 @@ mod owner_lifecycle_tests {
             Err(Refusal::StreamUnavailable)
         );
         assert_eq!(lifecycle.state(), OwnerState::Closed);
-        assert!(owner.opened.is_empty());
+        assert_eq!(owner.opened.len(), 0);
     }
 }

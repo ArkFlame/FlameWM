@@ -133,8 +133,7 @@ pub(crate) fn primary_output_index(outputs: &OutputLayout, rect: Rect) -> usize 
         .map(|(index, (output, _))| (index, overlap_area(*output, rect)))
         .filter(|(_, area)| *area > 0)
         .max_by(|(ia, a), (ib, b)| a.cmp(b).then(ib.cmp(ia)))
-        .map(|(index, _)| index)
-        .unwrap_or(PRIMARY_OUTPUT)
+        .map_or(PRIMARY_OUTPUT, |(index, _)| index)
 }
 
 fn overlap_area(a: Rect, b: Rect) -> i64 {
@@ -295,12 +294,11 @@ pub(crate) fn backdrop_hidden_by_cover(state: &State) -> bool {
     let covering = covering_fullscreen(state, output);
     let mut above = false;
     let mut top = None;
-    walk_front_to_back_on(state, output, |item| match item {
-        SceneItem::Managed(id) => {
+    walk_front_to_back_on(state, output, |item| {
+        if let SceneItem::Managed(id) = item {
             top = Some(id);
             Some(())
-        }
-        _ => {
+        } else {
             above = true;
             None
         }
@@ -487,12 +485,11 @@ fn first_managed_owner(
 ) -> Option<(WindowId, bool)> {
     let mut found = None;
     let mut above = false;
-    feed(&mut |item| match item {
-        SceneItem::Managed(id) => {
+    feed(&mut |item| {
+        if let SceneItem::Managed(id) = item {
             found = Some((id, above));
             true
-        }
-        _ => {
+        } else {
             above = true;
             false
         }
@@ -502,7 +499,7 @@ fn first_managed_owner(
 
 /// Topmost managed fullscreen owner on `output` that may scan out directly. Borderless covers
 /// are returned to the DRM cover path (drm/mod.rs `covers_output`) but are inert for scanout
-/// while FLAMEWM_SCANOUT_BORDERLESS_COVER is off, because `scanout_candidate` rejects them.
+/// while `FLAMEWM_SCANOUT_BORDERLESS_COVER` is off, because `scanout_candidate` rejects them.
 #[cfg(feature = "drm")]
 pub(crate) fn fullscreen_top_on<'a>(
     state: &'a State,
@@ -725,6 +722,20 @@ mod tests {
 
     #[test]
     fn direct_visitor_and_front_to_back_collect_keep_the_same_filtered_order() {
+        fn label(item: &SceneItem) -> String {
+            match item {
+                SceneItem::Unmanaged(index) => format!("unmanaged-{index}"),
+                SceneItem::Managed(id) => format!("managed-{id}"),
+                _ => String::from("other"),
+            }
+        }
+        fn feed_scene(scene: &[SceneItem], emit: &mut dyn FnMut(SceneItem) -> bool) {
+            for item in scene.iter().cloned() {
+                if emit(item) {
+                    break;
+                }
+            }
+        }
         // `offload_elements` now feeds `walk_front_to_back_on` into one append closure instead of
         // collecting `front_to_back_on`'s Vec first. Both drivers share `front_to_back_feed_with`;
         // drive that core with a representative scene to prove order and filter match. Layer and
@@ -736,25 +747,11 @@ mod tests {
             SceneItem::Managed(7),
             SceneItem::Unmanaged(4),
         ];
-        fn label(item: &SceneItem) -> String {
-            match item {
-                SceneItem::Unmanaged(index) => format!("unmanaged-{index}"),
-                SceneItem::Managed(id) => format!("managed-{id}"),
-                _ => String::from("other"),
-            }
-        }
         let keep = |item: &SceneItem| match item {
             SceneItem::Managed(_) => true,
             SceneItem::Unmanaged(index) => *index < 2,
             _ => false,
         };
-        fn feed_scene(scene: &[SceneItem], emit: &mut dyn FnMut(SceneItem) -> bool) {
-            for item in scene.iter().cloned() {
-                if emit(item) {
-                    break;
-                }
-            }
-        }
 
         // Vec path, as `front_to_back_on` does: collect first, filter afterwards.
         let mut collected = Vec::new();

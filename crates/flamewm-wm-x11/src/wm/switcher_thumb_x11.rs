@@ -71,7 +71,7 @@ pub(crate) struct X11ThumbSource<'a, C: Connection> {
     pub(crate) conn: &'a C,
     /// Per-connection RENDER facts, borrowed from the owner that outlives each capture turn.
     pub(crate) render: &'a RenderCache,
-    /// Pre-interned by `Atoms`; no InternAtom round trip per lock observation.
+    /// Pre-interned by `Atoms`; no `InternAtom` round trip per lock observation.
     pub(crate) lock_atom: Atom,
     /// DISPLAY-selected screen's root, where the supervisor publishes the lock property.
     pub(crate) root: u32,

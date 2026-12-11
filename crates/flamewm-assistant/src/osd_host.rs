@@ -310,11 +310,9 @@ fn tick(
     // The frame timer is registered only while breathing; a motion change may start or stop it.
     let animating = host.osd.wants_timer();
     frames.borrow_mut().set_visible(animating);
-    if animating {
-        if let Err(error) = arm_timer(handle, frames) {
-            frames.borrow_mut().hide();
-            return Err(error);
-        }
+    if animating && let Err(error) = arm_timer(handle, frames) {
+        frames.borrow_mut().hide();
+        return Err(error);
     }
     let pending = frames.borrow_mut().take_pending();
     let mut advanced = false;

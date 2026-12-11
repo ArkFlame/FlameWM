@@ -14,18 +14,14 @@ pub(crate) use frame_pacing::{
     FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
     SceneBuild, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
     callback_before_wait_due, callback_before_wait_enabled, next_generation, pick_gpu,
-    plan_frame_not_before, present_not_before, retry_owed, retry_owed_not_before, scan_failed,
-    scene_build, sync_wait_budget, sync_wait_decision, sync_wait_decision_with_budget,
-    timer_generation_matches,
+    plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
+    sync_wait_budget, sync_wait_decision, sync_wait_decision_with_budget, timer_generation_matches,
 };
 pub(crate) use frame_pacing::{NestedFrame, nested_frame};
 mod outputs;
 mod process;
 mod redraw;
-pub(crate) use redraw::{
-    Invalidation, InvalidationBounds, InvalidationKind, InvalidationReason, InvalidationTarget,
-    RepaintScope, invalidation_is_noop, invalidation_scope,
-};
+pub(crate) use redraw::{Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget};
 mod resize_pacing;
 #[cfg(test)]
 mod tests;
@@ -205,10 +201,12 @@ impl<K: std::hash::Hash + Eq> SurfaceWindowCache<K> {
         self.entries.remove(key);
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     fn clear(&mut self) {
         self.entries.clear();
     }
 
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -219,7 +217,7 @@ impl<K: std::hash::Hash + Eq> SurfaceWindowCache<K> {
     }
 }
 
-/// The configure values FlameWM derives from one model geometry update.
+/// The configure values `FlameWM` derives from one model geometry update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GeometryKey {
     size: (i32, i32),
@@ -868,18 +866,21 @@ pub struct State {
     /// ext-idle-notify-v1 state. Inhibition comes from `publish_idle_inhibition`.
     pub idle_notify: smithay::wayland::idle_notify::IdleNotifierState<State>,
     /// Keeps the `wp_tearing_control_manager_v1` global alive.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub tearing_global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
     /// Session tearing policy from config. Default `Disabled`; the DRM flip path reads it later.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub tearing_policy: flamewm_wm_wayland::protocols::tearing::TearingPolicy,
     /// Set once the DRM device accepts an async test commit. Not wired to the DRM path yet.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub async_flip_supported: bool,
     /// Multi-finger swipe recogniser. Gesture events are not routed to it yet (keyboard.rs owner).
     pub(crate) swipe: crate::input::swipe::SwipeTracker,
     pub xwayland_shell: XWaylandShellState,
     /// X11 window manager, present once `XWayland` reports ready.
     pub xwm: Option<X11Wm>,
-    /// The previous X11 window manager after its XWayland connection closed. smithay's commit hook
-    /// can still ask for it while the dying client drains; it is dropped on the next XWayland start.
+    /// The previous X11 window manager after its `XWayland` connection closed. smithay's commit hook
+    /// can still ask for it while the dying client drains; it is dropped on the next `XWayland` start.
     pub retired_xwm: Option<X11Wm>,
     /// Managed X11 windows, keyed by the model identifier.
     pub x11: Vec<(WindowId, X11Surface)>,
@@ -1420,7 +1421,7 @@ impl State {
 
     /// Full geometry of the output the window's rect sits on, the primary output when none does.
     ///
-    /// Fullscreen uses this rect, not the work area: KWin's `FullScreenArea` is `output->geometryF()`
+    /// Fullscreen uses this rect, not the work area: `KWin`'s `FullScreenArea` is `output->geometryF()`
     /// and ignores panels and struts, so a game gets the whole screen and a panel cannot sit over it.
     pub fn output_rect_of(&self, id: crate::model::WindowId) -> Rect {
         let Some(rect) = self.model.get(id).map(|w| w.rect) else {
@@ -1909,7 +1910,7 @@ impl smithay::wayland::drm_syncobj::DrmSyncobjHandler for State {
 
 type DecorationMode = smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
 
-/// The `xdg-decoration` mode FlameWM grants. Server-side is the preference every toplevel gets; the
+/// The `xdg-decoration` mode `FlameWM` grants. Server-side is the preference every toplevel gets; the
 /// client-side mode is granted only when the client asked for it (see `XdgDecorationHandler`).
 #[must_use]
 pub(crate) const fn decoration_mode_for(client_side: bool) -> DecorationMode {
@@ -2290,7 +2291,13 @@ mod geometry_transaction_tests {
         txn.begin(9, key, 43, start);
 
         assert!(!txn.expired(start));
-        assert!(!txn.expired(start + GEOMETRY_ACK_TIMEOUT - Duration::from_millis(1)));
+        assert!(
+            !txn.expired(
+                (start + GEOMETRY_ACK_TIMEOUT)
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            )
+        );
         assert!(txn.expired(start + GEOMETRY_ACK_TIMEOUT));
 
         txn.finish();
@@ -2312,7 +2319,11 @@ mod geometry_transaction_tests {
         assert!(!txn.expired(wake));
         assert_eq!(
             txn.remaining(wake),
-            Some(GEOMETRY_ACK_TIMEOUT - Duration::from_millis(100))
+            Some(
+                GEOMETRY_ACK_TIMEOUT
+                    .checked_sub(Duration::from_millis(100))
+                    .unwrap()
+            )
         );
         assert_eq!(txn.remaining(start + GEOMETRY_ACK_TIMEOUT), None);
     }

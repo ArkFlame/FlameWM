@@ -428,10 +428,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn poll_drag_writes(&mut self) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut errors = Vec::new();
-        loop {
-            let Some(writer) = self.drag_writer.as_ref() else {
-                break;
-            };
+        while let Some(writer) = self.drag_writer.as_ref() {
             match writer.try_recv() {
                 Ok(reply) => self.absorb_drag_reply(reply, &mut changed, &mut errors),
                 Err(TryRecvError::Empty) => break,
@@ -548,19 +545,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.settings_refresh = Some(receiver);
             return Ok(());
         }
-        match crate::control::spawn_settings_refresh() {
-            Ok(receiver) => {
-                self.settings_refresh = Some(receiver);
-                Ok(())
+        if let Ok(receiver) = crate::control::spawn_settings_refresh() {
+            self.settings_refresh = Some(receiver);
+            Ok(())
+        } else {
+            // No thread could start: read on this thread, as before the worker existed.
+            self.client.refresh_settings().map_err(control_error)?;
+            if self.is_obscured() {
+                return Ok(());
             }
-            Err(_) => {
-                // No thread could start: read on this thread, as before the worker existed.
-                self.client.refresh_settings().map_err(control_error)?;
-                if self.is_obscured() {
-                    return Ok(());
-                }
-                self.settle(document)
-            }
+            self.settle(document)
         }
     }
 
@@ -1695,9 +1689,9 @@ mod drag_write_tests {
         remove_acknowledged(&mut pending, "a", &1);
         assert_eq!(pending, vec![("b".to_owned(), 2)]);
         remove_acknowledged(&mut pending, "b", &2);
-        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
         // A stale acknowledgement for a value no longer queued changes nothing.
         remove_acknowledged(&mut pending, "a", &1);
-        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 0);
     }
 }

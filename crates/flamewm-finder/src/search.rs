@@ -226,6 +226,7 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
 
 /// Ranks the index for `query`. An empty query returns the recent-files view.
 #[must_use]
+#[allow(dead_code)] // clippy: no caller in this crate yet; rank_pool is the live path
 pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
     rank_pool(index, query, now, None).hits
 }

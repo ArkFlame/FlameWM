@@ -268,7 +268,7 @@ pub(crate) fn append_headless_entry_record(path: &std::path::Path) {
     );
 }
 
-/// Appends the typed record for a failed XWayland spawn. X11 is optional: the Wayland socket,
+/// Appends the typed record for a failed `XWayland` spawn. X11 is optional: the Wayland socket,
 /// compositor and input keep working, so only X11 clients and autostart are degraded and the record
 /// says a fallback was taken. Taking the path as an argument keeps the write testable.
 pub(crate) fn append_xwayland_unavailable_record(
@@ -510,6 +510,7 @@ pub(crate) fn xwayland_unavailable_detail(error: &dyn std::fmt::Display) -> Stri
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadyBackend {
     /// Tty backend; the readiness line is the DRM `presented` one.
+    #[allow(dead_code)] // Reserved startup stage; not emitted by this build yet.
     Drm,
     /// Window on a host session.
     Winit,

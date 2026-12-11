@@ -588,7 +588,7 @@ pub(crate) fn drawn_surface_size(surface: &WlSurface) -> Option<(i32, i32)> {
 
 /// The per-axis stretch a fullscreen X11 client needs in this frame, measured from what smithay will
 /// draw (`drawn_surface_size`), not from the X11 geometry. A viewport already maps the client to the
-/// output size (XWayland's emulated resolution), so stretching against the X11 size as well applied
+/// output size (`XWayland`'s emulated resolution), so stretching against the X11 size as well applied
 /// the scale twice. `None` for every window that is not fullscreen or already fills its rect.
 fn client_stretch(
     state: &State,
@@ -1244,7 +1244,7 @@ const MAX_SCENE_BUFFER_CAPACITY: usize = 256;
 
 thread_local! {
     /// Pooled element buffer for dock backdrop builds. It is taken out while in use, so a nested
-    /// build finds it empty and allocates its own: no RefCell borrow is held across a build.
+    /// build finds it empty and allocates its own: no `RefCell` borrow is held across a build.
     static SCENE_BUFFER: RefCell<Vec<Elem>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1335,7 +1335,7 @@ const MAX_POPUP_TILE_CAPACITY: usize = 64;
 
 thread_local! {
     /// Translucent popup tiles held back until the desktop layer, reused by every element build.
-    /// Element builds never nest, so this RefMut is unique for the frame.
+    /// Element builds never nest, so this `RefMut` is unique for the frame.
     static POPUP_TILE_SCRATCH: RefCell<Vec<Elem>> = RefCell::new(Vec::new());
 }
 
@@ -1881,6 +1881,7 @@ fn scene_elements_with(
 /// Elements of one layer surface in the frame's output. `desktop_elements` in `backdrop.rs` still
 /// uses this for its capture path; the painted frame feeds `SceneItem::Layer.origin` straight into
 /// `surface_elements`, since the scene walk already holds the layer-map guard.
+#[allow(dead_code)] // kept for the next stage; no live caller yet
 fn layer_elements(
     state: &State,
     renderer: &mut GlowRenderer,

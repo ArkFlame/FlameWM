@@ -107,13 +107,12 @@ impl ShellLoop {
                     None => return false,
                 };
                 if dragging {
-                    let count = match self.task_drag_slot_count {
-                        Some(count) => count,
-                        None => {
-                            let count = self.shell.task_slot_count();
-                            self.task_drag_slot_count = Some(count);
-                            count
-                        }
+                    let count = if let Some(count) = self.task_drag_slot_count {
+                        count
+                    } else {
+                        let count = self.shell.task_slot_count();
+                        self.task_drag_slot_count = Some(count);
+                        count
                     };
                     let target = self
                         .task_drag
@@ -325,7 +324,7 @@ impl ShellLoop {
         match result {
             Ok(()) => self.task_insert_marker = Some(marker),
             Err(error) => {
-                eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}")
+                eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}");
             }
         }
     }

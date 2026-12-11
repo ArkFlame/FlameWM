@@ -298,7 +298,7 @@ mod tests {
         let windows = vec![window("Secret mail", "thunderbird")];
         let redacted = windows_for_bus(&windows, true);
         assert_eq!(redacted.len(), 1);
-        assert!(redacted[0].title.is_empty());
+        assert_eq!(redacted[0].title.len(), 0);
         assert_eq!(redacted[0].app_id, DesktopAppId::default());
         assert_eq!(redacted[0].reference, windows[0].reference);
         assert_eq!(redacted[0].state, windows[0].state);

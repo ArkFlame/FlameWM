@@ -510,7 +510,7 @@ pub(super) fn active_wait_step(active: bool, elapsed: Duration) -> ActiveStep {
     } else if elapsed >= ACTIVE_WAIT {
         ActiveStep::GiveUp
     } else {
-        ActiveStep::Poll(ACTIVE_POLL.min(ACTIVE_WAIT - elapsed))
+        ActiveStep::Poll(ACTIVE_POLL.min(ACTIVE_WAIT.checked_sub(elapsed).unwrap()))
     }
 }
 
@@ -1137,7 +1137,9 @@ mod sleep_hold_tests {
         assert!(spawn_suppressed(Some(t0), t0 + Duration::from_secs(1)));
         assert!(spawn_suppressed(
             Some(t0),
-            t0 + LOCK_SPAWN_SUPPRESS - Duration::from_millis(1)
+            (t0 + LOCK_SPAWN_SUPPRESS)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap()
         ));
         assert!(!spawn_suppressed(Some(t0), t0 + LOCK_SPAWN_SUPPRESS));
     }
@@ -1153,7 +1155,9 @@ mod sleep_hold_tests {
         assert!(!hold_inhibitor(t0, t0 + SLEEP_LOCK_HOLD, false));
         assert!(hold_inhibitor(
             t0,
-            t0 + SLEEP_LOCK_HOLD - Duration::from_millis(1),
+            (t0 + SLEEP_LOCK_HOLD)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
             false
         ));
     }
@@ -1332,7 +1336,7 @@ mod active_wait_tests {
             active_wait_step(false, Duration::ZERO),
             ActiveStep::Poll(ACTIVE_POLL)
         );
-        let near_end = ACTIVE_WAIT - Duration::from_millis(10);
+        let near_end = ACTIVE_WAIT.checked_sub(Duration::from_millis(10)).unwrap();
         assert_eq!(
             active_wait_step(false, near_end),
             ActiveStep::Poll(Duration::from_millis(10)),

@@ -25,7 +25,7 @@ pub(crate) fn source_facts_from(paths:&[PathBuf], listed:&[crate::Entry], mut st
 /// How many `sources` carry a name that `taken` reports as already present in the destination.
 /// A source without a file name never clashes.
 pub(crate) fn count_clashes(sources:&[PathBuf],mut taken:impl FnMut(&std::ffi::OsStr)->bool)->usize {
-    sources.iter().filter(|s|s.file_name().is_some_and(|n|taken(n))).count()
+    sources.iter().filter(|s|s.file_name().is_some_and(&mut taken)).count()
 }
 
 #[cfg(test)]

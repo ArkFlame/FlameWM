@@ -38,7 +38,7 @@ use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
 #[cfg(feature = "multi-gpu")]
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
-/// The GBM + GLES API Smithay's multi-GPU layer uses, with FlameWM's renderer type.
+/// The GBM + GLES API Smithay's multi-GPU layer uses, with `FlameWM`'s renderer type.
 ///
 /// `GlowRenderer` satisfies `From<GlesRenderer>` and `Renderer<Error = GlesError>`
 /// (`third_party/smithay/src/backend/renderer/glow.rs:159` and `:203`), so the pinned
@@ -55,10 +55,13 @@ pub(crate) type OutputRenderer<'pool> = MultiRenderer<'pool, 'pool, GpuBackend, 
 #[derive(Debug)]
 pub(crate) enum PoolError {
     /// `GpuManager::new`, `renderer` or `early_import` failed.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     Manager(MultiError<GpuBackend, GpuBackend>),
     /// Device enumeration failed.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     Gpu(multigpu_gbm::Error),
     /// Adding a GBM device to a render node failed.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     Egl(smithay::backend::egl::Error),
 }
 
@@ -96,6 +99,7 @@ impl GpuPool {
     /// Removes a card after a disconnect or a device reset. `GbmGlesBackend` marks the list dirty,
     /// so the next `renderer`/`devices` call re-enumerates; late frames see `NoDevice`, never a
     /// renderer bound to a stale fd.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) fn remove_node(&mut self, node: &DrmNode) {
         self.gpus.as_mut().remove_node(node);
     }
@@ -111,6 +115,7 @@ impl GpuPool {
     /// Picks a render node from an existing EGL display, falling back to the scanout card when the
     /// EGL device is software or has no render node. This is the same test as Anvil's
     /// `try_initialize_gpu` (udev.rs:806-828), without the unsafe EGL construction.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) fn render_node_for(&self, display: &EGLDisplay, fallback: DrmNode) -> DrmNode {
         EGLDevice::device_for_display(display)
             .ok()
@@ -160,6 +165,7 @@ impl GpuPool {
     /// Starts client-buffer imports early on the node that will read them, matching Anvil's
     /// `gpus.early_import(primary_gpu, surface)` (udev.rs:207). It is an optimisation only: a
     /// failed call leaves the normal commit-time `MultiRenderer::import_dmabuf` path intact.
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) fn early_import(
         &mut self,
         target: DrmNode,
@@ -200,7 +206,9 @@ impl std::error::Error for PoolError {}
 /// GBM clone; dropping it on pause/hotplug releases logind's `TakeDevice` before a later rebuild.
 #[cfg(feature = "multi-gpu")]
 pub(crate) struct RenderNode {
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) node: DrmNode,
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     pub(crate) gbm: GbmDevice<DrmDeviceFd>,
     pub(crate) opened: Option<crate::drm::device::OpenedGpu>,
 }
@@ -550,9 +558,9 @@ pub(crate) fn refresh(
     }
 }
 
-/// Client surfaces of the current front-to-back scene, typed for the borrowed multi renderer.
-/// Decorations and backdrops are Glow-only textures, so offload frames fall back to `GlowRenderer`
-/// whenever those are needed; this keeps the single-GPU path byte-for-byte unchanged.
+// Client surfaces of the current front-to-back scene, typed for the borrowed multi renderer.
+// Decorations and backdrops are Glow-only textures, so offload frames fall back to `GlowRenderer`
+// whenever those are needed; this keeps the single-GPU path byte-for-byte unchanged.
 #[cfg(feature = "multi-gpu")]
 smithay::render_elements! {
     pub(crate) OffloadElem<R> where R: ImportAll;

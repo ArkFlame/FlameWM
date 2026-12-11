@@ -825,7 +825,8 @@ fn ark_ai_svg_rasterises_at_taskbar_sizes() {
     }
 }
 
-/// The AI usage tray button shows `assets/web/breeze/chatgpt.svg` (the OpenAI blossom mark, white).
+/// The AI usage tray button shows `assets/web/breeze/chatgpt.svg`
+/// (the `OpenAI` blossom mark, white).
 /// It must rasterise as a white mark with transparent corners at the tray sizes.
 #[test]
 fn chatgpt_usage_svg_rasterises_as_white_mark_at_tray_sizes() {
@@ -866,7 +867,12 @@ fn missing_packaged_glyph_uses_generated_fallback() {
     if let Ok(raster) = result {
         assert_eq!((raster.width, raster.height), (16, 16));
         assert!(
-            raster.pixels.chunks_exact(4).any(|pixel| pixel[3] != 0),
+            raster
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0),
             "generated glyph fallback must not be blank"
         );
     }

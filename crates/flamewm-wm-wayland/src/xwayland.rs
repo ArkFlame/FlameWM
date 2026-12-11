@@ -48,9 +48,9 @@ use crate::model::{Rect, ResizeEdge as Edge, WindowId};
 use crate::state::{Grab, State};
 
 /// Opt-in X11 request counter. Same cached `OnceLock<CounterPoint>` shape used
-/// by other FlameWM counters, but the registry slot is resolved only while
+/// by other `FlameWM` counters, but the registry slot is resolved only while
 /// profiling is on: a disabled hit reads the cached profiler config and takes
-/// one branch, with no CounterPoint allocation or relaxed `fetch_add`; an
+/// one branch, with no `CounterPoint` allocation or relaxed `fetch_add`; an
 /// enabled hit performs one relaxed `fetch_add` per call.
 struct X11Counter {
     slot: OnceLock<CounterPoint>,
@@ -106,7 +106,7 @@ impl X11Counter {
 /// Call-site counters record attempted X11 requests before the connection
 /// accepts them or a reply succeeds: reads, writes, focus, event-mask changes
 /// and batch groups all mean attempts. `configure_window` is the exception: it
-/// counts only ConfigureWindow paths known to issue a request, so a
+/// counts only `ConfigureWindow` paths known to issue a request, so a
 /// `raise_window` that finds the XID already top is not counted.
 static PROPERTY_READS: X11Counter = X11Counter::new("xwayland.x11.property_read");
 static PROPERTY_WRITES: X11Counter = X11Counter::new("xwayland.x11.property_write");
@@ -167,18 +167,18 @@ pub struct Props {
     /// only mutators of `State::x11`, so this index is updated at every insert/remove/reuse and
     /// makes the per-request XID lookup constant-time instead of a scan of all managed windows.
     managed_ids: std::cell::RefCell<HashMap<X11Window, WindowId>>,
-    /// Map/associate/unmap fence per XID. XWayland can deliver a second map request, a late
+    /// Map/associate/unmap fence per XID. `XWayland` can deliver a second map request, a late
     /// associate or a duplicate unmap; without this, each one repeated property reads, focus
     /// requests and a full restack.
     lifecycles: std::cell::RefCell<HashMap<X11Window, SurfaceLifecycle>>,
     /// Last geometry passed to `X11Surface::configure` per XID. Smithay 0.7 does not expose its
-    /// applied/pending configure rect, so FlameWM caches the rect it actually sent and drops a
+    /// applied/pending configure rect, so `FlameWM` caches the rect it actually sent and drops a
     /// repeated request for the same rect instead of reconfiguring the client.
     configures: std::cell::RefCell<HashMap<X11Window, Rectangle<i32, Logical>>>,
     /// Last applied fullscreen intent and the client size it was decided at, per XID. Every
     /// fullscreen path reads its previous intent here and writes the next one, so one
     /// [`fullscreen::transition`] history drives Enter/Leave/Resize for all of them.
-    fullscreen_records: std::cell::RefCell<HashMap<X11Window, (fullscreen::Intent, (i32, i32))>>,
+    fullscreen_records: std::cell::RefCell<HashMap<X11Window, FullscreenRecord>>,
     /// XIDs whose `_NET_WM_STATE` property changed since the last drain. Filled by the watcher
     /// drain, emptied by the event callback, so a same-geometry configure never has to guess.
     state_dirty: HashSet<X11Window>,
@@ -368,8 +368,8 @@ impl Props {
     }
 
     /// Any X window unmapped or destroyed: X input focus may have sat on it (a popup another client
-    /// focused) and reverted to PointerRoot, so the latch cannot name a live focus target. Dropped
-    /// unconditionally; the next activation sends `SetInputFocus` again.
+    /// focused) and reverted to `PointerRoot`, so the latch cannot name a live focus target.
+    /// Dropped unconditionally; the next activation sends `SetInputFocus` again.
     fn forget_focus(&self) {
         self.last_focus.set(None);
     }
@@ -597,7 +597,7 @@ impl Props {
     }
 
     /// Releases an owner window that is not kept. Fire and forget, as `unwatch_window` does: a
-    /// blocking `check()` here could wait on XWayland while XWayland waits on this thread.
+    /// blocking `check()` here could wait on `XWayland` while `XWayland` waits on this thread.
     fn discard_owner_window(&self, owner: X11Window) {
         let _ = self.conn.destroy_window(owner);
         let _ = self.conn.flush();
@@ -713,10 +713,13 @@ impl Props {
         ]
         .map(|cookie| cookie.and_then(|cookie| cookie.reply().ok()));
         let [state, gtk, material, name, legacy, types] = replies;
-        let fullscreen = reply_u32s(&state).contains(&self.fullscreen);
-        let gtk_nonzero = reply_u32s(&gtk).iter().take(4).any(|edge| *edge != 0);
-        let material = parse_window_material(&reply_u32s(&material));
-        let types = reply_u32s(&types);
+        let fullscreen = reply_u32s(state.as_ref()).contains(&self.fullscreen);
+        let gtk_nonzero = reply_u32s(gtk.as_ref())
+            .iter()
+            .take(4)
+            .any(|edge| *edge != 0);
+        let material = parse_window_material(&reply_u32s(material.as_ref()));
+        let types = reply_u32s(types.as_ref());
         let kind = self.kind_of_types(&types);
         let menu_like = fullscreen::has_menu_like_type(&types, &self.menu_types);
         let raw_titles =
@@ -769,10 +772,7 @@ impl Props {
 
     /// Strut, corner radius and floating band of every Dock, in one pipelined batch: four
     /// property requests per dock but a single round trip for all of them.
-    fn dock_properties(
-        &self,
-        docks: &[X11Window],
-    ) -> Vec<(Option<[i32; 4]>, u32, Option<[u32; 4]>)> {
+    fn dock_properties(&self, docks: &[X11Window]) -> Vec<DockStrutRow> {
         let mut requests = Vec::with_capacity(docks.len() * 4);
         for &xid in docks {
             requests.push((xid, self.strut_partial, AtomEnum::CARDINAL));
@@ -781,7 +781,9 @@ impl Props {
             requests.push((xid, self.dock_band, AtomEnum::CARDINAL));
         }
         self.read32_many(&requests)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|values| {
                 let strut = strut_from_values(&values[0], &values[1]);
                 let corner_radius = values[2].first().copied().unwrap_or(0);
@@ -817,10 +819,12 @@ struct WindowFacts {
     corner_radius: u32,
 }
 
+type FullscreenRecord = (fullscreen::Intent, (i32, i32));
+type DockStrutRow = (Option<[i32; 4]>, u32, Option<[u32; 4]>);
+
 /// The 32-bit values of a property reply; a missing or non-32-bit reply reads as empty.
-fn reply_u32s(reply: &Option<GetPropertyReply>) -> Vec<u32> {
+fn reply_u32s(reply: Option<&GetPropertyReply>) -> Vec<u32> {
     reply
-        .as_ref()
         .and_then(|reply| reply.value32().map(std::iter::Iterator::collect))
         .unwrap_or_default()
 }
@@ -927,7 +931,7 @@ fn same_geometry(current: Rectangle<i32, Logical>, requested: Rectangle<i32, Log
 
 /// Whether a configure request repeats the rect the WM last sent for this XID. `geometry()` is the
 /// buffer bbox minus frame extents with a zero origin, not the configured rect; comparing it with
-/// the requested model rect never suppresses a repeat for a moved window. The cache is FlameWM's
+/// the requested model rect never suppresses a repeat for a moved window. The cache is `FlameWM`'s
 /// own record of the applied/pending configure state on pinned Smithay 0.7.
 fn configure_is_noop(
     applied: Option<Rectangle<i32, Logical>>,
@@ -1072,28 +1076,28 @@ fn drain_budget_done(drained: usize) -> bool {
     drained >= STRUT_EVENT_BUDGET
 }
 
-/// Maximum number of XWayland start attempts in one session.
+/// Maximum number of `XWayland` start attempts in one session.
 ///
-/// Smithay's XWayland calloop source disables itself after `Ready` or `Error`, so the compositor
+/// Smithay's `XWayland` calloop source disables itself after `Ready` or `Error`, so the compositor
 /// never starts a second X server after a failure. Keeping the bound here makes it testable
 /// without launching a display.
 pub(crate) const XWAYLAND_START_LIMIT: u32 = 1;
 
-/// Pure decision when the XWayland binary is missing, crashes, or exits before the WM serves.
+/// Pure decision when the `XWayland` binary is missing, crashes, or exits before the WM serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XwaylandFailureDecision {
     /// Keep serving Wayland clients; X11 clients are simply absent.
     pub(crate) continue_wayland_only: bool,
     /// Emit the single `stage=xwayland status=fail` record for this session.
     pub(crate) report_failure: bool,
-    /// Whether another XWayland start is allowed; bounded by `XWAYLAND_START_LIMIT`.
+    /// Whether another `XWayland` start is allowed; bounded by `XWAYLAND_START_LIMIT`.
     pub(crate) restart: bool,
 }
 
-/// Decide how a Wayland session handles an XWayland failure. Pure: no I/O and no shared state.
+/// Decide how a Wayland session handles an `XWayland` failure. Pure: no I/O and no shared state.
 ///
 /// `attempts` counts start attempts already made, including the one that just failed; `reported`
-/// is true once this session has emitted its one XWayland failure record. X11 is optional, so the
+/// is true once this session has emitted its one `XWayland` failure record. X11 is optional, so the
 /// session stays Wayland-only, a failure is reported at most once, and a missing or crashing binary
 /// can never restart-loop past the start limit.
 pub(crate) fn xwayland_failure_decision(attempts: u32, reported: bool) -> XwaylandFailureDecision {

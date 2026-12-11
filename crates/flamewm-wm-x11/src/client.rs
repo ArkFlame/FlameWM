@@ -77,9 +77,12 @@ pub struct ManagedClient {
     pub protocols: std::cell::RefCell<Option<Vec<Atom>>>,
     /// `WM_HINTS` input flag cached on first focus; `None` until read, `Some(None)` when the
     /// hint is absent or unreadable. `PropertyNotify(WM_HINTS)` resets it to `None`.
+    #[allow(clippy::option_option)]
+    // None unread, Some(None) absent or unreadable; both matter
     pub input_hint: std::cell::Cell<Option<Option<bool>>>,
     /// Frame and client configure payloads last sent by `apply_frame_geometry`; an
     /// unchanged pair skips both `ConfigureWindow` requests.
+    #[allow(clippy::type_complexity)] // frame and client configure payloads, read in place
     pub frame_configured: Option<((i32, i32, u32, u32, u32), (i32, i32, u32, u32))>,
 }
 

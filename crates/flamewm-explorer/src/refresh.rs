@@ -664,7 +664,7 @@ mod tests {
         overflowed[2].kind = WatchEventKind::Overflow;
         let (rescans, applied) = apply_plan(plan_refresh(&overflowed));
         assert_eq!(rescans, 1);
-        assert!(applied.is_empty());
+        assert_eq!(applied.len(), 0);
     }
 
     #[test]

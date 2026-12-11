@@ -25,6 +25,7 @@ pub enum PowerMode {
 
 impl PowerMode {
     /// Wire value of `zwlr_output_power_v1::mode`.
+    #[must_use]
     pub fn wire(self) -> u32 {
         match self {
             PowerMode::Off => 0,
@@ -33,6 +34,7 @@ impl PowerMode {
     }
 
     /// Value of the DRM connector `DPMS` property (`DRM_MODE_DPMS_ON` = 0, `DRM_MODE_DPMS_OFF` = 3).
+    #[must_use]
     pub fn dpms_value(self) -> u64 {
         match self {
             PowerMode::Off => 3,
@@ -41,6 +43,7 @@ impl PowerMode {
     }
 
     /// Value of the CRTC `ACTIVE` property.
+    #[must_use]
     pub fn active_value(self) -> u64 {
         match self {
             PowerMode::Off => 0,
@@ -98,6 +101,7 @@ pub enum PowerError {
 }
 
 /// Hardware write needed to move an output with `capability` to `mode`. `None` when unsupported.
+#[must_use]
 pub fn hw_write(capability: Capability, mode: PowerMode) -> Option<HwWrite> {
     match capability {
         Capability::None => None,
@@ -180,6 +184,7 @@ impl PowerRegistry {
 
     /// True while queued commits wait for the backend. The DRM scheduler checks this so a wake
     /// queued while every output is gated still reaches `commit_power`.
+    #[must_use]
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -220,16 +225,19 @@ impl PowerRegistry {
     }
 
     /// Power the hardware last confirmed.
+    #[must_use]
     pub fn applied_mode(&self, output: &str) -> Option<PowerMode> {
         self.outputs.get(output).map(|s| s.applied)
     }
 
     /// Power the output is being driven towards.
+    #[must_use]
     pub fn target_mode(&self, output: &str) -> Option<PowerMode> {
         self.outputs.get(output).map(|s| s.target)
     }
 
     /// Advertise `zwlr_output_power_manager_v1` only when some output can really change power.
+    #[must_use]
     pub fn advertise_protocol(&self) -> bool {
         self.outputs
             .values()
@@ -298,6 +306,7 @@ impl PowerRegistry {
 
     /// True when the render loop may schedule a frame for this output. False while the output is
     /// off or being turned off, and for outputs that were never registered.
+    #[must_use]
     pub fn frame_allowed(&self, output: &str) -> bool {
         self.outputs
             .get(output)
@@ -328,12 +337,14 @@ impl PowerRegistry {
         self.idle_inhibitors = u32::from(inhibited);
     }
 
+    #[must_use]
     pub fn idle_inhibited(&self) -> bool {
         self.idle_inhibitors > 0
     }
 
     /// True when the idle timer has work: some controllable output is still meant to be on. When
     /// false, arming the idle clock only produces a timer that fires and does nothing.
+    #[must_use]
     pub fn has_idle_candidates(&self) -> bool {
         self.outputs
             .values()
@@ -368,6 +379,7 @@ impl PowerRegistry {
 
     /// True when input would wake at least one output: some output is off because of idle. Same
     /// filter as [`input_activity`](Self::input_activity), read-only, so it can be sampled before the wake.
+    #[must_use]
     pub fn wakes_on_input(&self) -> bool {
         self.outputs
             .values()
@@ -388,6 +400,7 @@ impl PowerRegistry {
 use std::time::Duration;
 
 /// Idle display-off delay for `idleDisplayOffMinutes`. Zero means the feature is off.
+#[must_use]
 pub fn idle_off_after(minutes: u16) -> Option<Duration> {
     (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
 }
@@ -403,9 +416,10 @@ pub enum IdleStep {
     Off,
 }
 
+#[must_use]
 pub fn idle_step(idle_for: Duration, after: Duration, inhibited: bool) -> IdleStep {
     if idle_for < after {
-        IdleStep::Wait(after - idle_for)
+        IdleStep::Wait(after.saturating_sub(idle_for))
     } else if inhibited {
         IdleStep::Recheck(after)
     } else {
@@ -415,12 +429,14 @@ pub fn idle_step(idle_for: Duration, after: Duration, inhibited: bool) -> IdleSt
 
 /// Time left until the idle-off deadline, measured from the last input. Zero when already due, so a
 /// release that arrives after the deadline turns outputs off at once.
+#[must_use]
 pub fn release_delay(idle_for: Duration, after: Duration) -> Duration {
     after.saturating_sub(idle_for)
 }
 
 /// True only on the edge where the last idle inhibitor goes away. That is the one moment an idle
 /// timer must be rescheduled; inhibitors appearing never wake or re-arm anything.
+#[must_use]
 pub fn inhibit_released(was: bool, now: bool) -> bool {
     was && !now
 }
@@ -428,6 +444,7 @@ pub fn inhibit_released(was: bool, now: bool) -> bool {
 /// Whether the idle timer must be inserted now: idle-off is enabled, no timer is armed, and some
 /// output is still on and controllable. Otherwise no timer exists, so an idle session with
 /// nothing left to turn off wakes the loop zero times.
+#[must_use]
 pub fn idle_timer_wanted(armed: bool, after: Option<Duration>, has_candidates: bool) -> bool {
     !armed && after.is_some() && has_candidates
 }
@@ -616,7 +633,7 @@ mod tests {
     fn idle_timeout_is_blocked_by_inhibitor_until_released() {
         let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
         reg.inhibit_add();
-        assert!(reg.idle_timeout().is_empty());
+        assert_eq!(reg.idle_timeout().len(), 0);
         assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
         reg.inhibit_remove();
         assert_eq!(reg.idle_timeout().len(), 1);
@@ -742,7 +759,7 @@ mod tests {
         // The off commit fails: hardware stays on, nothing idle-off was confirmed.
         reg.finish_apply("DP-1", PowerMode::Off, false).unwrap();
         assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::On));
-        assert!(reg.input_activity().is_empty());
+        assert_eq!(reg.input_activity().len(), 0);
     }
 
     #[test]
@@ -816,7 +833,7 @@ mod tests {
             .unwrap();
         reg.enqueue(vec![off.clone()]);
         assert_eq!(reg.take_pending(), vec![off]);
-        assert!(reg.take_pending().is_empty());
+        assert_eq!(reg.take_pending().len(), 0);
     }
 
     #[test]

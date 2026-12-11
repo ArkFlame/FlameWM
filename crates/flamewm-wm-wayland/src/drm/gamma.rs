@@ -7,7 +7,7 @@
 
 #![allow(dead_code)] // some helpers are only reached from tests on non-DRM builds
 
-/// Environment switch for the hardware GAMMA_LUT path. Unset or any value but `1` means off.
+/// Environment switch for the hardware `GAMMA_LUT` path. Unset or any value but `1` means off.
 pub(super) const GAMMA_LUT_ENV: &str = "FLAMEWM_GAMMA_LUT";
 
 /// Bytes per `drm_color_lut` entry.

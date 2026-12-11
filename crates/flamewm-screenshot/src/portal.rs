@@ -155,7 +155,7 @@ struct Availability {
     x11: bool,
 }
 
-/// No portal client exists here: BUS_NAME is the impl-portal backend this process serves,
+/// No portal client exists here: `BUS_NAME` is the impl-portal backend this process serves,
 /// so there is no frontend to call. The slot stays first in the chain for a future client.
 /// No KDE/xfce/smithay precedent supplies a portal-client fallback chain, so local source rules.
 const PORTAL_CLIENT_AVAILABLE: bool = false;
@@ -417,7 +417,7 @@ fn watch_owner_changes(pump: &BusPump) -> Result<(), String> {
         "org.freedesktop.DBus",
         "AddMatch",
     )
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.clone())?
     .append1(screencast::OWNER_WATCH_RULE);
     pump.send_with_reply(call, Duration::from_secs(5))
         .map(|_| ())
@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn choose_chain_is_empty_when_nothing_is_available() {
-        assert!(choose_chain(available(false, false, false)).is_empty());
+        assert_eq!(choose_chain(available(false, false, false)).len(), 0);
     }
 
     #[test]
@@ -616,12 +616,10 @@ mod tests {
                 assert!(
                     matches!(
                         (pair[0], pair[1]),
-                        (Backend::Portal, Backend::Screencopy)
-                            | (Backend::Portal, Backend::X11)
+                        (Backend::Portal, Backend::Screencopy | Backend::X11)
                             | (Backend::Screencopy, Backend::X11)
                     ),
-                    "{:?} is out of order",
-                    chain
+                    "{chain:?} is out of order"
                 );
             }
         }

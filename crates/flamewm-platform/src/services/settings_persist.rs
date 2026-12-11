@@ -675,8 +675,10 @@ mod tests {
 
         let snapshot_path = scratch.0.join("snapshot.conf");
         let writer = SettingsWriter::spawn(snapshot_path.clone());
-        let mut snapshot = ProductSettings::default();
-        snapshot.taskbar_height = 200;
+        let snapshot = ProductSettings {
+            taskbar_height: 200,
+            ..ProductSettings::default()
+        };
         let error = writer
             .write_now_snapshot(snapshot)
             .expect_err("out-of-range snapshot must report a degraded write");

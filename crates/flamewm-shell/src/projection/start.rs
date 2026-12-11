@@ -160,7 +160,7 @@ thread_local! {
 
 #[cfg(test)]
 fn category_cache_enabled() -> bool {
-    CATEGORY_CACHE_TEST_ENABLED.with(|enabled| enabled.get())
+    CATEGORY_CACHE_TEST_ENABLED.with(std::cell::Cell::get)
 }
 
 #[cfg(not(test))]
@@ -197,7 +197,7 @@ pub fn start_visible_categories(
     session: &SessionCapabilities,
 ) -> Vec<StartCategory> {
     let key = CategoryCacheKey {
-        model: model as *const StartModel,
+        model: std::ptr::from_ref::<StartModel>(model),
         applications: model.applications().as_ptr(),
         generation: model.generation(),
         session: *session,
@@ -216,6 +216,7 @@ pub fn start_visible_categories(
     categories
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // kept by reference to match the cached caller
 fn visible_categories_uncached(
     model: &StartModel,
     session: &SessionCapabilities,
@@ -241,12 +242,12 @@ impl CategoryCacheProbe {
         CATEGORY_CACHE.with(|cache| *cache.borrow_mut() = None);
         CATEGORY_CACHE_TEST_ENABLED.with(|enabled| enabled.set(true));
         Self {
-            scans_at_start: CATEGORY_SCAN_COUNT.with(|count| count.get()),
+            scans_at_start: CATEGORY_SCAN_COUNT.with(std::cell::Cell::get),
         }
     }
 
     fn scans(&self) -> u64 {
-        CATEGORY_SCAN_COUNT.with(|count| count.get()) - self.scans_at_start
+        CATEGORY_SCAN_COUNT.with(std::cell::Cell::get) - self.scans_at_start
     }
 }
 
@@ -358,6 +359,7 @@ impl ProgramRow<'_> {
 /// Letter heading for a name, case-insensitive: an uppercase letter, or `#` for any name that
 /// does not start with a letter.
 #[must_use]
+#[cfg(test)]
 pub fn program_bucket(name: &str) -> char {
     match name.trim_start().chars().next() {
         Some(first) if first.is_alphabetic() => first.to_uppercase().next().unwrap_or(first),

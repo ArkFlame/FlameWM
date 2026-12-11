@@ -814,6 +814,7 @@ pub(crate) fn strips_for_paint(region: PixelRegion, strips: Vec<PixelRegion>) ->
 /// replay cost for one paint pass. An unknown or invalid buffer deliberately collapses to the
 /// caller's single bounded region: it is the conservative fallback, never a partial repaint over
 /// a base whose contents are not known.
+#[cfg(test)]
 pub(crate) fn strips_for_paint_cost(
     region: PixelRegion,
     strips: Vec<PixelRegion>,
@@ -2527,9 +2528,9 @@ mod stroke_coverage_tests {
         } else {
             clips.iter().all(|clip| {
                 px >= clip.x.ceil() as i32
-                    && px + 1 <= (clip.x + clip.width).floor() as i32
+                    && px < (clip.x + clip.width).floor() as i32
                     && py >= clip.y.ceil() as i32
-                    && py + 1 <= (clip.y + clip.height).floor() as i32
+                    && py < (clip.y + clip.height).floor() as i32
             })
         };
         if !clip_ok {
@@ -2571,7 +2572,7 @@ mod stroke_coverage_tests {
     }
 
     fn oracle_pixel(color: Color, coverage: f32) -> [u8; 4] {
-        let a = ((f32::from(color.a) * coverage).round() as u8).min(255);
+        let a = (f32::from(color.a) * coverage).round() as u8;
         let premul = |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
         [premul(color.r), premul(color.g), premul(color.b), a]
     }
@@ -2722,8 +2723,9 @@ mod stroke_coverage_tests {
             full_region(),
             VIEW,
         );
+        let pair = [added];
         assert_eq!(
-            stroke_coverage_xor(&[added.clone()], &[added], 1.0, full_region(), VIEW),
+            stroke_coverage_xor(&pair, &pair, 1.0, full_region(), VIEW),
             Some(Vec::new())
         );
     }
@@ -3275,7 +3277,7 @@ mod tile_strip_wiring_tests {
 
     #[test]
     fn tile_strips_off_by_default_and_never_without_flag() {
-        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let old = [fill(0.0, 0.0, 20.0, 20.0, 255)];
         let new = vec![
             fill(0.0, 0.0, 20.0, 20.0, 255),
             fill(150.0, 70.0, 20.0, 20.0, 255),
@@ -3290,7 +3292,7 @@ mod tile_strip_wiring_tests {
     #[test]
     fn tile_strips_cover_the_changed_tile_not_the_far_corner() {
         // A toggled tile at the far corner; the region must not claim the untouched origin.
-        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let old = [fill(0.0, 0.0, 20.0, 20.0, 255)];
         let new = vec![
             fill(0.0, 0.0, 20.0, 20.0, 255),
             fill(150.0, 70.0, 20.0, 20.0, 255),
@@ -3309,7 +3311,7 @@ mod tile_strip_wiring_tests {
 
     #[test]
     fn tile_strips_refuse_unsupported_or_translucent_without_stable_backdrop() {
-        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let old = [fill(0.0, 0.0, 20.0, 20.0, 255)];
         let new = vec![
             fill(0.0, 0.0, 20.0, 20.0, 255),
             fill(150.0, 70.0, 20.0, 20.0, 128),
@@ -3340,7 +3342,7 @@ mod tile_strip_wiring_tests {
     #[test]
     fn tile_strips_fall_back_when_union_exceeds_share_cap() {
         let full = fill(0.0, 0.0, 200.0, 100.0, 255);
-        let old = vec![full.clone()];
+        let old = [full.clone()];
         let new = vec![full.clone(), full];
         assert_eq!(
             tile_damage_strips(true, Some(&old[..]), &new, VIEW, true, &[]),
@@ -3350,7 +3352,7 @@ mod tile_strip_wiring_tests {
 
     #[test]
     fn tile_strips_keep_stroke_strips_merged_without_overlap() {
-        let old = vec![fill(0.0, 0.0, 20.0, 20.0, 255)];
+        let old = [fill(0.0, 0.0, 20.0, 20.0, 255)];
         let new = vec![
             fill(0.0, 0.0, 20.0, 20.0, 255),
             fill(150.0, 70.0, 20.0, 20.0, 255),

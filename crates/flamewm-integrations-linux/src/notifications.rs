@@ -177,7 +177,7 @@ fn retries_name(state: ProviderState, name_freed: bool) -> bool {
 }
 
 /// A nonblocking freedesktop notification owner. It declines the well-known name when another
-/// desktop owns it, but replaces a stale owner on a FlameWM session. UI consumers drain typed
+/// desktop owns it, but replaces a stale owner on a `FlameWM` session. UI consumers drain typed
 /// updates and service `next_deadline` by calling `expire`.
 pub struct NotificationProvider {
     pump: BusPump,
@@ -360,7 +360,8 @@ impl NotificationProvider {
     }
 
     /// Owns the name only if no existing server owns it, or a stale owner can be replaced on a
-    /// FlameWM session. The name-owner watch retries an unavailable provider once that owner exits.
+    /// `FlameWM` session. The name-owner watch retries an unavailable provider once that
+    /// owner exits.
     pub fn start(&mut self) -> FlameResult<bool> {
         if self.state == ProviderState::Owned {
             return Ok(true);
@@ -638,18 +639,18 @@ fn handle_message(
             return MessageDisposition::Handled;
         }
         if message.member().is_some_and(|v| v == NAME_OWNER_CHANGED) {
-            if let Ok((name, old_owner, new_owner)) = message.read3::<&str, &str, &str>() {
-                if name == NOTIFICATIONS_SERVICE {
-                    *state = name_state_after(
-                        *state,
-                        NameEvent::OwnerChanged {
-                            old: old_owner,
-                            new: new_owner,
-                        },
-                    );
-                    if new_owner.is_empty() {
-                        *name_freed = true;
-                    }
+            if let Ok((name, old_owner, new_owner)) = message.read3::<&str, &str, &str>()
+                && name == NOTIFICATIONS_SERVICE
+            {
+                *state = name_state_after(
+                    *state,
+                    NameEvent::OwnerChanged {
+                        old: old_owner,
+                        new: new_owner,
+                    },
+                );
+                if new_owner.is_empty() {
+                    *name_freed = true;
                 }
             }
             return MessageDisposition::Handled;

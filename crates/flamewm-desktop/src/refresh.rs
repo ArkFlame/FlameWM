@@ -793,7 +793,7 @@ mod wallpaper_mean_result_tests {
 
     #[test]
     fn rejected_result_clears_flags_and_ok_keeps_retry_unblocked() {
-        let mut published = Some(0x123456);
+        let mut published = Some(0x0012_3456);
         let mut generation = Some(9);
         let stale: ControlError = FlameError::stale("stale revision").into();
         note_wallpaper_mean_result(&mut published, &mut generation, &Err(stale));

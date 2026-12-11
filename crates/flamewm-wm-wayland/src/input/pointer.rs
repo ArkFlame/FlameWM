@@ -13,7 +13,6 @@ use smithay::utils::Serial;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 
 use crate::cursor_warp::{local_inside, warp_accepted};
-use crate::state::RelativeCoalescer;
 
 /// Scroll events accumulated until the end of one event-loop turn (jay `PendingScroll`).
 /// `AxisFrame::value` accumulates but `v120` overwrites, so steps are summed explicitly.
@@ -1016,7 +1015,7 @@ impl State {
     }
 
     /// The surface relative motion goes to: the constraint's surface, else the pointer focus. It is
-    /// independent of lock and confine (zwp_relative_pointer_v1 ignores them).
+    /// independent of lock and confine (`zwp_relative_pointer_v1` ignores them).
     fn relative_target(&self) -> Option<WlSurface> {
         self.motion_constraint()
             .map(|(surface, _)| surface)
@@ -2343,8 +2342,9 @@ mod relative_order_tests {
 
 #[cfg(test)]
 mod relative_coalescer_tests {
-    use super::{RelativeCoalescer, hint_kept_after_release};
+    use super::hint_kept_after_release;
     use crate::state::RELATIVE_MAX_AGE_MS;
+    use crate::state::RelativeCoalescer;
 
     type Coalescer = RelativeCoalescer<u32>;
 

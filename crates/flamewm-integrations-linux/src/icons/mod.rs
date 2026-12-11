@@ -402,19 +402,21 @@ impl PathListingCache {
     }
 
     fn insert(&mut self, parent: PathBuf, names: (HashSet<OsString>, HashSet<OsString>)) {
-        if self.names.len() >= self.cap && !self.names.contains_key(&parent) {
-            if let Some(old) = self.names.keys().next().cloned() {
-                self.names.remove(&old);
-            }
+        if self.names.len() >= self.cap
+            && !self.names.contains_key(&parent)
+            && let Some(old) = self.names.keys().next().cloned()
+        {
+            self.names.remove(&old);
         }
         self.names.insert(parent, names);
     }
 
     fn remember_failed(&mut self, parent: PathBuf) {
-        if self.failed.len() >= self.cap && !self.failed.contains(&parent) {
-            if let Some(old) = self.failed.iter().next().cloned() {
-                self.failed.remove(&old);
-            }
+        if self.failed.len() >= self.cap
+            && !self.failed.contains(&parent)
+            && let Some(old) = self.failed.iter().next().cloned()
+        {
+            self.failed.remove(&old);
         }
         self.failed.insert(parent);
     }

@@ -1,8 +1,8 @@
-//! PipeWire stream owner (S3 lifecycle): one stream per `Started` session, bounded frame buffers,
+//! `PipeWire` stream owner (S3 lifecycle): one stream per `Started` session, bounded frame buffers,
 //! and teardown on every path that ends a session.
 //!
-//! The PipeWire connection is behind `StreamBackend`. The production wiring is `NoConnection`,
-//! which refuses every stream, because the crate has no PipeWire client yet (`flamewm-pipewire`
+//! The `PipeWire` connection is behind `StreamBackend`. The production wiring is `NoConnection`,
+//! which refuses every stream, because the crate has no `PipeWire` client yet (`flamewm-pipewire`
 //! is the codec only). Nothing here touches D-Bus or the session table: `screencast.rs` decides
 //! which streams are live and calls `retain_live` after every change, so a stream cannot outlive
 //! its session.
@@ -26,7 +26,7 @@ pub const MAX_STREAMS: usize = MAX_SESSIONS;
 /// Geometry a stream's queue is sized for until the producer negotiates a real mode (1080p RGBA8).
 /// Caveat: the 1080p budget is 16,588,800 bytes. A 4K RGBA8 frame (3840x2160, 33,177,600 bytes)
 /// exceeds it, so `FrameRing::push` refuses every 4K frame until `StreamTable::set_mode` is wired
-/// into PipeWire negotiation (V14-QUEUE U7).
+/// into `PipeWire` negotiation (V14-QUEUE U7).
 pub const UNNEGOTIATED_WIDTH: u32 = 1920;
 pub const UNNEGOTIATED_HEIGHT: u32 = 1080;
 
@@ -48,7 +48,7 @@ const SHM_ONLY: &[FrameFormat] = &[FrameFormat::ShmRgba8];
 /// Why a stream could not be opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// No PipeWire connection is available.
+    /// No `PipeWire` connection is available.
     NoConnection,
     /// The consumer's format request was rejected by the stream.
     FormatRejected,
@@ -58,19 +58,19 @@ pub enum StreamError {
     Limit,
 }
 
-/// The PipeWire side of a stream. `create` returns the node id a consumer connects to; `destroy`
+/// The `PipeWire` side of a stream. `create` returns the node id a consumer connects to; `destroy`
 /// must be idempotent and must stop the stream before it returns.
 pub trait StreamBackend {
     fn create(&mut self, handle: &str, opts: SelectOpts) -> Result<u32, StreamError>;
     fn destroy(&mut self, handle: &str);
-    /// True while a PipeWire consumer is connected to the stream of `handle`. Defaults to false,
+    /// True while a `PipeWire` consumer is connected to the stream of `handle`. Defaults to false,
     /// so a backend that cannot report a consumer never causes a capture.
     fn consumer_connected(&self, _handle: &str) -> bool {
         false
     }
 }
 
-/// The production stand-in until a PipeWire connection exists: every stream is refused.
+/// The production stand-in until a `PipeWire` connection exists: every stream is refused.
 pub struct NoConnection;
 
 impl StreamBackend for NoConnection {
@@ -356,7 +356,7 @@ impl StreamTable {
         self.streams.get_mut(handle)
     }
 
-    /// True when `handle` names a live stream and its PipeWire consumer is connected.
+    /// True when `handle` names a live stream and its `PipeWire` consumer is connected.
     pub fn consumer_connected(&self, handle: &str) -> bool {
         self.streams.contains_key(handle) && self.backend.consumer_connected(handle)
     }

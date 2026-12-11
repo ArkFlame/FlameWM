@@ -126,7 +126,7 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(state) = self.clients.get(&client)
             && let Some(cached) = state.protocols.borrow().as_ref()
         {
-            return Ok(cached.to_vec());
+            return Ok(cached.clone());
         }
         let reply = self
             .conn

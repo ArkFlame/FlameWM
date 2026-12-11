@@ -1,7 +1,7 @@
 //! GLSL ES 1.00 fragment sources for the dual-Kawase downsample and upsample passes.
 //!
 //! Written from the published dual-Kawase formula, not from any vendor shader:
-//! - downsample: centre tap weighted 4, plus four diagonal taps at +-half_pixel * offset,
+//! - downsample: centre tap weighted 4, plus four diagonal taps at +-`half_pixel` * offset,
 //!   each weighted 1, normalised by 8.
 //! - upsample: eight taps in a 1-2-1 pattern (four axis taps at distance 2 with weight 1,
 //!   four diagonal taps at distance 1 with weight 2), normalised by 12.

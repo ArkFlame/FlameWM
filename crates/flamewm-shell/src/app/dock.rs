@@ -120,7 +120,7 @@ fn autohide_key(model: Option<AutoHide>) -> (u32, bool) {
 }
 
 /// Pure decision for the pinned-app fallback on a pointer-idle test. Returns `true` when the
-/// dock must be rebuilt. The shared catalog is only fetched (RwLock read + `Arc` clone) when its
+/// dock must be rebuilt. The shared catalog is only fetched (`RwLock` read + `Arc` clone) when its
 /// revision moved since the snapshot the dock was built from.
 pub(crate) fn catalog_idle_stale(
     built_source: bool,
@@ -429,21 +429,20 @@ impl ShellLoop {
             && self.dock_bounce.is_none()
             && {
                 let shared = flamewm_applications::ready_shared_application_catalog();
-                match catalog_idle_stale(
+                if let Some(stale) = catalog_idle_stale(
                     self.dock_stage.catalog_source.is_some(),
                     self.dock_stage.catalog_revision,
                     shared.is_some(),
                     shared.map(flamewm_applications::SharedApplicationCatalog::revision),
                 ) {
-                    Some(stale) => !stale,
-                    None => {
-                        let current_catalog =
-                            shared.map(flamewm_applications::SharedApplicationCatalog::current);
-                        !catalog_snapshot_stale(
-                            self.dock_stage.catalog_source.as_ref(),
-                            current_catalog.as_ref(),
-                        )
-                    }
+                    !stale
+                } else {
+                    let current_catalog =
+                        shared.map(flamewm_applications::SharedApplicationCatalog::current);
+                    !catalog_snapshot_stale(
+                        self.dock_stage.catalog_source.as_ref(),
+                        current_catalog.as_ref(),
+                    )
                 }
             }
     }
@@ -512,7 +511,7 @@ impl ShellLoop {
                     .map(catalog_entries)
                     .unwrap_or_default(),
             );
-            self.dock_stage.catalog_source = shared_catalog.clone();
+            self.dock_stage.catalog_source.clone_from(&shared_catalog);
             self.dock_stage.catalog_revision = shared_revision;
         }
         let geometry = output.geometry;
@@ -544,20 +543,19 @@ impl ShellLoop {
                 .take()
                 .filter(|cache| cache.key == layout_key)
         };
-        let (layout, frame) = match cached {
-            Some(cache) => (cache.layout, cache.frame),
-            None => {
-                let layout = dock::layout_for(&settings, &snapshot.windows);
-                let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
-                let frame = dock::dock_frame(
-                    &running,
-                    layout.separator_after,
-                    layout.trash_separator_after,
-                    settings.icon_size,
-                    settings.edge,
-                );
-                (layout, frame)
-            }
+        let (layout, frame) = if let Some(cache) = cached {
+            (cache.layout, cache.frame)
+        } else {
+            let layout = dock::layout_for(&settings, &snapshot.windows);
+            let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
+            let frame = dock::dock_frame(
+                &running,
+                layout.separator_after,
+                layout.trash_separator_after,
+                settings.icon_size,
+                settings.edge,
+            );
+            (layout, frame)
         };
         let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
         // The taskbar keeps its strip when the dock shares its edge, unless `taskbar.enabled` is off.
@@ -977,6 +975,7 @@ impl ShellLoop {
         rect: (i32, i32, u32, u32),
     ) {
         use flamewm_shell::effect_deps::{blur_affected_rect, trace_details, BackdropKey};
+        static DEBUG_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
         let (opacity, blur) = match self.settings_cache.as_ref() {
             Some(settings) => crate::entry::settings_projection::dock_backdrop_percents(settings),
@@ -1008,7 +1007,6 @@ impl ShellLoop {
         // The cache key above carries the same reach through every later motion.
         // Computing it is worth nothing unless the backdrop trace is actually on;
         // this gate mirrors the one in `crate::surface_backdrop::backdrop_trace`.
-        static DEBUG_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace_enabled = *DEBUG_TRACE
             .get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"));
         if let Some(trace) = trace_details(trace_enabled, || {
@@ -1336,6 +1334,7 @@ impl ShellLoop {
             return;
         };
         // At most two writes (previous and hovered icon): a stack array, no per-hover Vec.
+        #[allow(clippy::type_complexity)] // fixed two-slot write buffer; see the comment above
         let mut writes: [Option<(usize, (f32, f32, f32, f32))>; 2] = [None; 2];
         let mut count = 0;
         for (index, scaled) in [(self.dock_hover, false), (hovered, true)] {

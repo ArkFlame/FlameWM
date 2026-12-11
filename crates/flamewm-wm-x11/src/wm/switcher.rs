@@ -2,8 +2,8 @@
 //!
 //! The WM owns the selection and the focus change. The shell only renders the snapshot this
 //! module publishes as `WindowSwitcherChanged`; if nothing renders it, the switch still works.
-//! Keys arrive from three sources: the passive root grab on the chord (Alt+Tab with NumLock and
-//! CapsLock variants, from `shortcuts::resolve`), an active keyboard grab taken while the session is
+//! Keys arrive from three sources: the passive root grab on the chord (Alt+Tab with `NumLock` and
+//! `CapsLock` variants, from `shortcuts::resolve`), an active keyboard grab taken while the session is
 //! open (`KeyboardHold::Held`, released on every close path), and the `XInput2` raw feed (see
 //! `raw_keys`), which keeps the switcher working while a fullscreen client holds the keyboard and
 //! the WM cannot grab it. The chord release commits from whichever source delivers it first. The pure parts (`Mru`, `switcher_order`, `Switcher`)
@@ -94,12 +94,12 @@ pub(crate) fn switcher_order(
     out
 }
 
-/// Modifier bits that hold the switcher open. Alt is the default chord; NumLock and CapsLock
+/// Modifier bits that hold the switcher open. Alt is the default chord; `NumLock` and `CapsLock`
 /// never count as part of it.
 pub(crate) const CHORD_MODS: u16 = MOD_ALT;
 
 /// True while any chord modifier is still held. `held` is the server-side modifier state with
-/// the lock bits ignored, so NumLock or CapsLock on a locked keyboard never keeps the switcher open.
+/// the lock bits ignored, so `NumLock` or `CapsLock` on a locked keyboard never keeps the switcher open.
 pub(crate) fn chord_held(held: u16) -> bool {
     held & !(MOD_LOCK | MOD_NUM_LOCK) & CHORD_MODS != 0
 }
@@ -147,10 +147,10 @@ pub(crate) fn batch_map<I, S, R>(
     mut send: impl FnMut(&I) -> Option<S>,
     mut read: impl FnMut(S) -> Option<R>,
 ) -> Vec<Option<R>> {
-    let pending: Vec<Option<S>> = items.iter().map(|item| send(item)).collect();
+    let pending: Vec<Option<S>> = items.iter().map(send).collect();
     pending
         .into_iter()
-        .map(|cookie| cookie.and_then(|c| read(c)))
+        .map(|cookie| cookie.and_then(&mut read))
         .collect()
 }
 
@@ -340,7 +340,7 @@ mod desktop_row_tests {
 
     #[test]
     fn desktop_row_is_last_and_absent_without_windows() {
-        assert!(switcher_list(Vec::new()).is_empty());
+        assert_eq!(switcher_list(Vec::new()), vec![]);
         assert_eq!(switcher_list(vec![0x10]), vec![0x10, DESKTOP_ENTRY]);
         assert_eq!(
             switcher_list(vec![0x10, 0x20]),
@@ -458,14 +458,12 @@ pub(crate) fn pixel_hash(width: u32, height: u32, bgrx: &[u8]) -> u64 {
     // equal inputs still hash equal. Size and length are folded in so a resized buffer differs.
     const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut hash = (u64::from(width) << 32) ^ u64::from(height) ^ (bgrx.len() as u64);
-    let mut chunks = bgrx.chunks_exact(8);
-    for chunk in &mut chunks {
-        if let Ok(word) = <[u8; 8]>::try_from(chunk) {
-            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(MIX);
-            hash ^= hash >> 29;
-        }
+    let (chunks, rest) = bgrx.as_chunks::<8>();
+    for chunk in chunks {
+        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(MIX);
+        hash ^= hash >> 29;
     }
-    for &byte in chunks.remainder() {
+    for &byte in rest {
         hash = (hash ^ u64::from(byte)).wrapping_mul(MIX);
     }
     hash ^ (hash >> 32)
@@ -565,7 +563,7 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// A client moved focus while the session is open (NotifyNormal FocusOut). Closes the session
+    /// A client moved focus while the session is open (`NotifyNormal` `FocusOut`). Closes the session
     /// only when the focus target is outside the listed windows; the WM never moves focus itself
     /// while the switcher is open, so a listed target is a self-activating client and keeps it.
     pub(super) fn switcher_focus_moved(&mut self) -> Result<(), ReplyError> {
@@ -592,7 +590,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Alt (or the chord modifier) released with the switcher open: commits. `held` is the
-    /// modifier state after the release. Both the raw feed and the grab's own KeyRelease call this;
+    /// modifier state after the release. Both the raw feed and the grab's own `KeyRelease` call this;
     /// the second call finds the session closed.
     pub(super) fn switcher_chord_released(&mut self, held: u16) -> Result<(), ReplyError> {
         if self.switcher.is_open() && !chord_held(held) {
@@ -740,16 +738,15 @@ impl<C: Connection> Wm<'_, C> {
         let Ok(id) = self.conn.generate_id() else {
             return;
         };
-        let version_ok = match self.switcher.damage_version {
-            Some(known) => known,
-            None => {
-                let known = damage::query_version(&self.conn, 1, 1)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok())
-                    .is_some();
-                self.switcher.damage_version = Some(known);
-                known
-            }
+        let version_ok = if let Some(known) = self.switcher.damage_version {
+            known
+        } else {
+            let known = damage::query_version(&self.conn, 1, 1)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some();
+            self.switcher.damage_version = Some(known);
+            known
         };
         if version_ok
             && damage::create(&self.conn, id, window, damage::ReportLevel::NON_EMPTY).is_ok()
@@ -987,8 +984,8 @@ mod tests {
     #[test]
     fn batch_map_of_nothing_is_nothing() {
         let items: [u32; 0] = [];
-        let out: Vec<Option<u32>> = batch_map(&items, |_| Some(0u32), |c| Some(c));
-        assert!(out.is_empty());
+        let out: Vec<Option<u32>> = batch_map(&items, |_| Some(0u32), Some);
+        assert_eq!(out, vec![]);
     }
 
     #[test]

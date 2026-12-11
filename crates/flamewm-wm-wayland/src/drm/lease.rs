@@ -1,16 +1,16 @@
 //! Per-output temporary mode lease (G19). Pure state machine: no DRM handles, no I/O.
 //!
 //! Default policy keeps the desktop mode. A window gets a real connector mode only when the user
-//! opted in, the output is native (never XWayland emulation), the mode is supported, the user has
+//! opted in, the output is native (never `XWayland` emulation), the mode is supported, the user has
 //! not pinned a mode, and the target differs from the desktop mode. A lease belongs to one window
-//! generation on one output. The caller sends a TEST_ONLY commit for `Begin::Validate`, calls
+//! generation on one output. The caller sends a `TEST_ONLY` commit for `Begin::Validate`, calls
 //! `validated`/`rejected`, then sends the real commit through `rollback.rs`. Every end reason goes
 //! through `release`, which restores the baseline only when the hardware still shows the leased
 //! mode. A mode that someone else changed is dropped, never overwritten.
 //!
 //! Upstream evidence: gamescope `src/Backends/DRMBackend.cpp` sets `needs_modeset` only on real
 //! topology/mode changes (lines 1711, 3230, 3255), so focus changes do not modeset; kwin
-//! `src/backends/drm/drm_commit.cpp:155,164` builds the TEST_ONLY commit separately from the real
+//! `src/backends/drm/drm_commit.cpp:155,164` builds the `TEST_ONLY` commit separately from the real
 //! commit.
 
 // State queues requests (`State::request_mode_lease` / `release_mode_lease`); `Drm::apply_mode_leases`
@@ -20,9 +20,8 @@
 use super::rollback::ConnectorState;
 use super::{ControlDevice, Drm, DrmMode};
 pub(crate) use crate::mode_lease_queue::{
-    EndReason, LeaseQueue, LeaseRequest, MODE_LEASE_OPT_IN, Owner, target_mode_index,
+    EndReason, LeaseRequest, MODE_LEASE_OPT_IN, Owner, target_mode_index,
 };
-use crate::model::WindowId;
 use crate::state::State;
 
 impl Drm {
@@ -130,7 +129,7 @@ impl Drm {
             if let Release::Restore { to, .. } = out.lease.release(owner, reason, &current) {
                 let vrr = out.rollback.last_good().is_some_and(|good| good.vrr);
                 let _attempt = out.rollback.begin(ConnectorState {
-                    mode: to.clone(),
+                    mode: to,
                     vrr,
                     powered: true,
                 });
@@ -151,7 +150,7 @@ impl Drm {
 pub(crate) struct PlanInput {
     pub opted_in: bool,
     pub native_output: bool,
-    /// XWayland emulated resolution keeps the desktop mode; the viewport scales logically.
+    /// `XWayland` emulated resolution keeps the desktop mode; the viewport scales logically.
     pub xwayland_emulated: bool,
     pub user_mode_pinned: bool,
     pub mode_supported: bool,
@@ -188,7 +187,7 @@ pub(crate) fn plan_mode(input: PlanInput, desktop_matches_target: bool) -> ModeP
 /// What the caller must do for a `begin` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Begin<M> {
-    /// Run a TEST_ONLY commit for `target`. Hardware is untouched until the real commit.
+    /// Run a `TEST_ONLY` commit for `target`. Hardware is untouched until the real commit.
     Validate { target: M },
     /// The same owner already holds this exact mode. Nothing to send.
     Held,
@@ -273,7 +272,7 @@ impl<M: Clone + PartialEq> ModeLease<M> {
         Begin::Validate { target }
     }
 
-    /// The TEST_ONLY probe passed. Returns false (and changes nothing) when no probe was pending.
+    /// The `TEST_ONLY` probe passed. Returns false (and changes nothing) when no probe was pending.
     pub(crate) fn validated(&mut self) -> bool {
         match self.holder.as_mut() {
             Some(held) if !held.active => {
@@ -284,7 +283,7 @@ impl<M: Clone + PartialEq> ModeLease<M> {
         }
     }
 
-    /// The TEST_ONLY probe failed. Hardware was never touched, so nothing is restored; the lease
+    /// The `TEST_ONLY` probe failed. Hardware was never touched, so nothing is restored; the lease
     /// is simply cleared and the owner keeps the desktop mode. Returns the cleared owner.
     pub(crate) fn rejected(&mut self) -> Option<Owner> {
         if self.holder.as_ref().is_some_and(|held| !held.active) {
@@ -565,6 +564,7 @@ mod tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    use crate::mode_lease_queue::LeaseQueue;
 
     #[test]
     fn target_picks_exact_size_with_highest_refresh() {
@@ -622,6 +622,7 @@ mod target_tests {
     }
 
     #[test]
+    #[allow(dead_code)] // kept for the next stage; no live caller yet
     fn default_policy_never_plans_a_mode_switch() {
         assert!(!MODE_LEASE_OPT_IN);
         let input = PlanInput {

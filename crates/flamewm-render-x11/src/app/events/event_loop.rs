@@ -48,7 +48,7 @@ where
 impl X11App {
     /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when a
     /// change was delivered, so the caller repaints the owners' response once.
-    pub(crate) fn flush_pending_hover<F>(
+    fn flush_pending_hover<F>(
         &mut self,
         document: &mut RuntimeDocument,
         on_action: &mut F,
@@ -391,20 +391,20 @@ impl X11App {
                         if changed {
                             self.update_cursor(document, hover);
                         }
-                        if self.pointer_button.is_none() {
-                            if let Some(index) = hover {
-                                let mut event = action_event(
-                                    document.ui_scale(),
-                                    ActionPhase::Hover,
-                                    0,
-                                    (crossing.x, crossing.y),
-                                    true,
-                                    crossing.time as u64,
-                                    None,
-                                    crossing.state,
-                                );
-                                fire_node(on_action, document, &mut buffers, index, &mut event)?;
-                            }
+                        if self.pointer_button.is_none()
+                            && let Some(index) = hover
+                        {
+                            let mut event = action_event(
+                                document.ui_scale(),
+                                ActionPhase::Hover,
+                                0,
+                                (crossing.x, crossing.y),
+                                true,
+                                crossing.time as u64,
+                                None,
+                                crossing.state,
+                            );
+                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
                         }
                         if changed {
                             self.mark_input_repaint();
@@ -891,6 +891,8 @@ mod crossing_hover_tests {
     }
 
     #[test]
+    // The constant is the wiring under test; asserting it documents the current choice.
+    #[allow(clippy::assertions_on_constants)]
     fn hover_dispatch_fires_on_change_and_for_position_owners_only() {
         assert!(hover_dispatch_needed(true, false));
         assert!(hover_dispatch_needed(true, true));

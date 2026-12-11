@@ -39,7 +39,7 @@ pub(crate) fn vertical_range_hz(edid: &[u8]) -> Result<Option<(u32, u32)>, EdidE
     if edid.is_empty() {
         return Err(EdidError::Empty);
     }
-    if edid.len() < BLOCK_LEN || edid.len() % BLOCK_LEN != 0 {
+    if edid.len() < BLOCK_LEN || !edid.len().is_multiple_of(BLOCK_LEN) {
         return Err(EdidError::Length(edid.len()));
     }
     let base = &edid[..BLOCK_LEN];

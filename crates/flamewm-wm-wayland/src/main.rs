@@ -132,7 +132,6 @@ mod transient;
 mod virtual_output;
 mod watchdog;
 mod xwayland;
-mod xwayland_fullscreen;
 
 // Fault-injection tests for the backend fallback decision; the file exists before this declaration.
 #[cfg(test)]
@@ -481,11 +480,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
     fill_backend_stages();
     // Debug-only virtual outputs (env-gated); needs the primary size the backend just set.
     let _ = guard_startup("debug-outputs", || {
-        debug_outputs::install_from_env(&mut state)
+        debug_outputs::install_from_env(&mut state);
     });
     // Extra headless outputs for multi-head testing (env-gated, nested backend only).
     let _ = guard_startup("virtual-outputs", || {
-        virtual_output::install_from_env(&mut state)
+        virtual_output::install_from_env(&mut state);
     });
 
     // The socket exists before XWayland connects back to this compositor.
@@ -723,7 +722,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // while the beat is stale. Only where that state cannot be read from /proc is the old 1 Hz timer
     // kept: there an idle, healthy session would otherwise look frozen after the limit and abort.
     if watchdog::parked_probe_available() {
-        handle.insert_source(watchdog::ParkedMarker, |(), _, _| {})?;
+        handle.insert_source(watchdog::ParkedMarker, |(), (), _| {})?;
     } else {
         handle.insert_source(
             Timer::from_duration(watchdog::CHECK_INTERVAL),

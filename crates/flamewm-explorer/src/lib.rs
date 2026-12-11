@@ -468,7 +468,7 @@ impl Tab {
     }
     fn entry_row_of(&self, path:&Path) -> Option<usize> {
         let mut slot=self.path_index.borrow_mut();
-        if !slot.as_ref().is_some_and(|index|index.revision==self.revision) {
+        if slot.as_ref().is_none_or(|index| index.revision != self.revision) {
             let mut rows=HashMap::with_capacity(self.entries.len());
             for (row,entry) in self.entries.iter().enumerate() {
                 rows.entry(entry.path.clone()).or_insert(row);
@@ -481,7 +481,7 @@ impl Tab {
         // No query: every entry is a row, which keeps the count O(1) while a 100k-row listing is
         // still streaming in (each batch bumps the revision) and on every full projection.
         if self.search.is_empty() {return self.entries.len();}
-        self.with_matches(|rows|rows.len())
+        self.with_matches(<[usize]>::len)
     }
     /// Runs `f` over the filtered row indexes for the current revision and query. The index is
     /// rebuilt whenever either differs: every listing mutation bumps `revision`, and the query is

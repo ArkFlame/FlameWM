@@ -25,12 +25,12 @@ pub(super) fn round_popup_rgba(rgba: &mut [u8], width: usize, height: usize, rad
         let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
         let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
         if coverage < 1.0 {
-            px[3] = (px[3] as f32 * coverage).round() as u8;
+            px[3] = (f32::from(px[3]) * coverage).round() as u8;
         }
     }
 }
 
-/// What the compositor draws beneath one unmanaged (XWayland override-redirect) surface.
+/// What the compositor draws beneath one unmanaged (`XWayland` override-redirect) surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackdropTile {
     /// Nothing: the surface's own pixels composite over the real scene (windows included).

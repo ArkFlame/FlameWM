@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,7 @@ impl Backend for AudioBackend {
     fn wait_until_ready(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         let (lock, wake) = &*self.wake;
-        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if self.snapshot().availability == ServiceAvailability::Available {
                 return true;
@@ -58,7 +58,7 @@ impl Backend for AudioBackend {
             }
             guard = wake
                 .wait_timeout(guard, deadline - now)
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
@@ -99,7 +99,7 @@ fn same_write(left: &str, right: &str) -> bool {
 
 impl RequestQueue {
     fn push(&self, line: String) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.lines.len() == REQUEST_CAPACITY && !state.receiver_closed {
             if let Some(index) = state
                 .lines
@@ -112,7 +112,7 @@ impl RequestQueue {
             state = self
                 .changed
                 .wait(state)
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
         if state.receiver_closed {
             return false;
@@ -123,7 +123,7 @@ impl RequestQueue {
     }
 
     fn close(&self, receiver: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if receiver {
             state.receiver_closed = true;
         } else {
@@ -136,7 +136,7 @@ impl RequestQueue {
 impl Requests for RequestQueue {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(line) = state.lines.pop_front() {
                 self.changed.notify_one();
@@ -152,7 +152,7 @@ impl Requests for RequestQueue {
             state = self
                 .changed
                 .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             let _guard = callback_wake
                 .0
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             callback_wake.1.notify_all();
         }
         publish(&publisher, &snapshot);

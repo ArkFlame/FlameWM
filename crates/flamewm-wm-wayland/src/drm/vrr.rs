@@ -10,7 +10,7 @@
 //! * The range comes from the EDID monitor range when it is sane: whole Hz in `1..=1000`,
 //!   `min <= max`, and `max` reaching the current mode refresh within 1 Hz.
 //! * Otherwise the range falls back to `[40 % of mode refresh, mode refresh]`, with the 1 Hz floor.
-//! * All values are millihertz, the unit `frame_clock` uses (59.94 Hz = 59_940).
+//! * All values are millihertz, the unit `frame_clock` uses (59.94 Hz = `59_940`).
 //!
 //! Registered in `drm/mod.rs` and used by `sync_frame_clock` (see `docs/fusion/hunks/vrr-hooks.md`).
 

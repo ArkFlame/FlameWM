@@ -64,77 +64,6 @@ fn notify_message<A: dbus::arg::AppendAll>(
     Ok(msg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notify_message_expects_no_reply_and_targets_the_session() {
-        let session = "/org/freedesktop/login1/session/_31";
-        let msg = notify_message(session, "PauseDeviceComplete", (226u32, 0u32))
-            .expect("valid session path");
-        assert!(msg.get_no_reply());
-        assert_eq!(
-            msg.member().map(|member| member.to_string()).as_deref(),
-            Some("PauseDeviceComplete")
-        );
-        assert_eq!(
-            msg.interface().map(|iface| iface.to_string()).as_deref(),
-            Some(SESSION_IF)
-        );
-        assert_eq!(
-            msg.path().map(|path| path.to_string()).as_deref(),
-            Some(session)
-        );
-    }
-
-    #[test]
-    fn notify_message_rejects_an_invalid_session_path() {
-        let error = notify_message("not a path", "ReleaseControl", ())
-            .expect_err("an object path must start with /");
-        assert!(error.to_string().starts_with("invalid object path"));
-    }
-
-    #[test]
-    fn object_path_accepts_logind_session_paths() {
-        assert!(object_path("/org/freedesktop/login1/session/_3").is_ok());
-        assert!(object_path("no-leading-slash").is_err());
-    }
-
-    #[test]
-    fn session_lock_rules_match_the_session_lock_and_unlock_signals() {
-        let session = "/org/freedesktop/login1/session/_31";
-        let path = object_path(session).expect("valid session path");
-        for (member, text) in [("Lock", "Lock"), ("Unlock", "Unlock")] {
-            let rule = session_signal_rule(path.clone(), member);
-            let text_rule = rule.match_str();
-            assert!(text_rule.contains(&format!("interface='{SESSION_IF}'")));
-            assert!(text_rule.contains(&format!("member='{text}'")));
-            assert!(text_rule.contains(&format!("path='{session}'")));
-        }
-    }
-
-    #[test]
-    fn property_reads_get_the_short_budget_and_method_calls_keep_the_long_one() {
-        assert_eq!(timeout_for(CallKind::Property), Duration::from_millis(1500));
-        assert_eq!(timeout_for(CallKind::Method), Duration::from_secs(5));
-        assert!(timeout_for(CallKind::Property) < timeout_for(CallKind::Method));
-    }
-
-    #[test]
-    fn session_lock_event_names_map_to_the_matching_variant() {
-        assert_eq!(
-            SessionLockEvent::from_member("Lock"),
-            Some(SessionLockEvent::Lock)
-        );
-        assert_eq!(
-            SessionLockEvent::from_member("Unlock"),
-            Some(SessionLockEvent::Unlock)
-        );
-        assert_eq!(SessionLockEvent::from_member("PauseDevice"), None);
-    }
-}
-
 /// The match rule for one `Session` signal on `path`, sent by logind.
 #[cfg_attr(not(test), allow(dead_code))]
 fn session_signal_rule(path: dbus::Path<'static>, member: &'static str) -> MatchRule<'static> {
@@ -455,5 +384,76 @@ impl Bus for SystemBus {
 
     fn watch_fd(&self) -> Option<std::os::fd::RawFd> {
         Some(self.conn.channel().watch().fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_message_expects_no_reply_and_targets_the_session() {
+        let session = "/org/freedesktop/login1/session/_31";
+        let msg = notify_message(session, "PauseDeviceComplete", (226u32, 0u32))
+            .expect("valid session path");
+        assert!(msg.get_no_reply());
+        assert_eq!(
+            msg.member().map(|member| member.to_string()).as_deref(),
+            Some("PauseDeviceComplete")
+        );
+        assert_eq!(
+            msg.interface().map(|iface| iface.to_string()).as_deref(),
+            Some(SESSION_IF)
+        );
+        assert_eq!(
+            msg.path().map(|path| path.to_string()).as_deref(),
+            Some(session)
+        );
+    }
+
+    #[test]
+    fn notify_message_rejects_an_invalid_session_path() {
+        let error = notify_message("not a path", "ReleaseControl", ())
+            .expect_err("an object path must start with /");
+        assert!(error.to_string().starts_with("invalid object path"));
+    }
+
+    #[test]
+    fn object_path_accepts_logind_session_paths() {
+        assert!(object_path("/org/freedesktop/login1/session/_3").is_ok());
+        assert!(object_path("no-leading-slash").is_err());
+    }
+
+    #[test]
+    fn session_lock_rules_match_the_session_lock_and_unlock_signals() {
+        let session = "/org/freedesktop/login1/session/_31";
+        let path = object_path(session).expect("valid session path");
+        for (member, text) in [("Lock", "Lock"), ("Unlock", "Unlock")] {
+            let rule = session_signal_rule(path.clone(), member);
+            let text_rule = rule.match_str();
+            assert!(text_rule.contains(&format!("interface='{SESSION_IF}'")));
+            assert!(text_rule.contains(&format!("member='{text}'")));
+            assert!(text_rule.contains(&format!("path='{session}'")));
+        }
+    }
+
+    #[test]
+    fn property_reads_get_the_short_budget_and_method_calls_keep_the_long_one() {
+        assert_eq!(timeout_for(CallKind::Property), Duration::from_millis(1500));
+        assert_eq!(timeout_for(CallKind::Method), Duration::from_secs(5));
+        assert!(timeout_for(CallKind::Property) < timeout_for(CallKind::Method));
+    }
+
+    #[test]
+    fn session_lock_event_names_map_to_the_matching_variant() {
+        assert_eq!(
+            SessionLockEvent::from_member("Lock"),
+            Some(SessionLockEvent::Lock)
+        );
+        assert_eq!(
+            SessionLockEvent::from_member("Unlock"),
+            Some(SessionLockEvent::Unlock)
+        );
+        assert_eq!(SessionLockEvent::from_member("PauseDevice"), None);
     }
 }

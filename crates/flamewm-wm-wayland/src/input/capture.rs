@@ -1,6 +1,6 @@
 //! Pointer capture: while a window holds keyboard focus and either holds an active pointer lock or
 //! confine, or its client has hidden the cursor, the pointer stays inside that window's client rect.
-//! Games that hide the cursor (SDL, most under XWayland) otherwise let it leave the window.
+//! Games that hide the cursor (SDL, most under `XWayland`) otherwise let it leave the window.
 //!
 //! Cost per pointer motion: when nothing is captured, one thread-local `Option` check. A captured
 //! motion reads a cached window (id, surface, rect) and validates it in constant time: focus, the

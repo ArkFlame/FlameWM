@@ -546,7 +546,7 @@ impl ControlClient {
         decode_reply(&call, &WireReply { values })
     }
 
-    /// Sends a call with NO_REPLY_EXPECTED: fire-and-forget for coalesced per-frame updates. The
+    /// Sends a call with `NO_REPLY_EXPECTED`: fire-and-forget for coalesced per-frame updates. The
     /// host's refusal is not returned because the bus never sends one back.
     pub fn send_no_reply(&self, request: &ControlRequest) -> Result<(), ControlError> {
         let mut call = encode_call(request)?;
@@ -976,9 +976,9 @@ mod tests {
                 Ok(())
             }
         };
-        assert!(publish_with(&published, &panels(4), &mut send).is_err());
+        assert!(publish_with(&published, &panels(4), send).is_err());
         assert_eq!(published.borrow().panels, Some(3));
-        assert!(publish_with(&published, &panels(4), &mut send).is_ok());
+        assert!(publish_with(&published, &panels(4), send).is_ok());
         assert_eq!(published.borrow().panels, Some(4));
         assert_eq!(*calls.borrow(), 2);
         assert!(
