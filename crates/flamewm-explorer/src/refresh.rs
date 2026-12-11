@@ -171,11 +171,13 @@ fn poll_timeout_ms(
 /// size or time change under an unchanged name shows at once.
 pub const FULL_RESTAT_ROWS: usize = 500;
 /// Above `FULL_RESTAT_ROWS`, a refresh re-stats this many rows past a rotating cursor. The cursor
-/// advances one window per refresh, so every row is re-statted within one lap (about
-/// `rows / ROTATING_RESTAT_ROWS + 1` refreshes): a stale fact is bounded, never kept for good.
+/// advances one window per refresh and wraps to the top once the next window would pass the last
+/// row, so every row is re-statted within one lap (at most `rows / ROTATING_RESTAT_ROWS + 2`
+/// refreshes, counting the wrap): a stale fact is bounded, never kept for good.
 pub const ROTATING_RESTAT_ROWS: usize = 200;
 
-/// Sorted-listing indexes that a live refresh must lstat even when a cached fact exists.
+/// Sorted-listing indexes that a live refresh must lstat even when a cached fact exists. Named
+/// changes (see `FactCache::carry_into`) are lstat'ed on top of this window.
 #[must_use]
 pub fn restat_window(total: usize, rotation: usize) -> Range<usize> {
     if total <= FULL_RESTAT_ROWS {
@@ -189,9 +191,13 @@ pub fn restat_window(total: usize, rotation: usize) -> Range<usize> {
 #[must_use]
 pub fn next_rotation(total: usize, rotation: usize) -> usize {
     if total <= FULL_RESTAT_ROWS {
+        return 0;
+    }
+    let next = rotation % total + ROTATING_RESTAT_ROWS;
+    if next >= total {
         0
     } else {
-        (rotation + ROTATING_RESTAT_ROWS) % total
+        next
     }
 }
 
@@ -206,8 +212,9 @@ pub fn reusable(fresh: &Entry, known: &Entry) -> bool {
 /// name that is not UTF-8) the change set is unknown and the rotating window bounds staleness.
 pub const MAX_CHANGED_NAMES: usize = 256;
 
-/// Names of the direct children the burst changed, or `None` when they are unknown. Overflow and
-/// invalidation carry no names; a nameless event touches the folder itself, not a child.
+/// Names of the direct children the burst changed, or `None` when they are unknown. Overflow,
+/// invalidation, an empty or non-UTF-8 name, and passing the cap all yield `None` (unknown), which
+/// is the safe fallback: the rotating window then bounds staleness.
 #[must_use]
 pub fn changed_names(events: &[WatchEvent]) -> Option<Vec<OsString>> {
     let mut names: Vec<OsString> = Vec::new();
@@ -250,8 +257,9 @@ pub fn union_changed(
 
 /// Facts of the last complete listing of one folder, kept by the scan worker. A live refresh lists
 /// names again (cheap readdir) and copies the cached size, time and lock state onto rows whose name
-/// and kind are unchanged. Only new names and the changed names are lstat'ed. When the watcher
-/// cannot name the changes (overflow, invalidation, cap), the rotating window bounds staleness.
+/// and kind are unchanged. Only new names, the changed names and the rotating window are lstat'ed.
+/// When the watcher cannot name the changes (overflow, invalidation, cap), the window alone bounds
+/// staleness.
 #[derive(Debug, Default)]
 pub struct FactCache {
     path: PathBuf,
@@ -260,9 +268,10 @@ pub struct FactCache {
 }
 
 impl FactCache {
-    /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. With
-    /// `changed` names known, only those names (and new rows) stay pending; otherwise the rotating
-    /// window stays pending. Returns how many rows were carried.
+    /// Copies cached facts onto a fresh, sorted listing whose rows are all still pending. The rotating
+    /// window always stays pending, and the `changed` names (when known) stay pending too, so a named
+    /// change is seen at once even when its row sits outside the window. Returns how many rows were
+    /// carried.
     pub fn carry_into(
         &self,
         dir: &Path,
@@ -272,10 +281,7 @@ impl FactCache {
         if self.path != dir {
             return 0;
         }
-        let window = match changed {
-            Some(_) => 0..0,
-            None => restat_window(listing.len(), self.rotation),
-        };
+        let window = restat_window(listing.len(), self.rotation);
         let named: HashSet<&OsStr> = changed
             .unwrap_or_default()
             .iter()
@@ -737,22 +743,28 @@ mod fact_cache_tests {
         assert_eq!(restat_window(10_000, 0), 0..200);
         assert_eq!(restat_window(10_000, 200), 200..400);
         assert_eq!(restat_window(10_000, 9_900), 9_900..10_000);
-        assert_eq!(next_rotation(10_000, 9_900), 100);
+        assert_eq!(next_rotation(10_000, 9_700), 9_900);
+        // 9_900 + 200 passes the last row: the cursor wraps to the top.
+        assert_eq!(next_rotation(10_000, 9_900), 0);
         assert_eq!(restat_window(10_000, 10_100), 100..300);
     }
 
     #[test]
     fn every_row_is_restatted_within_one_lap() {
-        let total = 1_037;
-        let mut rotation = 0;
-        let mut seen = vec![false; total];
-        for _ in 0..(total / ROTATING_RESTAT_ROWS + 2) {
-            for index in restat_window(total, rotation) {
-                seen[index] = true;
+        // Starts at the last row so the first step is a one-row tail and the wrap to 0 is exercised.
+        // Hand check: 501 -> 500, 0, 200, 400 (4 steps); 700 -> 699, 0, 200, 400, 600 (5);
+        // 1037 -> 1036, 0, 200, 400, 600, 800, 1000 (7); 2000 -> 1999, 0..=1800 by 200, 1800 wraps (12).
+        for total in [501_usize, 700, 1_037, 2_000] {
+            let mut rotation = total - 1;
+            let mut seen = vec![false; total];
+            for _ in 0..(total / ROTATING_RESTAT_ROWS + 2) {
+                for index in restat_window(total, rotation) {
+                    seen[index] = true;
+                }
+                rotation = next_rotation(total, rotation);
             }
-            rotation = next_rotation(total, rotation);
+            assert!(seen.iter().all(|&s| s), "total {total} left a row unrestatted");
         }
-        assert!(seen.iter().all(|&s| s));
     }
 
     #[test]
@@ -842,17 +854,21 @@ mod fact_cache_tests {
     }
 
     #[test]
-    fn named_refresh_restats_only_the_named_rows() {
+    fn named_refresh_restats_the_named_rows_and_the_window() {
         let dir = Path::new("/d");
         let cache = FactCache::after_listing(None, dir, &folder(600));
         let mut fresh = readdir(600);
-        let changed = [OsString::from("f5")];
-        // Names known: the rotating window (rows 0..200) is not re-stat'ed, only f5 is pending.
-        assert_eq!(cache.carry_into(dir, &mut fresh, Some(&changed[..])), 599);
+        let changed = [OsString::from("f5"), OsString::from("f300")];
+        // Names known: the window (rows 0..200, rotation 0) stays pending and so do the named rows
+        // f5 (inside it) and f300 (outside it). Pending = 200 + 1 = 201, carried = 600 - 201 = 399.
+        assert_eq!(cache.carry_into(dir, &mut fresh, Some(&changed[..])), 399);
+        assert!(fresh[0].facts_pending);
         assert!(fresh[5].facts_pending);
-        assert!(!fresh[0].facts_pending);
-        assert!(!fresh[199].facts_pending);
-        assert_eq!(fresh[300].size, 300);
+        assert!(fresh[199].facts_pending);
+        assert!(!fresh[200].facts_pending);
+        assert!(fresh[300].facts_pending);
+        assert!(!fresh[400].facts_pending);
+        assert_eq!(fresh[400].size, 400);
     }
 
     #[test]

@@ -144,7 +144,7 @@ impl ExplorerApp {
     pub(crate) fn request_listing(&mut self) {
         self.pending_navigation=None;
         self.pending_directory_dirty=false;
-        let changed=self.pending_directory_names.take();
+        let mut changed=self.pending_directory_names.take();
         // A live refresh keeps the rows on screen: the worker sends one complete listing in display
         // order and the UI merge-updates it. A fresh load (empty pane or new path) still streams
         // batches so its first rows paint early.
@@ -159,6 +159,9 @@ impl ExplorerApp {
             return;
         }
         if self.watched.as_ref()!=Some(&path) {
+            // A new folder: names the old folder's watcher reported must not reach this scan.
+            changed=None;
+            self.pending_directory_names=None;
             self.watched=Some(path.clone());
             self.watch=self.events.as_ref().and_then(|(tx,wake)|{
                 let (tx,wake)=(tx.clone(),wake.try_clone().ok()?);
