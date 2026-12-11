@@ -10,3 +10,7 @@ FULLSCREEN (agent a38bf61948828735e):
 - Yellow: no yellow literal in render/drm; likely uncovered backdrop; unconfirmed.
 BADGE: flamewm-shell/src/launch_feedback.rs: animation 120 ms x4 frames (:27,:401); static = pin frame 0 + skip indicator_deadline; game_mode.rs:23/36 focused_fullscreen/observe exist but have no callers -> wire to hide badge.
 MARQUEE desktop side (agent a9622e2e50db95eab): per-motion doc/tile writes already 0 with compositor band; fallback path (no capability) writes node per motion; sync_selection_visuals full BTreeSet eq per call; refresh_all every flush (refresh.rs:220) suspect; Ctrl-drag first step may replace selection (confirm intent). Added 3 tests rubber.rs (UNBUILT).
+
+## Input capture (agent aa7962f819784badb) UNBUILT
+reveal_desktop now refocus()+capture_owner_transition(); root cause: minimised game stayed keyboard-focused so lock/capture/hidden cursor survived. pointer.rs: CAPTURE_OWNER_GENERATION, capture_owner_transition (bump gen, drop stale lock hint, re-hit-test w/o motion, reset Hidden cursor), relative_target no longer falls back to non-keyboard-owner. Tests capture_owner_tests.
+OPEN: stamp generation onto deferred resync (capture.rs drain_capture_resync / state/mod.rs capture_resync_pending); cursor stays desktop after returning to game until client re-sends hidden cursor; hover-only windows lose relative deltas (intended).
