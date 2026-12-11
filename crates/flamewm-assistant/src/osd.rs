@@ -103,10 +103,11 @@ impl Osd {
         self.frame = 0;
     }
 
-    /// True only while visible: the host runs the frame timer only then.
+    /// True only while visible and breathing: the host runs the frame timer only then. Under
+    /// reducedMotion a visible OSD is painted once on show and never ticks again.
     #[must_use]
     pub const fn wants_timer(&self) -> bool {
-        !matches!(self.state, OsdState::Hidden)
+        self.breathing && !matches!(self.state, OsdState::Hidden)
     }
 
     /// Route Esc or a click. Returns the action the voice flow must perform.
@@ -126,7 +127,7 @@ impl Osd {
 
     /// Advance one animation frame. Returns true when the surface needs a repaint.
     pub fn tick(&mut self) -> bool {
-        if !self.wants_timer() || !self.breathing {
+        if !self.wants_timer() {
             return false;
         }
         self.frame = self.frame.wrapping_add(1) % BREATH_FRAMES;
@@ -154,7 +155,7 @@ impl Osd {
             OsdState::Speaking => ("Speaking...", "Click to stop"),
         };
         OsdFrame {
-            visible: self.wants_timer(),
+            visible: !matches!(self.state, OsdState::Hidden),
             character: Rect {
                 left: cx - diameter as i32 / 2,
                 top: cy - diameter as i32 / 2,
@@ -332,6 +333,17 @@ mod tests {
             assert_eq!(osd.view().character.size, BASE_DIAMETER);
         }
         assert_eq!(osd.state(), OsdState::Listening);
+    }
+
+    #[test]
+    fn reduced_motion_visible_osd_is_shown_but_arms_no_timer() {
+        let mut osd = Osd::new();
+        osd.set_motion(0);
+        osd.show(OsdState::Working);
+        assert!(osd.view().visible, "the OSD itself stays visible");
+        assert!(!osd.wants_timer(), "no frame timer under reducedMotion");
+        osd.show(OsdState::Hidden);
+        assert!(!osd.view().visible);
     }
 
     #[test]

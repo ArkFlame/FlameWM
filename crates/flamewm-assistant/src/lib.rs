@@ -64,6 +64,8 @@ const HEIGHT: u32 = 780;
 const WHEEL_STEP: isize = 3;
 /// A UI-thread step at or above this length is logged to stderr.
 const SEND_STALL_LOG: Duration = Duration::from_millis(50);
+/// Working-animation step. The label changes once per step, so this is also the repaint rate.
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Settings `accent` default; keep equal to `DEFAULT_ACCENT` in `flamewm-platform/src/settings.rs`.
 const ACCENT_RGB: u32 = flamewm_api::settings::DEFAULT_ACCENT_RGB;
 const KEY_TINT: u32 = 0x00ff_ffff;
@@ -93,8 +95,9 @@ struct Assistant {
     working: bool,
     /// Working-animation step; counts up while a turn runs.
     phase: u32,
-    /// Cleared when the turn ends so its ticker thread exits.
-    ticking: Arc<std::sync::atomic::AtomicBool>,
+    /// Generation of the live working ticker. Starting a turn or ending one bumps it; a ticker
+    /// thread exits as soon as the shared value no longer equals the generation it was started with.
+    ticker_gen: Arc<std::sync::atomic::AtomicU64>,
     cancel: CancelToken,
     notice: String,
     tts_on: bool,
@@ -162,7 +165,7 @@ impl Assistant {
             input: String::new(),
             working: false,
             phase: 0,
-            ticking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ticker_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cancel: CancelToken::new(),
             notice: String::new(),
             tts_on: false,
@@ -270,25 +273,30 @@ impl Assistant {
             .collect()
     }
 
-    /// Sends a `Tick` every 400 ms until the turn ends, so the working text animates.
+    /// Sends a `Tick` every second while a turn runs, so the working text animates. Each start takes
+    /// a new generation; an older ticker sees the change and exits, so only one ticker ever sends.
     fn start_ticker(&self) {
         use std::sync::atomic::Ordering;
-        self.ticking.store(true, Ordering::Relaxed);
-        let (bus, ticking) = (self.bus.clone(), self.ticking.clone());
+        let generation = self.ticker_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let (bus, ticker_gen) = (self.bus.clone(), self.ticker_gen.clone());
         thread::spawn(move || {
-            while ticking.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(400));
-                if ticking.load(Ordering::Relaxed) {
+            while ticker_gen.load(Ordering::Acquire) == generation {
+                thread::sleep(TICK_INTERVAL);
+                if ticker_gen.load(Ordering::Acquire) == generation {
                     bus.send(Msg::Tick);
                 }
             }
         });
     }
 
+    /// Retires the live ticker, if any, by moving the generation on.
+    fn stop_ticker(&self) {
+        self.ticker_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn finish_turn(&mut self, result: Result<String, AssistantError>, label: &str) {
         self.working = false;
-        self.ticking
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stop_ticker();
         let partial = self.history.take_pending().unwrap_or_default();
         match result {
             Ok(text) => {
@@ -878,8 +886,15 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             let mut app = wake_app.borrow_mut();
             let mut changed = false;
             while let Ok(msg) = rx.try_recv() {
-                app.on_msg(msg);
-                changed = true;
+                if matches!(msg, Msg::Tick) {
+                    // A tick repaints only when the visible working label moves.
+                    let before = app.phase;
+                    app.on_msg(msg);
+                    changed |= app.working && working_label_changed(before, app.phase);
+                } else {
+                    app.on_msg(msg);
+                    changed = true;
+                }
             }
             if changed {
                 app.paint(doc)?;
@@ -887,4 +902,22 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             Ok(())
         },
     )
+}
+
+/// True when two working-animation steps show different text, so the header needs a repaint.
+fn working_label_changed(before: u32, after: u32) -> bool {
+    chat_header::working_text(before) != chat_header::working_text(after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_label_repaints_only_when_its_text_moves() {
+        assert!(working_label_changed(0, 1), "dots appear");
+        assert!(!working_label_changed(3, 3), "same step is not a change");
+        assert!(working_label_changed(3, 4), "dots reset to none on the next step");
+        assert!(!working_label_changed(0, 4), "a full dot cycle shows the same text");
+    }
 }

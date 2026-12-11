@@ -149,6 +149,15 @@ impl FrameTimer {
         self.pending = 0;
     }
 
+    /// Frames run only while the OSD is visible and breathing (`Osd::wants_timer`).
+    fn set_visible(&mut self, visible: bool) {
+        if visible {
+            self.show();
+        } else {
+            self.hide();
+        }
+    }
+
     /// True only when a timer must be registered; guards against duplicate arms.
     fn arm(&mut self) -> bool {
         if !self.visible || self.armed {
@@ -276,6 +285,8 @@ fn tick(
     frames: &Rc<RefCell<FrameTimer>>,
     handle: &ReactorHandle,
 ) -> Result<(), UiBackendError> {
+    // A state change repaints once, including under reducedMotion where no frame ever advances.
+    let mut changed = false;
     for line in host.rx.try_iter().collect::<Vec<_>>() {
         if line == state_word(OsdState::Hidden) {
             host.osd.hide();
@@ -292,18 +303,25 @@ fn tick(
             continue;
         };
         host.osd.show(state);
+        changed = true;
         place(runtime, host.surface, state)?;
         runtime.show(host.surface)?;
-        frames.borrow_mut().show();
+    }
+    // The frame timer is registered only while breathing; a motion change may start or stop it.
+    let animating = host.osd.wants_timer();
+    frames.borrow_mut().set_visible(animating);
+    if animating {
         if let Err(error) = arm_timer(handle, frames) {
             frames.borrow_mut().hide();
             return Err(error);
         }
     }
-    for _ in 0..frames.borrow_mut().take_pending() {
-        host.osd.tick();
+    let pending = frames.borrow_mut().take_pending();
+    let mut advanced = false;
+    for _ in 0..pending {
+        advanced |= host.osd.tick();
     }
-    if host.osd.wants_timer() {
+    if host.osd.view().visible && (changed || advanced) {
         let frame: OsdFrame = host.osd.view();
         runtime.with_document(host.surface, |doc| osd::paint(&frame, doc))?;
         runtime.mark_full(host.surface)?;
