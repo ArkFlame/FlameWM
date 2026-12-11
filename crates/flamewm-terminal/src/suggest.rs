@@ -503,6 +503,15 @@ fn run_store_writer(path: &Path, inbox: &Receiver<StoreJob>, trigger: &AtomicU64
         match job {
             StoreJob::Append(line) => {
                 let Ok(size) = append(path, &line) else {
+                    // Once per process: a full or read-only disk must not flood stderr with one line per use.
+                    static REPORTED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !REPORTED.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "terminal history: cannot append to {}; uses are dropped",
+                            path.display()
+                        );
+                    }
                     continue;
                 };
                 if size > limit && compact(path).is_ok() {
@@ -664,6 +673,8 @@ impl History {
 
     /// Counts one use of `command` in the store. Filtered commands are not stored. Only enqueues the line for the
     /// store writer, so the UI thread never waits on the lock; this window sees the use at its next `refresh`.
+    /// The window's own line is visible once the writer has landed it and the next sync runs; `refresh` runs
+    /// that sync at most once a second (`REFRESH_EVERY`), so it can take up to 1 s after the writer lands.
     /// Errs only when the writer thread is gone.
     pub fn record(&mut self, command: &str) -> io::Result<()> {
         if !admissible(command) {
@@ -997,6 +1008,9 @@ mod tests {
         second.record("git commit -m x").unwrap();
         second.flush().unwrap();
         first.flush().unwrap();
+        // `second.flush()` only waits for second's own writer: first's queued lines may land after it. The
+        // final sync applies everything in the store, so `second` sees first's uses too.
+        second.sync().unwrap();
         assert_eq!(first.uses("git status"), Some(2));
         assert_eq!(first.uses("git commit -m x"), Some(3));
         assert_eq!(second.uses("git status"), Some(2));

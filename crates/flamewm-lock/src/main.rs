@@ -146,44 +146,64 @@ fn present_wayland(username: &str) -> ExitCode {
     use flamewm_lock::document;
     use flamewm_lock::present::paint_document;
     use flamewm_lock::wayland;
+    use flamewm_render_core::RuntimeDocument;
     use flamewm_ui_document::UiDocumentView;
+
+    /// What the frame closure reuses between repaints.
+    #[derive(Default)]
+    struct FrameBase {
+        /// The compiled lock template, decoded on the first paint and kept.
+        template: Option<RuntimeDocument>,
+        /// The template with the settings-derived content applied, for one output size.
+        sized: Option<(u32, u32, RuntimeDocument)>,
+    }
 
     // Settings load after the lock request (see `wayland::run_with`) and feed the frame closure.
     let shared = Rc::new(RefCell::new(flamewm_lock::settings::LockSettings::default()));
     let painted = Rc::clone(&shared);
-    // The blurred wallpaper is about 90% of a repaint (about 200 ms at 1080p), and it only changes with
-    // the settings or the output size, so keep the last one instead of re-blurring on every keystroke.
-    let backgrounds: Rc<RefCell<Option<(u32, u32, flamewm_ui_document::RuntimeImage)>>> =
-        Rc::new(RefCell::new(None));
-    let stale = Rc::clone(&backgrounds);
+    // The frame closure keeps the decoded lock template for the process, and for each output size
+    // the document with its settings-derived content already applied: the blurred wallpaper (about
+    // 90% of a repaint, about 200 ms at 1080p), the layout and the icons. Those change only with the
+    // settings or the output size, so a repaint clones the cached document and applies just the view.
+    let bases: Rc<RefCell<FrameBase>> = Rc::new(RefCell::new(FrameBase::default()));
+    let stale = Rc::clone(&bases);
     // A second handle survives the frame closure so the cache can be emptied on unlock, before
     // this function returns, rather than at process teardown.
-    let cache = Rc::clone(&backgrounds);
+    let cache = Rc::clone(&bases);
     let load = move || {
         let loaded = session::load_settings();
         *shared.borrow_mut() = loaded.clone();
-        *stale.borrow_mut() = None;
+        // Settings feed the applied document, so the per-size entry goes; the template does not.
+        stale.borrow_mut().sized = None;
         loaded
     };
     let result = wayland::run(load, username, move |view, width, height| {
         let current = painted.borrow();
         let settings = &*current;
-        let template = document::template()?;
-        let mut runtime = template.into_runtime_document();
-        let background = {
-            let mut cache = backgrounds.borrow_mut();
-            match cache.as_ref() {
-                Some((w, h, image)) if (*w, *h) == (width, height) => image.clone(),
-                _ => {
-                    let image = document::background_image(settings, width, height);
-                    *cache = Some((width, height, image.clone()));
-                    image
-                }
+        let mut guard = bases.borrow_mut();
+        let base = &mut *guard;
+        if base.template.is_none() {
+            base.template = Some(document::template()?.into_runtime_document());
+        }
+        if !matches!(&base.sized, Some((w, h, _)) if (*w, *h) == (width, height)) {
+            let template = base
+                .template
+                .as_ref()
+                .ok_or_else(|| "lock template missing".to_string())?;
+            let mut runtime = template.clone();
+            let background = document::background_image(settings, width, height);
+            {
+                let mut access = UiDocumentView::from_runtime(&mut runtime, None);
+                document::apply_document(&mut access, settings, width, height, background)?;
             }
+            base.sized = Some((width, height, runtime));
+        }
+        let Some((_, _, sized)) = base.sized.as_ref() else {
+            return Err("lock document missing for this size".to_string());
         };
+        let mut runtime = sized.clone();
         {
             let mut access = UiDocumentView::from_runtime(&mut runtime, None);
-            document::apply_document(&mut access, settings, width, height, background)?;
             document::apply_view(&mut access, view)?;
             // The lock has no power actions on Wayland: the idle view keeps the rows disabled and
             // hides the confirm dialog and the Other list, which the document ships visible.
@@ -195,10 +215,10 @@ fn present_wayland(username: &str) -> ExitCode {
         }
         paint_document(&runtime, width, height, 1.0)
     });
-    // The lock surfaces are gone on either outcome. Drop the cached output-sized raster and the
+    // The lock surfaces are gone on either outcome. Drop the cached documents and the
     // process-local decoded wallpapers (built-in and custom) before returning; a later lock show
     // re-reads the same bytes, so the pixels are unchanged.
-    cache.borrow_mut().take();
+    *cache.borrow_mut() = FrameBase::default();
     document::release_wallpaper_caches();
     match result {
         Ok(()) => ExitCode::SUCCESS,

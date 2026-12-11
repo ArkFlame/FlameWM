@@ -276,9 +276,16 @@ impl ShellLoop {
         let due = self
             .usage_probed_at
             .is_none_or(|at| now.duration_since(at) >= USAGE_PROBE_INTERVAL);
-        // One probe at a time. While one runs, `usage_probed_at` stays old, so the next probe is due as
-        // soon as the result lands.
-        if !(due || settings_changed) || self.usage_probe_inflight.is_some() {
+        // One probe at a time. `usage_probed_at` is set when a probe spawns. A settings change that lands
+        // while a probe runs clears it, so the next call after that result lands probes again with the new
+        // settings.
+        if self.usage_probe_inflight.is_some() {
+            if settings_changed {
+                self.usage_probed_at = None;
+            }
+            return;
+        }
+        if !(due || settings_changed) {
             return;
         }
         self.usage_probed_at = Some(now);

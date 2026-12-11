@@ -423,6 +423,16 @@ pub fn lower_commands<'a>(
 /// hairline stays visible.
 #[must_use]
 pub fn snap_commands(commands: &[PaintCommand], scale: f32) -> Vec<PaintCommand> {
+    let mut snapped = commands.to_vec();
+    snap_commands_in_place(&mut snapped, scale);
+    snapped
+}
+
+/// [`snap_commands`] without the copy: the caller owns `commands` and snaps them where they lie.
+///
+/// Text and family strings are not cloned, so a frame that is built and consumed once keeps
+/// its existing allocations.
+pub fn snap_commands_in_place(commands: &mut [PaintCommand], scale: f32) {
     fn snap(value: f32, scale: f32) -> f32 {
         (value * scale).round() / scale
     }
@@ -439,105 +449,36 @@ pub fn snap_commands(commands: &[PaintCommand], scale: f32) -> Vec<PaintCommand>
             height: (bottom - y).max(1.0 / scale),
         }
     }
-    commands
-        .iter()
-        .map(|command| match *command {
-            PaintCommand::FillRect {
-                rect,
-                color,
-                radius,
-            } => PaintCommand::FillRect {
-                rect: snap_rect(rect, scale),
-                color,
-                radius: snap(radius, scale),
-            },
+    for command in commands {
+        match command {
+            PaintCommand::FillRect { rect, radius, .. }
+            | PaintCommand::NodeBackdrop { rect, radius, .. } => {
+                *rect = snap_rect(*rect, scale);
+                *radius = snap(*radius, scale);
+            }
             PaintCommand::StrokeRect {
                 rect,
-                color,
                 width,
                 radius,
-            } => PaintCommand::StrokeRect {
-                rect: snap_rect(rect, scale),
-                color,
-                width: snap(width, scale).max(1.0 / scale),
-                radius: snap(radius, scale),
-            },
-            PaintCommand::ScrollbarThumb { rect, horizontal } => PaintCommand::ScrollbarThumb {
-                rect: snap_rect(rect, scale),
-                horizontal,
-            },
-            PaintCommand::ScrollbarTrack { rect, horizontal } => PaintCommand::ScrollbarTrack {
-                rect: snap_rect(rect, scale),
-                horizontal,
-            },
-            PaintCommand::NodeBackdrop {
-                rect,
-                radius,
-                blur_percent,
-                opacity,
-                node,
-            } => PaintCommand::NodeBackdrop {
-                rect: snap_rect(rect, scale),
-                radius: snap(radius, scale),
-                blur_percent,
-                opacity,
-                node,
-            },
-            PaintCommand::Text {
-                x,
-                y,
-                color,
-                size,
-                weight,
-                ref text,
-                ref family,
-            } => PaintCommand::Text {
-                x: snap(x, scale),
-                y: snap(y, scale),
-                color,
-                size,
-                weight,
-                text: text.clone(),
-                family: family.clone(),
-            },
-            PaintCommand::TextShadow {
-                x,
-                y,
-                color,
-                size,
-                weight,
-                blur_radius,
-                ref text,
-            } => PaintCommand::TextShadow {
-                x: snap(x, scale),
-                y: snap(y, scale),
-                color,
-                size,
-                weight,
-                blur_radius,
-                text: text.clone(),
-            },
-            PaintCommand::Image {
-                rect,
-                asset,
-                node,
-                revision,
-                treatment,
-                tint,
-            } => PaintCommand::Image {
-                rect: snap_rect(rect, scale),
-                asset,
-                node,
-                revision,
-                treatment,
-                tint,
-            },
-            PaintCommand::PushClip { rect } => PaintCommand::PushClip {
-                rect: snap_rect(rect, scale),
-            },
-            PaintCommand::PopClip => PaintCommand::PopClip,
-        })
-        .collect()
+                ..
+            } => {
+                *rect = snap_rect(*rect, scale);
+                *width = snap(*width, scale).max(1.0 / scale);
+                *radius = snap(*radius, scale);
+            }
+            PaintCommand::ScrollbarThumb { rect, .. }
+            | PaintCommand::ScrollbarTrack { rect, .. }
+            | PaintCommand::Image { rect, .. }
+            | PaintCommand::PushClip { rect } => {
+                *rect = snap_rect(*rect, scale);
+            }
+            PaintCommand::Text { x, y, .. } | PaintCommand::TextShadow { x, y, .. } => {
+                *x = snap(*x, scale);
+                *y = snap(*y, scale);
+            }
+            PaintCommand::PopClip => {}
+        }
+    }
 }
 
 #[cfg(test)]
