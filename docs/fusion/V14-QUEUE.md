@@ -263,3 +263,6 @@ gpu_select.rs: DiscreteOverIntegrated gated by SelectionInput.prefer_discrete (F
 
 ## device.rs prefer_discrete wiring (a247ca005a45af531) UNBUILT
 Both production SelectionInput literals (plan ~391, recover ~431) now pass gpu_select::prefer_discrete_enabled(); test literals already false/true. Open note: the tie-break key min_by_key(Reverse(scanout), integrated, dev_id) now uses the real sysfs integrated bit even with the flag off; verify against the old internal-panel proxy if hybrid default pick must be bit-identical to .44.
+
+## GPU tie-break restored flag-off (a2c63f007705dbb97) UNBUILT
+device.rs gpu_facts(caps, prefer_discrete): flag off feeds cap.internal_panel (0.2.44 proxy), flag on feeds sysfs cap.integrated; test flag_off_tie_break_uses_the_044_panel_proxy_on_a_hybrid_fixture. Default hybrid pick now equals .44. Pending: lock launcher (a83aa8410fc986160), fence audit (aed1b1347eacc0ff4), marquee damage_plan (a08845cb15841f0c5), pointer-capture audit (a07ca8647bacb7b9d).
