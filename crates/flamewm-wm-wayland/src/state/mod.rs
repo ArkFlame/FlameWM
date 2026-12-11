@@ -299,6 +299,13 @@ impl GeometryTransaction {
             .is_some_and(|at| now.saturating_duration_since(at) >= GEOMETRY_ACK_TIMEOUT)
     }
 
+    /// Time left before this configure's own deadline; `None` once it has elapsed or none is outstanding.
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.since
+            .map(|at| (at + GEOMETRY_ACK_TIMEOUT).saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
     /// Completes the transaction, whether the client acked or the deadline elapsed.
     pub(crate) fn finish(&mut self) {
         self.waiting_id = None;
@@ -1576,6 +1583,12 @@ impl State {
         if !matches!(self.grab, Some(Grab::Resize { id: grabbed, .. }) if grabbed == id) {
             return false;
         }
+        // The hold lasts only while the tracked configure is outstanding. Its ack or the geometry
+        // deadline (`GEOMETRY_ACK_TIMEOUT`, settled before this check) releases it, so an
+        // unresponsive client can never hold the final size past that bound.
+        if self.geometry_txn.waiting_id() != Some(id) {
+            return false;
+        }
         let Some(surface) = self.toplevel(id) else {
             return false;
         };
@@ -1600,18 +1613,25 @@ impl State {
     fn note_geometry_configure(&mut self, id: WindowId, key: GeometryKey, serial: Serial) {
         self.geometry_txn
             .begin(id, key, u32::from(serial), Instant::now());
-        self.arm_geometry_timeout();
+        self.arm_geometry_timeout(GEOMETRY_ACK_TIMEOUT);
     }
 
-    fn arm_geometry_timeout(&mut self) {
+    fn arm_geometry_timeout(&mut self, wait: Duration) {
         if self.geometry_timer_armed.replace(true) {
             return;
         }
         let inserted = self.loop_handle.insert_source(
-            smithay::reexports::calloop::timer::Timer::from_duration(GEOMETRY_ACK_TIMEOUT),
+            smithay::reexports::calloop::timer::Timer::from_duration(wait),
             |_, (), state| {
                 state.geometry_timer_armed.set(false);
-                state.settle_geometry_transaction(Instant::now());
+                let now = Instant::now();
+                state.settle_geometry_transaction(now);
+                // An older timer can fire inside a newer configure's window (it was armed before that
+                // configure began). Re-arm for the rest of this configure's own deadline, so the bound
+                // holds for every configure and no hold waits on a poll.
+                if let Some(left) = state.geometry_txn.remaining(now) {
+                    state.arm_geometry_timeout(left);
+                }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
         );
@@ -2224,6 +2244,23 @@ mod geometry_transaction_tests {
         assert_eq!(txn.waiting_id(), None);
         // A late ack cannot revive the finished transaction or send a duplicate configure.
         assert!(txn.is_duplicate(9, key));
+    }
+
+    #[test]
+    fn a_stale_timer_wake_leaves_the_newer_configure_its_full_deadline() {
+        let start = Instant::now();
+        let key = GeometryKey::new((800, 600), false, true, false, false);
+        let mut txn = GeometryTransaction::default();
+        txn.begin(9, key, 44, start);
+
+        // A timer armed for an older configure fires 100 ms into this one's window.
+        let wake = start + Duration::from_millis(100);
+        assert!(!txn.expired(wake));
+        assert_eq!(
+            txn.remaining(wake),
+            Some(GEOMETRY_ACK_TIMEOUT - Duration::from_millis(100))
+        );
+        assert_eq!(txn.remaining(start + GEOMETRY_ACK_TIMEOUT), None);
     }
 
     #[test]
