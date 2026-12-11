@@ -134,19 +134,22 @@ pub(super) fn root_event_mask() -> EventMask {
 }
 
 impl<C: Connection> Wm<'_, C> {
+    /// Whether the active client is fullscreen. A map lookup only: no X request, no allocation.
+    fn fullscreen_active(&self) -> bool {
+        self.active
+            .and_then(|client| self.clients.get(&client))
+            .is_some_and(|state| {
+                state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
+            })
+    }
+
     /// Samples the pointer and updates the dwell for the corner under it. Runs on every raw
     /// motion record and on a due dwell, since a resting pointer sends no motion.
     pub(super) fn hot_corner_sample(&mut self) -> Result<(), ReplyError> {
         if !self.hot_corner.corners {
             return Ok(());
         }
-        let fullscreen_active = self
-            .active
-            .and_then(|client| self.clients.get(&client))
-            .is_some_and(|state| {
-                state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
-            });
-        if !corner_sampling_allowed(fullscreen_active) {
+        if !corner_sampling_allowed(self.fullscreen_active()) {
             return self.hot_corner_update(None);
         }
         let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
@@ -169,7 +172,15 @@ impl<C: Connection> Wm<'_, C> {
             self.hot_corner = HotCornerState::new();
         }
         self.hot_corner.corners = corners;
-        let motion = raw_motion_selected(corners, shake);
+        // Corners that cannot fire (fullscreen client, see `corner_sampling_allowed`) do not need
+        // raw motion, so a corners-only fullscreen session stops waking the loop per mouse sample.
+        let corners_live = corners && corner_sampling_allowed(self.fullscreen_active());
+        if corners && !corners_live && self.hot_corner.dwell_deadline.is_some() {
+            // Entering fullscreen cancels a pending dwell. Raw samples used to do this on the next
+            // motion; with the selection dropped, do it here so a dwell cannot outlive the gate.
+            self.hot_corner_update(None)?;
+        }
+        let motion = raw_motion_selected(corners_live, shake);
         if motion != self.hot_corner.root_motion {
             self.hot_corner.root_motion = motion;
             // Without XInput there is no raw feed, and hot corners stay inert.
@@ -363,6 +374,21 @@ mod tests {
         assert!(raw_motion_selected(false, true), "shake alone");
         assert!(raw_motion_selected(true, true), "both");
         assert!(!raw_motion_selected(false, false), "neither: deselected");
+    }
+
+    #[test]
+    fn fullscreen_drops_raw_motion_for_corners_but_keeps_shake() {
+        // Mirrors `tick_hot_corner`: corners count only while sampling is allowed.
+        let selected = |corners: bool, fullscreen: bool, shake: bool| {
+            raw_motion_selected(corners && corner_sampling_allowed(fullscreen), shake)
+        };
+        assert!(selected(true, false, false), "corners, windowed");
+        assert!(!selected(true, true, false), "corners, fullscreen: no wake");
+        assert!(
+            selected(true, true, true),
+            "shake keeps raw motion in fullscreen"
+        );
+        assert!(selected(false, false, true), "shake alone, windowed");
     }
 
     #[test]
