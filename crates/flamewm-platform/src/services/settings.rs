@@ -28,18 +28,38 @@ pub struct SettingsService {
     /// Advances on every change to what `snapshot()` merges: the committed store, the scale and panel
     /// edge adoptions, and the derived values. A reader that saw the same value may skip a rebuild.
     change_generation: u64,
+    /// The merged snapshot for the current generation. Rebuilt in `bump_generation`, the only place
+    /// that follows a store or derived mutation, so `snapshot()` clones it instead of rebuilding.
+    snapshot_cache: SettingsSnapshot,
+}
+
+fn merged_snapshot(
+    settings: &ProductSettings,
+    derived: &BTreeMap<String, SettingValue>,
+) -> SettingsSnapshot {
+    let mut snapshot = to_api_snapshot(settings);
+    snapshot.values.extend(
+        derived
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    snapshot
 }
 
 impl SettingsService {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         let writer = SettingsWriter::spawn(path.clone());
+        let store = ConfigStore::default();
+        let derived = BTreeMap::new();
+        let snapshot_cache = merged_snapshot(store.current(), &derived);
         Self {
-            store: ConfigStore::default(),
+            store,
             path,
             writer,
-            derived: BTreeMap::new(),
+            derived,
             change_generation: 0,
+            snapshot_cache,
         }
     }
 
@@ -94,8 +114,11 @@ impl SettingsService {
         self.change_generation
     }
 
+    /// Every mutator calls this after it has updated `store` or `derived`, so the cache rebuilt here
+    /// always matches what `snapshot()` would merge.
     fn bump_generation(&mut self) {
         self.change_generation = self.change_generation.wrapping_add(1);
+        self.snapshot_cache = merged_snapshot(self.store.current(), &self.derived);
     }
 
     #[must_use]
@@ -105,9 +128,7 @@ impl SettingsService {
 
     #[must_use]
     pub fn snapshot(&self) -> SettingsSnapshot {
-        let mut snapshot = to_api_snapshot(self.store.current());
-        snapshot.values.extend(self.derived.clone());
-        snapshot
+        self.snapshot_cache.clone()
     }
 
     pub fn load_text(&mut self, text: &str) -> FlameResult<()> {

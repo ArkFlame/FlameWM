@@ -368,6 +368,32 @@ impl SurfaceController {
         Ok(true)
     }
 
+    /// Paints a still-mapped, sliding popup whose document changed since the slide began, then
+    /// presents it under the moving panel clip. `show` returns early on a reversed slide, so
+    /// without this the window keeps the pre-reopen frame until an unrelated repaint.
+    pub(super) fn repaint_moving_popup(
+        &mut self,
+        id: SurfaceId,
+        edge: SlideEdge,
+    ) -> Result<(), String> {
+        let display = self.display;
+        let dock = self.dock_rect();
+        let instance = self.instance_mut(id)?;
+        // SAFETY: the app owns its backbuffer and document; the window is mapped and live.
+        unsafe {
+            let painted = instance
+                .app
+                .redraw_if_dirty(&mut instance.document)
+                .map_err(mark_x_error)?;
+            if painted {
+                Self::refresh_moving_mask(instance, dock, edge);
+            }
+            instance.app.present_scene().map_err(mark_x_error)?;
+            XFlush(display);
+        }
+        Ok(())
+    }
+
     /// Final root-space rect of the popup: its retained origin and backbuffer size.
     pub(super) fn popup_root_rect(&mut self, id: SurfaceId) -> Result<WarpRect, String> {
         let instance = self.instance_mut(id)?;

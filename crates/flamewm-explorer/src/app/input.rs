@@ -334,7 +334,9 @@ impl ExplorerApp {
 
     /// Debug-only read-back: `FLAMEWM_EXPLORER_DEBUG_FIELD`=<file> receives the active field's length and text after each key.
     pub(crate) fn write_debug_field(&self) {
-        let Some(path)=std::env::var_os("FLAMEWM_EXPLORER_DEBUG_FIELD") else {return};
+        // Read the variable once per process: every key press would otherwise take the environment lock.
+        static DEBUG_PATH:std::sync::OnceLock<Option<std::ffi::OsString>>=std::sync::OnceLock::new();
+        let Some(path)=DEBUG_PATH.get_or_init(||std::env::var_os("FLAMEWM_EXPLORER_DEBUG_FIELD")) else {return};
         let mode=match self.edit {Some(EditMode::Path)=>"path",Some(EditMode::Search)=>"search",Some(_)=>"other",None=>"none"};
         let _=std::fs::write(path,format!("{}\n{}\n{}",self.field.text.chars().count(),mode,self.field.text));
     }

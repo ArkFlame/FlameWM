@@ -255,7 +255,10 @@ impl SurfaceController {
             if shown {
                 match self.slides.kind(key) {
                     // Double open while opening: already converging on the final frame.
-                    Some(active) if active.opening => return Ok(()),
+                    Some(active) if active.opening => {
+                        self.repaint_moving_popup(id, config.edge)?;
+                        return Ok(());
+                    }
                     // Reverse from the current progress; the window is still mapped.
                     Some(_) => {
                         self.slides.start_towards(
@@ -266,6 +269,9 @@ impl SurfaceController {
                             Easing::EaseOutCubic,
                             (0.0, 1.0),
                         );
+                        // This early return skips the normal paint: repaint the document
+                        // projected since the slide-out began, or the old frame stays visible.
+                        self.repaint_moving_popup(id, config.edge)?;
                         return Ok(());
                     }
                     None => {}
@@ -532,6 +538,13 @@ impl SurfaceController {
                 }
                 self.slides.finish(key);
                 if active.opening {
+                    // The window was unmapped while the overlay played. A document projected since
+                    // then must be painted before the real popup maps, not after the stale frame.
+                    // SAFETY: the app owns its backbuffer and document; the window is still live.
+                    let painted = unsafe { instance.app.redraw_if_dirty(&mut instance.document) };
+                    if let Ok(true) = painted {
+                        unsafe { instance.app.refresh_shape_mask(&instance.document) };
+                    }
                     // Map and present the real popup, then drop the overlay: same turn, no gap.
                     // SAFETY: the window is this controller's live child of the root.
                     unsafe { XMapWindow(display, instance.app.window) };
