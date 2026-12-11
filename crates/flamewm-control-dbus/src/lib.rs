@@ -734,12 +734,16 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
             return result;
         }
         WireValue::Dict(entries) => {
-            // Each row is a `{sv}` entry: the key, then the value boxed in a variant.
-            let row = Signature::new("{sv}")?;
+            // Each row is a `{sv}` entry: the key, then the value boxed in a variant. Use
+            // `append_dict` with the key and value signatures: `Signature::new("{sv}")` is
+            // rejected by libdbus validation ("Dict entry not inside array") because a dict
+            // entry is only valid inside an array.
+            let key_sig = Signature::new("s")?;
+            let value_sig = Signature::new("v")?;
             let mut result: Result<(), String> = Ok(());
-            out.append_array(&row, |array| {
+            out.append_dict(&key_sig, &value_sig, |dict| {
                 for (key, item) in entries {
-                    array.append_dict_entry(|pair| {
+                    dict.append_dict_entry(|pair| {
                         pair.append(key.as_str());
                         result = append_variant(pair, item);
                     });

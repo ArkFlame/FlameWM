@@ -721,7 +721,8 @@ mod tests {
             None
         );
         // A set override that cannot run does not fall back to the default: the choice was explicit.
-        let missing = |p: &str| p != "/nope/locker";
+        // Both `/nope/` programs are unlaunchable, so neither the override nor the default can run.
+        let missing = |p: &str| !p.starts_with("/nope/");
         assert_eq!(
             lock_launch_plan(
                 LockTrigger::Sleep,

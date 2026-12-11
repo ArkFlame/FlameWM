@@ -1117,10 +1117,12 @@ mod owner_tests {
             Answer::Ok
         );
         let held = backend.requests.len();
-        assert!(matches!(
+        // A state refusal (wrong phase) is a portal refusal, the same as every other SelectSources
+        // refusal in `select`; `Answer::Error` is reserved for unknown objects.
+        assert_eq!(
             backend.select(OWNER, &select_call_items(&session)),
-            Answer::Error { .. }
-        ));
+            Answer::Refused
+        );
         assert_eq!(backend.requests.len(), held);
     }
 
@@ -1142,10 +1144,11 @@ mod owner_tests {
                 .insert(path, (OWNER.to_owned(), session.clone()));
         }
         let held = backend.requests.len();
-        assert!(matches!(
+        // The cap check runs before the table sees the call: a portal refusal, not a bus error.
+        assert_eq!(
             backend.select(OWNER, &select_call_items(&session)),
-            Answer::Error { .. }
-        ));
+            Answer::Refused
+        );
         assert_eq!(backend.requests.len(), held);
         assert!(backend.table.phase(&session, OWNER).is_some());
     }

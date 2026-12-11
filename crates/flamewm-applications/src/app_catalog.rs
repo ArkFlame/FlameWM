@@ -1089,6 +1089,8 @@ mod discovery_cache_tests {
         let later = root.join("later");
         std::fs::create_dir_all(&later).expect("new nested dir");
         std::fs::write(later.join("new.desktop"), desktop_entry_bytes("New")).expect("write new");
+        // Directory stamps share the file revalidation window (V16), so lapse it to see the new dir.
+        expire_file_windows();
         let with_new_dir = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "new nested dir changes its parent stamp");
         assert!(
@@ -1099,6 +1101,7 @@ mod discovery_cache_tests {
 
         std::fs::rename(nested.join("one.desktop"), nested.join("renamed.desktop"))
             .expect("temp rename");
+        expire_file_windows();
         let renamed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 3, "rename changes the recorded directory stamp");
         assert!(
@@ -1138,6 +1141,8 @@ mod discovery_cache_tests {
 
         std::fs::remove_file(&link).expect("unlink");
         std::os::unix::fs::symlink("two.desktop", &link).expect("symlink two");
+        // The swap is a directory-entry change; it is seen once the shared window lapses (V16).
+        expire_file_windows();
         let swapped = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "symlink own stamp must force a refresh");
         assert_eq!(
@@ -1294,7 +1299,7 @@ mod discovery_cache_tests {
     }
 
     #[test]
-    fn hit_inside_window_stats_only_directories_not_every_desktop_file() {
+    fn hit_inside_window_stats_nothing_and_lapsed_hit_stats_each_stamp_once() {
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1311,12 +1316,14 @@ mod discovery_cache_tests {
         ApplicationCatalog::from_cached_dirs(&dirs, false).expect("cold discover");
         assert_eq!(reads(), 1);
 
+        // V16 (2b05a1c88) made directory and file stamps share one revalidation window, so an
+        // in-window hit performs no stats at all. The lapsed hit below still stats every stamp.
         STAT_CALLS.with(|reads| reads.set(0));
         ApplicationCatalog::from_cached_dirs(&dirs, false).expect("hit");
         assert_eq!(
             stat_calls(),
-            1,
-            "a hit inside the file window stats only the one root directory"
+            0,
+            "a hit inside the shared revalidation window performs no stats"
         );
 
         expire_file_windows();

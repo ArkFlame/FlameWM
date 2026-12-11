@@ -199,6 +199,10 @@ mod tests {
         let path = dir.join("settings");
         assert!(!already_persisted(&path, "a=1\n"));
         fs::write(&path, "a=1\n").expect("seed settings");
+        // The owned mode is part of "already persisted" (V16-194), so the seed must carry it;
+        // a umask-default 0644 file is correctly rewritten.
+        fs::set_permissions(&path, fs::Permissions::from_mode(SETTINGS_FILE_MODE))
+            .expect("owned mode");
         assert!(already_persisted(&path, "a=1\n"));
         assert!(!already_persisted(&path, "a=2\n"));
         let _ = fs::remove_dir_all(&dir);

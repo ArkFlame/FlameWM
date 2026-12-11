@@ -475,19 +475,20 @@ mod tests {
     #[test]
     fn property_notify_different_atom_or_window_does_not_collapse() {
         let mut pump = WmEventPump::new();
-        let first = pump
-            .pump_next(script(vec![
-                property(7, 40, Property::NEW_VALUE, 1),
-                property(7, 41, Property::NEW_VALUE, 2),
-                property(8, 41, Property::NEW_VALUE, 3),
-            ]))
-            .expect("event");
+        // One shared source: the lookahead that breaks each run is read from it and must not be
+        // dropped between calls.
+        let mut source = script(vec![
+            property(7, 40, Property::NEW_VALUE, 1),
+            property(7, 41, Property::NEW_VALUE, 2),
+            property(8, 41, Property::NEW_VALUE, 3),
+        ]);
+        let first = pump.pump_next(&mut source).expect("event");
         assert_eq!(property_time_of(&first.event), 1);
         assert_eq!((first.received, first.coalesced), (1, 0));
-        let second = pump.pump_next(script(vec![])).expect("event");
+        let second = pump.pump_next(&mut source).expect("event");
         assert_eq!(property_time_of(&second.event), 2);
         assert_eq!((second.received, second.coalesced), (1, 0));
-        let third = pump.pump_next(script(vec![])).expect("event");
+        let third = pump.pump_next(&mut source).expect("event");
         assert_eq!(property_time_of(&third.event), 3);
         assert!(!pump.has_pending());
     }

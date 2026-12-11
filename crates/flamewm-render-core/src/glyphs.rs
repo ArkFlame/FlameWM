@@ -1424,9 +1424,19 @@ mod tests {
         .enumerate()
         {
             let style = TextStyle::new(size, scale, Some(language)).expect("style");
-            cache.fallbacks.insert((character, style.key), FallbackEntry { face: Some(index), used: 0 });
+            cache.fallbacks.insert(
+                (character, style.key),
+                FallbackEntry {
+                    face: Some(index),
+                    used: 0,
+                },
+            );
         }
-        let keys: Vec<_> = cache.fallbacks.iter().map(|(key, entry)| (key.clone(), entry.face)).collect();
+        let keys: Vec<_> = cache
+            .fallbacks
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.face))
+            .collect();
         for (key, expected) in keys {
             assert_eq!(cache.face_index(&key), expected);
         }

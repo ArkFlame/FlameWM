@@ -447,7 +447,9 @@ fn upload_offset(
     let ((nx, ny), (nw, nh)) = needed;
     let covers_x = nx >= cx && nx + nw <= cx + cw;
     let covers_y = ny >= cy && ny + nh <= cy + ch;
-    (covers_x && covers_y).then_some((nx - cx, ny - cy))
+    // `then`, not `then_some`: the offset subtracts only when the crop is covered, so an uncovered
+    // crop never underflows.
+    (covers_x && covers_y).then(|| (nx - cx, ny - cy))
 }
 
 /// Writes the opaque BGRA bytes of the `size` texels at `origin` in the stored capture `pixels`

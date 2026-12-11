@@ -710,14 +710,17 @@ mod fact_cache_tests {
 
     /// A readdir-only row: facts pending, as the lister returns it.
     fn pending(name: &str, directory: bool) -> Entry {
-        Entry::new(
+        let mut entry = Entry::new(
             PathBuf::from("/d").join(name),
             name.into(),
             directory,
             false,
             0,
             None,
-        )
+        );
+        // `Entry::new` defaults `facts_pending` to false; the lister sets it true for readdir rows.
+        entry.facts_pending = true;
+        entry
     }
 
     /// A row whose facts were filled by a stat.

@@ -137,23 +137,26 @@ pub(crate) fn shift_patches(
     if (dx, dy) == (0, 0) || dx.abs() >= w || dy.abs() >= h {
         return None;
     }
+    // The new pixel at `(x, y)` is the old pixel at `(x + dx, y + dy)`, so a move right or down
+    // exposes the right or bottom edge, and a move left or up exposes the left or top edge.
     let mut patches = Vec::with_capacity(2);
     if dx > 0 {
-        patches.push((0, 0, dx as u32, size.1));
+        patches.push(((w - dx) as u32, 0, dx as u32, size.1));
     } else if dx < 0 {
-        patches.push(((w + dx) as u32, 0, (-dx) as u32, size.1));
+        patches.push((0, 0, (-dx) as u32, size.1));
     }
     if dy > 0 {
-        patches.push((0, 0, size.0, dy as u32));
+        patches.push((0, (h - dy) as u32, size.0, dy as u32));
     } else if dy < 0 {
-        patches.push((0, (h + dy) as u32, size.0, (-dy) as u32));
+        patches.push((0, 0, size.0, (-dy) as u32));
     }
     Some(patches)
 }
 
 /// Moves the overlap of a `size` snapshot in place by `delta` (new root minus old root): the new
-/// pixel at `(x, y)` becomes the old pixel at `(x - dx, y - dy)`. Pixels without an old source
-/// keep their values; the caller pastes the exposed strips over them (see [`shift_patches`]).
+/// pixel at `(x, y)` becomes the old pixel at `(x + dx, y + dy)`, as a crop at the new root reads
+/// the canvas. Pixels without an old source keep their values; the caller pastes the exposed
+/// strips over them (see [`shift_patches`]).
 pub(crate) fn shift_words_in_place(words: &mut [u32], size: (u32, u32), delta: (i64, i64)) {
     let (w, h) = (i64::from(size.0), i64::from(size.1));
     let (dx, dy) = delta;
@@ -161,20 +164,20 @@ pub(crate) fn shift_words_in_place(words: &mut [u32], size: (u32, u32), delta: (
         return;
     }
     let stride = size.0 as usize;
-    // Destination columns and rows that have an old source inside the snapshot.
-    let (x0, x1) = (dx.max(0), (w + dx).min(w));
-    let (y0, y1) = (dy.max(0), (h + dy).min(h));
+    // Destination columns and rows whose old source lies inside the snapshot.
+    let (x0, x1) = ((-dx).max(0), (w - dx).min(w));
+    let (y0, y1) = ((-dy).max(0), (h - dy).min(h));
     let mut copy_row = |y: i64| {
         let dst = y as usize * stride + x0 as usize;
-        let src = (y - dy) as usize * stride + (x0 - dx) as usize;
+        let src = (y + dy) as usize * stride + (x0 + dx) as usize;
         words.copy_within(src..src + (x1 - x0) as usize, dst);
     };
-    // A row reads its source from a row behind the move, so walk away from that side: no source
-    // row is overwritten before it is read.
+    // A row reads its source from `dy` rows ahead, so walk toward that side: no source row is
+    // overwritten before it is read.
     if dy > 0 {
-        (y0..y1).rev().for_each(&mut copy_row);
-    } else {
         (y0..y1).for_each(&mut copy_row);
+    } else {
+        (y0..y1).rev().for_each(&mut copy_row);
     }
 }
 
@@ -770,15 +773,15 @@ mod tests {
 
     #[test]
     fn a_move_patches_only_the_strips_the_shift_exposed() {
-        // Moved right and down: the new left column and top row are the only unknown pixels.
+        // Moved right and down: the new right column and bottom row are the only unknown pixels.
         assert_eq!(
             shift_patches((0, 0), (2, 3), (10, 8)),
-            Some(vec![(0, 0, 2, 8), (0, 0, 10, 3)])
+            Some(vec![(8, 0, 2, 8), (0, 5, 10, 3)])
         );
-        // Moved left and up: the new right column and bottom row.
+        // Moved left and up: the new left column and top row.
         assert_eq!(
             shift_patches((5, 5), (3, 2), (10, 8)),
-            Some(vec![(8, 0, 2, 8), (0, 5, 10, 3)])
+            Some(vec![(0, 0, 2, 8), (0, 0, 10, 3)])
         );
         // A whole-window jump or no move at all rebuilds.
         assert_eq!(shift_patches((0, 0), (10, 0), (10, 8)), None);
@@ -789,8 +792,8 @@ mod tests {
     fn a_patched_strip_carries_the_moved_crop_pixels() {
         let new = grey_canvas().crop((1, 0), (3, 2));
         let (x, y, w, h) = shift_patches((0, 0), (1, 0), (3, 2)).expect("overlap")[0];
-        assert_eq!((x, y, w, h), (0, 0, 1, 2));
-        assert_eq!(crop_words(&new, 3, (x, y, w, h)), [new[0], new[3]]);
+        assert_eq!((x, y, w, h), (2, 0, 1, 2));
+        assert_eq!(crop_words(&new, 3, (x, y, w, h)), [new[2], new[5]]);
         assert_eq!(crop_words(&new, 3, (2, 1, 1, 1)), [new[5]]);
     }
 

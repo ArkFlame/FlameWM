@@ -241,12 +241,20 @@ pub fn gamma_ramp(size: usize, intensity: u8, invert: bool) -> (Vec<u16>, Vec<u1
 pub const VEIL_TINT: [f32; 3] = [1.0, 0.62, 0.18];
 
 /// Veil opacity added per intensity step, so intensity 100 is alpha 0.25.
-const VEIL_ALPHA_PER_STEP: f32 = 0.0025;
+/// The alpha curve is `intensity / 400`, kept as an exact f64 quotient: the f32 product
+/// `40 * 0.0025f32` rounds to just below `0.1`, which moved the first LUT entry from 6554 to 6553.
+const VEIL_ALPHA_DIVISOR: f64 = 400.0;
 
-/// Veil opacity for `intensity`, clamped to `0..=100`. The single source of the veil alpha curve.
+/// Exact veil opacity for `intensity`, clamped to `0..=100`. The single source of the veil alpha curve.
+#[must_use]
+pub(crate) fn veil_alpha_exact(intensity: u8) -> f64 {
+    f64::from(intensity.min(100)) / VEIL_ALPHA_DIVISOR
+}
+
+/// Veil opacity for `intensity` as used by the overlay pass.
 #[must_use]
 pub(crate) fn veil_alpha(intensity: u8) -> f32 {
-    f32::from(intensity.min(100)) * VEIL_ALPHA_PER_STEP
+    veil_alpha_exact(intensity) as f32
 }
 
 #[must_use]
@@ -274,7 +282,7 @@ pub fn gamma_lut(intensity: u8, size: usize) -> [Vec<u16>; 3] {
     if size < 2 {
         return [Vec::new(), Vec::new(), Vec::new()];
     }
-    let alpha = f64::from(veil_alpha(intensity));
+    let alpha = veil_alpha_exact(intensity);
     let last = (size - 1) as f64;
     let full = f64::from(u16::MAX);
     let ramp = |tint: f32| -> Vec<u16> {
