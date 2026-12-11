@@ -10,11 +10,12 @@ use std::cell::RefCell;
 use std::env;
 use std::ptr;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use flamewm_render_core::{Color, CursorKind, Rect};
 
 use super::external_drawable::{
-    ExternalDrawableSession, ExternalDrawableTarget, external_text_measure, use_cstring_title,
+    ExternalDrawableSession, ExternalDrawableTarget, check_title_text, external_text_measure,
 };
 use super::lamp::PanelEdge;
 use super::native::cursor::{DeferredNativeLibraryHandles, NativeCursorSession, XcursorBackend};
@@ -36,7 +37,7 @@ pub struct ExternalDecorationRenderer {
     session: Option<Box<ExternalDrawableSession>>,
     cursor: Option<NativeCursorSession>,
     target: Option<ExternalDrawableTarget>,
-    font_family: String,
+    font_family: Arc<str>,
     unavailable: Option<String>,
     picture_transform: bool,
     last_title_style: Option<(f32, i32)>,
@@ -128,7 +129,7 @@ impl ExternalDecorationRenderer {
             session: Some(Box::new(session)),
             cursor: Some(NativeCursorSession::wrap(backend)),
             target: None,
-            font_family: font_family.to_string(),
+            font_family: Arc::from(font_family),
             unavailable: None,
             picture_transform,
             last_title_style: None,
@@ -144,7 +145,7 @@ impl ExternalDecorationRenderer {
             session: None,
             cursor: None,
             target: None,
-            font_family: String::new(),
+            font_family: Arc::from(""),
             unavailable: Some(reason.to_string()),
             picture_transform: false,
             last_title_style: None,
@@ -260,15 +261,18 @@ impl ExternalDecorationRenderer {
         if !(100..=900).contains(&weight) {
             return Err("draw_title requires weight in 100..=900".to_string());
         }
-        let _ = use_cstring_title(text)?;
-        let family = if font.is_empty() {
-            self.font_family.clone()
+        check_title_text(text)?;
+        // Default family is an Arc refcount bump; an explicit family borrows `font`.
+        let default_family;
+        let family: &str = if font.is_empty() {
+            default_family = Arc::clone(&self.font_family);
+            &default_family
         } else {
-            font.to_string()
+            font
         };
         self.last_title_style = Some((size_px, weight));
         self.target_mut()?
-            .draw_text(&family, x, baseline, color, size_px, weight as u16, text)
+            .draw_text(family, x, baseline, color, size_px, weight as u16, text)
     }
 
     /// Last (size_px, weight) accepted by [`Self::draw_title`], including
@@ -349,13 +353,15 @@ impl ExternalDecorationRenderer {
         if self.unavailable.is_some() {
             return estimate;
         }
-        let family = if font.is_empty() {
-            self.font_family.clone()
+        let default_family;
+        let family: &str = if font.is_empty() {
+            default_family = Arc::clone(&self.font_family);
+            &default_family
         } else {
-            font.to_string()
+            font
         };
         match self.target.as_mut() {
-            Some(target) => target.measure_decoration_text(&family, size, 400, text),
+            Some(target) => target.measure_decoration_text(family, size, 400, text),
             None => estimate,
         }
     }

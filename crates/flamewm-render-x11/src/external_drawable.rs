@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::CString;
 use std::ptr;
 
 thread_local! {
@@ -568,7 +567,9 @@ impl ExternalDrawableTarget {
                 None => {
                     let words = argb();
                     if has_non_opaque_word(&words) {
-                        return Err("external alpha blit requires XRender (unavailable)".to_string());
+                        return Err(
+                            "external alpha blit requires XRender (unavailable)".to_string()
+                        );
                     }
                     built = Some(words);
                 }
@@ -974,8 +975,12 @@ pub fn external_release_order() -> [ExternalReleaseStep; 2] {
     ]
 }
 
-pub fn use_cstring_title(title: &str) -> Result<CString, String> {
-    CString::new(title).map_err(|_| "title contains NUL".to_string())
+/// Reject titles that cannot become a C string, without building one per call.
+pub fn check_title_text(title: &str) -> Result<(), String> {
+    if title.contains('\0') {
+        return Err("title contains NUL".to_string());
+    }
+    Ok(())
 }
 
 fn has_non_opaque_word(words: &[u32]) -> bool {
