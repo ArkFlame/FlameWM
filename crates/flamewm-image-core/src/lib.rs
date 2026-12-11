@@ -295,6 +295,97 @@ pub fn decode_bytes_at(
     }
 }
 
+/// Size of a `width` x `height` image fitted inside a `max_width` x `max_height` box: aspect ratio
+/// kept, never upscaled, each side at least 1. For a square box this is the explorer thumbnail rule
+/// (ties go to the width side).
+#[must_use]
+pub fn fit_within(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || (width <= max_width && height <= max_height) {
+        return (width, height);
+    }
+    let (box_w, box_h) = (max_width.max(1), max_height.max(1));
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (bw, bh) = (u64::from(box_w), u64::from(box_h));
+    if bw * h <= bh * w {
+        // Width is the binding side.
+        (box_w, ((h * bw) / w).max(1) as u32)
+    } else {
+        (((w * bh) / h).max(1) as u32, box_h)
+    }
+}
+
+/// Refuses a source whose header declares more pixels than `max_source_pixels`.
+fn check_source_pixels(width: u32, height: u32, max_source_pixels: u64) -> Result<(), String> {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels > max_source_pixels {
+        return Err(format!(
+            "source {width}x{height} exceeds the {max_source_pixels} pixel fit limit"
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes and fits the image inside `max_width` x `max_height` (aspect kept, never upscaled).
+///
+/// The source is gated on its header before any pixel buffer exists, against `max_source_pixels`
+/// and [`MAX_DECODE_PIXELS`]. A JPEG is decoded to RGB and box-scaled straight into the fitted RGBA,
+/// so its natural-size RGBA is never built. PNG and GIF are gated on their headers, and their
+/// natural decode is then fitted with the same `Area` filter the thumbnail path always used. For
+/// raster formats the output is the same as `decode_bytes` followed by `scale_rgba(.., ScaleFilter::Area)`;
+/// SVG is rendered directly at the fitted size instead of being rasterised at natural size first.
+///
+/// Limits of this path: the zune-jpeg, tiny-skia, image-webp and gif decoders used here have no
+/// scaled or row-streaming API, so their natural decode still runs in full. WebP has no header gate
+/// here; its callers gate on the header first.
+pub fn decode_rgba_fit(
+    bytes: &[u8],
+    format: ImageSourceFormat,
+    max_width: u32,
+    max_height: u32,
+    max_source_pixels: u64,
+) -> Result<RgbaImage, String> {
+    if max_width == 0 || max_height == 0 {
+        return Err("fit box must be non-zero".to_string());
+    }
+    match format {
+        ImageSourceFormat::Svg => {
+            let (width, height) = svg::natural_size(bytes)?;
+            check_source_pixels(width, height, max_source_pixels)?;
+            let (fit_w, fit_h) = fit_within(width, height, max_width, max_height);
+            svg::render(bytes, fit_w, fit_h)
+        }
+        ImageSourceFormat::Jpeg => {
+            let (width, height) = jpeg::header_size(bytes)?;
+            check_source_pixels(width, height, max_source_pixels)?;
+            let (width, height, rgb) = jpeg::decode_rgb(bytes)?;
+            let (fit_w, fit_h) = fit_within(width, height, max_width, max_height);
+            if (fit_w, fit_h) == (width, height) {
+                return RgbaImage::from_rgb8_opaque(width, height, &rgb)
+                    .ok_or_else(|| "JPEG pixel buffer does not match its dimensions".to_string());
+            }
+            scale::scale_rgb_to_rgba_area(&rgb, width, height, fit_w, fit_h)
+                .ok_or_else(|| "requested dimensions overflow".to_string())
+        }
+        _ => {
+            let header = match format {
+                ImageSourceFormat::Png => png::header_size(bytes),
+                ImageSourceFormat::Gif => gif_frame::header_size(bytes),
+                _ => None,
+            };
+            if let Some((width, height)) = header {
+                check_source_pixels(width, height, max_source_pixels)?;
+            }
+            let natural = decode_bytes(bytes, format)?;
+            let (fit_w, fit_h) = fit_within(natural.width, natural.height, max_width, max_height);
+            if (fit_w, fit_h) == (natural.width, natural.height) {
+                return Ok(natural);
+            }
+            scale::scale_rgba(&natural, fit_w, fit_h, scale::ScaleFilter::Area)
+                .ok_or_else(|| "requested dimensions overflow".to_string())
+        }
+    }
+}
+
 /// Converts tiny-skia premultiplied pixel bytes to straight RGBA8 in place.
 ///
 /// tiny-skia pixmaps are RGBA-ordered (data[0]->R, data[1]->G, data[2]->B)
@@ -441,5 +532,81 @@ mod tests {
         assert_eq!(&half[..4], &[128, 0, 0, 128]);
         // Nearly transparent pixels keep their rounded color and never exceed 255.
         assert_eq!(&half[4..], &[0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn fit_within_keeps_aspect_never_upscales_and_matches_thumbnail_rule() {
+        assert_eq!(fit_within(4000, 3000, 18, 18), (18, 13));
+        assert_eq!(fit_within(3000, 4000, 18, 18), (13, 18));
+        assert_eq!(fit_within(1, 1000, 18, 18), (1, 18));
+        assert_eq!(fit_within(1000, 1, 18, 18), (18, 1));
+        assert_eq!(fit_within(10, 5, 18, 18), (10, 5));
+        assert_eq!(fit_within(18, 18, 18, 18), (18, 18));
+        // A zero box side is clamped to 1 instead of dividing by zero.
+        assert_eq!(fit_within(100, 100, 0, 0), (1, 1));
+    }
+
+    const FIT_BASELINE: &[u8] = include_bytes!("../tests/fixtures/baseline-16x16.jpg");
+
+    #[test]
+    fn fit_decode_matches_full_decode_then_area_scale_for_jpeg() {
+        let natural = decode_bytes(FIT_BASELINE, ImageSourceFormat::Jpeg).unwrap();
+        let expected = scale::scale_rgba(&natural, 4, 4, scale::ScaleFilter::Area).unwrap();
+        let fitted = decode_rgba_fit(
+            FIT_BASELINE,
+            ImageSourceFormat::Jpeg,
+            4,
+            4,
+            MAX_DECODE_PIXELS,
+        )
+        .unwrap();
+        assert_eq!(fitted, expected);
+        // An image that already fits comes back at natural size and pixels.
+        let whole = decode_rgba_fit(
+            FIT_BASELINE,
+            ImageSourceFormat::Jpeg,
+            64,
+            64,
+            MAX_DECODE_PIXELS,
+        )
+        .unwrap();
+        assert_eq!(whole, natural);
+    }
+
+    #[test]
+    fn fit_decode_matches_full_decode_then_area_scale_for_gif() {
+        let gif = include_bytes!("../tests/fixtures/first-frame-4x4.gif");
+        let natural = decode_bytes(gif, ImageSourceFormat::Gif).unwrap();
+        let expected = scale::scale_rgba(&natural, 2, 2, scale::ScaleFilter::Area).unwrap();
+        let fitted = decode_rgba_fit(gif, ImageSourceFormat::Gif, 2, 2, MAX_DECODE_PIXELS).unwrap();
+        assert_eq!(fitted, expected);
+    }
+
+    #[test]
+    fn fit_decode_refuses_oversized_and_zero_boxes_before_decoding() {
+        // 16x16 is 256 source pixels: a 255 pixel limit refuses it from the header.
+        let error = decode_rgba_fit(FIT_BASELINE, ImageSourceFormat::Jpeg, 4, 4, 255)
+            .expect_err("over the source pixel limit");
+        assert!(error.contains("fit limit"), "{error}");
+        assert!(
+            decode_rgba_fit(
+                FIT_BASELINE,
+                ImageSourceFormat::Jpeg,
+                0,
+                4,
+                MAX_DECODE_PIXELS
+            )
+            .is_err()
+        );
+        assert!(
+            decode_rgba_fit(
+                b"not jpeg",
+                ImageSourceFormat::Jpeg,
+                4,
+                4,
+                MAX_DECODE_PIXELS
+            )
+            .is_err()
+        );
     }
 }

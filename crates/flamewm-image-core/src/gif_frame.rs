@@ -3,6 +3,19 @@
 
 use crate::{RgbaImage, check_size_limits};
 
+/// Logical-screen size from the GIF header alone; `None` when the bytes are not a GIF header.
+#[must_use]
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let screen = bytes.get(6..10)?;
+    Some((
+        u32::from(u16::from_le_bytes([screen[0], screen[1]])),
+        u32::from(u16::from_le_bytes([screen[2], screen[3]])),
+    ))
+}
+
 /// Decodes the first GIF frame at logical-screen size, preserving alpha.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut options = gif::DecodeOptions::new();

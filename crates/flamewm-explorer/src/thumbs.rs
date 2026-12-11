@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
 use flamewm_image_core::{
-    ImageSourceFormat, RgbaImage, WrappedImageFormat, decode_bytes, decode_bytes_at,
-    decode_icon_container_at, svg,
+    ImageSourceFormat, RgbaImage, WrappedImageFormat, decode_bytes_at, decode_icon_container_at,
+    decode_rgba_fit, svg,
 };
 
 use crate::{Entry, appicon};
@@ -305,13 +305,18 @@ fn decode_canvas(
     }
     let canvas = match format {
         ThumbFormat::Raster(format) => {
-            let Ok(image) = decode_bytes(bytes, format) else {
+            // The decoder fits the image to the thumbnail box itself: a JPEG is box-scaled from its RGB
+            // frame, so no natural-size RGBA copy (up to ~100 MB at the source cap) is ever built.
+            let Ok(image) =
+                decode_rgba_fit(bytes, format, THUMB_SIZE, THUMB_SIZE, MAX_SOURCE_PIXELS)
+            else {
                 return ThumbRender::None;
             };
-            // The decode cannot be interrupted, but scaling a canvas nobody shows can be skipped.
+            // The decode cannot be interrupted, but a canvas nobody shows is dropped here.
             if !wanted() {
                 return ThumbRender::Cancelled;
             }
+            // Already within the box, so this only centres it on the transparent canvas.
             fit_canvas(&image)
         }
         // Vectors render straight at the fitted size: no full-size raster is ever allocated.

@@ -2,12 +2,21 @@
 
 use crate::{RgbaImage, check_size_limits, unpremultiply_swapped_in_place};
 
-/// Decodes PNG at natural size, preserving alpha.
-pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
-    // tiny-skia allocates from IHDR before returning, so gate the pixel budget on the header.
+/// Canvas size from the IHDR chunk alone; `None` when the bytes do not start with a PNG header.
+#[must_use]
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
         let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((width, height));
+    }
+    None
+}
+
+/// Decodes PNG at natural size, preserving alpha.
+pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
+    // tiny-skia allocates from IHDR before returning, so gate the pixel budget on the header.
+    if let Some((width, height)) = header_size(bytes) {
         check_size_limits(width, height)?;
     }
     let source = resvg::tiny_skia::Pixmap::decode_png(bytes).map_err(|error| error.to_string())?;

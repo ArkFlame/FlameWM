@@ -12,12 +12,21 @@ use crate::{RgbaImage, check_size_limits, expand_rgb_to_rgba_in_place};
 
 /// Decodes a baseline or extended-sequential JPEG at natural size.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let (width, height, mut pixels) = decode_rgb(bytes)?;
+    let count = width as usize * height as usize;
+    // Expand the decoder's RGB buffer in place instead of copying into a second
+    // full-size RGBA buffer while the RGB one is still alive.
+    pixels.resize(count * 4, 0);
+    expand_rgb_to_rgba_in_place(&mut pixels, count);
+    RgbaImage::from_rgba8(width, height, pixels)
+        .ok_or_else(|| "JPEG pixel buffer does not match its dimensions".to_string())
+}
+
+/// Decodes at natural size to packed opaque RGB8 (3 bytes per pixel). A caller that only needs a
+/// smaller image scales straight from this buffer and never builds the RGBA natural size.
+pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     reject_unsupported_frame(bytes)?;
-    let options = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX);
-    let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), decoder_options());
     decoder
         .decode_headers()
         .map_err(|error| error.to_string())?;
@@ -32,17 +41,32 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
             info.components
         ));
     }
-    // Expand the decoder's RGB buffer in place instead of copying into a second
-    // full-size RGBA buffer while the RGB one is still alive.
-    let mut pixels = decoder.decode().map_err(|error| error.to_string())?;
+    let pixels = decoder.decode().map_err(|error| error.to_string())?;
     let count = width as usize * height as usize;
     if pixels.len() != count * 3 {
         return Err("JPEG pixel buffer does not match its dimensions".to_string());
     }
-    pixels.resize(count * 4, 0);
-    expand_rgb_to_rgba_in_place(&mut pixels, count);
-    RgbaImage::from_rgba8(width, height, pixels)
-        .ok_or_else(|| "JPEG pixel buffer does not match its dimensions".to_string())
+    Ok((width, height, pixels))
+}
+
+/// Frame size read from the headers only: no pixel buffer is allocated.
+pub fn header_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    reject_unsupported_frame(bytes)?;
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), decoder_options());
+    decoder
+        .decode_headers()
+        .map_err(|error| error.to_string())?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "JPEG headers missing".to_string())?;
+    Ok((u32::from(info.width), u32::from(info.height)))
+}
+
+fn decoder_options() -> DecoderOptions {
+    DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
 }
 
 /// Walks the segment list up to the first frame header and accepts only
