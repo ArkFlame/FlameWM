@@ -166,3 +166,6 @@ control/switcher.rs card_bound_for_focus pure fn (cfg drm) + card_bound_tests; s
 
 ## Audio helper respawn backoff (a048ee3bba15f9c0d) UNBUILT
 Real site: flamewm-integrations-linux/src/audio_helper.rs. Backoff existed but deliver() reset failures on every accepted stdin write so a helper dying at PulseAudio connect stuck at ~600 ms. Fix: pure backoff_delay 1,2,4,8,16,30 s cap; only an Available snapshot (read_events) resets failures (+test). UNVERIFIED: helper sends no Available snapshot on connect failure (confirm in audio-helper main.rs).
+
+## Launch feedback tombstones (a83fb3bd0ed354e8f) UNBUILT
+flamewm-applications launch_feedback.rs: completed ring -> tombstones BTreeMap<String,Instant>, 60 s window (matches pending_changes merge), pruned in expire(), MAX_TOMBSTONES 1024 backstop; 3 tests.
