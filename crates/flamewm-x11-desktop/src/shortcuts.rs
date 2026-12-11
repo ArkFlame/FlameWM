@@ -337,6 +337,9 @@ pub struct ShortcutGrabs {
     staged: Option<Vec<Vec<Entry>>>,
     /// Set when a failed commit could not re-establish the previous grabs.
     degraded: bool,
+    /// Bumped each time a commit makes a new `active` set, so lookups cached per generation stay
+    /// valid only while the active grabs are unchanged.
+    generation: u64,
 }
 
 impl ShortcutGrabs {
@@ -346,6 +349,7 @@ impl ShortcutGrabs {
             active: Vec::new(),
             staged: None,
             degraded: false,
+            generation: 0,
         }
     }
 
@@ -423,8 +427,15 @@ impl ShortcutGrabs {
             }
         }
         self.active = granted;
+        self.generation = self.generation.wrapping_add(1);
         self.degraded = false;
         Ok(())
+    }
+
+    /// Generation of the active grab set; changes only when a commit activates a new set.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Discards the staged set. If a previous commit left the previous grabs

@@ -18,9 +18,13 @@ use flamewm_api::shortcuts::{
     ACTION_TOGGLE_START_MENU, ACTION_WINDOW_SWITCH, ACTION_WINDOW_SWITCH_PREV,
 };
 use flamewm_platform::sticky_keys::{self, Key, KeyEvent, Modifier, StickyKeys};
-use flamewm_x11_desktop::shortcuts::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_SUPER};
+use flamewm_x11_desktop::shortcuts::{
+    MOD_ALT, MOD_CONTROL, MOD_LOCK, MOD_NUM_LOCK, MOD_SHIFT, MOD_SUPER,
+};
 
 const GE_GENERIC_EVENT: u8 = 35;
+/// Lock bits the shortcut lookup ignores (CapsLock, NumLock).
+const LOOKUP_LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 const XI_RAW_KEY_PRESS: u16 = 13;
 const XI_RAW_KEY_RELEASE: u16 = 14;
 /// Raw pointer motion; delivered to the root whatever window covers the pointer.
@@ -197,6 +201,72 @@ fn show_desktop_chord_is_down(action: &str, server_state: u16) -> bool {
     }
 }
 
+/// Last shortcut lookup for one key press, shared by the raw feed and the passive path. The
+/// lookup is a pure function of `(keycode, state without lock bits)` over the active grab set, so
+/// a stored result is reusable only while the press, the masked state and the grab generation all
+/// match. A hit is taken once; a raw release clears the slot.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LookupMemo {
+    slot: Option<MemoEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MemoEntry {
+    time: u32,
+    keycode: u8,
+    /// Modifier state with lock bits removed.
+    state: u16,
+    generation: u64,
+    action: Option<String>,
+}
+
+impl LookupMemo {
+    /// Records the lookup for this press, replacing any earlier one.
+    pub(crate) fn store(
+        &mut self,
+        time: u32,
+        keycode: u8,
+        state: u16,
+        generation: u64,
+        action: Option<String>,
+    ) {
+        self.slot = Some(MemoEntry {
+            time,
+            keycode,
+            state: state & !LOOKUP_LOCK_BITS,
+            generation,
+            action,
+        });
+    }
+
+    /// Returns the stored action when it belongs to this exact press and generation. The slot is
+    /// emptied either way, so a stale entry never survives a second lookup.
+    pub(crate) fn take(
+        &mut self,
+        time: u32,
+        keycode: u8,
+        state: u16,
+        generation: u64,
+    ) -> Option<Option<String>> {
+        let entry = self.slot.take()?;
+        let masked = state & !LOOKUP_LOCK_BITS;
+        if entry.time == time
+            && entry.keycode == keycode
+            && entry.state == masked
+            && entry.generation == generation
+        {
+            Some(entry.action)
+        } else {
+            None
+        }
+    }
+
+    /// Drops any stored lookup, called on a raw release.
+    pub(crate) fn clear(&mut self) {
+        self.slot = None;
+    }
+}
+
 /// Per-WM raw-key state, present once the `XInput2` selection succeeded.
 #[derive(Debug)]
 pub(crate) struct RawKeys {
@@ -210,6 +280,8 @@ pub(crate) struct RawKeys {
     sticky_seen: Option<(u32, u8)>,
     /// Latched modifier bits (X mask) decided for `sticky_seen`.
     sticky_extra: u16,
+    /// Shortcut lookup shared by the two feeds for the current press.
+    pub(crate) memo: LookupMemo,
 }
 
 /// X modifier bit and its sticky-keys bit, for the four modifiers sticky keys latches.
@@ -338,6 +410,7 @@ impl<C: Connection> Wm<'_, C> {
             sticky: StickyKeys::default(),
             sticky_seen: None,
             sticky_extra: 0,
+            memo: LookupMemo::default(),
         });
         Ok(())
     }
@@ -398,10 +471,16 @@ impl<C: Connection> Wm<'_, C> {
                 .note_user_activity(std::time::Instant::now());
         }
         // The raw feed owns the bare Start-bound Super tap: no passive grab reports that key.
+        // A bare press looks up its action once here; the action lookup below reuses it when the
+        // modifier state did not change.
+        let bare_lookup = key.press && is_bare_state(before);
+        let bare_action = if bare_lookup {
+            crate::shortcut_action_for_key(key.keycode, before)
+        } else {
+            None
+        };
         if key.press {
-            let start_binding = is_bare_state(before)
-                && crate::shortcut_action_for_key(key.keycode, before).as_deref()
-                    == Some(ACTION_TOGGLE_START_MENU);
+            let start_binding = bare_action.as_deref() == Some(ACTION_TOGGLE_START_MENU);
             let outcome = self
                 .super_tap
                 .raw_press(start_binding, key.keycode, key.time);
@@ -409,6 +488,7 @@ impl<C: Connection> Wm<'_, C> {
                 self.changes.start_menu_toggle = true;
             }
         } else {
+            raw.memo.clear();
             self.super_tap.release_super(key.keycode, key.time);
         }
         if !key.press {
@@ -423,7 +503,16 @@ impl<C: Connection> Wm<'_, C> {
             return self.switcher_key(key.keycode, state);
         }
         let state = state | sticky_other_press(raw, sticky_on, key.time, key.keycode, state);
-        let action = crate::shortcut_action_for_key(key.keycode, state);
+        let generation = crate::ports::shortcut_grab_generation();
+        let action = if bare_lookup && state == before {
+            bare_action
+        } else {
+            match raw.memo.take(key.time, key.keycode, state, generation) {
+                Some(hit) => hit,
+                None => crate::shortcut_action_for_key(key.keycode, state),
+            }
+        };
+        raw.memo.store(key.time, key.keycode, state, generation, action.clone());
         if super::key_diag_enabled() {
             eprintln!(
                 "flamewm: raw keypress detail={} state={state:04x} action={}",
@@ -657,6 +746,7 @@ mod sticky_tests {
             sticky: StickyKeys::default(),
             sticky_seen: None,
             sticky_extra: 0,
+            memo: LookupMemo::default(),
         }
     }
 
@@ -808,5 +898,76 @@ mod sticky_tests {
         press(&mut raw, true, 1, SHIFT_KEY);
         assert_eq!(sticky_other_press(&mut raw, true, 2, SHIFT_KEY, 0), 0);
         assert_eq!(sticky_other_press(&mut raw, true, 3, KEY_A, 0), MOD_SHIFT);
+    }
+}
+
+#[cfg(test)]
+mod lookup_memo_tests {
+    use super::*;
+
+    const KEY: u8 = 38;
+    const TIME: u32 = 500;
+
+    fn bound(memo: &mut LookupMemo, state: u16, generation: u64) {
+        memo.store(TIME, KEY, state, generation, Some("workspace.left".to_owned()));
+    }
+
+    #[test]
+    fn hit_is_taken_once() {
+        let mut memo = LookupMemo::default();
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(
+            memo.take(TIME, KEY, MOD_SUPER, 1),
+            Some(Some("workspace.left".to_owned()))
+        );
+        assert_eq!(memo.take(TIME, KEY, MOD_SUPER, 1), None);
+    }
+
+    #[test]
+    fn unbound_press_is_a_cached_hit() {
+        let mut memo = LookupMemo::default();
+        memo.store(TIME, KEY, 0, 1, None);
+        assert_eq!(memo.take(TIME, KEY, 0, 1), Some(None));
+    }
+
+    #[test]
+    fn generation_mismatch_misses() {
+        let mut memo = LookupMemo::default();
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(memo.take(TIME, KEY, MOD_SUPER, 2), None);
+    }
+
+    #[test]
+    fn press_time_keycode_and_modifiers_must_all_match() {
+        let mut memo = LookupMemo::default();
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(memo.take(TIME + 1, KEY, MOD_SUPER, 1), None);
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(memo.take(TIME, KEY + 1, MOD_SUPER, 1), None);
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(memo.take(TIME, KEY, MOD_SUPER | MOD_SHIFT, 1), None);
+    }
+
+    #[test]
+    fn lock_bits_are_masked_out_of_the_match() {
+        let mut memo = LookupMemo::default();
+        bound(&mut memo, MOD_SUPER | MOD_LOCK, 1);
+        assert_eq!(
+            memo.take(TIME, KEY, MOD_SUPER | MOD_NUM_LOCK, 1),
+            Some(Some("workspace.left".to_owned()))
+        );
+        bound(&mut memo, MOD_SUPER, 1);
+        assert_eq!(
+            memo.take(TIME, KEY, MOD_SUPER | MOD_LOCK | MOD_NUM_LOCK, 1),
+            Some(Some("workspace.left".to_owned()))
+        );
+    }
+
+    #[test]
+    fn raw_release_clears_the_memo() {
+        let mut memo = LookupMemo::default();
+        bound(&mut memo, MOD_SUPER, 1);
+        memo.clear();
+        assert_eq!(memo.take(TIME, KEY, MOD_SUPER, 1), None);
     }
 }

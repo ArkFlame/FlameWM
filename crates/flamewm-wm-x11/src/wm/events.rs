@@ -154,7 +154,29 @@ impl<C: Connection> Wm<'_, C> {
             ),
             None => 0,
         };
-        let matched = crate::shortcut_action_for_key(event.detail, state | sticky);
+        let lookup_state = state | sticky;
+        let generation = crate::ports::shortcut_grab_generation();
+        // The raw feed usually stored this press's lookup already; reuse it when it still applies.
+        let memoized = self.raw_keys.as_mut().and_then(|raw| {
+            raw.memo
+                .take(event.time, event.detail, lookup_state, generation)
+        });
+        let matched = match memoized {
+            Some(hit) => hit,
+            None => {
+                let found = crate::shortcut_action_for_key(event.detail, lookup_state);
+                if let Some(raw) = self.raw_keys.as_mut() {
+                    raw.memo.store(
+                        event.time,
+                        event.detail,
+                        lookup_state,
+                        generation,
+                        found.clone(),
+                    );
+                }
+                found
+            }
+        };
         if key_diag_enabled() {
             eprintln!(
                 "flamewm: keypress detail={} state={:04x} action={}",

@@ -705,6 +705,12 @@ pub(crate) fn shortcut_action_for_key(keycode: u8, state: u16) -> Option<String>
     matched
 }
 
+/// Generation of the active shortcut grab set. A lookup result cached under one generation is
+/// only reusable while this value is unchanged.
+pub(crate) fn shortcut_grab_generation() -> u64 {
+    shortcut_grabs().generation()
+}
+
 impl ShortcutPort for X11Desktop {
     fn prepare_shortcuts(&mut self, desired: &BTreeMap<String, KeyBinding>) -> FlameResult<()> {
         let table = read_keyboard_table(&*self.conn)?;
