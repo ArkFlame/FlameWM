@@ -303,3 +303,6 @@ capture.rs: pub(crate) drop_hidden_cursor_if_not_allowed(id) clears HIDDEN_CURSO
 
 ## Kill switch / read order (a37d9e5f0cd34571f) UNBUILT
 Finding 4 REJECTED with evidence: clamp_enabled (capture.rs:48-54, FLAMEWM_POINTER_CAPTURE_CLAMP=0) is documented to guard only the clamp, lock-hint warp and warped re-delivery; owner-transition cursor reset (pointer.rs:1294-1298) is outside it by design; an early return would break the Jedi cursor restore. Finding 7: focus.rs pin_focus_to_lock reads self.focused into `previous` before keyboard.set_focus (defensive; self.focused not assigned on that path).
+
+## session_lock.rs review fixes (a7640cf7ba23a1148) UNBUILT
+dead_code allows; COMPOSITOR_LOCK_LAUNCHER doc states real gating; LockSpawnHandle + take_exited() (AtomicBool), spawn_lock_client_tracked() (reaper sets flag on exit/spawn failure), spawn_lock_client() kept as unit wrapper; pure relaunch_allowed(history, now) (3 per 60 s); long code lines reflowed; 3 tests. OPEN: drm/init.rs (writer abf31a7867e1126d8 running) must switch ~349/382 to spawn_lock_client_tracked and poll take_exited + relaunch_allowed, else the blackout fix is inert; prune_dead_locks unchanged; a few comment lines >100 cols (rustfmt does not wrap comments).
