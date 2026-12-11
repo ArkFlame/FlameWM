@@ -21,6 +21,7 @@ pub use launch::SettingsLaunchOptions;
 pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     let mut application = SettingsApplication::new(crate::fixture_transport::connect()?);
     application.client_mut().set_page(options.page);
+    application.start_drag_writer();
     application.appearance_tab = options.appearance_tab;
     let mut document = view::document_with_backdrop(application.client().settings())?;
     if let Err(message) = application.refresh(&mut document) {

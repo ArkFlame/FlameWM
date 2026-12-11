@@ -364,6 +364,20 @@ impl<T: ControlTransport> SettingsClient<T> {
         Ok(())
     }
 
+    /// Adopts a snapshot a background writer produced. A cache that already holds a newer
+    /// revision (an external change read after that write) is kept. Returns whether it adopted.
+    pub fn adopt_settings(&mut self, snapshot: SettingsSnapshot) -> bool {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|current| current.revision > snapshot.revision)
+        {
+            return false;
+        }
+        self.settings = Some(snapshot);
+        true
+    }
+
     pub fn set_wallpaper(&mut self, path: impl Into<String>) -> Result<(), ControlError> {
         self.apply_setting("wallpaper", SettingValue::Text(path.into()))
     }
@@ -827,6 +841,152 @@ impl DragWriteQueue {
     #[must_use]
     pub fn is_idle(&self) -> bool {
         !self.in_flight && self.pending.is_empty()
+    }
+}
+
+/// One settled live-drag write, handed from the writer thread back to the UI thread.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragWriteOutcome {
+    /// The server accepted the write; `snapshot` is the authoritative state after it.
+    Applied {
+        key: String,
+        value: SettingValue,
+        snapshot: SettingsSnapshot,
+    },
+    /// The write was refused or the transport failed; `error` is shown as an ordinary error.
+    Failed {
+        key: String,
+        value: SettingValue,
+        error: String,
+    },
+}
+
+/// Folds `incoming` into `queue` (latest value per key wins), then applies the queue one write at
+/// a time. `SettingsClient` chains each write on the revision of the last accepted snapshot. A
+/// refused write resynchronises the client, so the write after it carries the server's revision.
+pub fn apply_drag_batch<T: ControlTransport>(
+    client: &mut SettingsClient<T>,
+    queue: &mut DragWriteQueue,
+    incoming: impl IntoIterator<Item = (String, SettingValue)>,
+) -> Vec<DragWriteOutcome> {
+    for (key, value) in incoming {
+        queue.offer(key, value);
+    }
+    let mut outcomes = Vec::new();
+    while let Some(DragWrite { key, value, .. }) = queue.take_next() {
+        match client.apply_setting(key.clone(), value.clone()) {
+            Ok(()) => {
+                if let Some(snapshot) = client.settings().cloned() {
+                    queue.complete(Some(snapshot.revision));
+                    outcomes.push(DragWriteOutcome::Applied {
+                        key,
+                        value,
+                        snapshot,
+                    });
+                } else {
+                    queue.complete(None);
+                    outcomes.push(DragWriteOutcome::Failed {
+                        key,
+                        value,
+                        error: "settings snapshot missing".to_owned(),
+                    });
+                }
+            }
+            Err(error) => {
+                queue.complete(None);
+                let _ = client.refresh_settings();
+                outcomes.push(DragWriteOutcome::Failed {
+                    key,
+                    value,
+                    error: format!("{}: {}", error.name, error.message),
+                });
+            }
+        }
+    }
+    outcomes
+}
+
+#[cfg(test)]
+mod drag_batch_tests {
+    use std::collections::VecDeque;
+
+    use flamewm_api::ErrorCode;
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+    use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
+
+    use super::{
+        ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, apply_drag_batch,
+    };
+
+    #[derive(Default)]
+    struct Scripted {
+        responses: VecDeque<Result<ControlResponse, ControlError>>,
+    }
+
+    impl ControlTransport for Scripted {
+        fn call(&mut self, _request: ControlRequest) -> Result<ControlResponse, ControlError> {
+            self.responses.pop_front().expect("scripted response")
+        }
+    }
+
+    fn settings(revision: u64) -> Result<ControlResponse, ControlError> {
+        Ok(ControlResponse::Settings(SettingsSnapshot::new(revision)))
+    }
+
+    fn refused() -> Result<ControlResponse, ControlError> {
+        Err(ControlError {
+            name: "com.arkflame.FlameWM1.Error.InternalFailure",
+            code: ErrorCode::InternalFailure,
+            message: "stale revision".to_owned(),
+        })
+    }
+
+    #[test]
+    fn latest_value_per_key_is_written_once_and_the_snapshot_is_returned() {
+        let mut client = SettingsClient::new(Scripted {
+            responses: VecDeque::from(vec![settings(5), settings(6)]),
+        });
+        assert!(client.refresh_settings().is_ok());
+        let mut queue = DragWriteQueue::new(5);
+        let outcomes = apply_drag_batch(
+            &mut client,
+            &mut queue,
+            vec![
+                ("opacity".to_owned(), SettingValue::Integer(40)),
+                ("opacity".to_owned(), SettingValue::Integer(60)),
+            ],
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            &outcomes[0],
+            DragWriteOutcome::Applied { key, value: SettingValue::Integer(60), snapshot }
+                if key == "opacity" && snapshot.revision == 6
+        ));
+        assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn refused_write_is_reported_and_the_client_resynchronises() {
+        let mut client = SettingsClient::new(Scripted {
+            responses: VecDeque::from(vec![settings(5), refused(), settings(7)]),
+        });
+        assert!(client.refresh_settings().is_ok());
+        let mut queue = DragWriteQueue::new(5);
+        let outcomes = apply_drag_batch(
+            &mut client,
+            &mut queue,
+            vec![("blur".to_owned(), SettingValue::Integer(3))],
+        );
+        assert_eq!(
+            outcomes,
+            vec![DragWriteOutcome::Failed {
+                key: "blur".to_owned(),
+                value: SettingValue::Integer(3),
+                error: "com.arkflame.FlameWM1.Error.InternalFailure: stale revision".to_owned(),
+            }]
+        );
+        assert!(queue.is_idle());
+        assert_eq!(client.settings().map(|s| s.revision), Some(7));
     }
 }
 

@@ -168,6 +168,10 @@ pub struct SettingsApplication<T: ControlTransport> {
     drag_write: Option<(&'static str, u64)>,
     /// Value a live slider drag shows on its own nodes before the next coalesced write lands.
     drag_preview: Option<(&'static str, i64)>,
+    /// Off-thread writer for live drags; `None` when it could not start, or after a fallback.
+    drag_writer: Option<control::DragWriter>,
+    /// Latest drag value per key that the writer has not acknowledged yet, in arrival order.
+    drag_pending: Vec<(String, SettingValue)>,
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once
     /// instead of rewriting all slots on every settle.
     open_picker_rows: std::cell::Cell<Option<theme_picker::PickerKind>>,

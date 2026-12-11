@@ -1,11 +1,18 @@
 use std::os::fd::RawFd;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
 
 use flamewm_api::FlameResult;
+use flamewm_api::settings::SettingValue;
 use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
 use flamewm_control_dbus::{ControlClient, ControlSignalClient};
 use flamewm_control_wire::ControlSignal;
 use flamewm_dbus_reactor::BusKind;
-use flamewm_settings_core::ControlTransport;
+use flamewm_settings_core::{
+    ControlTransport, DragWriteOutcome, DragWriteQueue, SettingsClient, apply_drag_batch,
+};
+
+use crate::file_chooser::publish_background_completion;
 
 pub struct SettingsControl {
     client: ControlClient,
@@ -100,6 +107,71 @@ pub fn reproject_scope(signal: &ControlSignal, known: KnownRevisions) -> Option<
             stale(known.panels, snapshot.revision).then_some(SettingsScope::Panels)
         }
         _ => None,
+    }
+}
+
+/// What the drag writer thread publishes. `Unavailable` means the thread could not connect (or
+/// lost its connection) and has stopped; the UI then finishes the queued writes synchronously.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragWriteReply {
+    Outcome(DragWriteOutcome),
+    Unavailable(String),
+}
+
+/// Off-thread writer for live slider drags. The thread opens its own control connection inside
+/// itself, so only the channels and plain data cross threads.
+pub struct DragWriter {
+    commands: Sender<(String, SettingValue)>,
+    replies: Receiver<DragWriteReply>,
+}
+
+impl DragWriter {
+    pub fn start() -> Result<Self, String> {
+        let (commands, command_rx) = mpsc::channel::<(String, SettingValue)>();
+        let (reply_tx, replies) = mpsc::channel::<DragWriteReply>();
+        thread::Builder::new()
+            .name("flamewm-settings-drag-write".to_owned())
+            .spawn(move || run_drag_writer(&command_rx, &reply_tx))
+            .map_err(|error| format!("could not start drag writer: {error}"))?;
+        Ok(Self { commands, replies })
+    }
+
+    /// Queues one write. `false` means the writer thread has already exited.
+    pub fn send(&self, key: &str, value: SettingValue) -> bool {
+        self.commands.send((key.to_owned(), value)).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Result<DragWriteReply, TryRecvError> {
+        self.replies.try_recv()
+    }
+
+    /// Blocks for the next reply. `None` once the writer thread has exited.
+    pub fn recv(&self) -> Option<DragWriteReply> {
+        self.replies.recv().ok()
+    }
+}
+
+fn run_drag_writer(commands: &Receiver<(String, SettingValue)>, replies: &Sender<DragWriteReply>) {
+    let unavailable = |message: String| {
+        publish_background_completion(replies, DragWriteReply::Unavailable(message));
+    };
+    let connection = match SettingsControl::connect_session() {
+        Ok(connection) => connection,
+        Err(error) => return unavailable(error.to_string()),
+    };
+    let mut client = SettingsClient::new(connection);
+    if let Err(error) = client.refresh_settings() {
+        return unavailable(format!("{}: {}", error.name, error.message));
+    }
+    let mut queue = DragWriteQueue::new(client.settings().map_or(0, |s| s.revision));
+    while let Ok(first) = commands.recv() {
+        // A synchronous control on the UI thread may have moved the revision since the last batch,
+        // so each batch starts from the server's view. A failed read surfaces as a refused write.
+        let _ = client.refresh_settings();
+        let batch = std::iter::once(first).chain(commands.try_iter());
+        for outcome in apply_drag_batch(&mut client, &mut queue, batch) {
+            publish_background_completion(replies, DragWriteReply::Outcome(outcome));
+        }
     }
 }
 

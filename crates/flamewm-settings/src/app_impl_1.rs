@@ -49,6 +49,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             display_canvas: None,
             drag_write: None,
             drag_preview: None,
+            drag_writer: None,
+            drag_pending: Vec::new(),
             open_picker_rows: std::cell::Cell::new(None),
             token_revision: std::cell::Cell::new(None),
             scale_drag: None,
@@ -293,18 +295,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.error = None;
             self.drag_preview = Some(("animationSpeed", speed));
             if changed && self.drag_write_due("animationSpeed") {
-                self.client
-                    .apply_setting("animationSpeed", SettingValue::Integer(speed))
-                    .map_err(control_error)?;
+                self.write_drag_value("animationSpeed", SettingValue::Integer(speed))?;
             }
             return self.sync_animation_speed(document);
         }
         self.drag_preview = None;
         let sent = self.drag_write.take().is_some();
         if drag_release_writes(changed, sent) {
-            self.client
-                .apply_setting("animationSpeed", SettingValue::Integer(speed))
-                .map_err(control_error)?;
+            self.release_drag_write("animationSpeed", speed, SettingValue::Integer(speed))?;
         }
         self.settle(document)
     }
@@ -334,20 +332,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.error = None;
             self.drag_preview = Some((slider.key, value));
             if changed && self.drag_write_due(slider.key) {
-                let value = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
-                self.client
-                    .apply_setting(slider.key, SettingValue::Percent(value))
-                    .map_err(control_error)?;
+                let percent = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
+                self.write_drag_value(slider.key, SettingValue::Percent(percent))?;
             }
             return self.sync_glass_rows(document);
         }
         self.drag_preview = None;
         let sent = self.drag_write.take().is_some();
         if drag_release_writes(changed, sent) {
-            let value = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
-            self.client
-                .apply_setting(slider.key, SettingValue::Percent(value))
-                .map_err(control_error)?;
+            let percent = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
+            self.release_drag_write(slider.key, value, SettingValue::Percent(percent))?;
         }
         self.settle(document)
     }
@@ -361,6 +355,163 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         self.drag_write = Some((key, now));
         true
+    }
+
+    /// Starts the off-thread drag writer. Fixture runs keep every write on the synchronous path,
+    /// and so does a writer that fails to start.
+    pub(crate) fn start_drag_writer(&mut self) {
+        if std::env::var_os(crate::fixture_transport::FIXTURE_ENV).is_some() {
+            return;
+        }
+        self.drag_writer = crate::control::DragWriter::start().ok();
+    }
+
+    /// Sends one live drag write to the writer thread. Without a writer it is applied
+    /// synchronously. Returns `true` when the write is queued and its acknowledgement will land.
+    pub(crate) fn write_drag_value(
+        &mut self,
+        key: &'static str,
+        value: SettingValue,
+    ) -> Result<bool, String> {
+        let Some(writer) = self.drag_writer.as_ref() else {
+            self.client
+                .apply_setting(key, value)
+                .map_err(control_error)?;
+            return Ok(false);
+        };
+        self.drag_pending.retain(|(queued, _)| queued.as_str() != key);
+        self.drag_pending.push((key.to_owned(), value.clone()));
+        if writer.send(key, value) {
+            return Ok(true);
+        }
+        self.fall_back_to_sync_drag_writes()?;
+        Ok(false)
+    }
+
+    /// The final value of a drag. A queued write keeps `shown` on screen until it is acknowledged,
+    /// so the slider does not snap back to the cache for the round trip.
+    fn release_drag_write(
+        &mut self,
+        key: &'static str,
+        shown: i64,
+        value: SettingValue,
+    ) -> Result<(), String> {
+        if self.write_drag_value(key, value)? {
+            self.drag_preview = Some((key, shown));
+        }
+        Ok(())
+    }
+
+    /// Applies every writer reply that has landed. Returns whether the document needs a settle,
+    /// plus the errors to show.
+    pub(crate) fn poll_drag_writes(&mut self) -> (bool, Vec<String>) {
+        let mut changed = false;
+        let mut errors = Vec::new();
+        loop {
+            let Some(writer) = self.drag_writer.as_ref() else {
+                break;
+            };
+            match writer.try_recv() {
+                Ok(reply) => self.absorb_drag_reply(reply, &mut changed, &mut errors),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    changed = true;
+                    if let Err(error) = self.fall_back_to_sync_drag_writes() {
+                        errors.push(error);
+                    }
+                    break;
+                }
+            }
+        }
+        (changed, errors)
+    }
+
+    /// Blocks until every queued drag write is acknowledged, so a synchronous write that follows
+    /// never carries a stale revision.
+    pub(crate) fn flush_drag_writes(&mut self) -> Result<(), String> {
+        while !self.drag_pending.is_empty() {
+            let Some(writer) = self.drag_writer.as_ref() else {
+                break;
+            };
+            let Some(reply) = writer.recv() else {
+                return self.fall_back_to_sync_drag_writes();
+            };
+            let mut changed = false;
+            let mut errors = Vec::new();
+            self.absorb_drag_reply(reply, &mut changed, &mut errors);
+            if let Some(error) = errors.into_iter().next() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn absorb_drag_reply(
+        &mut self,
+        reply: crate::control::DragWriteReply,
+        changed: &mut bool,
+        errors: &mut Vec<String>,
+    ) {
+        use crate::control::DragWriteReply;
+        use flamewm_settings_core::DragWriteOutcome;
+        *changed = true;
+        match reply {
+            DragWriteReply::Unavailable(_) => {
+                // The writer never connected or stopped: finish its queue synchronously.
+                if let Err(error) = self.fall_back_to_sync_drag_writes() {
+                    errors.push(error);
+                }
+            }
+            DragWriteReply::Outcome(DragWriteOutcome::Applied {
+                key,
+                value,
+                snapshot,
+            }) => {
+                self.settle_drag_pending(&key, &value);
+                self.client.adopt_settings(snapshot);
+            }
+            DragWriteReply::Outcome(DragWriteOutcome::Failed { key, value, error }) => {
+                self.settle_drag_pending(&key, &value);
+                errors.push(error);
+            }
+        }
+    }
+
+    /// Forgets an acknowledged value unless a newer one was queued behind it. The preview is
+    /// released once nothing is queued and the drag has ended.
+    fn settle_drag_pending(&mut self, key: &str, value: &SettingValue) {
+        if let Some(index) = self
+            .drag_pending
+            .iter()
+            .position(|(queued, queued_value)| queued.as_str() == key && queued_value == value)
+        {
+            self.drag_pending.remove(index);
+        }
+        if self.drag_pending.is_empty() && self.drag_write.is_none() {
+            self.drag_preview = None;
+        }
+    }
+
+    /// Stops the writer and applies every unacknowledged value synchronously, in arrival order.
+    /// The authoritative revision is read first, because the writer may have landed writes the
+    /// cache has not seen.
+    fn fall_back_to_sync_drag_writes(&mut self) -> Result<(), String> {
+        self.drag_writer = None;
+        let pending = std::mem::take(&mut self.drag_pending);
+        if self.drag_write.is_none() {
+            self.drag_preview = None;
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.client.refresh_settings().map_err(control_error)?;
+        let mut first_error = None;
+        for (key, value) in pending {
+            if let Err(error) = self.client.apply_setting(key, value).map_err(control_error) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// The value a live drag currently shows, before its coalesced write lands.
@@ -538,7 +689,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             None => false,
         };
-        if (jobs_changed || fonts_changed || label_changed || gpu_changed)
+        // Drag acknowledgements land here, woken by the same completion source as other jobs.
+        let (drag_changed, drag_errors) = self.poll_drag_writes();
+        completion_errors.extend(drag_errors);
+        if (jobs_changed || fonts_changed || label_changed || gpu_changed || drag_changed)
             && !self.obscured
             && let Err(error) = self.sync(document)
         {
@@ -963,6 +1117,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn execute(&mut self, action: SettingsAction) -> Result<(), String> {
+        // Synchronous controls need the authoritative revision: queued drag writes land first.
+        self.flush_drag_writes()?;
         // Any non-drag control ends a live slider gesture; its preview must not outlive it.
         self.drag_write = None;
         self.drag_preview = None;
