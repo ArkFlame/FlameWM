@@ -235,8 +235,23 @@ fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
         state
             .model
             .get(*id)
-            .is_some_and(|window| window.mode == Mode::Fullscreen && window.rect == output_rect)
+            .is_some_and(|window| {
+                window.mode == Mode::Fullscreen && rect_covers_output(window.rect, output_rect)
+            })
     })
+}
+
+/// Whether a fullscreen window's `window` rect lies over the whole of `output`. Containment rather
+/// than equality: a rect that is still one pixel short, or larger than the output, still paints every
+/// pixel of it, so the desktop and dock beneath it are not visible there. An empty output is never
+/// covered.
+fn rect_covers_output(window: Rect, output: Rect) -> bool {
+    output.w > 0
+        && output.h > 0
+        && window.x <= output.x
+        && window.y <= output.y
+        && window.x + window.w >= output.x + output.w
+        && window.y + window.h >= output.y + output.h
 }
 
 /// Whether the managed item at the walk's current position hides everything below it on its output:
@@ -770,12 +785,24 @@ mod tests {
 
 #[cfg(test)]
 mod cover_tests {
-    use super::hides_everything_below;
+    use super::{hides_everything_below, rect_covers_output};
+    use crate::model::Rect;
 
     #[test]
     fn only_the_covering_fullscreen_window_hides_the_stack_beneath_it() {
         assert!(hides_everything_below(Some(7), 7));
         assert!(!hides_everything_below(Some(7), 3));
         assert!(!hides_everything_below(None, 7));
+    }
+
+    #[test]
+    fn exact_and_larger_rects_cover_the_output_but_smaller_ones_do_not() {
+        let output = Rect::new(0, 0, 1366, 768);
+        assert!(rect_covers_output(Rect::new(0, 0, 1366, 768), output));
+        assert!(rect_covers_output(Rect::new(-10, -10, 1400, 800), output));
+        assert!(!rect_covers_output(Rect::new(0, 0, 1365, 768), output));
+        assert!(!rect_covers_output(Rect::new(0, 0, 1366, 767), output));
+        assert!(!rect_covers_output(Rect::new(1366, 0, 1366, 768), output));
+        assert!(!rect_covers_output(Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)));
     }
 }
