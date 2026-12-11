@@ -18,3 +18,11 @@ OPEN: stamp generation onto deferred resync (capture.rs drain_capture_resync / s
 ## Same-frame fence submit (agent a07fe434f3aeebb77) UNBUILT, opt-in only
 drm/sync.rs: Readiness/HeldFrame/held_frame_action (+test). drm/mod.rs: on_render_fence -> resolve_held_frame -> submit_held_frame (queue_frame, mirrors draw_pass Ok arm) else arm_fence_repaint; hung guard tries queue first; cancel_fence_watch extracted (cancel_surface_timers, escalate_retry). Default legacy unchanged.
 RISKS: queued-after-watch sets dirty (one extra empty render); hung-guard queue arms 1 s stall watchdog (possible recovery reset); drm/resume.rs kept_fd_resume (13-22) does not cancel fence watch (UNOWNED gap, TODO); outputs.rs ~370-378 reset path unverified; device reset cancels only escalating output's watch. vblank frame_submitted()==None: no provably safe fix, left to watchdog.
+
+## Game cadence scout (agent ab735c6318f288808), static, UNBUILT
+G1 (likely 30 Hz cause): frame callbacks go out AFTER compositor render+fence wait+queue_frame (drm/mod.rs:2507/2781, events.rs:940), so client budget = 16.67 - (delta+p); misses alternate vblanks. Fix: in on_vblank before paint (drm/mod.rs:3229) send owed callbacks for that output (gamescope steamcompmgr.cpp ~11005-11036 does frame-done at vblank). Needs hardware A/B; log callback-send vs commit-arrival.
+G2: sync wait budget floor = >=1 vblank (sync.rs:167) and Defer once waited>=budget (frame_pacing.rs:203-209,383-388) => frame lands 2 vblanks late. Fix: cap budget at next_flip_deadline - now - margin.
+G3: windowed game never direct-scans (drm/mod.rs:397-399 not_fullscreen); fullscreen A/B is a quick test for the user.
+G4: throttle no-op: events.rs:957/969/980 pass same output as primary, so OCCLUDED_FRAME_INTERVAL/COVER_STREAKS never apply (CPU cost only).
+G5-G7: deferred/keep_callback, classify_commit, opt-in pacing: no skip found.
+STATUS: G1/G2 blocked on drm/mod.rs single-writer (agent a7c0f594297176d9f owns drm/{mod,resume,outputs}.rs). Dispatch after it finishes.
