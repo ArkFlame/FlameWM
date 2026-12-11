@@ -375,6 +375,20 @@ fn request(opcode: u8, minor: u8, units: u16, body: &[u8]) -> Vec<u8> {
 }
 
 impl<C: Connection> Wm<'_, C> {
+    /// Whether hot corners need raw motion now: configured, and no fullscreen client is active. This
+    /// mirrors `corners_live` in `tick_hot_corner`. `hot_corner::fullscreen_active` is private to that
+    /// module, so the same map lookup is repeated here.
+    fn corners_sampling_live(&self) -> bool {
+        let fullscreen = self
+            .active
+            .and_then(|client| self.clients.get(&client))
+            .is_some_and(|state| {
+                state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
+            });
+        live_settings::hot_corners_enabled()
+            && super::hot_corner::corner_sampling_allowed(fullscreen)
+    }
+
     /// Negotiates `XInput` 2.0 and selects raw key press/release on all master devices. A server
     /// without `XInput` leaves the feed off and the passive grabs keep working.
     pub(super) fn select_raw_keys(&mut self) -> Result<(), ReplyError> {
@@ -387,8 +401,10 @@ impl<C: Connection> Wm<'_, C> {
         // No XIQueryVersion: a client that negotiates XI2 this way stops receiving raw key
         // records while another client holds a keyboard grab (verified live in Xephyr).
 
+        // Same gated predicate as `tick_hot_corner`, so the initial selection never disagrees with the
+        // first upkeep turn (no transient raw-motion selection while a fullscreen client is active).
         let motion = super::hot_corner::raw_motion_selected(
-            live_settings::hot_corners_enabled(),
+            self.corners_sampling_live(),
             live_settings::shake_to_locate_enabled(),
         );
         self.hot_corner.root_motion = motion;
@@ -446,12 +462,16 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         if is_raw_motion(bytes, opcode) {
-            if live_settings::shake_to_locate_enabled() {
+            let shake = live_settings::shake_to_locate_enabled();
+            if shake {
                 self.shake_feed(bytes, opcode);
             }
             // Defer the pointer sample to this turn's upkeep: one QueryPointer per turn, however many
-            // raw records arrived in it.
-            self.hot_corner.sample_pending = true;
+            // raw records arrived in it. Only a consumer owes a sample: shake (fed above) or corners
+            // that can fire. Fullscreen with shake off owes none, so the record wakes no turn.
+            if shake || self.corners_sampling_live() {
+                self.hot_corner.sample_pending = true;
+            }
             return Ok(());
         }
         let Some(raw) = self.raw_keys.as_mut() else {
