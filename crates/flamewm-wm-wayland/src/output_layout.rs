@@ -93,6 +93,21 @@ pub(crate) fn logical_size(physical: (i32, i32), percent: u16) -> (i32, i32) {
     (scale(physical.0), scale(physical.1))
 }
 
+/// Logical size of a physical mode at the exact fractional `scale` the output advertises
+/// (`Scale::Fractional`), rounded to the nearest pixel, never below 1. Deriving it from the exact
+/// scale, not from a percent rounded to an integer, keeps the hit rects on the same grid as the
+/// drawn cursor. A non-finite or non-positive scale falls back to 1.0.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn logical_size_at_scale(physical: (i32, i32), scale: f64) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let axis = |value: i32| (f64::from(value.max(0)) / scale).round().max(1.0) as i32;
+    (axis(physical.0), axis(physical.1))
+}
+
 /// Physical size of a logical size at `percent` scale, the inverse of [`logical_size`]: rounded to
 /// the nearest pixel like it, so `physical_size(logical_size(p))` returns `p` for every size the
 /// fractional scale can express exactly once rounded.
@@ -623,6 +638,29 @@ mod tests {
         // 1366 / 1.25 = 1092.8, rounds up to 1093.
         assert_eq!(logical_size((1366, 768), 125), (1093, 614));
         assert_eq!(logical_size((0, 0), 200), (1, 1));
+    }
+
+    #[test]
+    fn logical_size_at_scale_uses_the_exact_fraction() {
+        // 3840 / 1.6667 = 2303.95 -> 2304; 2160 / 1.6667 = 1295.97 -> 1296.
+        assert_eq!(logical_size_at_scale((3840, 2160), 1.6667), (2304, 1296));
+        // 3840 / 1.3333 = 2880.07 -> 2880; 2160 / 1.3333 = 1620.04 -> 1620.
+        assert_eq!(logical_size_at_scale((3840, 2160), 1.3333), (2880, 1620));
+        // The integer-percent path gives 2299 and 2887 for the same modes: the 5 px and 7 px
+        // overshoot the hit rect used to have at these scales.
+        assert_ne!(logical_size((3840, 2160), 167).0, 2304);
+        assert_ne!(logical_size((3840, 2160), 133).0, 2880);
+        // On the 5% grid the outputs can actually be configured to, both paths agree.
+        for percent in [100u16, 105, 125, 150, 175, 200] {
+            let scale = f64::from(percent) / 100.0;
+            assert_eq!(
+                logical_size_at_scale((3840, 2160), scale),
+                logical_size((3840, 2160), percent),
+                "percent {percent}"
+            );
+        }
+        assert_eq!(logical_size_at_scale((0, 0), 2.0), (1, 1));
+        assert_eq!(logical_size_at_scale((1920, 1080), 0.0), (1920, 1080));
     }
 
     #[test]

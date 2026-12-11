@@ -1347,8 +1347,10 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
         let name = out.output.name();
         let scale = out.output.current_scale().fractional_scale();
         let rect = out.output.current_mode().map(|mode| {
-            let percent = (scale * 100.0).round() as u16;
-            let (w, h) = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
+            // The exact advertised scale, not a percent rounded to an integer: the hit rect must
+            // match the grid the cursor and renderer use, or the far edge drops points.
+            let (w, h) =
+                crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
             let origin = out.output.current_location();
             crate::model::Rect::new(origin.x, origin.y, w, h)
         });

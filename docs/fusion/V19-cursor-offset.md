@@ -71,3 +71,107 @@ offset. No code was changed. Next evidence to collect: a single-output capture w
 with the observed pixel, and the hotspot the client sent (`CursorImageSurfaceData`). If the offset
 appears in the render path, the cause is in element construction or scene splicing, which is outside
 the two owned files (`render/mod.rs`, `scene.rs`).
+
+## Second pass: named-cursor scale claim refuted
+
+The earlier note said a named cursor is drawn at buffer scale 1 while its hotspot is multiplied by
+output scale. That is wrong, and `cursor.rs` needs no change.
+
+- `cursor.rs:379-387` builds the named buffer with `MemoryRenderBuffer::from_slice(.., scale = 1, ..)`.
+  Its logical size is the pixel size (24 for a 24 px image).
+- `third_party/smithay/src/backend/renderer/element/memory.rs:486-500` sets the element size to
+  `buffer.size().to_logical(scale)` when `size` is `None`, and `memory.rs:556-557` gives
+  `geometry(scale) = physical_size(scale)`. The image is therefore drawn at output scale, 24 logical
+  px becomes 24 * s physical px.
+- The hotspot is in image pixels, which are logical units at buffer scale 1. Scaling it by `s` matches
+  the scaled image, so `cursor.rs:37-38` `(P - H) * s` is correct for named cursors. Surface cursors
+  (hotspot in surface-local logical units, drawn with `render_elements_from_surface_tree` at `scale`)
+  are also correct.
+- The error term `H * (s - 1)` the earlier note described does not exist. Do not change `cursor_origin`.
+
+Consequence: with identical `cursor.rs`, identical `drm/mod.rs:2980-2990` and `render/mod.rs:2020`
+calls (both `output_scale()` / `scene_scale` = `current_scale().fractional_scale()`, unchanged in
+`state/outputs.rs:247`), and `state.pointer` written only by unchanged paths (`state/mod.rs:1571`,
+`input/pointer.rs:493/1119/1395`), the V19 default-path inputs to the cursor origin equal v0.2.47.
+Any V19-only offset must come from a value that differs at run time (scale, pointer, or hotspot),
+not from a changed formula in these files.
+
+## Checked and ruled out in this pass
+
+- `input/pointer.rs` V19 diff: only constraint-read and relative-target refactors. No location write changed.
+- `state/outputs.rs` V19 diff: `output_name_ref` and surface-output sweeps. No scale or position change.
+- `render/mod.rs` V19 vs v0.2.47 cursor block: identical apart from `letterbox` solid geometry
+  (the `Elem::Solid` rectangle, not the cursor). No relocation or output-offset translate exists in
+  `drm/mod.rs` or `render/mod.rs` in either version.
+- `presentation_scale.rs`: feedback and scale-change notification only, no position math.
+
+## Remaining candidates (outside the owned files, not proven)
+
+1. Run-time scale differs from the v0.2.47 session (`output.current_scale()` other than 1). Any
+   per-output mismatch is then the two-output case (c) above, which is a full-output-width error
+   for the secondary output, not 20 px on the primary.
+2. Hotspot value: a theme loaded at a different `XCURSOR_SIZE` (`flamewm-wm/src/main.rs:632` sets 48)
+   or a client cursor with a different hotspot. Print `Named.hotspot` and `CursorImageSurfaceData.hotspot`
+   with the origin in `Cursors::elements` to confirm. Both are read-only reads; no fix is implied.
+3. A click-point mismatch rather than a drawn-position mismatch: compare the hit point used by
+   `pointer_hit` / `output_name_under_pointer` against `state.pointer`. Not traced in this pass.
+
+Next evidence (not yet collected, needs one run): one capture at scale 1 and one at the V19 scale,
+recording `P`, the hotspot, and `G` from `Cursors::elements`, then measuring the tip pixel.
+
+## Third pass: candidate (a), (b), (c) hunt over HEAD (v0.2.47..HEAD, committed diff only)
+
+Method: `git diff v0.2.47 HEAD -- crates` (29,291 lines, saved to scratchpad), then grep of every added
+line for offset literals (20, 24, 0.5, 256), `loc`/`origin`/`location` arithmetic, and hit-test call sites.
+Only the committed diff was read. The uncommitted working-tree edits were checked separately for X11
+chrome and backdrop origin math and contain none.
+
+### Ranked findings
+
+1. (a, c) Hit gate rounds the logical output size through an integer percent. Medium confidence on
+   impact, edge-only, not a 20 px offset.
+   - `crates/flamewm-wm-wayland/src/drm/outputs.rs:1334-1341` builds each `pointer_layout` rect with
+     `percent = (scale * 100.0).round()` and `logical_size(mode, percent)`.
+   - `crates/flamewm-wm-wayland/src/output_layout.rs:87-94` divides by that rounded percent.
+   - `crates/flamewm-wm-wayland/src/input/pointer.rs:1432` then drops any point outside those rects
+     (`hit_on_layout`, `output_layout.rs:217`). The drawn cursor uses the exact fractional scale
+     (`cursor.rs:37-38`), so the two disagree on the right and bottom edges.
+   - Example: scale 1.6667 gives percent 167. A 3840 px mode gives 3840 * 100 / 167 = 2299 logical,
+     while the true size is 2304, so the rightmost 5 px have no hit owner. Scale 1.3333 gives percent
+     133 and a 4 to 7 px overshoot.
+   - Proposed fix: compute the logical size from the exact scale, `((mode as f64) / scale).round()`,
+     in `drm/outputs.rs:1338-1339`. Keep `logical_size` for the existing percent tests. Add a test with
+     1.6667 and 1.3333 on 3840 and 2560 modes.
+
+2. (b) Ruled out: stale or coalesced X motion. `render-x11/src/app/events/event_loop.rs:494-549`
+   consumes the newest contiguous same-window MotionNotify before `hit_test(motion.x, motion.y)`, so
+   the hover and press point is the newest window-relative coordinate. Window-relative is correct
+   there (`xmotion.x/y` are relative to the window). `pointer_sample_point` (`events.rs:435`) is
+   unchanged. `ui-x11/src/lib.rs` pending-motion coalescing flushes before any press, key or
+   reactor tick. It only delays absolute values, never changes them.
+
+3. (b) Ruled out: X11 window origin or ConfigureNotify. The only V19 change at
+   `wm-x11/src/wm/events.rs:51-54` adds a switcher hook before the unchanged `handle_configure_notify`.
+   `zoom_transform.rs:106` is unchanged and uses root coordinates only for zoom. The
+   `REACTOR_DEFERRAL_LIMIT = 64` deferral (`render-x11/src/app/events/window.rs:6,65`) only delays the
+   reactor callback and does not change any coordinate.
+
+4. (c) Ruled out: `CURSOR_EDGE_MARGIN = 256` (`drm/mod.rs`, added with `software_cursor_drawn_on`)
+   gates scanout eligibility only. It is not applied to any coordinate.
+
+5. Ruled out: literal grep. Added code contains no 20 or 24 px offset in any origin, hit or cursor path.
+   The `24` hits are test fixtures (`drm/cursor_plane.rs` damage rect, `TAB_TITLE_CHARS`) and the
+   `COALESCE_WINDOW` 20 ms timer.
+
+### Verdict
+
+No committed V19 change moves a window origin, a hit point or a cursor origin by about 20 px. The
+strongest source-level candidate is finding 1, which is at most single-digit px at the far edge of a
+fractional-scale secondary output. The 20 px symptom is therefore more likely a runtime value (scale,
+hotspot, or the `XCURSOR_SIZE` 48 theme image) than a changed formula. Next evidence is unchanged
+from the section above. Add one log line at `drm/outputs.rs:1338` printing `scale`, `percent` and the
+rect, and one at `input/pointer.rs:1432` printing `location` when `hit_on_layout` fails. Read both
+from one run.
+
+Not traced: `render/mod.rs` layer and popup origin math, and `layer_shell` anchoring. They are outside
+the owned files and were not in the V19 diff at the lines searched.
