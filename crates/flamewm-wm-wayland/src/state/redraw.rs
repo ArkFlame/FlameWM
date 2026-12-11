@@ -98,6 +98,108 @@ pub(crate) type SceneRect = (i32, i32, i32, i32);
 pub(crate) enum SceneDamage {
     Full,
     Rect(SceneRect),
+    /// Two to [`SCENE_RECT_CAP`] disjoint rects. A single rect is always `Rect`.
+    Rects(RectSet),
+}
+
+/// Most rects one paint carries before a pair is joined into its bounding box.
+pub(crate) const SCENE_RECT_CAP: usize = 4;
+
+/// Up to [`SCENE_RECT_CAP`] rects one paint may change. Unused slots stay zero so equality holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RectSet {
+    len: u8,
+    rects: [SceneRect; SCENE_RECT_CAP],
+}
+
+impl RectSet {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            rects: [(0, 0, 0, 0); SCENE_RECT_CAP],
+        }
+    }
+
+    /// The rects in use.
+    pub(crate) fn as_slice(&self) -> &[SceneRect] {
+        &self.rects[..usize::from(self.len)]
+    }
+
+    /// Adds `rect`. An overlapping pair is joined first; past the cap, the pair whose
+    /// bounding box adds the least area is joined. Never more than [`SCENE_RECT_CAP`] rects.
+    fn insert(&mut self, rect: SceneRect) {
+        let mut buf = [(0, 0, 0, 0); SCENE_RECT_CAP + 1];
+        let held = self.as_slice();
+        buf[..held.len()].copy_from_slice(held);
+        buf[held.len()] = rect;
+        let mut n = held.len() + 1;
+        while let Some((i, j)) = pick_join(&buf[..n]) {
+            buf[i] = rect_union(buf[i], buf[j]);
+            buf[j] = buf[n - 1];
+            n -= 1;
+        }
+        let mut rects = [(0, 0, 0, 0); SCENE_RECT_CAP];
+        rects[..n].copy_from_slice(&buf[..n]);
+        *self = Self {
+            len: n as u8,
+            rects,
+        };
+    }
+}
+
+/// The next pair to join: an overlapping pair first; past the cap, the pair whose bounding
+/// box adds the least area. `None` when the rects are disjoint and within the cap.
+fn pick_join(rects: &[SceneRect]) -> Option<(usize, usize)> {
+    let n = rects.len();
+    let mut cheapest: Option<(i64, usize, usize)> = None;
+    for i in 0..n {
+        for j in i + 1..n {
+            if rects_overlap(rects[i], rects[j]) {
+                return Some((i, j));
+            }
+            let added = rect_area(rect_union(rects[i], rects[j]))
+                - rect_area(rects[i])
+                - rect_area(rects[j]);
+            if cheapest.is_none_or(|(best, _, _)| added < best) {
+                cheapest = Some((added, i, j));
+            }
+        }
+    }
+    if n > SCENE_RECT_CAP {
+        cheapest.map(|(_, i, j)| (i, j))
+    } else {
+        None
+    }
+}
+
+/// True when two rects share positive area. Touching edges do not count, as in [`wake_overlaps`].
+fn rects_overlap(a: SceneRect, b: SceneRect) -> bool {
+    a.0 < b.0.saturating_add(b.2)
+        && b.0 < a.0.saturating_add(a.2)
+        && a.1 < b.1.saturating_add(b.3)
+        && b.1 < a.1.saturating_add(a.3)
+}
+
+/// Bounding box of two rects.
+fn rect_union(a: SceneRect, b: SceneRect) -> SceneRect {
+    let x0 = a.0.min(b.0);
+    let y0 = a.1.min(b.1);
+    let x1 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+    let y1 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
+
+fn rect_area(rect: SceneRect) -> i64 {
+    i64::from(rect.2) * i64::from(rect.3)
+}
+
+/// Calls `f` once per bounded rect of `damage`. `Full` has none.
+fn for_each_rect(damage: SceneDamage, mut f: impl FnMut(SceneRect)) {
+    match damage {
+        SceneDamage::Full => {}
+        SceneDamage::Rect(rect) => f(rect),
+        SceneDamage::Rects(set) => set.as_slice().iter().copied().for_each(f),
+    }
 }
 
 /// A rect with no area carries no information about where a change landed, so it degrades to `Full`.
@@ -110,18 +212,22 @@ pub(crate) fn rect_damage(rect: SceneRect) -> SceneDamage {
     }
 }
 
-/// Bounding union of two damage records. `Full` absorbs everything. The union is a bounding box, never
-/// a list: one bounded rect per paint keeps the per-output test a single overlap check.
+/// Union of two damage records. `Full` absorbs everything. Bounded rects stay apart while
+/// they fit in [`SCENE_RECT_CAP`]; a fifth joins the pair whose bounding box adds least
+/// area, and overlaps coalesce.
 pub(crate) fn merge_scene_damage(current: Option<SceneDamage>, next: SceneDamage) -> SceneDamage {
     match (current, next) {
         (None, next) => next,
         (Some(SceneDamage::Full), _) | (_, SceneDamage::Full) => SceneDamage::Full,
-        (Some(SceneDamage::Rect(a)), SceneDamage::Rect(b)) => {
-            let x0 = a.0.min(b.0);
-            let y0 = a.1.min(b.1);
-            let x1 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
-            let y1 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
-            SceneDamage::Rect((x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)))
+        (Some(held), incoming) => {
+            let mut set = RectSet::empty();
+            for_each_rect(held, |rect| set.insert(rect));
+            for_each_rect(incoming, |rect| set.insert(rect));
+            match set.as_slice() {
+                [] => SceneDamage::Full,
+                [only] => SceneDamage::Rect(*only),
+                _ => SceneDamage::Rects(set),
+            }
         }
     }
 }
@@ -134,6 +240,7 @@ pub(crate) fn output_reached_by(damage: SceneDamage, output: SceneRect) -> bool 
     match damage {
         SceneDamage::Full => true,
         SceneDamage::Rect(rect) => wake_overlaps(output, &[rect]),
+        SceneDamage::Rects(set) => wake_overlaps(output, set.as_slice()),
     }
 }
 
@@ -142,8 +249,8 @@ pub(crate) fn output_reached_by(damage: SceneDamage, output: SceneRect) -> bool 
 #[cfg_attr(not(feature = "drm"), allow(dead_code))] // Consumed by `frame_pacing::scene_owed_to_output` in drm/mod.rs.
 pub(crate) fn scene_damage_skips(damage: Option<SceneDamage>, output: SceneRect) -> bool {
     match damage {
-        Some(rect @ SceneDamage::Rect(_)) => !output_reached_by(rect, output),
         Some(SceneDamage::Full) | None => false,
+        Some(damage) => !output_reached_by(damage, output),
     }
 }
 
@@ -279,6 +386,15 @@ impl State {
     #[allow(dead_code)] // Called by the tty/nested callers listed in docs/fusion/hunks/scene-damage.md.
     pub fn request_paint_in(&self, rect: SceneRect) {
         note_scene_damage(rect_damage(rect));
+        self.request_paint_scoped();
+    }
+
+    /// Scene repaint whose changed region is several rects (the pieces of a marquee outline). Each piece
+    /// is recorded on its own, so the merge keeps them apart up to [`SCENE_RECT_CAP`] rects.
+    pub fn request_paint_in_rects(&self, rects: &[SceneRect]) {
+        for &rect in rects {
+            note_scene_damage(rect_damage(rect));
+        }
         self.request_paint_scoped();
     }
 
@@ -1516,12 +1632,50 @@ mod scene_damage_tests {
     }
 
     #[test]
-    fn two_rects_merge_into_their_bounding_box() {
+    fn two_disjoint_rects_stay_apart() {
         let merged = merge_scene_damage(
             Some(SceneDamage::Rect((100, 100, 50, 50))),
             SceneDamage::Rect((2000, 10, 10, 10)),
         );
-        assert_eq!(merged, SceneDamage::Rect((100, 10, 1910, 140)));
+        let SceneDamage::Rects(set) = merged else {
+            panic!("two disjoint rects stay two rects, got {merged:?}");
+        };
+        assert_eq!(set.as_slice(), &[(100, 100, 50, 50), (2000, 10, 10, 10)]);
+    }
+
+    #[test]
+    fn overlapping_rects_coalesce_into_one() {
+        let merged = merge_scene_damage(
+            Some(SceneDamage::Rect((0, 0, 10, 10))),
+            SceneDamage::Rect((5, 5, 10, 10)),
+        );
+        assert_eq!(merged, SceneDamage::Rect((0, 0, 15, 15)));
+    }
+
+    #[test]
+    fn a_fifth_rect_joins_the_pair_that_adds_least_area() {
+        // Four in a row: each neighbour pair adds 900 px of box; the far rect adds far more.
+        let mut damage = None;
+        for rect in [(0, 0, 10, 10), (100, 0, 10, 10), (200, 0, 10, 10), (300, 0, 10, 10)] {
+            damage = Some(merge_scene_damage(damage, SceneDamage::Rect(rect)));
+        }
+        let merged = merge_scene_damage(damage, SceneDamage::Rect((0, 1000, 10, 10)));
+        let SceneDamage::Rects(set) = merged else {
+            panic!("four rects stay rects, got {merged:?}");
+        };
+        assert_eq!(set.as_slice().len(), 4);
+        assert!(set.as_slice().contains(&(0, 0, 110, 10)), "first neighbour pair joined");
+        assert!(set.as_slice().contains(&(0, 1000, 10, 10)), "far rect kept apart");
+    }
+
+    #[test]
+    fn a_set_of_rects_skips_an_output_only_when_none_of_them_reach_it() {
+        let a = SceneDamage::Rect((100, 100, 200, 40));
+        let b = SceneDamage::Rect((500, 500, 100, 100));
+        let merged = merge_scene_damage(Some(a), b);
+        assert!(matches!(merged, SceneDamage::Rects(_)));
+        assert!(scene_damage_skips(Some(merged), RIGHT));
+        assert!(!scene_damage_skips(Some(merged), LEFT));
     }
 
     #[test]

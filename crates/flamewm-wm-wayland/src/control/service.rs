@@ -312,14 +312,13 @@ impl Service {
                 None => state.desktop_marquee.hide_in(desktop, output),
             };
             // Show, move, resize and hide all run through the shared stroke damage. A known old
-            // outline scopes the paint to the union of the changed outline edges; an unknown one
-            // (first frame, output or desktop-origin change) keeps the whole-ring cursor repaint.
-            // The band lives in the cursor slice, so no `mirror_dirty` is owed: it is not part of
-            // the shell snapshot.
+            // outline scopes the paint to each changed outline piece; an unknown one (first frame,
+            // output or desktop-origin change) keeps the whole-ring cursor repaint. The band lives in
+            // the cursor slice, so no `mirror_dirty` is owed: it is not part of the shell snapshot.
             match marquee_repaint(&damage) {
                 MarqueeRepaint::None => {}
                 MarqueeRepaint::Cursor => state.request_cursor_paint(),
-                MarqueeRepaint::Scoped(rect) => state.request_paint_in(rect),
+                MarqueeRepaint::Scoped(pieces) => state.request_paint_in_rects(&pieces),
             }
         }
         // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
@@ -403,24 +402,22 @@ impl Service {
 }
 
 /// What a desktop rubber-band change owes the paint. A change whose old outline is known scopes the
-/// repaint to the union of the changed outline edges (`request_paint_in`); an unknown old outline
-/// (first frame, output or desktop-origin change) keeps the whole-ring cursor-slice repaint. A
-/// repeat changes nothing. Nothing here touches the shell mirror.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// repaint to each changed outline piece (`request_paint_in_rects`); an unknown old outline (first
+/// frame, output or desktop-origin change) keeps the whole-ring cursor-slice repaint. A repeat changes
+/// nothing. Nothing here touches the shell mirror.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MarqueeRepaint {
     None,
     Cursor,
-    Scoped((i32, i32, i32, i32)),
+    Scoped(Vec<(i32, i32, i32, i32)>),
 }
 
 fn marquee_repaint(damage: &crate::marquee::MarqueeDamage) -> MarqueeRepaint {
     match damage {
         crate::marquee::MarqueeDamage::None => MarqueeRepaint::None,
         crate::marquee::MarqueeDamage::Whole => MarqueeRepaint::Cursor,
-        crate::marquee::MarqueeDamage::Edges(_) => match damage.union() {
-            Some(rect) => MarqueeRepaint::Scoped(rect),
-            None => MarqueeRepaint::None,
-        },
+        crate::marquee::MarqueeDamage::Edges(pieces) if pieces.is_empty() => MarqueeRepaint::None,
+        crate::marquee::MarqueeDamage::Edges(pieces) => MarqueeRepaint::Scoped(pieces.clone()),
     }
 }
 
@@ -441,8 +438,8 @@ mod marquee_repaint_tests {
         );
         assert_eq!(
             marquee_repaint(&MarqueeDamage::Edges(vec![(1, 2, 3, 4), (5, 6, 7, 8)])),
-            MarqueeRepaint::Scoped((1, 2, 11, 12)),
-            "the union of the exact edges"
+            MarqueeRepaint::Scoped(vec![(1, 2, 3, 4), (5, 6, 7, 8)]),
+            "each exact edge piece is its own damage"
         );
         assert_eq!(
             marquee_repaint(&MarqueeDamage::Edges(Vec::new())),
