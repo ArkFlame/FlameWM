@@ -466,15 +466,18 @@ where
         document: &mut flamewm_render_core::RuntimeDocument,
     ) -> Result<(), String> {
         let event = controller_event(action);
-        let events = if self.keyboard_focus {
-            let captured = self
-                .keyboard_capture
-                .as_ref()
-                .is_some_and(|capture| capture());
-            self.keyboard.route(document, event, captured)
-        } else {
-            vec![event]
-        };
+        if !self.keyboard_focus {
+            // Single-event path: deliver directly instead of allocating a one-element Vec per action.
+            return (self.on_event)(
+                &event,
+                &mut UiDocumentView::from_runtime(document, self.file_drag.clone()),
+            );
+        }
+        let captured = self
+            .keyboard_capture
+            .as_ref()
+            .is_some_and(|capture| capture());
+        let events = self.keyboard.route(document, event, captured);
         for event in &events {
             (self.on_event)(
                 event,
