@@ -43,7 +43,10 @@ pub(crate) fn region_ops(
             None => Vec::new(),
         };
     }
-    let mut ops = vec![RegionOp::SetClearColour, RegionOp::ResetGcClip];
+    // Exact size of the success plan: 2 setup + N fills + 3N per-rect ops + 2 resets + N copies + flush.
+    // Reserving it up front replaces the grow-and-copy steps a `vec!` plus extends would take per repaint.
+    let mut ops = Vec::with_capacity(5 * regions.len() + 5);
+    ops.extend([RegionOp::SetClearColour, RegionOp::ResetGcClip]);
     ops.extend(regions.iter().copied().map(RegionOp::Fill));
     for (index, region) in regions.iter().enumerate() {
         ops.push(RegionOp::SetClip(*region));
