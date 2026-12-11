@@ -193,7 +193,12 @@ fn poll_budget(unsent: bool, last_wake: Option<Instant>, now: Instant) -> Option
     if !unsent {
         return None;
     }
-    last_wake.and_then(|at| (at + FRAME).checked_duration_since(now))
+    // A wake owed with its boundary already passed waits zero: `None` would block with no deadline, and the owed wake
+    // (sent at the top of the loop) would then wait for the child to write again. The loop's own check ran a moment
+    // earlier, so this only matters when the thread is descheduled between the two clock reads.
+    Some(last_wake.map_or(Duration::ZERO, |at| {
+        (at + FRAME).saturating_duration_since(now)
+    }))
 }
 
 /// Batches at or below this size sample the line-discipline flags: smaller output is where a prompt echo arrives, and
@@ -328,8 +333,13 @@ mod pacing_tests {
         assert_eq!(poll_budget(false, None, t0), None);
         // Owed a wake one half-frame after the last: the poll deadline is the remaining half frame.
         assert_eq!(poll_budget(true, Some(t0), t0 + FRAME / 2), Some(FRAME / 2));
-        // Past the boundary the budget is exhausted: the loop writes the wake instead of waiting.
-        assert_eq!(poll_budget(true, Some(t0), t0 + FRAME * 2), None);
+        // Past the boundary the budget is zero, never `None`: a wake owed with no deadline would block the reader
+        // until the child writes again. A zero wait returns at once and the loop top writes the wake.
+        assert_eq!(
+            poll_budget(true, Some(t0), t0 + FRAME * 2),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(poll_budget(true, None, t0), Some(Duration::ZERO));
     }
 
     #[test]
