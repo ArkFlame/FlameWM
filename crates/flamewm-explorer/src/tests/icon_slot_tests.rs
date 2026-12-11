@@ -45,12 +45,12 @@ fn a_missing_or_failed_thumbnail_falls_back_to_the_type_glyph() {
 #[test]
 fn every_sidebar_place_icon_is_a_compiled_place_icon() {
     let home = PathBuf::from("/tmp/flamewm-icon-slot-test-home");
-    let devices = [bookmarks::BlockDevice {
+    let devices = [crate::places::BlockDevice {
         device: "/dev/sdb1".into(),
         label: "Stick".into(),
         removable: true,
     }];
-    for place in places(&home, &devices) {
+    for place in crate::places(&home, &devices) {
         assert!(
             PLACE_ICONS.contains(&place.icon),
             "place {} maps to unknown icon {}",

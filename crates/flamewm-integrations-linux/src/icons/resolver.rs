@@ -173,7 +173,7 @@ impl IconResolver {
 
     /// Evicts the least recently used request (smallest stamp) while over bound.
     /// The scan is O(max_entries) and runs only after a miss overflowed the bound.
-    fn enforce_request_bound(&mut self) {
+    pub(super) fn enforce_request_bound(&mut self) {
         while self.cache.len() > self.max_entries {
             let Some(oldest) = self
                 .cache
@@ -188,14 +188,14 @@ impl IconResolver {
     }
 
     /// Hit path: refreshes the stamp in place, no key clone.
-    fn cache_get(&mut self, key: &CacheKey) -> Option<Result<Rgba8Raster, IconError>> {
+    pub(super) fn cache_get(&mut self, key: &CacheKey) -> Option<Result<Rgba8Raster, IconError>> {
         self.request_clock = self.request_clock.wrapping_add(1);
         let entry = self.cache.get_mut(key)?;
         entry.stamp = self.request_clock;
         Some(entry.result.clone())
     }
 
-    fn cache_put(&mut self, key: CacheKey, result: Result<Rgba8Raster, IconError>) {
+    pub(super) fn cache_put(&mut self, key: CacheKey, result: Result<Rgba8Raster, IconError>) {
         self.request_clock = self.request_clock.wrapping_add(1);
         let stamp = self.request_clock;
         self.cache.insert(key, RequestEntry { result, stamp });

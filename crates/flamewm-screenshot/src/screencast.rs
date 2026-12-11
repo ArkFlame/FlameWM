@@ -982,6 +982,7 @@ mod owner_tests {
             Box::new(FakeStreams {
                 destroyed: destroyed.clone(),
                 next: 0,
+                connected: Rc::new(Cell::new(false)),
             }),
         );
         backend.consent = None;

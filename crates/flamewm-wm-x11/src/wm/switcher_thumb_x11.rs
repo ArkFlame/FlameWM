@@ -635,7 +635,7 @@ mod tests {
 
         provider.request(key);
         assert_eq!(pump(&mut provider, &mut budget), 1, "first capture");
-        let first = provider.request(key).expect("cached").2.clone();
+        let first = provider.request(key).expect("cached").pixels.clone();
         assert_eq!(
             solid(&first),
             Some(GREEN),
@@ -683,7 +683,7 @@ mod tests {
             1,
             "recapture after damage"
         );
-        let repainted = provider.request(key).expect("recaptured").2.clone();
+        let repainted = provider.request(key).expect("recaptured").pixels.clone();
         assert_eq!(
             solid(&repainted),
             Some(RED),
@@ -696,7 +696,7 @@ mod tests {
         let kept = provider
             .request(key)
             .expect("minimised window keeps its last frame")
-            .2
+            .pixels
             .clone();
         assert_eq!(solid(&kept), Some(RED), "last frame is the red repaint");
         assert_eq!(
