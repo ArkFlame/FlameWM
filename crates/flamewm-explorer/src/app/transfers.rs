@@ -191,8 +191,21 @@ impl ExplorerApp {
         }
     }
 
+    /// Replays the paste held in `deferred_transfer` once no operation runs and no dialog is open.
+    pub(crate) fn resume_deferred_transfer(&mut self) {
+        if self.busy || self.dialog.is_some() {return;}
+        if let Some((sources,directory,move_it))=self.deferred_transfer.take() {
+            self.start_transfer_to(sources,directory,move_it);
+        }
+    }
+
     pub(crate) fn start_transfer_to(&mut self,sources:Vec<PathBuf>,directory:PathBuf,move_it:bool) {
-        if self.refuse_if_busy() {return;}
+        // One slot: a paste that arrives while busy or behind a dialog replaces the held one and runs later.
+        if self.busy || self.dialog.is_some() {
+            self.deferred_transfer=Some((sources,directory,move_it));
+            self.model.status="Queued: starts when the current operation finishes".into();
+            return;
+        }
         if sources.is_empty() {self.model.status="Select files first".into();return;}
         // Local-to-remote and remote-to-local transfers copy through the remote worker; they never reach std::fs.
         if remote::is_remote(&directory) || sources.iter().any(|s|remote::is_remote(s)) {
@@ -213,16 +226,13 @@ impl ExplorerApp {
         // stat'ed on the aux pool and `transfer_checked` resumes with the count. The rows answer only
         // once the listing is complete: a loading tab shows streamed batches, so a name missing from
         // it may still exist on disk (an overwrite would go unprompted).
+        // Hidden names are not listed, so a batch with one takes the aux-pool check instead of stat'ing here.
+        let has_hidden=sources.iter().any(|s|s.file_name().is_some_and(|n|n.to_string_lossy().starts_with('.')));
         let on_screen={
             let current=self.model.tab();
-            if directory.as_path()==current.path() && !current.loading {
+            if directory.as_path()==current.path() && !current.loading && !has_hidden {
                 let existing:HashSet<&str>=current.entries.iter().map(|entry|entry.name.as_str()).collect();
-                Some(count_clashes(&sources,|n|{
-                    let name=n.to_string_lossy();
-                    // Hidden rows are not listed, so only they still need a real stat.
-                    if name.starts_with('.') {crate::probe::symlink_metadata(&directory.join(n)).is_ok()}
-                    else {existing.contains(name.as_ref())}
-                }))
+                Some(count_clashes(&sources,|n|existing.contains(n.to_string_lossy().as_ref())))
             } else {None}
         };
         let Some(count)=on_screen else {
@@ -239,6 +249,13 @@ impl ExplorerApp {
     /// Counts the existing names of `sources` in `directory` on the aux pool; the answer returns as
     /// `WorkerResult::TransferChecked`. A hung mount holds one aux lane, not the UI thread.
     fn check_clashes_async(&mut self,sources:Vec<PathBuf>,directory:PathBuf,move_it:bool) {
+        // Probe the wake pipe before the job owns the paths: a failed clone would drop the transfer silently.
+        let can_wake=self.events.as_ref().is_some_and(|(_,wake)|wake.try_clone().is_ok());
+        if !can_wake {
+            let count=count_clashes(&sources,|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok());
+            self.plan_transfer(sources,directory,move_it,count);
+            return;
+        }
         self.model.status="Checking existing names…".into();
         self.spawn_background(move||{
             let count=count_clashes(&sources,|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok());

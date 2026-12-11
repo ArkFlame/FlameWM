@@ -222,6 +222,70 @@ pub(crate) fn spawn_settings_refresh()
     Ok(receiver)
 }
 
+/// Result of one authoritative settings read.
+pub(crate) type SettingsReadOutcome = Result<flamewm_api::settings::SettingsSnapshot, String>;
+
+/// Long-lived settings read worker. It owns one control connection, opened on its first read, and
+/// answers each queued request with a read. It stops after a failed connect or read, so the next
+/// request starts a fresh worker and its connection.
+pub(crate) struct SettingsRefresher {
+    requests: Sender<Sender<SettingsReadOutcome>>,
+}
+
+impl SettingsRefresher {
+    /// Starts the worker thread. It connects only when the first request arrives.
+    pub(crate) fn start() -> Result<Self, String> {
+        let (requests, request_rx) = mpsc::channel::<Sender<SettingsReadOutcome>>();
+        thread::Builder::new()
+            .name("flamewm-settings-refresh-worker".to_owned())
+            .spawn(move || run_settings_refresher(&request_rx))
+            .map_err(|error| format!("could not start settings refresh: {error}"))?;
+        Ok(Self { requests })
+    }
+
+    /// Queues one read and returns the receiver for its result. `None` means the worker has
+    /// stopped; the caller then starts a new one.
+    pub(crate) fn request(&self) -> Option<Receiver<SettingsReadOutcome>> {
+        let (reply, receiver) = mpsc::channel();
+        self.requests.send(reply).ok()?;
+        Some(receiver)
+    }
+}
+
+fn run_settings_refresher(requests: &Receiver<Sender<SettingsReadOutcome>>) {
+    let mut client: Option<SettingsClient<SettingsControl>> = None;
+    while let Ok(first) = requests.recv() {
+        // Requests queued while this read runs are answered by one shared read.
+        let waiters: Vec<Sender<SettingsReadOutcome>> =
+            std::iter::once(first).chain(requests.try_iter()).collect();
+        let outcome = read_settings(&mut client);
+        let failed = outcome.is_err();
+        for waiter in &waiters {
+            publish_background_completion(waiter, outcome.clone());
+        }
+        if failed {
+            return;
+        }
+    }
+}
+
+fn read_settings(client: &mut Option<SettingsClient<SettingsControl>>) -> SettingsReadOutcome {
+    if client.is_none() {
+        let connection = SettingsControl::connect_session().map_err(|error| error.to_string())?;
+        *client = Some(SettingsClient::new(connection));
+    }
+    let Some(client) = client.as_mut() else {
+        return Err("settings connection missing".to_owned());
+    };
+    client
+        .refresh_settings()
+        .map_err(|error| format!("{}: {}", error.name, error.message))?;
+    client
+        .settings()
+        .cloned()
+        .ok_or_else(|| "settings snapshot missing".to_owned())
+}
+
 #[cfg(test)]
 mod signal_tests {
     use flamewm_api::display::DisplaySnapshot;

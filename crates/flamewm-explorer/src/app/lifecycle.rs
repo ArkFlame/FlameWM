@@ -1,5 +1,6 @@
 use super::super::*;
 use super::scroll::spawn_frame_ticker;
+use flamewm_explorer::{places,places_quick};
 
 impl ExplorerApp {
     pub(crate) fn new(initial:PathBuf,tx:Sender<WorkerJob>,scan_tx:Sender<WorkerJob>,chooser_tx:Sender<ChooserJob>) -> Self {
@@ -7,7 +8,7 @@ impl ExplorerApp {
         let trash_base=std::env::var_os("XDG_DATA_HOME").map_or_else(||home.join(".local/share"), PathBuf::from).join("Trash");
         let mut app=Self {model:Explorer::new(initial),tx,scan_tx,pending_navigation:None,pending_directory_dirty:false,pending_directory_names:None,chooser_tx,chooser:None,convert_picker:None,thumbs:RefCell::new(Thumbnails::default()),thumb_queue:None,thumb_bound:RefCell::new([None;ROW_SLOTS]),hidden:thumbs::HiddenCache::default(),hidden_timer:None,chooser_loading:false,chooser_request:0,places:Vec::new(),context:None,edit:None,field:flamewm_explorer::TextField::default(),rename_target:None,op_path:None,theme:ExplorerTheme::default(),window:(WINDOW_WIDTH as f32,WINDOW_HEIGHT as f32),last_click:None,progress:None,job_view:KioJobClient::connect().ok(),job_path:None,context_on_entry:false,rubber:None,activity:None,busy:false,row_drag:None,drop_folder:None,file_drag_out:None,
             ark_extracts:Vec::new(),drop_zones:Vec::new(),spring:Default::default(),cancel:CancellationToken::new(),menu_overflow:false,context_scroll:0,glide:RowGlide::default(),scroll_origin:0,scroll_ticking:false,scroll_timer:None,list_dirty:false,resize_gate:ResizeGate::default(),resize_flush_scheduled:false,widths:Widths::default(),show_type:false,col_drag:None,scroll_drag:None,column_sort:ColumnSort::default(),typed:String::new(),typed_at:None,
-            dialog:None,dialog_focus:0,ark:archive::find_ark().is_some(),search:None,search_id:0,search_text:String::new(),search_running:false,search_rows:None,watch:None,watched:None,device_watch:None,context_place:None,trash_base,places_gen:0,unmounted:Vec::new(),space:RefCell::new(view::SpaceCache::default()),events:None,system_spent:None,remote:RemoteFs::new(RemoteConfig::default()),remote_cancel:None,remote_recent:prefs::load_recent(&prefs::config_dir())};
+            dialog:None,dialog_focus:0,ark:archive::find_ark().is_some(),search:None,search_id:0,search_text:String::new(),search_running:false,search_rows:None,watch:None,watched:None,device_watch:None,context_place:None,trash_base,places_gen:0,unmounted:Vec::new(),space:RefCell::new(view::SpaceCache::default()),events:None,system_spent:None,remote:RemoteFs::new(RemoteConfig::default()),remote_cancel:None,remote_recent:prefs::load_recent(&prefs::config_dir()),deferred_transfer:None};
         // Quick sidebar only: no mount table or GVFS listing before the first frame.
         app.places=build_places_quick(&home,&[],&app.trash_base);
         app
@@ -30,16 +31,22 @@ impl ExplorerApp {
         let home=home_dir();
         let trash_base=self.trash_base.clone();
         let unmounted=self.unmounted.clone();
-        self.spawn_background(move||WorkerResult::Places{generation,list:build_places(&home,&unmounted,&trash_base)});
+        // No worker could be started (the wake pipe refused a clone): build the list in place instead.
+        if !self.spawn_background(move||WorkerResult::Places{generation,list:build_places(&home,&unmounted,&trash_base)}) {
+            self.reload_places();
+        }
     }
 
     /// Runs `job` on the shared background lanes and wakes the UI with its result. Used for lsblk,
     /// udisks2 and sidebar rebuilds, which can block: the thread is reused, so a request no longer
     /// pays for a spawn (and a resize burst no longer creates one thread per deferred flush).
-    pub(crate) fn spawn_background(&self,job:impl FnOnce()->WorkerResult+Send+'static) {
-        let Some((tx,wake))=self.events.as_ref() else {return};
-        let (tx,Ok(mut wake))=(tx.clone(),wake.try_clone()) else {return};
+    /// Returns false when no worker was started (no event loop, or the wake pipe refused a clone);
+    /// `job` is then dropped unrun, so callers that must still do the work run it themselves.
+    pub(crate) fn spawn_background(&self,job:impl FnOnce()->WorkerResult+Send+'static)->bool {
+        let Some((tx,wake))=self.events.as_ref() else {return false};
+        let (tx,Ok(mut wake))=(tx.clone(),wake.try_clone()) else {return false};
         aux_pool().submit(move||{if tx.send(job()).is_ok() {let _=wake.write_all(&[1]);}});
+        true
     }
 
     /// Window visibility. A covered window keeps its decoded rows through one short grace (a quick

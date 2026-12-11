@@ -69,6 +69,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             drag_pending: Vec::new(),
             settings_refresh: None,
             settings_refresh_stale: false,
+            settings_refresher: None,
             open_picker_rows: std::cell::Cell::new(None),
             token_revision: std::cell::Cell::new(None),
             scale_drag: None,
@@ -527,6 +528,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         if self.settings_refresh.is_some() {
             self.settings_refresh_stale = true;
+            return Ok(());
+        }
+        let queued = self
+            .settings_refresher
+            .as_ref()
+            .and_then(crate::control::SettingsRefresher::request)
+            .or_else(|| {
+                // First read, or the worker stopped: start one and queue this read on it.
+                self.settings_refresher = crate::control::SettingsRefresher::start().ok();
+                self.settings_refresher
+                    .as_ref()
+                    .and_then(crate::control::SettingsRefresher::request)
+            });
+        if let Some(receiver) = queued {
+            self.settings_refresh = Some(receiver);
             return Ok(());
         }
         match crate::control::spawn_settings_refresh() {

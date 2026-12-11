@@ -176,6 +176,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     settings_refresh: Option<Receiver<Result<flamewm_api::settings::SettingsSnapshot, String>>>,
     /// A settings wake arrived while a read was in flight; one more read runs after it lands.
     settings_refresh_stale: bool,
+    /// Long-lived settings read worker with one control connection; `None` until the first read.
+    settings_refresher: Option<control::SettingsRefresher>,
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once
     /// instead of rewriting all slots on every settle.
     open_picker_rows: std::cell::Cell<Option<theme_picker::PickerKind>>,

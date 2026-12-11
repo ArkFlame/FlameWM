@@ -16,7 +16,7 @@ use std::time::{Duration,Instant};
 
 use flamewm_clipboard::{Clipboard,FileOp};
 use flamewm_explorer::clipboard::{resolve_paste,settle_cut};
-use flamewm_explorer::{prefs,AddressTarget,BatchReport,Entry,Explorer,Place,PlaceGroup,SidebarRow,sidebar_rows,fill_sidebar_rows,ROW_SLOTS,add_bookmark,display_location,home_dir,is_archive,list_directory_streamed_cancellable,fill_entry_facts_cancellable,parse_address,places,places_quick};
+use flamewm_explorer::{prefs,AddressTarget,BatchReport,Entry,Explorer,Place,PlaceGroup,SidebarRow,sidebar_rows,fill_sidebar_rows,ROW_SLOTS,add_bookmark,display_location,home_dir,is_archive,list_directory_streamed_cancellable,fill_entry_facts_cancellable,parse_address};
 use flamewm_explorer::view::{self,Column,ColumnSort};
 use flamewm_explorer::thumbs::{self,Lookup,ThumbKey,Thumbnails,THUMB_SIZE};
 use flamewm_explorer::columns::{Divider,Widths};
@@ -230,7 +230,7 @@ enum WorkerResult {
     /// Paste decision from the system clipboard read; `None` means nothing to paste.
     PasteResolved(Option<(Vec<PathBuf>,bool)>),
     /// Outcome of "Fix permissions" (recursive owner unlock) run on the aux pool.
-    PermissionsFixed{path:PathBuf,result:Result<(),String>},
+    PermissionsFixed{path:PathBuf,origin:PathBuf,result:Result<(),String>},
     /// Existing-name count for a paste or drop into a folder that is not on screen, checked on the aux pool.
     TransferChecked{sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize},
     /// Default-app lookup for a double-clicked file; `Ok(false)` means no default, so the chooser opens.
@@ -349,7 +349,9 @@ struct ExplorerApp {
     /// Scrollbar thumb drag: pointer y and the origin at press time.
     scroll_drag:Option<(f32,usize)>,
     column_sort:ColumnSort, typed:String, typed_at:Option<Instant>,
-    dialog:Option<Dialog>, dialog_focus:usize, ark:bool, search:Option<SearchWorker>, search_id:u64, search_text:String,
+    dialog:Option<Dialog>, dialog_focus:usize,
+    /// One paste waiting for a busy operation or an open dialog to finish; the latest paste wins.
+    deferred_transfer:Option<(Vec<PathBuf>,PathBuf,bool)>, ark:bool, search:Option<SearchWorker>, search_id:u64, search_text:String,
     /// True between a job's start and its `Done`, so re-committing the identical query does not restart the walk.
     search_running:bool,
     search_rows:Option<Vec<Entry>>, watch:Option<DirWatch>, watched:Option<PathBuf>, device_watch:Option<DeviceWatch>,
@@ -650,6 +652,7 @@ fn run()->Result<(),String>{
                     }
                 }
             }
+            app.resume_deferred_transfer();
             app.sync_scroll();
             changed|=std::mem::take(&mut app.list_dirty);
             if changed {return app.project(document);}

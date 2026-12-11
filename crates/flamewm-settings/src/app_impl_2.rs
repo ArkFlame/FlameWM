@@ -546,14 +546,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
         direction: i8,
         maximum: u8,
     ) -> Result<(), String> {
-        let current = match self.drag_pending.iter().find(|(queued, _)| queued.as_str() == key) {
-            Some((_, SettingValue::Percent(value))) => *value,
-            _ => self.percent_setting(key)?,
+        let current = match queued_percent(&self.drag_pending, key) {
+            Some(value) => value,
+            None => self.percent_setting(key)?,
         };
-        let next = i16::from(current) + i16::from(direction) * 5;
-        let next = next.clamp(0, i16::from(maximum)) as u8;
-        self.write_drag_value(key, SettingValue::Percent(next))
-            .map(|_| ())
+        let next = stepped_percent(current, direction, maximum);
+        // The queued write keeps the stepped value on screen until its ack lands, so the glass
+        // rows do not snap back to the cache between repeats.
+        if self.write_drag_value(key, SettingValue::Percent(next))? {
+            self.drag_preview = Some((key, i64::from(next)));
+        }
+        Ok(())
     }
 
     pub(crate) fn step_integer(
@@ -1250,5 +1253,50 @@ pub(crate) fn stepped_setting(
             .map(SettingValue::Percent)
             .map_err(|_| format!("percent step {next} out of range")),
         _ => Ok(SettingValue::Integer(next)),
+    }
+}
+
+/// The unacknowledged percent queued for `key`, which a percent step starts from.
+fn queued_percent(pending: &[(String, SettingValue)], key: &str) -> Option<u8> {
+    pending.iter().find_map(|(queued, value)| match value {
+        SettingValue::Percent(percent) if queued.as_str() == key => Some(*percent),
+        _ => None,
+    })
+}
+
+/// One 5-point step from `current`, clamped to `0..=maximum`.
+fn stepped_percent(current: u8, direction: i8, maximum: u8) -> u8 {
+    let next = i16::from(current) + i16::from(direction) * 5;
+    next.clamp(0, i16::from(maximum)) as u8
+}
+
+#[cfg(test)]
+mod percent_step_tests {
+    use super::{queued_percent, stepped_percent};
+    use flamewm_api::settings::SettingValue;
+
+    #[test]
+    fn step_moves_by_five_and_clamps_to_the_range() {
+        assert_eq!(stepped_percent(50, 1, 100), 55);
+        assert_eq!(stepped_percent(50, -1, 100), 45);
+        assert_eq!(stepped_percent(98, 1, 100), 100);
+        assert_eq!(stepped_percent(2, -1, 100), 0);
+        assert_eq!(stepped_percent(90, 1, 92), 92);
+    }
+
+    #[test]
+    fn queued_percent_is_found_only_for_its_own_key() {
+        let pending = vec![("blueLightFilter".to_owned(), SettingValue::Percent(60))];
+        assert_eq!(queued_percent(&pending, "blueLightFilter"), Some(60));
+        assert_eq!(queued_percent(&pending, "glassBlurPx"), None);
+        assert_eq!(queued_percent(&[], "blueLightFilter"), None);
+    }
+
+    #[test]
+    fn repeat_before_ack_advances_from_the_queued_base() {
+        // The first step queued 55 over a cached 50; the repeat must start from 55, not 50.
+        let pending = vec![("blueLightFilter".to_owned(), SettingValue::Percent(55))];
+        let base = queued_percent(&pending, "blueLightFilter").unwrap_or(50);
+        assert_eq!(stepped_percent(base, 1, 100), 60);
     }
 }
