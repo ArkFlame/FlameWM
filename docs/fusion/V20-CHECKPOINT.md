@@ -23,3 +23,9 @@
 - BLOCKED/open: systemd backend implementation (split: trait submit/poll, resource_systemd.rs codec), worker coordinator (needs mailbox + FactSource), settings bounds/UI, control status hunks, wayland/x11 emit hunks (sender decision: Mailbox in flamewm-api), consolidation.
 - Nothing built or tested. Local commit 2aaa31c09 is slice 1; later slices uncommitted.
 - PUSH BLOCKER: .githooks/pre-push runs 'cargo fmt --all --check' and python3 tools/architecture_guard.py; both are forbidden in the source-only phase (python3 also by user rule). Commits stay local: 2aaa31c09, 836ee17a9 + manifest commit.
+
+## Slice 5 status (parent, 2026-12-11)
+- Landed UNBUILT/UNTESTED: worker coordinator, recovery sweep (journal v2 boot id), systemd backend driver (OwnedUnit::new added), LinuxFactSource, off-thread runner, Wayland+X11 snapshot builders and emit wiring with runner spawn, control ResourceScheduler.Status (not published by any WM yet), mode dispatch in flamewm-session, settings Performance page, provenance classification.
+- Gates (MutationGate/QuotaGate) remain unconstructible: runner only reads/degrades; no live mutation.
+- Open: recovery supervisor that opens the gate, XRes identity query (X11 fails closed), X11 lock cache, game_mode.rs cut-over (needs status transport), WM StatusSlot publish, Prefs update channel, demotion debounce value (5s placeholder), unit file must not ship until worker body exists.
+- PUSH BLOCKER unchanged (pre-push needs cargo fmt + python3). Commits local; bundle on KINGSTON.

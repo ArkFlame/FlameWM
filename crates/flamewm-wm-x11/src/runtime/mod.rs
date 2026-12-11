@@ -418,10 +418,13 @@ fn run_session(
     let settings_observer_for_hook = Rc::clone(&settings_observer);
     let idle_lock_for_hook = Rc::new(RefCell::new(idle::IdleLock::new()));
     // One resource stream per WM process; the pid is the session epoch for the consumer.
-    let resource_emitter = Rc::new(RefCell::new(ResourceEmitter::new(SessionId(format!(
-        "x11-{}",
-        std::process::id()
-    )))));
+    let resource_prefs = persisted_settings()
+        .unwrap_or_default()
+        .resource_scheduler_prefs();
+    let resource_emitter = Rc::new(RefCell::new(ResourceEmitter::new(
+        SessionId(format!("x11-{}", std::process::id())),
+        &resource_prefs,
+    )));
     let resource_emitter_for_hook = Rc::clone(&resource_emitter);
 
     let result = run_with_hook(

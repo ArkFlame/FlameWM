@@ -7,6 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
+use flamewm_api::resource_worker::Prefs;
+use flamewm_integrations_linux::resource_backend::NoopResourceBackend;
+use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
+use flamewm_integrations_linux::resource_facts::LinuxFactSource;
+use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
 use flamewm_platform::settings::{ProductSettings, ResourceSchedulerPrefs, load_settings};
 use flamewm_wm_wayland::resource_snapshot::{
     AppView, OutputView, ResourceSnapshotBuilder, SessionView, WindowView,
@@ -23,15 +28,38 @@ pub(crate) struct ResourceEmitter {
     builder: ResourceSnapshotBuilder,
     mailbox: Mailbox<WindowResourceSnapshot, ()>,
     session: String,
+    runner: RunnerHandle,
 }
 
 impl ResourceEmitter {
-    /// Returns `None` when adaptive priority is off, so no snapshot is ever built or posted.
+    /// Returns `None` when adaptive priority is off or the runner cannot start, so no snapshot is
+    /// ever built or posted.
     pub(crate) fn start(prefs: &ResourceSchedulerPrefs) -> Option<Self> {
-        prefs.adaptive_priority.then(|| Self {
+        if !prefs.adaptive_priority {
+            return None;
+        }
+        let mailbox = Mailbox::new();
+        let runner_prefs = Prefs {
+            enabled: true,
+            quota_opt_in: prefs.background_quota_percent.is_some(),
+        };
+        let runner = match resource_runner::spawn(
+            runner_prefs,
+            mailbox.receiver(),
+            LinuxFactSource::new(ResourceConflicts::default()),
+            NoopResourceBackend::default(),
+        ) {
+            Ok(runner) => runner,
+            Err(error) => {
+                eprintln!("flamewm: resource runner start failed: {error}");
+                return None;
+            }
+        };
+        Some(Self {
             builder: ResourceSnapshotBuilder::new(),
-            mailbox: Mailbox::new(),
+            mailbox,
             session: session_epoch(),
+            runner,
         })
     }
 
@@ -69,10 +97,12 @@ impl ResourceEmitter {
         }
     }
 
-    /// Posts release-all, then closes the mailbox. Consumes the emitter so nothing posts afterwards.
+    /// Posts release-all, closes the mailbox, then stops the runner so it processes the release.
+    /// Consumes the emitter so nothing posts afterwards.
     pub(crate) fn shutdown(self) {
         self.release_all();
         self.mailbox.close();
+        drop(self.runner);
     }
 
     fn release_all(&self) {

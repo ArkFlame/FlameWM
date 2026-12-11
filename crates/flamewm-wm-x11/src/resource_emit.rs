@@ -2,6 +2,12 @@
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, SessionId, UnitId, WindowResourceSnapshot};
+use flamewm_api::resource_worker::Prefs;
+use flamewm_integrations_linux::resource_backend::NoopResourceBackend;
+use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
+use flamewm_integrations_linux::resource_facts::LinuxFactSource;
+use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
+use flamewm_platform::settings::ResourceSchedulerPrefs;
 
 use crate::resource_snapshot::{
     AppView, OutputView, ResourceSnapshotBuilder, ResourceViews, SnapshotError, WindowView,
@@ -47,19 +53,47 @@ pub struct WmFacts {
 pub struct ResourceEmitter {
     builder: ResourceSnapshotBuilder,
     sender: Mailbox<WindowResourceSnapshot, ()>,
+    /// `None` when adaptive priority is off or the runner could not start: nothing is built or posted.
+    runner: Option<RunnerHandle>,
 }
 
 impl ResourceEmitter {
     #[must_use]
-    pub fn new(session: SessionId) -> Self {
+    pub fn new(session: SessionId, prefs: &ResourceSchedulerPrefs) -> Self {
+        let sender = Mailbox::new();
+        let runner = if prefs.adaptive_priority {
+            let runner_prefs = Prefs {
+                enabled: true,
+                quota_opt_in: prefs.background_quota_percent.is_some(),
+            };
+            match resource_runner::spawn(
+                runner_prefs,
+                sender.receiver(),
+                LinuxFactSource::new(ResourceConflicts::default()),
+                NoopResourceBackend::default(),
+            ) {
+                Ok(runner) => Some(runner),
+                Err(error) => {
+                    eprintln!("flamewm: resource runner start failed: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             builder: ResourceSnapshotBuilder::new(session),
-            sender: Mailbox::new(),
+            sender,
+            runner,
         }
     }
 
-    /// Posts the snapshot when the authoritative content changed since the last emit.
+    /// Posts the snapshot when the authoritative content changed since the last emit. Returns
+    /// `Ok(false)` without building anything when no runner owns the stream.
     pub fn emit(&mut self, facts: &WmFacts) -> Result<bool, SnapshotError> {
+        if self.runner.is_none() {
+            return Ok(false);
+        }
         let outputs: Option<Vec<OutputView<'_>>> = facts.outputs.as_ref().map(|outputs| {
             outputs
                 .iter()
@@ -92,7 +126,8 @@ impl ResourceEmitter {
         self.builder.emit(&views, &self.sender)
     }
 
-    /// Shutdown: post a disabled snapshot so the consumer releases everything, then close the lane.
+    /// Shutdown: post a disabled snapshot so the consumer releases everything, close the lane, then
+    /// stop the runner so it processes the release before it exits.
     pub fn release_all(&mut self) {
         let facts = WmFacts {
             enabled: false,
@@ -105,5 +140,6 @@ impl ResourceEmitter {
             eprintln!("flamewm: resource snapshot release failed: {error:?}");
         }
         self.sender.close();
+        drop(self.runner.take());
     }
 }
