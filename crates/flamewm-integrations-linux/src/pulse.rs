@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -11,7 +12,8 @@ use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::pulse::{PulseController, PulseIntent};
 use libpulse_binding as pulse;
 use pulse::callbacks::ListResult;
-use pulse::context::subscribe::{Facility, InterestMaskSet};
+use pulse::context::introspect::{Introspector, SinkInfo, SinkInputInfo, SourceInfo};
+use pulse::context::subscribe::{Facility, InterestMaskSet, Operation as SubscribeOperation};
 use pulse::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
 use pulse::mainloop::api::Mainloop as PulseMainloop;
 use pulse::mainloop::events::timer::TimeEvent;
@@ -22,6 +24,9 @@ use pulse::volume::{ChannelVolumes, Volume};
 const APPLICATION_NAME: &str = "FlameWM";
 /// Parks the retry timer until a connection schedules the real delay.
 const RETRY_TIMER_SEED: Duration = Duration::from_secs(86_400);
+/// Subscription bursts share one pass: every event that arrives inside this window is answered by
+/// the same pass, so a burst of N events costs one pass, not N.
+const COALESCE_WINDOW: Duration = Duration::from_millis(20);
 /// Keep-alive probe once the fast reconnect backoff is exhausted (see `PulseController`): the first
 /// probe is 5 s, then exponential up to 60 s, reset by a successful connection.
 const STREAM_TEXT_MAX_CHARS: usize = 128;
@@ -31,12 +36,71 @@ type PulseTimer = TimeEvent<<Mainloop as PulseMainloop>::MI>;
 type ContextSlot = Rc<RefCell<Option<Context>>>;
 type TimerSlot = Rc<RefCell<Option<PulseTimer>>>;
 
+/// Lists gathered by one full enumeration, filled by its list callbacks.
+#[derive(Default)]
 struct ReconcileState {
     default_sink_name: String,
     default_source_name: String,
     endpoints: Vec<AudioEndpointSnapshot>,
     streams: Vec<AudioStreamSnapshot>,
     pending: u8,
+}
+
+/// How a subscription event or a write acknowledgement touched one object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    /// New or changed: query the object by index.
+    Refresh,
+    /// Removed: drop the cached entry without a server round trip.
+    Remove,
+}
+
+/// The lists of the last full enumeration, kept current by per-object passes. Each list stays
+/// sorted by index, which is the order a full enumeration produces.
+#[derive(Default)]
+struct ListCache {
+    default_sink_name: String,
+    default_source_name: String,
+    sinks: Vec<AudioEndpointSnapshot>,
+    sources: Vec<AudioEndpointSnapshot>,
+    streams: Vec<AudioStreamSnapshot>,
+}
+
+/// Work queued by subscription events, write acknowledgements and the lifecycle. One coalesced
+/// pass drains it.
+#[derive(Default)]
+struct Dirty {
+    /// Bumped on every connection reset. A pass from an older epoch changes nothing.
+    epoch: u64,
+    /// A full enumeration is owed (connect, reconnect, Server event, failed incremental pass).
+    full: bool,
+    sinks: BTreeMap<u32, Touch>,
+    sources: BTreeMap<u32, Touch>,
+    streams: BTreeMap<u32, Touch>,
+    /// The coalescing timer is scheduled and has not fired yet.
+    armed: bool,
+    /// A list pass is in flight; queued work waits for it to end.
+    busy: bool,
+    /// Lists of the last full enumeration. `None` until one completes and after every reset.
+    cache: Option<ListCache>,
+}
+
+impl Dirty {
+    fn has_work(&self) -> bool {
+        self.full || !self.sinks.is_empty() || !self.sources.is_empty() || !self.streams.is_empty()
+    }
+}
+
+/// Shared handles for every Pulse callback. Weak handles keep a callback that outlives the
+/// adapter inert.
+#[derive(Clone)]
+struct Hub {
+    context: Weak<RefCell<Option<Context>>>,
+    controller: Arc<Mutex<PulseController>>,
+    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
+    timer: Weak<RefCell<Option<PulseTimer>>>,
+    coalesce: Weak<RefCell<Option<PulseTimer>>>,
+    dirty: Arc<Mutex<Dirty>>,
 }
 
 /// Event-driven PulseAudio/PipeWire-Pulse adapter.
@@ -46,9 +110,9 @@ struct ReconcileState {
 pub struct PulseAdapter {
     mainloop: Rc<RefCell<Mainloop>>,
     context: ContextSlot,
-    controller: Arc<Mutex<PulseController>>,
     timer: TimerSlot,
-    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
+    coalesce: TimerSlot,
+    hub: Hub,
 }
 
 impl PulseAdapter {
@@ -66,7 +130,8 @@ impl PulseAdapter {
 
         let mainloop = Rc::new(RefCell::new(mainloop));
         let context = Rc::new(RefCell::new(None));
-        let controller = Arc::new(Mutex::new(PulseController::default()));
+        let timer = Rc::new(RefCell::new(None));
+        let coalesce = Rc::new(RefCell::new(None));
         // Identical snapshots are dropped here, before the consumer's wake source fires. Every
         // reconcile republishes the full state, so an event that changed nothing used to wake the
         // shell for an equal value. Generation changes still publish, since they alter the snapshot.
@@ -80,28 +145,40 @@ impl PulseAdapter {
                 last_published = Some(snapshot.clone());
                 on_snapshot(snapshot);
             })));
-        let timer = Rc::new(RefCell::new(None));
+        let hub = Hub {
+            context: Rc::downgrade(&context),
+            controller: Arc::new(Mutex::new(PulseController::default())),
+            on_snapshot,
+            timer: Rc::downgrade(&timer),
+            coalesce: Rc::downgrade(&coalesce),
+            dirty: Arc::new(Mutex::new(Dirty::default())),
+        };
 
         let timer_callback = {
             let mainloop = Rc::clone(&mainloop);
-            let context = Rc::downgrade(&context);
-            let controller = Arc::clone(&controller);
-            let on_snapshot = Arc::clone(&on_snapshot);
-            let timer = Rc::downgrade(&timer);
+            let retry_hub = hub.clone();
             Box::new(move |_| {
-                retry_connection(&mainloop, &context, &controller, &on_snapshot, &timer);
+                retry_connection(&mainloop, &retry_hub);
+            })
+        };
+        let coalesce_callback = {
+            let flush_hub = hub.clone();
+            Box::new(move |_| {
+                flush(&flush_hub);
             })
         };
 
-        let timer_created = {
+        let (timer_created, coalesce_created) = {
             let mut mainloop_ref = mainloop.borrow_mut();
             mainloop_ref.lock();
             let timer_created = mainloop_ref
                 .new_timer_event_rt(MonotonicTs::now() + RETRY_TIMER_SEED, timer_callback);
+            let coalesce_created = mainloop_ref
+                .new_timer_event_rt(MonotonicTs::now() + RETRY_TIMER_SEED, coalesce_callback);
             mainloop_ref.unlock();
-            timer_created
+            (timer_created, coalesce_created)
         };
-        let Some(timer_event) = timer_created else {
+        let (Some(timer_event), Some(coalesce_event)) = (timer_created, coalesce_created) else {
             mainloop.borrow_mut().stop();
             return Err(FlameError::new(
                 ErrorCode::InternalFailure,
@@ -109,35 +186,27 @@ impl PulseAdapter {
             ));
         };
         *timer.borrow_mut() = Some(timer_event);
+        *coalesce.borrow_mut() = Some(coalesce_event);
 
         let adapter = Self {
             mainloop: Rc::clone(&mainloop),
             context: Rc::clone(&context),
-            controller: Arc::clone(&controller),
             timer: Rc::clone(&timer),
-            on_snapshot: Arc::clone(&on_snapshot),
+            coalesce: Rc::clone(&coalesce),
+            hub: hub.clone(),
         };
 
+        reset_connection(&hub);
         let generation = {
-            let mut controller = lock(&controller);
+            let mut controller = lock(&hub.controller);
             controller.connect_started();
             controller.generation()
         };
-        let timer_weak = Rc::downgrade(&timer);
         {
             let mut mainloop_ref = mainloop.borrow_mut();
             mainloop_ref.lock();
-            if install_context_locked(
-                &mut mainloop_ref,
-                &context,
-                &controller,
-                &on_snapshot,
-                &timer_weak,
-                generation,
-            )
-            .is_err()
-            {
-                mark_disconnected(&controller, &on_snapshot, &timer_weak, generation);
+            if install_context_locked(&mut mainloop_ref, &context, &hub, generation).is_err() {
+                mark_disconnected(&hub, generation);
             }
             mainloop_ref.unlock();
         }
@@ -147,18 +216,18 @@ impl PulseAdapter {
 
     #[must_use]
     pub fn snapshot(&self) -> AudioSnapshot {
-        lock(&self.controller).snapshot()
+        lock(&self.hub.controller).snapshot()
     }
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        lock(&self.controller).generation()
+        lock(&self.hub.controller).generation()
     }
 
     /// Queue one real `PulseAudio` object mutation. Snapshot publication waits for the matching
-    /// provider subscription/reconcile path rather than synthesizing optimistic state.
+    /// provider subscription/refresh path rather than synthesizing optimistic state.
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
-        let intent = lock(&self.controller).set_volume(action)?;
+        let intent = lock(&self.hub.controller).set_volume(action)?;
         let PulseIntent::SetVolume(action) = intent else {
             return Err(FlameError::new(
                 ErrorCode::InternalFailure,
@@ -177,7 +246,11 @@ impl PulseAdapter {
                     let _operation = introspector.set_sink_volume_by_index(
                         id,
                         &target,
-                        Some(self.write_failure_callback(action.generation, "sink volume")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "sink volume",
+                        )),
                     );
                 }
                 AudioTarget::Endpoint {
@@ -187,14 +260,22 @@ impl PulseAdapter {
                     let _operation = introspector.set_source_volume_by_index(
                         id,
                         &target,
-                        Some(self.write_failure_callback(action.generation, "source volume")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "source volume",
+                        )),
                     );
                 }
                 AudioTarget::Stream { id } => {
                     let _operation = introspector.set_sink_input_volume(
                         id,
                         &target,
-                        Some(self.write_failure_callback(action.generation, "stream volume")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "stream volume",
+                        )),
                     );
                 }
             }
@@ -203,7 +284,7 @@ impl PulseAdapter {
     }
 
     pub fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()> {
-        let intent = lock(&self.controller).set_mute(action)?;
+        let intent = lock(&self.hub.controller).set_mute(action)?;
         let PulseIntent::SetMute(action) = intent else {
             return Err(FlameError::new(
                 ErrorCode::InternalFailure,
@@ -220,7 +301,11 @@ impl PulseAdapter {
                     let _operation = introspector.set_sink_mute_by_index(
                         id,
                         action.muted,
-                        Some(self.write_failure_callback(action.generation, "sink mute")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "sink mute",
+                        )),
                     );
                 }
                 AudioTarget::Endpoint {
@@ -230,14 +315,22 @@ impl PulseAdapter {
                     let _operation = introspector.set_source_mute_by_index(
                         id,
                         action.muted,
-                        Some(self.write_failure_callback(action.generation, "source mute")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "source mute",
+                        )),
                     );
                 }
                 AudioTarget::Stream { id } => {
                     let _operation = introspector.set_sink_input_mute(
                         id,
                         action.muted,
-                        Some(self.write_failure_callback(action.generation, "stream mute")),
+                        Some(self.write_failure_callback(
+                            action.generation,
+                            action.target,
+                            "stream mute",
+                        )),
                     );
                 }
             }
@@ -265,26 +358,27 @@ impl PulseAdapter {
 }
 
 impl PulseAdapter {
-    /// Success callback for one queued write. `PulseAudio` reports the async
-    /// outcome here. Both outcomes reconcile against the server, so the published snapshot is the
-    /// device state after the write: the acknowledgement the OSD shows. A rejected write is
-    /// diagnosed first; the reconcile then reports the unchanged level, never the requested one.
+    /// Success callback for one queued write. `PulseAudio` reports the async outcome here. Both
+    /// outcomes refresh the written object, so the published snapshot is the device state after
+    /// the write: the acknowledgement the OSD shows. A rejected write is diagnosed first; the
+    /// refresh then reports the unchanged level, never the requested one.
     fn write_failure_callback(
         &self,
         generation: u64,
+        target: AudioTarget,
         what: &'static str,
     ) -> Box<dyn FnMut(bool) + 'static> {
-        let context = Rc::downgrade(&self.context);
-        let controller = Arc::clone(&self.controller);
-        let on_snapshot = Arc::clone(&self.on_snapshot);
-        let timer = Rc::downgrade(&self.timer);
+        let hub = self.hub.clone();
         Box::new(move |succeeded| {
             if !succeeded {
                 eprintln!(
                     "flamewm-integrations-linux: PulseAudio {what} write rejected; reconciling"
                 );
             }
-            request_reconcile(&context, &controller, &on_snapshot, &timer, generation);
+            if lock(&hub.controller).generation() != generation {
+                return;
+            }
+            queue_target(&hub, target);
         })
     }
 }
@@ -299,6 +393,7 @@ impl Drop for PulseAdapter {
             context.disconnect();
         }
         self.timer.borrow_mut().take();
+        self.coalesce.borrow_mut().take();
         mainloop.unlock();
         mainloop.stop();
     }
@@ -307,9 +402,7 @@ impl Drop for PulseAdapter {
 fn install_context_locked(
     mainloop: &mut Mainloop,
     context_slot: &ContextSlot,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: &Weak<RefCell<Option<PulseTimer>>>,
+    hub: &Hub,
     generation: u64,
 ) -> FlameResult<()> {
     if let Some(mut context) = context_slot.borrow_mut().take() {
@@ -322,38 +415,34 @@ fn install_context_locked(
         .ok_or_else(|| FlameError::unavailable("failed to create PulseAudio context"))?;
 
     let weak_context = Rc::downgrade(context_slot);
-    let state_controller = Arc::clone(controller);
-    let state_snapshot = Arc::clone(on_snapshot);
-    let state_timer = timer.clone();
+    let state_hub = hub.clone();
     context.set_state_callback(Some(Box::new(move || {
-        context_state_changed(
-            &weak_context,
-            &state_controller,
-            &state_snapshot,
-            &state_timer,
-            generation,
-        );
+        context_state_changed(&weak_context, &state_hub, generation);
     })));
 
-    let subscription_context = Rc::downgrade(context_slot);
-    let subscription_controller = Arc::clone(controller);
-    let subscription_snapshot = Arc::clone(on_snapshot);
-    let subscription_timer = timer.clone();
-    context.set_subscribe_callback(Some(Box::new(move |facility, _operation, _index| {
-        if !matches!(
-            facility,
-            Some(Facility::Sink | Facility::Source | Facility::SinkInput | Facility::Server)
-        ) {
-            return;
+    let subscription_hub = hub.clone();
+    context.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
+        let touch = match operation {
+            Some(SubscribeOperation::Removed) => Touch::Remove,
+            _ => Touch::Refresh,
+        };
+        {
+            let mut dirty = lock(&subscription_hub.dirty);
+            match facility {
+                Some(Facility::Server) => dirty.full = true,
+                Some(Facility::Sink) => {
+                    dirty.sinks.insert(index, touch);
+                }
+                Some(Facility::Source) => {
+                    dirty.sources.insert(index, touch);
+                }
+                Some(Facility::SinkInput) => {
+                    dirty.streams.insert(index, touch);
+                }
+                _ => return,
+            }
         }
-        // The gate inside `request_reconcile` coalesces bursts into one rerun.
-        request_reconcile(
-            &subscription_context,
-            &subscription_controller,
-            &subscription_snapshot,
-            &subscription_timer,
-            generation,
-        );
+        arm(&subscription_hub);
     })));
 
     context
@@ -363,18 +452,16 @@ fn install_context_locked(
     Ok(())
 }
 
-fn introspector(context_slot: &ContextSlot) -> Option<pulse::context::introspect::Introspector> {
+fn introspector(context_slot: &ContextSlot) -> Option<Introspector> {
     context_slot.borrow().as_ref().map(Context::introspect)
 }
 
 fn context_state_changed(
     context_slot: &Weak<RefCell<Option<Context>>>,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: &Weak<RefCell<Option<PulseTimer>>>,
+    hub: &Hub,
     generation: u64,
 ) {
-    if lock(controller).generation() != generation {
+    if lock(&hub.controller).generation() != generation {
         return;
     }
     let Some(context_slot) = context_slot.upgrade() else {
@@ -383,7 +470,7 @@ fn context_state_changed(
     let state = context_slot.borrow().as_ref().map(Context::get_state);
     match state {
         Some(ContextState::Ready) => {
-            let became_ready = lock(controller).ready(generation);
+            let became_ready = lock(&hub.controller).ready(generation);
             if !became_ready {
                 return;
             }
@@ -396,102 +483,213 @@ fn context_state_changed(
                     |_| {},
                 );
             }
-            restart_timer(timer, RETRY_TIMER_SEED);
-            request_reconcile(
-                &Rc::downgrade(&context_slot),
-                controller,
-                on_snapshot,
-                timer,
-                generation,
-            );
+            restart_timer(&hub.timer, RETRY_TIMER_SEED);
+            mark_full(hub);
         }
         Some(ContextState::Failed | ContextState::Terminated) => {
-            mark_disconnected(controller, on_snapshot, timer, generation);
+            mark_disconnected(hub, generation);
         }
         _ => {}
     }
 }
 
-/// Everything one reconcile pass needs, cloned into each libpulse list callback. Weak handles mean
-/// a callback that outlives the adapter does nothing.
-#[derive(Clone)]
-struct Reconciler {
-    context: Weak<RefCell<Option<Context>>>,
-    controller: Arc<Mutex<PulseController>>,
-    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: Weak<RefCell<Option<PulseTimer>>>,
-    generation: u64,
+/// Records that the connection changed and drops everything queued for the old one: the cached
+/// lists, queued touches and any in-flight pass (its epoch no longer matches).
+fn reset_connection(hub: &Hub) {
+    let mut dirty = lock(&hub.dirty);
+    dirty.epoch = dirty.epoch.wrapping_add(1);
+    dirty.full = false;
+    dirty.sinks.clear();
+    dirty.sources.clear();
+    dirty.streams.clear();
+    dirty.busy = false;
+    dirty.cache = None;
 }
 
-impl Reconciler {
-    fn abort(&self) {
-        lock(&self.controller).reconcile_aborted(self.generation);
-    }
+/// Queues a full enumeration and arms the coalescer.
+fn mark_full(hub: &Hub) {
+    lock(&hub.dirty).full = true;
+    arm(hub);
+}
 
-    /// Publishes the completed lists, then runs one more pass if triggers arrived meanwhile.
-    fn finish(&self, endpoints: Vec<AudioEndpointSnapshot>, streams: Vec<AudioStreamSnapshot>) {
-        let server_generation = lock(&self.controller).server_generation();
-        let applied = lock(&self.controller).reconcile(
-            endpoints,
-            streams,
-            self.generation,
-            server_generation,
-        );
-        if applied {
-            emit_snapshot(&self.controller, &self.on_snapshot);
+/// Queues one object for an incremental pass (write acknowledgements).
+fn queue_target(hub: &Hub, target: AudioTarget) {
+    {
+        let mut dirty = lock(&hub.dirty);
+        match target {
+            AudioTarget::Endpoint {
+                id,
+                kind: AudioEndpointKind::Sink,
+            } => {
+                dirty.sinks.insert(id, Touch::Refresh);
+            }
+            AudioTarget::Endpoint {
+                id,
+                kind: AudioEndpointKind::Source,
+            } => {
+                dirty.sources.insert(id, Touch::Refresh);
+            }
+            AudioTarget::Stream { id } => {
+                dirty.streams.insert(id, Touch::Refresh);
+            }
         }
-        let rerun = lock(&self.controller).take_pending_reconcile(self.generation);
-        if rerun {
-            request_reconcile(
-                &self.context,
-                &self.controller,
-                &self.on_snapshot,
-                &self.timer,
-                self.generation,
-            );
+    }
+    arm(hub);
+}
+
+/// Schedules the coalesced pass unless one is already scheduled. Runs on the Pulse thread.
+fn arm(hub: &Hub) {
+    {
+        let mut dirty = lock(&hub.dirty);
+        if dirty.armed {
+            return;
+        }
+        dirty.armed = true;
+    }
+    if let Some(coalesce) = hub.coalesce.upgrade() {
+        if let Some(timer) = coalesce.borrow_mut().as_mut() {
+            timer.restart_rt(MonotonicTs::now() + COALESCE_WINDOW);
         }
     }
 }
 
-fn request_reconcile(
-    context_slot: &Weak<RefCell<Option<Context>>>,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: &Weak<RefCell<Option<PulseTimer>>>,
-    generation: u64,
-) {
-    let reconciler = Reconciler {
-        context: context_slot.clone(),
-        controller: Arc::clone(controller),
-        on_snapshot: Arc::clone(on_snapshot),
-        timer: timer.clone(),
-        generation,
+/// What one coalesced pass does: a full enumeration, or per-object queries against the cache.
+enum Plan {
+    Full,
+    Patch {
+        cache: ListCache,
+        sinks: BTreeMap<u32, Touch>,
+        sources: BTreeMap<u32, Touch>,
+        streams: BTreeMap<u32, Touch>,
+    },
+}
+
+/// Coalescing timer callback: starts one pass that answers everything queued since the last one.
+/// A pass in flight keeps its work queued; it re-arms this callback when it ends.
+fn flush(hub: &Hub) {
+    let (epoch, plan) = {
+        let mut dirty = lock(&hub.dirty);
+        dirty.armed = false;
+        if dirty.busy || !dirty.has_work() {
+            return;
+        }
+        dirty.busy = true;
+        let full = std::mem::take(&mut dirty.full);
+        let sinks = std::mem::take(&mut dirty.sinks);
+        let sources = std::mem::take(&mut dirty.sources);
+        let streams = std::mem::take(&mut dirty.streams);
+        let plan = match dirty.cache.take() {
+            Some(cache) if !full => Plan::Patch {
+                cache,
+                sinks,
+                sources,
+                streams,
+            },
+            _ => Plan::Full,
+        };
+        (dirty.epoch, plan)
     };
-    let started = lock(controller).request_reconcile(generation);
-    if !started {
+    match plan {
+        Plan::Full => start_full_pass(hub, epoch),
+        Plan::Patch {
+            cache,
+            sinks,
+            sources,
+            streams,
+        } => start_patch_pass(hub, epoch, cache, sinks, sources, streams),
+    }
+}
+
+/// Ends the in-flight pass. A pass whose epoch is stale changes nothing. `cache` is the list state
+/// to keep; `None` means the pass failed, so the next pass must enumerate in full again.
+fn end_pass(hub: &Hub, epoch: u64, cache: Option<ListCache>) {
+    let rearm = {
+        let mut dirty = lock(&hub.dirty);
+        if dirty.epoch != epoch {
+            return;
+        }
+        dirty.busy = false;
+        match cache {
+            Some(cache) => dirty.cache = Some(cache),
+            None => {
+                dirty.cache = None;
+                dirty.full = true;
+            }
+        }
+        dirty.has_work()
+    };
+    if rearm {
+        arm(hub);
+    }
+}
+
+/// The controller refused a pass that was marked busy. Frees the gate and owes a full pass, without
+/// re-arming, so a refused gate cannot spin the coalescer.
+fn release_unstarted(hub: &Hub, epoch: u64) {
+    let mut dirty = lock(&hub.dirty);
+    if dirty.epoch == epoch {
+        dirty.busy = false;
+        dirty.full = true;
+    }
+}
+
+/// A started pass that cannot query the server: release the controller gate and enumerate again.
+fn abort_pass(hub: &Hub, epoch: u64, generation: u64) {
+    lock(&hub.controller).reconcile_aborted(generation);
+    end_pass(hub, epoch, None);
+}
+
+/// Hands the lists to the controller and emits a snapshot when they were applied.
+fn publish_lists(hub: &Hub, generation: u64, cache: &ListCache) {
+    let endpoints: Vec<AudioEndpointSnapshot> = cache
+        .sinks
+        .iter()
+        .chain(cache.sources.iter())
+        .cloned()
+        .collect();
+    let streams = cache.streams.clone();
+    let server_generation = lock(&hub.controller).server_generation();
+    let applied =
+        lock(&hub.controller).reconcile(endpoints, streams, generation, server_generation);
+    if applied {
+        emit_snapshot(hub);
+    }
+}
+
+/// Handles of one full enumeration, cloned into each list callback.
+#[derive(Clone)]
+struct FullPass {
+    hub: Hub,
+    epoch: u64,
+    generation: u64,
+}
+
+fn start_full_pass(hub: &Hub, epoch: u64) {
+    let generation = lock(&hub.controller).generation();
+    if !lock(&hub.controller).request_reconcile(generation) {
+        release_unstarted(hub, epoch);
         return;
     }
-    let Some(context_slot) = context_slot.upgrade() else {
-        reconciler.abort();
+    let Some(context_slot) = hub.context.upgrade() else {
+        abort_pass(hub, epoch, generation);
         return;
     };
     let Some(introspector) = introspector(&context_slot) else {
-        reconciler.abort();
+        abort_pass(hub, epoch, generation);
         return;
     };
-    let server_reconciler = reconciler.clone();
+    let pass = FullPass {
+        hub: hub.clone(),
+        epoch,
+        generation,
+    };
     let _operation = introspector.get_server_info(move |server| {
         let Some(sink_name) = server.default_sink_name.as_ref() else {
-            mark_disconnected(
-                &server_reconciler.controller,
-                &server_reconciler.on_snapshot,
-                &server_reconciler.timer,
-                server_reconciler.generation,
-            );
+            mark_disconnected(&pass.hub, pass.generation);
             return;
         };
         request_audio_lists(
-            &server_reconciler,
+            &pass,
             sink_name.to_string(),
             server
                 .default_source_name
@@ -502,17 +700,13 @@ fn request_reconcile(
     });
 }
 
-fn request_audio_lists(
-    reconciler: &Reconciler,
-    default_sink_name: String,
-    default_source_name: String,
-) {
-    let Some(context_slot) = reconciler.context.upgrade() else {
-        reconciler.abort();
+fn request_audio_lists(pass: &FullPass, default_sink_name: String, default_source_name: String) {
+    let Some(context_slot) = pass.hub.context.upgrade() else {
+        abort_pass(&pass.hub, pass.epoch, pass.generation);
         return;
     };
     let Some(introspector) = introspector(&context_slot) else {
-        reconciler.abort();
+        abort_pass(&pass.hub, pass.epoch, pass.generation);
         return;
     };
     let state = Arc::new(Mutex::new(ReconcileState {
@@ -522,156 +716,317 @@ fn request_audio_lists(
         streams: Vec::new(),
         pending: 3,
     }));
-    request_sink_list(&introspector, Arc::clone(&state), reconciler.clone());
-    request_source_list(&introspector, Arc::clone(&state), reconciler.clone());
-    request_stream_list(&introspector, state, reconciler.clone());
+    request_sink_list(&introspector, Arc::clone(&state), pass.clone());
+    request_source_list(&introspector, Arc::clone(&state), pass.clone());
+    request_stream_list(&introspector, state, pass.clone());
 }
 
 fn request_sink_list(
-    introspector: &pulse::context::introspect::Introspector,
+    introspector: &Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    reconciler: Reconciler,
+    pass: FullPass,
 ) {
     let _operation = introspector.get_sink_info_list(move |result| match result {
         ListResult::Item(info) => {
-            let name = info.name.as_deref().unwrap_or_default().to_owned();
-            let description = info.description.as_deref().unwrap_or_default().to_owned();
-            let volume_percent = volume_percent(info.volume.avg());
-            let muted = info.mute;
-            let index = info.index;
-            let is_default = lock(&state).default_sink_name == name;
-            lock(&state).endpoints.push(AudioEndpointSnapshot {
-                id: index,
-                kind: AudioEndpointKind::Sink,
-                name,
-                description,
-                volume_percent,
-                muted,
-                is_default,
-            });
+            let mut endpoint = sink_endpoint(info);
+            endpoint.is_default = lock(&state).default_sink_name == endpoint.name;
+            lock(&state).endpoints.push(endpoint);
         }
-        _ => complete_audio_list(&state, &reconciler),
+        _ => complete_audio_list(&state, &pass),
     });
 }
 
 fn request_source_list(
-    introspector: &pulse::context::introspect::Introspector,
+    introspector: &Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    reconciler: Reconciler,
+    pass: FullPass,
 ) {
     let _operation = introspector.get_source_info_list(move |result| match result {
         ListResult::Item(info) => {
-            let name = info.name.as_deref().unwrap_or_default().to_owned();
-            let description = info.description.as_deref().unwrap_or_default().to_owned();
-            let volume_percent = volume_percent(info.volume.avg());
-            let muted = info.mute;
-            let index = info.index;
-            let is_default = lock(&state).default_source_name == name;
-            lock(&state).endpoints.push(AudioEndpointSnapshot {
-                id: index,
-                kind: AudioEndpointKind::Source,
-                name,
-                description,
-                volume_percent,
-                muted,
-                is_default,
-            });
+            let mut endpoint = source_endpoint(info);
+            endpoint.is_default = lock(&state).default_source_name == endpoint.name;
+            lock(&state).endpoints.push(endpoint);
         }
-        _ => complete_audio_list(&state, &reconciler),
+        _ => complete_audio_list(&state, &pass),
     });
 }
 
 fn request_stream_list(
-    introspector: &pulse::context::introspect::Introspector,
+    introspector: &Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    reconciler: Reconciler,
+    pass: FullPass,
 ) {
     let _operation = introspector.get_sink_input_info_list(move |result| match result {
-        ListResult::Item(info) => lock(&state).streams.push(stream_snapshot_from_proplist(
-            info.index,
-            info.sink,
-            info.name.as_deref().unwrap_or_default().to_owned(),
-            volume_percent(info.volume.avg()),
-            info.mute,
-            |key| info.proplist.get_str(key),
-        )),
-        _ => complete_audio_list(&state, &reconciler),
+        ListResult::Item(info) => lock(&state).streams.push(stream_from_info(info)),
+        _ => complete_audio_list(&state, &pass),
     });
 }
 
-fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, reconciler: &Reconciler) {
+fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, pass: &FullPass) {
     let completed = {
         let mut state = lock(state);
         state.pending = state.pending.saturating_sub(1);
-        (state.pending == 0).then(|| {
-            (
-                std::mem::take(&mut state.endpoints),
-                std::mem::take(&mut state.streams),
-            )
-        })
+        (state.pending == 0).then(|| std::mem::take(&mut *state))
     };
-    if let Some((endpoints, streams)) = completed {
-        reconciler.finish(endpoints, streams);
+    if let Some(state) = completed {
+        finish_full_pass(pass, state);
     }
 }
 
-fn retry_connection(
-    mainloop: &Rc<RefCell<Mainloop>>,
-    context_slot: &Weak<RefCell<Option<Context>>>,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: &Weak<RefCell<Option<PulseTimer>>>,
-) {
-    if lock(controller).snapshot().availability == ServiceAvailability::Available {
-        restart_timer(timer, RETRY_TIMER_SEED);
-        return;
-    }
-    let generation = {
-        let mut controller = lock(controller);
-        controller.connect_started();
-        controller.generation()
+/// Splits a completed enumeration into the cached lists, publishes them and ends the pass.
+fn finish_full_pass(pass: &FullPass, state: ReconcileState) {
+    let (mut sinks, mut sources): (Vec<AudioEndpointSnapshot>, Vec<AudioEndpointSnapshot>) = state
+        .endpoints
+        .into_iter()
+        .partition(|endpoint| endpoint.kind == AudioEndpointKind::Sink);
+    let mut streams = state.streams;
+    sinks.sort_by_key(|endpoint| endpoint.id);
+    sources.sort_by_key(|endpoint| endpoint.id);
+    streams.sort_by_key(|stream| stream.id);
+    let cache = ListCache {
+        default_sink_name: state.default_sink_name,
+        default_source_name: state.default_source_name,
+        sinks,
+        sources,
+        streams,
     };
-    let Some(context_slot) = context_slot.upgrade() else {
-        return;
-    };
-    let result = {
-        let mut mainloop = mainloop.borrow_mut();
-        // Timer callbacks run on Pulse's event-loop thread, which already owns the
-        // threaded-mainloop lock. `Mainloop::lock()` is forbidden on that thread.
-        install_context_locked(
-            &mut mainloop,
-            &context_slot,
-            controller,
-            on_snapshot,
-            timer,
-            generation,
-        )
-    };
-    if result.is_err() {
-        mark_disconnected(controller, on_snapshot, timer, generation);
-    }
+    publish_lists(&pass.hub, pass.generation, &cache);
+    end_pass(&pass.hub, pass.epoch, Some(cache));
 }
 
-fn mark_disconnected(
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    timer: &Weak<RefCell<Option<PulseTimer>>>,
+/// Answers gathered by one incremental pass.
+#[derive(Default)]
+struct PatchState {
+    /// Answers still outstanding: one per queued object plus the default-names query.
+    pending: usize,
+    failed: bool,
+    defaults: Option<(String, String)>,
+    cache: ListCache,
+    sinks: Vec<(u32, Option<AudioEndpointSnapshot>)>,
+    sources: Vec<(u32, Option<AudioEndpointSnapshot>)>,
+    streams: Vec<(u32, Option<AudioStreamSnapshot>)>,
+}
+
+/// Handles of one incremental pass, cloned into each per-object callback.
+#[derive(Clone)]
+struct PatchRef {
+    hub: Hub,
+    epoch: u64,
     generation: u64,
+    state: Arc<Mutex<PatchState>>,
+}
+
+/// One answer to a pass query. `None` inside a variant means the object no longer exists.
+enum PatchEntry {
+    Sink(u32, Option<AudioEndpointSnapshot>),
+    Source(u32, Option<AudioEndpointSnapshot>),
+    Stream(u32, Option<AudioStreamSnapshot>),
+    Defaults(String, String),
+}
+
+/// Starts one incremental pass: the default names plus one by-index query per touched object.
+/// Removals are answered without a query.
+fn start_patch_pass(
+    hub: &Hub,
+    epoch: u64,
+    cache: ListCache,
+    sinks: BTreeMap<u32, Touch>,
+    sources: BTreeMap<u32, Touch>,
+    streams: BTreeMap<u32, Touch>,
 ) {
-    let retry_delay = {
-        let mut controller = lock(controller);
-        if controller.generation() != generation {
+    let generation = lock(&hub.controller).generation();
+    if !lock(&hub.controller).request_reconcile(generation) {
+        release_unstarted(hub, epoch);
+        return;
+    }
+    let Some(context_slot) = hub.context.upgrade() else {
+        abort_pass(hub, epoch, generation);
+        return;
+    };
+    let Some(introspector) = introspector(&context_slot) else {
+        abort_pass(hub, epoch, generation);
+        return;
+    };
+    let pending = sinks.len() + sources.len() + streams.len() + 1;
+    let pass = PatchRef {
+        hub: hub.clone(),
+        epoch,
+        generation,
+        state: Arc::new(Mutex::new(PatchState {
+            pending,
+            cache,
+            ..PatchState::default()
+        })),
+    };
+
+    let defaults_pass = pass.clone();
+    let _operation = introspector.get_server_info(move |server| {
+        answer_patch(
+            &defaults_pass,
+            Some(PatchEntry::Defaults(
+                server
+                    .default_sink_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned(),
+                server
+                    .default_source_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )),
+        );
+    });
+    for (index, touch) in sinks {
+        match touch {
+            Touch::Refresh => query_sink(&introspector, &pass, index),
+            Touch::Remove => answer_patch(&pass, Some(PatchEntry::Sink(index, None))),
+        }
+    }
+    for (index, touch) in sources {
+        match touch {
+            Touch::Refresh => query_source(&introspector, &pass, index),
+            Touch::Remove => answer_patch(&pass, Some(PatchEntry::Source(index, None))),
+        }
+    }
+    for (index, touch) in streams {
+        match touch {
+            Touch::Refresh => query_stream(&introspector, &pass, index),
+            Touch::Remove => answer_patch(&pass, Some(PatchEntry::Stream(index, None))),
+        }
+    }
+}
+
+/// Queries one sink by index. The first answer (item, end or error) counts; later ones are ignored.
+fn query_sink(introspector: &Introspector, pass: &PatchRef, index: u32) {
+    let pass = pass.clone();
+    let mut answered = false;
+    let _operation = introspector.get_sink_info_by_index(index, move |result| {
+        if answered {
             return;
         }
-        controller.server_restarted();
-        controller.next_reconnect_delay_ms()
+        answered = true;
+        let answer = match result {
+            ListResult::Item(info) => Some(PatchEntry::Sink(index, Some(sink_endpoint(info)))),
+            ListResult::End => Some(PatchEntry::Sink(index, None)),
+            ListResult::Error => None,
+        };
+        answer_patch(&pass, answer);
+    });
+}
+
+fn query_source(introspector: &Introspector, pass: &PatchRef, index: u32) {
+    let pass = pass.clone();
+    let mut answered = false;
+    let _operation = introspector.get_source_info_by_index(index, move |result| {
+        if answered {
+            return;
+        }
+        answered = true;
+        let answer = match result {
+            ListResult::Item(info) => Some(PatchEntry::Source(index, Some(source_endpoint(info)))),
+            ListResult::End => Some(PatchEntry::Source(index, None)),
+            ListResult::Error => None,
+        };
+        answer_patch(&pass, answer);
+    });
+}
+
+fn query_stream(introspector: &Introspector, pass: &PatchRef, index: u32) {
+    let pass = pass.clone();
+    let mut answered = false;
+    let _operation = introspector.get_sink_input_info(index, move |result| {
+        if answered {
+            return;
+        }
+        answered = true;
+        let answer = match result {
+            ListResult::Item(info) => Some(PatchEntry::Stream(index, Some(stream_from_info(info)))),
+            ListResult::End => Some(PatchEntry::Stream(index, None)),
+            ListResult::Error => None,
+        };
+        answer_patch(&pass, answer);
+    });
+}
+
+/// Records one answer. `None` is a failed query. The last answer applies the pass: the cache is
+/// patched and published, or the pass is discarded when it failed or the default names moved, since
+/// every endpoint's default flag then changes and only a full enumeration can say so.
+fn answer_patch(pass: &PatchRef, answer: Option<PatchEntry>) {
+    let finished = {
+        let mut state = lock(&pass.state);
+        match answer {
+            Some(PatchEntry::Sink(id, entry)) => state.sinks.push((id, entry)),
+            Some(PatchEntry::Source(id, entry)) => state.sources.push((id, entry)),
+            Some(PatchEntry::Stream(id, entry)) => state.streams.push((id, entry)),
+            Some(PatchEntry::Defaults(sink, source)) => state.defaults = Some((sink, source)),
+            None => state.failed = true,
+        }
+        state.pending = state.pending.saturating_sub(1);
+        if state.pending > 0 {
+            return;
+        }
+        (
+            state.failed,
+            state.defaults.take(),
+            std::mem::take(&mut state.cache),
+            std::mem::take(&mut state.sinks),
+            std::mem::take(&mut state.sources),
+            std::mem::take(&mut state.streams),
+        )
     };
-    emit_snapshot(controller, on_snapshot);
-    if let Some(delay) = retry_delay {
-        restart_timer(timer, Duration::from_millis(delay))
-    } else {
-        let delay = lock(controller).next_slow_retry_delay_ms();
-        restart_timer(timer, Duration::from_millis(delay));
+    let (failed, defaults, mut cache, sinks, sources, streams) = finished;
+    let defaults_unchanged = matches!(
+        &defaults,
+        Some((sink, source))
+            if *sink == cache.default_sink_name && *source == cache.default_source_name
+    );
+    if failed || !defaults_unchanged {
+        lock(&pass.hub.controller).reconcile_aborted(pass.generation);
+        end_pass(&pass.hub, pass.epoch, None);
+        return;
+    }
+    apply_patch(&mut cache, sinks, sources, streams);
+    publish_lists(&pass.hub, pass.generation, &cache);
+    end_pass(&pass.hub, pass.epoch, Some(cache));
+}
+
+/// Applies one pass's answers to the cached lists. Entries keep index order, and default flags are
+/// recomputed from the cached default names.
+fn apply_patch(
+    cache: &mut ListCache,
+    sinks: Vec<(u32, Option<AudioEndpointSnapshot>)>,
+    sources: Vec<(u32, Option<AudioEndpointSnapshot>)>,
+    streams: Vec<(u32, Option<AudioStreamSnapshot>)>,
+) {
+    for (id, entry) in sinks {
+        let entry = entry.map(|mut endpoint| {
+            endpoint.is_default = endpoint.name == cache.default_sink_name;
+            endpoint
+        });
+        upsert(&mut cache.sinks, id, entry, |endpoint: &AudioEndpointSnapshot| endpoint.id);
+    }
+    for (id, entry) in sources {
+        let entry = entry.map(|mut endpoint| {
+            endpoint.is_default = endpoint.name == cache.default_source_name;
+            endpoint
+        });
+        upsert(&mut cache.sources, id, entry, |endpoint: &AudioEndpointSnapshot| endpoint.id);
+    }
+    for (id, entry) in streams {
+        upsert(&mut cache.streams, id, entry, |stream: &AudioStreamSnapshot| stream.id);
+    }
+}
+
+/// Inserts, replaces or removes the entry with `id` in a list kept sorted by `key`.
+fn upsert<T>(list: &mut Vec<T>, id: u32, entry: Option<T>, key: impl Fn(&T) -> u32) {
+    match (list.binary_search_by_key(&id, |item| key(item)), entry) {
+        (Ok(position), Some(item)) => list[position] = item,
+        (Ok(position), None) => {
+            list.remove(position);
+        }
+        (Err(position), Some(item)) => list.insert(position, item),
+        (Err(_), None) => {}
     }
 }
 
@@ -684,13 +1039,89 @@ fn restart_timer(timer: &Weak<RefCell<Option<PulseTimer>>>, delay: Duration) {
     }
 }
 
-fn emit_snapshot(
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-) {
-    let snapshot = lock(controller).snapshot();
-    let mut callback = lock(on_snapshot);
+fn retry_connection(mainloop: &Rc<RefCell<Mainloop>>, hub: &Hub) {
+    if lock(&hub.controller).snapshot().availability == ServiceAvailability::Available {
+        restart_timer(&hub.timer, RETRY_TIMER_SEED);
+        return;
+    }
+    let generation = {
+        let mut controller = lock(&hub.controller);
+        controller.connect_started();
+        controller.generation()
+    };
+    reset_connection(hub);
+    let Some(context_slot) = hub.context.upgrade() else {
+        return;
+    };
+    let result = {
+        let mut mainloop = mainloop.borrow_mut();
+        // Timer callbacks run on Pulse's event-loop thread, which already owns the
+        // threaded-mainloop lock. `Mainloop::lock()` is forbidden on that thread.
+        install_context_locked(&mut mainloop, &context_slot, hub, generation)
+    };
+    if result.is_err() {
+        mark_disconnected(hub, generation);
+    }
+}
+
+fn mark_disconnected(hub: &Hub, generation: u64) {
+    let retry_delay = {
+        let mut controller = lock(&hub.controller);
+        if controller.generation() != generation {
+            return;
+        }
+        controller.server_restarted();
+        controller.next_reconnect_delay_ms()
+    };
+    reset_connection(hub);
+    emit_snapshot(hub);
+    if let Some(delay) = retry_delay {
+        restart_timer(&hub.timer, Duration::from_millis(delay))
+    } else {
+        let delay = lock(&hub.controller).next_slow_retry_delay_ms();
+        restart_timer(&hub.timer, Duration::from_millis(delay));
+    }
+}
+
+fn emit_snapshot(hub: &Hub) {
+    let snapshot = lock(&hub.controller).snapshot();
+    let mut callback = lock(&hub.on_snapshot);
     callback(snapshot);
+}
+
+fn sink_endpoint(info: &SinkInfo<'_>) -> AudioEndpointSnapshot {
+    AudioEndpointSnapshot {
+        id: info.index,
+        kind: AudioEndpointKind::Sink,
+        name: info.name.as_deref().unwrap_or_default().to_owned(),
+        description: info.description.as_deref().unwrap_or_default().to_owned(),
+        volume_percent: volume_percent(info.volume.avg()),
+        muted: info.mute,
+        is_default: false,
+    }
+}
+
+fn source_endpoint(info: &SourceInfo<'_>) -> AudioEndpointSnapshot {
+    AudioEndpointSnapshot {
+        id: info.index,
+        kind: AudioEndpointKind::Source,
+        name: info.name.as_deref().unwrap_or_default().to_owned(),
+        description: info.description.as_deref().unwrap_or_default().to_owned(),
+        volume_percent: volume_percent(info.volume.avg()),
+        muted: info.mute,
+        is_default: false,
+    }
+}
+
+fn stream_from_info(info: &SinkInputInfo<'_>) -> AudioStreamSnapshot {
+    stream_snapshot_from_proplist(
+        info.index,
+        info.sink,
+        info.name.as_deref().unwrap_or_default().to_owned(),
+        volume_percent(info.volume.avg()),
+        info.mute,
+        |key| info.proplist.get_str(key),
+    )
 }
 
 /// Builds a stream snapshot; identity keys come from the sink-input proplist via `lookup`.
@@ -814,6 +1245,28 @@ mod tests {
     }
 
     #[test]
+    fn upsert_keeps_index_order_and_removes_missing_entries() {
+        let mut list: Vec<AudioStreamSnapshot> = Vec::new();
+        for id in [5_u32, 1, 9] {
+            upsert(
+                &mut list,
+                id,
+                Some(AudioStreamSnapshot {
+                    id,
+                    ..AudioStreamSnapshot::default()
+                }),
+                |stream: &AudioStreamSnapshot| stream.id,
+            );
+        }
+        let ids: Vec<u32> = list.iter().map(|stream| stream.id).collect();
+        assert_eq!(ids, vec![1, 5, 9]);
+        upsert(&mut list, 5, None, |stream: &AudioStreamSnapshot| stream.id);
+        upsert(&mut list, 7, None, |stream: &AudioStreamSnapshot| stream.id);
+        let ids: Vec<u32> = list.iter().map(|stream| stream.id).collect();
+        assert_eq!(ids, vec![1, 9]);
+    }
+
+    #[test]
     fn unavailable_retry_timer_returns_from_pulse_callback_thread() {
         let mut initial_mainloop = Mainloop::new().expect("Pulse mainloop must be constructible");
         initial_mainloop
@@ -821,15 +1274,19 @@ mod tests {
             .expect("Pulse mainloop must start for the callback probe");
         let mainloop = Rc::new(RefCell::new(initial_mainloop));
         let context = Rc::new(RefCell::new(None));
-        let controller = Arc::new(Mutex::new(PulseController::default()));
-        let on_snapshot: Arc<Mutex<Box<SnapshotCallback>>> = Arc::new(Mutex::new(Box::new(|_| {})));
         let timer = Rc::new(RefCell::new(None));
-        let context_weak = Rc::downgrade(&context);
-        let timer_weak = Rc::downgrade(&timer);
+        let on_snapshot: Arc<Mutex<Box<SnapshotCallback>>> = Arc::new(Mutex::new(Box::new(|_| {})));
+        let hub = Hub {
+            context: Rc::downgrade(&context),
+            controller: Arc::new(Mutex::new(PulseController::default())),
+            on_snapshot,
+            timer: Rc::downgrade(&timer),
+            coalesce: Weak::new(),
+            dirty: Arc::new(Mutex::new(Dirty::default())),
+        };
         let callback_mainloop = Rc::clone(&mainloop);
         let retry_mainloop = Rc::clone(&mainloop);
-        let callback_controller = Arc::clone(&controller);
-        let callback_snapshot = Arc::clone(&on_snapshot);
+        let callback_hub = hub.clone();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
 
@@ -839,13 +1296,7 @@ mod tests {
             entered_tx
                 .send((callback_thread, in_pulse_thread))
                 .expect("callback probe receiver must remain available");
-            retry_connection(
-                &retry_mainloop,
-                &context_weak,
-                &callback_controller,
-                &callback_snapshot,
-                &timer_weak,
-            );
+            retry_connection(&retry_mainloop, &callback_hub);
             completed_tx
                 .send(())
                 .expect("callback probe receiver must remain available");
