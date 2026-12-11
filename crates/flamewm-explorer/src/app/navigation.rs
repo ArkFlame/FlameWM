@@ -336,20 +336,18 @@ impl ExplorerApp {
         let listed=self.model.tab().entries.iter().find(|entry|entry.path==path).map(|entry|entry.directory);
         if listed.unwrap_or_else(|| crate::probe::is_dir(path)) {self.navigate(path.to_path_buf());return;}
         // A .desktop file is not executed as a shell script. XDG application handlers own launch policy.
+        // spawn_reaped reports every spawn failure as IoFailure, so a missing binary cannot be told apart
+        // from another error here. Any failure falls through to the XDG path, which reports its own error.
         if is_archive(path) {
-            match Command::new("ark").arg(path).spawn() {
-                Ok(_)=>return,
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                Err(e)=>{self.model.status=format!("Ark failed: {e}");return;},
-            }
+            let mut command=Command::new("ark");
+            command.arg(path);
+            if flamewm_applications::spawn_reaped(&mut command).is_ok() {return;}
         }
         // Images go to the FlameWM Image Viewer when it is installed; otherwise the XDG path below applies.
         if flamewm_image_core::ImageSourceFormat::from_extension(path).is_some() {
-            match Command::new("flamewm-imageviewer").arg(path).spawn() {
-                Ok(_)=>return,
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                Err(e)=>{self.model.status=format!("Image viewer failed: {e}");return;},
-            }
+            let mut command=Command::new("flamewm-imageviewer");
+            command.arg(path);
+            if flamewm_applications::spawn_reaped(&mut command).is_ok() {return;}
         }
         // The XDG default application opens the file; with none configured, the user chooses (no browser fallback).
         // xdg-mime and the catalog run on a worker; the result returns through the event loop.
