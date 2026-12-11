@@ -86,3 +86,6 @@ keyboard.rs: AltReturnFocus/AltReturnRoute/alt_return_route (pure, 6 tests): for
 
 ## Review round 2 applied (af356191f00bed546) UNBUILT
 capture.rs stale resync re-stamps when cursor Hidden (stale_resync_restamp + 2 tests); model.rs fullscreen_windows excludes minimized/other workspace; detached_borderless cleared on snap_to/maximize_to/toggle_maximize (+3 tests); pointer.rs `?`. X11 raise: focus(target) already raises (focus_with_stacking) - no change.
+
+## Hover/blur/UI damage scout (a876fb73b31550cbb), static
+1 dock_backdrop.rs:583 builds scene_beneath before reuse check (stamp check first like backdrop.rs:1204/collect_tree_stamp:1066) [needs build]; 2 every scene damage Full (redraw.rs:237-241; request_paint_in :247 zero callers; use client_backdrop_rect+CLIENT_OVERFLOW_MARGIN for SurfaceLocalPixels/Decoration; multi-output payoff only) [needs build; also marquee scoped paint design in V13-QUEUE, owner handlers.rs/redraw.rs]; 3 desktop recapture region = whole window rect (backdrop.rs:1146-1165) [needs build]; 4 dock_pointer calls sync_dock on every Hover (flamewm-shell app/dock.rs:706-734,853) [dispatched]; 5 scene_elements Vec unpooled (render/mod.rs:1236-1246, dock_backdrop.rs:482-505) [dispatched].
