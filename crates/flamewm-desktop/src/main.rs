@@ -240,6 +240,7 @@ pub fn main() -> Result<(), String> {
         .map_err(|error| format!("watch desktop directory: {error}"))?;
     let workspace = query_workspaces_on(&startup_client);
     let weather = query_weather_feed_on(&startup_client);
+    let game_mode = query_game_mode_on(&startup_client);
     drop(startup_client);
     let drop_destination = directory.clone();
     let state_cell = std::rc::Rc::new(std::cell::RefCell::new({
@@ -319,6 +320,9 @@ pub fn main() -> Result<(), String> {
             published_wallpaper_mean: None,
             listing_projection_stale: false,
         };
+        // Seed the shell game-mode fact so widgets start suspended when a fullscreen game already
+        // has focus; the suspend edge runs on the first turn.
+        widgets::set_game_mode_flag(&mut state, game_mode);
         refresh_launchers(&mut state);
         update_gauges(&state);
         state
@@ -665,6 +669,29 @@ pub fn main() -> Result<(), String> {
     }
     run_result?;
     Ok(())
+}
+
+/// Startup read of the focused-fullscreen verdict that `WindowsSnapshotChanged` carries, so a game
+/// already focused at launch suspends widgets without waiting for the next window change. An
+/// unreachable shell leaves the flag clear, which is the previous default.
+fn query_game_mode_on(client: &Result<ControlClient, String>) -> bool {
+    const STARTUP_WINDOWS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+    let Ok(client) = client else {
+        return false;
+    };
+    match client.call_with_timeout(&ControlRequest::GetWindows, STARTUP_WINDOWS_TIMEOUT) {
+        Ok(ControlResponse::Windows(windows)) => windows.iter().any(|window| {
+            window.focused && window.state == flamewm_api::window::WindowState::Fullscreen
+        }),
+        Ok(response) => {
+            eprintln!("desktop: startup GetWindows returned {response:?}; game mode clear");
+            false
+        }
+        Err(error) => {
+            eprintln!("desktop: startup GetWindows failed: {}", error.message);
+            false
+        }
+    }
 }
 
 fn register_media_widget(

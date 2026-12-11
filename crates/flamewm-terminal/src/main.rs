@@ -282,9 +282,6 @@ fn run() -> Result<(), String> {
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);
-                    if shown && !was {
-                        event_backlog.borrow_mut().projected();
-                    }
                     shown && !was
                 }
             };
@@ -292,6 +289,9 @@ fn run() -> Result<(), String> {
             // before the frame is projected into the document.
             sync_tier!(app, document, event_tier);
             if changed && event_visible.get() {
+                // Any frame projected here, including the one an uncover asks for, shows every event applied so far.
+                // Recording it keeps a flood's frame pacing from painting again within the same frame.
+                event_backlog.borrow_mut().projected();
                 app.project(document)
             } else {
                 Ok(())
