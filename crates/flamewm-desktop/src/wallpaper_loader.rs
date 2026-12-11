@@ -9,7 +9,7 @@ use flamewm_api::Rect;
 use flamewm_api::background::WallpaperFit;
 use flamewm_image_core::RgbaImage;
 use flamewm_image_core::decode_cache::{
-    decode_file_cached_until, decode_file_composed_cached_until,
+    decode_file_cached_until, decode_file_composed_shared_until, release_shared_raster,
 };
 use flamewm_image_core::wallpaper::{
     BACKGROUND, DEFAULT_WALLPAPER_PATH, compose_region_into_until,
@@ -221,6 +221,12 @@ impl WallpaperLoader {
         {
             return Ok(applied.generation);
         }
+        // A different source makes the memoized frames of the old one dead weight: drop them now
+        // so the old full-resolution data is not held beside the next decode.
+        let previous = self.requested.as_ref().or(self.applied.as_ref());
+        if previous.is_some_and(|previous| previous.path != request.path) {
+            release_shared_raster();
+        }
         self.next_generation = request.generation;
         state.latest_generation = request.generation;
         self.requested = Some(request.clone());
@@ -246,6 +252,8 @@ impl WallpaperLoader {
         self.applied = None;
         self.requested = None;
         drop(state);
+        // A flat fill covers the image, so no memoized wallpaper frame is needed any more.
+        release_shared_raster();
         self.state = WallpaperState {
             generation,
             presentation: WallpaperPresentation::Solid(rgb),
@@ -343,6 +351,7 @@ impl WallpaperLoader {
         self.state = WallpaperState::default();
         self.applied = None;
         self.requested = None;
+        release_shared_raster();
     }
 }
 
@@ -464,7 +473,11 @@ fn decode_bytes_at(
     } = request;
     let full_root = *share || monitors.is_empty() || single_full_root_output(monitors, target);
     let image = if full_root {
-        decode_file_composed_cached_until(path, target.0, target.1, *fit, cancelled)?
+        // The decode memo keeps its own handle to the frame, so the buffer is copied here once
+        // unless this is the only handle (memo declined to keep an over-budget frame). The copy
+        // replaces a disk read plus decode on every repeat request for an unchanged source.
+        let shared = decode_file_composed_shared_until(path, target.0, target.1, *fit, cancelled)?;
+        Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone())
     } else {
         let natural = decode_file_cached_until(path, cancelled)?;
         compose_per_monitor(&natural, target, monitors, *fit, cancelled)

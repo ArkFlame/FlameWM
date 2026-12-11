@@ -54,6 +54,17 @@ pub fn decode_file_composed(
     crate::decode_cache::decode_file_composed_cached(path, width, height, fit)
 }
 
+/// Like [`decode_file_composed`], but returns a shared handle. Requests for the same size and fit
+/// of an unchanged path borrow one composed raster, so outputs that match do not re-read it.
+pub fn decode_file_composed_shared(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+) -> Result<std::sync::Arc<RgbaImage>, String> {
+    crate::decode_cache::decode_file_composed_shared_until(path, width, height, fit, &|| false)
+}
+
 /// Decodes `path` without consulting the decode cache.
 pub fn decode_file_uncached(path: &Path) -> Result<RgbaImage, String> {
     decode_file_checked(path, &|| false)

@@ -63,7 +63,13 @@ pub fn decode_file_composed_cached(
     fit: WallpaperFit,
 ) -> Result<RgbaImage, String> {
     decode_composed(path, width, height, fit, &|| false, |natural| {
-        compose(&natural, width, height, fit)
+        // Same-size natural is already the composed result (every fit maps it onto itself), so
+        // move it instead of letting `compose` clone the full frame.
+        if (natural.width, natural.height) == (width, height) {
+            Some(natural)
+        } else {
+            compose(&natural, width, height, fit)
+        }
     })
 }
 
@@ -124,14 +130,17 @@ fn composed_entry(base: &Path, width: u32, height: u32, fit: WallpaperFit) -> Pa
     let stem = base
         .file_stem()
         .map_or_else(|| "entry".to_string(), |s| s.to_string_lossy().into_owned());
-    let fit_code = match fit {
+    base.with_file_name(format!("{stem}-{width}x{height}-{}.rgba", fit_code(fit)))
+}
+
+fn fit_code(fit: WallpaperFit) -> u8 {
+    match fit {
         WallpaperFit::Fill => 0,
         WallpaperFit::Fit => 1,
         WallpaperFit::Stretch => 2,
         WallpaperFit::Center => 3,
         WallpaperFit::Tile => 4,
-    };
-    base.with_file_name(format!("{stem}-{width}x{height}-{fit_code}.rgba"))
+    }
 }
 
 /// Identity of one decoded raster in this process. The same tuple that selects the on-disk
@@ -181,6 +190,64 @@ fn memory_put(key: MemoryKey, image: Arc<RgbaImage>) {
     map.insert(key, image);
 }
 
+/// Composed rasters for the current source, keyed by source identity and requested output.
+/// Bounded by [`MAX_COMPOSED_MEMO_BYTES`] and [`MAX_COMPOSED_MEMO_ENTRIES`]; entries of other
+/// sources are dropped when a new source is stored.
+type ComposedKey = (MemoryKey, u32, u32, u8);
+const MAX_COMPOSED_MEMO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMPOSED_MEMO_ENTRIES: usize = 8;
+
+fn composed_memo() -> &'static Mutex<HashMap<ComposedKey, Arc<RgbaImage>>> {
+    static MEMO: OnceLock<Mutex<HashMap<ComposedKey, Arc<RgbaImage>>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn composed_memo_get(key: &ComposedKey) -> Option<Arc<RgbaImage>> {
+    let map = composed_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(key).cloned()
+}
+
+fn composed_memo_put(key: ComposedKey, image: Arc<RgbaImage>) {
+    let bytes = image.pixels.len();
+    if bytes > MAX_COMPOSED_MEMO_BYTES {
+        return;
+    }
+    let mut map = composed_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|existing, _| existing.0 == key.0);
+    let held: usize = map.values().map(|held| held.pixels.len()).sum();
+    if held + bytes > MAX_COMPOSED_MEMO_BYTES || map.len() >= MAX_COMPOSED_MEMO_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, image);
+}
+
+/// Like [`decode_file_composed_cached_until`], but returns a shared handle. Outputs that request the
+/// same size and fit for an unchanged source borrow one composed raster instead of re-reading it.
+pub fn decode_file_composed_shared_until(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Arc<RgbaImage>, String> {
+    check_cancelled(cancelled)?;
+    let key = memory_key(path).map(|key| (key, width, height, fit_code(fit)));
+    if let Some(image) = key.and_then(|key| composed_memo_get(&key)) {
+        return Ok(image);
+    }
+    let image = Arc::new(decode_file_composed_cached_until(
+        path, width, height, fit, cancelled,
+    )?);
+    if let Some(key) = key {
+        composed_memo_put(key, Arc::clone(&image));
+    }
+    Ok(image)
+}
+
 /// Decodes `path` once per process for an unchanged path, byte length and mtime, returning a
 /// shared handle that every consumer can borrow. Other processes still reuse the on-disk entry
 /// produced by [`decode_file_cached`], so no consumer re-decodes the same pixels.
@@ -204,6 +271,10 @@ pub fn release_shared_raster() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.clear();
+    composed_memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
