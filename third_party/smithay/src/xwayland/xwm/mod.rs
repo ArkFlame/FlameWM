@@ -455,6 +455,8 @@ struct IncomingTransfer {
 
     incr: bool,
     source_data: Vec<u8>,
+    /// Bytes of `source_data` already written; the unwritten tail is `source_data[sent..]`.
+    sent: usize,
     incr_done: bool,
 }
 
@@ -471,6 +473,20 @@ impl fmt::Debug for IncomingTransfer {
     }
 }
 
+// FlameWM patch (V16-203 item 1): consumed bytes are tracked by a read offset instead of
+// `split_off` per chunk. Bytes are released only when all are consumed, or when the consumed
+// prefix is at least INCR_CHUNK_SIZE and at least as large as the pending tail, so every
+// byte is moved O(1) times amortized.
+fn compact_consumed(buf: &mut Vec<u8>, sent: &mut usize) {
+    if *sent == buf.len() {
+        buf.clear();
+        *sent = 0;
+    } else if *sent >= INCR_CHUNK_SIZE && *sent >= buf.len() - *sent {
+        buf.drain(..*sent);
+        *sent = 0;
+    }
+}
+
 impl IncomingTransfer {
     fn read_selection_prop(&mut self, reply: GetPropertyReply) {
         self.source_data.extend(&reply.value)
@@ -481,8 +497,9 @@ impl IncomingTransfer {
             return Ok(true);
         }
 
-        let len = rustix::io::write(fd, &self.source_data)?;
-        self.source_data = self.source_data.split_off(len);
+        let len = rustix::io::write(fd, &self.source_data[self.sent..])?;
+        self.sent += len;
+        compact_consumed(&mut self.source_data, &mut self.sent);
 
         Ok(self.source_data.is_empty())
     }
@@ -512,6 +529,8 @@ struct OutgoingTransfer {
 
     incr: bool,
     source_data: Vec<u8>,
+    /// Bytes of `source_data` already sent; the unsent tail is `source_data[sent..]`.
+    sent: usize,
     request: SelectionRequestEvent,
 
     property_set: bool,
@@ -535,27 +554,33 @@ impl fmt::Debug for OutgoingTransfer {
 }
 
 impl OutgoingTransfer {
+    /// Bytes buffered but not yet sent.
+    fn pending(&self) -> usize {
+        self.source_data.len() - self.sent
+    }
+
     fn flush_data(&mut self) -> Result<usize, ReplyOrIdError> {
-        let len = std::cmp::min(self.source_data.len(), INCR_CHUNK_SIZE);
+        let len = std::cmp::min(self.pending(), INCR_CHUNK_SIZE);
 
         if len == 0 {
             // This flush will complete the transfer
             self.sent_finished = true;
         }
 
-        let mut data = self.source_data.split_off(len);
-        std::mem::swap(&mut data, &mut self.source_data);
-
+        // The offset advances before the request, as the old swap did, so an error drops the chunk.
+        let start = self.sent;
+        self.sent += len;
         self.conn.change_property8(
             PropMode::REPLACE,
             self.request.requestor,
             self.request.property,
             self.request.target,
-            &data,
+            &self.source_data[start..start + len],
         )?;
         self.conn.flush()?;
+        compact_consumed(&mut self.source_data, &mut self.sent);
 
-        let remaining = self.source_data.len();
+        let remaining = self.pending();
         self.property_set = true;
         Ok(remaining)
     }
@@ -1290,6 +1315,7 @@ impl X11Wm {
             window: incoming_window,
             incr: false,
             source_data: Vec::new(),
+            sent: 0,
             incr_done: false,
         };
         selection.incoming.push(transfer);
@@ -2130,6 +2156,7 @@ where
                             incr: false,
                             token: Some(token),
                             source_data: Vec::new(),
+                            sent: 0,
                             request: n,
                             property_set: false,
                             flush_property_on_delete: false,
@@ -2511,7 +2538,7 @@ fn read_selection_callback(
     );
 
     transfer.source_data.extend_from_slice(&buf[..len]);
-    if transfer.source_data.len() >= INCR_CHUNK_SIZE {
+    if transfer.pending() >= INCR_CHUNK_SIZE {
         if !transfer.incr {
             // start incr transfer
             trace!(

@@ -18,7 +18,10 @@ const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Upper bound on how long the reader sleeps before rechecking `shutdown`. Stop actions arrive
+/// on the bus fd and wake the wait at once; only `Drop` (a recording ended without a stop click)
+/// waits up to this long for the reader to notice.
+const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Builds an `org.freedesktop.Notifications.Notify` call. `actions` is a flat key/label list.
 fn notify_call(
@@ -156,7 +159,7 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
 /// on I/O failure, then removes the notification as best effort.
 fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Relaxed) {
-        if pump.wait_ready(POLL_INTERVAL).is_err() {
+        if pump.wait_ready(SHUTDOWN_CHECK_INTERVAL).is_err() {
             break;
         }
         let mut invoked = false;

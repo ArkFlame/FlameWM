@@ -31,3 +31,14 @@ only when `_NET_WM_NAME` is absent (`None`), exactly as before. Helper `string_f
 decodes a reply; `read_window_property_string` is unchanged in behaviour.
 
 Drop this patch when upstream smithay pipelines title reads.
+
+## Fourth patch: selection transfer read offset (`src/xwayland/xwm/mod.rs`)
+
+Why: `IncomingTransfer::write_selection` and `OutgoingTransfer::flush_data` ran `split_off(len)` per
+chunk, copying the whole remaining buffer each time (a 1 MiB paste moved about 8 MiB; 8 MiB about
+512 MiB). Both structs now keep a `sent` read offset; `compact_consumed` releases the consumed prefix only
+when everything is consumed or when the prefix is at least `INCR_CHUNK_SIZE` and not smaller than the
+pending tail. Error and completion semantics are unchanged: the offset advances before the
+`change_property8` call, as the old swap did. Unverified: not built or run (static edit).
+
+Drop this patch when upstream smithay stops copying the remainder per chunk.

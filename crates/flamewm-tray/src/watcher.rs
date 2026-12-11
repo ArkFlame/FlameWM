@@ -481,7 +481,7 @@ impl WatcherState {
 
     fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) {
         // The outstanding request for this item is superseded below, so its refresh folds into
-        // the new one: a title change must not be lost behind a icon change.
+        // the new one: a title change must not be lost behind an icon change.
         let refresh = self
             .pending
             .values()
