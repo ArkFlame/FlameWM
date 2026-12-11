@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-use flamewm_control_dbus::{ControlSignal, ControlSignalClient, initial_settings};
+use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
 use flamewm_ui_x11::{
     UiControllerEvent, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity,
     decode_document, run_with_controller_events_role_and_two_readable_fds,
@@ -228,26 +228,28 @@ pub fn run() -> Result<(), String> {
     let wake_queue = Rc::clone(&queue);
     let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let settings_incoming = Rc::clone(&incoming);
-    let settings = ControlSignalClient::connect_session().ok().map(|signals| {
-        let fd = signals.watch().fd;
-        (
-            fd,
-            Box::new(move || {
-                if signals
-                    .on_ready(|signal| {
-                        if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                            *settings_incoming.borrow_mut() = Some(snapshot);
-                        }
-                    })
-                    .is_ok()
-                {
-                    UiWakeDrain::Keep
-                } else {
-                    UiWakeDrain::Retire
-                }
-            }) as Box<dyn FnMut() -> UiWakeDrain>,
-        )
-    });
+    let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
+        .ok()
+        .map(|signals| {
+            let fd = signals.watch().fd;
+            (
+                fd,
+                Box::new(move || {
+                    if signals
+                        .on_ready(|signal| {
+                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                *settings_incoming.borrow_mut() = Some(snapshot);
+                            }
+                        })
+                        .is_ok()
+                    {
+                        UiWakeDrain::Keep
+                    } else {
+                        UiWakeDrain::Retire
+                    }
+                }) as Box<dyn FnMut() -> UiWakeDrain>,
+            )
+        });
     let fd = reader.as_raw_fd();
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         document,

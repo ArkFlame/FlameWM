@@ -540,25 +540,25 @@ pub fn run() -> Result<(), String> {
     let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
         .ok()
         .map(|signals| {
-        let fd = signals.watch().fd;
-        (
-            fd,
-            Box::new(move || {
-                if signals
-                    .on_ready(|signal| {
-                        if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                            *settings_incoming.borrow_mut() = Some(snapshot);
-                        }
-                    })
-                    .is_ok()
-                {
-                    UiWakeDrain::Keep
-                } else {
-                    UiWakeDrain::Retire
-                }
-            }) as Box<dyn FnMut() -> UiWakeDrain>,
-        )
-    });
+            let fd = signals.watch().fd;
+            (
+                fd,
+                Box::new(move || {
+                    if signals
+                        .on_ready(|signal| {
+                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                *settings_incoming.borrow_mut() = Some(snapshot);
+                            }
+                        })
+                        .is_ok()
+                    {
+                        UiWakeDrain::Keep
+                    } else {
+                        UiWakeDrain::Retire
+                    }
+                }) as Box<dyn FnMut() -> UiWakeDrain>,
+            )
+        });
     let fd = reader.as_raw_fd();
     run_with_controller_events_role_and_two_readable_fds(
         document,

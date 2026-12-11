@@ -32,7 +32,7 @@ use flamewm_explorer::remote::{self,CopyEvent};
 use flamewm_remote_fs::{Cancel as RemoteCancel,Config as RemoteConfig,Error as RemoteError,HostKeyPrompt,ListEvent,RemoteFs,TransferEvent,Url as RemoteUrl};
 use theme::ExplorerTheme;
 use flamewm_control_core::{ControlRequest,ControlResponse};
-use flamewm_control_dbus::{ControlClient,ControlSignal,ControlSignalClient};
+use flamewm_control_dbus::{ControlClient,ControlSignal,ControlSignalClient,IFACE_SETTINGS};
 use flamewm_dbus_reactor::BusKind;
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_desktop_core::{file_actions::create_new_folder,trash::Trash};
@@ -508,7 +508,7 @@ fn run()->Result<(),String>{
     // Set once a live snapshot is applied; a late startup answer is then dropped.
     let live_seen=Rc::new(std::cell::Cell::new(false));
     let wake_live_seen=Rc::clone(&live_seen);
-    let notifications=ControlSignalClient::connect_session().ok().map(|signals| {
+    let notifications=ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)).ok().map(|signals| {
         let fd=signals.watch().fd;
         let queue=Rc::clone(&snapshots);
         (fd,Box::new(move || {
