@@ -1,6 +1,46 @@
 use super::*;
 
+/// A finished desktop-shortcut copy: `(app id, destination or error)`.
+pub(crate) type ShortcutResult = (String, Result<PathBuf, String>);
+
+/// Pure rule: the stderr line for a failed shortcut copy, `None` when the copy succeeded.
+#[must_use]
+pub(crate) fn shortcut_failure_line(
+    app_id: &str,
+    result: &Result<PathBuf, String>,
+) -> Option<String> {
+    result
+        .as_ref()
+        .err()
+        .map(|error| format!("flamewm-shell: create desktop shortcut for {app_id}: {error}"))
+}
+
+/// Runs the copy on a short-lived worker and sends its outcome to the shell. Unlike
+/// `spawn_app_shortcut` the worker does not log: the shell tick reports each result once.
+pub(super) fn spawn_shortcut_reporting(
+    app_id: flamewm_api::DesktopAppId,
+    results: std::sync::mpsc::Sender<ShortcutResult>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("flamewm-desktop-shortcut".to_owned())
+        .spawn(move || {
+            let result = create_app_shortcut(&app_id);
+            // A closed receiver means the shell is shutting down; the copy has already finished.
+            let _ = results.send((app_id.as_str().to_owned(), result));
+        })
+        .map(|_handle| ())
+}
+
 impl ShellLoop {
+    /// Applies finished shortcut copies on the shell tick and reports each failure once.
+    pub(crate) fn drain_shortcut_results(&mut self) {
+        while let Ok((app_id, result)) = self.shortcut_results.1.try_recv() {
+            if let Some(line) = shortcut_failure_line(&app_id, &result) {
+                eprintln!("{line}");
+            }
+        }
+    }
+
     /// Task-slot drag gesture. Returns true when the event is consumed; a
     /// short press returns false so the normal release click still runs.
     pub(super) fn route_task_drag(
@@ -171,7 +211,11 @@ impl ShellLoop {
                     });
                     if outside_start && self.is_desktop_drop_target(point) {
                         // Off the event loop: catalog discovery and the copy touch the filesystem.
-                        if let Err(error) = spawn_app_shortcut(drag.app_id.clone()) {
+                        // The outcome returns on `shortcut_results` and is reported by the next tick.
+                        if let Err(error) = spawn_shortcut_reporting(
+                            drag.app_id.clone(),
+                            self.shortcut_results.0.clone(),
+                        ) {
                             eprintln!(
                                 "flamewm-shell: create desktop shortcut for {}: {error}",
                                 drag.app_id.as_str()

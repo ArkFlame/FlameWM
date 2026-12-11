@@ -64,6 +64,7 @@ pub(super) fn create_app_shortcut(app_id: &flamewm_api::DesktopAppId) -> Result<
 /// Runs [`create_app_shortcut`] on a short-lived worker. The worker logs its own failure exactly as
 /// the inline path did; the returned handle carries the result for callers that join it, and
 /// dropping it detaches the worker. Only a failure to start the thread is returned here.
+#[cfg(test)]
 pub(super) fn spawn_app_shortcut(
     app_id: flamewm_api::DesktopAppId,
 ) -> std::io::Result<std::thread::JoinHandle<Result<PathBuf, String>>> {

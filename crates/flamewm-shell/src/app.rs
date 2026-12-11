@@ -115,6 +115,11 @@ pub(crate) struct ShellLoop {
     pub(crate) drag_hover_surface: Option<flamewm_ui_x11::SurfaceHandle>,
     pub(crate) drag_hover_at: Option<Instant>,
     pub(crate) start_drag: Option<crate::entry::event_router::StartAppDrag>,
+    /// Desktop-shortcut copies finished on background workers, drained by the shell tick.
+    pub(crate) shortcut_results: (
+        std::sync::mpsc::Sender<(String, Result<std::path::PathBuf, String>)>,
+        std::sync::mpsc::Receiver<(String, Result<std::path::PathBuf, String>)>,
+    ),
     pub(crate) start_open: bool,
     /// Start error line for a failed launch; cleared on success or reopen.
     pub(crate) start_error: Option<String>,
@@ -314,6 +319,7 @@ impl ShellLoop {
             task_insert_marker: None,
             task_drag_slot_count: None,
             start_drag: None,
+            shortcut_results: std::sync::mpsc::channel(),
             start_open: false,
             start_error: None,
             active_start_launch: None,

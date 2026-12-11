@@ -17,6 +17,7 @@ impl ShellLoop {
         clock_due: &std::sync::atomic::AtomicBool,
     ) -> Result<(), UiBackendError> {
         self.drain_raw_press_observations(runtime);
+        self.drain_shortcut_results();
         if self.quick_kind_open.is_none() {
             runtime.disarm_raw_press_observer();
         }
