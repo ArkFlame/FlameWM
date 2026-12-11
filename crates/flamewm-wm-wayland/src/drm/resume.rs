@@ -15,6 +15,9 @@ pub(super) fn kept_fd_resume(
     for out in &mut d.surfaces {
         out.frames.wake(&mut out.flips);
         out.retry_attempts = 0;
+        // The CRTC table may have been reset while the session was away: rewrite it on the next paint,
+        // and give a previously failed output a fresh attempt.
+        out.blue_light = super::gamma::BlueLightLut::default();
         if let Err(error) = out.compositor.reset_state() {
             eprintln!(
                 "flamewm-wayland: reset failed on {}: {error}",

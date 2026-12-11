@@ -965,7 +965,7 @@ fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::Scanout
     })
 }
 
-fn scanout_candidate(state: &State, output: &Output, blue_light_lut: bool) -> ScanoutEligibility {
+fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
     let top = crate::scene::fullscreen_top_on(state, output);
     let output_rect = state.output_rect_on(&output.name());
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
@@ -1080,8 +1080,10 @@ fn scanout_candidate(state: &State, output: &Output, blue_light_lut: bool) -> Sc
         ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
-        // A hardware-table output carries its tint in the CRTC, so only the veil path blocks scanout.
-        blue_light_off: state.blue_light_intensity == 0 || blue_light_lut,
+        // The veil is one shared scene element drawn over every output unless every warm output is on
+        // its hardware table. A per-output table flag alone would leave the veil over this output, so
+        // scanout is gated on the shared veil state.
+        blue_light_off: state.blue_light_intensity == 0 || state.blue_light_veil_suppressed,
         no_switcher_overlay: !switcher_over_surface,
     }
 }
@@ -2322,6 +2324,8 @@ impl Drm {
         if fail_pending_when_gated(gate, || state.fail_pending_dmabufs())
             || self.surfaces.is_empty()
         {
+            // No output is painted, so no output can be on the hardware table with the veil dropped.
+            state.blue_light_veil_suppressed = false;
             return;
         }
         #[cfg(feature = "multi-gpu")]
@@ -2377,9 +2381,11 @@ impl Drm {
             ) == gamma::BlueLightPath::Lut;
             every_warm_output_on_lut &= out.blue_light_lut;
         }
-        state.blue_light_veil_suppressed = state.blue_light_intensity > 0
+        let veil_suppressed = state.blue_light_intensity > 0
             && !self.surfaces.is_empty()
             && every_warm_output_on_lut;
+        let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
+        state.blue_light_veil_suppressed = veil_suppressed;
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -2431,7 +2437,9 @@ impl Drm {
         // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
         let pixel_window = state.pixel_scene_window();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
+        // A veil path flip changes the scene element list, so the cached cursor-only scene must be rebuilt.
         let mut scene_dirty = state.take_scene_dirty()
+            || veil_changed
             || state.snap_preview.scrub_owed()
             // The rubber band is spliced over its cached slice (`render::ring_plan`). Only a band that
             // appears where the cached scene has no slice needs the full build.
@@ -3243,7 +3251,7 @@ impl Drm {
             // Explicit sync is handled by the commit blocker: the surface's pending state is not
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
-            let candidate = scanout_candidate(state, &out.output, out.blue_light_lut);
+            let candidate = scanout_candidate(state, &out.output);
             let overlay_requested = candidate.overlay_plane_requested;
             if overlay_requested {
                 note_overlay_scanout_requested();

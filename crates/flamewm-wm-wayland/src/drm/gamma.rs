@@ -17,9 +17,19 @@ const _: () = assert!(std::mem::size_of::<ColorLut>() == LUT_ENTRY_BYTES);
 // The blob is built from the in-memory struct, so the byte order must be little-endian.
 const _: () = assert!(cfg!(target_endian = "little"));
 
-/// Whether the hardware gamma path may be used at all. Off unless `FLAMEWM_GAMMA_LUT=1`.
+/// Pure form of the opt-in check: only the exact value `1` enables the path.
+pub(super) fn gamma_lut_enabled_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether the hardware gamma path may be used at all. Off unless `FLAMEWM_GAMMA_LUT=1`. The
+/// environment is read once per process, so the answer cannot change between paints.
 pub(super) fn gamma_lut_enabled() -> bool {
-    std::env::var(GAMMA_LUT_ENV).is_ok_and(|value| value == "1")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var(GAMMA_LUT_ENV).ok();
+        gamma_lut_enabled_from(value.as_deref())
+    })
 }
 
 /// One `struct drm_color_lut` entry: four `u16` fields in declaration order, no padding.
@@ -55,19 +65,20 @@ pub(super) const fn decide_blue_light_path(
 }
 
 /// The intensity last written to one output's CRTC table and whether a write ever failed. The
-/// default is the identity table (intensity 0) with no failure.
+/// default is `applied: None` (unknown): a table left by a crashed run or a previous session is
+/// not trusted, so the first paint rewrites it, even at intensity 0 (identity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct BlueLightLut {
-    /// Intensity currently in the hardware table.
-    pub(super) applied: u8,
+    /// Intensity currently in the hardware table, or `None` when it is unknown.
+    pub(super) applied: Option<u8>,
     /// Set by the first failed commit; the output then stays on the veil until it is rescanned.
     pub(super) failed: bool,
 }
 
 /// True when the table must be rewritten for `intensity`: once per change, never per frame, and
-/// never after a failure (that would be a retry storm).
+/// never after a failure (that would be a retry storm). An unknown table is always rewritten.
 pub(super) const fn lut_write_due(state: BlueLightLut, intensity: u8) -> bool {
-    !state.failed && state.applied != intensity
+    !state.failed && !matches!(state.applied, Some(applied) if applied == intensity)
 }
 
 /// Packs the three per-channel curves (index = input code) into LUT entries. `None` when the
@@ -194,17 +205,36 @@ mod tests {
     #[test]
     fn table_is_written_only_on_intensity_change() {
         let fresh = BlueLightLut::default();
-        assert!(!lut_write_due(fresh, 0), "identity table already in place");
+        assert_eq!(fresh.applied, None);
+        assert!(lut_write_due(fresh, 0), "unknown table at identity is still rewritten");
         assert!(lut_write_due(fresh, 40));
-        let applied = BlueLightLut { applied: 40, failed: false };
+        let applied = BlueLightLut { applied: Some(40), failed: false };
         assert!(!lut_write_due(applied, 40), "same intensity is not rewritten");
         assert!(lut_write_due(applied, 0), "clearing back to identity is a write");
     }
 
     #[test]
+    fn a_table_left_by_a_crashed_run_is_cleared_at_zero() {
+        let stale = BlueLightLut::default();
+        assert!(lut_write_due(stale, 0), "intensity 0 must clear a leftover table");
+        let known_identity = BlueLightLut { applied: Some(0), failed: false };
+        assert!(!lut_write_due(known_identity, 0));
+    }
+
+    #[test]
     fn a_failed_output_is_never_rewritten() {
-        let failed = BlueLightLut { applied: 0, failed: true };
+        let failed = BlueLightLut { applied: Some(0), failed: true };
         assert!(!lut_write_due(failed, 40));
         assert!(!lut_write_due(failed, 0));
+        let failed_unknown = BlueLightLut { applied: None, failed: true };
+        assert!(!lut_write_due(failed_unknown, 0));
+    }
+
+    #[test]
+    fn gamma_lut_env_value_parses_only_one() {
+        assert!(gamma_lut_enabled_from(Some("1")));
+        assert!(!gamma_lut_enabled_from(Some("0")));
+        assert!(!gamma_lut_enabled_from(Some("true")));
+        assert!(!gamma_lut_enabled_from(None));
     }
 }

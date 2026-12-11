@@ -274,10 +274,10 @@ pub(super) fn sync_blue_light(
     {
         let curves = (intensity > 0).then(|| gamma_lut(intensity, gamma.size as usize));
         match gamma_commit(device, crtc, gamma, curves.as_ref()) {
-            Ok(()) => lut.applied = intensity,
+            Ok(()) => lut.applied = Some(intensity),
             Err(_) => {
                 lut.failed = true;
-                lut.applied = 0;
+                lut.applied = None;
                 let _ = gamma_commit(device, crtc, gamma, None);
             }
         }
