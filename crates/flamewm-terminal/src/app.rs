@@ -473,21 +473,16 @@ impl App {
                 }
             }
             SessionEvent::Tick => {
-                // The glide ticker is the only producer of ticks. A glide is only ever finished or cancelled inside
-                // `project` (`advance_scroll`), so `is_active()` false here means nothing is left to paint. Clear the
-                // pending-tick flag too, or the next `schedule_scroll_tick` would think a tick is still in flight and
-                // never request one, stalling the next glide.
-                if self.scroll.is_active() {
-                    EventOutcome {
-                        closed: false,
-                        repaint: true,
-                    }
-                } else {
+                // The glide ticker is the only producer of ticks, one per request. A consumed tick ends its request, so
+                // it always clears the in-flight flag; `advance_scroll` never does. A tick on a hidden window clears the
+                // flag too, and the uncover `project` then sends the next request.
+                let (clear, repaint) = scroll::tick_outcome(self.scroll.is_active());
+                if clear {
                     self.scroll_ticking = false;
-                    EventOutcome {
-                        closed: false,
-                        repaint: false,
-                    }
+                }
+                EventOutcome {
+                    closed: false,
+                    repaint,
                 }
             }
         }

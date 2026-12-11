@@ -37,6 +37,7 @@ impl App {
     /// Requests one frame of the active glide. Returns whether a tick is pending; a ticker that could not start
     /// lets the caller snap instead of waiting for a frame that never comes.
     pub(crate) fn schedule_scroll_tick(&mut self) -> bool {
+        // A request is already in flight; its tick clears the flag when it is consumed (`apply_session_event`).
         if self.scroll_ticking {
             return true;
         }
@@ -51,16 +52,19 @@ impl App {
         };
         if timer.send(()).is_ok() {
             self.scroll_ticking = true;
+            true
         } else {
+            // The ticker is gone, so no tick will ever arrive: report failure so the caller snaps.
             self.scroll_timer = None;
+            false
         }
-        self.scroll_ticking
     }
 
     /// Applies one glide frame. An external writer that moved the pane's offset (Home, search, selection reset)
-    /// cancels the glide instead of fighting it. Without a ticker the offset snaps to the target.
+    /// cancels the glide instead of fighting it. Without a ticker the offset snaps to the target. This never touches
+    /// `scroll_ticking`: a frame requested by an external `project` while a tick is in flight must not send a second
+    /// request.
     pub(crate) fn advance_scroll(&mut self) {
-        self.scroll_ticking = false;
         if !self.scroll.is_active() {
             return;
         }
@@ -98,5 +102,23 @@ impl App {
             }
             self.scroll.cancel();
         }
+    }
+}
+
+/// What one consumed glide tick does, as `(clear_flag, repaint)`. Each ticker request yields exactly one tick, so a
+/// consumed tick always ends its request and clears the in-flight flag. The frame repaints only while a glide still
+/// runs; a finished glide has nothing left to paint.
+pub(crate) fn tick_outcome(active: bool) -> (bool, bool) {
+    (true, active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tick_outcome;
+
+    #[test]
+    fn consumed_tick_always_clears_flag_and_repaints_only_while_active() {
+        assert_eq!(tick_outcome(true), (true, true));
+        assert_eq!(tick_outcome(false), (true, false));
     }
 }
