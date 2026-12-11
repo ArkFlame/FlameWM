@@ -991,22 +991,37 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Fold the query once per projection and reuse the process-wide folded labels: the row loop
         // used to lowercase every page title and keyword again for every row.
         let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
-        for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
-            let id = format!("nav-{slug}");
-            document.visible(
-                &id,
-                nav_needle
-                    .as_deref()
-                    .is_none_or(|needle| nav_page_matches_at(index, needle)),
-            )?;
-            if let Some(ink) = nav_ink {
-                if slug == selected_slug && !filtering {
-                    document.foreground(&id, ink)?;
-                } else {
-                    document.foreground_clear(&id)?;
+        // Inputs of the row loop: the selected page, the filter query and the accent. Row visibility is
+        // a pure function of the query and the static page table, so an unchanged key skips every row.
+        // `sync_page` writes these rows from the same inputs, and a changed key re-projects them.
+        let nav_rows_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            selected_slug.hash(&mut hasher);
+            filtering.hash(&mut hasher);
+            self.nav_query.hash(&mut hasher);
+            accent_text.hash(&mut hasher);
+            hasher.finish()
+        };
+        self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
+            for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
+                let id = format!("nav-{slug}");
+                document.visible(
+                    &id,
+                    nav_needle
+                        .as_deref()
+                        .is_none_or(|needle| nav_page_matches_at(index, needle)),
+                )?;
+                if let Some(ink) = nav_ink {
+                    if slug == selected_slug && !filtering {
+                        document.foreground(&id, ink)?;
+                    } else {
+                        document.foreground_clear(&id)?;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         document.visible("nav-selection", !filtering)?;
         document.visible("nav-empty", !nav_has_matches(&self.nav_query) && filtering)?;
         let search_text = match (self.nav_search_focused, self.nav_query.is_empty()) {

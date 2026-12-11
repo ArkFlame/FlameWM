@@ -1139,6 +1139,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        // This writes nav-row foreground from the page/accent inputs of the `nav-rows` key without
+        // recording it. Forget that key before the first write so any later sync re-projects the
+        // rows instead of skipping on a stale key, including after a failed write below.
+        self.section_revisions.borrow_mut().remove("nav-rows");
         self.error = None;
         self.sync_error(document);
         let index = self.nav_index();
