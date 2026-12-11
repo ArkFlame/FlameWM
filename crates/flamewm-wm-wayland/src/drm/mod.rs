@@ -433,6 +433,10 @@ struct ScanoutEligibility {
     not_locked: bool,
     no_screencopy: bool,
     unfiltered: bool,
+    /// The blue-light veil is a full-output solid pushed last in the scene (render/mod.rs, gated on
+    /// `blue_light_intensity > 0`). Scanout would let smithay put the solid above the fullscreen
+    /// buffer, so any active veil drops scanout.
+    blue_light_off: bool,
     /// The switcher overlay is drawn by the shell client, outside the scene walk. While it is open
     /// the fullscreen window is not the top of what the user sees, so scanout drops to composition.
     no_switcher_overlay: bool,
@@ -486,6 +490,9 @@ fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
     }
     if !candidate.unfiltered {
         return Err("colour_postprocess");
+    }
+    if !candidate.blue_light_off {
+        return Err("blue_light");
     }
     if let Some(reason) = candidate.overlay_veto {
         return Err(reason);
@@ -1042,6 +1049,7 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
+        blue_light_off: state.blue_light_intensity == 0,
         no_switcher_overlay: !switcher_over_surface,
     }
 }
@@ -4062,11 +4070,19 @@ mod tests {
             not_locked: true,
             no_screencopy: true,
             unfiltered: true,
+            blue_light_off: true,
             no_switcher_overlay: true,
             overlay_veto: None,
         };
         assert_eq!(scanout_eligible(eligible), Ok(()));
         let cases = [
+            (
+                ScanoutEligibility {
+                    blue_light_off: false,
+                    ..eligible
+                },
+                "blue_light",
+            ),
             (
                 ScanoutEligibility {
                     overlay_veto: Some("lock_cover"),

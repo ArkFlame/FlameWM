@@ -159,17 +159,18 @@ pub(crate) fn lock_blocks_capture(session_locked: bool, lock_surface_live: bool)
     session_locked || lock_surface_live
 }
 
-/// Whether a client's hidden cursor alone (no lock or confine) may capture the pointer. Only an
-/// X11 window that is fullscreen, or whose client rect covers at least 90% of its output, qualifies.
-/// Terminals, video players and password fields hide the cursor inside a normal window; those are
-/// never clamped. Real constraints (lock, confine) do not use this rule.
+/// Whether a client's hidden cursor alone (no lock or confine) may capture the pointer. A window in
+/// `Mode::Fullscreen` qualifies on any backend (native Wayland included). An X11 window whose client
+/// rect covers at least 90% of its output also qualifies. Terminals, video players and password
+/// fields hide the cursor inside a normal window; those are never clamped. Real constraints (lock,
+/// confine) do not use this rule.
 pub(crate) fn hidden_capture_allowed(
     is_x11: bool,
     fullscreen: bool,
     client: Rect,
     output: Rect,
 ) -> bool {
-    is_x11 && (fullscreen || covers_most_of(client, output))
+    fullscreen || (is_x11 && covers_most_of(client, output))
 }
 
 /// Whether `client` covers at least 9/10 of `output`'s area, in exact integer arithmetic.
@@ -232,8 +233,8 @@ impl State {
         owner.is_some_and(|owner| self.keyboard_on(&owner))
     }
 
-    /// Whether a hidden cursor may capture the window `id` now: X11 and fullscreen or near-full
-    /// output coverage (see `hidden_capture_allowed`).
+    /// Whether a hidden cursor may capture the window `id` now: fullscreen on any backend, or X11
+    /// with near-full output coverage (see `hidden_capture_allowed`).
     fn hidden_capture_ok(&self, id: WindowId) -> bool {
         let Some(window) = self.model.get(id) else {
             return false;
@@ -884,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_cursor_alone_needs_x11_fullscreen_or_near_full_coverage() {
+    fn hidden_cursor_alone_needs_fullscreen_or_x11_near_full_coverage() {
         let out = Rect::new(0, 0, 1920, 1080);
         // Fullscreen X11 window: captured.
         assert!(hidden_capture_allowed(
@@ -921,8 +922,24 @@ mod tests {
             Rect::new(100, 100, 900, 600),
             out
         ));
-        // Wayland windows never qualify on the hidden cursor alone.
-        assert!(!hidden_capture_allowed(false, true, out, out));
+        // Native Wayland fullscreen qualifies on the hidden cursor alone (returning game regains it).
+        assert!(hidden_capture_allowed(false, true, out, out));
+        // Native Wayland windowed, even covering the whole output, never qualifies (no fullscreen).
+        assert!(!hidden_capture_allowed(false, false, out, out));
+        // Native Wayland windowed video player hiding its cursor stays unclamped.
+        assert!(!hidden_capture_allowed(
+            false,
+            false,
+            Rect::new(0, 0, 1920, 1000),
+            out
+        ));
+        // Native Wayland fullscreen with a small client rect still qualifies (mode decides).
+        assert!(hidden_capture_allowed(
+            false,
+            true,
+            Rect::new(100, 100, 400, 300),
+            out
+        ));
         // Degenerate output cannot be covered.
         assert!(!hidden_capture_allowed(
             true,
