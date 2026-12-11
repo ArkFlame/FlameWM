@@ -11,9 +11,12 @@
 use std::collections::{HashMap, VecDeque};
 
 use flamewm_frame_source::FrameFormat;
+use flamewm_pipewire::param::negotiated_fps;
+use flamewm_pipewire::pod::Pod;
 
+use super::Backend;
 use super::frame_sink::{FramePacer, FrameRef, FrameSink, SinkError};
-use super::session::{MAX_SESSIONS, SelectOpts};
+use super::session::{MAX_SESSIONS, Refusal, SelectOpts};
 
 /// Frames a stream may hold before the oldest is dropped. Two is enough for a latest-frame
 /// consumer: one in flight, one being filled.
@@ -402,6 +405,29 @@ impl StreamTable {
 impl Drop for StreamTable {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+/// Whole Hz of an output refresh given in millihertz, rounded to nearest (59_940 gives 60).
+/// 0 means unknown: a non-positive value such as a mode with no timing reports 0.
+pub fn refresh_hz_from_millihz(millihz: i32) -> u32 {
+    u32::try_from(millihz).map_or(0, |m| m.saturating_add(500) / 1000)
+}
+
+impl Backend {
+    /// Paces `session` from the consumer's negotiated `Format` pod: the fixated framerate (or
+    /// `maxFramerate`) capped at `output_refresh_hz` (0 = unknown). A pod with no positive rate
+    /// is passed as 0, which paces at the 60 fps default. Owner and lock rules are those of
+    /// `set_consumer_framerate`.
+    pub fn apply_negotiated_format(
+        &mut self,
+        session: &str,
+        owner: &str,
+        format: &Pod,
+        output_refresh_hz: u32,
+    ) -> Result<(), Refusal> {
+        let requested = negotiated_fps(format).unwrap_or(0);
+        self.set_consumer_framerate(session, owner, requested, output_refresh_hz)
     }
 }
 
