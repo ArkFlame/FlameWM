@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
 flamewm-session-core = { path = "../flamewm-session-core" }
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true
