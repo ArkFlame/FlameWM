@@ -216,6 +216,18 @@ pub trait UiDocumentAccess {
             },
         )
     }
+    /// Like `image_rgba8_shared`, for a fresh `Arc` each frame: the document treats a new handle as
+    /// a change without comparing pixels. The default forwards to `image_rgba8_shared`.
+    fn image_rgba8_fresh_shared(
+        &mut self,
+        id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.image_rgba8_shared(id, source, width, height, pixels)
+    }
     /// Restores the node's compiled (packaged) image. Documents without image overrides ignore it.
     fn image_reset(&mut self, _id: &str) -> Result<(), String> {
         Ok(())
@@ -502,6 +514,18 @@ macro_rules! document_access_methods {
             replace_rgba8_shared(&mut self.document, id, source, width, height, pixels)
         }
 
+        #[allow(clippy::mut_mut)]
+        fn image_rgba8_fresh_shared(
+            &mut self,
+            id: &str,
+            source: String,
+            width: u32,
+            height: u32,
+            pixels: Arc<Vec<u8>>,
+        ) -> Result<(), String> {
+            replace_rgba8_fresh_shared(&mut self.document, id, source, width, height, pixels)
+        }
+
         fn image_reset(&mut self, id: &str) -> Result<(), String> {
             self.document.clear_image_for_node(id)
         }
@@ -753,6 +777,18 @@ fn replace_rgba8_shared(
 ) -> Result<(), String> {
     validate_dimensions(width, height, pixels.len())?;
     document.replace_image_for_node_shared(id, source, width, height, pixels)
+}
+
+fn replace_rgba8_fresh_shared(
+    document: &mut RuntimeDocument,
+    id: &str,
+    source: String,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+) -> Result<(), String> {
+    validate_dimensions(width, height, pixels.len())?;
+    document.replace_image_for_node_fresh_shared(id, source, width, height, pixels)
 }
 
 fn validate_rgba8(image: &RuntimeImage) -> Result<(), String> {

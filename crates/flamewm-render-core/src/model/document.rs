@@ -649,6 +649,67 @@ impl RuntimeDocument {
         Ok(())
     }
 
+    /// Like [`Self::replace_image_for_node_shared`], for callers that hand over a fresh `Arc` on
+    /// every frame (a Ribbons frame, for example). Unchanged only when the source, the box and the
+    /// very same `Arc` allocation repeat. Any other call takes the changed path without comparing
+    /// pixels, so a new buffer never costs a full-image memcmp.
+    pub fn replace_image_for_node_fresh_shared(
+        &mut self,
+        node_id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        rgba8: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        let index = self.require_node(node_id)?;
+        let node = &self.document.nodes[index as usize];
+        if node.kind != NodeKind::Image {
+            return Err(format!("node '{node_id}' is not an image node"));
+        }
+        if width == 0 || height == 0 {
+            return Err("image replacement dimensions must be non-zero".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "image replacement dimensions overflow".to_string())?;
+        if rgba8.len() != expected {
+            return Err(format!(
+                "image replacement has {} bytes; expected {expected}",
+                rgba8.len()
+            ));
+        }
+        let existing = self.node_image_overrides.get(&index);
+        let same_box = existing.is_some_and(|entry| entry.width == width && entry.height == height);
+        let unchanged = existing.is_some_and(|entry| {
+            entry.width == width
+                && entry.height == height
+                && entry.source == source
+                && Arc::ptr_eq(&entry.rgba8, &rgba8)
+        });
+        if unchanged {
+            return Ok(());
+        }
+        let revision = existing.map_or(0, |entry| entry.revision).wrapping_add(1);
+        self.node_image_overrides.insert(
+            index,
+            RuntimeImageOverride {
+                source,
+                width,
+                height,
+                rgba8,
+                revision,
+            },
+        );
+        if same_box {
+            // Same box, new pixels: paint damage only, exactly as the shared changed branch.
+            self.touch_node(index, DirtyReason::Paint, false);
+        } else {
+            self.touch();
+        }
+        Ok(())
+    }
+
     /// Drops a node-local image override so the node falls back to its compiled asset.
     pub fn clear_image_for_node(&mut self, node_id: &str) -> Result<(), String> {
         let index = self.require_node(node_id)?;

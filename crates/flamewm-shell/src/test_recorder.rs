@@ -64,6 +64,17 @@ impl<D: UiDocumentAccess> UiDocumentAccess for Recording<'_, D> {
         self.inner
             .image_rgba8_shared(id, source, width, height, pixels)
     }
+    fn image_rgba8_fresh_shared(
+        &mut self,
+        id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.inner
+            .image_rgba8_fresh_shared(id, source, width, height, pixels)
+    }
     fn image_reset(&mut self, id: &str) -> Result<(), String> {
         self.inner.image_reset(id)
     }

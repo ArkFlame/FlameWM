@@ -154,10 +154,19 @@ pub(super) fn preview_loop(
             if let Some(frames) = frames.as_mut()
                 && now >= next_frame
             {
-                let frame = frames.frame(now);
+                let (width, height) = frames.size();
+                let pixels = frames.frame_shared(now);
                 next_frame = now + FRAME_INTERVAL;
                 runtime
-                    .with_document(surface, |view| document::set_background(view, frame))
+                    .with_document(surface, |view| {
+                        document::set_background_shared(
+                            view,
+                            crate::ribbons::SOURCE,
+                            width,
+                            height,
+                            pixels,
+                        )
+                    })
                     .map_err(|error| UiBackendError::Renderer(format!("update preview background: {error:?}")))?;
                 runtime
                     .redraw(surface)

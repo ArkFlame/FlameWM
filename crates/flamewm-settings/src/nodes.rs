@@ -127,6 +127,23 @@ impl<D: UiDocumentAccess + ?Sized> UiDocumentAccess for NodeFailures<'_, D> {
         Ok(())
     }
 
+    fn image_rgba8_fresh_shared(
+        &mut self,
+        id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        pixels: std::sync::Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        if let Err(error) = self
+            .inner
+            .image_rgba8_fresh_shared(id, source, width, height, pixels)
+        {
+            self.failures.push(error);
+        }
+        Ok(())
+    }
+
     forward_writes! {
         text(id: &str, text: String);
         image_rgb8(id: &str, image: flamewm_ui_x11::RuntimeImage);

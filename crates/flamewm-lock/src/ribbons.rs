@@ -62,6 +62,12 @@ impl RibbonFrames {
         }
     }
 
+    /// Lock-surface size `(width, height)` in pixels, the size every `frame_shared` buffer has.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Renders the animation at `now` into a pooled buffer and returns it shared. No pixel copy
     /// is made: the caller holds an `Arc` to the pooled buffer, and the buffer is rendered into
     /// again only after the caller has dropped its handle. Pair with

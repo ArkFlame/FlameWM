@@ -47,18 +47,24 @@ pub(super) fn update_animated_backgrounds(
     now: Instant,
 ) -> Result<(), String> {
     for (surface, frame) in surfaces.iter().zip(frames) {
-        let image = frame.frame(now);
+        let (width, height) = frame.size();
+        let pixels = frame.frame_shared(now);
         runtime
-            .with_document(surface.handle, |view| document::set_background(view, image))
+            .with_document(surface.handle, |view| {
+                document::set_background_shared(view, crate::ribbons::SOURCE, width, height, pixels)
+            })
             .map_err(|error| format!("update lock background: {error:?}"))?;
         runtime
             .redraw(surface.handle)
             .map_err(|error| format!("redraw lock surface: {error:?}"))?;
     }
     if let (Some(surface), Some(frame)) = (fallback, fallback_frames) {
-        let image = frame.frame(now);
+        let (width, height) = frame.size();
+        let pixels = frame.frame_shared(now);
         runtime
-            .with_document(surface.handle, |view| document::set_background(view, image))
+            .with_document(surface.handle, |view| {
+                document::set_background_shared(view, crate::ribbons::SOURCE, width, height, pixels)
+            })
             .map_err(|error| format!("update fallback lock background: {error:?}"))?;
         runtime
             .redraw(surface.handle)

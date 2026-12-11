@@ -1,5 +1,7 @@
 //! Lock screen document: compiled template, layout-driven geometry, theme,
 //! the per-output background, and the icon and avatar pixels.
+use std::sync::Arc;
+
 use flamewm_ui_document::{RuntimeImage, UiColor, UiDocumentAccess, UiTemplate, decode_document};
 
 mod pixels;
@@ -298,12 +300,27 @@ fn dimmed(mut image: RuntimeImage) -> RuntimeImage {
     image
 }
 
-/// Replaces the background picture (the reference background or a Ribbons frame).
+/// Replaces the background picture with an owned image (solid colour or wallpaper).
 pub fn set_background<V: UiDocumentAccess>(
     view: &mut V,
     image: RuntimeImage,
 ) -> Result<(), String> {
     view.image_rgba8(BACKGROUND_ID, image)
+}
+
+/// Replaces the background with a Ribbons frame by shared handle: the document keeps the pooled
+/// allocation and makes no pixel copy (the trait's `image_rgba8_fresh_shared` is overridden by the
+/// document access macro). Each Ribbons frame is a fresh `Arc`, so the fresh variant treats it as a
+/// change without a pixel compare. Installing the new handle drops the previous one, so the Ribbons
+/// pool sees that slot as free again. `source` is the Ribbons source name (`ribbons::SOURCE`).
+pub fn set_background_shared<V: UiDocumentAccess>(
+    view: &mut V,
+    source: &str,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+) -> Result<(), String> {
+    view.image_rgba8_fresh_shared(BACKGROUND_ID, source.to_string(), width, height, pixels)
 }
 
 /// Every lock UI node except the root and the background. Hidden nodes are neither drawn
