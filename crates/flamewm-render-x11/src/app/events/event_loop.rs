@@ -45,7 +45,76 @@ where
     Ok(fired)
 }
 
+/// A primary-button release as the event loop sees it: a real ButtonRelease, or a synthetic one for
+/// a release that never arrived (`lost`).
+#[derive(Clone, Copy)]
+struct PrimaryRelease {
+    button: u32,
+    x: i32,
+    y: i32,
+    time: u64,
+    state: u32,
+    lost: bool,
+}
+
 impl X11App {
+    /// Ends a primary-button press the way ButtonRelease always has: an active range drag emits its
+    /// final value, then the pressed node gets its Release. A lost release takes the same path with
+    /// `inside == false`, so owners treat it as a cancel and no click fires. Returns the hit under the
+    /// release point and the node that received the Release.
+    fn end_primary_press<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+        buffers: &mut ActionBuffers,
+        release: PrimaryRelease,
+    ) -> Result<(Option<u32>, Option<u32>), String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        let scale = document.ui_scale();
+        if let Some((drag_index, track_x, track_w, min, max)) = self.range_drag.take() {
+            let mut text = std::mem::take(&mut buffers.payload);
+            range_drag_text(
+                track_x,
+                track_w,
+                min,
+                max,
+                release.x as f32 / scale,
+                &mut text,
+            );
+            let mut event = action_event(
+                scale,
+                ActionPhase::Release,
+                release.button,
+                (release.x, release.y),
+                !release.lost,
+                release.time,
+                Some(text),
+                release.state,
+            );
+            fire_node(on_action, document, buffers, drag_index, &mut event)?;
+            reclaim_payload(buffers, &mut event);
+        }
+        self.pointer_button = None;
+        let hit = self.hit_test(document, release.x as f32, release.y as f32);
+        let dispatch = self.interaction.active.take();
+        if let Some(index) = dispatch {
+            let mut event = action_event(
+                scale,
+                ActionPhase::Release,
+                release.button,
+                (release.x, release.y),
+                !release.lost && hit == Some(index),
+                release.time,
+                None,
+                release.state,
+            );
+            fire_node(on_action, document, buffers, index, &mut event)?;
+        }
+        Ok((hit, dispatch))
+    }
+
     /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when a
     /// change was delivered, so the caller repaints the owners' response once.
     fn flush_pending_hover<F>(
@@ -159,6 +228,25 @@ impl X11App {
                     // moving into a child window of ours is not loss either.
                     if focus_out_is_focus_loss(focus.mode, focus.detail) {
                         self.pending_focus_lost = true;
+                        // A press in progress can lose its release to focus loss: end it now as a
+                        // lost release at the last known pointer position.
+                        if let Some(button) = self.pointer_button {
+                            let (x, y) = self.pointer_pos.unwrap_or((0, 0));
+                            self.end_primary_press(
+                                document,
+                                on_action,
+                                &mut buffers,
+                                PrimaryRelease {
+                                    button,
+                                    x,
+                                    y,
+                                    time: 0,
+                                    state: 0,
+                                    lost: true,
+                                },
+                            )?;
+                            self.mark_input_repaint();
+                        }
                     }
                 }
                 MAP_NOTIFY => {
@@ -269,6 +357,29 @@ impl X11App {
                         let queued = unsafe { queued.assume_init() };
                         // SAFETY: The contiguous event was checked as MOTION_NOTIFY above.
                         motion = unsafe { queued.xmotion };
+                    }
+                    // A recorded press whose release never arrived: the state mask of this motion says the
+                    // button is up, so end the press before this motion is delivered. Held buttons pass.
+                    if let Some(button) = self.pointer_button
+                        && !button_still_held(
+                            u8::try_from(button).unwrap_or(u8::MAX),
+                            motion.state as u16,
+                        )
+                    {
+                        self.end_primary_press(
+                            document,
+                            on_action,
+                            &mut buffers,
+                            PrimaryRelease {
+                                button,
+                                x: motion.x,
+                                y: motion.y,
+                                time: motion.time as u64,
+                                state: motion.state,
+                                lost: true,
+                            },
+                        )?;
+                        self.mark_input_repaint();
                     }
                     let hover = self.hit_test(document, motion.x as f32, motion.y as f32);
                     let previous_hover = self.interaction.hover;
@@ -707,57 +818,46 @@ impl X11App {
                 BUTTON_RELEASE => {
                     // SAFETY: The discriminator identifies XButtonEvent in this match arm.
                     let button = unsafe { event.xbutton };
-                    // End any active range drag; emit final value via Release.
-                    if button.button == 1
-                        && let Some((drag_index, track_x, track_w, min, max)) =
-                            self.range_drag.take()
-                    {
-                        let mut text = std::mem::take(&mut buffers.payload);
-                        range_drag_text(
-                            track_x,
-                            track_w,
-                            min,
-                            max,
-                            button.x as f32 / document.ui_scale(),
-                            &mut text,
-                        );
-                        let mut event = action_event(
-                            document.ui_scale(),
-                            ActionPhase::Release,
-                            button.button,
-                            (button.x, button.y),
-                            true,
-                            button.time as u64,
-                            Some(text),
-                            button.state,
-                        );
-                        fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
-                        reclaim_payload(&mut buffers, &mut event);
-                    }
                     let had_active = self.interaction.active;
                     let hover_before = self.interaction.hover;
-                    let hit = self.hit_test(document, button.x as f32, button.y as f32);
-                    let dispatch = if button.button == 1 {
-                        self.pointer_button = None;
-                        self.interaction.active.take()
-                    } else if button.button == 2 || button.button == 3 {
-                        hit
+                    // Primary button: range drag end, then the pressed node's Release (shared with
+                    // the lost-release path). Buttons 2/3 dispatch on the hit node; others do nothing.
+                    let (hit, dispatch) = if button.button == 1 {
+                        self.end_primary_press(
+                            document,
+                            on_action,
+                            &mut buffers,
+                            PrimaryRelease {
+                                button: button.button,
+                                x: button.x,
+                                y: button.y,
+                                time: button.time as u64,
+                                state: button.state,
+                                lost: false,
+                            },
+                        )?
                     } else {
-                        None
+                        let hit = self.hit_test(document, button.x as f32, button.y as f32);
+                        let dispatch = if button.button == 2 || button.button == 3 {
+                            hit
+                        } else {
+                            None
+                        };
+                        if let Some(index) = dispatch {
+                            let mut event = action_event(
+                                document.ui_scale(),
+                                ActionPhase::Release,
+                                button.button,
+                                (button.x, button.y),
+                                hit == Some(index),
+                                button.time as u64,
+                                None,
+                                button.state,
+                            );
+                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                        }
+                        (hit, dispatch)
                     };
-                    if let Some(index) = dispatch {
-                        let mut event = action_event(
-                            document.ui_scale(),
-                            ActionPhase::Release,
-                            button.button,
-                            (button.x, button.y),
-                            hit == Some(index),
-                            button.time as u64,
-                            None,
-                            button.state,
-                        );
-                        fire_node(on_action, document, &mut buffers, index, &mut event)?;
-                    }
                     // Only a dispatch can mutate the document before this point; without one the
                     // first hit-test is still exact, so reuse it instead of testing again.
                     let hover = if dispatch.is_some() {
@@ -875,6 +975,22 @@ pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
 }
 
+/// Whether a pointer button recorded at press time is still down, judged by the `state` mask of a
+/// later event. Button1/2/3 map to Button1Mask/2/3 (0x100/0x200/0x400). Any other button (wheel,
+/// extra buttons) counts as held, so only a recorded primary-button release can be declared lost.
+pub(crate) fn button_still_held(pointer_button: u8, state_bits: u16) -> bool {
+    const BUTTON1_MASK: u16 = 1 << 8;
+    const BUTTON2_MASK: u16 = 1 << 9;
+    const BUTTON3_MASK: u16 = 1 << 10;
+    let mask = match pointer_button {
+        1 => BUTTON1_MASK,
+        2 => BUTTON2_MASK,
+        3 => BUTTON3_MASK,
+        _ => return true,
+    };
+    state_bits & mask != 0
+}
+
 #[cfg(test)]
 mod crossing_hover_tests {
     use super::*;
@@ -921,5 +1037,25 @@ mod crossing_hover_tests {
         assert!(!focus_out_is_focus_loss(NOTIFY_GRAB, 0));
         assert!(!focus_out_is_focus_loss(NOTIFY_WHILE_GRABBED, 0));
         assert!(!focus_out_is_focus_loss(0, NOTIFY_INFERIOR));
+    }
+
+    #[test]
+    fn button_still_held_maps_primary_buttons_to_their_masks() {
+        assert!(button_still_held(1, 0x100));
+        assert!(!button_still_held(1, 0x200)); // Button2 down, Button1 up
+        assert!(!button_still_held(1, 0));
+        assert!(button_still_held(2, 0x200));
+        assert!(!button_still_held(2, 0x100));
+        assert!(button_still_held(3, 0x400));
+        assert!(!button_still_held(3, 0x100));
+    }
+
+    #[test]
+    fn button_still_held_ignores_modifiers_and_treats_unknown_buttons_as_held() {
+        assert!(!button_still_held(1, 0x1 | 0x4)); // Shift|Control only, no Button1Mask
+        assert!(button_still_held(1, 0x100 | 0x1)); // Button1 plus Shift
+        assert!(button_still_held(4, 0)); // wheel buttons never gate a release
+        assert!(button_still_held(9, 0));
+        assert!(button_still_held(0, 0));
     }
 }
