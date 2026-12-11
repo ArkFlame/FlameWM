@@ -61,7 +61,7 @@ pub(super) fn scan_power_props(
 /// CRTC `GAMMA_LUT` handle and `GAMMA_LUT_SIZE` value, looked up once per scan (V16-121 stage 2).
 /// Empty when the path is off (`FLAMEWM_GAMMA_LUT` unset) or the CRTC lacks either property, so
 /// no output can reach the hardware table by accident.
-#[cfg_attr(not(test), allow(dead_code))] // stage 2: the stage 3 writer stores this per output
+#[allow(dead_code)] // stage 2: the stage 3 writer stores this per output
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct GammaProps {
     /// CRTC `GAMMA_LUT`; `None` when the CRTC has no hardware table.
@@ -71,7 +71,7 @@ pub(super) struct GammaProps {
 }
 
 /// Looks up the hardware gamma handles of a freshly scanned CRTC.
-#[cfg_attr(not(test), allow(dead_code))] // stage 2: no call site until stage 3
+#[allow(dead_code)] // stage 2: no call site until stage 3
 pub(super) fn scan_gamma_props(device: &DrmDevice, crtc: crtc::Handle) -> GammaProps {
     if !gamma_lut_enabled() {
         return GammaProps::default();
@@ -190,7 +190,7 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
 /// Creates a kernel blob holding `entries` as an array of `drm_color_lut`. drm-rs 0.14 only takes
 /// sized types for `create_property_blob`, so each supported table length has its own arm. The
 /// kernel needs the blob to match `GAMMA_LUT_SIZE` exactly, so other lengths return `None`.
-#[cfg_attr(not(test), allow(dead_code))] // stage 2: reached only through gamma_commit
+#[allow(dead_code)] // stage 2: reached only through gamma_commit
 fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
     fn blob<const N: usize>(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
         let fixed: &[ColorLut; N] = entries.try_into().ok()?;
@@ -214,7 +214,7 @@ fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
 /// with no `ALLOW_MODESET`. The blob is destroyed after either commit: the kernel keeps its own
 /// reference once the state is checked, and a failure never leaves a blob behind. Returns the
 /// failing step as a reason string.
-#[cfg_attr(not(test), allow(dead_code))] // stage 2: stage 3 is the first caller
+#[allow(dead_code)] // stage 2: stage 3 is the first caller
 pub(super) fn gamma_commit(
     device: &DrmDevice,
     crtc: crtc::Handle,
@@ -1026,6 +1026,7 @@ pub(super) fn build_output(
         flip_epoch: None,
         realtime_offset_ns: None,
         failed_scanout: Default::default(),
+        #[cfg(feature = "multi-gpu")]
         offload_copy_logged: false,
         cursor_snapshot: None,
         cursor_verdict,

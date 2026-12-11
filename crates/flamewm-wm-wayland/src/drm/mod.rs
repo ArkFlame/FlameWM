@@ -1505,6 +1505,7 @@ struct OutputSurface {
     /// Direct-scanout candidates the kernel refused; cleared on modeset and hotplug.
     failed_scanout: failed_scanout::FailedScanoutCache,
     /// Set once the first painted multi-GPU offload frame has logged its copy route.
+    #[cfg(feature = "multi-gpu")]
     offload_copy_logged: bool,
     /// The pointer as this output last showed it; `cursor_plane::plan_update` diffs against it.
     cursor_snapshot: Option<cursor_plane::CursorSnapshot>,

@@ -5,7 +5,7 @@
 //! `struct drm_color_lut { __u16 red, green, blue, reserved; }`, eight bytes per entry, one
 //! entry per `GAMMA_LUT_SIZE`. The commit side lives in `outputs.rs` next to the power writes.
 
-#![cfg_attr(not(test), allow(dead_code))] // stage 2: the writer that calls these is stage 3
+#![allow(dead_code)] // stage 2: the writer that calls these is stage 3
 
 /// Environment switch for the hardware GAMMA_LUT path. Unset or any value but `1` means off.
 pub(super) const GAMMA_LUT_ENV: &str = "FLAMEWM_GAMMA_LUT";
