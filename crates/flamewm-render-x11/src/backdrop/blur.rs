@@ -40,6 +40,29 @@ pub fn blurred_argb_words(
     opaque_argb_words(&rgba)
 }
 
+/// [`blurred_argb_words`] for a snapshot the caller keeps. Output is identical to the owned form.
+/// The large-radius path only reads the input (the downscale borrows it), so it copies nothing.
+/// The small-radius path blurs in place and therefore takes one private copy of the input.
+#[must_use]
+pub(crate) fn blurred_argb_words_borrowed(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    opacity_percent: u8,
+    blur_percent: u8,
+) -> Vec<u32> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let radius = blur_radius_px(opacity_percent, blur_percent);
+    if radius >= 2.0 * BLUR_DOWNSCALE as f32 {
+        let (mut small, small_w, small_h) = box_downscale(rgba, width, height, BLUR_DOWNSCALE);
+        blur_in_place_slice(&mut small, small_w, small_h, radius / BLUR_DOWNSCALE as f32);
+        return bilinear_argb_words(&small, small_w, small_h, width, height);
+    }
+    blurred_argb_words(width, height, rgba.to_vec(), opacity_percent, blur_percent)
+}
+
 pub(super) fn opaque_argb_words(rgba: &[u8]) -> Vec<u32> {
     // Pre-sized: this runs once per blurred backdrop per frame over a whole window-sized image.
     let mut words = Vec::with_capacity(rgba.len() / 4);

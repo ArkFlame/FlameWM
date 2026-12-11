@@ -556,7 +556,7 @@ fn node_mask(key: MaskKey) -> Vec<bool> {
 /// node's rounded rect. The opaque input is premultiplied by `opacity` inside the shape;
 /// both alpha and RGB are zero outside it. `None` for blur 0 or zero opacity.
 pub(crate) fn node_backdrop_words(
-    rgba: Vec<u8>,
+    rgba: &[u8],
     clip: (i32, i32, u32, u32),
     node: (i32, i32, u32, u32),
     radius: u32,
@@ -567,7 +567,8 @@ pub(crate) fn node_backdrop_words(
         return None;
     }
     let (cx, cy, width, height) = clip;
-    let mut words = crate::backdrop::blurred_argb_words(width, height, rgba, 0, blur_percent);
+    let mut words =
+        crate::backdrop::blurred_argb_words_borrowed(width, height, rgba, 0, blur_percent);
     let key: MaskKey = (
         width,
         height,
@@ -634,14 +635,9 @@ impl X11App {
         let pixmap = match self.node_backdrops.hit(node, key, &capture.pixels) {
             Some(pixmap) => pixmap,
             None => {
-                let Some(words) = node_backdrop_words(
-                    capture.pixels.clone(),
-                    clip,
-                    rect,
-                    radius,
-                    blur_percent,
-                    opacity,
-                ) else {
+                let Some(words) =
+                    node_backdrop_words(&capture.pixels, clip, rect, radius, blur_percent, opacity)
+                else {
                     return Ok(());
                 };
                 let pixmap = unsafe { self.upload_argb_pixmap(&words, clip.2, clip.3)? };
@@ -745,7 +741,7 @@ mod tests {
     #[test]
     fn blur_zero_is_no_backdrop() {
         let rgba = [0x40, 0x80, 0xc0, 255].repeat(16 * 16);
-        assert!(node_backdrop_words(rgba, (0, 0, 16, 16), (0, 0, 16, 16), 0, 0, 255).is_none());
+        assert!(node_backdrop_words(&rgba, (0, 0, 16, 16), (0, 0, 16, 16), 0, 0, 255).is_none());
     }
 
     #[test]
@@ -797,19 +793,19 @@ mod tests {
     #[test]
     fn cached_mask_gives_the_same_words_as_a_fresh_build() {
         let rgba = [0x40, 0x80, 0xc0, 255].repeat(12 * 12);
-        let first = node_backdrop_words(rgba.clone(), (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
+        let first = node_backdrop_words(&rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
         // Same key: served from the cache. A different key in between must rebuild, not reuse.
-        let other = node_backdrop_words(rgba.clone(), (0, 0, 12, 12), (2, 2, 8, 8), 3, 50, 255);
+        let other = node_backdrop_words(&rgba, (0, 0, 12, 12), (2, 2, 8, 8), 3, 50, 255);
         assert_ne!(first, other);
-        let again = node_backdrop_words(rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
+        let again = node_backdrop_words(&rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255);
         assert_eq!(first, again);
     }
 
     #[test]
     fn rounded_corners_stay_transparent_and_interior_opaque() {
         let rgba = [0x40, 0x80, 0xc0, 255].repeat(12 * 12);
-        let words =
-            node_backdrop_words(rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255).expect("blur on");
+        let words = node_backdrop_words(&rgba, (0, 0, 12, 12), (0, 0, 12, 12), 6, 50, 255)
+            .expect("blur on");
         // Premultiplied ARGB: a masked corner must be zero in every channel, not only alpha.
         for corner in [0, 11, 11 * 12, 11 * 12 + 11] {
             assert_eq!(
@@ -828,7 +824,7 @@ mod tests {
             }
         }
         let square = [0x40, 0x80, 0xc0, 255].repeat(12 * 12);
-        let words = node_backdrop_words(square, (0, 0, 12, 12), (0, 0, 12, 12), 0, 50, 255)
+        let words = node_backdrop_words(&square, (0, 0, 12, 12), (0, 0, 12, 12), 0, 50, 255)
             .expect("blur on");
         assert!(
             words.iter().all(|word| word >> 24 == 0xff),
@@ -842,9 +838,9 @@ mod tests {
         // inside the shape at any node opacity. Scaling it here weights the blur by alpha squared.
         let rgba = [0x40, 0x80, 0xc0, 255].repeat(12 * 12);
         let rect = (0, 0, 12, 12);
-        assert!(node_backdrop_words(rgba.clone(), rect, rect, 0, 50, 0).is_none());
+        assert!(node_backdrop_words(&rgba, rect, rect, 0, 50, 0).is_none());
         for opacity in [13, 41, 255] {
-            let words = node_backdrop_words(rgba.clone(), rect, rect, 0, 50, opacity).unwrap();
+            let words = node_backdrop_words(&rgba, rect, rect, 0, 50, opacity).unwrap();
             assert!(
                 words.iter().all(|word| word >> 24 == 255),
                 "opacity {opacity}"
