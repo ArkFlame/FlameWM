@@ -397,15 +397,17 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
     }
 }
 
-/// Ends the pointer capture when the seat pauses. Clears the captured window and the hidden-cursor
-/// owner, drops a queued lock hint and capture re-sync, and restores the desktop cursor image.
+/// Ends the pointer capture when the seat pauses. Releases the lock or confine, drops a queued lock
+/// hint and capture re-sync, and restores the desktop cursor image. The hidden-cursor owner and its
+/// released-owner record are kept, so resume re-captures the same window without a new cursor request.
+/// The cached capture rect is not cleared here: `capture_rect_cached` rebuilds it once the constraint
+/// it depends on is gone, and keeps it for a hidden owner, which holds no constraint.
 /// Deliberately not `capture_owner_transition`: that re-captures and re-targets the pointer, which
 /// would send client pointer events on a seat we no longer own. Runs from the logind handler, never
 /// inside smithay pointer dispatch.
 fn drop_capture_for_pause(state: &mut State) {
-    // The pointer's lock or confine ends with the seat: release it, then forget the capture state.
+    // The pointer's lock or confine ends with the seat: release it; the hidden owner stays recorded.
     state.release_pointer_constraint_for_pause();
-    state.clear_pointer_capture();
     state.capture_resync_pending = None;
     state.lock_hint = None;
     state.client_cursor_status = smithay::input::pointer::CursorImageStatus::default_named();

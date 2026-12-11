@@ -2028,10 +2028,12 @@ impl State {
             }
             self.clear_keyboard_grab_for(id);
             if self.focused == Some(id) {
+                // Capture the window that lost focus so its constraint is released with its real surface.
+                let prev = self.focused;
                 self.focused = None;
                 self.refocus();
                 // set_focus(None) saw no change, so it did not release the hidden-cursor owner.
-                self.release_unfocused_capture_owner();
+                self.on_keyboard_focus_changed(prev);
                 self.capture_owner_transition();
             }
         }

@@ -1096,12 +1096,17 @@ impl XdgShellHandler for State {
                 grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
                 return;
             }
+            // The keyboard leaves the focused window here: run the same release path as every other
+            // focus move (lock or confine release, pointer re-sync, hidden-cursor owner transition).
+            let prev = self.focused;
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(
                 self,
                 smithay::desktop::PopupKeyboardGrab::new(&grab),
                 serial,
             );
+            self.on_keyboard_focus_changed(prev);
+            self.capture_owner_transition();
         }
         self.popup_grab = Some(crate::popup_grab::PopupGrabState { grab, root });
     }
@@ -1192,10 +1197,12 @@ impl XdgShellHandler for State {
         }
         self.clear_keyboard_grab_for(id);
         if self.focused == Some(id) {
+            // Capture the window that lost focus so its constraint is released with its real surface.
+            let prev = self.focused;
             self.focused = None;
             self.refocus();
             // set_focus(None) saw no change, so it did not release the hidden-cursor owner.
-            self.release_unfocused_capture_owner();
+            self.on_keyboard_focus_changed(prev);
             self.capture_owner_transition();
         }
     }
@@ -1290,6 +1297,8 @@ impl State {
         self.apply_geometry(id);
         // Temporary-mode lease (G19): the DRM dispatch decides; default keeps the desktop mode.
         if on {
+            // Entering fullscreen moves the window: re-sync the capture to its new rect at once.
+            self.apply_pointer_capture();
             self.request_mode_lease(id, &owner);
         } else {
             self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Unfullscreen);
@@ -1539,6 +1548,10 @@ impl State {
     /// `apply_pointer_capture` keeps the focus-owned capture rules: it captures only a
     /// keyboard-owned window and never revives a released owner.
     fn recheck_constraint_region(&mut self, surface: &WlSurface) {
+        // A region change on a surface without keyboard focus must not reset the pointer.
+        if !self.constraint_focus_allowed(surface) {
+            return;
+        }
         let tracked = CONSTRAINT_REGIONS
             .with(|regions| regions.borrow().iter().any(|(seen, _)| seen == surface));
         if !tracked {
