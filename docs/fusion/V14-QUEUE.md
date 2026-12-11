@@ -141,3 +141,6 @@ wm-x11 switcher_thumb_x11.rs capture_redirected_scaled (RENDER composite into th
 ## Shell/desktop review fixes (a010d5adb5ccc9b20) UNBUILT
 render-x11 event_loop.rs: drag path mark_input_repaint restored when fired (coverage unproven); wm-x11 switcher.rs: fullscreen grab clients stacked BELOW via frame with sibling(target frame) (matches stack_layer.rs:113); shell dock.rs dock_idle: catalog read last in && chain. Cross-review (abb693c1455aa16ff) found no compile error; shared ControlClient safe (serial match).
 ## wm-wayland review (a175ec1e2280effef): findings dispatched to a62c44b088d059846: Hung readiness must map to Repaint (arm_hung_fence_guard queued with unsignaled fence), set_focus/pin_focus_to_lock capture_owner_transition reentrancy trace, cursor log dedupe on (output,reason), stale inhibit comment.
+
+## wm-wayland review fixes (a62c44b088d059846) UNBUILT
+sync.rs held_frame_action: Hung -> Repaint (+test); mod.rs header/eprintln updated; cursor_plane.rs LOGGED_REASONS keyed (output,reason) (+test); keyboard.rs shortcuts_inhibited field is live (doc fixed); focus.rs: TRACED, no set_focus/pin_focus_to_lock caller reachable inside PointerHandle dispatch, no deferral needed.
