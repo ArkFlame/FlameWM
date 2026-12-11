@@ -347,6 +347,9 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     // The atomic interface was rejected on every rung. A device reset does not change
                     // that, so the signal goes up unchanged and `init` decides on the legacy retry.
                     if error.downcast_ref::<LegacyRetryRequired>().is_some() {
+                        let live_names: Vec<String> =
+                            d.surfaces.iter().map(|out| out.output.name()).collect();
+                        reset_fullscreen_on_gone_outputs(state, &live_names);
                         return Err(error);
                     }
                     if attempt > 0 {

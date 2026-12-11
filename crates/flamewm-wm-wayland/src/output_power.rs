@@ -901,6 +901,21 @@ mod tests {
     }
 
     #[test]
+    fn hardware_reset_catch_up_preserves_target_on_failure_and_clears_on_success() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::Off, true), Ok(None));
+        assert_eq!(reg.hardware_reset("DP-1").unwrap().mode, PowerMode::Off);
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::Off, false), Ok(None));
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+
+        assert_eq!(reg.hardware_reset("DP-1").unwrap().mode, PowerMode::Off);
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::Off, true), Ok(None));
+        assert!(!reg.outputs["DP-1"].catch_up);
+    }
+
+    #[test]
     fn hardware_reset_with_matching_target_issues_nothing() {
         let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
         assert_eq!(reg.hardware_reset("DP-1"), None);

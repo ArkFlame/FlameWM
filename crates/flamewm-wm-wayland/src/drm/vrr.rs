@@ -13,7 +13,6 @@
 //! * All values are millihertz, the unit `frame_clock` uses (59.94 Hz = 59_940).
 //!
 //! Registered in `drm/mod.rs` and used by `sync_frame_clock` (see `docs/fusion/hunks/vrr-hooks.md`).
-//! The EDID monitor range is not parsed yet, so the range is always the fallback one.
 
 use super::frame_clock::Mode;
 
