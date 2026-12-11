@@ -1,4 +1,4 @@
-//! Text selections outlive their client, as in KWin/Klipper and the smithay anvil example.
+//! Text selections outlive their client, as in `KWin`/`Klipper` and the smithay anvil example.
 //!
 //! When a client offers a text selection, the compositor reads the text once and re-publishes it as a
 //! compositor-owned selection. The owner can then exit and paste still works. Smithay clears a dead

@@ -61,9 +61,74 @@ pub enum LayoutReply {
     Failed,
 }
 
+/// Which `ItemProps` a `GetAll` reply may update. A `New*` signal names the one property family
+/// that changed; the reply is still a full `GetAll`, but only the covered props are decoded and
+/// only those fields of the cached snapshot are replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refresh(u8);
+
+impl Refresh {
+    const ICON: Self = Self(1);
+    const TOOLTIP: Self = Self(2);
+    const TITLE: Self = Self(4);
+    /// Every projected property: the conservative answer for signals not listed below.
+    const EVERYTHING: Self = Self(8);
+
+    /// Maps a `StatusNotifierItem` signal member to the props it can change.
+    fn for_member(member: &str) -> Self {
+        match member {
+            "NewIcon" | "NewAttentionIcon" | "NewOverlayIcon" => Self::ICON,
+            "NewToolTip" => Self::TOOLTIP,
+            "NewTitle" => Self::TITLE,
+            _ => Self::EVERYTHING,
+        }
+    }
+
+    #[must_use]
+    fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn is_everything(self) -> bool {
+        self.0 & Self::EVERYTHING.0 != 0
+    }
+
+    /// True when a reply entry with this property name should be decoded for this refresh.
+    fn covers(self, name: &str) -> bool {
+        if self.is_everything() {
+            return projected(name);
+        }
+        match name {
+            "IconName" | "IconPixmap" => self.0 & Self::ICON.0 != 0,
+            "ToolTip" => self.0 & Self::TOOLTIP.0 != 0,
+            "Title" => self.0 & Self::TITLE.0 != 0,
+            _ => false,
+        }
+    }
+
+    /// Replaces only the fields this refresh covers, keeping every other field of `cached`.
+    fn merge(self, cached: &ItemProps, fresh: ItemProps) -> ItemProps {
+        if self.is_everything() {
+            return fresh;
+        }
+        let mut merged = cached.clone();
+        if self.0 & Self::ICON.0 != 0 {
+            merged.icon_name = fresh.icon_name;
+            merged.icon_pixmaps = fresh.icon_pixmaps;
+        }
+        if self.0 & Self::TOOLTIP.0 != 0 {
+            merged.tooltip_title = fresh.tooltip_title;
+        }
+        if self.0 & Self::TITLE.0 != 0 {
+            merged.title = fresh.title;
+        }
+        merged
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
-    Props(ItemKey),
+    Props(ItemKey, Refresh),
     Owner(ItemKey),
     Layout(ItemKey),
 }
@@ -96,7 +161,7 @@ impl TrayWatcher {
         let _ = state.registry.add_host(&host);
         add_match(
             &pump,
-            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
         )?;
         add_match(
             &pump,
@@ -271,7 +336,7 @@ impl WatcherState {
                         key.service(),
                     );
                 }
-                self.request_props(pump, &key);
+                self.request_props(pump, &key, Refresh::EVERYTHING);
             }
             Ok(Registration::Known) => {}
             Err(_) => {
@@ -309,9 +374,9 @@ impl WatcherState {
         };
         let items = message.get_items();
         match self.pending.remove(&serial) {
-            Some(Pending::Props(key)) => {
+            Some(Pending::Props(key, refresh)) => {
                 if let [MessageItem::Dict(dict)] = items.as_slice() {
-                    let mut props = props_from_entries(dict);
+                    let props = props_from_entries(dict, refresh);
                     // Feed decoded ARGB into the one bounded cache before the snapshot
                     // reduces it to keys, so item clones cannot grow icon RAM.
                     if let Some(PropValue::Pixmaps(pixmaps)) = props.get("IconPixmap") {
@@ -320,7 +385,12 @@ impl WatcherState {
                             let _ = self.icons.admit(pixmap);
                         }
                     }
-                    let item = crate::item::ItemProps::from_owned_props(props);
+                    let fresh = crate::item::ItemProps::from_owned_props(props);
+                    // Non-icon refreshes never decode IconPixmap, so the cached keys survive.
+                    let item = match self.registry.get(&key) {
+                        Some(state) => refresh.merge(&state.props, fresh),
+                        None => fresh,
+                    };
                     if item.icon_name.is_empty()
                         && item.icon_pixmaps.is_empty()
                         && self.iconless_reported.insert(key.clone())
@@ -369,13 +439,14 @@ impl WatcherState {
                 .as_deref()
                 .is_some_and(|member| member.starts_with("New"))
         {
+            let refresh = Refresh::for_member(member.as_deref().unwrap_or_default());
             let sender = message.sender();
             let path = message.path();
             for key in self.registry.keys_for_sender(
                 sender.as_deref().unwrap_or_default(),
                 path.as_deref().unwrap_or_default(),
             ) {
-                self.request_props(pump, &key);
+                self.request_props(pump, &key, refresh);
             }
             return MessageDisposition::Handled;
         }
@@ -408,10 +479,19 @@ impl WatcherState {
             .retain(|key| registry.get(key).is_some());
     }
 
-    fn request_props(&mut self, pump: &BusPump, key: &ItemKey) {
+    fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) {
+        // The outstanding request for this item is superseded below, so its refresh folds into
+        // the new one: a title change must not be lost behind a icon change.
+        let refresh = self
+            .pending
+            .values()
+            .fold(refresh, |acc, pending| match pending {
+                Pending::Props(existing, held) if existing == key => acc.union(*held),
+                _ => acc,
+            });
         self.request(
             pump,
-            Pending::Props(key.clone()),
+            Pending::Props(key.clone(), refresh),
             |service| {
                 Message::new_method_call(service, key.path(), PROPERTIES_INTERFACE, "GetAll")
                     .map(|call| call.append1(ITEM_INTERFACE.to_owned()))
@@ -436,7 +516,7 @@ impl WatcherState {
         if let Ok(serial) = pump.send(call) {
             // One outstanding request per (kind, item): a chatty item that re-announces itself or
             // never answers must not consume the shared pending budget and starve other items.
-            self.pending.retain(|_, existing| existing != &pending);
+            self.pending.retain(|_, existing| !existing.same_slot(&pending));
             self.pending.insert(serial, pending);
         }
     }
@@ -462,7 +542,17 @@ impl WatcherState {
 impl Pending {
     fn key(&self) -> &ItemKey {
         match self {
-            Self::Props(key) | Self::Owner(key) | Self::Layout(key) => key,
+            Self::Props(key, _) | Self::Owner(key) | Self::Layout(key) => key,
+        }
+    }
+
+    /// Same request kind for the same item: a new one replaces the outstanding one.
+    fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Props(a, _), Self::Props(b, _))
+            | (Self::Owner(a), Self::Owner(b))
+            | (Self::Layout(a), Self::Layout(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -535,11 +625,15 @@ fn single_string(message: &Message) -> Option<String> {
     }
 }
 
-fn props_from_entries(entries: &[(MessageItem, MessageItem)]) -> BTreeMap<String, PropValue> {
+/// Decodes only the entries `refresh` covers, so a title-only refresh never decodes `IconPixmap`.
+fn props_from_entries(
+    entries: &[(MessageItem, MessageItem)],
+    refresh: Refresh,
+) -> BTreeMap<String, PropValue> {
     entries
         .iter()
         .filter_map(|(key, value)| match key {
-            MessageItem::Str(name) if projected(name) => {
+            MessageItem::Str(name) if refresh.covers(name) => {
                 Some((name.clone(), prop_value(name, value)))
             }
             _ => None,
@@ -711,6 +805,85 @@ fn add_match(pump: &BusPump, rule: &str) -> FlameResult<()> {
 }
 
 #[cfg(test)]
+mod prop_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn each_signal_member_maps_to_its_minimal_prop_set() {
+        for member in ["NewIcon", "NewAttentionIcon", "NewOverlayIcon"] {
+            let icon = Refresh::for_member(member);
+            assert!(icon.covers("IconPixmap") && icon.covers("IconName"), "{member}");
+            assert!(!icon.covers("ToolTip") && !icon.covers("Title"), "{member}");
+            assert!(!icon.covers("Status") && !icon.is_everything(), "{member}");
+        }
+        let tooltip = Refresh::for_member("NewToolTip");
+        assert!(tooltip.covers("ToolTip"));
+        assert!(!tooltip.covers("IconPixmap") && !tooltip.covers("Title"));
+        let title = Refresh::for_member("NewTitle");
+        assert!(title.covers("Title"));
+        assert!(!title.covers("ToolTip") && !title.covers("IconPixmap"));
+        for member in ["NewStatus", "NewMenu", "NewIconThemePath", "Unknown"] {
+            let every = Refresh::for_member(member);
+            assert!(every.is_everything(), "{member}");
+            assert!(every.covers("Status") && every.covers("IconPixmap"), "{member}");
+        }
+    }
+
+    #[test]
+    fn combined_refreshes_union_and_everything_absorbs() {
+        let mixed = Refresh::for_member("NewTitle").union(Refresh::for_member("NewIcon"));
+        assert!(mixed.covers("Title") && mixed.covers("IconPixmap"));
+        assert!(!mixed.covers("ToolTip") && !mixed.is_everything());
+        assert!(mixed.union(Refresh::EVERYTHING).covers("Status"));
+    }
+
+    #[test]
+    fn title_refresh_never_decodes_icon_pixmap() {
+        let props = props_from_entries(
+            &[
+                (
+                    MessageItem::Str("Title".into()),
+                    MessageItem::Variant(Box::new(MessageItem::Str("New".into()))),
+                ),
+                (
+                    MessageItem::Str("IconPixmap".into()),
+                    MessageItem::Variant(Box::new(MessageItem::Str("unused".into()))),
+                ),
+            ],
+            Refresh::TITLE,
+        );
+        assert!(props.contains_key("Title"));
+        assert!(!props.contains_key("IconPixmap"));
+    }
+
+    #[test]
+    fn subset_merge_keeps_unrelated_cached_fields() {
+        let cached = ItemProps {
+            id: "app".into(),
+            title: "Old title".into(),
+            tooltip_title: "Old tip".into(),
+            icon_name: "old-icon".into(),
+            icon_pixmaps: vec![IconCacheKey {
+                width: 1,
+                height: 1,
+                fingerprint: 7,
+            }],
+            ..ItemProps::default()
+        };
+        let fresh = ItemProps {
+            title: "New title".into(),
+            ..ItemProps::default()
+        };
+        let merged = Refresh::TITLE.merge(&cached, fresh);
+        assert_eq!(merged.title, "New title");
+        assert_eq!(merged.id, "app");
+        assert_eq!(merged.tooltip_title, "Old tip");
+        assert_eq!(merged.icon_name, "old-icon");
+        assert_eq!(merged.icon_pixmaps, cached.icon_pixmaps);
+    }
+}
+
+#[cfg(test)]
 mod layout_slot_tests {
     use super::*;
 
@@ -803,14 +976,17 @@ mod tests {
             "a(iiay)",
             vec![pixmap_item(1, 1, vec![9, 9, 9, 9])],
         )));
-        let props = props_from_entries(&[
-            (MessageItem::Str("ToolTip".into()), tooltip),
-            (MessageItem::Str("IconPixmap".into()), pixmaps_value),
-            (
-                MessageItem::Str("IconName".into()),
-                MessageItem::Variant(Box::new(MessageItem::Str("network-wired".into()))),
-            ),
-        ]);
+        let props = props_from_entries(
+            &[
+                (MessageItem::Str("ToolTip".into()), tooltip),
+                (MessageItem::Str("IconPixmap".into()), pixmaps_value),
+                (
+                    MessageItem::Str("IconName".into()),
+                    MessageItem::Variant(Box::new(MessageItem::Str("network-wired".into()))),
+                ),
+            ],
+            Refresh::EVERYTHING,
+        );
         let item = ItemProps::from_props(&props);
         assert_eq!(item.tooltip_title, "Network connected");
         assert_eq!(item.icon_pixmaps.len(), 1);
@@ -819,13 +995,16 @@ mod tests {
 
     #[test]
     fn item_snapshot_key_resolves_through_the_bounded_icon_cache() {
-        let props = props_from_entries(&[(
-            MessageItem::Str("IconPixmap".into()),
-            MessageItem::Variant(Box::new(array(
-                "a(iiay)",
-                vec![pixmap_item(1, 1, vec![9, 9, 9, 9])],
-            ))),
-        )]);
+        let props = props_from_entries(
+            &[(
+                MessageItem::Str("IconPixmap".into()),
+                MessageItem::Variant(Box::new(array(
+                    "a(iiay)",
+                    vec![pixmap_item(1, 1, vec![9, 9, 9, 9])],
+                ))),
+            )],
+            Refresh::EVERYTHING,
+        );
         let item = ItemProps::from_owned_props(props);
         let key = item.icon_pixmaps[0];
         let mut cache = IconCache::new();
