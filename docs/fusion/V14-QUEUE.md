@@ -206,3 +206,6 @@ explorer main.rs: `_ => false` (E0004). switcher_thumb_provider.rs: capture_fits
 
 ## Wayland review fixes (a904b61e0ff0edc95) UNBUILT
 Deleted dead serve_screencopy; drm/mod.rs:399 is_none_or; redraw.rs scene arm via pure scene_paint_plan: any refreshes_mirror -> FullRedraw (Decoration loses scoped paint when FLAMEWM_SCOPED_PIXEL_PAINT=1; perf cost, not correctness) + tests. redraw.rs:853,:1072 still map_or(true (pre-existing? clippy may flag; fix next round).
+
+## Multi-GPU scout 2 (a337ff40246ec3784) read-only
+plan_render gpu_select.rs:319-364; pick_primary 408-438 (override > game-output card > min_by_key(Reverse(scanout_outputs), integrated, dev_id)); copy_path 483-531; gpu_facts device.rs:271-290 assumes dmabuf=GLES; integrated=internal_panel proxy device.rs:283; DmaBufCopy failure dead_code gpu_select.rs:288. Units: GS-1 real iGPU bit (sysfs boot_vga/PCI class) device.rs [needs-build to run]; GS-2 per-card modifier probe [needs build]; GS-3 wire DmaBufCopy recover (site unlocated); GS-4 PlanReason iGPU-render-avoidance + tests gpu_select.rs [static]; GS-5 bytes/frame log_once per route [static]; GS-6 doc fix. 4K CpuUpload = 33,177,600 B/frame.
