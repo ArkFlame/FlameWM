@@ -1002,8 +1002,22 @@ impl NotificationHost {
             self.game_deferred = true;
             return Ok(());
         }
+        // Publish the toast deadline on every path below, including when a step fails: an
+        // error from `expire`, `show` or projection must not leave an expiry the reactor cannot
+        // see. A past deadline left by a failed `expire` is consumed by the next tick, which
+        // removes each expired entry before its fallible send, so every wake makes progress.
+        let result = self.tick_toasts(runtime, wake);
+        self.publish_toast_deadline(wake);
+        result
+    }
+
+    fn tick_toasts(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        wake: Option<&flamewm_reactor::WakeDeadline>,
+    ) -> Result<(), String> {
         // `expire` only removes entries past their own deadline, so skipping it until the
-        // earliest deadline is due is behavior-preserving; the deadline is still published.
+        // earliest deadline is due is behavior-preserving.
         let now = std::time::Instant::now();
         if self.provider.next_deadline().is_some_and(|at| at <= now) {
             self.provider.expire(now).map_err(|error| error.message)?;
@@ -1018,7 +1032,6 @@ impl NotificationHost {
         if !self.active_dirty {
             // History-only changes (dismiss, mute, DND, clear) still reproject the centre.
             self.refresh_center(runtime, None)?;
-            self.publish_toast_deadline(wake);
             return Ok(());
         }
         self.active_dirty = false;
@@ -1026,7 +1039,6 @@ impl NotificationHost {
         self.refresh_center(runtime, Some(&active))?;
         let next = active.into_iter().last();
         if self.visible == next {
-            self.publish_toast_deadline(wake);
             return Ok(());
         }
         self.visible.clone_from(&next);
@@ -1077,7 +1089,6 @@ impl NotificationHost {
                 .hide(self.surface)
                 .map_err(|error| format!("hide notification: {error:?}"))?;
         }
-        self.publish_toast_deadline(wake);
         Ok(())
     }
 
