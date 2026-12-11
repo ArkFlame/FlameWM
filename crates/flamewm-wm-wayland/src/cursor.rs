@@ -100,6 +100,29 @@ pub fn choose_cursor_path(
     }
 }
 
+/// Opt-in (`FLAMEWM_PREFER_HW_CURSOR=1|true|on|yes`). Default off, so the path is unchanged.
+/// Not wired yet: the caller is `drm/outputs.rs` (`decide_path`), which is not owned by this change.
+#[allow(dead_code)]
+pub const PREFER_HW_CURSOR_ENV: &str = "FLAMEWM_PREFER_HW_CURSOR";
+
+/// Parses [`PREFER_HW_CURSOR_ENV`]. Anything other than an affirmative word keeps the default.
+#[allow(dead_code)]
+pub fn prefer_hw_cursor_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Opt-in decision: treat a probe refusal as hardware when the cursor plane exists but cannot take the
+/// image (`no-argb8888`, `no-cursor-size`). `Kind::Cursor` elements are still composed into the primary
+/// plane by the DRM compositor when they do not fit, so this only changes where a fitting image lands.
+/// `no-cursor-plane` (no plane at all) and every other reason stay software.
+#[allow(dead_code)]
+pub fn prefer_hw_override(enabled: bool, probe_reason: &str) -> bool {
+    enabled && matches!(probe_reason, "no-argb8888" | "no-cursor-size")
+}
+
 impl CursorPath {
     /// The name the startup log and the profiler print.
     pub fn label(self) -> &'static str {
@@ -539,6 +562,31 @@ mod tests {
             choose_cursor_path(Some("hardware"), false),
             (CursorPath::Hardware, "env-override-no-cursor-plane")
         );
+    }
+
+    #[test]
+    fn prefer_hw_cursor_is_opt_in_only() {
+        assert!(!prefer_hw_cursor_enabled(None));
+        assert!(!prefer_hw_cursor_enabled(Some("")));
+        assert!(!prefer_hw_cursor_enabled(Some("0")));
+        assert!(!prefer_hw_cursor_enabled(Some("maybe")));
+        assert!(prefer_hw_cursor_enabled(Some(" 1 ")));
+        assert!(prefer_hw_cursor_enabled(Some("TRUE")));
+        assert!(prefer_hw_cursor_enabled(Some("on")));
+        assert!(prefer_hw_cursor_enabled(Some("yes")));
+    }
+
+    #[test]
+    fn prefer_hw_override_never_claims_a_missing_plane() {
+        // Disabled: every refusal stays software, exactly as before.
+        assert!(!prefer_hw_override(false, "no-argb8888"));
+        assert!(!prefer_hw_override(false, "no-cursor-size"));
+        // Enabled: only the format and size refusals flip to hardware.
+        assert!(prefer_hw_override(true, "no-argb8888"));
+        assert!(prefer_hw_override(true, "no-cursor-size"));
+        assert!(!prefer_hw_override(true, "no-cursor-plane"));
+        assert!(!prefer_hw_override(true, "env-override"));
+        assert!(!prefer_hw_override(true, "cursor-plane"));
     }
 
     #[test]

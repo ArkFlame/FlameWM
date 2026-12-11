@@ -603,6 +603,54 @@ fn vrr_decision(support: Option<VrrSupport>, eligible: bool) -> bool {
 /// debounced: any ineligibility leaves direct scanout on the same frame.
 pub(super) const SCANOUT_ENTER_FRAMES: u32 = 8;
 
+/// Environment override for the re-entry debounce. Unset, empty or unparsable keeps the default.
+pub(super) const SCANOUT_ENTER_FRAMES_ENV: &str = "FLAMEWM_SCANOUT_ENTER_FRAMES";
+
+/// Parses the re-entry debounce. Unset or non-numeric values give [`SCANOUT_ENTER_FRAMES`]; numeric
+/// values are clamped into `1..=16` so a typo can neither disable the debounce nor freeze the fast path.
+pub(super) fn parse_scanout_enter_frames(value: Option<&str>) -> u32 {
+    match value.and_then(|raw| raw.trim().parse::<i128>().ok()) {
+        Some(frames) => frames.clamp(1, 16) as u32,
+        None => SCANOUT_ENTER_FRAMES,
+    }
+}
+
+/// The effective re-entry debounce, read from [`SCANOUT_ENTER_FRAMES_ENV`] once per process.
+pub(super) fn scanout_enter_frames() -> u32 {
+    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        parse_scanout_enter_frames(std::env::var(SCANOUT_ENTER_FRAMES_ENV).ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+mod scanout_enter_frames_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_garbage_keeps_the_default() {
+        assert_eq!(parse_scanout_enter_frames(None), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("")), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("fast")), 8);
+        assert_eq!(parse_scanout_enter_frames(Some("2.5")), 8);
+    }
+
+    #[test]
+    fn valid_values_are_used_with_whitespace_trimmed() {
+        assert_eq!(parse_scanout_enter_frames(Some("2")), 2);
+        assert_eq!(parse_scanout_enter_frames(Some(" 16 ")), 16);
+        assert_eq!(parse_scanout_enter_frames(Some("1")), 1);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        assert_eq!(parse_scanout_enter_frames(Some("0")), 1);
+        assert_eq!(parse_scanout_enter_frames(Some("-5")), 1);
+        assert_eq!(parse_scanout_enter_frames(Some("17")), 16);
+        assert_eq!(parse_scanout_enter_frames(Some("99999999999999999999")), 16);
+    }
+}
+
 /// Any ineligibility composites on this frame: overlay, lock, capture, colour/zoom, transform or
 /// output change. Only re-entry is debounced by [`SCANOUT_ENTER_FRAMES`]. Pure: `now` is accepted
 /// so the call site stays stable. Smithay still composites whenever the element list is not a single
@@ -629,7 +677,7 @@ impl ScanoutHysteresis {
             return true;
         }
         self.eligible_frames += 1;
-        if self.eligible_frames >= SCANOUT_ENTER_FRAMES {
+        if self.eligible_frames >= scanout_enter_frames() {
             self.held = true;
             self.eligible_frames = 0;
         }

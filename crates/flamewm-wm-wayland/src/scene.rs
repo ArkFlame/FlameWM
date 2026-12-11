@@ -489,11 +489,20 @@ pub(crate) fn fullscreen_top_on<'a>(
         walk_front_to_back_on(state, output, |item| emit(item).then_some(()));
     })?;
     let window = state.model.get(id)?;
-    // Only a requested fullscreen is a scanout candidate. A borderless (implied-cover) placement keeps
-    // the fullscreen layout but is never handed to direct scanout.
-    (window.mode == Mode::Fullscreen
-        && window.fullscreen_intent == crate::model::FullscreenIntent::Requested)
-        .then_some(FullscreenTop {
+    // Default: only a requested fullscreen is a scanout candidate. A borderless (implied-cover)
+    // placement is admitted only behind FLAMEWM_SCANOUT_BORDERLESS_COVER, when its rect equals the
+    // output and no move/resize grab is active. The decision lives in scanout_overlay_veto.
+    let output_rect = state.output_rect_on(&output.name());
+    crate::scanout_overlay_veto::scanout_candidate(
+        crate::scanout_overlay_veto::borderless_cover_opt_in(),
+        window.mode,
+        window.fullscreen_intent,
+        window.rect,
+        output_rect,
+        occluded,
+        state.grab.is_some(),
+    )
+    .then_some(FullscreenTop {
         id,
         window,
         occluded,

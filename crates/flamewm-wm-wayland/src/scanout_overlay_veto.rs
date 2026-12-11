@@ -4,6 +4,103 @@
 //! frame to composition. KWin's equivalent is `Effect::blocksDirectScanout` (plugins/blur) checked in
 //! scene/workspacescene.cpp, which vetoes scanout for any effect that paints over the window.
 
+use std::sync::OnceLock;
+
+use crate::model::{FullscreenIntent, Mode, Rect};
+
+/// Opt-in gate for admitting a borderless cover as a scanout candidate. Default OFF.
+/// Set `FLAMEWM_SCANOUT_BORDERLESS_COVER=1` (or `true`/`yes`/`on`) to enable.
+#[must_use]
+#[allow(dead_code)] // Only the drm-gated scene gate calls this; non-drm builds would warn.
+pub fn borderless_cover_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        flag_enabled(
+            std::env::var("FLAMEWM_SCANOUT_BORDERLESS_COVER")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Opt-in gate for letting a shell panel on the Top layer skip the scanout veto while a true
+/// fullscreen window is the candidate. Default OFF. Set `FLAMEWM_SCANOUT_IGNORE_PANEL=1` to enable.
+#[must_use]
+#[allow(dead_code)] // Not wired yet: the drm/mod.rs top-layer caller must call it.
+pub fn ignore_panel_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        flag_enabled(
+            std::env::var("FLAMEWM_SCANOUT_IGNORE_PANEL")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn flag_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Whether the window on the output is a scanout candidate.
+///
+/// A requested fullscreen is always a candidate (unchanged default). A borderless cover is a
+/// candidate only when the opt-in is on, it is the topmost managed owner (`!occluded`), no
+/// move or resize grab is active, and its rect equals the output rect exactly. A movable or
+/// resizable borderless window that does not fill the output therefore never gets the
+/// fullscreen-only treatment.
+#[must_use]
+#[allow(dead_code)] // Only the drm-gated scene gate calls this; non-drm builds would warn.
+pub fn scanout_candidate(
+    borderless_cover_enabled: bool,
+    mode: Mode,
+    intent: FullscreenIntent,
+    rect: Rect,
+    output: Rect,
+    occluded: bool,
+    interactive_grab: bool,
+) -> bool {
+    if mode != Mode::Fullscreen {
+        return false;
+    }
+    match intent {
+        FullscreenIntent::Requested => true,
+        FullscreenIntent::Borderless => {
+            borderless_cover_enabled && !occluded && !interactive_grab && rect == output
+        }
+    }
+}
+
+/// Which layer-shell tier a visible surface sits on, for the panel exemption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Not wired yet, see `panel_ignored_for_scanout`.
+pub enum LayerTier {
+    Top,
+    Overlay,
+}
+
+/// Whether a visible layer surface must NOT veto scanout. Only a shell panel on the Top tier is
+/// exempt, and only while the candidate is a true (requested) fullscreen window: the panel is then
+/// hidden or covered anyway. Overlay-tier surfaces, lock surfaces and every other surface keep
+/// vetoing. Not yet called: the caller in `drm/mod.rs` (`top_layer_intersects`, around line 777)
+/// must pass `is_shell_panel` and wire this in before it has any effect.
+#[must_use]
+#[allow(dead_code)]
+pub fn panel_ignored_for_scanout(
+    ignore_panel_enabled: bool,
+    tier: LayerTier,
+    is_shell_panel: bool,
+    candidate_true_fullscreen: bool,
+) -> bool {
+    ignore_panel_enabled
+        && tier == LayerTier::Top
+        && is_shell_panel
+        && candidate_true_fullscreen
+}
+
 /// Whether a mapped layer-shell surface, given as its output-local geometry `(x, y, w, h)`, is visible
 /// on an output of `out_w` x `out_h` logical pixels. An unmapped layer has no geometry at all (the
 /// caller passes nothing), and a zero-area or fully off-output layer does not paint over the window,
@@ -104,6 +201,87 @@ mod tests {
             ..Overlays::default()
         };
         assert_eq!(veto_reason(hidden_panel), None);
+    }
+
+    const OUT: Rect = Rect::new(0, 0, 1920, 1080);
+
+    #[test]
+    fn requested_fullscreen_is_always_a_candidate() {
+        for enabled in [false, true] {
+            assert!(scanout_candidate(
+                enabled,
+                Mode::Fullscreen,
+                FullscreenIntent::Requested,
+                OUT,
+                OUT,
+                false,
+                false,
+            ));
+        }
+    }
+
+    #[test]
+    fn borderless_cover_needs_the_opt_in_and_an_exact_output_rect() {
+        let call = |enabled, rect, occluded, grab| {
+            scanout_candidate(
+                enabled,
+                Mode::Fullscreen,
+                FullscreenIntent::Borderless,
+                rect,
+                OUT,
+                occluded,
+                grab,
+            )
+        };
+        // Default OFF: a borderless cover is never a candidate.
+        assert!(!call(false, OUT, false, false));
+        // Opt-in, exact output rect, topmost, no grab: candidate.
+        assert!(call(true, OUT, false, false));
+        // Movable or resizable borderless window that does not fill the output: not a candidate.
+        assert!(!call(true, Rect::new(100, 100, 1280, 720), false, false));
+        // One pixel short of the output: not a candidate.
+        assert!(!call(true, Rect::new(0, 0, 1919, 1080), false, false));
+        // Covered by a window above it: not topmost, not a candidate.
+        assert!(!call(true, OUT, true, false));
+        // A move or resize grab is active: not a candidate.
+        assert!(!call(true, OUT, false, true));
+    }
+
+    #[test]
+    fn non_fullscreen_mode_is_never_a_candidate() {
+        assert!(!scanout_candidate(
+            true,
+            Mode::Maximized,
+            FullscreenIntent::Borderless,
+            OUT,
+            OUT,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn only_a_top_layer_panel_over_a_true_fullscreen_is_ignored() {
+        // Panel on Top, shell panel, true fullscreen candidate, opt-in on: ignored.
+        assert!(panel_ignored_for_scanout(true, LayerTier::Top, true, true));
+        // Opt-in off: keeps vetoing.
+        assert!(!panel_ignored_for_scanout(false, LayerTier::Top, true, true));
+        // Overlay tier keeps vetoing.
+        assert!(!panel_ignored_for_scanout(true, LayerTier::Overlay, true, true));
+        // Not the shell panel (any other Top surface) keeps vetoing.
+        assert!(!panel_ignored_for_scanout(true, LayerTier::Top, false, true));
+        // Candidate is not a true fullscreen (borderless cover): keeps vetoing.
+        assert!(!panel_ignored_for_scanout(true, LayerTier::Top, true, false));
+    }
+
+    #[test]
+    fn opt_in_flags_accept_only_explicit_truthy_values() {
+        assert!(flag_enabled(Some("1")));
+        assert!(flag_enabled(Some(" TRUE ")));
+        assert!(flag_enabled(Some("on")));
+        assert!(!flag_enabled(Some("0")));
+        assert!(!flag_enabled(Some("")));
+        assert!(!flag_enabled(None));
     }
 
     #[test]
