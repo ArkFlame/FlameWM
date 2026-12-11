@@ -76,7 +76,9 @@ pub(crate) fn counts_as_activity_event<I: InputBackend>(event: &InputEvent<I>) -
 
 /// Whether an input event only wakes a dark output and must not also reach the client.
 ///
-/// The first key press while outputs are off wakes them and is swallowed (its release is consumed by `swallowed_keys`); pointer presses are not swallowed.
+/// The first key press while outputs are off wakes them and is swallowed (its release is consumed by `swallowed_keys`).
+/// A pointer button press is swallowed here too, but its caller only asks when the opt-in
+/// `FLAMEWM_SWALLOW_WAKE_BUTTON` gate is on (see `pointer::wake_swallows_button_press`); its release is consumed by `SWALLOWED_BUTTONS`.
 /// `power_off` is sampled before the wake is requested: the wake flips the target on, so any
 /// later event is forwarded. Media keys belong to the platform service and neither wake nor
 /// are swallowed; the caller must skip [`State::note_input_activity`] for them. Motion and every

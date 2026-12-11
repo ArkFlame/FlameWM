@@ -88,7 +88,7 @@ mod keyboard;
 mod keyboard_move;
 mod keyboard_tile;
 mod move_feedback;
-mod pointer;
+pub(crate) mod pointer;
 mod settings;
 mod shortcuts;
 mod snap;

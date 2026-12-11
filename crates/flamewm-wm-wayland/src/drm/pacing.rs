@@ -11,8 +11,8 @@
 //! `PacingState::record_presentation` runs on each accepted flip.
 
 // Some variants and fields (`Async`, `AdaptiveSync`, `AdaptiveAsync`, `ScheduledFrame`) have no
-// constructor yet: the VRR path renders on dirty and never plans, and the pending-frame tracker is
-// not wired into the paint loop.
+// constructor yet: the VRR path renders on dirty and never plans. The pending-frame tracker is wired
+// into the paint loop default-inert (`FLAMEWM_PENDING_FRAMES=1` turns its consult on).
 #![allow(dead_code)]
 
 /// Mirrors KWin's `PresentationMode`.
@@ -38,13 +38,21 @@ pub(crate) struct ScheduledFrame {
 /// Default cap on frames in flight: one, which preserves today's single-frame behavior.
 pub(crate) const DEFAULT_MAX_PENDING: u64 = 1;
 
+/// `FLAMEWM_PENDING_FRAMES=1` lets the paint loop consult [`PendingFrameTracker::can_start_next`].
+/// Read once per process; off by default. With it off the tracker is bookkeeping only.
+pub(crate) fn pending_frames_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_PENDING_FRAMES").is_ok_and(|v| v == "1"))
+}
+
 /// A frame queued for a target vblank (KWin's `pendingFrameCount` bookkeeping).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingFrame {
-    /// Monotonic nanoseconds when the frame was queued.
+    /// Monotonic nanoseconds when the frame was queued (flip clock; 0 before its epoch).
     pub queued_at: u64,
-    /// Vblank index this frame targets.
-    pub target_vblank: u64,
+    /// DRM vblank sequence this frame presents on. DRM sequences wrap at 2^32, so this is
+    /// compared with wrapping arithmetic only.
+    pub target_vblank: u32,
 }
 
 /// Opt-in pending-frame tracker. The default tracks nothing and allows one frame in flight.
@@ -52,6 +60,8 @@ pub(crate) struct PendingFrame {
 pub(crate) struct PendingFrameTracker {
     pub pending: Option<PendingFrame>,
     pub max_pending: u64,
+    /// Last vblank sequence seen on this output. A flip queued now presents on the next one.
+    pub last_vblank: u32,
 }
 
 impl Default for PendingFrameTracker {
@@ -59,6 +69,7 @@ impl Default for PendingFrameTracker {
         Self {
             pending: None,
             max_pending: DEFAULT_MAX_PENDING,
+            last_vblank: 0,
         }
     }
 }
@@ -66,8 +77,8 @@ impl Default for PendingFrameTracker {
 impl PendingFrameTracker {
     pub(crate) fn with_max_pending(max_pending: u64) -> Self {
         Self {
-            pending: None,
             max_pending: max_pending.max(1),
+            ..Self::default()
         }
     }
 
@@ -80,9 +91,32 @@ impl PendingFrameTracker {
         can_start_next(self.pending_count(), self.max_pending)
     }
 
-    /// Drops the queued frame once `vblank` reaches its target.
-    pub(crate) fn clear_on_vblank(&mut self, vblank: u64) {
-        if self.pending.is_some_and(|p| p.target_vblank <= vblank) {
+    /// Records an accepted `queue_frame` at `queued_at_ns`. It presents on the next vblank.
+    pub(crate) fn note_queued(&mut self, queued_at_ns: u64) {
+        self.pending = Some(PendingFrame {
+            queued_at: queued_at_ns,
+            target_vblank: self.last_vblank.wrapping_add(1),
+        });
+    }
+
+    /// Every vblank event of this output. `None` (no DRM metadata, or a failed submission) clears
+    /// the frame unconditionally, so a missing sequence can never strand the gate.
+    pub(crate) fn note_vblank(&mut self, sequence: Option<u32>) {
+        match sequence {
+            Some(seq) => {
+                self.last_vblank = seq;
+                self.clear_on_vblank(seq);
+            }
+            None => self.pending = None,
+        }
+    }
+
+    /// Drops the queued frame once `vblank` has reached its target (wrap-aware).
+    pub(crate) fn clear_on_vblank(&mut self, vblank: u32) {
+        if self
+            .pending
+            .is_some_and(|p| vblank.wrapping_sub(p.target_vblank) < (1 << 31))
+        {
             self.pending = None;
         }
     }
@@ -486,6 +520,47 @@ mod tests {
         assert_eq!(tracker.pending, Some(queued));
         tracker.clear_on_vblank(7);
         assert_eq!(tracker.pending, None);
+        assert!(tracker.can_start_next());
+    }
+
+    #[test]
+    fn queued_frame_presents_on_the_next_vblank_only() {
+        let mut tracker = PendingFrameTracker::default();
+        tracker.note_vblank(Some(10));
+        tracker.note_queued(5);
+        assert!(!tracker.can_start_next());
+        // The vblank that was already seen does not clear it.
+        tracker.note_vblank(Some(10));
+        assert!(!tracker.can_start_next());
+        tracker.note_vblank(Some(11));
+        assert!(tracker.can_start_next());
+    }
+
+    #[test]
+    fn missing_sequence_clears_so_the_gate_is_never_stranded() {
+        let mut tracker = PendingFrameTracker::default();
+        tracker.note_queued(1);
+        assert!(!tracker.can_start_next());
+        tracker.note_vblank(None);
+        assert!(tracker.can_start_next());
+    }
+
+    #[test]
+    fn vblank_sequence_wraps_at_two_pow_32() {
+        let mut tracker = PendingFrameTracker::default();
+        tracker.note_vblank(Some(u32::MAX));
+        tracker.note_queued(1);
+        assert_eq!(tracker.pending.map(|p| p.target_vblank), Some(0));
+        tracker.note_vblank(Some(u32::MAX));
+        assert!(!tracker.can_start_next());
+        tracker.note_vblank(Some(0));
+        assert!(tracker.can_start_next());
+    }
+
+    #[test]
+    fn zero_cap_still_admits_one_frame() {
+        let tracker = PendingFrameTracker::with_max_pending(0);
+        assert_eq!(tracker.max_pending, 1);
         assert!(tracker.can_start_next());
     }
 }

@@ -324,6 +324,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             // The seat is paused: key releases for keys held now will never arrive, so a swallowed-key
             // entry would otherwise eat an unrelated release later.
             state.forget_swallowed_keys();
+            crate::input::pointer::forget_swallowed_buttons();
             {
                 let mut d = drm.borrow_mut();
                 if !pauses_scanout(d.primary_dev, major, minor) {

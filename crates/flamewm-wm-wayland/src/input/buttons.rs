@@ -1,6 +1,7 @@
 //! Pointer buttons: titlebar clicks, double-click detection, and window grabs.
 
 use super::*;
+use super::pointer::{consume_swallowed_button_release, forget_stale_swallowed_button};
 
 /// A title-bar release that activated no move, awaiting a possible second click.
 ///
@@ -40,7 +41,16 @@ pub(super) fn completes_double_click(
 impl State {
     pub(super) fn on_button<I: InputBackend>(&mut self, event: &impl PointerButtonEvent<I>) {
         let pressed = event.state() == ButtonState::Pressed;
-        self.on_button_raw(event.button_code(), pressed, event.time_msec());
+        let button = event.button_code();
+        if pressed {
+            // A press that reaches here was not wake-swallowed, so a leftover swallow for this button is stale.
+            forget_stale_swallowed_button(button);
+        } else if consume_swallowed_button_release(button) {
+            // The press that woke the output never reached the client, so neither does its release.
+            // Returning before on_button_raw leaves the held-button mirror and grab state untouched.
+            return;
+        }
+        self.on_button_raw(button, pressed, event.time_msec());
     }
 
     /// Pointer button core shared by libinput and the virtual pointer. `button` is an evdev code,

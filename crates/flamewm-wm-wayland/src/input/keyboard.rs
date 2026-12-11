@@ -321,11 +321,25 @@ impl State {
                 swallowed_press = Some(keycode.raw());
             }
         }
+        let mut swallowed_button = None;
+        if let InputEvent::PointerButton { event: button } = &event {
+            if super::pointer::wake_swallows_button_press(
+                super::pointer::swallow_wake_button_enabled(),
+                self.output_power.wakes_on_input(),
+                button.state() == ButtonState::Pressed,
+            ) {
+                swallowed_button = Some(button.button_code());
+            }
+        }
         // One shared activity call for every physical class that reaches here (keys, pointer
         // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
         // drm/input.rs `handle_input` and calls `note_input_activity` there, so it is never counted twice.
         if !is_media_key && super::activity::counts_as_activity_event(&event) {
             self.note_input_activity();
+        }
+        if let Some(code) = swallowed_button {
+            super::pointer::record_swallowed_button_press(code);
+            return;
         }
         // The swallowed press never reaches smithay, so its pressed state stays clear. Its release is
         // recorded here and consumed by `on_key_raw`, so no release reaches the client without its press.

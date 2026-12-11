@@ -840,6 +840,7 @@ pub(super) fn build_output(
         frame_target: None,
         pacing: super::pacing::PacingState::default(),
         pacing_until: None,
+        pending_frames: super::pacing::PendingFrameTracker::default(),
         render_fence: super::fence_tracker::FenceTracker::new(
             super::fence_tracker::DEFAULT_MAX_LATE_RETRIES,
         ),

@@ -1235,6 +1235,9 @@ struct OutputSurface {
     /// `Instant`). The retry timer wakes it exactly then, not on the vblank clock; cleared on every
     /// paint pass.
     pacing_until: Option<Instant>,
+    /// Pending-frame tracker: noted on each accepted `queue_frame`, cleared by each vblank. Consulted
+    /// by the paint loop only under `FLAMEWM_PENDING_FRAMES=1`.
+    pending_frames: pacing::PendingFrameTracker,
     /// Tracks the one frame whose GPU fence is watched on the loop instead of waited on (Mode A).
     render_fence: FenceTracker,
     /// The calloop source of the watched render fence. `Some` while this output waits for its GPU:
@@ -2883,6 +2886,12 @@ impl Drm {
             if decision != FrameDecision::Draw {
                 continue;
             }
+            // Opt-in pending-frame gate (`FLAMEWM_PENDING_FRAMES=1`). Skipped paint keeps `dirty` and takes
+            // the retry debt, so the bounded retry repaints once the vblank clears the tracker. Off: no effect.
+            if pacing::pending_frames_enabled() && !out.pending_frames.can_start_next() {
+                out.frames.needs_retry = true;
+                continue;
+            }
             let already_waited = out.frames.sync_waited_ms;
             // Explicit sync is handled by the commit blocker: the surface's pending state is not
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
@@ -3059,6 +3068,8 @@ impl Drm {
                                             );
                                             out.frames.queue();
                                             out.flip_queued_at = Some(Instant::now());
+                                            let queued_ns = flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
+                                            out.pending_frames.note_queued(queued_ns);
                                             cadence_diag::on_queued();
                                             out.flip_generation = Some(out.generation);
                                             queued.push(u32::from(out.crtc));
@@ -3400,6 +3411,9 @@ impl Drm {
             return;
         };
         cadence_diag::on_vblank(vblank.map(|m| m.sequence));
+        // Every vblank (and a failed submission, which carries no sequence) clears the tracker, so a
+        // skipped paint is re-armed by the retry debt set in `draw_pass`. Bookkeeping only when off.
+        self.surfaces[index].pending_frames.note_vblank(vblank.map(|m| m.sequence));
         let (feedback, disposition) = {
             let out = &mut self.surfaces[index];
             match out.compositor.frame_submitted() {
