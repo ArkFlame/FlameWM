@@ -266,3 +266,6 @@ Both production SelectionInput literals (plan ~391, recover ~431) now pass gpu_s
 
 ## GPU tie-break restored flag-off (a2c63f007705dbb97) UNBUILT
 device.rs gpu_facts(caps, prefer_discrete): flag off feeds cap.internal_panel (0.2.44 proxy), flag on feeds sysfs cap.integrated; test flag_off_tie_break_uses_the_044_panel_proxy_on_a_hybrid_fixture. Default hybrid pick now equals .44. Pending: lock launcher (a83aa8410fc986160), fence audit (aed1b1347eacc0ff4), marquee damage_plan (a08845cb15841f0c5), pointer-capture audit (a07ca8647bacb7b9d).
+
+## Stale fence / resume audit (aed1b1347eacc0ff4) UNBUILT
+No stale fence/IN_FENCE survival (resume.rs:14 cancels watches; mod.rs:1895-1909 quiesce bumps generation; mod.rs:1462 rejects stale gen; fence_tracker.rs:25-28; frame_pacing.rs:76-81). First flip not skipped (startup.rs:236-243, events.rs:58). commit_power while paused: queue drained later by paint (outputs.rs:158-160, mod.rs:1929), both resume paths render_all. ONE FIX: resume.rs kept_fd_resume (~26) and rebuild (~140) now remove retry_token before clearing retry_scheduled so a pre-pause retry timer cannot fire after resume. No test (needs calloop). FOLLOW-UP: quiesce in mod.rs:1881 should also remove retry_token (owner of drm/mod.rs).
