@@ -2575,7 +2575,15 @@ impl Drm {
             let scene_skip =
                 scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);
             if scene_skip && !affected && !owed {
-                out.frames.dirty = false;
+                // An output that waits on a deferred or watched frame keeps its owed repaint: its
+                // retry or fence timer plans from `dirty`, so clearing it here would strand that frame.
+                // UNBUILT (V18): static fix from the frame-lifecycle scout.
+                if !(out.frames.needs_retry
+                    || out.frames.sync_waited_ms > 0
+                    || out.render_watch.is_some())
+                {
+                    out.frames.dirty = false;
+                }
                 callbacks.push(false);
                 continue;
             }
