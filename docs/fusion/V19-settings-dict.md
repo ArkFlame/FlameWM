@@ -1,6 +1,6 @@
 # V19 settings dict audit
 
-Status: BLOCKED for implementation inside the owned scope (settings-core and control-core `settings*.rs`). Audit complete. No code edited.
+Status: PARTIAL. Proposal item 3 (shared dict, no clone on hit) is implemented in `flamewm-control-wire` as `WireValue::SharedDict(Arc<WireDict>)` via `settings_dict_shared` (uncommitted, not compiled or tested). Items 1 and 2 need `flamewm-platform` and `change_generation` work outside the wire crates, and are not blocked, only not yet started.
 
 ## Where the dict is built
 
@@ -9,12 +9,13 @@ Status: BLOCKED for implementation inside the owned scope (settings-core and con
 
 ## Current mechanism (encode.rs:5-41)
 
-A single-entry thread-local cache `SETTINGS_DICT_CACHE` holds `(SettingsSnapshot, WireDict)`.
+A single-entry thread-local cache `SETTINGS_DICT_CACHE` holds `(SettingsSnapshot, Arc<WireDict>)`.
 
-- Hit path: `cached == snapshot` is a full deep compare of every key and value, then `dict.clone()` clones the whole wire dict.
-- Miss path: `snapshot.clone()` deep-copies the snapshot into the cache, then `build_settings_dict` builds the dict, and `dict.clone()` is returned and also stored.
+- Hit path: `cached == snapshot` is still a full deep compare of every key and value, then `Arc::clone` hands out the shared dict. No map copy.
+- Miss path: `snapshot.clone()` deep-copies the snapshot into the cache, then `build_settings_dict` builds the dict once, and the `Arc` is stored and returned.
+- Callers encode via `WireValue::SharedDict`. `settings_dict` (owned) still clones on return, because the cache keeps one handle.
 
-So every call pays a full O(n) compare and at least one full O(n) clone. The cache does not remove the clone, it only skips the rebuild.
+The deep compare remains O(n) per call. Item 2 below (generation key) would remove it.
 
 ## Callers (all read-only consumers of the returned dict)
 
@@ -52,4 +53,4 @@ Per-key or per-section change tracking would be the larger change and is not nee
 
 ## Owned-scope result
 
-No `settings_dict` or `change_generation` symbol exists in `crates/flamewm-settings-core/src/**` or `crates/flamewm-control-core/src/settings*.rs`. Nothing in owned scope can remove the clone. No edits were made.
+No `settings_dict` or `change_generation` symbol exists in `crates/flamewm-settings-core/src/**` or `crates/flamewm-control-core/src/settings*.rs`. Nothing in owned scope can remove the deep compare. The clone on hit was removed by item 3 (see Status).

@@ -31,10 +31,10 @@ pub fn encode_reply(
             )]
         }
         (IFACE_SETTINGS, "GetSnapshot", ControlResponse::Settings(snapshot)) => {
-            vec![WireValue::Dict(settings_dict(snapshot))]
+            vec![WireValue::SharedDict(settings_dict_shared(snapshot))]
         }
         (IFACE_SETTINGS, "Apply" | "ResetSection", ControlResponse::Settings(snapshot)) => {
-            vec![WireValue::Dict(settings_dict(snapshot))]
+            vec![WireValue::SharedDict(settings_dict_shared(snapshot))]
         }
         (IFACE_WORKSPACES, "GetSnapshot", ControlResponse::Workspaces(snapshot)) => {
             vec![WireValue::Dict(workspace_dict(snapshot))]

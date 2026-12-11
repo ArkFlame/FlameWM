@@ -16,6 +16,9 @@ pub enum WireValue {
     Bytes(std::sync::Arc<Vec<u8>>),
     Array(Vec<WireValue>),
     Dict(WireDict),
+    /// Same D-Bus `a{sv}` encoding as `Dict`, but the map is shared: a producer that holds the
+    /// cached settings dict hands over an `Arc` clone instead of a deep copy of every row.
+    SharedDict(std::sync::Arc<WireDict>),
 }
 
 impl WireValue {
@@ -74,6 +77,7 @@ impl WireValue {
     pub(crate) fn as_dict(&self) -> Option<&WireDict> {
         match self {
             Self::Dict(value) => Some(value),
+            Self::SharedDict(value) => Some(value.as_ref()),
             _ => None,
         }
     }

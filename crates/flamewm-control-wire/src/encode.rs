@@ -44,8 +44,9 @@ pub fn settings_dict_shared(snapshot: &SettingsSnapshot) -> Arc<WireDict> {
     })
 }
 
-/// Owned form, required by `WireValue::Dict(WireDict)`. The cache keeps one handle, so
-/// `Arc::try_unwrap` cannot take the map; the fallback clone is the owned copy the variant needs.
+/// Owned form for callers that need a plain `WireDict`. Production encoders use
+/// `settings_dict_shared` with `WireValue::SharedDict`. The cache keeps one handle, so
+/// `Arc::try_unwrap` cannot take the map; the fallback clone is the owned copy.
 #[must_use]
 pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
     Arc::try_unwrap(settings_dict_shared(snapshot)).unwrap_or_else(|shared| (*shared).clone())

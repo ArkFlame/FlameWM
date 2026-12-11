@@ -247,7 +247,7 @@ fn t11_settings_snapshot_changed_round_trips_exact_wire_payload() {
     let signal = WireSignal {
         interface: IFACE_SETTINGS.to_owned(),
         member: "SettingsSnapshotChanged".to_owned(),
-        args: vec![WireValue::Dict(settings_dict(&snapshot))],
+        args: vec![WireValue::SharedDict(settings_dict_shared(&snapshot))],
     };
 
     let decoded = decode_signal(&signal).expect("SettingsSnapshotChanged must decode");
@@ -272,7 +272,7 @@ fn t12_apply_settings_success_orders_snapshot_then_legacy_signal() {
         WireSignal {
             interface: IFACE_SETTINGS.to_owned(),
             member: "SettingsSnapshotChanged".to_owned(),
-            args: vec![WireValue::Dict(settings_dict(&snapshot))],
+            args: vec![WireValue::SharedDict(settings_dict_shared(&snapshot))],
         },
         encode_signal(&ControlSignal::SettingsChanged {
             revision: snapshot.revision,
@@ -305,7 +305,7 @@ fn t12_apply_settings_failure_emits_no_success_signal() {
             WireSignal {
                 interface: IFACE_SETTINGS.to_owned(),
                 member: "SettingsSnapshotChanged".to_owned(),
-                args: vec![WireValue::Dict(settings_dict(&snapshot))],
+                args: vec![WireValue::SharedDict(settings_dict_shared(&snapshot))],
             },
             encode_signal(&ControlSignal::SettingsChanged {
                 revision: snapshot.revision,

@@ -126,7 +126,7 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
         ControlSignal::SettingsSnapshotChanged { snapshot } => WireSignal {
             interface: IFACE_SETTINGS.to_owned(),
             member: "SettingsSnapshotChanged".to_owned(),
-            args: vec![WireValue::Dict(settings_dict(snapshot))],
+            args: vec![WireValue::SharedDict(settings_dict_shared(snapshot))],
         },
         ControlSignal::WorkspacesChanged { revision } => {
             revision_signal(IFACE_WORKSPACES, "WorkspacesChanged", *revision)

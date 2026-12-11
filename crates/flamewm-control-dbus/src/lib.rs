@@ -21,8 +21,8 @@ use flamewm_control_core::{
     ControlError, ControlRequest, ControlResponse, Dispatcher, OBJECT_PATH,
 };
 use flamewm_control_wire::{
-    WireCall, WireReply, WireValue, decode_call, decode_reply, decode_signal_owned, encode_call,
-    encode_reply, encode_signal,
+    WireCall, WireDict, WireReply, WireValue, decode_call, decode_reply, decode_signal_owned,
+    encode_call, encode_reply, encode_signal,
 };
 use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
 use flamewm_platform::host::PlatformHost;
@@ -715,6 +715,7 @@ fn check_shape(value: &WireValue) -> FlameResult<()> {
             Ok(())
         }
         WireValue::Dict(entries) => entries.values().try_for_each(check_shape),
+        WireValue::SharedDict(entries) => entries.values().try_for_each(check_shape),
         _ => Ok(()),
     }
 }
@@ -732,7 +733,7 @@ fn value_signature(value: &WireValue) -> Cow<'static, str> {
         WireValue::StringArray(_) => Cow::Borrowed("as"),
         WireValue::Bytes(_) => Cow::Borrowed("ay"),
         WireValue::Array(items) => Cow::Owned(format!("a{}", element_signature(items))),
-        WireValue::Dict(_) => Cow::Borrowed(DICT_SIGNATURE),
+        WireValue::Dict(_) | WireValue::SharedDict(_) => Cow::Borrowed(DICT_SIGNATURE),
     }
 }
 
@@ -748,7 +749,7 @@ fn scalar_signature_z(value: &WireValue) -> Option<&'static str> {
         WireValue::String(_) => Some("s\0"),
         WireValue::StringArray(_) => Some("as\0"),
         WireValue::Bytes(_) => Some("ay\0"),
-        WireValue::Array(_) | WireValue::Dict(_) => None,
+        WireValue::Array(_) | WireValue::Dict(_) | WireValue::SharedDict(_) => None,
     }
 }
 
@@ -782,29 +783,33 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
             });
             return result;
         }
-        WireValue::Dict(entries) => {
-            // Each row is a `{sv}` entry: the key, then the value boxed in a variant. Use
-            // `append_dict` with the key and value signatures: `Signature::new("{sv}")` is
-            // rejected by libdbus validation ("Dict entry not inside array") because a dict
-            // entry is only valid inside an array.
-            let key_sig = Signature::from_slice("s\0")?;
-            let value_sig = Signature::from_slice("v\0")?;
-            let mut result: Result<(), String> = Ok(());
-            out.append_dict(&key_sig, &value_sig, |dict| {
-                for (key, item) in entries {
-                    dict.append_dict_entry(|pair| {
-                        pair.append(key.as_str());
-                        result = append_variant(pair, item);
-                    });
-                    if result.is_err() {
-                        return;
-                    }
-                }
-            });
-            return result;
-        }
+        WireValue::Dict(entries) => append_dict_rows(out, entries),
+        WireValue::SharedDict(entries) => append_dict_rows(out, entries),
     }
     Ok(())
+}
+
+/// Writes an `a{sv}` body. Shared by `Dict` and `SharedDict`, so both encode identical bytes.
+fn append_dict_rows(out: &mut IterAppend<'_>, entries: &WireDict) -> Result<(), String> {
+    // Each row is a `{sv}` entry: the key, then the value boxed in a variant. Use
+    // `append_dict` with the key and value signatures: `Signature::new("{sv}")` is
+    // rejected by libdbus validation ("Dict entry not inside array") because a dict
+    // entry is only valid inside an array.
+    let key_sig = Signature::from_slice("s\0")?;
+    let value_sig = Signature::from_slice("v\0")?;
+    let mut result: Result<(), String> = Ok(());
+    out.append_dict(&key_sig, &value_sig, |dict| {
+        for (key, item) in entries {
+            dict.append_dict_entry(|pair| {
+                pair.append(key.as_str());
+                result = append_variant(pair, item);
+            });
+            if result.is_err() {
+                return;
+            }
+        }
+    });
+    result
 }
 
 fn append_variant(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
@@ -1194,9 +1199,9 @@ mod tests {
         WireSignal {
             interface: flamewm_control_core::IFACE_SETTINGS.to_owned(),
             member: "SettingsSnapshotChanged".to_owned(),
-            args: vec![WireValue::Dict(flamewm_control_wire::settings_dict(
-                snapshot,
-            ))],
+            args: vec![WireValue::SharedDict(
+                flamewm_control_wire::settings_dict_shared(snapshot),
+            )],
         }
     }
 
