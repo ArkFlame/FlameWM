@@ -86,8 +86,13 @@ impl QuickControlSnapshot {
         self.weather = feed;
     }
 
+    /// Startup fetch on the drawing thread: a stuck control service must not stall the host for
+    /// the default 10 s, so the call is bounded to 250 ms.
     pub fn load(client: &ControlClient) -> Result<Self, HostError> {
-        match client.call(&ControlRequest::GetSystem) {
+        match client.call_with_timeout(
+            &ControlRequest::GetSystem,
+            std::time::Duration::from_millis(250),
+        ) {
             Ok(flamewm_control_core::ControlResponse::System(system)) => Ok(Self::new(system)),
             Ok(response) => Err(HostError::Control(format!(
                 "GetSystem returned {response:?}"
@@ -100,8 +105,11 @@ impl QuickControlSnapshot {
     }
 
     pub fn refresh_settings(&mut self, client: &ControlClient) {
-        if let Ok(flamewm_control_core::ControlResponse::Settings(snapshot)) =
-            client.call(&ControlRequest::GetSettings)
+        if let Ok(flamewm_control_core::ControlResponse::Settings(snapshot)) = client
+            .call_with_timeout(
+                &ControlRequest::GetSettings,
+                std::time::Duration::from_millis(250),
+            )
         {
             self.store_settings(snapshot);
         }

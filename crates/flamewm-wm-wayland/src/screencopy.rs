@@ -407,15 +407,21 @@ pub fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Optio
     if rgba.len() != row * height as usize {
         return None;
     }
-    let mut out = Vec::with_capacity(rgba.len());
-    let mut lines: Vec<&[u8]> = rgba.chunks_exact(row).collect();
-    if flip_rows {
-        lines.reverse();
+    if row == 0 {
+        return Some(Vec::new());
     }
-    for line in lines {
-        for px in line.as_chunks::<BPP>().0 {
+    // One allocation, sized once; every source pixel is swizzled straight into its slot.
+    let mut out = vec![0u8; rgba.len()];
+    let rows = height as usize;
+    for (index, line) in rgba.chunks_exact(row).enumerate() {
+        let target = if flip_rows { rows - 1 - index } else { index };
+        let dst = &mut out[target * row..(target + 1) * row];
+        for (dst_px, px) in dst.chunks_exact_mut(BPP).zip(line.chunks_exact(BPP)) {
             // Little-endian `Xrgb8888` stores B, G, R, X.
-            out.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
+            dst_px[0] = px[2];
+            dst_px[1] = px[1];
+            dst_px[2] = px[0];
+            dst_px[3] = 0xff;
         }
     }
     Some(out)
@@ -676,6 +682,36 @@ mod tests {
         assert_eq!(&flipped[..4], &[2, 2, 2, 0xff]);
         let straight = xrgb_rows(&src, 1, 2, false).unwrap();
         assert_eq!(&straight[..4], &[1, 1, 1, 0xff]);
+    }
+
+    /// The pre-change algorithm, kept here as the byte-exact oracle for `xrgb_rows`.
+    fn xrgb_rows_reference(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Vec<u8> {
+        let row = width as usize * BPP;
+        let mut out = Vec::with_capacity(rgba.len());
+        let mut lines: Vec<&[u8]> = rgba.chunks_exact(row).collect();
+        if flip_rows {
+            lines.reverse();
+        }
+        for line in lines {
+            for px in line.chunks_exact(BPP) {
+                out.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn xrgb_rows_matches_the_reference_on_a_3x2_fixture() {
+        // Six pixels, each with four distinct bytes, so any swapped channel or row shows up.
+        let src: Vec<u8> = (0u8..24).collect();
+        let straight = xrgb_rows(&src, 3, 2, false).unwrap();
+        assert_eq!(straight, xrgb_rows_reference(&src, 3, 2, false));
+        assert_eq!(&straight[..4], &[2, 1, 0, 0xff]);
+        assert_eq!(&straight[12..16], &[14, 13, 12, 0xff]);
+        let flipped = xrgb_rows(&src, 3, 2, true).unwrap();
+        assert_eq!(flipped, xrgb_rows_reference(&src, 3, 2, true));
+        assert_eq!(&flipped[..4], &[14, 13, 12, 0xff]);
+        assert_eq!(flipped.len(), 24);
     }
 
     #[test]

@@ -233,6 +233,14 @@ impl FrameRing {
         Some(frame)
     }
 
+    /// Returns a frame the consumer has finished with, so its buffer serves the next push. The
+    /// pool keeps at most `max_frames` buffers, the same cap evictions use; extras are dropped.
+    pub fn recycle(&mut self, frame: QueuedFrame) {
+        if self.pool.len() < self.max_frames {
+            self.pool.push(frame.bytes);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -421,6 +429,24 @@ mod tests {
         assert_eq!(ring.pop().unwrap().bytes, vec![3; 4]);
         assert!(ring.is_empty());
         assert_eq!(ring.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn recycled_frame_buffer_serves_the_next_push() {
+        let mut ring = FrameRing::new(2, 1 << 20);
+        ring.push(1, 1, 4, &[1; 4]).unwrap();
+        let frame = ring.pop().unwrap();
+        ring.recycle(frame);
+        assert_eq!(ring.stats().reused, 0);
+        ring.push(1, 1, 4, &[9; 4]).unwrap();
+        assert_eq!(ring.stats().reused, 1);
+        assert_eq!(ring.pop().unwrap().bytes, vec![9; 4]);
+        // The pool is capped at `max_frames`: a third recycled buffer is dropped, not kept.
+        let (a, b, c) = (vec![0u8; 4], vec![0u8; 4], vec![0u8; 4]);
+        for bytes in [a, b, c] {
+            ring.recycle(QueuedFrame { width: 1, height: 1, stride: 4, bytes });
+        }
+        assert_eq!(ring.pool.len(), 2);
     }
 
     #[test]

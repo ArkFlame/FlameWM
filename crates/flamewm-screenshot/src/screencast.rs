@@ -37,7 +37,7 @@ pub const REFUSAL: &str = "ScreenCast is not supported: no PipeWire stream owner
 pub const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
 /// Match rule for `NameOwnerChanged`. Added once at startup; a caller whose unique name vanishes
 /// ends all its sessions, which frees its slots under `session::MAX_SESSIONS`.
-pub const OWNER_WATCH_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+pub const OWNER_WATCH_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''";
 /// Match rule for the screensaver's lock state. The caller adds it at startup next to
 /// `OWNER_WATCH_RULE`; without it no lock transition reaches the backend.
 pub const SCREENSAVER_RULE: &str =
@@ -323,6 +323,13 @@ impl Backend {
         let member = message.member()?;
         let interface: &str = &interface;
         let member: &str = &member;
+        // Only the interfaces this backend serves reach the sweep; unrelated traffic returns first.
+        let served = interface == REQUEST_INTERFACE
+            || interface == SESSION_INTERFACE
+            || is_call(interface, member);
+        if !served {
+            return None;
+        }
         // Lifetime: idle sessions and their streams end after IDLE_TIMEOUT.
         self.sweep(Instant::now());
         let owner = message.sender().map(|name| name.to_string());
