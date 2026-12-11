@@ -54,8 +54,13 @@ pub fn wait_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> 
         match rustix::event::poll(&mut fds, Some(&limit)) {
             Ok(0) => return Ok(false),
             Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.intersects(PollFlags::NVAL) {
+                    // Let the caller take its polling fallback instead of reporting a timeout.
+                    return Err(io::Error::other("pidfd invalid"));
+                }
                 let ready = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
-                return Ok(fds[0].revents().intersects(ready));
+                return Ok(revents.intersects(ready));
             }
             Err(error) if error == Errno::INTR => continue,
             Err(error) => return Err(io::Error::from(error)),
@@ -93,6 +98,20 @@ mod tests {
         writer.write_all(b"x").expect("write");
         let ready = wait_readable(reader.as_fd(), Duration::from_secs(1)).expect("poll");
         assert!(ready);
+    }
+
+    #[test]
+    fn pidfd_of_an_exited_child_is_readable() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+        // Kernels or sandboxes without pidfd_open skip the assertion.
+        if let Ok(fd) = open(child.id()) {
+            let ready = wait_readable(fd.as_fd(), Duration::from_secs(1)).expect("poll");
+            assert!(ready);
+        }
+        child.wait().expect("reap");
     }
 
     #[test]
