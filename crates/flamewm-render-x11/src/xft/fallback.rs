@@ -7,6 +7,8 @@
 //! Runs of one face are drawn and measured separately, so the same split gives the same advance in both.
 
 use super::*;
+use std::cell::Cell;
+use std::ops::Deref;
 
 /// Fallback faces kept open per backend. Each is a full font at one size and weight.
 const MAX_FALLBACK_FACES: usize = 32;
@@ -20,6 +22,41 @@ pub(super) struct FaceRun {
     pub face: *mut XftFont,
     pub start: usize,
     pub end: usize,
+}
+
+thread_local! {
+    /// Reusable run buffer for `face_runs`. Taken by one call and returned when its [`FaceRuns`] drops,
+    /// so repeated text commands refill the same allocation instead of allocating per call.
+    static FACE_RUN_SCRATCH: Cell<Vec<FaceRun>> = const { Cell::new(Vec::new()) };
+}
+
+/// The runs of one text string. Derefs to `[FaceRun]`; the buffer goes back to the scratch slot on drop.
+/// It borrows nothing from the backend, so it can be held across `&mut self` calls.
+pub(super) struct FaceRuns(Vec<FaceRun>);
+
+impl Deref for FaceRuns {
+    type Target = [FaceRun];
+
+    fn deref(&self) -> &[FaceRun] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a FaceRuns {
+    type Item = &'a FaceRun;
+    type IntoIter = std::slice::Iter<'a, FaceRun>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Drop for FaceRuns {
+    fn drop(&mut self) {
+        let runs = std::mem::take(&mut self.0);
+        // `try_with` so a drop during thread teardown cannot panic; the buffer is then just freed.
+        let _ = FACE_RUN_SCRATCH.try_with(|slot| slot.set(runs));
+    }
 }
 
 /// Combining marks, zero-width joiners and variation selectors: they take the face of the character before them.
@@ -114,30 +151,37 @@ impl XftBackend {
         key: FontKey,
         primary: *mut XftFont,
         text: &str,
-    ) -> Vec<FaceRun> {
+    ) -> FaceRuns {
+        // Refill the reused buffer: clear, then push in the same order the per-char loop produces.
+        let mut runs = FaceRuns(
+            FACE_RUN_SCRATCH
+                .try_with(|slot| slot.take())
+                .unwrap_or_default(),
+        );
+        runs.0.clear();
         if text.is_empty() {
-            return Vec::new();
+            return runs;
         }
         // All-primary fast path: one run, no per-char face lookup or regrowth.
         // Same result as the loop below, which would merge every char into it.
         // SAFETY: `primary` is live per this function's contract.
         if text.chars().all(|c| unsafe { self.covers(primary, c) }) {
-            return vec![FaceRun {
+            runs.0.push(FaceRun {
                 face: primary,
                 start: 0,
                 end: text.len(),
-            }];
+            });
+            return runs;
         }
-        let mut runs: Vec<FaceRun> = Vec::new();
         for (start, c) in text.char_indices() {
             let end = start + c.len_utf8();
-            let face = match runs.last() {
+            let face = match runs.0.last() {
                 Some(last) if zero_width(c) => last.face,
                 _ => unsafe { self.face_for_char(key, primary, c) },
             };
-            match runs.last_mut() {
+            match runs.0.last_mut() {
                 Some(last) if last.face == face => last.end = end,
-                _ => runs.push(FaceRun { face, start, end }),
+                _ => runs.0.push(FaceRun { face, start, end }),
             }
         }
         runs
