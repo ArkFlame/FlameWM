@@ -4,6 +4,11 @@ use std::fmt::Write as _;
 
 const PROPERTY_NOTIFY: c_int = 28;
 
+thread_local! {
+    /// Reusable storage for the batch-end action name; see `X11App::emit_batch_end`.
+    static BATCH_END_NAME: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+}
+
 #[repr(C)]
 struct PropertyEvent {
     type_: c_int,
@@ -239,8 +244,14 @@ impl X11App {
         if !crate::runtime::BatchEndScope::owns(self) {
             return Ok(());
         }
-        let event = ActionEvent {
-            action: crate::runtime::BATCH_END_ACTION.to_string(),
+        // The action name is owned by `ActionEvent`, so the buffer is taken from a thread-local
+        // slot, filled in place and returned after the callback. After the first batch end the
+        // slot keeps its capacity and no allocation happens per batch.
+        let mut action = BATCH_END_NAME.with(|slot| slot.take());
+        action.clear();
+        action.push_str(crate::runtime::BATCH_END_ACTION);
+        let mut event = ActionEvent {
+            action,
             phase: ActionPhase::Release,
             button: 0,
             modifiers: 0,
@@ -250,7 +261,10 @@ impl X11App {
             time_ms: 0,
             text: None,
         };
-        on_action(&event, document)
+        let result = on_action(&event, document);
+        let action = std::mem::take(&mut event.action);
+        BATCH_END_NAME.with(|slot| slot.set(action));
+        result
     }
 
     /// Batch end for an early single-event return: reported only when the X queue has drained.
