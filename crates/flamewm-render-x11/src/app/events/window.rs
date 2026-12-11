@@ -30,10 +30,16 @@ impl X11App {
             unsafe { self.sync_raw_press_observer(press_watch) };
             // XNextEvent can leave already-read events in Xlib's queue after
             // single_event returns. Avoid blocking on the fd reactor in that case.
-            // A throttled live backdrop refresh wakes the loop when it is due.
-            let backdrop_wait = self
-                .backdrop_deadline
-                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+            // A throttled live backdrop refresh wakes the loop when it is due. While the window is
+            // fully covered or hidden nothing it paints is visible, so that visual deadline is not
+            // waited on; the uncover (update_obscured) repaints once and re-derives the due time.
+            let visually_suspended = self.visually_suspended();
+            let backdrop_wait = if visually_suspended {
+                None
+            } else {
+                self.backdrop_deadline
+                    .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+            };
             // A drop waiting on a silent source wakes at its stage timeout, so it cannot stay open.
             let stall_wait = self.xdnd_stall_wait();
             let timeout = reactor_wait_timeout(
@@ -48,9 +54,12 @@ impl X11App {
             reactor
                 .dispatch(timeout)
                 .map_err(|error| error.to_string())?;
-            if self
-                .backdrop_deadline
-                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            // A deadline that came due while suspended stays pending: the uncover marks Full and
+            // refresh_window_backdrop consumes the stale snapshot exactly once.
+            if !self.visually_suspended()
+                && self
+                    .backdrop_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 self.backdrop_deadline = None;
                 self.mark_full();

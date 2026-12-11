@@ -79,7 +79,19 @@ impl X11App {
         let obscured = fully_obscured || hidden;
         if obscured != previous {
             self.pending_visibility = Some(obscured);
+            if !obscured {
+                // Uncover from any source (VisibilityNotify, Expose, _NET_WM_STATE, map). Paints and
+                // visual deadlines skipped while suspended left work pending; one latched Full repaint
+                // runs refresh_window_backdrop, which recaptures when due or re-arms backdrop_deadline.
+                self.mark_full();
+            }
         }
+    }
+
+    /// Fully covered or hidden: nothing this window paints is visible, so purely visual deadlines
+    /// (the backdrop refresh) are not waited on. Input and XDnd waits are never gated by this.
+    pub(crate) fn visually_suspended(&self) -> bool {
+        self.visibility_fully_obscured || self.state_hidden
     }
 
     unsafe fn read_state_hidden(&self) -> Option<bool> {
