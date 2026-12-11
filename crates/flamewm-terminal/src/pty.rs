@@ -7,8 +7,13 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Chunks the UI may queue ahead of the child's reads. Past this, input coalesces into a byte backlog instead of
+/// growing an unbounded channel or blocking the UI thread.
+const WRITE_QUEUE_CHUNKS: usize = 256;
 
 /// Grace period for a hung-up child to flush its own state before the hard kill. An interactive
 /// shell writes `$HISTFILE` from its SIGHUP handler; the wait is the same one Terminator uses
@@ -31,12 +36,102 @@ pub struct PtySize {
     pub pixel_height: u16,
 }
 
+/// UI-side handle to the child's input queue. [`WriteQueue::push`] never blocks: when the bounded channel is full,
+/// bytes append to `backlog`, and the writer thread drains that backlog only after the channel is empty, so the
+/// coalesced bytes never overtake queued ones.
+struct WriteQueue {
+    tx: SyncSender<Vec<u8>>,
+    backlog: Arc<Mutex<Vec<u8>>>,
+}
+
+/// Writer-thread side of [`WriteQueue`].
+struct WriteDrain {
+    rx: Receiver<Vec<u8>>,
+    backlog: Arc<Mutex<Vec<u8>>>,
+}
+
+fn lock_backlog(backlog: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
+    backlog.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl WriteQueue {
+    fn new(capacity: usize) -> (Self, WriteDrain) {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let backlog = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                tx,
+                backlog: Arc::clone(&backlog),
+            },
+            WriteDrain { rx, backlog },
+        )
+    }
+
+    fn push(&self, bytes: Vec<u8>) -> io::Result<()> {
+        // Held across the non-blocking send so the writer's backlog take and this check cannot interleave.
+        let mut backlog = lock_backlog(&self.backlog);
+        if !backlog.is_empty() {
+            backlog.extend_from_slice(&bytes);
+            return Ok(());
+        }
+        match self.tx.try_send(bytes) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(bytes)) => {
+                backlog.extend_from_slice(&bytes);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "terminal writer stopped",
+            )),
+        }
+    }
+}
+
+impl WriteDrain {
+    /// Writes queued input in arrival order until the UI side hangs up.
+    fn run(self, sink: &mut impl Write) {
+        loop {
+            let bytes = match self.rx.try_recv() {
+                Ok(bytes) => bytes,
+                Err(TryRecvError::Empty) => {
+                    if !self.flush_backlog(sink) {
+                        return;
+                    }
+                    match self.rx.recv() {
+                        Ok(bytes) => bytes,
+                        Err(_) => return,
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.flush_backlog(sink);
+                    return;
+                }
+            };
+            if write_chunk(sink, &bytes).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Writes and clears the coalesced backlog. Only called once the channel is empty, which keeps the order.
+    fn flush_backlog(&self, sink: &mut impl Write) -> bool {
+        let pending = std::mem::take(&mut *lock_backlog(&self.backlog));
+        pending.is_empty() || write_chunk(sink, &pending).is_ok()
+    }
+}
+
+fn write_chunk(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    sink.write_all(bytes)?;
+    sink.flush()
+}
+
 pub struct PtyProcess {
     /// `None` once the child has been handed to a teardown thread by [`PtyProcess::kill`] or `Drop`.
     child: Option<Child>,
     pid: u32,
     master: File,
-    writer: Sender<Vec<u8>>,
+    writer: WriteQueue,
     reader: Option<File>,
 }
 
@@ -92,20 +187,10 @@ impl PtyProcess {
         drop(slave);
         let reader = master.try_clone()?;
         let mut writable = master.try_clone()?;
-        let (writer, queue) = mpsc::channel::<Vec<u8>>();
+        let (writer, drain) = WriteQueue::new(WRITE_QUEUE_CHUNKS);
         std::thread::Builder::new()
             .name("flamewm-terminal-write".into())
-            .spawn(move || {
-                for bytes in queue {
-                    if writable
-                        .write_all(&bytes)
-                        .and_then(|()| writable.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || drain.run(&mut writable))?;
         Ok(Self {
             child: Some(child),
             pid,
@@ -140,11 +225,10 @@ impl PtyProcess {
         self.reader.take()
     }
 
-    /// Queues bytes for the child; the writer thread performs the blocking write.
+    /// Queues bytes for the child. Never blocks the UI thread: the writer thread performs the blocking write, and
+    /// when its bounded queue is full the bytes coalesce into a backlog rather than being dropped.
     pub fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
-        self.writer
-            .send(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "terminal writer stopped"))
+        self.writer.push(bytes)
     }
 
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
@@ -268,6 +352,32 @@ fn sample_until_exit(child: &mut Child, grace: Duration) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod write_queue_tests {
+    use super::WriteQueue;
+
+    #[test]
+    fn full_queue_coalesces_without_reordering() {
+        let (queue, drain) = WriteQueue::new(2);
+        for chunk in [b"a", b"b", b"c", b"d", b"e"] {
+            queue.push(chunk.to_vec()).unwrap();
+        }
+        drop(queue);
+        let mut sink = Vec::new();
+        drain.run(&mut sink);
+        assert_eq!(sink, b"abcde");
+    }
+
+    #[test]
+    fn queue_never_blocks_when_full() {
+        let (queue, _drain) = WriteQueue::new(1);
+        // With no reader running, every push past the first must return at once.
+        for _ in 0..1000 {
+            queue.push(vec![b'x'; 16]).unwrap();
+        }
+    }
 }
 
 fn winsize(size: PtySize) -> Winsize {

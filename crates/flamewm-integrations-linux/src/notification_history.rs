@@ -7,7 +7,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
 
@@ -485,6 +488,15 @@ impl NotificationHistory {
     }
 
     fn save_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let encoded = self.snapshot_for_save()?;
+        write_snapshot_file(path, &encoded)?;
+        self.mark_saved();
+        Ok(())
+    }
+
+    /// Full snapshot text, encoded on the caller so a writer thread only performs I/O. Fails past
+    /// the file cap, so an oversized file is never written.
+    pub fn snapshot_for_save(&self) -> std::io::Result<String> {
         let encoded = self.encode();
         if encoded.len() as u64 > MAX_HISTORY_FILE_BYTES {
             return Err(std::io::Error::new(
@@ -492,19 +504,182 @@ impl NotificationHistory {
                 "notification history exceeds file cap",
             ));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Owner-only (0600) temporary file, fsynced, then renamed over the target: the target never
-        // becomes visible with unwritten bytes, and the history text is not readable by other users.
-        flamewm_api::safe_config::atomic_write_text(path, &encoded)?;
+        Ok(encoded)
+    }
+
+    /// Records that the current revision and layout are on disk, so later saves are relative to it.
+    pub fn mark_saved(&mut self) {
         self.saved_seq = self.next_seq.saturating_sub(1);
         self.saved_layout = self.layout;
         self.saved_revision = self.revision;
         self.needs_compaction = false;
-        Ok(())
     }
 }
+
+/// Writes a full snapshot atomically. Creates the parent directory first.
+pub fn write_snapshot_file(path: &Path, encoded: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Owner-only (0600) temporary file, fsynced, then renamed over the target: the target never
+    // becomes visible with unwritten bytes, and the history text is not readable by other users.
+    flamewm_api::safe_config::atomic_write_text(path, encoded)
+}
+
+/// Single-slot, latest-wins handoff. `put` replaces a value the consumer has not taken yet, so at
+/// most one snapshot waits and a burst of saves never queues stale copies behind the newest one.
+pub(crate) struct LatestSlot<T> {
+    state: Mutex<SlotState<T>>,
+    changed: Condvar,
+}
+
+struct SlotState<T> {
+    value: Option<T>,
+    closed: bool,
+}
+
+impl<T> LatestSlot<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState {
+                value: None,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn put(&self, value: T) {
+        self.lock().value = Some(value);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until a value is present, the slot is closed, or `timeout` elapses (`None` waits
+    /// without limit). Returns the value taken, if any, and whether the slot is closed.
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> (Option<T>, bool) {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let mut state = self.lock();
+        while state.value.is_none() && !state.closed {
+            match deadline {
+                None => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(at) => {
+                    let now = Instant::now();
+                    if now >= at {
+                        break;
+                    }
+                    state = self
+                        .changed
+                        .wait_timeout(state, at - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+        let value = state.value.take();
+        (value, state.closed)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SlotState<T>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Owns the one thread that writes history files. The reactor encodes a snapshot and hands it
+/// over with [`HistoryWriter::submit`]; the fsync and rename happen on the writer.
+pub struct HistoryWriter {
+    slot: Arc<LatestSlot<String>>,
+    done: mpsc::Receiver<()>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HistoryWriter {
+    /// Starts the writer thread. A failed write is retried after `retry` unless a newer snapshot
+    /// arrives first.
+    pub fn spawn(path: PathBuf, retry: Duration) -> std::io::Result<Self> {
+        let slot = Arc::new(LatestSlot::new());
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread_slot = Arc::clone(&slot);
+        let handle = std::thread::Builder::new()
+            .name("flamewm-history-writer".to_owned())
+            .spawn(move || {
+                run_writer(&thread_slot, &path, retry);
+                let _ = done_tx.send(());
+            })?;
+        Ok(Self {
+            slot,
+            done: done_rx,
+            handle: Some(handle),
+        })
+    }
+
+    /// Queues the newest snapshot, replacing any older one still waiting.
+    pub fn submit(&self, encoded: String) {
+        self.slot.put(encoded);
+    }
+
+    /// Lets the writer write what is queued, then joins it. Waits at most `timeout`; past that the
+    /// thread is detached and the report says the latest snapshot may be unsaved.
+    pub fn finish(mut self, timeout: Duration) {
+        self.slot.close();
+        match self.done.recv_timeout(timeout) {
+            Err(mpsc::RecvTimeoutError::Timeout) => eprintln!(
+                "flamewm-notifications: history writer did not finish within {timeout:?}; the latest snapshot may be unsaved"
+            ),
+            _ => {
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        self.slot.close();
+    }
+}
+
+fn run_writer(slot: &LatestSlot<String>, path: &Path, retry: Duration) {
+    let mut pending: Option<String> = None;
+    let mut retry_at: Option<Instant> = None;
+    loop {
+        let timeout = retry_at.map(|at| at.saturating_duration_since(Instant::now()));
+        let (fresh, closed) = slot.wait(timeout);
+        if fresh.is_some() {
+            // A newer snapshot supersedes a failed one: only the latest state is worth writing.
+            pending = fresh;
+            retry_at = None;
+        }
+        if let Some(text) = pending.take() {
+            match write_snapshot_file(path, &text) {
+                Ok(()) => retry_at = None,
+                Err(error) => {
+                    eprintln!(
+                        "flamewm-notifications: saving notification history failed: {error}"
+                    );
+                    pending = Some(text);
+                    retry_at = Some(Instant::now() + retry);
+                }
+            }
+        }
+        if closed {
+            // A close after a failed write gets one final attempt above, then the writer exits.
+            break;
+        }
+    }
+}
+
 
 fn push_entry_line(out: &mut String, entry: &HistoryEntry) {
     out.push_str("entry\t");
@@ -598,6 +773,20 @@ mod tests {
             image: None,
             icon_name: None,
         }
+    }
+
+    #[test]
+    fn latest_slot_keeps_only_the_newest_unwritten_snapshot() {
+        let slot = LatestSlot::new();
+        slot.put(1);
+        slot.put(2);
+        slot.put(3);
+        assert_eq!(slot.wait(Some(Duration::ZERO)), (Some(3), false));
+        assert_eq!(slot.wait(Some(Duration::ZERO)), (None, false));
+        slot.put(4);
+        slot.close();
+        assert_eq!(slot.wait(None), (Some(4), true));
+        assert_eq!(slot.wait(None), (None, true));
     }
 
     #[test]

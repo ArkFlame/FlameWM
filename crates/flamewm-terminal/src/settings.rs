@@ -72,31 +72,78 @@ fn opacity_at(index: usize) -> u8 {
     100 - index.min(OPACITY_COUNT - 1) as u8 * 5
 }
 
-/// Monospace font families from fontconfig. The generic `monospace` alias always comes first. Discovered once per
-/// process: opening the picker again must not fork `fc-list` on the UI thread.
+/// Monospace font families from fontconfig. The generic `monospace` alias always comes first.
+///
+/// The scan runs once per process on a background thread. Until it finishes this returns only the alias (the loading
+/// state), so the UI thread never forks `fc-list`. Later calls return the full list.
 pub fn mono_fonts() -> Vec<String> {
-    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    FAMILIES.get_or_init(discover_mono_fonts).clone()
+    if let Some(families) = MONO_FAMILIES.get() {
+        return families.clone();
+    }
+    start_font_scan();
+    vec![DEFAULT_FONT_FAMILY.to_owned()]
+}
+
+static MONO_FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static MONO_SCAN_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_font_scan() {
+    use std::sync::atomic::Ordering;
+    if MONO_SCAN_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("flamewm-terminal-fonts".into())
+        .spawn(|| {
+            let _ = MONO_FAMILIES.set(discover_mono_fonts());
+        });
+    if spawned.is_err() {
+        // No thread could start: settle on the alias rather than forking `fc-list` on the UI thread.
+        let _ = MONO_FAMILIES.set(vec![DEFAULT_FONT_FAMILY.to_owned()]);
+    }
 }
 
 fn discover_mono_fonts() -> Vec<String> {
-    let mut families: Vec<String> = match std::process::Command::new("fc-list")
+    let listing = std::process::Command::new("fc-list")
         .args([":spacing=mono", "family"])
         .output()
-    {
-        Ok(output) => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.split(',').next())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    parse_mono_families(&listing)
+}
+
+/// Turns `fc-list` family output into sorted, unique names with the generic alias first.
+fn parse_mono_families(listing: &str) -> Vec<String> {
+    let mut families: Vec<String> = listing
+        .lines()
+        .filter_map(|line| line.split(',').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
     families.sort();
     families.dedup();
     families.insert(0, DEFAULT_FONT_FAMILY.to_owned());
     families
+}
+
+#[cfg(test)]
+mod font_scan_tests {
+    use super::parse_mono_families;
+    use crate::store::DEFAULT_FONT_FAMILY;
+
+    #[test]
+    fn parses_sorts_and_dedups_with_alias_first() {
+        let listing = "Zed Mono,Zed Mono Bold\nDejaVu Sans Mono\n\nDejaVu Sans Mono\n  Fira Code  ,Fira Code Light\n";
+        let families = parse_mono_families(listing);
+        assert_eq!(families[0], DEFAULT_FONT_FAMILY);
+        assert_eq!(&families[1..], ["DejaVu Sans Mono", "Fira Code", "Zed Mono"]);
+    }
+
+    #[test]
+    fn empty_listing_leaves_only_the_alias() {
+        assert_eq!(parse_mono_families(""), vec![DEFAULT_FONT_FAMILY.to_owned()]);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

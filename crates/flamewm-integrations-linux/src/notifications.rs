@@ -16,7 +16,9 @@ use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
 use crate::name_policy::{request_name_owned, session_name_request_policy};
-use crate::notification_history::{NotificationHistory, PopupDecision};
+use crate::notification_history::{
+    HistoryWriter, NotificationHistory, PopupDecision, write_snapshot_file,
+};
 
 pub const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
 pub const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -39,6 +41,8 @@ const HISTORY_FILE: &str = "flamewm/notification-history.tsv";
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_millis(250);
 /// Back-off before retrying a failed history save, so a full or read-only disk is not hammered.
 const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest shutdown waits for the history writer to land the final snapshot.
+const HISTORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Action buttons shown per toast or row; the `default` action is not counted here.
 pub const MAX_VISIBLE_ACTIONS: usize = 3;
@@ -185,6 +189,8 @@ pub struct NotificationProvider {
     history: NotificationHistory,
     history_path: Option<PathBuf>,
     persisted_revision: u64,
+    /// Off-reactor writer for the history file; `None` when there is no path or no thread.
+    history_writer: Option<HistoryWriter>,
     history_deadline: Option<Instant>,
     image_deadline: Option<Instant>,
     images: ImageWorker,
@@ -231,6 +237,7 @@ impl NotificationProvider {
             history: NotificationHistory::new(HISTORY_CAPACITY),
             history_path: None,
             persisted_revision: 0,
+            history_writer: None,
             history_deadline: None,
             image_deadline: None,
             images: ImageWorker::default(),
@@ -244,6 +251,18 @@ impl NotificationProvider {
             |path| NotificationHistory::load_file(path, HISTORY_CAPACITY),
         );
         let persisted_revision = history.revision();
+        // Loading happens first, on this thread; the writer only exists once a file can be written.
+        let history_writer = history_path.clone().and_then(|path| {
+            match HistoryWriter::spawn(path, HISTORY_RETRY_INTERVAL) {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    eprintln!(
+                        "flamewm-notifications: history writer unavailable, saving on the reactor: {error}"
+                    );
+                    None
+                }
+            }
+        });
         Ok(Self {
             pump: BusPump::connect(BusKind::Session)?,
             state: ProviderState::Stopped,
@@ -254,6 +273,7 @@ impl NotificationProvider {
             history,
             history_path,
             persisted_revision,
+            history_writer,
             history_deadline: None,
             image_deadline: None,
             images: ImageWorker::default(),
@@ -303,8 +323,10 @@ impl NotificationProvider {
         );
     }
 
-    /// Saves history when it changed since the last save. A failure is reported, never fatal, and
-    /// is retried after `HISTORY_RETRY_INTERVAL` rather than dropped.
+    /// Saves history when it changed since the last save. The snapshot is encoded here and handed
+    /// to the writer thread, so the fsync and rename never run on the reactor. Without a writer the
+    /// snapshot is written inline. A failure is reported, never fatal, and retried after
+    /// `HISTORY_RETRY_INTERVAL`; the writer thread retries its own failed snapshots.
     fn persist_history(&mut self) {
         self.history_deadline = None;
         let revision = self.history.revision();
@@ -315,8 +337,21 @@ impl NotificationProvider {
             self.persisted_revision = revision;
             return;
         };
-        match self.history.save_file(path) {
-            Ok(()) => self.persisted_revision = revision,
+        let written = self
+            .history
+            .snapshot_for_save()
+            .and_then(|encoded| match &self.history_writer {
+                Some(writer) => {
+                    writer.submit(encoded);
+                    Ok(())
+                }
+                None => write_snapshot_file(path, &encoded),
+            });
+        match written {
+            Ok(()) => {
+                self.history.mark_saved();
+                self.persisted_revision = revision;
+            }
             Err(error) => {
                 eprintln!("flamewm-notifications: saving notification history failed: {error}");
                 self.history_deadline = Some(Instant::now() + HISTORY_RETRY_INTERVAL);
@@ -571,6 +606,10 @@ impl Drop for NotificationProvider {
     fn drop(&mut self) {
         self.notifications.clear();
         self.persist_history();
+        // The final snapshot is queued above; joining the writer lands it before the process exits.
+        if let Some(writer) = self.history_writer.take() {
+            writer.finish(HISTORY_FLUSH_TIMEOUT);
+        }
     }
 }
 

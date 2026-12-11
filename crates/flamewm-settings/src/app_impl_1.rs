@@ -3,6 +3,25 @@
 use super::*;
 
 impl<T: ControlTransport> SettingsApplication<T> {
+    /// Starts a lock or screensaver preview on a worker thread. The control call can wait out the bus timeout, so the
+    /// outcome comes back through `pending_open` and `poll_open_uri` reports any failure on a later frame.
+    pub(crate) fn start_session_preview_async(&mut self, action: SessionAction) -> Result<(), String> {
+        if self.pending_open.is_some() {
+            return Err(
+                "another background action is still running; try again in a moment".to_owned(),
+            );
+        }
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("flamewm-settings-preview".to_owned())
+            .spawn(move || {
+                file_chooser::publish_background_completion(&sender, start_session_preview(action));
+            })
+            .map_err(|error| format!("could not start preview: {error}"))?;
+        self.pending_open = Some(receiver);
+        Ok(())
+    }
+
     pub fn new(transport: T) -> Self {
         Self {
             client: SettingsClient::new(transport),
@@ -1124,9 +1143,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::AvatarClear => {
                 self.apply_text("avatarImage", String::new())?;
             }
-            SettingsAction::LockPreview => start_session_preview(SessionAction::LockPreview)?,
+            SettingsAction::LockPreview => {
+                self.start_session_preview_async(SessionAction::LockPreview)?;
+            }
             SettingsAction::ScreensaverPreview => {
-                start_session_preview(SessionAction::ScreensaverPreview)?;
+                self.start_session_preview_async(SessionAction::ScreensaverPreview)?;
             }
             SettingsAction::IntegerSelect { key, value } => {
                 self.client
