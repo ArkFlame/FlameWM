@@ -196,6 +196,32 @@ fn run_drag_writer(commands: &Receiver<(String, SettingValue)>, replies: &Sender
     }
 }
 
+/// Reads the authoritative settings snapshot on a short-lived worker with its own control
+/// connection, so a hung control bus cannot stall the reactor. The worker publishes one result.
+pub(crate) fn spawn_settings_refresh()
+-> Result<Receiver<Result<flamewm_api::settings::SettingsSnapshot, String>>, String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("flamewm-settings-refresh".to_owned())
+        .spawn(move || {
+            let outcome = SettingsControl::connect_session()
+                .map_err(|error| error.to_string())
+                .and_then(|connection| {
+                    let mut client = SettingsClient::new(connection);
+                    client.refresh_settings().map_err(|error| {
+                        format!("{}: {}", error.name, error.message)
+                    })?;
+                    client
+                        .settings()
+                        .cloned()
+                        .ok_or_else(|| "settings snapshot missing".to_owned())
+                });
+            publish_background_completion(&sender, outcome);
+        })
+        .map_err(|error| format!("could not start settings refresh: {error}"))?;
+    Ok(receiver)
+}
+
 #[cfg(test)]
 mod signal_tests {
     use flamewm_api::display::DisplaySnapshot;

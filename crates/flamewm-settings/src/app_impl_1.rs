@@ -67,6 +67,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             drag_preview: None,
             drag_writer: None,
             drag_pending: Vec::new(),
+            settings_refresh: None,
+            settings_refresh_stale: false,
             open_picker_rows: std::cell::Cell::new(None),
             token_revision: std::cell::Cell::new(None),
             scale_drag: None,
@@ -517,10 +519,67 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Starts one authoritative settings read on a worker, so a hung control bus cannot stall the
+    /// reactor. A wake during a read marks it stale and one more read runs after it lands.
+    pub(crate) fn request_settings_refresh(
+        &mut self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if self.settings_refresh.is_some() {
+            self.settings_refresh_stale = true;
+            return Ok(());
+        }
+        match crate::control::spawn_settings_refresh() {
+            Ok(receiver) => {
+                self.settings_refresh = Some(receiver);
+                Ok(())
+            }
+            Err(_) => {
+                // No thread could start: read on this thread, as before the worker existed.
+                self.client.refresh_settings().map_err(control_error)?;
+                if self.is_obscured() {
+                    return Ok(());
+                }
+                self.settle(document)
+            }
+        }
+    }
+
+    /// Adopts a finished settings read. A snapshot older than the cache is ignored; a newer one
+    /// is projected unless the window is hidden (the uncover turn projects it).
+    fn poll_settings_refresh(
+        &mut self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let Some(receiver) = self.settings_refresh.as_ref() else {
+            return Ok(());
+        };
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                Err("settings refresh worker ended without a result".to_owned())
+            }
+        };
+        self.settings_refresh = None;
+        if std::mem::take(&mut self.settings_refresh_stale) {
+            self.request_settings_refresh(document)?;
+        }
+        let snapshot = outcome?;
+        if self.client.adopt_settings(snapshot) && !self.is_obscured() {
+            self.settle(document)?;
+        }
+        Ok(())
+    }
+
     /// Stops the writer and applies every unacknowledged value synchronously, in arrival order.
     /// The authoritative revision is read first, because the writer may have landed writes the
     /// cache has not seen.
     fn fall_back_to_sync_drag_writes(&mut self) -> Result<(), String> {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            eprintln!("flamewm-settings: drag writer unavailable; drag writes run synchronously");
+        });
         self.drag_writer = None;
         let pending = std::mem::take(&mut self.drag_pending);
         if self.drag_write.is_none() {
@@ -702,6 +761,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     pub fn poll_background(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         let mut completion_errors: Vec<String> = self.poll_open_uri().err().into_iter().collect();
+        if let Err(error) = self.poll_settings_refresh(document) {
+            completion_errors.push(error);
+        }
         // Jobs and authoritative writes still land while hidden; only the invisible node writes
         // move to the uncover frame.
         let jobs_changed = self.poll_theme_jobs();
@@ -1145,11 +1207,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn execute(&mut self, action: SettingsAction) -> Result<(), String> {
-        // Synchronous controls need the authoritative revision: queued drag writes land first.
-        self.flush_drag_writes()?;
-        // Any non-drag control ends a live slider gesture; its preview must not outlive it.
-        self.drag_write = None;
-        self.drag_preview = None;
+        // Percent steps queue latest-wins like a drag, so key repeats must not flush per repeat.
+        let queued_step = matches!(
+            action,
+            SettingsAction::PercentStep(..)
+                | SettingsAction::SelectionOpacity(_)
+                | SettingsAction::SnapOpacity(_)
+        );
+        if !queued_step {
+            // Synchronous controls need the authoritative revision: queued drag writes land first.
+            self.flush_drag_writes()?;
+            // Any non-drag control ends a live slider gesture; its preview must not outlive it.
+            self.drag_write = None;
+            self.drag_preview = None;
+        }
         // A native key id (e.g. the Super release that ends a capture gesture)
         // must not disarm capture; the key-event path decides when it commits.
         if !matches!(

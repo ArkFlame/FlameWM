@@ -164,10 +164,11 @@ pub fn diagnose(
     }
 }
 
-/// Reads the entry facts for `path` with `symlink_metadata`. Missing entries give `None`.
+/// Reads the entry facts for `path` with `symlink_metadata`, bounded by the probe deadline (a hung
+/// mount reads as missing). Missing and timed-out entries give `None`.
 #[must_use]
 pub fn facts_of(path: &Path) -> Option<Facts> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta = crate::probe::symlink_metadata(path).ok()?;
     Some(Facts {
         uid: meta.uid(),
         gid: meta.gid(),

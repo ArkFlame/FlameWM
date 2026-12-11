@@ -172,6 +172,10 @@ pub struct SettingsApplication<T: ControlTransport> {
     drag_writer: Option<control::DragWriter>,
     /// Latest drag value per key that the writer has not acknowledged yet, in arrival order.
     drag_pending: Vec<(String, SettingValue)>,
+    /// Authoritative settings read in flight on its worker; `None` when no read is running.
+    settings_refresh: Option<Receiver<Result<flamewm_api::settings::SettingsSnapshot, String>>>,
+    /// A settings wake arrived while a read was in flight; one more read runs after it lands.
+    settings_refresh_stale: bool,
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once
     /// instead of rewriting all slots on every settle.
     open_picker_rows: std::cell::Cell<Option<theme_picker::PickerKind>>,

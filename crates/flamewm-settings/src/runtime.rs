@@ -172,7 +172,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None
         };
         let refreshed = match scope {
-            SettingsScope::Settings => self.client_mut().refresh_settings(),
+            // Settings reads run on a worker; the result is adopted in `poll_background`.
+            SettingsScope::Settings => return self.request_settings_refresh(document),
             SettingsScope::Displays => self.client_mut().refresh_displays(),
             SettingsScope::Shortcuts => self.client_mut().refresh_shortcuts(),
             SettingsScope::Panels => self.client_mut().refresh_panels(),

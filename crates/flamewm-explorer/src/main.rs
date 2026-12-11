@@ -229,6 +229,10 @@ enum WorkerResult {
     DeviceDone(Result<String,String>),
     /// Paste decision from the system clipboard read; `None` means nothing to paste.
     PasteResolved(Option<(Vec<PathBuf>,bool)>),
+    /// Outcome of "Fix permissions" (recursive owner unlock) run on the aux pool.
+    PermissionsFixed{path:PathBuf,result:Result<(),String>},
+    /// Existing-name count for a paste or drop into a folder that is not on screen, checked on the aux pool.
+    TransferChecked{sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize},
     /// Default-app lookup for a double-clicked file; `Ok(false)` means no default, so the chooser opens.
     OpenResolved{path:PathBuf,result:Result<bool,String>},
     /// Decoded 24px row thumbnail (`None` when the image could not be thumbnailed).
@@ -493,6 +497,8 @@ fn run()->Result<(),String>{
         app.events=Some(app_events);
         app.thumb_queue=Some(thumb_queue);
         app.search=Some(search);
+        // The first frame shows the quick sidebar; the full one (mount table, GVFS shares) follows as WorkerResult::Places.
+        app.reload_places_async();
     }
     // The listing starts before the template decodes, so rows stream in while the window is built.
     app.borrow_mut().scan();

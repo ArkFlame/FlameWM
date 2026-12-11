@@ -27,13 +27,26 @@ impl ExplorerApp {
             return;
         };
         match fix {
-            Fix::FixPermissions => match access::unlock_owned_tree(&diagnosis.path) {
-                Ok(()) => {
-                    self.model.status = format!("Permissions fixed: {}", diagnosis.path.display());
-                    self.navigate(diagnosis.path);
-                }
-                Err(error) => self.model.status = format!("Fix permissions failed: {error}"),
-            },
+            Fix::FixPermissions => {
+                let path = diagnosis.path.clone();
+                // The recursive unlock walks the tree: run it on the aux pool, the result comes back as
+                // `PermissionsFixed`. Without an event loop (tests) it runs in place.
+                let Some((tx, wake)) = self
+                    .events
+                    .as_ref()
+                    .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+                else {
+                    let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
+                    self.permissions_fixed(path, result);
+                    return;
+                };
+                self.model.status = format!("Fixing permissions: {}…", path.display());
+                aux_pool().submit(move || {
+                    let mut wake = wake;
+                    let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
+                    send_wake(&mut wake, &tx, WorkerResult::PermissionsFixed { path, result });
+                });
+            }
             Fix::TakeOwnership | Fix::DeleteAsAdministrator => {
                 // polkit may wait for an authentication agent: run it off the UI thread and report back.
                 let Some((tx, wake)) = self
@@ -53,6 +66,17 @@ impl ExplorerApp {
             }
         }
     }
+    /// Outcome of "Fix permissions": enters the folder on success, otherwise keeps the error in the status.
+    pub(crate) fn permissions_fixed(&mut self, path: PathBuf, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.model.status = format!("Permissions fixed: {}", path.display());
+                self.navigate(path);
+            }
+            Err(error) => self.model.status = format!("Fix permissions failed: {error}"),
+        }
+    }
+
     /// Routes a failed local create/rename (text-only result) to the popup. Returns true when shown.
     pub(crate) fn access_from_completed(&mut self,message:&str)->bool {
         if !access::message_is_access_denied(message) {return false;}

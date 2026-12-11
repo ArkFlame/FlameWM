@@ -538,18 +538,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Steps a percent setting by 5 through the latest-wins drag queue. The base is the queued
+    /// value when one is unacknowledged, so repeats before an ack still advance.
     pub(crate) fn step_percent(
         &mut self,
-        key: &str,
+        key: &'static str,
         direction: i8,
         maximum: u8,
     ) -> Result<(), String> {
-        let current = self.percent_setting(key)?;
+        let current = match self.drag_pending.iter().find(|(queued, _)| queued.as_str() == key) {
+            Some((_, SettingValue::Percent(value))) => *value,
+            _ => self.percent_setting(key)?,
+        };
         let next = i16::from(current) + i16::from(direction) * 5;
         let next = next.clamp(0, i16::from(maximum)) as u8;
-        self.client
-            .apply_setting(key, SettingValue::Percent(next))
-            .map_err(control_error)
+        self.write_drag_value(key, SettingValue::Percent(next))
+            .map(|_| ())
     }
 
     pub(crate) fn step_integer(

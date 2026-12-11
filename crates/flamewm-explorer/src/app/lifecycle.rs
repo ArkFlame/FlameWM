@@ -8,7 +8,8 @@ impl ExplorerApp {
         let mut app=Self {model:Explorer::new(initial),tx,scan_tx,pending_navigation:None,pending_directory_dirty:false,pending_directory_names:None,chooser_tx,chooser:None,convert_picker:None,thumbs:RefCell::new(Thumbnails::default()),thumb_queue:None,thumb_bound:RefCell::new([None;ROW_SLOTS]),hidden:thumbs::HiddenCache::default(),hidden_timer:None,chooser_loading:false,chooser_request:0,places:Vec::new(),context:None,edit:None,field:flamewm_explorer::TextField::default(),rename_target:None,op_path:None,theme:ExplorerTheme::default(),window:(WINDOW_WIDTH as f32,WINDOW_HEIGHT as f32),last_click:None,progress:None,job_view:KioJobClient::connect().ok(),job_path:None,context_on_entry:false,rubber:None,activity:None,busy:false,row_drag:None,drop_folder:None,file_drag_out:None,
             ark_extracts:Vec::new(),drop_zones:Vec::new(),spring:Default::default(),cancel:CancellationToken::new(),menu_overflow:false,context_scroll:0,glide:RowGlide::default(),scroll_origin:0,scroll_ticking:false,scroll_timer:None,list_dirty:false,resize_gate:ResizeGate::default(),resize_flush_scheduled:false,widths:Widths::default(),show_type:false,col_drag:None,scroll_drag:None,column_sort:ColumnSort::default(),typed:String::new(),typed_at:None,
             dialog:None,dialog_focus:0,ark:archive::find_ark().is_some(),search:None,search_id:0,search_text:String::new(),search_running:false,search_rows:None,watch:None,watched:None,device_watch:None,context_place:None,trash_base,places_gen:0,unmounted:Vec::new(),space:RefCell::new(view::SpaceCache::default()),events:None,system_spent:None,remote:RemoteFs::new(RemoteConfig::default()),remote_cancel:None,remote_recent:prefs::load_recent(&prefs::config_dir())};
-        app.reload_places();
+        // Quick sidebar only: no mount table or GVFS listing before the first frame.
+        app.places=build_places_quick(&home,&[],&app.trash_base);
         app
     }
 
@@ -97,7 +98,15 @@ impl ExplorerApp {
 
 /// Sidebar list shared by the synchronous startup build and the background rebuild.
 fn build_places(home:&Path,unmounted:&[bookmarks::BlockDevice],trash_base:&Path)->Vec<Place> {
-    let mut list=places(home,unmounted);
+    with_trash(places(home,unmounted),trash_base)
+}
+
+/// The first-frame sidebar: `build_places` without the mount table and GVFS shares (see `places_quick`).
+fn build_places_quick(home:&Path,unmounted:&[bookmarks::BlockDevice],trash_base:&Path)->Vec<Place> {
+    with_trash(places_quick(home,unmounted),trash_base)
+}
+
+fn with_trash(mut list:Vec<Place>,trash_base:&Path)->Vec<Place> {
     // Trash sits at the end of the Places group, as in the mock.
     let trash=Place{name:"Trash".into(),path:trash_base.join("files"),removable:false,group:PlaceGroup::Places,icon:"trash",device:None};
     let at=list.iter().rposition(|p|p.group==PlaceGroup::Places).map_or(0,|i|i+1);
