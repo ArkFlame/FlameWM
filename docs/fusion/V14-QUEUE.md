@@ -200,3 +200,6 @@ Screencopy timestamp now Clock<Monotonic> (a376da47e6b01a45b) unverified vs wlr 
 
 ## Cursor plane move wired (ae510891ac0ca7e0e) UNBUILT
 drm/mod.rs cursor-only plan site: if plane_move_may_bypass(opt_in, path, plan, identity=current_transform()==Normal, frames.queued, vrr_changing=vrr_candidate!=vrr_enabled) -> compositor.move_cursor_plane(origin). Ok(true) => plane_moved takes the Idle dirty-clear branch; Ok(false)/Err => normal render (Err logged once via log_plane_move_error_once). Flag off identical. CHANGELOG 0.2.35-unreleased + ledger row CUR-PLANE-MOVE (UNVERIFIED). Build checks: smithay drm Error: Display; CursorPath Copy; plan origin assumed output-local physical. Per-output only; other outputs' scene paint still renders. Also: audio-helper publishes snapshot after set_volume/set_mute (a712a867fff1fa83b).
+
+## Review fixes (a6b19c555293f0abc) UNBUILT
+explorer main.rs: `_ => false` (E0004). switcher_thumb_provider.rs: capture_fits_key accepts source size OR thumb_size (pub(crate) in switcher_thumbs.rs) + test render_scaled_thumb_size_capture_is_stored. Check: test helper `request` return type unread. a904b61e0ff0edc95 running: dead serve_screencopy removal, is_none_or, scoped Rect arm refreshes_mirror.
