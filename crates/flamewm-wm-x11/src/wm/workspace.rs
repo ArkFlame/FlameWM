@@ -215,6 +215,15 @@ impl<C: Connection> Wm<'_, C> {
         }
         self.snap_preview.hide(self.conn);
         crate::bump_workspace_generation();
+        // Frames are mapped exactly when visible on the current workspace, so the
+        // pre-change visibility is the "before" state for the reconcile transition check.
+        let current_before = self.current_workspace;
+        let previously_mapped: HashSet<Window> = self
+            .clients
+            .values()
+            .filter(|state| state.visible_on(current_before))
+            .map(|state| state.client)
+            .collect();
         let mut moved = Vec::new();
         if requested < self.workspace_count {
             for state in self.clients.values_mut() {
@@ -245,19 +254,55 @@ impl<C: Connection> Wm<'_, C> {
         self.mark_windows();
         self.publish_workspace_metadata()?;
         self.publish_current_workspace()?;
-        self.reconcile_workspace_visibility()?;
+        self.reconcile_workspace_visibility(&previously_mapped)?;
         Ok(())
     }
 
-    pub(super) fn reconcile_workspace_visibility(&mut self) -> Result<(), ReplyError> {
+    /// Maps or unmaps only the frames whose visibility flipped since `previously_mapped`
+    /// (the clients visible before the change). An already-unmapped frame gets no
+    /// redundant unmap, so no `ignore_unmap` count is left waiting for a notify that
+    /// never comes.
+    pub(super) fn reconcile_workspace_visibility(
+        &mut self,
+        previously_mapped: &HashSet<Window>,
+    ) -> Result<(), ReplyError> {
         let current = self.current_workspace;
         for state in self.clients.values_mut() {
-            if state.visible_on(current) {
+            let was_visible = previously_mapped.contains(&state.client);
+            let Some(should_map) = frame_visibility_delta(was_visible, state.visible_on(current))
+            else {
+                continue;
+            };
+            if should_map {
                 self.conn.map_window(state.frame)?;
             } else {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 self.conn.unmap_window(state.frame)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Applies the map/unmap transition for one client whose workspace membership just
+    /// changed from `was_visible` to its current visibility.
+    pub(super) fn sync_client_visibility(
+        &mut self,
+        client: Window,
+        was_visible: bool,
+    ) -> Result<(), ReplyError> {
+        let current = self.current_workspace;
+        let Some(state) = self.clients.get_mut(&client) else {
+            return Ok(());
+        };
+        let Some(should_map) = frame_visibility_delta(was_visible, state.visible_on(current))
+        else {
+            return Ok(());
+        };
+        if should_map {
+            self.conn.map_window(state.frame)?;
+        } else {
+            state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+            self.conn.unmap_window(state.frame)?;
         }
         Ok(())
     }

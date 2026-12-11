@@ -530,16 +530,18 @@ impl<C: Connection> Wm<'_, C> {
         if window == self.screen().root || self.clients.contains_key(&window) {
             return Ok(());
         }
-        if self
+        let attrs = self
             .conn
             .get_window_attributes(window)
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_none_or(|attrs| attrs.override_redirect)
-        {
+            .and_then(|cookie| cookie.reply().ok());
+        if attrs.as_ref().is_none_or(|attrs| attrs.override_redirect) {
             // Override-redirect popups map without a MapRequest: track them here so later normal
-            // raises keep them above the frame.
-            if self.window_kind(window, true).ok() == Some(WindowKind::Popup) {
+            // raises keep them above the frame. `classify` returns Popup for every
+            // override-redirect window regardless of its type atoms, so attributes that prove OR
+            // skip the type read. Without attributes (window gone or query failed) the type read
+            // still decides.
+            if attrs.is_some() || self.window_kind(window, true).ok() == Some(WindowKind::Popup) {
                 self.popup_windows.insert(window);
             }
             return Ok(());
@@ -660,9 +662,10 @@ impl<C: Connection> Wm<'_, C> {
                 && let Some(state) = self.clients.get_mut(&window)
                 && state.workspace != target
             {
+                let was_visible = state.visible_on(self.current_workspace);
                 state.workspace = target;
                 self.mark_windows();
-                self.reconcile_workspace_visibility()?;
+                self.sync_client_visibility(window, was_visible)?;
             }
             return Ok(());
         }

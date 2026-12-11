@@ -81,6 +81,7 @@ impl<C: Connection> Wm<'_, C> {
         if delivery.send_take_focus {
             self.send_protocol(client, self.atoms.wm_take_focus)?;
         }
+        let was_active = self.active == Some(client);
         self.active = Some(client);
         self.mru.touch(client);
         self.mark_windows();
@@ -89,6 +90,10 @@ impl<C: Connection> Wm<'_, C> {
             Some(tree) => self.publish_client_list_from_tree(
                 super::stack_layer::tree_reusable(!restacked).then_some(tree),
             )?,
+            // Focus-hover on the already-active client changes neither stacking nor membership,
+            // so the root QueryTree behind the client list is skipped. Input focus was already
+            // delivered per the take-focus policy above; SetInputFocus is not re-sent here.
+            None if was_active => {}
             None => self.publish_client_list()?,
         }
         Ok(())
