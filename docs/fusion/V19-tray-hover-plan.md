@@ -1,6 +1,7 @@
 # V19 tray and taskbar hover: why render-x11 plans Full
 
-Status: analysis only, static reading, nothing built or run. No code changed.
+Status: analysis only, static reading, nothing built or run. No code changed by the original analysis.
+Replay change (uncommitted, see "Status: node backdrop region replay" at the end): static review only, not built, not tested, no frame captured.
 
 ## Mechanism
 
@@ -91,3 +92,43 @@ different glass source). It is outside damage_plan.rs.
    This is a configuration change, not a code change.
 
 Status for this slice: BLOCKED for a region-path fix inside damage_plan.rs. The mechanism is identified and documented.
+
+## Status: node backdrop region replay (adversarial review, static only)
+
+Scope reviewed: the uncommitted change that lets a region paint replay a cached blurred `NodeBackdrop`
+(`NodeBackdropCache::cached`, `node_backdrop_cache_key`, `paint_node_backdrop_cached`, `command_bounds_at`,
+`region_supported`, `node_backdrops_replayable`, the `paint_regions` cache check and the `paint_region_commands`
+replay). Nothing was compiled, tested or captured. Compile and test status is UNVERIFIED.
+
+Checked by reading, and holds:
+- Cache key covers rect (device position and size, so panel offset and scale), clipped size, radius (device),
+  blur and opacity. Base (surface and window backdrop) changes force Full through `backdrops`,
+  `surface_backdrop_unchanged` and `region_translucent`. Wallpaper swaps allocate a new pixmap, and window
+  backdrops are generation-tracked. Theme and tint changes are commands: changes below the glass are refused,
+  changes above it are allowed.
+- Chain argument: a replay at frame t is exact because every frame since the last Full paint that stored the
+  entry had the glass at the same index with an identical prefix. Equal-length and unequal-length diffs both
+  charge the first changed index against the last glass, and the diff covers old and new bounds of removed or
+  moved glass. Skip frames keep the backbuffer equal to the command list.
+- Blit clip: the cached blit composites through the region destination clip and does not change it. Clip reset
+  still happens before every copy (`ResetDestinationClip`).
+- FLAMEWM_PARANOID_DAMAGE: the Full paint after a region paint refreshes entries and is the oracle; a stale
+  replay shows up as a paranoid mismatch.
+
+Defect found and fixed:
+- A Full paint that returned an error, or took the GPU whole-frame branch, never reached
+  `finish_node_backdrops`. Its `used` marks and entries survived, so a later Full frame could keep an entry for
+  a node it did not paint, and a region could replay it. `paint_full` now clears the node backdrop cache on any
+  error and on every GPU whole-frame success (`paint_full_phases`, `render/paint_full.rs`).
+
+Documentation corrected: `node_backdrops_replayable` previously said GPU and tile frames "never store" the cache.
+The real protection is that `scaled_paint_path_active()` refuses every glass in those modes.
+
+Open, not closed by reading:
+- Whether the glass blur matches a Full repaint pixel for pixel is still unproven. That needs a paranoid run or a
+  frame capture with glass under a moving panel, and nothing was run here.
+- `surface_backdrop_painted` compares X pixmap ids. Ids are not reused by Xlib within a connection, so the risk is
+  negligible, but it is a check by identity rather than content.
+
+Next unit: build and run `FLAMEWM_PARANOID_DAMAGE=1` with a glass node under an interaction-only hover, and read
+the frame.

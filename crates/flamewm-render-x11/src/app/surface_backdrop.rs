@@ -450,6 +450,16 @@ impl NodeBackdropCache {
             .map(|entry| entry.pixmap)
     }
 
+    /// Pixmap for `node` when its entry was blurred from exactly `key`, without comparing pixels.
+    /// Region replay uses it: it cannot capture the intermediate scene a blur samples, so the planner
+    /// proves that scene unchanged instead (`node_backdrops_replayable`).
+    pub(crate) fn cached(&self, node: u32, key: NodeBackdropKey) -> Option<Pixmap> {
+        self.entries
+            .get(&node)
+            .filter(|entry| entry.key == key)
+            .map(|entry| entry.pixmap)
+    }
+
     /// Stores `pixmap` for `node`; returns the replaced pixmap for the caller to free.
     pub(crate) fn store(
         &mut self,
@@ -645,6 +655,62 @@ impl X11App {
             return Ok(());
         };
         unsafe { xrender.blit_argb32_over(pixmap, clip.0, clip.1, clip.2, clip.3) }
+    }
+
+    /// Clip origin and cache key that `paint_node_backdrop` uses for these device parameters, or
+    /// `None` when the full paint draws nothing for them (no XRender, zero opacity or blur, or the
+    /// rect misses the scene). Mirrors the early returns of `paint_node_backdrop`.
+    pub(crate) fn node_backdrop_cache_key(
+        &self,
+        rect: (i32, i32, u32, u32),
+        radius: u32,
+        blur_percent: u8,
+        opacity: u8,
+    ) -> Option<((i32, i32), NodeBackdropKey)> {
+        if opacity == 0 || blur_percent == 0 || self.xrender.is_none() {
+            return None;
+        }
+        let clip = node_backdrop_clip(rect, (self.width, self.height))?;
+        Some((
+            (clip.0, clip.1),
+            NodeBackdropKey {
+                rect,
+                clip: (clip.2, clip.3),
+                radius,
+                blur_percent,
+                opacity,
+            },
+        ))
+    }
+
+    /// Region replay of a node backdrop: blits the blur that the last full paint stored for `node`.
+    /// It does not capture the backbuffer, because a region replay holds the final previous frame
+    /// there, not the state the blur samples. The planner proves that state unchanged
+    /// (`node_backdrops_replayable`), and the key pins rect, radius, blur and opacity. The blit goes
+    /// through the destination clip the region sets, so it writes only the region's pixels.
+    ///
+    /// # Safety
+    ///
+    /// Same as `paint_node_backdrop`: display thread, between `clear_scene` and `present_scene`.
+    pub(crate) unsafe fn paint_node_backdrop_cached(
+        &mut self,
+        node: u32,
+        rect: (i32, i32, u32, u32),
+        radius: u32,
+        blur_percent: u8,
+        opacity: u8,
+    ) -> Result<(), String> {
+        let Some((origin, key)) = self.node_backdrop_cache_key(rect, radius, blur_percent, opacity)
+        else {
+            return Ok(());
+        };
+        let Some(pixmap) = self.node_backdrops.cached(node, key) else {
+            return Err("node backdrop has no cached blur".to_owned());
+        };
+        let Some(xrender) = self.xrender.as_mut() else {
+            return Ok(());
+        };
+        unsafe { xrender.blit_argb32_over(pixmap, origin.0, origin.1, key.clip.0, key.clip.1) }
     }
 
     /// Frees node backdrops that the finished frame did not paint.

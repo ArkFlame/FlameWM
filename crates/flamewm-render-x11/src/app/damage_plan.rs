@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 use flamewm_render_core::SurfaceDamage;
-use flamewm_render_core::lower::{intersect, scale_rect, stack_bounds};
+use flamewm_render_core::lower::{intersect, node_backdrop_clip, scale_rect, stack_bounds};
 use flamewm_render_core::{
     Color, DamageBuffer, DamageCostInput, DamageStrategy, PaintCommand, Rect,
     choose_damage_strategy, coalesce_bands,
@@ -297,6 +297,18 @@ pub(crate) fn command_bounds_at(
         };
         return pixel_region(rect, viewport);
     }
+    if let PaintCommand::NodeBackdrop { rect, .. } = command {
+        // `paint_node_backdrop` writes only its clipped capture rect: the blur is masked to the node's
+        // shape and composited over that rect and nothing else.
+        let device = super::surface_backdrop::node_device_rect(*rect, scale);
+        let (x, y, width, height) = node_backdrop_clip(device, viewport)?;
+        return Some(PixelRegion {
+            x,
+            y,
+            width,
+            height,
+        });
+    }
     // Reach is in device pixels: the radius and the stroke width are both scaled by `paint`. A stroke is
     // drawn inside its rect, so `max(width, radius)` in device space bounds its ring and AA edge.
     let (rect, reach) = match command {
@@ -350,7 +362,48 @@ fn region_supported(command: &PaintCommand, translucent: bool) -> bool {
     (supported_bounds(command).is_some() && (translucent || opaque_fill(command)))
         || (matches!(command, PaintCommand::Text { .. }) && (translucent || opaque_text(command)))
         || (backdrop_blended(command) && translucent)
+        // A node backdrop is a blur of the scene beneath it, so it needs the same stable base as a
+        // translucent fill. Its replay is gated by `node_backdrops_replayable` in `plan_region_paint`.
+        || (matches!(command, PaintCommand::NodeBackdrop { .. }) && translucent)
         || no_pixel_command(command)
+}
+
+/// Whether every `NodeBackdrop` in `new` may replay its cached blur (`paint_node_backdrop_cached`)
+/// instead of sampling the backbuffer.
+///
+/// A blur reads the scene painted beneath its node at the node's z-stage, and a region paint does
+/// not repaint commands outside the region. So a cached blur stays exact only while every command
+/// before the node is unchanged: each differing pair must sit after the last node backdrop. The
+/// base (surface and window backdrop) is already proven unchanged by the caller. Images carry their
+/// asset `revision`, so a changed asset is a changed command; the proof is still limited to
+/// interaction-only redraws, the same condition `Skip` relies on.
+///
+/// The cache entry was blurred by the last Full frame that painted this node, not by `old`. The
+/// chain holds because a glass present in `old` and `new` sits at the same index, and the prefix
+/// before it is equal (the `first_changed` check covers that index). A frame without glass returns
+/// early, but then the next frame cannot contain the glass at the same index, so it is refused. The
+/// GPU whole-frame painter and the tile plan refuse every glass here through
+/// `scaled_paint_path_active`, so their skipped `finish_node_backdrops` never feeds a replay.
+fn node_backdrops_replayable(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    interaction_only: bool,
+) -> bool {
+    let Some(last) = new
+        .iter()
+        .rposition(|command| matches!(command, PaintCommand::NodeBackdrop { .. }))
+    else {
+        return true;
+    };
+    if !interaction_only || scaled_paint_path_active() {
+        return false;
+    }
+    let first_changed = old
+        .iter()
+        .zip(new)
+        .position(|(before, after)| before != after)
+        .unwrap_or(old.len().min(new.len()));
+    first_changed > last
 }
 
 /// Whether every command in `commands` is region-safe (see [`region_eligible`]).
@@ -361,7 +414,8 @@ pub(crate) fn region_supported_all(commands: &[PaintCommand], translucent: bool)
 }
 
 /// True when every command is an unscaled rect fill or stroke, a text run, an image, a text shadow,
-/// or a clip push or pop. Node backdrops stay on the Full path. Translucent fills, translucent
+/// or a clip push or pop. A node backdrop is admitted only for translucent frames and only when
+/// `node_backdrops_replayable` holds in `plan_region_paint`. Translucent fills, translucent
 /// text, images and text shadows need `translucent` (a stable backdrop).
 ///
 /// A scale other than 1.0 is admitted only by [`region_scale_allowed`], which is opt-in via
@@ -510,6 +564,9 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     // A scaled frame that would run on the GPU whole-frame painter or the tile plan is never a region.
     if input.scale != 1.0 && scaled_paint_path_active() {
         return full("scaled_paint_path");
+    }
+    if !node_backdrops_replayable(old, input.new, input.interaction_only) {
+        return full("node_backdrop_unreplayable");
     }
     if !region_supported_all(old, input.translucent) {
         return full("old_commands_ineligible");
@@ -4038,5 +4095,86 @@ mod tile_strip_wiring_tests {
             ),
             DamagePaintPlan::Full
         );
+    }
+}
+
+#[cfg(test)]
+mod node_backdrop_replay_tests {
+    use super::*;
+    use flamewm_render_core::{Color, Rect};
+
+    fn glass() -> PaintCommand {
+        PaintCommand::NodeBackdrop {
+            rect: Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            radius: 0.0,
+            blur_percent: 20,
+            opacity: 200,
+            node: 7,
+        }
+    }
+
+    fn fill(x: f32) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect {
+                x,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            radius: 0.0,
+        }
+    }
+
+    /// The glass's clipped capture rect is its region bound.
+    #[test]
+    fn glass_bounds_are_its_clipped_capture_rect() {
+        assert_eq!(
+            command_bounds_at(&glass(), (200, 100), 1.0),
+            Some(PixelRegion {
+                x: 10,
+                y: 10,
+                width: 100,
+                height: 40,
+            })
+        );
+    }
+
+    /// Only a change strictly after the last node backdrop keeps its cached blur exact.
+    #[test]
+    fn replay_needs_every_change_after_the_glass() {
+        let old = vec![fill(0.0), glass(), fill(20.0)];
+        let mut after = old.clone();
+        after[2] = fill(40.0);
+        assert!(node_backdrops_replayable(&old, &after, true));
+        assert!(!node_backdrops_replayable(&old, &after, false));
+
+        let mut below = old.clone();
+        below[0] = fill(1.0);
+        assert!(!node_backdrops_replayable(&old, &below, true));
+
+        let mut moved = old.clone();
+        moved[1] = fill(5.0);
+        assert!(!node_backdrops_replayable(&old, &moved, true));
+
+        let mut inserted = old.clone();
+        inserted.insert(1, fill(3.0));
+        assert!(!node_backdrops_replayable(&old, &inserted, true));
+    }
+
+    /// Lists without a node backdrop never need the cached blur.
+    #[test]
+    fn lists_without_glass_are_always_replayable() {
+        assert!(node_backdrops_replayable(&[fill(0.0)], &[fill(1.0)], false));
     }
 }

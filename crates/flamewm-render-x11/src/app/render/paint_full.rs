@@ -50,6 +50,21 @@ impl X11App {
         document: &RuntimeDocument,
         scale: f32,
     ) -> Result<u64, String> {
+        let result = unsafe { self.paint_full_phases(document, scale) };
+        if result.is_err() {
+            // A Full paint that stopped early never reached `finish_node_backdrops`, so its node marks
+            // and entries are unvouched. Drop them all: a region replay must not reuse a blur that no
+            // finished frame produced.
+            self.clear_node_backdrops();
+        }
+        result
+    }
+
+    unsafe fn paint_full_phases(
+        &mut self,
+        document: &RuntimeDocument,
+        scale: f32,
+    ) -> Result<u64, String> {
         let mut count = 0usize;
         for step in full_paint_steps() {
             match step {
@@ -61,6 +76,9 @@ impl X11App {
                         unsafe { self.paint_full_gpu(document, scale) }
                     };
                     if let Some(gpu_count) = gpu {
+                        // The whole-frame painter never runs `FinishBackdrops` and never refreshes node
+                        // blurs, so any retained entry would describe an earlier scene. Drop them.
+                        self.clear_node_backdrops();
                         unsafe { self.present_scene()? };
                         return Ok(gpu_count);
                     }

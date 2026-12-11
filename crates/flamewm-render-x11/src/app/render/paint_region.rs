@@ -103,6 +103,26 @@ impl X11App {
             }) {
                 return Err("unsupported command in region paint".to_string());
             }
+            // A node backdrop replays the blur the last full paint stored. Without that entry the
+            // region cannot be painted exactly, so it falls back to Full before the backbuffer is touched.
+            let uncached_blur = cached.commands.iter().any(|command| match command {
+                PaintCommand::NodeBackdrop {
+                    rect,
+                    radius,
+                    blur_percent,
+                    opacity,
+                    node,
+                } => {
+                    let device = super::surface_backdrop::node_device_rect(*rect, scale);
+                    let radius = (*radius * scale).round().max(0.0) as u32;
+                    self.node_backdrop_cache_key(device, radius, *blur_percent, *opacity)
+                        .is_some_and(|(_, key)| self.node_backdrops.cached(*node, key).is_none())
+                }
+                _ => false,
+            });
+            if uncached_blur {
+                return Err("node backdrop has no cached blur".to_string());
+            }
         }
         if self.xrender.is_none() {
             return Err("region paint needs the XRender backend".to_string());
@@ -240,6 +260,23 @@ impl X11App {
                 }
             }
             visits += 1;
+            if let PaintCommand::NodeBackdrop {
+                rect,
+                radius,
+                blur_percent,
+                opacity,
+                node,
+            } = command
+            {
+                // Replays the cached blur; the destination clip set for this region confines the blit.
+                let device = super::surface_backdrop::node_device_rect(*rect, scale);
+                let radius = (*radius * scale).round().max(0.0) as u32;
+                // SAFETY: same initialized resources as the Full path.
+                unsafe {
+                    self.paint_node_backdrop_cached(*node, device, radius, *blur_percent, *opacity)?
+                };
+                continue;
+            }
             // The GC fallbacks have no picture clip, so they could write outside the region.
             let needs_xft = matches!(
                 command,
