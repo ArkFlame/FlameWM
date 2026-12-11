@@ -193,6 +193,33 @@ impl Samples {
     }
 }
 
+/// Current `/proc/uptime` in centiseconds, truncated like the sampler's whole-second floor. Read
+/// on every arm of an uptime-only card, so the deadline follows the kernel clock across suspend.
+pub(super) fn uptime_centiseconds() -> Option<u64> {
+    let mut text = String::new();
+    fs::File::open("/proc/uptime")
+        .and_then(|mut file| file.read_to_string(&mut text))
+        .ok()?;
+    let seconds = text.split_whitespace().next()?.parse::<f64>().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 100.0) as u64)
+}
+
+/// Milliseconds until `format_uptime` next renders different text. Below one day the text is
+/// `Nm` or `Nh Mm`, so it changes every minute; from one day on it is `Nd Hh`, changing hourly.
+/// Mirrors `flamewm_widgets_core::widget_text::format_uptime`; keep both in step.
+pub(super) fn ms_until_uptime_text_change(uptime_centis: u64) -> u64 {
+    const MINUTE_CENTIS: u64 = 60 * 100;
+    const HOUR_CENTIS: u64 = 60 * MINUTE_CENTIS;
+    const DAY_CENTIS: u64 = 24 * HOUR_CENTIS;
+    let step = if uptime_centis >= DAY_CENTIS {
+        HOUR_CENTIS
+    } else {
+        MINUTE_CENTIS
+    };
+    let next = (uptime_centis / step + 1) * step;
+    (next - uptime_centis) * 10
+}
+
 #[cfg(test)]
 mod generation_tests {
     use super::*;

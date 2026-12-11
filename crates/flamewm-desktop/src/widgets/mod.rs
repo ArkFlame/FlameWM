@@ -230,8 +230,12 @@ pub(crate) struct WidgetState {
     due: Option<Instant>,
     /// Tick rate chosen by the last `arm`; `None` when no widget shows the clock or the date.
     tick: Option<TickRate>,
-    /// Next sampler refresh; `None` when no widget reads CPU, memory, uptime or network.
+    /// Next sampler refresh; `None` when no widget reads CPU, memory or network, or when only
+    /// uptime is read (see `uptime_due`).
     sample_due: Option<Instant>,
+    /// Next uptime refresh for cards that read `%uptime%` and no other procfs stat. Aligned to the
+    /// next change of the drawn uptime text, recomputed from `/proc/uptime` on every arm.
+    uptime_due: Option<Instant>,
     /// Inputs of the last document sync; an equal key skips the sync.
     sync_key: Option<SyncKey>,
     /// True while the desktop window is fully obscured: sampling and document sync are suspended.

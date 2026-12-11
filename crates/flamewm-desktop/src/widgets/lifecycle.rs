@@ -62,6 +62,7 @@ pub(crate) fn set_obscured(
             state.widgets.obscured = true;
             state.widgets.due = None;
             state.widgets.sample_due = None;
+            state.widgets.uptime_due = None;
             state.widgets.wake.set(None);
             Ok(())
         }
@@ -91,6 +92,7 @@ pub(crate) fn poll(
     // Deadlines and a media update are the only reasons to act. Without one, skip the clock read
     // entirely: a widget-free desktop then pays nothing per event flush.
     if state.widgets.sample_due.is_none()
+        && state.widgets.uptime_due.is_none()
         && state.widgets.due.is_none()
         && !state.widgets.media_dirty
     {
@@ -98,15 +100,17 @@ pub(crate) fn poll(
     }
     let now = Instant::now();
     let sampling = state.widgets.sample_due.is_some_and(|due| now >= due);
+    let uptime = state.widgets.uptime_due.is_some_and(|due| now >= due);
     let ticking = state.widgets.due.is_some_and(|due| now >= due);
     let media = std::mem::take(&mut state.widgets.media_dirty);
-    if !sampling && !ticking && !media {
+    if !sampling && !uptime && !ticking && !media {
         return Ok(());
     }
-    if sampling {
+    // `sample` refreshes uptime for an uptime-only deadline and leaves the stat cadence alone.
+    if sampling || uptime {
         state.widgets.sample();
     }
-    if sampling || ticking {
+    if sampling || uptime || ticking {
         state.widgets.arm(now);
     }
     sync_widgets(document, state)

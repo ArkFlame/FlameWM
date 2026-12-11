@@ -16,6 +16,7 @@ impl WidgetState {
             due: None,
             tick: None,
             sample_due: None,
+            uptime_due: None,
             sync_key: None,
             obscured: false,
             covered: false,
@@ -44,12 +45,14 @@ impl WidgetState {
         if self.obscured {
             self.due = None;
             self.sample_due = None;
+            self.uptime_due = None;
             self.wake.set(None);
             return;
         }
         // One pass decides both the sampling need and the tick rate; the old code walked the
         // widget list twice for the same kinds.
-        let (mut sampling, mut second, mut minute, mut day) = (false, false, false, false);
+        let (mut sampling, mut uptime, mut second, mut minute, mut day) =
+            (false, false, false, false, false);
         for widget in self.store.widgets() {
             match widget.kind {
                 WidgetKind::Cpu
@@ -62,7 +65,8 @@ impl WidgetState {
                 // tick, never the 1 Hz one. A date-only template changes just at local midnight.
                 WidgetKind::Custom => {
                     let needs = custom_needs(&widget.template);
-                    sampling |= needs.any_sample();
+                    sampling |= needs.cpu || needs.memory;
+                    uptime |= needs.uptime;
                     minute |= needs.minute;
                     day |= needs.clock && !needs.minute;
                 }
@@ -79,6 +83,20 @@ impl WidgetState {
             }
         }
         self.sample_due = sampling.then(|| self.sample_due.unwrap_or(now));
+        // Uptime-only cards leave the 4 s stat cadence alone: their text changes once a minute
+        // (hourly past one day), so they wake at that boundary. When a stat sampler is already
+        // running it refreshes uptime too, and no second deadline is needed.
+        self.uptime_due = (uptime && !sampling).then(|| {
+            let delay_ms = match uptime_centiseconds() {
+                // Value not sampled yet: the first poll takes it, then the boundary is computed.
+                Some(_) if self.samples.uptime_seconds.is_none() => 1,
+                Some(centis) => ms_until_uptime_text_change(centis),
+                // Unreadable /proc/uptime: fall back to a slow check instead of a zero deadline,
+                // which would spin the reactor.
+                None => 60_000,
+            };
+            Instant::now() + Duration::from_millis(delay_ms)
+        });
         let rate = if second {
             Some(TickRate::Second)
         } else if minute {
@@ -106,8 +124,12 @@ impl WidgetState {
             let clock_now = Instant::now();
             clock_now + Duration::from_millis(delay_ms.max(1))
         });
-        self.wake
-            .set([self.due, self.sample_due].into_iter().flatten().min());
+        self.wake.set(
+            [self.due, self.sample_due, self.uptime_due]
+                .into_iter()
+                .flatten()
+                .min(),
+        );
     }
 
     pub(super) fn sample(&mut self) {
@@ -136,7 +158,8 @@ impl WidgetState {
             }
         }
         self.samples.refresh(cpu, memory, network, uptime);
-        self.sample_due = Some(Instant::now() + SAMPLE_INTERVAL);
+        // An uptime-only refresh (from `uptime_due`) must not start the 4 s stat cadence.
+        self.sample_due = (cpu || memory || network).then(|| Instant::now() + SAMPLE_INTERVAL);
     }
 
     /// O(1): the generation is bumped by `Samples::commit` only when a refresh changes drawn

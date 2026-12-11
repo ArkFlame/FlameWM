@@ -132,6 +132,53 @@ fn custom_clock_and_stat_placeholders_sample_without_second_tick() {
 }
 
 #[test]
+fn uptime_only_custom_samples_on_the_text_boundary_not_the_stat_cadence() {
+    let mut state = custom_state("%uptime%");
+    state.arm(Instant::now());
+    assert_eq!(
+        state.sample_due, None,
+        "uptime alone must not join the 4 s stat cadence"
+    );
+    assert!(
+        state.uptime_due.is_some(),
+        "uptime needs its own text-boundary deadline"
+    );
+    assert_eq!(state.tick, None, "uptime text is not a clock tick");
+
+    state.obscured = true;
+    state.arm(Instant::now());
+    assert_eq!(
+        state.uptime_due, None,
+        "obscured arm drops the uptime deadline"
+    );
+}
+
+#[test]
+fn uptime_with_cpu_keeps_the_stat_cadence_only() {
+    let mut state = custom_state("%cpu% %uptime%");
+    state.arm(Instant::now());
+    assert!(state.sample_due.is_some());
+    assert_eq!(
+        state.uptime_due, None,
+        "the stat sampler already refreshes uptime"
+    );
+}
+
+#[test]
+fn uptime_text_boundary_is_minute_then_hour() {
+    const MINUTE: u64 = 6_000;
+    const DAY: u64 = 8_640_000;
+    // 0 s to the first minute, and a just-before-boundary centisecond is 10 ms away.
+    assert_eq!(ms_until_uptime_text_change(0), 60_000);
+    assert_eq!(ms_until_uptime_text_change(MINUTE - 1), 10);
+    // An exact boundary moves to the following one, never to a zero delay.
+    assert_eq!(ms_until_uptime_text_change(MINUTE), 60_000);
+    // Past one day the text is `Nd Hh`, so the next change is an hour away.
+    assert_eq!(ms_until_uptime_text_change(DAY), 3_600_000);
+    assert_eq!(ms_until_uptime_text_change(DAY - 1), 10);
+}
+
+#[test]
 fn custom_needs_reads_only_named_placeholders() {
     let clock = custom_needs("%time% %DATE% %weekday% %day%");
     assert!(clock.clock);
