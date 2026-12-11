@@ -159,3 +159,7 @@ session.rs set_volume/set_mute Ok arms publish backend.snapshot() via reconcile;
 
 ## Screencopy monotonic timestamp (a376da47e6b01a45b) UNBUILT
 screencopy.rs timestamp() uses smithay Clock<Monotonic> (like presentation_scale.rs); pure split_timestamp_nanos + test. Clock domain vs wlr-screencopy spec unverified (no XML local; matches wp_presentation stamps).
+
+## Switcher card bound tests (ac790b970721ae503) UNBUILT
+control/switcher.rs card_bound_for_focus pure fn (cfg drm) + card_bound_tests; scanout_overlay_veto.rs tests (None vetoes, other output no veto, overlap vetoes, touching edge no veto, 1px overlap vetoes). State::switcher_card_bound itself untested (needs State).
+## Launch feedback: shell file blocked (accept lives in flamewm-applications/src/launch_feedback.rs); tombstone writer dispatched (a83fb3bd0ed354e8f).
