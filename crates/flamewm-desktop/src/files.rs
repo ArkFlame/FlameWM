@@ -24,41 +24,44 @@ pub(crate) fn insert_workspace_after(
 }
 
 /// Collision-safe shortcut: `.desktop` sources are copied with a ` link`
-/// suffix, other sources become symlinks. Pure path math plus direct fs
-/// calls; no shell strings.
+/// suffix, other sources become symlinks. The UI turn only resolves the
+/// source and hands the copy/symlink to the off-turn worker; the worker's
+/// completion sets the dirty flag, so the rescan runs on the reactor turn.
 pub(crate) fn create_shortcut(state: &mut DesktopState) -> Result<(), String> {
-    let selected = selected_menu_id(state);
-    let Some(id) = selected else {
+    let Some(id) = selected_menu_id(state) else {
         return Ok(());
     };
-    let source = state
+    let Some(source) = state
         .model
         .items()
         .find(|item| item.id == id)
-        .map(|item| item.path.clone());
-    let Some(source) = source else {
+        .map(|item| item.path.clone())
+    else {
         return Ok(());
     };
+    state.selection.clear();
+    state.trash.submit(TrashWork::CreateShortcut {
+        source,
+        directory: state.directory.clone(),
+    })
+}
+
+/// Runs on the worker thread: picks the collision-free name, then copies or links. Pure path math plus
+/// direct fs calls; no shell strings.
+fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> {
     let file_name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| "shortcut source has no file name".to_owned())?;
-    let destination = shortcut_destination(&state.directory, &file_name);
+    let destination = shortcut_destination(directory, &file_name);
     if source.extension().and_then(|value| value.to_str()) == Some("desktop") {
-        fs::copy(&source, &destination)
+        fs::copy(source, &destination)
             .map(|_| ())
-            .map_err(|error| format!("copy {}: {error}", destination.display()))?;
+            .map_err(|error| format!("copy {}: {error}", destination.display()))
     } else {
-        std::os::unix::fs::symlink(&source, &destination)
-            .map_err(|error| format!("symlink {}: {error}", destination.display()))?;
+        std::os::unix::fs::symlink(source, &destination)
+            .map_err(|error| format!("symlink {}: {error}", destination.display()))
     }
-    rescan_desktop(state)?;
-    refresh_launchers(state);
-    state.selection.clear();
-    state
-        .selection
-        .select(destination.to_string_lossy().into_owned());
-    Ok(())
 }
 
 /// Freedesktop Trash replaces irreversible deletion. The user's home is
@@ -98,6 +101,8 @@ pub(crate) enum TrashWork {
     MoveToTrash(Vec<PathBuf>),
     /// Empty the user's home trash.
     EmptyHome,
+    /// Copy or link `source` into `directory` under a collision-free name. One outcome.
+    CreateShortcut { source: PathBuf, directory: PathBuf },
 }
 
 /// Off-turn trash executor. A desktop turn only submits work; the worker thread publishes its
@@ -149,6 +154,9 @@ impl TrashJobs {
                             .map(|path| move_entry_to_trash(&path))
                             .collect(),
                         TrashWork::EmptyHome => vec![empty_home_trash()],
+                        TrashWork::CreateShortcut { source, directory } => {
+                            vec![create_shortcut_entry(&source, &directory)]
+                        }
                     };
                     results
                         .lock()

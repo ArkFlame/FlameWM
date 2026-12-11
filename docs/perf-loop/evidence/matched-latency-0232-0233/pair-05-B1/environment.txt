@@ -1,0 +1,19 @@
+scenario=marquee samples=1 date=2026-12-09T15:21:52Z
+commit=c39455cc1
+dirty_commit=12 uncommitted files at sample time
+machine=Linux 7.3.0-11-generic x86_64
+cpu=11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz
+compositor=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.32/usr/bin/flamewm-wayland sha256=42a060909b4ec479767622c366ed8591266b9c71eb549b8ef8344442941f3b89
+candidate_desktop=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.32/usr/bin/flamewm-desktop present=yes sha256=a98099757d75d46c9f2745731401ef20e2c562417dc5d8092263763c7e0e96ec
+terminal=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.32/usr/bin/flamewm-terminal present=yes
+backend=winit display=private-xvfb (no host session touched)
+profiler=FLAMEWM_PROFILE_COMPOSE=1 FLAMEWM_PROFILE=1 interval=1s opt-in FAST_INTERVAL=1 top=16
+display=:1
+xtest_helper=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/scripts/perf/.build/xinject_drag sha256=d9d52380cd640a81caf87bd6158a28656a2d4e406d646abfd40d371e2e024ca1
+script_move=<none> script_drag=<none>
+client=<none>
+xwayland_display=:2
+command=FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_PROFILE_COMPOSE=1 FLAMEWM_PROFILE=1 FLAMEWM_PROFILE_DIR=docs/perf-loop/evidence/matched-latency-0232-0233/pair-05-B1/profiles FLAMEWM_PROFILE_INTERVAL=1 FLAMEWM_PROFILE_FAST_INTERVAL=1 FLAMEWM_PROFILE_TOP=16 /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.32/usr/bin/flamewm-wayland
+desktop_ready=1 desktop=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.32/usr/bin/flamewm-desktop
+xtest=XTEST marquee display=:2 box=160,150-1460,840 planned_ms=1000 motions=124 reversals=10 sweeps=5 elapsed_ms=1006 step_ms=8 inject_start_ms=1632922433 inject_end_ms=1632923639
+sample_start_epoch_ms=1796829723126 sample_end_epoch_ms=1796829724341 sample_elapsed_ms=1215

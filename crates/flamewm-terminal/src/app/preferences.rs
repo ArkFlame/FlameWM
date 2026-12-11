@@ -30,6 +30,14 @@ impl App {
         ));
     }
 
+    /// Per-frame check while settings is open: swaps the font picker to the full list once the background scan
+    /// publishes it. Costs one flag read when there is nothing to do.
+    pub(super) fn poll_font_scan(&mut self) {
+        if let View::Settings(settings) = &mut self.view {
+            settings.poll_fonts(&self.config.font_family);
+        }
+    }
+
     /// Leaves settings. Unsaved previews are dropped: the saved configuration is reloaded from disk.
     pub(super) fn close_settings(&mut self) {
         self.config = saved_config(&self.config_path);

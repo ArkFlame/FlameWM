@@ -1,0 +1,12 @@
+# tick epoch stamp file
+tick=1 epoch_ms=1796831883616
+tick=2 epoch_ms=1796831884821
+tick=3 epoch_ms=1796831885100
+tick=4 epoch_ms=1796831886651
+tick=5 epoch_ms=1796831887878
+tick=6 epoch_ms=1796831888121
+tick=7 epoch_ms=1796831889993
+tick=8 epoch_ms=1796831890133
+tick=9 epoch_ms=1796831891956
+tick=10 epoch_ms=1796831892112
+tick=11 epoch_ms=1796831893145

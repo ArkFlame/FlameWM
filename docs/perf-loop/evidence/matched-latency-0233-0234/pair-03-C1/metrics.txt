@@ -1,0 +1,9 @@
+present_p99_ns=0
+input_dispatch_p99_ns=0
+dispatch_scene_p99_ns=0
+scene_flip_p99_ns=2270000
+phase_sum_p99_ns=2270000
+pss_kb=109573
+render_share=11.9
+wait_share=87.7
+utime_stime_dticks=131 total_dctxt

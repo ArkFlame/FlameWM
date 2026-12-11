@@ -1,0 +1,21 @@
+scoped-scenarios: scenario=marquee evidence=docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1
+# scoped-scenarios: scenario=marquee
+
+- Raw compositor log: `docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1/compositor.log`
+- Per-PID deltas: `docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1/pid-cpu.txt`
+- Environment: `docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1/environment.txt`
+- Profiler files: `docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1/profiles/`
+- Tick epochs: `docs/perf-loop/evidence/matched-latency-0233-0234/pair-06-C1/tick-epochs.txt`
+- Shares are percent of one profiler second (self wall), not absolute CPU.
+- X11 request counters: UNAVAILABLE (no CounterPoint instrumented in an owned X11 request path).
+- Selected tick: tick=11 epoch_ms=1796832077514 overlap_ms=862
+- Effective profiler line in compositor log: INTERVAL_SECS=1 TOP=16
+- Per-PID window: 1.213s (elapsed_ms=1213), bracketed around the workload.
+
+## Composition shares (tick overlapping the sampled window)
+```
+ wmwayland.dispatch.render share=17.2
+ wmwayland.dispatch.wayland share=0.4
+ wmwayland.dispatch.control share=0.1
+ wmwayland.dispatch.flush share=0.1
+ wmwayland.timer share=0.0

@@ -123,6 +123,7 @@ impl App {
                 _ => Row::from(bar),
             });
         }
+        self.poll_font_scan();
         match &self.view {
             View::Terminal => {
                 // The banner takes the top rows of the grid; the grid's bottom rows give way to it.
