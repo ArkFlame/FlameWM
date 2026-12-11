@@ -448,15 +448,10 @@ pub(super) fn execute() -> Result<(), String> {
         Reactor::new().map_err(|error| format!("create reactor: {error}"))?
     };
     drop(total_guard);
+    // The taskbar minute wake is a reactor timer chain that the tick arms only while the clock
+    // is shown (app/timers.rs `minute_chain_arm`); the flag it sets is `clock_due`.
     let clock_due = Arc::new(AtomicBool::new(false));
-    // One self-realigning wall-clock timer: fires only at minute boundaries, so the
-    // displayed "%H:%M" changes on the tick it is due (no free-running second timer).
-    let minute_due = Arc::clone(&clock_due);
-    reactor
-        .register_wall_clock(SystemWallClock, false, move || {
-            minute_due.store(true, Ordering::Release);
-        })
-        .map_err(|error| format!("register clock timer: {error}"))?;
+    let minute_handle = reactor.handle();
     reactor
         .register_timer(
             STARTUP_HEAP_TRIM_DELAY,
@@ -755,7 +750,7 @@ pub(super) fn execute() -> Result<(), String> {
                     // re-borrowing the loop state for every step.
                     let mut state = tick_state.borrow_mut();
                     state.set_output_pointer(pointer);
-                    state.tick(runtime, &clock_due)?;
+                    state.tick(runtime, &clock_due, &minute_handle)?;
                     state.sync_polkit(runtime)?;
                     state.sync_bluetooth(runtime)?;
                     state.tick_tray(runtime);
@@ -1307,7 +1302,7 @@ fn profile_interval_secs() -> u64 {
 mod tests {
     use super::notification_host::{display_text, NOTIFICATION_ARTIFACT};
     use super::*;
-    use flamewm_reactor::WallClockSource;
+    use flamewm_reactor::{SystemWallClock, WallClockSource};
 
     #[test]
     fn wall_clock_is_utc_epoch_millis() {

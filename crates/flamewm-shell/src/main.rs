@@ -22,7 +22,7 @@ use flamewm_dbus_reactor::{BusKind, BusWatch};
 use flamewm_integrations_linux::bluetooth_agent::{BluetoothAgent, BLUETOOTH_AGENT_CAN_ANSWER};
 use flamewm_integrations_linux::notifications;
 use flamewm_integrations_linux::polkit_agent::{AuthOutcome, PolkitAgent, PolkitEvent};
-use flamewm_reactor::{Reactor, SystemWallClock};
+use flamewm_reactor::Reactor;
 use flamewm_shell::async_projection;
 use flamewm_shell::bus_offline;
 use flamewm_shell::icon_loader::{IconLoader, IconTarget};

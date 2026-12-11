@@ -13,7 +13,7 @@ Rows marked "repo" were checked with `rg` against `crates/flamewm-wm-x11/src` an
 | `_NET_WM_BYPASS_COMPOSITOR` | xfwm4 `src/compositor.c:3929`, `src/hints.c:1197` | 0 hits in repo | Low (no unredirect policy hook yet) |
 | `_NET_WM_FULLSCREEN_MONITORS` | icewm `src/wmframe.cc:3470` | 0 hits in repo | Low |
 | XSMP session management | icewm `src/ysmapp.cc:149` (`SmcOpenConnection`) | 0 hits (`SESSION_MANAGER`, `Smc`) | Out of WM scope; session is owned by `flamewm-x11-desktop` |
-| DPMS | xfwm4/icewm: no DPMS call in the scouted WMs; screensaver query only in icewm | Repo uses `x11rb` screensaver only (`idle.rs:80`), DPMS feature not enabled in `flamewm-wm-x11/Cargo.toml` | Medium |
+| DPMS | xfwm4/icewm: no DPMS call in the scouted WMs; screensaver query only in icewm | Lock side is NOT missing DPMS: `crates/flamewm-lock/src/x11.rs:149-189` dlopens `libXext.so.6` at run time and resolves `DPMSEnable`/`DPMSForceLevel`; `set_display_power` (`x11.rs:515`) drives them. WM idle query is the x11rb screensaver `ms_since_user_input` (`crates/flamewm-wm-x11/src/idle.rs:110-111`); `flamewm-wm-x11/Cargo.toml:32` enables `screensaver` only (no `dpms` feature) and the WM makes no DPMS calls. Lock on-path gap analysed in `V19-lock-dpms.md` | Medium (WM: idle-to-lock only; lock: see `V19-lock-dpms.md`) |
 | DAMAGE tracking | xfwm4 `src/compositor.c:3386` (`XDamageCreate`, `XDamageReportNonEmpty`); icewm `src/preview.cc:37` | Used for switcher previews (`wm/mod.rs:552`) only | Medium |
 | XSYNC counters | xfwm4 `src/display.c:132` | Not used | Low |
 | Desktop icon performance | xfdesktop-master, mate-desktop-master | Not scouted in depth this slice | Open |

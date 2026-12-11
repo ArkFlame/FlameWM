@@ -10,6 +10,57 @@ thread_local! {
     /// See `clock_display_cached`.
     static CLOCK_DISPLAY_CACHE: std::cell::Cell<Option<((u64, bool), projection::ClockDisplay)>> =
         const { std::cell::Cell::new(None) };
+    /// Minute chain state `(live id, last id issued)`. Live is 0 while the clock is hidden.
+    static MINUTE_CHAIN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Arms the taskbar minute wake when no chain is live. The chain is a one-shot reactor timer
+/// that re-schedules itself from the wall clock, so it fires on each minute boundary and
+/// realigns after a suspend jump, like the reactor wall-clock timer it replaces. Only the tick
+/// arms it, and only while the clock is shown.
+fn minute_chain_arm(
+    handle: &flamewm_reactor::ReactorHandle,
+    due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (live, last) = MINUTE_CHAIN.with(|chain| chain.get());
+    if live != 0 {
+        return;
+    }
+    let id = last + 1;
+    MINUTE_CHAIN.with(|chain| chain.set((id, id)));
+    minute_chain_schedule(handle, due, id);
+}
+
+/// Stops the live chain. Its pending timer, if any, fires once and then does nothing.
+fn minute_chain_disarm() {
+    MINUTE_CHAIN.with(|chain| {
+        let (_, last) = chain.get();
+        chain.set((0, last));
+    });
+}
+
+fn minute_chain_schedule(
+    handle: &flamewm_reactor::ReactorHandle,
+    due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    id: u64,
+) {
+    use flamewm_reactor::{SystemWallClock, WallClockSource};
+    let delay_ms = flamewm_reactor::wall_clock_delay_ms(SystemWallClock.now_epoch_ms(), false);
+    let next_handle = handle.clone();
+    let next_due = std::sync::Arc::clone(due);
+    let registered = handle.register_timer(
+        std::time::Duration::from_millis(delay_ms.max(1)),
+        move || {
+            if MINUTE_CHAIN.with(|chain| chain.get().0) != id {
+                return;
+            }
+            next_due.store(true, std::sync::atomic::Ordering::Release);
+            minute_chain_schedule(&next_handle, &next_due, id);
+        },
+    );
+    if registered.is_err() {
+        minute_chain_disarm();
+    }
 }
 
 impl ShellLoop {
@@ -23,7 +74,8 @@ impl ShellLoop {
     pub(crate) fn tick(
         &mut self,
         runtime: &mut SurfaceRuntime,
-        clock_due: &std::sync::atomic::AtomicBool,
+        clock_due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reactor: &flamewm_reactor::ReactorHandle,
     ) -> Result<(), UiBackendError> {
         self.drain_raw_press_observations(runtime);
         self.drain_shortcut_results();
@@ -148,17 +200,23 @@ impl ShellLoop {
             self.clock_settings_key = Some(clock_key);
             self.rearm_clock(now_instant);
         }
-        // The reactor minute timer covers minute boundaries and suspend realignment; the
-        // shell deadline covers seconds mode and a hidden clock (it is `None` then).
+        // The minute chain covers minute boundaries and suspend realignment; the shell deadline
+        // covers seconds mode and a hidden clock (it is `None` then).
         let clock_visible = self.clock_next_at.is_some();
         let clock_boundary_due = self.clock_next_at.is_some_and(|at| now_instant >= at);
         let clock_forced =
             std::mem::take(&mut self.time_zone_changed) | settled | clock_settings_changed;
-        // A hidden clock has no visible text: a bare reactor minute flag must not drive a
-        // rearm scan. Forced content/settings changes still realign so becoming visible is exact.
-        let clock_fired = (clock_due.swap(false, Ordering::Acquire) & clock_visible)
-            | clock_boundary_due
-            | clock_forced;
+        // A hidden clock has no visible text: a bare minute flag must not drive a rearm scan.
+        // Forced content/settings changes still realign so becoming visible is exact.
+        // The flag is consumed on every tick. At a minute edge the monotonic deadline and the
+        // minute flag can both fire. Every projection runs after a rearm, so a second that is
+        // already projected means the rearm already targets the next boundary. The flag then
+        // adds nothing: the same boundary, no text write, no heap trim. It counts only for a
+        // second not yet projected (a suspend jump or a late wake).
+        let minute_flag = clock_due.swap(false, Ordering::Acquire) & clock_visible;
+        let minute_fresh =
+            minute_flag && self.clock_projected_sec != Some(Local::now().timestamp());
+        let clock_fired = minute_fresh | clock_boundary_due | clock_forced;
         if clock_fired {
             self.rearm_clock(now_instant);
             // A hidden clock consumes the tick without formatting or repainting a panel.
@@ -232,6 +290,12 @@ impl ShellLoop {
                     }
                 });
             }
+        }
+        // The minute chain runs only while the clock is shown: a hidden clock arms no wake.
+        if self.clock_next_at.is_some() {
+            minute_chain_arm(reactor, clock_due);
+        } else {
+            minute_chain_disarm();
         }
         // Steady state never polls: reconcile signal-flagged domains at most
         // once per tick, after the clock projection above.
