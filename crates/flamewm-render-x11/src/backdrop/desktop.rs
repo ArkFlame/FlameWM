@@ -51,7 +51,7 @@ pub(crate) unsafe fn published_desktop_frame(display: *mut Display) -> Option<De
 /// # Safety
 ///
 /// `display` must be live.
-pub(crate) unsafe fn desktop_frame_atom(display: *mut Display) -> Atom {
+pub(crate) unsafe fn intern_desktop_frame_atom(display: *mut Display) -> Atom {
     let Ok(name) = std::ffi::CString::new(DESKTOP_FRAME_PROPERTY) else {
         return 0;
     };
@@ -92,7 +92,7 @@ impl DesktopFrameCache {
         cached_frame(&self.frame, || {
             if self.atom.get() == 0 {
                 // SAFETY: live display per the contract.
-                self.atom.set(unsafe { desktop_frame_atom(display) });
+                self.atom.set(unsafe { intern_desktop_frame_atom(display) });
             }
             let atom = self.atom.get();
             // SAFETY: live display per the contract; `atom` is interned on it.
@@ -183,7 +183,11 @@ pub(super) unsafe fn root_cardinals(
 /// # Safety
 ///
 /// `display` must be live and `atom` must be interned on it.
-unsafe fn root_cardinals_by_atom(display: *mut Display, atom: Atom, max_words: usize) -> Vec<u32> {
+unsafe fn root_cardinals_by_atom(
+    display: *mut Display,
+    atom: Atom,
+    max_words: usize,
+) -> Vec<u32> {
     let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
     let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
     let mut data: *mut u8 = std::ptr::null_mut();
