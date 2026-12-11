@@ -184,19 +184,20 @@ impl ShellLoop {
                     // repaints nothing.
                     let mut time_changed: Option<bool> = None;
                     for handle in self.surfaces.panel_handles() {
-                        let changed = runtime.with_document(handle, |document| {
+                        let changed =
+                            runtime.with_document(handle, |document| -> Result<bool, String> {
                             if write_date {
-                                self.clock_text_cache
-                                    .set(document, "clock-time", &time_text)?;
+                                self.clock_text_cache.set(document, "clock-time", &time_text)?;
                                 return projection::project_clock_at(document, now, clock)
                                     .map(|()| true);
                             }
                             match time_changed {
                                 None => {
-                                    let first =
-                                        self.clock_text_cache.set(document, "clock-time", &time_text)?;
-                                    time_changed = Some(first);
-                                    Ok(first)
+                                    let fresh = self
+                                        .clock_text_cache
+                                        .set(document, "clock-time", &time_text)?;
+                                    time_changed = Some(fresh);
+                                    Ok(fresh)
                                 }
                                 Some(known) => {
                                     if known {
