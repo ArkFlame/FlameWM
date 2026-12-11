@@ -68,6 +68,12 @@ pub(crate) fn is_double_gap(gap_us: u64, period_us: u64) -> bool {
     period_us > 0 && gap_us.saturating_mul(2) >= period_us.saturating_mul(3)
 }
 
+/// True when a queue lands at least one refresh period after the last vblank (`since >= period`).
+/// An unknown (zero) period is never late.
+pub(crate) fn is_late_queue(since_vblank_us: u64, period_us: u64) -> bool {
+    period_us > 0 && since_vblank_us >= period_us
+}
+
 /// Whole microseconds of `duration`, saturating at `u64::MAX`.
 pub(crate) fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
@@ -101,6 +107,8 @@ pub(crate) struct Counters {
     pub c5_qlat_n: u64,
     /// Queue calls on one output spaced at least 1.5 vblank periods apart.
     pub c6_gap2: u64,
+    /// Queue calls at least one refresh period after the last vblank (queued too late for the next flip).
+    pub late_queue: u64,
     /// Kernel vblank timestamp to handler time in microseconds: last and max of the window.
     pub c7_skew_last_us: u64,
     pub c7_skew_max_us: u64,
@@ -123,6 +131,7 @@ impl Counters {
         c5_qlat_max_us: 0,
         c5_qlat_n: 0,
         c6_gap2: 0,
+        late_queue: 0,
         c7_skew_last_us: 0,
         c7_skew_max_us: 0,
     };
@@ -179,6 +188,10 @@ impl Counters {
         }
     }
 
+    pub(crate) fn record_late_queue(&mut self) {
+        self.late_queue += 1;
+    }
+
     pub(crate) fn record_skew(&mut self, us: u64) {
         self.c7_skew_last_us = us;
         self.c7_skew_max_us = self.c7_skew_max_us.max(us);
@@ -203,7 +216,7 @@ impl Counters {
              c4_phase[0-1,1-4,4-8,8+]={} c4_requests={} c4_queued={} \
              c5[draw,deferred,callback,idle]={} c4_lost={} \
              c5_qlat_last_us={} c5_qlat_max_us={} c5_qlat_n={} \
-             c6_gap2={} c7_skew_last_us={} c7_skew_max_us={}",
+             c6_gap2={} late_queue={} c7_skew_last_us={} c7_skew_max_us={}",
             self.vblanks,
             list(&self.c1),
             list(&self.c2),
@@ -219,6 +232,7 @@ impl Counters {
             self.c5_qlat_max_us,
             self.c5_qlat_n,
             self.c6_gap2,
+            self.late_queue,
             self.c7_skew_last_us,
             self.c7_skew_max_us,
         )
@@ -309,6 +323,12 @@ pub(crate) fn on_queued(slot: usize, started: Instant, period: impl FnOnce() -> 
         shared
             .counters
             .record_queue_latency(micros(now.saturating_duration_since(started)));
+        if let Some(last_vblank) = shared.last_vblank {
+            let since_vblank = micros(now.saturating_duration_since(last_vblank));
+            if is_late_queue(since_vblank, period_us) {
+                shared.counters.record_late_queue();
+            }
+        }
         if let Some(last) = shared.last_queue.get_mut(slot) {
             if let Some(prev) = last.replace(now) {
                 let gap = micros(now.saturating_duration_since(prev));
@@ -507,6 +527,7 @@ mod tests {
             c5_qlat_max_us: 12,
             c5_qlat_n: 13,
             c6_gap2: 14,
+            late_queue: 17,
             c7_skew_last_us: 15,
             c7_skew_max_us: 16,
             ..Counters::ZERO
@@ -519,7 +540,7 @@ mod tests {
              c4_phase[0-1,1-4,4-8,8+]=1,0,0,2 c4_requests=3 c4_queued=1 \
              c5[draw,deferred,callback,idle]=100,20,30,40 c4_lost=4 \
              c5_qlat_last_us=11 c5_qlat_max_us=12 c5_qlat_n=13 \
-             c6_gap2=14 c7_skew_last_us=15 c7_skew_max_us=16"
+             c6_gap2=14 late_queue=17 c7_skew_last_us=15 c7_skew_max_us=16"
         );
     }
 
@@ -555,6 +576,24 @@ mod tests {
             (counters.c7_skew_last_us, counters.c7_skew_max_us),
             (30, 70)
         );
+    }
+
+    #[test]
+    fn late_queue_is_one_period_or_more_after_vblank() {
+        // Exactly one period after the vblank is late.
+        assert!(is_late_queue(16_000, 16_000));
+        assert!(is_late_queue(20_000, 16_000));
+        assert!(!is_late_queue(15_999, 16_000));
+        // Unknown period is never late.
+        assert!(!is_late_queue(u64::MAX, 0));
+    }
+
+    #[test]
+    fn late_queue_counter_counts_each_record() {
+        let mut counters = Counters::ZERO;
+        counters.record_late_queue();
+        counters.record_late_queue();
+        assert_eq!(counters.late_queue, 2);
     }
 
     #[test]
