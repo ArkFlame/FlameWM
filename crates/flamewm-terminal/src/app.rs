@@ -109,6 +109,15 @@ pub enum View {
     Settings(SettingsView),
 }
 
+/// What one applied session event asks of the window loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventOutcome {
+    /// No tabs remain; the window should close.
+    pub closed: bool,
+    /// The frame, or a tab title in the tab strip, may now differ from the last committed frame.
+    pub repaint: bool,
+}
+
 pub struct App {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -260,7 +269,10 @@ impl App {
         TIERS[self.pool_tier]
     }
 
-    pub fn set_window(&mut self, width: u32, height: u32) {
+    /// Records the window size and relayouts. Returns whether the size differs from the last one, so a resize that
+    /// keeps the size (a repeated configure) needs no repaint.
+    pub fn set_window(&mut self, width: u32, height: u32) -> bool {
+        let resized = self.window != (width, height);
         self.window = (width, height);
         let (cols, rows) = self.grid_for(width, height);
         // A new grid size moves every cell, so a selection no longer describes what is drawn.
@@ -276,6 +288,7 @@ impl App {
             }
         }
         self.relayout();
+        resized
     }
 
     /// PTY size for a pane of `cols` x `rows` cells.
@@ -324,8 +337,23 @@ impl App {
 
     /// Applies output or exit from a reader thread. Returns true when no tabs remain and the window should close.
     pub fn session_event(&mut self, event: SessionEvent) -> bool {
+        self.apply_session_event(event).closed
+    }
+
+    /// Applies one session event and reports what the window needs: whether no tabs remain, and whether the frame
+    /// may now show something different. Output always reaches its screen (scrollback, modes and replies included);
+    /// only output the window displays, or a title the tab strip shows, asks for a repaint.
+    pub fn apply_session_event(&mut self, event: SessionEvent) -> EventOutcome {
         match event {
             SessionEvent::Output { id, bytes } => {
+                let shown = self.shows_pane(id);
+                // Background output can only change the tab strip, and only through the title it shows.
+                let title_before = if shown {
+                    None
+                } else {
+                    self.pane(id)
+                        .and_then(|pane| pane.session.screen.title.clone())
+                };
                 if let Some(pane) = self.pane_mut(id) {
                     pane.session.feed(&bytes);
                     pane.session.consumed(bytes.len());
@@ -333,17 +361,38 @@ impl App {
                     pane.session.recycle(bytes);
                 }
                 self.update_banner();
+                let title_moved = !shown
+                    && self
+                        .pane(id)
+                        .is_some_and(|pane| pane.session.screen.title != title_before);
+                EventOutcome {
+                    closed: false,
+                    repaint: shown || title_moved,
+                }
             }
             SessionEvent::Exited { id } => {
                 // Dropping the removed pane reaps the child that ended the reader thread.
                 self.remove_pane(id);
-                if self.tabs.is_empty() {
-                    return true;
+                EventOutcome {
+                    closed: self.tabs.is_empty(),
+                    repaint: true,
                 }
             }
-            SessionEvent::Tick => {}
+            SessionEvent::Tick => EventOutcome {
+                closed: false,
+                repaint: true,
+            },
         }
-        false
+    }
+
+    /// Whether output on pane `id` changes the frame now: the terminal view is up and the pane belongs to the active
+    /// tab. A background tab's pane is projected again when its tab is shown, from the screen it kept.
+    fn shows_pane(&self, id: u64) -> bool {
+        matches!(self.view, View::Terminal)
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.root.contains(id))
     }
 
     fn send_to(&self, id: u64, bytes: Vec<u8>) {

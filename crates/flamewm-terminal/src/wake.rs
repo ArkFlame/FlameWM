@@ -2,9 +2,10 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use crate::app::App;
-use crate::session::SessionEvent;
+use crate::session::{FRAME, SessionEvent};
 
 /// Returned when the last tab closes. The run is a clean exit, not a failure.
 pub const ALL_TABS_CLOSED: &str = "all tabs closed";
@@ -31,6 +32,11 @@ pub struct OutputBacklog {
     global: VecDeque<SessionEvent>,
     /// Slot of the tab served next.
     next: usize,
+    /// Something the window shows may differ from the last committed frame, and no commit has covered it yet.
+    /// Set by applied events and by the caller's `changed`; cleared only by a commit.
+    dirty: bool,
+    /// When the last commit ran. `None` until the first one, so a quiet terminal commits at once.
+    last_commit: Option<Instant>,
 }
 
 impl OutputBacklog {
@@ -88,10 +94,20 @@ impl OutputBacklog {
     }
 }
 
+/// Whether this dispatch commits a frame. Nothing pending means no commit. A drained backlog commits at once, so the
+/// final state of a flood is always shown and a quiet terminal's keystroke echo is never held. While output is still
+/// queued, a commit waits for one `FRAME` after the previous commit; the queued rest re-arms the wake, so later
+/// dispatches keep parsing and the first dispatch past the frame boundary commits.
+#[must_use]
+pub fn commit_due(drained: bool, dirty: bool, since_last_commit: Option<Duration>) -> bool {
+    dirty && (drained || since_last_commit.is_none_or(|elapsed| elapsed >= FRAME))
+}
+
 /// Parses queued session events until the backlog is empty or `OUTPUT_BUDGET` bytes are parsed, then calls `commit`
-/// once if anything changed. Tabs take turns one event at a time, so a flood in one tab cannot starve another tab's
-/// output. `changed` carries changes made outside the channel (settings). An empty queue commits immediately, so a
-/// single keystroke echo is not delayed.
+/// when `commit_due` allows it. Tabs take turns one event at a time, so a flood in one tab cannot starve another tab's
+/// output. `changed` carries changes made outside the channel (settings). Only events that change what the window
+/// shows mark the frame dirty: output on a background tab or a hidden pane does not. A dispatch that leaves output
+/// queued always re-arms the wake, so the backlog drains and the last dirty state is committed when it empties.
 pub fn drain_and_commit(
     app: &mut App,
     backlog: &mut OutputBacklog,
@@ -99,26 +115,37 @@ pub fn drain_and_commit(
     changed: bool,
     commit: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut changed = changed;
     let mut parsed = 0;
     backlog.fill(events);
+    backlog.dirty |= changed;
     while parsed < OUTPUT_BUDGET {
         let Some(event) = backlog.next_event() else {
             break;
         };
-        changed = true;
         if let SessionEvent::Output { bytes, .. } = &event {
             parsed += bytes.len();
         }
-        if app.session_event(event) {
+        let outcome = app.apply_session_event(event);
+        if outcome.closed {
             return Err(ALL_TABS_CLOSED.to_owned());
         }
+        backlog.dirty |= outcome.repaint;
     }
-    if !backlog.is_empty() {
+    let drained = backlog.is_empty();
+    if !drained {
         // The wake socket was drained before this call, so one byte cannot block; it re-dispatches the rest.
         let _ = app.wake.write(&[1]);
     }
-    if changed { commit(app) } else { Ok(()) }
+    let now = Instant::now();
+    let since_last = backlog
+        .last_commit
+        .map(|at| now.saturating_duration_since(at));
+    if !commit_due(drained, backlog.dirty, since_last) {
+        return Ok(());
+    }
+    backlog.dirty = false;
+    backlog.last_commit = Some(now);
+    commit(app)
 }
 
 #[cfg(test)]
@@ -324,6 +351,81 @@ mod tests {
         let (mut app, _tx, rx, _peer, _id) = app_with_tab();
         let frames = Cell::new(0);
         drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, true, |_| {
+            frames.set(frames.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.get(), 1);
+    }
+
+    #[test]
+    fn a_drained_backlog_commits_whatever_the_last_commit_time() {
+        let just = Some(Duration::ZERO);
+        assert!(
+            commit_due(true, true, just),
+            "a quiet terminal shows its echo at once"
+        );
+        assert!(commit_due(true, true, Some(FRAME * 10)));
+        assert!(commit_due(true, true, None));
+    }
+
+    #[test]
+    fn nothing_dirty_never_commits() {
+        assert!(!commit_due(true, false, None));
+        assert!(!commit_due(false, false, None));
+        assert!(!commit_due(false, false, Some(FRAME * 10)));
+    }
+
+    #[test]
+    fn a_first_commit_while_queued_is_not_held() {
+        assert!(commit_due(false, true, None));
+    }
+
+    #[test]
+    fn queued_output_commits_at_most_once_per_frame() {
+        assert!(!commit_due(false, true, Some(Duration::ZERO)));
+        assert!(!commit_due(false, true, Some(FRAME / 2)));
+        assert!(!commit_due(
+            false,
+            true,
+            Some(FRAME - Duration::from_micros(1))
+        ));
+        assert!(
+            commit_due(false, true, Some(FRAME)),
+            "one full frame allows the next commit"
+        );
+        assert!(commit_due(false, true, Some(FRAME * 3)));
+    }
+
+    #[test]
+    fn output_on_a_background_tab_does_not_request_a_frame() {
+        let (mut app, tx, rx, _peer, first) = app_with_tab();
+        app.open_tab(Launch {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: None,
+        })
+        .expect("second cat tab");
+        let second = app.tabs[1].id;
+        app.active = 0;
+        assert_ne!(first, second);
+        tx.send(output(second, b"hidden")).unwrap();
+        let frames = Cell::new(0);
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
+            frames.set(frames.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.get(), 0, "background output projects nothing");
+        assert_eq!(screen_text(&app, second), "hidden", "but is still parsed");
+    }
+
+    #[test]
+    fn output_on_the_active_tab_requests_a_frame() {
+        let (mut app, tx, rx, _peer, id) = app_with_tab();
+        tx.send(output(id, b"shown")).unwrap();
+        let frames = Cell::new(0);
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })

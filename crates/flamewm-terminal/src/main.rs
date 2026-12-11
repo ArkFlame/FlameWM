@@ -256,14 +256,15 @@ fn run() -> Result<(), String> {
                     pressed
                 }
                 UiControllerEvent::Resized { width, height } => {
-                    app.set_window(*width, *height);
+                    // A configure that keeps the size moves nothing, so it asks for no frame.
+                    let resized = app.set_window(*width, *height);
                     if app.pool_tier != tier {
                         // A replacement document starts with no projection: every node is written again.
                         tier = app.pool_tier;
                         document.replace_document(decode_document(UI[tier])?);
                         app.ui = Default::default();
                     }
-                    true
+                    resized
                 }
                 UiControllerEvent::Drag(drag) => app.drag(drag),
                 UiControllerEvent::FocusLost => {
