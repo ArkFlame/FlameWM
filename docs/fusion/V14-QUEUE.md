@@ -404,3 +404,6 @@ lib.rs:265 get_geometry(..).is_ok() only reports queueing (cookie dropped), not 
 
 ## X11 edge-drag pointer reuse (a4479293bc3360c11) UNBUILT
 wm/pointer.rs tick_edge_drag(cached, drained_events): reuses the turn's QueryPointer sample only on the same pending edge with zero drained events; EdgeSample + pure edge_tick_needs_query + 3 tests; event_loop.rs call sites :119/:137 pass sample+drained count, drain_pumped_events now returns the count. Hot-corner query NOT reducible (XIRawMotion has only deltas, no root_x/y). RISK: with corners/shake off and no grab the reused sample may be stale by the hook duration (ms): needs runtime check.
+
+## Cross-review (abb2364f41f6d8897): fixed by me, UNBUILT
+Fixed: widgets/tests.rs struct-update on private `drawn` (E0451) -> default+assign; shell app/dock.rs test import catalog_idle_stale (E0425); widgets/paint_test.rs missing samples.commit() after cpu_percent set; drm/mod.rs drop(pool) before note_cross_copy_failures (borrow). Dispatched: samples-only path dead with per-second clock (render.rs). OPEN: init.rs:119 `let mut decision` unused_mut on non-multi-gpu builds (warning); switcher.rs:268 comment says empty list -> no bound but only empty pointer_layout yields None. Review verified OK: Drm field cfg gating, gpu_failure, crop_into/_with equality, XDamageNotifyFields offsets, catalog revision, icon_node_id.
