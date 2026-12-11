@@ -94,6 +94,9 @@ pub struct LockClient {
     pub(crate) input: crate::seat::SeatInput,
     /// Where a PAM outcome arrives from the worker thread.
     pub(crate) outcomes: Option<std::sync::mpsc::Receiver<crate::pam::Outcome>>,
+    /// Read end of the completion wake: the PAM worker writes one byte after it sends its
+    /// verdict (or drops its end if it dies), so the loop sleeps on the fd instead of polling.
+    pub(crate) outcome_wake: Option<std::os::unix::net::UnixStream>,
     /// User being authenticated.
     pub(crate) username: String,
     /// Hour and minute the clock was last painted with, so the next minute repaints it.
@@ -129,6 +132,7 @@ impl LockClient {
             state: crate::state::LockState::default(),
             input: crate::seat::SeatInput::default(),
             outcomes: None,
+            outcome_wake: None,
             username: String::new(),
             shown_minute: None,
             settings: crate::settings::LockSettings::default(),
@@ -865,8 +869,6 @@ where
             continue;
         }
 
-        // A lock has no other event source, so blocking until the compositor speaks would never
-        // notice a PAM result. Poll the connection for a short interval instead.
         if let Err(error) = queue.dispatch_pending(&mut client) {
             return Err(LockError::Protocol(error.to_string()));
         }
@@ -878,7 +880,9 @@ where
             .flush()
             .map_err(|error| LockError::Protocol(error.to_string()))?;
         if let Some(guard) = connection.prepare_read() {
-            let readable = wait_readable(&connection, client.outcomes.is_some());
+            let wait = wait_for(client.outcomes.is_some());
+            let (readable, _verdict) =
+                wait_readable(&connection, client.outcome_wake.as_ref(), wait);
             if readable && let Err(error) = guard.read() {
                 return Err(LockError::Protocol(error.to_string()));
             }
@@ -974,19 +978,32 @@ impl LockClient {
         let user = self.username.clone();
         let authenticate = std::sync::Arc::clone(&self.authenticate);
         let (tx, rx) = std::sync::mpsc::channel();
-        self.outcomes = Some(rx);
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-lock-pam".to_string())
-            .spawn(move || {
-                let outcome = authenticate(&user, secret.as_str());
-                drop(secret);
-                let _ = tx.send(outcome);
-            });
-        if spawned.is_err() {
-            crate::pam::record_failure("pam", "cannot spawn the PAM authentication worker");
-            if let Some(rx) = self.outcomes.take() {
-                drop(rx);
+        // The wake pair is created first: without it the loop could not learn of a verdict
+        // without polling, so a failure here is treated like a failed spawn.
+        let spawned = match std::os::unix::net::UnixStream::pair() {
+            Ok((mut wake_tx, wake_rx)) => {
+                self.outcomes = Some(rx);
+                self.outcome_wake = Some(wake_rx);
+                std::thread::Builder::new()
+                    .name("flamewm-lock-pam".to_string())
+                    .spawn(move || {
+                        let outcome = authenticate(&user, secret.as_str());
+                        drop(secret);
+                        let _ = tx.send(outcome);
+                        // The byte follows the send, so a woken loop always finds the verdict.
+                        // `write_all` retries an interrupted write, so the wake cannot be lost while
+                        // the verdict waits with no timer. A dead worker drops `wake_tx` instead,
+                        // and the reader sees hang-up.
+                        let _ = std::io::Write::write_all(&mut wake_tx, &[1]);
+                    })
+                    .is_ok()
             }
+            Err(_) => false,
+        };
+        if !spawned {
+            crate::pam::record_failure("pam", "cannot spawn the PAM authentication worker");
+            self.outcomes = None;
+            self.outcome_wake = None;
             self.state
                 .finish(crate::pam::Outcome::Unavailable, std::time::Instant::now());
             self.dirty = true;
@@ -1011,6 +1028,8 @@ impl LockClient {
             }
         };
         self.outcomes = None;
+        // Dropping the reader leaves the poll with no auth fd, so an idle prompt has no fast wake.
+        self.outcome_wake = None;
         match outcome {
             crate::pam::Outcome::Unlocked => eprintln!("flamewm-lock: unlocked"),
             crate::pam::Outcome::Denied => eprintln!("flamewm-lock: authentication denied"),
@@ -1066,36 +1085,52 @@ impl LockClient {
     }
 }
 
-/// Waits up to one tick for `connection` to become readable.
+/// How long the lock loop may sleep on the compositor connection with nothing to do.
 ///
-/// Returns `false` on timeout so the caller can service work that does not arrive on the
-/// Wayland socket, such as a PAM result.
-/// How long the lock loop blocks on the compositor connection. A PAM result arrives on a channel that
-/// does not wake the poll, so a pending authentication is checked every frame; otherwise keys and
-/// compositor events wake the poll themselves and the wait is only a safety net.
-fn poll_timeout(authenticating: bool) -> rustix::event::Timespec {
+/// While a password check runs, its verdict arrives on the wake fd, so the loop sleeps with no
+/// timer at all. Keys and compositor events wake it directly. At the idle prompt the only timed
+/// work is the clock, so the wait ends at the next minute boundary instead of ticking.
+fn wait_for(authenticating: bool) -> Option<std::time::Duration> {
     if authenticating {
-        rustix::event::Timespec {
-            tv_sec: 0,
-            tv_nsec: 16_000_000,
-        }
+        None
     } else {
-        rustix::event::Timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        }
+        Some(crate::native_time::minute_timer_delay())
     }
 }
 
-fn wait_readable(connection: &Connection, authenticating: bool) -> bool {
+fn to_timespec(duration: std::time::Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: duration.as_secs() as _,
+        tv_nsec: duration.subsec_nanos() as _,
+    }
+}
+
+/// Blocks until the compositor socket, the PAM verdict fd, or `timeout` wakes the loop.
+///
+/// Returns `(connection_readable, verdict_ready)`. A poll failure reports neither, and the next
+/// dispatch surfaces the real error. The verdict fd also reports hang-up, which is how a worker
+/// that died without a verdict wakes the loop.
+fn wait_readable(
+    connection: &Connection,
+    outcome_wake: Option<&std::os::unix::net::UnixStream>,
+    timeout: Option<std::time::Duration>,
+) -> (bool, bool) {
     use rustix::event::{PollFd, PollFlags, poll};
     let backend = connection.backend();
     let fd = backend.poll_fd();
-    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-    match poll(&mut fds, Some(&poll_timeout(authenticating))) {
-        Ok(count) => count > 0,
-        // A poll failure is treated as "not ready"; the next dispatch reports the real error.
-        Err(_) => false,
+    let mut fds = vec![PollFd::new(&fd, PollFlags::IN)];
+    if let Some(wake) = outcome_wake {
+        fds.push(PollFd::new(wake, PollFlags::IN));
+    }
+    let timespec = timeout.map(to_timespec);
+    match poll(&mut fds, timespec.as_ref()) {
+        Ok(_) => {
+            let ready = |flags: PollFlags| !flags.is_empty();
+            let connection_ready = ready(fds[0].revents());
+            let verdict_ready = fds.get(1).is_some_and(|fd| ready(fd.revents()));
+            (connection_ready, verdict_ready)
+        }
+        Err(_) => (false, false),
     }
 }
 
@@ -1163,11 +1198,37 @@ mod tests {
     }
 
     #[test]
-    fn the_connection_poll_is_fast_only_while_a_password_check_is_pending() {
-        let fast = super::poll_timeout(true);
-        let idle = super::poll_timeout(false);
-        assert_eq!((fast.tv_sec, fast.tv_nsec), (0, 16_000_000));
-        assert_eq!((idle.tv_sec, idle.tv_nsec), (1, 0));
+    fn a_password_check_waits_on_its_verdict_fd_with_no_timer() {
+        assert_eq!(
+            super::wait_for(true),
+            None,
+            "the verdict fd wakes the loop, so an in-flight check arms no timer"
+        );
+        let idle = super::wait_for(false).expect("the clock needs one wake per minute");
+        assert!(idle <= std::time::Duration::from_secs(60), "{idle:?}");
+    }
+
+    #[test]
+    fn a_worker_byte_wakes_a_poll_on_the_verdict_fd() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::io::Write;
+        let (mut worker, lock) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut fds = [PollFd::new(&lock, PollFlags::IN)];
+        let now = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            poll(&mut fds, Some(&now)).expect("poll"),
+            0,
+            "no verdict yet"
+        );
+        worker.write_all(&[1]).expect("verdict byte");
+        assert_eq!(
+            poll(&mut fds, Some(&now)).expect("poll"),
+            1,
+            "the byte wakes the loop"
+        );
     }
 
     use super::*;
