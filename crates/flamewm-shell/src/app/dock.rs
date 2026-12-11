@@ -1191,19 +1191,23 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         event: &SurfaceEvent,
     ) -> Result<(), UiBackendError> {
-        let slot = event
-            .action
-            .action
-            .strip_prefix("dock.slot.")
-            .and_then(|n| n.parse::<usize>().ok());
+        let slot = (event.action.phase != ActionPhase::Hover)
+            .then(|| {
+                event
+                    .action
+                    .action
+                    .strip_prefix("dock.slot.")
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .flatten();
         let (x, y) = (event.action.x, event.action.y);
         if event.action.phase == ActionPhase::Hover {
             self.dock_pointer(runtime, PointerSurface::Dock, event.action.inside);
         }
-        let pinned_count = self.dock_entries.iter().take_while(|e| e.pinned).count();
         match event.action.phase {
             ActionPhase::Press => {
                 self.close_dock_menu(runtime);
+                let pinned_count = self.dock_entries.iter().take_while(|e| e.pinned).count();
                 self.dock_drag = slot
                     .filter(|n| event.action.button == 1 && *n >= 1 && *n <= pinned_count)
                     .map(|n| DockDrag {

@@ -333,18 +333,26 @@ impl RunCache {
             // A captured scroll moved every visible row up by `shift`: the runs of a row are those of the row below
             // it, so rotate the handles and rebuild only the rows the scroll exposed at the bottom. Reuse needs the
             // absolute window to have advanced by exactly that many lines; a capped scrollback drops lines and keeps
-            // the index, which renumbers the selection, so that case rebuilds. A scrolled-back window also rebuilds:
-            // its top row moves from the live grid into packed scrollback, whose trimmed trailing cells no longer
-            // match a row shaped from the live line.
+            // the index, which renumbers the selection, so that case rebuilds. A scrolled-back window can reuse
+            // only rows already in history: newly captured live lines lose trailing default blanks when packed.
             // Rows edited in the same batch are not a reason to rebuild everything: `changed` already holds them at
             // their post-scroll positions (the damage bitmap rotates with the content), and the partial path below
             // marks exactly those rows, so output that writes and scrolls repaints the exposed and edited rows only.
             if shift > 0
                 && shift < rows
-                && options.view_offset == 0
+                && self.drops == drops
                 && self
                     .top
                     .is_some_and(|old| old.checked_add(shift) == Some(top))
+                && (options.view_offset == 0
+                    || self.top.is_some_and(|old| {
+                        old.checked_add(rows).is_some_and(|end| {
+                            screen
+                                .scrollback_len()
+                                .checked_sub(shift)
+                                .is_some_and(|history| end <= history)
+                        })
+                    }))
             {
                 self.rows.rotate_left(shift);
                 stale[rows - shift..].fill(true);

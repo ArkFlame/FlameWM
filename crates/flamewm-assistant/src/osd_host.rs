@@ -287,7 +287,7 @@ fn tick(
 ) -> Result<(), UiBackendError> {
     // A state change repaints once, including under reducedMotion where no frame ever advances.
     let mut changed = false;
-    for line in host.rx.try_iter().collect::<Vec<_>>() {
+    while let Ok(line) = host.rx.try_recv() {
         if line == state_word(OsdState::Hidden) {
             host.osd.hide();
             frames.borrow_mut().hide();

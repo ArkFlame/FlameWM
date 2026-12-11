@@ -347,6 +347,14 @@ impl ShellLoop {
                     .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden),
                 now,
             ),
+            self.dock_bounce
+                .filter(|_| {
+                    self.dock_stage
+                        .autohide
+                        .as_ref()
+                        .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden)
+                })
+                .map(|(_, bounce)| bounce.expires_at().max(now)),
             self.bluetooth_agent
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),

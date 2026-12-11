@@ -526,6 +526,12 @@ impl LaunchBounce {
         windows_now > self.windows_before
     }
 
+    /// Time at which the hop ends, including while the dock is hidden.
+    #[must_use]
+    pub fn expires_at(&self) -> std::time::Instant {
+        self.started + BOUNCE_PERIOD
+    }
+
     /// Next redraw while the hop runs; `None` once it has ended.
     #[must_use]
     pub fn deadline(&self, now: std::time::Instant) -> Option<std::time::Instant> {

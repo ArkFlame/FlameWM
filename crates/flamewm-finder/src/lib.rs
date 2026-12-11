@@ -20,7 +20,7 @@ mod state;
 mod verbs;
 mod watch;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -502,6 +502,8 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     let window = Rc::new(RefCell::new(app));
     let event_window = Rc::clone(&window);
     let wake_window = Rc::clone(&window);
+    let obscured = Rc::new(Cell::new(false));
+    let event_obscured = Rc::clone(&obscured);
     let incoming: Rc<RefCell<Receiver<Loaded>>> = Rc::new(RefCell::new(receiver));
     let wake_incoming = Rc::clone(&incoming);
 
@@ -528,9 +530,14 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             match event {
                 UiControllerEvent::Action(action) => app.action(action, doc),
                 UiControllerEvent::Key(key) => app.key(key, doc),
+                UiControllerEvent::Visibility { obscured } => {
+                    if event_obscured.replace(*obscured) && !*obscured {
+                        app.paint(doc)?;
+                    }
+                    Ok(())
+                }
                 UiControllerEvent::Resized { .. }
                 | UiControllerEvent::Drag(_)
-                | UiControllerEvent::Visibility { .. }
                 | UiControllerEvent::FocusLost => Ok(()),
             }
         },
@@ -563,7 +570,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     changed = true;
                 }
             }
-            if changed {
+            if changed && !obscured.get() {
                 app.paint(doc)?;
             }
             Ok(())

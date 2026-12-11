@@ -460,8 +460,10 @@ impl Screen {
         // A captured line shifts the window a scrolled-back view shows; record how far so the renderer moves its
         // rows instead of rebuilding them.
         if capture {
+            if !self.dirty_all || self.scroll_shift > 0 {
+                self.scroll_shift = self.scroll_shift.saturating_add(moved);
+            }
             self.dirty_all = true;
-            self.scroll_shift = self.scroll_shift.saturating_add(moved);
         } else {
             // Only the scrolled region changed; rows outside it (a status line, a fixed header) stay clean.
             self.dirty_rows[top..=bottom].fill(true);

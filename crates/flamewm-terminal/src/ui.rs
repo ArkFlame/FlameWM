@@ -106,7 +106,21 @@ impl App {
         let frame = self.frame();
         let pool = self.pool();
         let cell = (self.cell_w, self.cell_h);
-        let written = self.ui.project_rows(doc, pool, cell, &frame);
+        let unchanged = self.ui.rows.len() == pool.rows
+            && self.ui.slots.len() == pool.rows * pool.runs
+            && self.ui.rows.iter().enumerate().all(|(index, previous)| {
+                previous
+                    .as_ref()
+                    .is_some_and(|previous| match frame.get(index) {
+                        Some(row) => Arc::ptr_eq(previous, row) || previous[..] == row[..],
+                        None => previous.is_empty(),
+                    })
+            });
+        let written = if unchanged {
+            Ok(())
+        } else {
+            self.ui.project_rows(doc, pool, cell, &frame)
+        };
         // Give the row buffer back: the next frame clears and refills it instead of allocating a new one.
         self.frame_rows = frame;
         written
