@@ -2353,12 +2353,14 @@ impl Drm {
                 }
                 // An output with no tracked snapshot (new, woken, or redrawn by a scene paint) keeps the dirty
                 // flag it was given: its pixels are not known to match the snapshot the plan would compare.
-                let Some(previous) = out.cursor_snapshot.replace(here) else {
-                    continue;
-                };
+                // The snapshot advances only when the plan can be applied: a skipped plan must leave the
+                // old snapshot so the next diff still sees the move.
                 if !clear_ok {
                     continue;
                 }
+                let Some(previous) = out.cursor_snapshot.replace(here) else {
+                    continue;
+                };
                 let plan = cursor_plane::plan_update(out_path, &previous, &here);
                 // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one atomic
                 // commit and needs no repaint. `false` or `Err` keeps the render path and the dirty flag.

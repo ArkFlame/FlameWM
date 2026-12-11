@@ -127,6 +127,9 @@ struct OutputPower {
     applied_reason: Option<OffReason>,
     in_flight: bool,
     full_damage: bool,
+    /// The in-flight commit is the catch-up after a device rebuild; a failure must not re-light a
+    /// client-off output (the target stays, the retry waits for the next request).
+    catch_up: bool,
 }
 
 impl OutputPower {
@@ -140,6 +143,7 @@ impl OutputPower {
             applied_reason: None,
             in_flight: false,
             full_damage: false,
+            catch_up: false,
         }
     }
 }
@@ -210,7 +214,9 @@ impl PowerRegistry {
         state.in_flight = false;
         state.applied = PowerMode::On;
         state.applied_reason = None;
-        next_apply(output, state)
+        let apply = next_apply(output, state);
+        state.catch_up = apply.is_some();
+        apply
     }
 
     /// Power the hardware last confirmed.
@@ -269,6 +275,10 @@ impl PowerRegistry {
             .get_mut(output)
             .ok_or(PowerError::UnknownOutput)?;
         state.in_flight = false;
+        if std::mem::take(&mut state.catch_up) && !ok {
+            // Keep the client's desired state; no retry here (it would spin inside the commit loop).
+            return Ok(None);
+        }
         if ok {
             if mode == PowerMode::On && state.applied == PowerMode::Off {
                 state.full_damage = true;

@@ -163,9 +163,10 @@ pub(super) fn rebuild(
     let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     // Outputs that did not come back are forgotten. The ones that did keep the client's desired power,
     // and the fresh modeset's On is reconciled with it (a client-off output is turned off again).
-    for name in previous.iter().filter(|name| !live_names.contains(*name)) {
-        state.output_power.disconnect(name);
-    }
+    // An output missing from the rebuilt set may only have failed this scan (skip_connector), so its
+    // power record is kept: forgetting it would light a client-off panel when it returns. A record for
+    // a truly unplugged output is harmless (register keeps it, hardware_reset only visits live names).
+    let _ = &previous;
     for name in &live_names {
         if let Some(apply) = state.output_power.hardware_reset(name) {
             state.output_power.enqueue(vec![apply]);

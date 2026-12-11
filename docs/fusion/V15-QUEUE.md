@@ -37,3 +37,7 @@ output_power.rs: disconnect() drops queued Applies; hardware_reset() keeps desir
 - GLES pool (mxid45cn): accel/gles.rs 4-target per-context RGBA8 pool (size match, eviction, context-loss/drop cleanup); blur passes unchanged; no pool tests.
 - hit_cache (mxid39iz): peek/hover_managed_hit reviewed OK; tests added (hit_cache.rs ~351,379).
 ## Next: cross-review of V15 edits (power/outputs/resume/vrr/idle; gles pool; rec pool).
+
+## V15-017 review fixes (native a1da6baf43d515e0b findings), UNBUILT
+Fixed: output_power catch_up flag (failed catch-up no longer re-lights a client-off output); resume.rs no longer disconnects power for outputs missing from the rebuilt set (a skipped connector would lose its off state); drm/mod.rs cursor_snapshot.replace moved after the clear_ok gate (lost-move pattern).
+Open: scan_connectors LegacyRetryRequired early return skips reset_fullscreen_on_gone_outputs; vrr.rs:16 stale doc; hardware_reset in_flight vs late finish (unreachable, commit synchronous); idle/GLES/rec-pool review mxid7w6s still running; no test for catch_up failure yet.
