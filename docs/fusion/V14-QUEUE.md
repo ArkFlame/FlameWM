@@ -106,3 +106,6 @@ render/mod.rs SCENE_BUFFER take/give (+test); dock_backdrop.rs scene_beneath and
 
 ## Dock pointer early-out (a1be8586e186e210a) UNBUILT
 shell app/dock.rs: dock_idle extracted from sync_dock; DockStage.pointer_last; pure pointer_state_changed (+5 tests); dock_pointer skips sync_dock when unchanged and idle. Verify with cargo test -p flamewm-shell and clippy Option<AutoHide> compare when ban lifts.
+
+## Output-return fullscreen flag (a3b48d2e66c4526d7) UNBUILT
+handlers.rs: set_fullscreen_requested marks then delegates to reapply_fullscreen_on (no mark); state/mod.rs:1461 uses reapply_fullscreen_on. model.remove drops the record on unmap (traced). set_fullscreen_id still relies on save/restore (cleaner: switch it to reapply_fullscreen_on).
