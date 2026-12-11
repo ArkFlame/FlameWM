@@ -58,10 +58,15 @@ pub(crate) fn run_probe_child() -> String {
         return "GPU check: flamewm-render-x11 could not be started".to_owned();
     };
     let deadline = Instant::now() + Duration::from_secs(10);
+    // Exponential backoff from 5 ms to 50 ms: a fast probe exits quickly, a slow one is polled cheaply.
+    let mut pause = Duration::from_millis(5);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

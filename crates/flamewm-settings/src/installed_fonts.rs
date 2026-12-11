@@ -278,11 +278,16 @@ fn run_fc_list(limit: Duration) -> Option<String> {
         text
     });
     let deadline = Instant::now() + limit;
+    // Exponential backoff from 5 ms to 50 ms between polls; the deadline and kill path are unchanged.
+    let mut pause = Duration::from_millis(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return reader.join().ok(),
             Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
