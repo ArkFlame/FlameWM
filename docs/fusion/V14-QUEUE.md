@@ -224,3 +224,9 @@ Retained outline path reachable by default only if wm-wayland advertises desktop
 
 ## Input activity wake (ab0d949ab6aade034, a48fbc64c9291296c) UNBUILT
 input/activity.rs (pure counts_as_activity, State::note_input_activity; zero-delta relative motion filtered, -0.0 tested); process_input uses one gated call; drm/input.rs PointerMotion arm + VT-switch branch note activity; input/mod.rs `pub(crate) mod activity`. BEHAVIOUR CHANGE: DeviceAdded/Removed, TouchFrame, switch/special events no longer count as activity (confirm hotplug-wake intent). Needs compile check: generic I in counts_as_activity_event.
+
+## Dock slide blur (a6c3696ce8e30b2cf) UNBUILT
+dock.rs: place_dock computes moving=dock_offset_moving(offset) (0<o<1); apply_dock_backdrop keyed on shown rect while moving (backdrop_key_rect), one exact recompose on settle (backdrop_settles clears cache); DockStage.backdrop_moving; set_dock_hover_scale uses 2-slot stack array; tests backdrop_motion_tests. CAVEAT: mid-slide backdrop is shown-rect snapshot, may misalign until settle; slides opt-in (SLIDE_ENABLED=false) so inactive by default. Source-text guard strings preserved.
+
+## logind lock signals (a477a191bc73ec276) UNBUILT
+logind/system.rs: SessionLockEvent{Lock,Unlock}, session_signal_rule, SystemBus::subscribe_session_lock (+2 tests). drm/init.rs: SleepLockConfig/SleepLockAction/sleep_lock_policy (lock on suspend only with setting AND lock client; default none) + 5 tests. WIRING LEFT: logind.rs root (Bus default method, LogindSession lock queue, subscribe after bus.subscribe_sleep ~696, take_session_lock_events), drm/init.rs loop ~315 drain + Prepare policy, session_lock.rs request path. NOTE: compositor has no lock launcher and no lock-on-sleep config key exists; never lock without a lock client (screen would blank with no unlock).
