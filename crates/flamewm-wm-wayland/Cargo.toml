@@ -52,7 +52,7 @@ log = "0.4"
 tracing = "0.1"
 # xcursor theme files for the compositor-drawn pointer; already in the graph through winit.
 xcursor = "0.3"
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["event", "process"] }
 dbus = { workspace = true, optional = true }
 # Feature-minimal by audit: backend_winit (nested backend in main.rs), backend_egl +
 # renderer_glow (GlowRenderer in drm/mod.rs and clip.rs), wayland_frontend (reexported

@@ -141,6 +141,7 @@ impl MarqueeLayer {
             return false;
         }
         self.ring.clear();
+        self.drawn_at = None;
         true
     }
 
@@ -173,9 +174,7 @@ impl MarqueeLayer {
         let known = self.drawn_at == Some((desktop, output));
         let before = self.ring_rects(desktop);
         self.hide();
-        let damage = self.damage_from(&before, desktop, output, known);
-        self.drawn_at = None;
-        damage
+        self.damage_from(&before, desktop, output, known)
     }
 
     /// Stroke damage from `before` to the ring now shown, clipped to `output`. `known` is false
@@ -501,7 +500,7 @@ mod tests {
         layer.show_in(RECT, (0, 0), small);
         let damage = layer.show_in(Rect { x: 15, ..RECT }, (0, 0), small);
         let MarqueeDamage::Edges(pieces) = damage else {
-            panic!("a known old outline reports exact edges: {damage:?}");
+            panic!("a known old outline reports exact edges");
         };
         assert!(!pieces.is_empty(), "a real move damages something");
         for &(x, y, w, h) in &pieces {
@@ -516,7 +515,7 @@ mod tests {
         let before = layer.ring_rects((0, 0));
         let damage = layer.hide_in((0, 0), OUTPUT);
         let MarqueeDamage::Edges(pieces) = damage else {
-            panic!("a known old outline reports exact edges: {damage:?}");
+            panic!("a known old outline reports exact edges");
         };
         for y in 0..140 {
             for x in 0..230 {

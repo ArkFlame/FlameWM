@@ -801,7 +801,7 @@ mod tests {
         });
         assert_eq!(layout.lines.len(), 1);
         let line = &layout.lines[0];
-        assert_eq!(&*line.text, text);
+        assert_eq!(&*line.text, text.as_str());
         assert!(
             (line.width - fake(&line.text, 13.0, 400)).abs() < 0.5,
             "line width {} vs whole-line measure {}",
@@ -1070,5 +1070,97 @@ mod tests {
             assert!(inner_width > first.lines[0].width * 3.9);
             assert_eq!(layout_pass_count() - before, 2);
         });
+    }
+
+    /// A cache hit returns the very same shared layout; a miss builds a different one.
+    #[test]
+    fn layout_cache_hit_shares_the_layout_and_miss_does_not() {
+        clear_layout_cache();
+        let first = layout_styled(
+            "shared",
+            13.0,
+            REGULAR_WEIGHT,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        let hit = layout_styled(
+            "shared",
+            13.0,
+            REGULAR_WEIGHT,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        assert!(Rc::ptr_eq(&first, &hit));
+        let miss = layout_styled(
+            "other",
+            13.0,
+            REGULAR_WEIGHT,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        assert!(!Rc::ptr_eq(&first, &miss));
+    }
+
+    /// Borrowed lookup compares every key field: identical text and parameters match, a prefix or
+    /// any changed parameter does not.
+    #[test]
+    fn borrowed_key_matches_only_the_identical_stored_key() {
+        let stored = LayoutKey {
+            text: "hello".to_owned(),
+            size_bits: 13.0f32.to_bits(),
+            weight: REGULAR_WEIGHT,
+            avail_bits: 100.0f32.to_bits(),
+            wrap: TextWrap::Wrap,
+            break_anywhere: false,
+            overflow: TextOverflow::Clip,
+            measure: MeasureSource::Fontdue,
+        };
+        let borrowed = LayoutKeyRef {
+            text: "hello",
+            size_bits: stored.size_bits,
+            weight: stored.weight,
+            avail_bits: stored.avail_bits,
+            wrap: stored.wrap,
+            break_anywhere: stored.break_anywhere,
+            overflow: stored.overflow,
+            measure: stored.measure,
+        };
+        assert!(borrowed.matches(&stored));
+        assert_eq!(
+            hash_key(&borrowed),
+            hash_key(&LayoutKeyRef {
+                text: "hello",
+                ..borrowed
+            })
+        );
+        for changed in [
+            LayoutKeyRef {
+                text: "hell",
+                ..borrowed
+            },
+            LayoutKeyRef {
+                text: "hello!",
+                ..borrowed
+            },
+            LayoutKeyRef {
+                weight: 700,
+                ..borrowed
+            },
+            LayoutKeyRef {
+                avail_bits: 101.0f32.to_bits(),
+                ..borrowed
+            },
+        ] {
+            assert!(
+                !changed.matches(&stored),
+                "{changed:?} matched {stored:?}"
+            );
+        }
     }
 }

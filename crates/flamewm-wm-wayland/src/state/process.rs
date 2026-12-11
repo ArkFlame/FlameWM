@@ -1,4 +1,6 @@
 use super::*;
+use rustix::event::{PollFd, PollFlags};
+use std::os::fd::OwnedFd;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 
@@ -16,15 +18,28 @@ struct SignalRequest {
     socket: String,
 }
 
-/// Waits for `child` up to `deadline`, polling `try_wait`. On timeout the child is killed and
-/// reaped, so one hung program never blocks the worker's queue.
+/// Budget left in a `deadline` that started `elapsed` ago; zero once it is spent.
+fn remaining_budget(deadline: Duration, elapsed: Duration) -> Duration {
+    deadline.saturating_sub(elapsed)
+}
+
+/// Waits for `child` up to `deadline`. When a pidfd can be opened the wait blocks on it for the
+/// remaining budget, so the exit wakes the thread at once; otherwise it falls back to polling
+/// `try_wait` every `poll`. On timeout the child is killed and reaped, so one hung program never
+/// blocks the worker's queue.
 fn wait_bounded(child: &mut Child, deadline: Duration, poll: Duration) -> std::io::Result<()> {
     let start = Instant::now();
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(child),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok();
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());
         }
-        if start.elapsed() >= deadline {
+        let left = remaining_budget(deadline, start.elapsed());
+        if left.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::new(
@@ -32,7 +47,32 @@ fn wait_bounded(child: &mut Child, deadline: Duration, poll: Duration) -> std::i
                 format!("still running after {deadline:?}; killed"),
             ));
         }
-        std::thread::sleep(poll);
+        let blocked = pidfd
+            .as_ref()
+            .is_some_and(|fd| wait_readable(fd, left).is_ok());
+        if !blocked {
+            std::thread::sleep(poll.min(left));
+        }
+    }
+}
+
+/// Blocks until `fd` reports readable (a pidfd is readable once its process has exited) or until
+/// `budget` runs out. An interrupted poll counts as a wake-up; the caller re-checks the deadline.
+fn wait_readable(fd: &OwnedFd, budget: Duration) -> rustix::io::Result<()> {
+    let timeout = poll_timeout(budget);
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(_) => Ok(()),
+        Err(error) if error == rustix::io::Errno::INTR => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Converts a budget into the `Timespec` that `rustix::event::poll` takes.
+fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
+    rustix::time::Timespec {
+        tv_sec: budget.as_secs() as _,
+        tv_nsec: budget.subsec_nanos() as _,
     }
 }
 
@@ -241,6 +281,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_budget_counts_down_and_stops_at_zero() {
+        let deadline = Duration::from_secs(30);
+        assert_eq!(
+            remaining_budget(deadline, Duration::from_secs(4)),
+            Duration::from_secs(26)
+        );
+        assert_eq!(remaining_budget(deadline, deadline), Duration::ZERO);
+        assert_eq!(
+            remaining_budget(deadline, Duration::from_secs(31)),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn wait_bounded_kills_a_hung_child_at_the_deadline() {

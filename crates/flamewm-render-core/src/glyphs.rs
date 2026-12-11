@@ -874,8 +874,11 @@ impl Run<'_> {
                 (&rest[..split], &rest[split..])
             };
             let shaped = self.shape_chunk(chunk);
-            let steps =
-                Arc::clone(shaped.steps.get_or_init(|| Arc::new(self.measure_steps(chunk))));
+            let steps = Arc::clone(
+                shaped
+                    .steps
+                    .get_or_init(|| Arc::new(self.measure_steps(chunk))),
+            );
             let boundary = match (prev, chunk.chars().next()) {
                 (Some(left), Some(first)) => self.kern(left, first),
                 _ => 0.0,
@@ -1880,7 +1883,10 @@ mod tests {
         cache.insert(hash, shaped_entry(&key, "one"));
         cache.insert(hash, shaped_entry(&key, "two"));
         assert!(cache.get(hash, &key, "one").is_some(), "first way survives");
-        assert!(cache.get(hash, &key, "two").is_some(), "second way survives");
+        assert!(
+            cache.get(hash, &key, "two").is_some(),
+            "second way survives"
+        );
         assert_eq!(cache.len(), 2);
         // "one" was just used; a third colliding run must evict "two".
         let _ = cache.get(hash, &key, "one");
@@ -1900,14 +1906,11 @@ mod tests {
         let text = "ab cd ef";
         assert_eq!(chunk_split(text, 5, |_, _| 0.0), Some(5));
         // A kerned pair at 4 falls back to the last zero-kern boundary.
-        assert_eq!(
-            chunk_split(text, 4, |left, right| if left == 'c' && right == 'd' {
-                1.0
-            } else {
-                0.0
-            }),
-            Some(3)
-        );
+        let kerned = |left: char, right: char| match (left, right) {
+            ('c', 'd') => 1.0,
+            _ => 0.0,
+        };
+        assert_eq!(chunk_split(text, 4, kerned), Some(3));
         // No zero-kern boundary at all: the run stays uncached.
         assert_eq!(chunk_split(text, 5, |_, _| 1.0), None);
         // A boundary inside one grapheme cluster is never chosen: CR LF and non-ASCII.

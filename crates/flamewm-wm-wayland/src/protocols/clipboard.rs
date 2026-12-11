@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use flamewm_api::clipboard::ClipboardHistoryEntry;
+use rustix::event::{PollFd, PollFlags};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use smithay::input::Seat;
@@ -467,9 +468,6 @@ impl State {
 pub const MAX_PASTE_WRITERS: usize = 8;
 /// Overall time one paste writer may spend delivering its text before its fd is closed.
 pub const PASTE_WRITE_DEADLINE: Duration = Duration::from_secs(5);
-/// Smallest and largest sleep between retries while the reader's pipe is full.
-const BACKOFF_MIN: Duration = Duration::from_micros(200);
-const BACKOFF_MAX: Duration = Duration::from_millis(10);
 /// Paste writer threads currently alive.
 static PASTE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -510,32 +508,47 @@ fn set_nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
 }
 
 /// Writes all of `bytes` to `fd` without blocking the thread indefinitely. While the reader's pipe
-/// is full, it retries with capped backoff and gives up at `deadline`. The caller owns the fd and
-/// closes it by dropping it.
+/// is full, it waits for the fd to become writable, bounded by the time left before `deadline`.
+/// The caller owns the fd and closes it by dropping it.
 fn write_bounded(fd: &OwnedFd, bytes: &[u8], deadline: Instant) -> Result<(), WriteStop> {
     set_nonblocking(fd).map_err(|_| WriteStop::Failed)?;
     let mut written = 0;
-    let mut backoff = BACKOFF_MIN;
     while written < bytes.len() {
         match rustix::io::write(fd, &bytes[written..]) {
             Ok(0) => return Err(WriteStop::Failed),
-            Ok(n) => {
-                written += n;
-                backoff = BACKOFF_MIN;
-            }
+            Ok(n) => written += n,
             Err(error) if error == Errno::INTR => {}
             Err(error) if error == Errno::AGAIN => {
-                let now = Instant::now();
-                if now >= deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     return Err(WriteStop::Deadline);
                 }
-                std::thread::sleep(backoff.min(deadline - now));
-                backoff = (backoff * 2).min(BACKOFF_MAX);
+                wait_writable(fd, left).map_err(|_| WriteStop::Failed)?;
             }
             Err(_) => return Err(WriteStop::Failed),
         }
     }
     Ok(())
+}
+
+/// Blocks until `fd` is writable or `budget` runs out. An interrupted poll counts as a wake-up; the
+/// caller re-checks the deadline. A reader hang-up surfaces as `EPIPE` on the next write.
+fn wait_writable(fd: &OwnedFd, budget: Duration) -> rustix::io::Result<()> {
+    let timeout = poll_timeout(budget);
+    let mut fds = [PollFd::new(fd, PollFlags::OUT)];
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(_) => Ok(()),
+        Err(error) if error == Errno::INTR => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Converts a budget into the `Timespec` that `rustix::event::poll` takes.
+fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
+    rustix::time::Timespec {
+        tv_sec: budget.as_secs() as _,
+        tv_nsec: budget.subsec_nanos() as _,
+    }
 }
 
 /// Writes kept text into a paste's fd on a worker thread, bounded in time and in live writers.
@@ -565,6 +578,16 @@ pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_timeout_splits_the_budget_into_seconds_and_nanoseconds() {
+        let split = poll_timeout(Duration::from_millis(1500));
+        assert_eq!(split.tv_sec as i64, 1);
+        assert_eq!(split.tv_nsec as i64, 500_000_000);
+        let sub_second = poll_timeout(Duration::from_micros(250));
+        assert_eq!(sub_second.tv_sec as i64, 0);
+        assert_eq!(sub_second.tv_nsec as i64, 250_000);
+    }
 
     #[test]
     fn a_held_lock_hides_clipboard_history() {
