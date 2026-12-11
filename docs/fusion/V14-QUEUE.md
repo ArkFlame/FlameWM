@@ -26,3 +26,6 @@ G3: windowed game never direct-scans (drm/mod.rs:397-399 not_fullscreen); fullsc
 G4: throttle no-op: events.rs:957/969/980 pass same output as primary, so OCCLUDED_FRAME_INTERVAL/COVER_STREAKS never apply (CPU cost only).
 G5-G7: deferred/keep_callback, classify_commit, opt-in pacing: no skip found.
 STATUS: G1/G2 blocked on drm/mod.rs single-writer (agent a7c0f594297176d9f owns drm/{mod,resume,outputs}.rs). Dispatch after it finishes.
+
+## Capture resync stamp (agent abdfc4d303f5b7827) UNBUILT
+state/mod.rs capture_resync_pending bool->Option<u64>; capture.rs on_client_cursor_image stamps generation, drain_capture_resync drops stale (resync_applies, 3 tests). Stale dropped, not re-armed. RISK: if game does not resend cursor after return and HIDDEN_CURSOR cleared elsewhere, capture resumes only on next cursor image. Needs hardware check.
