@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::WindowModel;
+use crate::model::{FullscreenIntent, WindowModel};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 
 fn decorated() -> Decorations {
@@ -155,4 +155,21 @@ fn ring_radius_matches_the_client_clip_radius() {
     assert_eq!(ring(&model), 0, "maximized is square");
     model.set_fullscreen(1, work, true);
     assert_eq!(ring(&model), 0, "fullscreen is square");
+    assert!(!outline_allowed(Mode::Fullscreen, false), "fullscreen draws no ring");
+}
+
+/// Fullscreen and an inferred borderless cover draw no ring; a windowed placement keeps it.
+#[test]
+fn ring_is_skipped_for_fullscreen_and_borderless_cover() {
+    assert!(outline_allowed(Mode::Normal, false));
+    assert!(outline_allowed(Mode::Maximized, false));
+    assert!(!outline_allowed(Mode::Fullscreen, false));
+    assert!(!outline_allowed(Mode::Normal, true));
+    let work = Rect::new(0, 0, 300, 200);
+    let mut model = WindowModel::new(1);
+    model.add(1, Rect::new(10, 40, 300, 200), 0);
+    model.set_fullscreen_on(1, None, work, true, FullscreenIntent::Borderless);
+    let window = model.get(1).expect("window");
+    assert!(window.borderless_cover(), "inferred cover");
+    assert!(!outline_allowed(window.mode, window.borderless_cover()));
 }

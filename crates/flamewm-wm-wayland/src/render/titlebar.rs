@@ -1137,6 +1137,16 @@ pub(super) fn outline_radius(managed: &Managed) -> u8 {
     u8::try_from(radius.min(i32::from(u8::MAX))).unwrap_or(u8::MAX)
 }
 
+/// Whether a window draws the outline ring. A fullscreen window (an explicit request, or an
+/// Alt+Enter toggle, which both produce `Mode::Fullscreen` on X11 and Wayland) and an inferred
+/// borderless cover fill the output edge to edge, so a ring would only trace the output edge.
+/// Every other placement keeps its ring, including a borderless detached window that is not a
+/// cover.
+#[must_use]
+pub(super) fn outline_allowed(mode: Mode, borderless_cover: bool) -> bool {
+    !matches!(mode, Mode::Fullscreen) && !borderless_cover
+}
+
 #[cfg(test)]
 pub(super) fn chrome_pixels(
     width: i32,

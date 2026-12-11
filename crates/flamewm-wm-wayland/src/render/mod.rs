@@ -1744,14 +1744,16 @@ fn scene_elements_with(
                         let mut dl = stage_timers::Lap::detail(!capture);
                         // Front-to-back list: the outline comes first in this window's group, so the ring
                         // sits above the client and the titlebar and above every window behind it.
-                        decorations.outline_elements_into(
-                            renderer,
-                            id,
-                            frame,
-                            outline_radius(managed),
-                            scale,
-                            out,
-                        );
+                        if outline_allowed(managed.mode, managed.borderless_cover()) {
+                            decorations.outline_elements_into(
+                                renderer,
+                                id,
+                                frame,
+                                outline_radius(managed),
+                                scale,
+                                out,
+                            );
+                        }
                         dl.mark(stage_timers::Stage::Outline);
                         let window_backdrop = !capture
                             && window_needs_backdrop(
