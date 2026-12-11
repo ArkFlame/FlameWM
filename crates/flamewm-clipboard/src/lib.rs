@@ -43,9 +43,11 @@ use x11rb::{CURRENT_TIME, NONE};
 const GET_TIMEOUT: Duration = Duration::from_millis(500);
 /// Largest value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
 const MAX_READ_BYTES: usize = 1 << 20;
-/// Request length in 32-bit units: enough to see one byte past the cap, so an oversize value is
-/// detected through `bytes_after` instead of being pulled in full.
-const READ_UNITS: u32 = (MAX_READ_BYTES / 4 + 1) as u32;
+/// Request length in 32-bit units for a `limit`-byte cap: enough to see one byte past the cap, so an
+/// oversize value is detected through `bytes_after` (or its length) instead of being pulled in full.
+const fn read_units(limit: usize) -> u32 {
+    (limit / 4 + 1) as u32
+}
 const DATA_PROPERTY: &str = "FLAMEWM_CLIPBOARD_DATA";
 const UTF8_STRING: &str = "UTF8_STRING";
 const STRING: &str = "STRING";
@@ -110,24 +112,34 @@ impl Clipboard {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
         let primary = requester.primary;
-        if let Some(bytes) = requester.read_selection(primary, requester.utf8_string, deadline)? {
+        if let Some(bytes) =
+            requester.read_selection(primary, requester.utf8_string, deadline, MAX_READ_BYTES)?
+        {
             return Ok(Some(text_from_bytes(bytes)));
         }
         Ok(requester
-            .read_selection(primary, requester.string, deadline)?
+            .read_selection(primary, requester.string, deadline, MAX_READ_BYTES)?
             .map(text_from_bytes))
     }
 
     /// Reads text from CLIPBOARD, preferring `UTF8_STRING` and falling back to STRING. Returns
     /// `Ok(None)` when the clipboard holds no text or the owner does not answer within 500 ms.
     pub fn get_text(&self) -> Result<Option<String>, String> {
+        self.get_text_within(MAX_READ_BYTES)
+    }
+
+    /// `get_text` for a caller that keeps at most `limit` bytes. A value over `limit` is refused
+    /// (`Ok(None)` for that target) and never truncated, so the result is always whole text. When
+    /// `UTF8_STRING` is absent or over the limit, `STRING` is requested under the same limit and
+    /// deadline, so an oversize UTF-8 value with a small STRING value yields the STRING text.
+    pub(crate) fn get_text_within(&self, limit: usize) -> Result<Option<String>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        if let Some(bytes) = requester.read(requester.utf8_string, deadline)? {
+        if let Some(bytes) = requester.read_within(requester.utf8_string, deadline, limit)? {
             return Ok(Some(text_from_bytes(bytes)));
         }
         Ok(requester
-            .read(requester.string, deadline)?
+            .read_within(requester.string, deadline, limit)?
             .map(text_from_bytes))
     }
 
@@ -214,15 +226,27 @@ impl Requester {
 
     /// Requests `target` from CLIPBOARD; `None` when refused, absent, or past `deadline`.
     fn read(&self, target: Atom, deadline: Instant) -> Result<Option<Vec<u8>>, String> {
-        self.read_selection(self.selection, target, deadline)
+        self.read_within(target, deadline, MAX_READ_BYTES)
+    }
+
+    /// `read` that refuses any value larger than `limit` bytes.
+    fn read_within(
+        &self,
+        target: Atom,
+        deadline: Instant,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.read_selection(self.selection, target, deadline, limit)
     }
 
     /// Requests `target` from `selection`; `None` when refused, absent, or past `deadline`.
+    /// A value larger than `limit` bytes is refused, and the transfer stops once it exceeds `limit`.
     fn read_selection(
         &self,
         selection: Atom,
         target: Atom,
         deadline: Instant,
+        limit: usize,
     ) -> Result<Option<Vec<u8>>, String> {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -242,16 +266,23 @@ impl Requester {
         if notify.property == NONE {
             return Ok(None);
         }
-        let reply = self.take_property(AtomEnum::ANY)?;
-        if reply.bytes_after != 0 {
+        let units = read_units(limit);
+        let reply = self.take_property(AtomEnum::ANY, units)?;
+        // `bytes_after` catches a value past the request. The length check catches a value that
+        // fits the rounded-up request yet is still over `limit` (up to 3 bytes over).
+        if reply.bytes_after != 0 || reply.value.len() > limit {
+            self.release()?;
             return Ok(None);
         }
         if reply.type_ != self.incr {
             return Ok(Some(reply.value));
         }
         // ICCCM INCR: each chunk is announced by NewValue; reading it deletes it, which
-        // asks the owner for the next one. An empty chunk ends the transfer.
+        // asks the owner for the next one. An empty chunk ends the transfer. Once a chunk is
+        // refused, the rest is drained without being kept, so the owner reaches its empty chunk
+        // (or the deadline passes) instead of waiting on a property nobody deletes.
         let mut data = Vec::new();
+        let mut refused = false;
         loop {
             let ready = next_event(
                 &self.conn,
@@ -259,39 +290,54 @@ impl Requester {
                 |event| matches!(event, Event::PropertyNotify(p) if p.window == self.window && p.atom == self.data && p.state == Property::NEW_VALUE),
             )?;
             if ready.is_none() {
+                self.release()?;
                 return Ok(None);
             }
-            let reply = self.take_property(AtomEnum::ANY)?;
+            let reply = self.take_property(AtomEnum::ANY, units)?;
             if reply.bytes_after != 0 {
-                return Ok(None);
+                // The chunk is past the request, so the server kept it: delete it to release the owner.
+                refused = true;
+                data = Vec::new();
+                self.release()?;
+                continue;
             }
             let chunk = reply.value;
             if chunk.is_empty() {
-                return Ok(Some(data));
+                return Ok(if refused { None } else { Some(data) });
             }
-            if !accumulate(&mut data, &chunk) {
-                return Ok(None);
+            if !refused && !accumulate(&mut data, &chunk, limit) {
+                refused = true;
+                data = Vec::new();
             }
         }
     }
 
-    /// Reads and deletes the data property. Asks for at most `READ_UNITS`; the caller refuses a reply
-    /// whose `bytes_after` is nonzero, because that value is larger than the cap.
+    /// Deletes the data property, so an owner waiting for its deletion (ICCCM INCR) is released.
+    fn release(&self) -> Result<(), String> {
+        self.conn
+            .delete_property(self.window, self.data)
+            .map_err(err)?;
+        self.conn.flush().map_err(err)
+    }
+
+    /// Reads and deletes the data property. Asks for at most `units` 32-bit units; the caller refuses a
+    /// reply whose `bytes_after` is nonzero, because that value is larger than the cap.
     fn take_property(
         &self,
         ty: impl Into<Atom>,
+        units: u32,
     ) -> Result<x11rb::protocol::xproto::GetPropertyReply, String> {
         self.conn
-            .get_property(true, self.window, self.data, ty, 0, READ_UNITS)
+            .get_property(true, self.window, self.data, ty, 0, units)
             .map_err(err)?
             .reply()
             .map_err(err)
     }
 }
 
-/// Appends one INCR chunk unless the total would pass `MAX_READ_BYTES`. False means refuse the value.
-fn accumulate(data: &mut Vec<u8>, chunk: &[u8]) -> bool {
-    if data.len() + chunk.len() > MAX_READ_BYTES {
+/// Appends one INCR chunk unless the total would pass `limit`. False means refuse the value.
+fn accumulate(data: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if data.len() + chunk.len() > limit {
         return false;
     }
     data.extend_from_slice(chunk);
@@ -372,16 +418,17 @@ mod tests {
     #[test]
     fn accumulate_refuses_a_value_past_the_cap() {
         let mut data = vec![0_u8; MAX_READ_BYTES - 4];
-        assert!(accumulate(&mut data, &[1, 2, 3, 4]));
+        assert!(accumulate(&mut data, &[1, 2, 3, 4], MAX_READ_BYTES));
         assert_eq!(data.len(), MAX_READ_BYTES);
-        assert!(!accumulate(&mut data, &[9]));
+        assert!(!accumulate(&mut data, &[9], MAX_READ_BYTES));
         assert_eq!(data.len(), MAX_READ_BYTES, "a refused chunk is not kept");
     }
 
     #[test]
     fn read_request_asks_for_one_byte_past_the_cap() {
-        assert!(READ_UNITS as usize * 4 > MAX_READ_BYTES);
-        assert!((READ_UNITS as usize - 1) * 4 <= MAX_READ_BYTES);
+        let units = read_units(MAX_READ_BYTES) as usize;
+        assert!(units * 4 > MAX_READ_BYTES);
+        assert!((units - 1) * 4 <= MAX_READ_BYTES);
     }
 
     #[test]

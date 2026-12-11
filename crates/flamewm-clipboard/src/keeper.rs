@@ -17,7 +17,7 @@ use x11rb::protocol::xfixes::{
 };
 use x11rb::protocol::xproto::{Atom, Window};
 
-use crate::history::ClipHistory;
+use crate::history::{ClipHistory, MAX_BYTES};
 use crate::{Clipboard, GET_TIMEOUT, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
@@ -198,7 +198,8 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 state.own = None;
                 let owner_targets = advertised(&clipboard, targets);
                 let text = if keepable(owner_targets.as_deref(), hint) {
-                    clipboard.get_text().ok().flatten()
+                    // Only text the history can hold is transferred; a larger value is refused early.
+                    clipboard.get_text_within(MAX_BYTES).ok().flatten()
                 } else {
                     None
                 };
