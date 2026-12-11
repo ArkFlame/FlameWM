@@ -294,3 +294,6 @@ F1 window destroy/unmap of last hidden-cursor owner: handlers.rs:1191-1194 and x
 
 ## Destroy / fullscreen-exit cursor fix (ab65cf3ea657b7936) UNBUILT, F1 done, F2 partial
 F1: capture_owner_transition() after refocus() in handlers.rs ~1193 and xwayland.rs forget_x11 ~2015. F2: capture_owner_transition() in reapply_fullscreen_on !on branch only; the cursor reset needs hidden_capture_ok (capture.rs:189, private) exposed; `owner` in that fn is an output name not a WindowId. Finisher dispatched (capture.rs + handlers.rs).
+
+## Fullscreen-exit cursor reset (a89d43a01ba29ac0c) UNBUILT
+capture.rs: pub(crate) drop_hidden_cursor_if_not_allowed(id) clears HIDDEN_CURSOR + default_named cursor + refresh_cursor_status only when owner==id && !hidden_capture_ok(id) (hidden_capture_ok stays private); pure hidden_owner_released(owned, allowed) + test; handlers.rs reapply_fullscreen_on !on calls it before capture_owner_transition(). P0 INPUT static chain now complete except: output unplug, X11 fullscreen request body, idle_notify.rs:79 unaudited. Cross-review a4ca6aac62bf8bc51 pending.
