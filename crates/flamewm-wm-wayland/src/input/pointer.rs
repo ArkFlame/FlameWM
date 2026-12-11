@@ -1022,9 +1022,9 @@ impl State {
     }
 
     /// Sends the pending relative batch as one `relative_motion` plus frame, to the surface it was
-    /// collected for. A no-op when nothing is pending. A batch is dropped, not sent, when its surface
-    /// is gone or no longer holds relative motion (Alt+Tab, an open switcher, a constraint whose window
-    /// lost keyboard focus): deltas collected for the old owner must not reach it late.
+    /// collected for. A no-op when nothing is pending. A batch is dropped, not sent, only when its
+    /// surface is gone. Focus was already gated when the batch was collected (`relative_target`), and
+    /// the keyboard-focus handler flushes after focus moved, so a live owner still gets its last batch.
     pub(crate) fn flush_relative_motion(&mut self) {
         // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.
         if let Some(token) = self.relative_motion.take_timer() {
@@ -1034,7 +1034,7 @@ impl State {
             return;
         };
         let utime = RELATIVE_UTIME_USEC.with(Cell::get);
-        let deliver = target.filter(|surface| self.relative_deliverable(surface));
+        let deliver = target.filter(|surface| surface.is_alive());
         if let Some(surface) = deliver {
             self.send_relative_motion(
                 &surface,
