@@ -355,3 +355,7 @@ capture.rs hidden_cursor_keeps_keyboard(); pointer.rs cursor_reset_on_owner_chan
 xwayland.rs:1487 stores probe size every edge on purpose (feeds size_changed); :1662 map store safe (forget_fullscreen on Remove). Alt+Enter compositor leave reaches explicit_request(off) => Intent::Left via set_fullscreen_id(false)->x11_fullscreen_request: hook exists. Both open items closed, no edits.
 ## Switcher card output (ae34d5bff1b4bd80d) UNBUILT
 control/switcher.rs: pure card_bound_for_focus(fullscreen, focus_rect, outputs) via output_layout::output_for_rect (largest overlap); missing/no-overlap output => None so veto holds; 5 tests. Note: switcher_card_bound as read earlier used output_rect_on(window_output_name); verify the writer's final body replaced it consistently on first build.
+
+## Cross-review round (aa588607d127241df) UNBUILT
+FIXED by me: keyboard.rs fallback_tests import clear_stale_swallow (compile error); borderless coverage arm now requires Mode::Normal (maximized/snapped Wayland terminals keep Alt+Enter). OPEN low: (a) Forward route returns before shortcut-registry lookup so a user Alt+Return binding is dead when Forward; (b) set_focus forget_swallowed_keys during Toggle can orphan the Alt+Return release to the new client; (c) unverified whether XWayland/XGrabKeyboard auto-creates a shortcuts inhibitor for games (would Forward Alt+Enter): grep X11 grab path.
+## Scout shell/desktop (a15bd21362dbc4244): 8 ranked findings; writers dispatched: widgets samples-only redraw, slots/refresh gating, dock revision + icon ids.
