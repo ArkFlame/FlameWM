@@ -156,6 +156,7 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
   1. `FLAMEWM_SETTINGS_PATH`;
   2. `$FLAMEWM_CONFIG_DIR/settings.toml`;
   3. `$XDG_CONFIG_HOME/flamewm/settings.toml` (default `~/.config/flamewm/settings.toml`).
+- `FLAMEWM_UNREDIRECT_FULLSCREEN=1` (default off, unverified): lets fullscreen opaque frames bypass compositing redirection. Only the value `1` enables it; the frame-time gain is not yet measured on hardware.
 - Wallpapers: `$XDG_DATA_HOME/flamewm/wallpapers` (default `~/.local/share/flamewm/wallpapers`).
 - Installed read-only assets: `/usr/share/flamewm/`.
 

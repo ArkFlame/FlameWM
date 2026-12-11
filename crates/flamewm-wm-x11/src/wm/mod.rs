@@ -483,6 +483,11 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// Frames are redirected automatically through Composite (no compositing manager runs), so
     /// their contents stay valid off screen for translucent windows above them.
     redirect_frames: bool,
+    /// `FLAMEWM_UNREDIRECT_FULLSCREEN=1`: opt-in unredirect of fullscreen opaque frames (see
+    /// `unredirect.rs`). Read once at startup; off means no X request from that module.
+    unredirect_fullscreen: bool,
+    /// Interned `_NET_WM_WINDOW_OPACITY` when `unredirect_fullscreen` is on; zero otherwise.
+    unredirect_opacity_atom: u32,
     registry: FrameRegistry,
     sessions: HashMap<Window, ControllerState>,
     // Declared before `renderer`: overlays must drop while the renderer's display is open.
@@ -650,6 +655,7 @@ mod stack_layer;
 mod startup_fault_tests;
 mod super_tap;
 mod switcher;
+mod unredirect;
 // Alt+Tab thumbnail policy, provider and X11 source; driven by the switcher (see switcher.rs).
 mod switcher_thumb_provider;
 mod switcher_thumb_x11;

@@ -1,5 +1,31 @@
 # V19 WM X11 gaming audit (source-only)
 
+## Fullscreen unredirect (`FLAMEWM_UNREDIRECT_FULLSCREEN=1`, opt-in, default off)
+
+Mechanism: every managed frame is `XCompositeRedirectWindow(AUTOMATIC)` (`wm/manage.rs`). With
+no compositing manager the X server copies each redirected frame to the root on every update.
+When the gate is on, `wm/unredirect.rs` calls `XCompositeUnredirectWindow` on the frame only while
+all of these hold: the frame is mapped and fullscreen, it covers the output containing its centre,
+the client is opaque (no depth-32 visual and no `_NET_WM_WINDOW_OPACITY` below full), and no
+Alt+Tab switcher is open. Any other state re-redirects with `AUTOMATIC`. Re-redirect happens on
+unmanage, on switcher open (its thumbnails read the redirected pixmap), and whenever the
+reconcile after each event or fullscreen toggle finds the state no longer holds (covers Alt+Enter,
+unmap, output or mode change, losing fullscreen). Each frame carries `unredirected: bool` and
+`opaque_verdict` on its `ManagedClient`; every transition is idempotent; any X error counts as
+redirected. With the gate off the module issues no X request and `reconcile_frame_redirects`
+returns at once, so behaviour matches v0.2.47.
+
+Proof of API: x11rb 0.14.0 `composite::ConnectionExt::composite_unredirect_window(window, Redirect)`
+and `Redirect::AUTOMATIC` (already used by `manage.rs`). `VoidCookie::check` surfaces the X error.
+
+Not verified: no build, no run, no frame-time measurement. Enable only after a before/after
+capture of the fullscreen frame time. Known gaps: an opacity change is handled by the
+`PropertyNotify` path, not by a re-probe while unredirected; RandR topology changes are picked up
+on the next event, not on the topology pass itself.
+
+Env doc: the flag belongs in the README "Configuration" list next to `FLAMEWM_SETTINGS_PATH`. That
+file is outside this owner's scope and was not edited.
+
 Scope: `crates/flamewm-wm-x11/src/**`. Baseline for regressions: `git show v0.2.47:` of the same files.
 Method: read only. Nothing was built, tested or run. Line numbers refer to the working tree at audit time.
 

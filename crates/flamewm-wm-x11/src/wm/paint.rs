@@ -346,6 +346,10 @@ impl<C: Connection> Wm<'_, C> {
         interactive: bool,
     ) -> Option<crate::frame::chrome::ClientEdges> {
         let state = self.clients.get(&client)?;
+        // An unredirected frame is drawn straight to the screen; its pixels are not readable here.
+        if state.unredirected {
+            return None;
+        }
         let band = u16::try_from(self.extents_for(client).inset).unwrap_or(0);
         let (width, height) = crate::frame::geometry_shape::client_area_size(
             state.outer,

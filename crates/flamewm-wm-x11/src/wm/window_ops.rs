@@ -401,6 +401,8 @@ impl<C: Connection> Wm<'_, C> {
         }
         self.mark_windows();
         self.publish_window_state(client)?;
+        // The frame has its final fullscreen geometry now: decide its redirection (no-op when off).
+        self.reconcile_frame_redirects();
         Ok(())
     }
 

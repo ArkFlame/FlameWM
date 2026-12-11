@@ -84,6 +84,11 @@ pub struct ManagedClient {
     /// unchanged pair skips both `ConfigureWindow` requests.
     #[allow(clippy::type_complexity)] // frame and client configure payloads, read in place
     pub frame_configured: Option<((i32, i32, u32, u32, u32), (i32, i32, u32, u32))>,
+    /// The frame is unredirected (`FLAMEWM_UNREDIRECT_FULLSCREEN`), so the server draws it straight
+    /// to the screen. Always `false` unless that gate is on and the frame qualifies.
+    pub unredirected: bool,
+    /// Cached opacity verdict for the opt-in unredirect; cleared on `_NET_WM_WINDOW_OPACITY` change.
+    pub opaque_verdict: Option<bool>,
 }
 
 /// Everything the frame shape depends on besides the window itself.
@@ -231,6 +236,8 @@ mod tests {
             protocols: std::cell::RefCell::new(None),
             input_hint: std::cell::Cell::new(None),
             frame_configured: None,
+            unredirected: false,
+            opaque_verdict: None,
         };
         assert!(!client.is_maximized());
         assert!(!client.is_fullscreen());

@@ -607,6 +607,8 @@ impl<C: Connection> Wm<'_, C> {
             protocols: std::cell::RefCell::new(None),
             input_hint: std::cell::Cell::new(None),
             frame_configured: None,
+            unredirected: false,
+            opaque_verdict: None,
         };
         self.frame_to_client.insert(frame, window);
         for xid in resources.children() {
@@ -750,6 +752,8 @@ impl<C: Connection> Wm<'_, C> {
             self.store_controller(window, &next);
             self.execute_effects(window, &commit)?;
         }
+        // A bypassed frame goes back under redirection before its record and frame are dropped.
+        self.restore_frame_redirect(window);
         let Some(client) = self.clients.remove(&window) else {
             return Ok(());
         };

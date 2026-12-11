@@ -16,7 +16,7 @@ impl<C: Connection> Wm<'_, C> {
     /// is expected on a window manager and must never end the session: the window is gone, and its
     /// `DestroyNotify` performs the cleanup.
     pub(super) fn handle_event(&mut self, event: Event) -> Result<(), ReplyOrIdError> {
-        match self.handle_event_inner(event) {
+        let result = match self.handle_event_inner(event) {
             Err(error) if is_destroyed_window_race(&error) => {
                 log_once(
                     &DESTROYED_WINDOW_RACE_LOG,
@@ -25,7 +25,10 @@ impl<C: Connection> Wm<'_, C> {
                 Ok(())
             }
             other => other,
-        }
+        };
+        // Opt-in fullscreen unredirect (`FLAMEWM_UNREDIRECT_FULLSCREEN`); a no-op when the gate is off.
+        self.reconcile_frame_redirects();
+        result
     }
 
     pub(super) fn handle_event_inner(&mut self, event: Event) -> Result<(), ReplyOrIdError> {
@@ -97,7 +100,10 @@ impl<C: Connection> Wm<'_, C> {
             // record from another client's selection must not enter the client drag routing.
             Event::MotionNotify(event) if event.event == self.screen().root => {}
             Event::MotionNotify(event) => self.handle_motion(event)?,
-            Event::PropertyNotify(event) => self.handle_property(event.window, event.atom)?,
+            Event::PropertyNotify(event) => {
+                self.forget_opacity_verdict(event.window, event.atom);
+                self.handle_property(event.window, event.atom)?
+            }
             // The WM owns the client's corner mask; a client that shapes itself must not keep it.
             Event::ShapeNotify(event)
                 if event.shape_kind == x11rb::protocol::shape::SK::BOUNDING =>

@@ -514,6 +514,9 @@ impl<C: Connection> Wm<'_, C> {
             if !self.switcher.open(windows, step) {
                 return Ok(());
             }
+            // Thumbnails read each window's redirected pixmap; an unredirected frame cannot be
+            // named for that. Restore before the first capture (no-op unless the gate is on).
+            self.restore_all_frame_redirects();
             // Visible windows are re-read; minimised or other-workspace ones keep their last frame.
             let current = self.current_workspace;
             let clients = &self.clients;

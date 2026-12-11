@@ -380,6 +380,8 @@ impl<'a, C: Connection> Wm<'a, C> {
             active_window_published: std::cell::Cell::new(None),
             workspace_metadata_published: std::cell::Cell::new(None),
             redirect_frames: automatic_frame_redirect_available(conn, screen_num),
+            unredirect_fullscreen: super::unredirect::env_enabled(),
+            unredirect_opacity_atom: super::unredirect::opacity_atom(conn),
             registry: FrameRegistry::new(),
             sessions: HashMap::new(),
             renderer,
