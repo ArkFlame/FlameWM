@@ -2,6 +2,8 @@
 //! Split out of the crate root; the root re-exports this module so every
 //! `flamewm_shell_core::{TaskVisualState, task_*}` path stays unchanged.
 
+use std::collections::HashMap;
+
 use flamewm_api::applications::DesktopApplication;
 use flamewm_api::panels::{PanelsSnapshot, TaskEntry, TaskEntryKind};
 use flamewm_api::window::{WindowSnapshot, WindowState};
@@ -51,18 +53,39 @@ pub fn task_visual_states_on_output(
     task_visual_states_on_output_and_workspace(panels, windows, applications, output, None)
 }
 
+/// Window snapshots keyed by reference, built once per call. The first snapshot with a
+/// reference wins, as a linear `find` would pick it.
+type WindowIndex<'a> = HashMap<WindowRef, &'a WindowSnapshot>;
+
+fn window_index(windows: &[WindowSnapshot]) -> WindowIndex<'_> {
+    let mut index = HashMap::with_capacity(windows.len());
+    for item in windows {
+        index.entry(item.reference).or_insert(item);
+    }
+    index
+}
+
+/// Desktop applications keyed by id, built once per call. The first application with an id
+/// wins, as a linear `find` would pick it.
+fn app_index(applications: &[DesktopApplication]) -> HashMap<&str, &DesktopApplication> {
+    let mut index = HashMap::with_capacity(applications.len());
+    for app in applications {
+        index.entry(app.id.as_str()).or_insert(app);
+    }
+    index
+}
+
 /// One task entry as listed on `output`/`workspace`: its slot window (`None` for an
 /// inert pinned launcher) and that window's snapshot. `None` when the entry is not
 /// listed there. Single owner of the listing rule for states, counts and windows.
 fn listed_task<'a>(
     entry: &TaskEntry,
-    windows: &'a [WindowSnapshot],
+    windows: &WindowIndex<'a>,
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Option<(Option<WindowRef>, Option<&'a WindowSnapshot>)> {
     let mut window = entry_window(entry);
-    let mut snapshot =
-        window.and_then(|reference| windows.iter().find(|item| item.reference == reference));
+    let mut snapshot = window.and_then(|reference| windows.get(&reference).copied());
     let elsewhere = snapshot.is_some_and(|item| {
         output.is_some_and(|output| &item.output != output)
             || workspace.is_some_and(|index| {
@@ -95,14 +118,16 @@ pub fn task_visual_states_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Vec<TaskVisualState> {
+    let window_index = window_index(windows);
+    let app_index = app_index(applications);
     panels
         .tasks
         .iter()
         .filter_map(|entry| {
-            let (window, snapshot) = listed_task(entry, windows, output, workspace)?;
-            let icon_name = applications
-                .iter()
-                .find(|app| app.id == entry.app_id)
+            let (window, snapshot) = listed_task(entry, &window_index, output, workspace)?;
+            // The icon name is cloned because `TaskVisualState::icon_name` is an owned `String`.
+            let icon_name = app_index
+                .get(entry.app_id.as_str())
                 .map(|app| app.icon_name.clone())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| entry.app_id.as_str().to_owned());
@@ -132,10 +157,11 @@ pub fn task_slot_count_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> usize {
+    let window_index = window_index(windows);
     panels
         .tasks
         .iter()
-        .filter(|entry| listed_task(entry, windows, output, workspace).is_some())
+        .filter(|entry| listed_task(entry, &window_index, output, workspace).is_some())
         .count()
 }
 
@@ -148,11 +174,12 @@ pub fn task_slot_windows_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Vec<Option<WindowRef>> {
+    let window_index = window_index(windows);
     panels
         .tasks
         .iter()
         .filter_map(|entry| {
-            listed_task(entry, windows, output, workspace).map(|(window, _)| window)
+            listed_task(entry, &window_index, output, workspace).map(|(window, _)| window)
         })
         .collect()
 }
@@ -429,6 +456,79 @@ mod tests {
             assert_eq!(
                 task_visual_states(&tasks, &windows, &[]),
                 task_visual_states_on_output(&tasks, &windows, &[], None),
+            );
+        }
+
+        fn app(id: &str, icon: &str) -> DesktopApplication {
+            DesktopApplication {
+                id: DesktopAppId::new(id),
+                name: String::new(),
+                generic_name: String::new(),
+                comment: String::new(),
+                startup_wm_class: String::new(),
+                argv: Vec::new(),
+                keywords: Vec::new(),
+                icon_name: icon.to_owned(),
+                categories: Vec::new(),
+            }
+        }
+
+        // The indexed lookups must match the linear `find` they replaced: the first snapshot
+        // and the first application with a given key win; a missing window keeps its task.
+        #[test]
+        fn indexed_lookup_matches_first_linear_match() {
+            let tasks = panels(vec![
+                running(1),
+                running(2),
+                pinned("web", None),
+                pinned("missing", None),
+            ]);
+            let mut duplicate = window(1, "A", WindowState::Normal);
+            duplicate.unresponsive = true;
+            let windows = [
+                window(1, "A", WindowState::Normal),
+                duplicate,
+                window(3, "B", WindowState::Minimized),
+            ];
+            let apps = [
+                app("term", "utilities-terminal"),
+                app("term", "wrong-icon"),
+                app("web", ""),
+            ];
+            let states =
+                task_visual_states_on_output_and_workspace(&tasks, &windows, &apps, None, None);
+            let got: Vec<_> = states
+                .iter()
+                .map(|state| {
+                    (
+                        state.window,
+                        state.icon_name.as_str(),
+                        state.running,
+                        state.unresponsive,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (Some(WindowRef::new(1, 1)), "utilities-terminal", true, false),
+                    (Some(WindowRef::new(2, 1)), "utilities-terminal", true, false),
+                    (None, "web", false, false),
+                    (None, "missing", false, false),
+                ]
+            );
+            assert_eq!(
+                task_slot_count_on_output_and_workspace(&tasks, &windows, None, None),
+                4
+            );
+            assert_eq!(
+                task_slot_windows_on_output_and_workspace(&tasks, &windows, None, None),
+                vec![
+                    Some(WindowRef::new(1, 1)),
+                    Some(WindowRef::new(2, 1)),
+                    None,
+                    None,
+                ]
             );
         }
     }

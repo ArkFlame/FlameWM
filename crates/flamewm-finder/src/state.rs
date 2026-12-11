@@ -48,6 +48,9 @@ impl Finder {
             frecency: quick::Frecency::default(),
             frecency_file: None,
             frecency_ready: false,
+            apps_revision: 0,
+            frecency_revision: 0,
+            quick_key: None,
         };
         app.refresh();
         app
@@ -106,19 +109,35 @@ impl Finder {
             self.hits_query.clone_from(&self.query);
         }
         let quick = files && !self.query.trim().is_empty();
-        self.answer = quick.then(|| quick::calculate(&self.query)).flatten();
-        // Applications rank only once the launch-frequency table is in, so no row is ordered by an
-        // empty table that is about to change.
-        self.app_hits = if quick && self.frecency_ready {
-            quick::rank_apps(&self.apps, &self.query, &self.frecency, now)
-        } else {
-            Vec::new()
+        let inputs = QuickInputs {
+            apps_revision: self.apps_revision,
+            frecency_revision: self.frecency_revision,
+            day,
+            logout: self.logout,
+            frecency_ready: self.frecency_ready,
         };
-        self.actions = if quick {
-            quick::actions_matching(&self.query, self.logout)
-        } else {
-            Vec::new()
-        };
+        // Calculator, application and action rows depend only on the query and these inputs, so
+        // a burst of watcher or worker messages for the same text reuses them.
+        let cached = self
+            .quick_key
+            .as_ref()
+            .map(|(query, inputs)| (query.as_str(), *inputs));
+        if !quick_rows_current(cached, &self.query, inputs) {
+            self.answer = quick.then(|| quick::calculate(&self.query)).flatten();
+            // Applications rank only once the launch-frequency table is in, so no row is ordered
+            // by an empty table that is about to change.
+            self.app_hits = if quick && self.frecency_ready {
+                quick::rank_apps(&self.apps, &self.query, &self.frecency, now)
+            } else {
+                Vec::new()
+            };
+            self.actions = if quick {
+                quick::actions_matching(&self.query, self.logout)
+            } else {
+                Vec::new()
+            };
+            self.quick_key = Some((self.query.clone(), inputs));
+        }
         let len = self.item_count();
         self.selected = self.selected.min(len.saturating_sub(1));
     }
@@ -146,6 +165,7 @@ impl Finder {
 
     pub(super) fn accept_apps(&mut self, apps: Vec<DesktopApplication>) {
         self.apps = apps;
+        self.apps_revision += 1;
         self.refresh();
     }
 
@@ -153,6 +173,7 @@ impl Finder {
     pub(super) fn accept_frecency(&mut self, frecency: quick::Frecency) {
         self.frecency = frecency;
         self.frecency_ready = true;
+        self.frecency_revision += 1;
         self.rerank();
     }
 
@@ -167,6 +188,7 @@ impl Finder {
             return;
         }
         self.frecency.record(app.id.as_str(), now_secs());
+        self.frecency_revision += 1;
         if let Some(path) = &self.frecency_file
             && let Err(error) = self.frecency.save(path)
         {
@@ -478,5 +500,79 @@ impl Finder {
     pub(super) fn quit(&self) -> ! {
         instance::release(&self.pid_file);
         std::process::exit(0)
+    }
+}
+
+/// Inputs, besides the query text, of the calculator, application and action rows. Each setter
+/// that changes one of them bumps or sets it: `accept_apps` (`apps_revision`), `accept_frecency`
+/// and `launch_app` (`frecency_revision`), `accept_frecency` (`frecency_ready`), `accept_session`
+/// (`logout`), and `rerank` supplies `day`. `set_query` changes the query text itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QuickInputs {
+    pub(super) apps_revision: u64,
+    pub(super) frecency_revision: u64,
+    pub(super) day: i64,
+    pub(super) logout: bool,
+    pub(super) frecency_ready: bool,
+}
+
+/// True when the rows built for `cached` (query text and inputs) still hold for `query` and
+/// `inputs`. A missing cache entry is never current.
+pub(super) fn quick_rows_current(
+    cached: Option<(&str, QuickInputs)>,
+    query: &str,
+    inputs: QuickInputs,
+) -> bool {
+    matches!(
+        cached,
+        Some((cached_query, cached_inputs))
+            if cached_query == query && cached_inputs == inputs
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> QuickInputs {
+        QuickInputs {
+            apps_revision: 1,
+            frecency_revision: 2,
+            day: 20_000,
+            logout: false,
+            frecency_ready: true,
+        }
+    }
+
+    #[test]
+    fn identical_query_and_inputs_hit() {
+        let cached = Some(("fire", inputs()));
+        assert!(quick_rows_current(cached, "fire", inputs()));
+    }
+
+    #[test]
+    fn empty_cache_misses() {
+        assert!(!quick_rows_current(None, "fire", inputs()));
+    }
+
+    #[test]
+    fn query_change_misses() {
+        let cached = Some(("fir", inputs()));
+        assert!(!quick_rows_current(cached, "fire", inputs()));
+    }
+
+    #[test]
+    fn each_input_change_misses() {
+        let base = inputs();
+        let changed = [
+            QuickInputs { apps_revision: 2, ..base },
+            QuickInputs { frecency_revision: 3, ..base },
+            QuickInputs { day: 20_001, ..base },
+            QuickInputs { logout: true, ..base },
+            QuickInputs { frecency_ready: false, ..base },
+        ];
+        for next in changed {
+            assert!(!quick_rows_current(Some(("fire", base)), "fire", next));
+        }
     }
 }

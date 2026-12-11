@@ -59,6 +59,11 @@ fn report(notice: String) -> PersistOutcome {
     PersistOutcome::Degraded(notice)
 }
 
+/// True when `path` already holds exactly `text`. A missing or unreadable file never matches.
+pub(crate) fn already_persisted(path: &Path, text: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|current| current == text)
+}
+
 /// Persist `snapshot` atomically, degrading to in-memory settings on any failure.
 ///
 /// Validation, an empty path and an unwritable config directory (including a read-only home) all
@@ -79,6 +84,10 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
             path,
             "settings exceed the config size limit",
         ));
+    }
+    // Identical text already on disk: skip the write, fsync and rename.
+    if already_persisted(path, &text) {
+        return PersistOutcome::Durable;
     }
     match crate::storage::write_atomic_text(path, &text) {
         Ok(()) => PersistOutcome::Durable,
@@ -166,6 +175,19 @@ mod tests {
         let degraded = PersistOutcome::Degraded("notice".to_owned());
         assert_ne!(PersistOutcome::Durable, degraded);
         assert_eq!(degraded, PersistOutcome::Degraded("notice".to_owned()));
+    }
+
+    #[test]
+    fn already_persisted_matches_only_identical_contents() {
+        let dir = std::env::temp_dir().join(format!("flamewm-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join("settings");
+        assert!(!already_persisted(&path, "a=1\n"));
+        fs::write(&path, "a=1\n").expect("seed settings");
+        assert!(already_persisted(&path, "a=1\n"));
+        assert!(!already_persisted(&path, "a=2\n"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

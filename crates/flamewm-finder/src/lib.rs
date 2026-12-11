@@ -210,6 +210,12 @@ struct Finder {
     frecency_file: Option<PathBuf>,
     /// Stays false until the worker delivers the table; applications are not ranked before that.
     frecency_ready: bool,
+    /// Bumped by `accept_apps`; keys the cached application rows (see `state::QuickInputs`).
+    apps_revision: u64,
+    /// Bumped by `accept_frecency` and `launch_app`; keys the cached application rows.
+    frecency_revision: u64,
+    /// Query and inputs the calculator, application and action rows were last built for.
+    quick_key: Option<(String, state::QuickInputs)>,
 }
 
 fn now_secs() -> i64 {

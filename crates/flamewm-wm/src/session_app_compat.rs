@@ -18,6 +18,10 @@ fn installed(executable: &Path) -> bool {
 }
 
 fn atomic_owned_file(path: &Path, contents: &str) -> Result<(), String> {
+    // Identical bytes: skip write, fsync and rename. A missing or unreadable file writes as before.
+    if fs::read(path).is_ok_and(|existing| existing == contents.as_bytes()) {
+        return Ok(());
+    }
     let parent = path.parent().ok_or("invalid compatibility destination")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
@@ -582,6 +586,26 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_owned_file_skips_identical_bytes_and_rewrites_changed_ones() {
+        let root = std::env::temp_dir().join(format!("flamewm-owned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("menus/flamewm-applications.menu");
+        atomic_owned_file(&path, "first\n").expect("first write");
+        // Rewriting produces mode 0600, so a changed mode marks a write that must not happen.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .expect("mark file");
+        atomic_owned_file(&path, "first\n").expect("identical bytes");
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        atomic_owned_file(&path, "second\n").expect("changed bytes");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "second\n");
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn kde_associations_preserved_and_common_defaults_only_fill_missing_types() {
         let kde = "[Added Associations]\ntext/plain=bad.desktop;org.kde.kate.desktop;\n[Removed Associations]\ntext/plain=user-hidden.desktop;\n[Default Applications]\ntext/plain=org.kde.kate.desktop;\nvideo/mp4=org.kde.haruna.desktop;\n";
