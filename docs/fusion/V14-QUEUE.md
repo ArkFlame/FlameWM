@@ -184,3 +184,6 @@ drm/mod.rs maps each PendingCopy to Some(c.output.as_str()) so only the targeted
 
 ## Screencopy render+DRM readback (a1294129052413c1a, ac4197ed2dde42a5d) UNBUILT
 render/mod.rs serve_screencopy_frame: other-output copies fail(), overlay_cursor=false copies read elements[cursor_len..] (BEHAVIOUR CHANGE: old readback always included cursor), mixed frame = 2 readbacks; tests screencopy_routing_tests. drm/mod.rs ~2448 now calls serve_screencopy_frame with scene.cursor_len (cursor-first verified: elements start from cursor vec). Unchecked: `scene` not shadowed/moved before 2448. Remaining: persistent offscreen texture/damage tracker + async readback (needs build), dmabuf export, game fast path per output.
+
+## HW cursor plane move (ac214ef5d2089b3b3) UNBUILT, BLOCKED on primitive
+cursor_plane.rs: plane_move_opt_in (FLAMEWM_CURSOR_PLANE_MOVE=1) + pure plane_move_may_bypass + 5 tests. drm/mod.rs not wired. MISSING: no public smithay API moves the cursor plane without an fb; cursor fb handle is inside DrmCompositor; raw flip would desync its plane state. NEEDS: DrmCompositor::move_cursor(origin) in third_party/smithay/src/backend/drm/compositor/mod.rs updating CRTC_X/Y + tracked state (vendored, editable). Also wiring needs identity_transform/vrr_changing from output state.
