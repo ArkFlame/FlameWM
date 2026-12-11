@@ -461,7 +461,9 @@ pub fn project_drag_ghost_icon_scaled(
     // Runtime paint currently applies opacity to each primitive, not as a
     // composited subtree. Parent CSS opacity alone never fades an Image node.
     // Fade the RGBA pixels of this drag-only copy, never the icon cache.
-    fade_ghost_pixels(&mut raster.pixels);
+    let mut faded = raster.pixels.to_vec();
+    fade_ghost_pixels(&mut faded);
+    raster.pixels = faded.into();
     document.image_rgba8("desktop-drag-ghost-icon", RuntimeImage::from(raster))?;
     document.visible("desktop-drag-ghost-icon", true)?;
     if miss {

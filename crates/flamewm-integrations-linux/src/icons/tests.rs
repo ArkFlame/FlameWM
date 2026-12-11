@@ -38,7 +38,7 @@ fn p6_is_scaled_to_requested_physical_size() {
     assert_eq!(raster.height, 2);
     // Opaque PPM fixture converts to alpha=255 at decode time.
     assert_eq!(
-        raster.pixels,
+        raster.pixels.to_vec(),
         vec![
             255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255
         ]
@@ -118,7 +118,7 @@ fn rgba_icons_carry_no_magenta_color_key_dependency() {
         IconOrigin::ExplicitPath,
     )
     .expect("magenta PPM");
-    assert_eq!(raster.pixels, vec![255, 0, 255, 255]);
+    assert_eq!(raster.pixels.to_vec(), vec![255, 0, 255, 255]);
     // A magenta pixel decodes fully opaque: it is ordinary content.
     assert_eq!(raster.alpha_at(0, 0), Some(255));
     let svg = workspace_root().join("assets/web/flamewm-icon.svg");
@@ -226,7 +226,7 @@ fn absolute_name_uses_explicit_path_first() {
         .prepare_name(path.to_string_lossy().into_owned(), IconSize::new(16, 8))
         .expect("absolute icon path");
     assert_eq!(raster.origin, IconOrigin::ExplicitPath);
-    assert_eq!(raster.source, path.to_string_lossy());
+    assert_eq!(&*raster.source, path.to_string_lossy());
     assert_eq!((raster.width, raster.height), (8, 8));
 }
 
@@ -240,7 +240,7 @@ fn hicolor_name_resolves_through_theme_dirs() {
         .prepare_name("j08-hicolor-only", IconSize::new(16, 16))
         .expect("hicolor icon");
     assert_eq!(raster.origin, IconOrigin::SystemTheme);
-    assert_eq!(raster.source, path.to_string_lossy());
+    assert_eq!(&*raster.source, path.to_string_lossy());
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn breeze_theme_is_preferred_over_hicolor() {
         .prepare_name("j08-theme-order", IconSize::new(16, 16))
         .expect("breeze icon");
     assert_eq!(raster.origin, IconOrigin::SystemTheme);
-    assert_eq!(raster.source, breeze.to_string_lossy());
+    assert_eq!(&*raster.source, breeze.to_string_lossy());
     // Breeze red pixel survives scaling to the requested size.
     assert_eq!(&raster.pixels[..4], &[200, 10, 10, 255]);
 }
@@ -294,7 +294,7 @@ fn exact_size_beats_inherited_theme() {
         .prepare_application("j2-exact", IconSize::new(16, 16))
         .expect("exact parent wins over distant child");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         dir.join("icons/Parent/16x16/apps/j2-exact.ppm")
             .to_string_lossy()
     );
@@ -323,7 +323,7 @@ fn same_theme_nearest_beats_parent_exact() {
         .prepare_application("j2-near", IconSize::new(16, 24))
         .expect("same-theme nearest wins");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         dir.join("icons/Child/32x32/apps/j2-near.ppm")
             .to_string_lossy()
     );
@@ -348,7 +348,7 @@ fn inheritance_resolves_parent_icon() {
         .prepare_application("j2-parent", IconSize::new(16, 16))
         .expect("inherited icon");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         dir.join("icons/Parent/16x16/apps/j2-parent.ppm")
             .to_string_lossy()
     );
@@ -377,7 +377,7 @@ fn cycle_inherits_terminates() {
         .prepare_application("j2-cycle", IconSize::new(16, 16))
         .expect("cycle terminates");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         dir.join("icons/CycleB/16x16/apps/j2-cycle.ppm")
             .to_string_lossy()
     );
@@ -398,7 +398,7 @@ fn hicolor_is_final_fallback() {
         .prepare_application("j2-hi", IconSize::new(16, 16))
         .expect("hicolor fallback");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         dir.join("icons/hicolor/16x16/apps/j2-hi.ppm")
             .to_string_lossy()
     );
@@ -426,7 +426,7 @@ fn xdg_data_roots_participate() {
         .prepare_application("j2-xdg", IconSize::new(16, 16))
         .expect("xdg root");
     assert_eq!(
-        raster.source,
+        &*raster.source,
         data_b
             .join("icons/XdgTheme/16x16/apps/j2-xdg.ppm")
             .to_string_lossy()
@@ -578,7 +578,7 @@ fn oversized_raster_does_not_evict_or_escape_byte_budget() {
             source: "test".into(),
             width: (size / 4) as u32,
             height: 1,
-            pixels: vec![255; size],
+            pixels: vec![255; size].into(),
             origin: IconOrigin::ExplicitPath,
             fallback_reason: None,
         })
@@ -595,15 +595,19 @@ fn oversized_raster_does_not_evict_or_escape_byte_budget() {
 #[test]
 fn fully_transparent_raster_is_not_a_visible_icon() {
     let blank = Rgba8Raster {
-        source: "blank.svg".to_owned(),
+        source: "blank.svg".into(),
         width: 2,
         height: 2,
-        pixels: vec![0; 16],
+        pixels: vec![0; 16].into(),
         origin: IconOrigin::SystemTheme,
         fallback_reason: None,
     };
-    let mut visible = blank.clone();
-    visible.pixels[7] = 255;
+    let mut visible_bytes = vec![0; 16];
+    visible_bytes[7] = 255;
+    let visible = Rgba8Raster {
+        pixels: visible_bytes.into(),
+        ..blank.clone()
+    };
     assert!(!raster_has_visible_pixels(&blank));
     assert!(raster_has_visible_pixels(&visible));
 }
@@ -891,4 +895,81 @@ fn builtin_glyph_is_opaque_inside_and_clear_at_corners() {
         "raster must not be empty"
     );
     assert_eq!(alpha(10, 10), 255, "centre must be opaque");
+}
+
+fn raster_key(name: &str) -> RasterKey {
+    RasterKey {
+        path: PathBuf::from(name),
+        physical: 16,
+        origin: IconOrigin::SystemTheme,
+    }
+}
+
+/// Cost is `pixels.len() + 64`, so 36 pixel bytes cost exactly 100.
+fn raster_of(pixel_bytes: usize) -> Result<Rgba8Raster, RasterError> {
+    Ok(Rgba8Raster {
+        source: std::sync::Arc::from("lru-test"),
+        width: 1,
+        height: 1,
+        pixels: std::sync::Arc::from(vec![0u8; pixel_bytes]),
+        origin: IconOrigin::SystemTheme,
+        fallback_reason: None,
+    })
+}
+
+#[test]
+fn raster_lru_evicts_oldest_stamp_and_get_refreshes() {
+    let mut cache = RasterCache {
+        budget_bytes: 300,
+        ..RasterCache::default()
+    };
+    cache.insert(raster_key("a"), raster_of(36));
+    cache.insert(raster_key("b"), raster_of(36));
+    cache.insert(raster_key("c"), raster_of(36));
+    assert!(cache.get(&raster_key("a")).is_some());
+    cache.insert(raster_key("d"), raster_of(36));
+    assert!(
+        cache.get(&raster_key("b")).is_none(),
+        "the least recently used entry must be evicted"
+    );
+    assert!(cache.get(&raster_key("a")).is_some(), "refreshed entry survives");
+    assert!(cache.get(&raster_key("c")).is_some());
+    assert!(cache.get(&raster_key("d")).is_some());
+    assert_eq!(cache.used_bytes, 300);
+}
+
+#[test]
+fn request_cache_evicts_least_recently_used_request() {
+    let index = std::sync::Arc::new(IconLookupIndex::new(
+        Vec::new(),
+        vec!["hicolor".to_owned()],
+        HashMap::new(),
+        HashMap::new(),
+        1,
+    ));
+    let mut resolver =
+        IconResolver::from_shared_index("/nonexistent-root", Vec::new(), Vec::new(), 1, index);
+    resolver.max_entries = 2;
+    let key = |name: &str| CacheKey {
+        purpose: IconLookupPurpose::Application,
+        identity: IconRequest::Name(name.to_owned()),
+        size: IconSize::new(16, 16),
+        theme_generation: 1,
+        palette_generation: 0,
+    };
+    let miss = || {
+        Err(IconError::InvalidSize {
+            logical: 0,
+            physical: 0,
+        })
+    };
+    resolver.cache_put(key("a"), miss());
+    resolver.cache_put(key("b"), miss());
+    assert!(resolver.cache_get(&key("a")).is_some());
+    resolver.cache_put(key("c"), miss());
+    resolver.enforce_request_bound();
+    assert!(resolver.cache.contains_key(&key("a")), "refreshed request survives");
+    assert!(!resolver.cache.contains_key(&key("b")), "stalest request is evicted");
+    assert!(resolver.cache.contains_key(&key("c")));
+    assert_eq!(resolver.cache_len(), 2);
 }

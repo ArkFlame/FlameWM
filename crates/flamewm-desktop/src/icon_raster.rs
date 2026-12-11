@@ -21,10 +21,10 @@ pub(crate) fn flame_fallback_raster() -> Rgba8Raster {
             let pixels =
                 [239_u8, 64, 72, 255].repeat(ICON_TILE_PX as usize * ICON_TILE_PX as usize);
             Rgba8Raster {
-                source: "flamewm-fallback".to_owned(),
+                source: "flamewm-fallback".into(),
                 width: ICON_TILE_PX,
                 height: ICON_TILE_PX,
-                pixels,
+                pixels: pixels.into(),
                 origin: IconOrigin::PackagedFallback,
                 fallback_reason: None,
             }
@@ -47,7 +47,9 @@ mod tests {
         assert_eq!(first.origin, second.origin);
 
         let mut faded = first.clone();
-        fade_ghost_pixels(&mut faded.pixels);
+        let mut faded_bytes = first.pixels.to_vec();
+        fade_ghost_pixels(&mut faded_bytes);
+        faded.pixels = faded_bytes.into();
         assert_ne!(
             faded.pixels, first.pixels,
             "fade must touch the local clone"

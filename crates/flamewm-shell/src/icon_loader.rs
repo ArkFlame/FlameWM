@@ -846,19 +846,19 @@ mod tests {
             "x/assets/branding/flamewm-start.svg",
         ] {
             assert!(is_brand_fallback(&Rgb8Raster {
-                source: source.to_owned(),
+                source: source.into(),
                 width: 20,
                 height: 20,
-                pixels: vec![1; 20 * 20 * 4],
+                pixels: vec![1; 20 * 20 * 4].into(),
                 origin: IconOrigin::PackagedFallback,
                 fallback_reason: None,
             }));
         }
         assert!(!is_brand_fallback(&Rgb8Raster {
-            source: "packaged/assets/web/breeze/folder.svg".to_owned(),
+            source: "packaged/assets/web/breeze/folder.svg".into(),
             width: 20,
             height: 20,
-            pixels: vec![1; 20 * 20 * 4],
+            pixels: vec![1; 20 * 20 * 4].into(),
             origin: IconOrigin::PackagedBreeze,
             fallback_reason: None,
         }));
@@ -969,10 +969,10 @@ mod tests {
     fn generic_application_icon_is_not_brand_artwork() {
         assert_ne!(GENERIC_APP_ICON, "flamewm-icon");
         assert!(!is_brand_fallback(&Rgb8Raster {
-            source: format!("packaged/assets/web/breeze/{GENERIC_APP_ICON}.svg"),
+            source: format!("packaged/assets/web/breeze/{GENERIC_APP_ICON}.svg").into(),
             width: 20,
             height: 20,
-            pixels: vec![1; 20 * 20 * 4],
+            pixels: vec![1; 20 * 20 * 4].into(),
             origin: flamewm_integrations_linux::icons::IconOrigin::PackagedBreeze,
             fallback_reason: None,
         }));

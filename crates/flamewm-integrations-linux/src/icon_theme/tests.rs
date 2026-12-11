@@ -306,6 +306,23 @@ fn warm_candidates_hit_memo_without_new_miss() {
 }
 
 #[test]
+fn memo_hit_shares_the_candidate_arc() {
+    let index = IconLookupIndex::new(
+        Vec::new(),
+        vec!["hicolor".to_owned()],
+        HashMap::new(),
+        HashMap::new(),
+        13,
+    );
+    let first = index.candidates("firefox", 48);
+    let second = index.candidates("firefox", 48);
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "a memo hit must be a refcount bump, not a copy"
+    );
+}
+
+#[test]
 fn repeated_unresolvable_name_is_negatively_cached() {
     let index = IconLookupIndex::new(
         Vec::new(),

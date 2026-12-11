@@ -362,10 +362,10 @@ fn icon_previews(
 
 fn raster_image(raster: Rgba8Raster) -> PreviewImage {
     PreviewImage {
-        source: raster.source,
+        source: raster.source.to_string(),
         width: raster.width,
         height: raster.height,
-        pixels: Arc::new(raster.pixels),
+        pixels: Arc::new(raster.pixels.to_vec()),
     }
 }
 

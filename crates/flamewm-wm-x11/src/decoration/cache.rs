@@ -46,10 +46,10 @@ mod tests {
     #[test]
     fn worker_catalog_raster_converts_to_argb_without_resolving() {
         let raster = flamewm_integrations_linux::icons::Rgba8Raster {
-            source: "worker".to_owned(),
+            source: "worker".into(),
             width: 1,
             height: 1,
-            pixels: vec![0x11, 0x22, 0x33, 0x80],
+            pixels: vec![0x11, 0x22, 0x33, 0x80].into(),
             origin: flamewm_integrations_linux::icons::IconOrigin::SystemTheme,
             fallback_reason: None,
         };
