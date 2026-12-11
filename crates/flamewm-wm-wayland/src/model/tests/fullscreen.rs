@@ -133,7 +133,11 @@ fn borderless_covers_the_output_without_advertising_fullscreen() {
     assert!(window.borderless_detached());
     assert!(!window.decorated(), "no band or gap around a cover");
     assert!(!window.fullscreen_advertised());
-    assert_eq!(model.fullscreen_windows().count(), 0, "never a scanout candidate");
+    assert_eq!(
+        model.fullscreen_windows().count(),
+        0,
+        "never a scanout candidate"
+    );
 
     // The same placement upgraded to a real request is a change: the client must now be told.
     assert!(model.set_fullscreen_on(1, None, RECT_A, true, FullscreenIntent::Requested));

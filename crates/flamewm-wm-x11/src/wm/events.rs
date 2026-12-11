@@ -2,6 +2,15 @@ use super::raw_keys::is_escape_chord;
 use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
+thread_local! {
+    /// A root desktop-metadata `PropertyNotify` was seen in this event-batch drain.
+    /// One publish writes both `_NET_NUMBER_OF_DESKTOPS` and `_NET_DESKTOP_NAMES`,
+    /// so the pair reconciles once at the batch boundary.
+    static WORKSPACE_METADATA_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
+
 impl<C: Connection> Wm<'_, C> {
     /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
     /// is expected on a window manager and must never end the session: the window is gone, and its
@@ -428,10 +437,17 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Completes a pending bare-Super tap. Called at each event-batch boundary.
+    /// Completes a pending bare-Super tap and reconciles coalesced workspace metadata.
+    /// Called at each event-batch boundary.
     pub(super) fn commit_super_tap(&mut self) {
         let outcome = self.super_tap.commit();
         self.apply_super_tap(outcome);
+        if let Err(error) = self.reconcile_pending_workspace_metadata() {
+            log_once(
+                &WORKSPACE_METADATA_RECONCILE_LOG,
+                &format!("workspace metadata reconcile failed: {error}"),
+            );
+        }
     }
 
     pub(super) fn apply_super_tap(&mut self, outcome: SuperTapOutcome) {
@@ -452,17 +468,17 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_client_list()?;
             return Ok(());
         }
-        let kind = self.window_kind(
-            event.window,
-            self.conn
-                .get_window_attributes(event.window)?
-                .reply()?
-                .override_redirect,
-        )?;
+        let override_redirect = self
+            .conn
+            .get_window_attributes(event.window)?
+            .reply()?
+            .override_redirect;
+        let types = self.window_types(event.window)?;
+        let kind = classify(&self.atoms, &types, override_redirect);
         match kind {
             WindowKind::Popup => {
                 self.popup_windows.insert(event.window);
-                self.centre_splash(event.window)?;
+                self.centre_splash(event.window, &types)?;
                 self.map_unframed(event.window, StackMode::ABOVE)?;
                 return Ok(());
             }
@@ -610,59 +626,9 @@ impl<C: Connection> Wm<'_, C> {
             } else if atom == self.atoms.net_number_of_desktops
                 || atom == self.atoms.net_desktop_names
             {
-                // Our own metadata publish echoes back here; only a value that
-                // differs from what we wrote is a real external change.
-                // Pipelined: both root reads are sent before either reply is awaited.
-                let count_cookie = self
-                    .conn
-                    .get_property(
-                        false,
-                        window,
-                        self.atoms.net_number_of_desktops,
-                        AtomEnum::ANY,
-                        0,
-                        1,
-                    )
-                    .ok();
-                let names_cookie = self
-                    .conn
-                    .get_property(
-                        false,
-                        window,
-                        self.atoms.net_desktop_names,
-                        AtomEnum::ANY,
-                        0,
-                        u32::MAX,
-                    )
-                    .ok();
-                let count = count_cookie
-                    .and_then(|cookie| cookie.reply().ok())
-                    .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
-                let names = names_cookie
-                    .and_then(|cookie| cookie.reply().ok())
-                    .map(|reply| reply.value)
-                    .unwrap_or_default();
-                if workspace_metadata_is_external(count, &names, self.workspace_count) {
-                    match count.map(|value| value as usize) {
-                        Some(external) if external != self.workspace_count => {
-                            // Adopt the root's current desktop before republishing so the
-                            // metadata publish does not revert an external switch.
-                            let current =
-                                self.read_first_cardinal(window, self.atoms.net_current_desktop);
-                            if let Some(value) = current.map(|v| v as usize)
-                                && value < external
-                            {
-                                self.current_workspace = value;
-                            }
-                            // set_workspace_count bumps the workspace generation once.
-                            self.set_workspace_count(external)?;
-                        }
-                        _ => {
-                            crate::bump_workspace_generation();
-                            self.mark_workspaces();
-                        }
-                    }
-                }
+                // Our own metadata publish echoes back here as one notification per
+                // property; coalesce the pair and reconcile once at the batch boundary.
+                WORKSPACE_METADATA_PENDING.with(|pending| pending.set(true));
             }
         }
         if atom == self.atoms.net_wm_desktop && self.clients.contains_key(&window) {
@@ -761,6 +727,66 @@ impl<C: Connection> Wm<'_, C> {
             self.layout_input_children(client_id)?;
         }
         Ok(())
+    }
+
+    /// Reconciles root desktop metadata once a drain has coalesced its notifications.
+    /// Both properties are read after the drain, so an external change that arrived
+    /// alongside our own publish echo is still honored.
+    pub(super) fn reconcile_pending_workspace_metadata(&mut self) -> Result<(), ReplyError> {
+        if !WORKSPACE_METADATA_PENDING.with(|pending| pending.replace(false)) {
+            return Ok(());
+        }
+        let window = self.screen().root;
+        // Pipelined: both root reads are sent before either reply is awaited.
+        let count_cookie = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.net_number_of_desktops,
+                AtomEnum::ANY,
+                0,
+                1,
+            )
+            .ok();
+        let names_cookie = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.net_desktop_names,
+                AtomEnum::ANY,
+                0,
+                u32::MAX,
+            )
+            .ok();
+        let count = count_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
+        let names = names_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.value)
+            .unwrap_or_default();
+        match workspace_metadata_reconcile(count, &names, self.workspace_count) {
+            WorkspaceMetadataReconcile::Skip => Ok(()),
+            WorkspaceMetadataReconcile::Refresh => {
+                crate::bump_workspace_generation();
+                self.mark_workspaces();
+                Ok(())
+            }
+            WorkspaceMetadataReconcile::AdoptCount(external) => {
+                // Adopt the root's current desktop before republishing so the
+                // metadata publish does not revert an external switch.
+                let current = self.read_first_cardinal(window, self.atoms.net_current_desktop);
+                if let Some(value) = current.map(|v| v as usize)
+                    && value < external
+                {
+                    self.current_workspace = value;
+                }
+                // set_workspace_count bumps the workspace generation once.
+                self.set_workspace_count(external)
+            }
+        }
     }
 
     /// The `_NET_WM_STATE` atoms `client` currently carries.
@@ -1288,6 +1314,34 @@ fn external_desktop_target(value: Option<u32>) -> Option<usize> {
         .filter(|target| *target < flamewm_api::workspace::MAX_WORKSPACES)
 }
 
+/// Outcome of one coalesced root desktop-metadata reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceMetadataReconcile {
+    /// Both properties match what the WM last published.
+    Skip,
+    /// Metadata changed externally without a new desktop count.
+    Refresh,
+    /// An external client changed the desktop count to this value.
+    AdoptCount(usize),
+}
+
+/// Classifies a coalesced metadata read: an identical echo of our own publish is
+/// skipped, an external count is adopted (which also refreshes), and an external
+/// names-only change only refreshes.
+fn workspace_metadata_reconcile(
+    count: Option<u32>,
+    names: &[u8],
+    own_count: usize,
+) -> WorkspaceMetadataReconcile {
+    if !workspace_metadata_is_external(count, names, own_count) {
+        return WorkspaceMetadataReconcile::Skip;
+    }
+    match count.map(|value| value as usize) {
+        Some(external) if external != own_count => WorkspaceMetadataReconcile::AdoptCount(external),
+        _ => WorkspaceMetadataReconcile::Refresh,
+    }
+}
+
 #[cfg(test)]
 mod desktop_adoption_tests {
     use super::*;
@@ -1307,6 +1361,44 @@ mod desktop_adoption_tests {
         assert_eq!(
             external_desktop_target(Some(flamewm_api::workspace::MAX_WORKSPACES as u32)),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod workspace_metadata_reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn identical_publish_echo_is_skipped() {
+        let names = desktop_names_payload(4);
+        assert_eq!(
+            workspace_metadata_reconcile(Some(4), &names, 4),
+            WorkspaceMetadataReconcile::Skip
+        );
+    }
+
+    #[test]
+    fn external_count_is_adopted() {
+        assert_eq!(
+            workspace_metadata_reconcile(Some(6), b"", 4),
+            WorkspaceMetadataReconcile::AdoptCount(6)
+        );
+    }
+
+    #[test]
+    fn external_names_without_count_change_refresh() {
+        assert_eq!(
+            workspace_metadata_reconcile(Some(4), b"One\0", 4),
+            WorkspaceMetadataReconcile::Refresh
+        );
+    }
+
+    #[test]
+    fn failed_count_read_refreshes_instead_of_adopting() {
+        assert_eq!(
+            workspace_metadata_reconcile(None, b"", 4),
+            WorkspaceMetadataReconcile::Refresh
         );
     }
 }

@@ -234,6 +234,10 @@ fn modified_name_needed(raw_code: Option<u32>, modified_code: u32) -> bool {
     raw_code != Some(modified_code)
 }
 
+/// XF86 keysyms (keysymdef.h) of the brightness and volume keys. They belong to the platform service,
+/// so they never wake dark outputs or get swallowed.
+const MEDIA_KEYSYMS: [u32; 5] = [0x1008_ff02, 0x1008_ff03, 0x1008_ff11, 0x1008_ff12, 0x1008_ff13];
+
 /// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
 fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
     swallowed.push(keycode);
@@ -274,6 +278,23 @@ impl State {
         forget_swallowed(&mut self.swallowed_keys);
     }
 
+    /// Whether the key's active-layout keysyms include an XF86 media or backlight key. Read before the
+    /// key reaches smithay, so the wake rule can exempt it.
+    fn is_media_keycode(&mut self, keycode: smithay::input::keyboard::Keycode) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return false;
+        };
+        keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            let layout = xkb.active_layout();
+            let media = xkb
+                .raw_syms_for_key_in_layout(keycode, layout)
+                .iter()
+                .any(|sym| MEDIA_KEYSYMS.contains(&sym.raw()));
+            media
+        })
+    }
+
     /// Sink for a recognised touchpad swipe. The direction-to-action map belongs to the shortcut
     /// owner (see `docs/fusion/hunks/input-swipe-wire.md`); until it lands, a swipe only logs.
     fn on_swipe(&mut self, direction: crate::input::swipe::SwipeDirection) {
@@ -281,11 +302,36 @@ impl State {
     }
 
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // Keys are classified before the wake. A media key neither wakes nor is swallowed. A key press
+        // that wakes dark outputs is dropped below; `power_off` is sampled before `note_input_activity`.
+        let mut is_media_key = false;
+        let mut swallowed_press = None;
+        if let InputEvent::Keyboard { event: key } = &event {
+            let keycode = key.key_code();
+            is_media_key = self.is_media_keycode(keycode);
+            let power_off = self.output_power.wakes_on_input();
+            let pressed = key.state() == KeyState::Pressed;
+            if pressed
+                && super::activity::should_swallow_wake(
+                    power_off,
+                    super::activity::ActivityClass::Key,
+                    is_media_key,
+                )
+            {
+                swallowed_press = Some(keycode.raw());
+            }
+        }
         // One shared activity call for every physical class that reaches here (keys, pointer
         // button/axis/absolute motion, touch, gesture, tablet). Relative motion enters through
         // drm/input.rs `handle_input` and calls `note_input_activity` there, so it is never counted twice.
-        if super::activity::counts_as_activity_event(&event) {
+        if !is_media_key && super::activity::counts_as_activity_event(&event) {
             self.note_input_activity();
+        }
+        // The swallowed press never reaches smithay, so its pressed state stays clear. Its release is
+        // recorded here and consumed by `on_key_raw`, so no release reaches the client without its press.
+        if let Some(keycode) = swallowed_press {
+            record_swallowed(&mut self.swallowed_keys, keycode);
+            return;
         }
         // Observation only: the clock is read and the boundary stored while profiling is enabled;
         // otherwise `phase_start` is `None` and no phase code below runs.

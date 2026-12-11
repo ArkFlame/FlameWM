@@ -113,7 +113,7 @@ pub(crate) struct PacingInput {
     /// Upper bound on frames in flight (KWin `maxPendingFrameCount`), at least 1.
     pub max_pending_frames: u64,
     /// The frame currently scheduled, if any.
-    pub pending: Option<PendingFrame>,
+    pub pending: Option<ScheduledFrame>,
 }
 
 /// Mutable state carried across frames.
@@ -140,7 +140,7 @@ pub(crate) struct FrameTiming {
     pub present_at_ns: u64,
     /// When compositing should start (never earlier than `now_ns`).
     pub render_start_ns: u64,
-    /// Recorded in `PendingFrame` so later hints can be compared against it.
+    /// Recorded in `ScheduledFrame` so later hints can be compared against it.
     pub present_not_before_ns: u64,
 }
 
@@ -149,7 +149,7 @@ pub(crate) enum Decision {
     /// Replace the pending frame with this timing and arm the render timer.
     Reschedule(FrameTiming),
     /// A frame is already scheduled no later than this hint needs. Keep it.
-    /// The caller must still store `present_not_before_ns` in its `PendingFrame`.
+    /// The caller must still store `present_not_before_ns` in its `ScheduledFrame`.
     KeepExisting { present_not_before_ns: u64 },
 }
 
@@ -413,7 +413,7 @@ mod tests {
         let mut st = PacingState::default();
         let mut input = base(1_000_000);
         input.present_not_before_ns = Some(1_500_000);
-        input.pending = Some(PendingFrame {
+        input.pending = Some(ScheduledFrame {
             next_present_ns: 0,
             present_not_before_ns: 2_000_000,
         });
@@ -433,7 +433,7 @@ mod tests {
         let first = timing(plan_frame(&mut st, base(1_000_000)));
         let mut input = base(1_000_000);
         input.present_not_before_ns = Some(first.present_not_before_ns + 1);
-        input.pending = Some(PendingFrame {
+        input.pending = Some(ScheduledFrame {
             next_present_ns: first.present_at_ns,
             present_not_before_ns: first.present_not_before_ns,
         });
@@ -446,5 +446,46 @@ mod tests {
         let mut st = PacingState::default();
         st.record_presentation(42);
         assert_eq!(st.last_presentation_ns, 42);
+    }
+
+    #[test]
+    fn pending_frame_defaults_allow_one_frame_in_flight() {
+        let tracker = PendingFrameTracker::default();
+        assert_eq!(tracker.max_pending, DEFAULT_MAX_PENDING);
+        assert_eq!(tracker.pending_count(), 0);
+        assert!(tracker.can_start_next());
+        assert!(can_start_next(0, 1));
+        assert!(!can_start_next(1, 1));
+        assert!(can_start_next(1, 2));
+    }
+
+    #[test]
+    fn pending_gate_treats_a_zero_cap_as_one() {
+        assert_eq!(PendingFrameTracker::with_max_pending(0).max_pending, 1);
+        assert!(can_start_next(0, 0));
+        assert!(!can_start_next(1, 0));
+    }
+
+    #[test]
+    fn vblank_releases_at_most_one_pending_frame() {
+        assert_eq!(clear_on_vblank(0), 0);
+        assert_eq!(clear_on_vblank(1), 0);
+        assert_eq!(clear_on_vblank(3), 2);
+    }
+
+    #[test]
+    fn tracker_clears_only_when_the_target_vblank_is_reached() {
+        let queued = PendingFrame {
+            queued_at: 1_000,
+            target_vblank: 7,
+        };
+        let mut tracker = PendingFrameTracker::default();
+        tracker.pending = Some(queued);
+        assert!(!tracker.can_start_next());
+        tracker.clear_on_vblank(6);
+        assert_eq!(tracker.pending, Some(queued));
+        tracker.clear_on_vblank(7);
+        assert_eq!(tracker.pending, None);
+        assert!(tracker.can_start_next());
     }
 }

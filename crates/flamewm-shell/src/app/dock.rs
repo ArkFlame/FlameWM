@@ -312,7 +312,9 @@ mod dock_layout_key_tests {
 
     #[test]
     fn identical_inputs_share_one_key() {
-        assert_eq!(key(), key());
+        let first = key();
+        let second = key();
+        assert_eq!(first, second);
     }
 
     #[test]

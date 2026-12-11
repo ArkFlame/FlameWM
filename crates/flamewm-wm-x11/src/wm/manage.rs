@@ -57,11 +57,8 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    pub(super) fn window_kind(
-        &self,
-        window: Window,
-        override_redirect: bool,
-    ) -> Result<WindowKind, ReplyError> {
+    /// The `_NET_WM_WINDOW_TYPE` atoms `window` carries.
+    pub(super) fn window_types(&self, window: Window) -> Result<Vec<Atom>, ReplyError> {
         let reply = self
             .conn
             .get_property(
@@ -73,8 +70,19 @@ impl<C: Connection> Wm<'_, C> {
                 16,
             )?
             .reply()?;
-        let types = reply.value32().map_or_else(Vec::new, Iterator::collect);
-        Ok(classify(&self.atoms, &types, override_redirect))
+        Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
+    }
+
+    pub(super) fn window_kind(
+        &self,
+        window: Window,
+        override_redirect: bool,
+    ) -> Result<WindowKind, ReplyError> {
+        Ok(classify(
+            &self.atoms,
+            &self.window_types(window)?,
+            override_redirect,
+        ))
     }
 
     /// Keeps every dock above a normal client that was just raised to the top of the stack,
@@ -128,19 +136,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// EWMH leaves splash placement to the client; the WM centres a splash window once on the work
     /// area before its first map. Other popup types keep their requested position.
-    pub(super) fn centre_splash(&self, window: Window) -> Result<(), ReplyError> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.net_wm_window_type,
-                AtomEnum::ATOM,
-                0,
-                16,
-            )?
-            .reply()?;
-        let types: Vec<Atom> = reply.value32().map_or_else(Vec::new, Iterator::collect);
+    pub(super) fn centre_splash(&self, window: Window, types: &[Atom]) -> Result<(), ReplyError> {
         if !types.contains(&self.atoms.net_wm_window_type_splash) {
             return Ok(());
         }
@@ -202,49 +198,35 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn read_strut(&self, window: Window) -> Result<[u32; 12], ReplyError> {
-        let partial = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.net_wm_strut_partial,
-                AtomEnum::CARDINAL,
-                0,
-                12,
-            )?
-            .reply()?;
-        if let Some(mut values) = partial.value32() {
-            let mut result = [0; 12];
-            for value in &mut result {
-                *value = values.next().unwrap_or(0);
-            }
-            if result != [0; 12] {
-                return Ok(result);
-            }
-        }
-        let legacy = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.net_wm_strut,
-                AtomEnum::CARDINAL,
-                0,
-                4,
-            )?
-            .reply()?;
-        let mut result = [0; 12];
-        if let Some(mut values) = legacy.value32() {
-            for value in result.iter_mut().take(4) {
-                *value = values.next().unwrap_or(0);
-            }
-        }
-        let (h, w) = (
-            self.screen_rect.height.saturating_sub(1),
-            self.screen_rect.width.saturating_sub(1),
-        );
-        result[4..].copy_from_slice(&[0, h, 0, h, 0, w, 0, w]);
-        Ok(result)
+        // Both requests are sent before either reply is read: the legacy property is
+        // only consulted when the partial one reserves nothing, but waiting for the
+        // partial reply first would serialize two round trips.
+        let partial_cookie = self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_wm_strut_partial,
+            AtomEnum::CARDINAL,
+            0,
+            12,
+        )?;
+        let legacy_cookie = self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_wm_strut,
+            AtomEnum::CARDINAL,
+            0,
+            4,
+        )?;
+        let partial = partial_cookie.reply()?;
+        let legacy = legacy_cookie.reply()?;
+        Ok(resolve_strut(
+            partial.value32(),
+            legacy.value32(),
+            (
+                self.screen_rect.height.saturating_sub(1),
+                self.screen_rect.width.saturating_sub(1),
+            ),
+        ))
     }
 
     /// Best-effort teardown of a frame that never reached `registry.register`. Each request
@@ -789,6 +771,34 @@ impl<C: Connection> Wm<'_, C> {
     }
 }
 
+/// Resolves a dock strut from the `_NET_WM_STRUT_PARTIAL` and legacy `_NET_WM_STRUT`
+/// values: the partial property wins whenever it reserves anything, otherwise the
+/// legacy left/top/right/bottom are used, and the per-edge end coordinates fall back
+/// to the screen edges. `screen` is `(height, width)`, already reduced by one.
+fn resolve_strut<P, L>(partial: Option<P>, legacy: Option<L>, screen: (u32, u32)) -> [u32; 12]
+where
+    P: Iterator<Item = u32>,
+    L: Iterator<Item = u32>,
+{
+    let mut result = [0u32; 12];
+    if let Some(values) = partial {
+        for (slot, value) in result.iter_mut().zip(values) {
+            *slot = value;
+        }
+        if result != [0; 12] {
+            return result;
+        }
+    }
+    if let Some(values) = legacy {
+        for (slot, value) in result.iter_mut().take(4).zip(values) {
+            *slot = value;
+        }
+    }
+    let (h, w) = screen;
+    result[4..].copy_from_slice(&[0, h, 0, h, 0, w, 0, w]);
+    result
+}
+
 /// Windows an unregistered frame must destroy, in order: its child windows, then the frame.
 /// Zero ids were never allocated and are skipped.
 fn abandoned_frame_targets(frame: Window, children: &[u32]) -> Vec<Window> {
@@ -802,11 +812,51 @@ fn abandoned_frame_targets(frame: Window, children: &[u32]) -> Vec<Window> {
 
 #[cfg(test)]
 mod tests {
-    use super::abandoned_frame_targets;
+    use super::{abandoned_frame_targets, resolve_strut};
 
     #[test]
     fn abandoned_frame_destroys_real_children_then_frame() {
         assert_eq!(abandoned_frame_targets(9, &[0, 3, 0, 4]), vec![3, 4, 9]);
         assert_eq!(abandoned_frame_targets(9, &[]), vec![9]);
+    }
+
+    #[test]
+    fn partial_strut_wins_over_legacy_when_it_reserves_space() {
+        let partial = [5, 6, 7, 8, 0, 99, 0, 99, 0, 99, 0, 99];
+        let legacy = [1, 2, 3, 4];
+        assert_eq!(
+            resolve_strut(
+                Some(partial.into_iter()),
+                Some(legacy.into_iter()),
+                (1079, 1919)
+            ),
+            partial
+        );
+    }
+
+    #[test]
+    fn zero_partial_falls_back_to_legacy_with_screen_edges() {
+        let partial = [0u32; 12];
+        let legacy = [1, 2, 3, 4];
+        assert_eq!(
+            resolve_strut(
+                Some(partial.into_iter()),
+                Some(legacy.into_iter()),
+                (1079, 1919)
+            ),
+            [1, 2, 3, 4, 0, 1079, 0, 1079, 0, 1919, 0, 1919]
+        );
+    }
+
+    #[test]
+    fn missing_partial_uses_legacy() {
+        assert_eq!(
+            resolve_strut(
+                None::<std::vec::IntoIter<u32>>,
+                Some([9u32, 8, 7, 6].into_iter()),
+                (10, 20)
+            ),
+            [9, 8, 7, 6, 0, 10, 0, 10, 0, 20, 0, 20]
+        );
     }
 }

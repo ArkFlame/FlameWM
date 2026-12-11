@@ -16,7 +16,7 @@ use smithay::backend::renderer::glow::GlowRenderer;
 
 use crate::model::Rect;
 use crate::render::Elem;
-use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage_into};
+use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage, stroke_damage_into};
 use crate::xwayland::Kind as WindowKind;
 
 /// Accent of the rubber band: the same colour the snap preview uses.
@@ -57,10 +57,61 @@ pub(crate) fn root_origin(desktop: (i32, i32), rect: Rect) -> (i32, i32) {
     )
 }
 
+/// Output rectangle `(x, y, w, h)` in the same root-local logical space as [`MarqueeLayer::ring_rects`].
+pub(crate) type OutputRect = (i32, i32, i32, i32);
+
+/// What a band change owes the live damage path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MarqueeDamage {
+    /// Nothing visible changed.
+    #[default]
+    None,
+    /// Exact stroke damage, already clipped to the output: only these outline edges changed.
+    Edges(Vec<Piece>),
+    /// The old outline is unknown (first frame, output or desktop-origin change), so the caller
+    /// must keep the current whole-ring repaint.
+    Whole,
+}
+
+impl MarqueeDamage {
+    /// Bounding union of the exact pieces, or `None` when there is nothing to paint.
+    pub(crate) fn union(&self) -> Option<Piece> {
+        match self {
+            Self::Edges(pieces) => union(pieces),
+            Self::None | Self::Whole => None,
+        }
+    }
+}
+
+/// Positive-area intersection of `piece` with `output`; `None` when they do not overlap.
+pub(crate) fn clip_piece(piece: Piece, output: OutputRect) -> Option<Piece> {
+    let x0 = piece.0.max(output.0);
+    let y0 = piece.1.max(output.1);
+    let x1 = piece.0.saturating_add(piece.2).min(output.0.saturating_add(output.2));
+    let y1 = piece.1.saturating_add(piece.3).min(output.1.saturating_add(output.3));
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Bounding union of `pieces`, ignoring empty ones. `None` when nothing has area.
+pub(crate) fn union(pieces: &[Piece]) -> Option<Piece> {
+    let mut rects = pieces.iter().copied().filter(|p| p.2 > 0 && p.3 > 0);
+    let first = rects.next()?;
+    Some(rects.fold(first, |a, b| {
+        let x0 = a.0.min(b.0);
+        let y0 = a.1.min(b.1);
+        let x1 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+        let y1 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+        (x0, y0, x1 - x0, y1 - y0)
+    }))
+}
+
 #[derive(Default)]
 pub struct MarqueeLayer {
     /// The shown rect. The ring is the only thing drawn; there is no fill.
     shown: Option<Rect>,
+    /// Desktop origin and output the current outline was last reported against. `None` until the
+    /// first change and after a hide, so the next change takes the safe whole-ring fallback.
+    drawn_at: Option<((i32, i32), OutputRect)>,
     ring: RingPaint,
 }
 
@@ -88,6 +139,62 @@ impl MarqueeLayer {
         }
         self.ring.clear();
         true
+    }
+
+    /// Shows the ring and reports the exact stroke damage of the change, clipped to `output`.
+    /// `Whole` is the safe fallback when the old outline is unknown: the first frame, a desktop
+    /// origin change, or a different output. A no-op repeat reports nothing.
+    pub fn show_in(&mut self, rect: Rect, desktop: (i32, i32), output: OutputRect) -> MarqueeDamage {
+        if self.shown == Some(rect) {
+            return MarqueeDamage::None;
+        }
+        let known = self.drawn_at == Some((desktop, output));
+        let before = self.ring_rects(desktop);
+        self.show(rect);
+        let damage = self.damage_from(&before, desktop, output, known);
+        self.drawn_at = Some((desktop, output));
+        damage
+    }
+
+    /// Hides the ring and reports the removed outline, clipped to `output`. Gesture end keeps the
+    /// exact old edges; an unknown old outline keeps the current whole-ring repaint.
+    pub fn hide_in(&mut self, desktop: (i32, i32), output: OutputRect) -> MarqueeDamage {
+        if self.shown.is_none() {
+            return MarqueeDamage::None;
+        }
+        let known = self.drawn_at == Some((desktop, output));
+        let before = self.ring_rects(desktop);
+        self.hide();
+        let damage = self.damage_from(&before, desktop, output, known);
+        self.drawn_at = None;
+        damage
+    }
+
+    /// Stroke damage from `before` to the ring now shown, clipped to `output`. `known` is false
+    /// when `before` does not describe this output's last drawn outline.
+    fn damage_from(
+        &self,
+        before: &[Piece],
+        desktop: (i32, i32),
+        output: OutputRect,
+        known: bool,
+    ) -> MarqueeDamage {
+        if !known {
+            return MarqueeDamage::Whole;
+        }
+        let mut damage = stroke_damage(before, &self.ring_rects(desktop));
+        damage.retain_mut(|piece| match clip_piece(*piece, output) {
+            Some(clipped) => {
+                *piece = clipped;
+                true
+            }
+            None => false,
+        });
+        if damage.is_empty() {
+            MarqueeDamage::None
+        } else {
+            MarqueeDamage::Edges(damage)
+        }
     }
 
     /// Whether a ring is shown. A visible ring wakes the paint and blocks the fast path.
@@ -323,6 +430,98 @@ mod tests {
         let mut none = Vec::new();
         layer.stroke_damage_since(&[], (0, 0), &mut none);
         assert!(none.is_empty());
+    }
+
+    const OUTPUT: OutputRect = (0, 0, 1000, 800);
+
+    #[test]
+    fn a_piece_is_clipped_to_the_output_and_dropped_when_disjoint() {
+        assert_eq!(
+            clip_piece((10, 10, 20, 20), (0, 0, 15, 100)),
+            Some((10, 10, 5, 20)),
+            "the right side is cut at the output edge"
+        );
+        assert_eq!(
+            clip_piece((10, 10, 20, 20), (15, 5, 100, 100)),
+            Some((15, 10, 15, 20)),
+            "the left side is cut at the output edge"
+        );
+        assert_eq!(clip_piece((10, 10, 20, 20), (0, 0, 5, 5)), None);
+        assert_eq!(clip_piece((10, 10, 0, 20), OUTPUT), None, "empty piece");
+    }
+
+    #[test]
+    fn the_union_covers_every_piece_and_ignores_empty_ones() {
+        assert_eq!(union(&[]), None);
+        assert_eq!(union(&[(0, 0, 0, 5)]), None);
+        assert_eq!(
+            union(&[(0, 0, 10, 10), (5, 5, 10, 10), (100, 100, 1, 1)]),
+            Some((0, 0, 101, 101))
+        );
+        let pieces = [(3, 4, 5, 6), (10, 20, 1, 2)];
+        let all = union(&pieces).expect("non-empty");
+        for &(x, y, w, h) in &pieces {
+            assert!(x >= all.0 && y >= all.1);
+            assert!(x + w <= all.0 + all.2 && y + h <= all.1 + all.3);
+        }
+    }
+
+    #[test]
+    fn a_first_frame_or_output_change_falls_back_to_the_whole_ring() {
+        let mut layer = MarqueeLayer::default();
+        assert_eq!(
+            layer.show_in(RECT, (0, 0), OUTPUT),
+            MarqueeDamage::Whole,
+            "no old outline yet"
+        );
+        assert_eq!(
+            layer.show_in(Rect { x: 15, ..RECT }, (0, 0), (0, 0, 500, 500)),
+            MarqueeDamage::Whole,
+            "the old outline belongs to another output"
+        );
+        assert_eq!(
+            layer.show_in(Rect { x: 20, ..RECT }, (100, 50), (0, 0, 500, 500)),
+            MarqueeDamage::Whole,
+            "the old outline belongs to another desktop origin"
+        );
+    }
+
+    #[test]
+    fn a_move_on_one_output_reports_only_clipped_edges() {
+        let mut layer = MarqueeLayer::default();
+        let small = (0, 0, 100, 60);
+        layer.show_in(RECT, (0, 0), small);
+        let damage = layer.show_in(Rect { x: 15, ..RECT }, (0, 0), small);
+        let MarqueeDamage::Edges(pieces) = damage else {
+            panic!("a known old outline reports exact edges: {damage:?}");
+        };
+        assert!(!pieces.is_empty(), "a real move damages something");
+        for &(x, y, w, h) in &pieces {
+            assert!(x >= 0 && y >= 0 && x + w <= small.2 && y + h <= small.3);
+        }
+    }
+
+    #[test]
+    fn gesture_end_removes_the_old_outline_once() {
+        let mut layer = MarqueeLayer::default();
+        layer.show_in(RECT, (0, 0), OUTPUT);
+        let before = layer.ring_rects((0, 0));
+        let damage = layer.hide_in((0, 0), OUTPUT);
+        let MarqueeDamage::Edges(pieces) = damage else {
+            panic!("a known old outline reports exact edges: {damage:?}");
+        };
+        for y in 0..140 {
+            for x in 0..230 {
+                if inside(&before, x, y) {
+                    assert!(inside(&pieces, x, y), "pixel {x},{y} of the removed ring");
+                }
+            }
+        }
+        assert_eq!(
+            layer.hide_in((0, 0), OUTPUT),
+            MarqueeDamage::None,
+            "a hidden band has nothing left to remove"
+        );
     }
 
     #[test]

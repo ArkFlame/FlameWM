@@ -297,7 +297,10 @@ impl Service {
         // same as the snap preview. Do not re-add one; see the top of `crate::marquee`.
         if let Some(change) = self.host.borrow_mut().take_desktop_marquee() {
             busy = true;
-            let changed = match change {
+            let output = state.output_rect();
+            let output = (output.x, output.y, output.w, output.h);
+            let desktop = crate::marquee::desktop_origin(state);
+            let damage = match change {
                 Some(marquee) => {
                     let rect = crate::model::Rect {
                         x: marquee.rect.x,
@@ -305,16 +308,19 @@ impl Service {
                         w: marquee.rect.width,
                         h: marquee.rect.height,
                     };
-                    state.desktop_marquee.show(rect)
+                    state.desktop_marquee.show_in(rect, desktop, output)
                 }
-                None => state.desktop_marquee.hide(),
+                None => state.desktop_marquee.hide_in(desktop, output),
             };
-            // Show, move, resize and hide are all cursor-slice paints: the band lives in the cursor
-            // slice (`render::append_snap_preview`), so the damage tracker diffs its old and new
-            // outline and a removed band damages its last rect. No scene rebuild, and no
-            // `mirror_dirty`: the band is not part of the shell snapshot.
-            if marquee_repaint(changed) == MarqueeRepaint::Cursor {
-                state.request_cursor_paint();
+            // Show, move, resize and hide all run through the shared stroke damage. A known old
+            // outline scopes the paint to the union of the changed outline edges; an unknown one
+            // (first frame, output or desktop-origin change) keeps the whole-ring cursor repaint.
+            // The band lives in the cursor slice, so no scene rebuild and no `mirror_dirty` is owed:
+            // it is not part of the shell snapshot.
+            match marquee_repaint(&damage) {
+                MarqueeRepaint::None => {}
+                MarqueeRepaint::Cursor => state.request_cursor_paint(),
+                MarqueeRepaint::Scoped(rect) => state.request_paint_in(rect),
             }
         }
         // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
@@ -397,38 +403,54 @@ impl Service {
     }
 }
 
-/// What a desktop rubber-band change owes the paint. Every real change (first show, move, resize,
-/// hide) is a cursor-slice repaint; a repeat of the same rect changes nothing. There is no scene
-/// variant: the band is never part of the cached scene, so no change can owe a rebuild. Nothing
-/// here touches the shell mirror.
+/// What a desktop rubber-band change owes the paint. A change whose old outline is known scopes the
+/// paint to the union of the changed outline edges; an unknown old outline (first frame, output or
+/// desktop-origin change) keeps the whole-ring cursor-slice repaint. A repeat changes nothing. There
+/// is no scene variant: the band is never part of the cached scene, so no change can owe a rebuild.
+/// Nothing here touches the shell mirror.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarqueeRepaint {
     None,
     Cursor,
+    Scoped((i32, i32, i32, i32)),
 }
 
-const fn marquee_repaint(changed: bool) -> MarqueeRepaint {
-    if changed {
-        MarqueeRepaint::Cursor
-    } else {
-        MarqueeRepaint::None
+fn marquee_repaint(damage: &crate::marquee::MarqueeDamage) -> MarqueeRepaint {
+    match damage {
+        crate::marquee::MarqueeDamage::None => MarqueeRepaint::None,
+        crate::marquee::MarqueeDamage::Whole => MarqueeRepaint::Cursor,
+        crate::marquee::MarqueeDamage::Edges(_) => match damage.union() {
+            Some(rect) => MarqueeRepaint::Scoped(rect),
+            None => MarqueeRepaint::None,
+        },
     }
 }
 
 #[cfg(test)]
 mod marquee_repaint_tests {
     use super::*;
+    use crate::marquee::MarqueeDamage;
 
-    /// The band never sets `mirror_dirty` and never requests a scene: every real change is a cursor
-    /// slice paint, including the first show and the hide.
+    /// The band never sets `mirror_dirty` and never requests a scene: a known outline scopes the
+    /// paint, an unknown one keeps the cursor-slice paint, and a repeat is nothing.
     #[test]
-    fn marquee_changes_repaint_only_the_cursor_slice() {
+    fn marquee_changes_pick_the_narrowest_repaint() {
+        assert_eq!(marquee_repaint(&MarqueeDamage::None), MarqueeRepaint::None);
         assert_eq!(
-            marquee_repaint(true),
+            marquee_repaint(&MarqueeDamage::Whole),
             MarqueeRepaint::Cursor,
-            "show/move/resize/hide"
+            "first show/move/resize/hide with no old outline"
         );
-        assert_eq!(marquee_repaint(false), MarqueeRepaint::None, "no-op repeat");
+        assert_eq!(
+            marquee_repaint(&MarqueeDamage::Edges(vec![(1, 2, 3, 4), (5, 6, 7, 8)])),
+            MarqueeRepaint::Scoped((1, 2, 11, 12)),
+            "the union of the exact edges"
+        );
+        assert_eq!(
+            marquee_repaint(&MarqueeDamage::Edges(Vec::new())),
+            MarqueeRepaint::None,
+            "no edges left to paint"
+        );
     }
 }
 

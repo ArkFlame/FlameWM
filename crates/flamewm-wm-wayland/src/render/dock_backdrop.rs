@@ -6,9 +6,10 @@
 //! [`BackdropKey`]. A recapture runs only when the rect, the material, the scale, the corner radius
 //! or the scene stamp changes; the stamp is the physical rect and commit counter of each element
 //! beneath the Dock that overlaps it, so a window moving, resizing, restacking or committing under
-//! the Dock is a change and nothing else is. A static scene costs one element build and an
-//! allocation-free stamp comparison per frame: no render, readback or blur. Opaque material
-//! captures nothing.
+//! the Dock is a change and nothing else is. A static scene costs one allocation-free cheap stamp
+//! comparison per frame, read from surface state before any element is built: no element build,
+//! render, readback or blur. When the cheap stamp has no source (window chrome, a fitted client)
+//! the element stamp remains the authority. Opaque material captures nothing.
 
 use super::backing_element::RoundedMemoryElement;
 use super::*;
@@ -511,7 +512,7 @@ fn cheap_stamp(
                 };
                 let geometry = entry.surface.geometry();
                 probe_tree(
-                    &wl,
+                    wl,
                     physical_point(geometry.loc.x, geometry.loc.y, scale).to_f64(),
                     CheapOwner::Unmanaged(*index),
                     scale,
@@ -1248,6 +1249,7 @@ mod tests {
         let now = Instant::now();
         let make = |key: BackdropKey| DockBacking {
             key,
+            cheap: None,
             reduced: (1, 1),
             buffer: MemoryRenderBuffer::from_slice(
                 &[0, 0, 0, 0],
@@ -1353,6 +1355,7 @@ mod tests {
         cached.site = BackdropSite::Window(1);
         let backing = DockBacking {
             key: cached.clone(),
+            cheap: None,
             reduced: (1, 1),
             buffer: MemoryRenderBuffer::from_slice(
                 &[0, 0, 0, 0],
@@ -1472,6 +1475,7 @@ mod tests {
     fn backing_at(key: BackdropKey, captured_at: Instant) -> DockBacking {
         DockBacking {
             key,
+            cheap: None,
             reduced: (1, 1),
             buffer: MemoryRenderBuffer::from_slice(
                 &[0, 0, 0, 0],
@@ -1786,5 +1790,128 @@ mod tests {
             !stamp_matches(recommitted.iter().copied(), &cached),
             "a commit recaptures"
         );
+    }
+
+    fn cheap(owner: CheapOwner, rect: RectKey, times: usize) -> CheapEntry {
+        CheapEntry {
+            owner,
+            rect,
+            commit: committed(times),
+        }
+    }
+
+    #[test]
+    fn cheap_stamp_requires_the_same_owners_and_rects_in_order() {
+        let region = [Rectangle::<i32, Physical>::new(
+            (0, 0).into(),
+            (100, 40).into(),
+        )];
+        let cached = [cheap(CheapOwner::Managed(1), (0, 0, 100, 100), 1)];
+        // An identical stamp needs no build.
+        let mut stored = cached;
+        assert!(cheap_matches(
+            &region,
+            &mut stored,
+            cached.iter().copied(),
+            |_, _| StampDamage::None
+        ));
+        // A moved window changes its rect.
+        let mut stored = cached;
+        let moved = [cheap(CheapOwner::Managed(1), (10, 0, 100, 100), 1)];
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            moved.iter().copied(),
+            |_, _| StampDamage::None
+        ));
+        // Another window at the same rect is not the same owner.
+        let mut stored = cached;
+        let other = [cheap(CheapOwner::Managed(2), (0, 0, 100, 100), 1)];
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            other.iter().copied(),
+            |_, _| StampDamage::None
+        ));
+        // An entry added or removed changes the stamp.
+        let mut stored = cached;
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            std::iter::empty(),
+            |_, _| StampDamage::None
+        ));
+        let mut stored = cached;
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            cached.iter().copied().chain(std::iter::once(cheap(
+                CheapOwner::Unmanaged(0),
+                (0, 0, 10, 10),
+                1
+            ))),
+            |_, _| StampDamage::None
+        ));
+        // Restacking swaps owners between positions.
+        let mut stored = [
+            cached[0],
+            cheap(CheapOwner::Unmanaged(0), (0, 0, 10, 10), 1),
+        ];
+        let swapped = [stored[1], stored[0]];
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            swapped.into_iter(),
+            |_, _| StampDamage::None
+        ));
+    }
+
+    #[test]
+    fn cheap_stamp_ignores_damage_outside_the_site_and_captures_unknown_damage() {
+        let region = [Rectangle::<i32, Physical>::new(
+            (0, 0).into(),
+            (100, 40).into(),
+        )];
+        let cached = [cheap(CheapOwner::Unmanaged(0), (0, 0, 100, 100), 1)];
+        let recommitted = [cheap(CheapOwner::Unmanaged(0), (0, 0, 100, 100), 2)];
+        // A commit whose damage misses the site only advances the stored commit.
+        let mut stored = cached;
+        assert!(cheap_matches(
+            &region,
+            &mut stored,
+            recommitted.iter().copied(),
+            |_, _| StampDamage::Rects(vec![Rectangle::new((0, 100).into(), (10, 10).into())])
+        ));
+        assert_eq!(stored[0].commit, committed(2));
+        // Damage reaching the site needs a capture.
+        let mut stored = cached;
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            recommitted.iter().copied(),
+            |_, _| StampDamage::Rects(vec![Rectangle::new((10, 10).into(), (10, 10).into())])
+        ));
+        // An unknown damage history is never assumed to miss.
+        let mut stored = cached;
+        assert!(!cheap_matches(
+            &region,
+            &mut stored,
+            recommitted.iter().copied(),
+            |_, _| StampDamage::Unknown
+        ));
+        assert_eq!(
+            stored[0].commit,
+            committed(1),
+            "a failed check does not advance"
+        );
+        // A commit that changed no pixels advances without a capture.
+        let mut stored = cached;
+        assert!(cheap_matches(
+            &region,
+            &mut stored,
+            recommitted.iter().copied(),
+            |_, _| StampDamage::None
+        ));
+        assert_eq!(stored[0].commit, committed(2));
     }
 }

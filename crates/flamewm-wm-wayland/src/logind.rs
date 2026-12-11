@@ -993,9 +993,13 @@ impl LogindSession {
     /// dropped (and its connection closed) when a step fails, so a half-restored bus never becomes
     /// live.
     fn reestablish(&self, bus: Rc<dyn Bus>) -> Result<(), LogindError> {
-        let (session_path, had_inhibitor) = {
+        let (session_path, had_inhibitor, controlled) = {
             let inner = self.inner.borrow();
-            (inner.session_path.clone(), inner.sleep_inhibitor.is_some())
+            (
+                inner.session_path.clone(),
+                inner.sleep_inhibitor.is_some(),
+                inner.controlled,
+            )
         };
         // Subscriptions first: a pause or sleep signal that arrives while the rest is rebuilt must
         // still be queued.
@@ -1006,8 +1010,11 @@ impl LogindSession {
                 "flamewm-wayland: logind session lock signals unavailable after reconnect: {error} detail=fail_open"
             );
         }
-        // Control went away with the old connection.
-        bus.take_control(&session_path)?;
+        // Control went away with the old connection. A session that already gave it up does not
+        // take it again.
+        if controlled {
+            bus.take_control(&session_path)?;
+        }
         let active = bus.session_active(&session_path)?;
         // The old inhibitor belonged to the dead connection, so it is replaced. A deliberate
         // release for suspend is not undone: only a held inhibitor is taken again.
@@ -1019,7 +1026,7 @@ impl LogindSession {
         let mut inner = self.inner.borrow_mut();
         inner.bus = bus;
         inner.active = active;
-        inner.controlled = true;
+        inner.controlled = controlled;
         if had_inhibitor {
             inner.sleep_inhibitor = inhibitor;
         }
@@ -1028,6 +1035,7 @@ impl LogindSession {
 
     /// Refuses device work while the bus is lost or reconnecting: a device taken over a dead
     /// connection would never be tracked, so acquisition fails closed until the bus is back.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     fn ensure_bus(&self) -> Result<(), LogindError> {
         let inner = self.inner.borrow();
         if let Some(state) = inner.reconnect.as_ref() {
@@ -1551,9 +1559,6 @@ mod reconnect_tests {
         *old.pump_fault.borrow_mut() = Some("connection closed".to_owned());
         session.pump();
         assert!(!session.reconnecting());
-        assert_eq!(
-            session.bus_error().as_deref(),
-            Some("connection closed")
-        );
+        assert_eq!(session.bus_error().as_deref(), Some("connection closed"));
     }
 }

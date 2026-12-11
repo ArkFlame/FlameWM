@@ -458,6 +458,9 @@ impl CompositorHandler for State {
             // layer can take the keyboard, so this runs after the initial configure above.
             self.sync_layer_keyboard(surface);
         }
+        // A client can change the active constraint's region and commit with no pointer motion.
+        // Re-apply capture on a changed region so the pointer is re-clamped now, not on the next motion.
+        self.recheck_constraint_region(surface);
         // A commit that carries no new buffer, no damage and no frame request changes nothing on
         // screen. Repainting for it is the idle wake storm this gate removes. Everything else is
         // classified before invalidation: content-only commits rebuild the scene but leave the
@@ -1474,10 +1477,109 @@ impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandl
 
 smithay::delegate_keyboard_shortcuts_inhibit!(State);
 
+/// Identity of a pointer constraint's region. `None` (whole surface) must stay distinct from an
+/// empty region, and rect order and add/subtract kind are part of it.
+type ConstraintRegionFingerprint = Option<Vec<(u8, i32, i32, i32, i32)>>;
+
+fn constraint_region_fingerprint(region: Option<&RegionAttributes>) -> ConstraintRegionFingerprint {
+    region.map(|region| {
+        region
+            .rects
+            .iter()
+            .map(|(kind, rect)| {
+                let kind = match kind {
+                    RectangleKind::Add => 0,
+                    RectangleKind::Subtract => 1,
+                };
+                (kind, rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+            })
+            .collect()
+    })
+}
+
+/// Whether a committed region differs from the one last seen for the surface. A first sight is
+/// not a change: constraint creation already applied the region in force at that point.
+fn constraint_region_changed(
+    previous: Option<&ConstraintRegionFingerprint>,
+    current: &ConstraintRegionFingerprint,
+) -> bool {
+    previous.is_some_and(|previous| previous != current)
+}
+
+thread_local! {
+    /// Pointer-constraint region last seen per surface. Smithay reports creation but never
+    /// destruction, so entries are pruned when the next constraint is created. A surface without
+    /// an entry is not constrained, and its commits never read constraint state.
+    static CONSTRAINT_REGIONS: std::cell::RefCell<Vec<(WlSurface, ConstraintRegionFingerprint)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records the region a just-created constraint is in force with, dropping records whose
+/// constraint is gone. Its first commit then only sees a change the client actually made.
+fn note_constraint_region(surface: &WlSurface, pointer: &PointerHandle<State>) {
+    let region = with_pointer_constraint(surface, pointer, |constraint| {
+        constraint.map(|constraint| constraint_region_fingerprint(constraint.region()))
+    })
+    .unwrap_or_default();
+    CONSTRAINT_REGIONS.with(|regions| {
+        let mut regions = regions.borrow_mut();
+        regions.retain(|(seen, _)| {
+            with_pointer_constraint(seen, pointer, |constraint| constraint.is_some())
+        });
+        match regions.iter_mut().find(|(seen, _)| *seen == *surface) {
+            Some((_, fingerprint)) => *fingerprint = region,
+            None => regions.push((surface.clone(), region)),
+        }
+    });
+}
+
+impl State {
+    /// A commit can change the active pointer constraint's region without moving the pointer.
+    /// Re-apply capture when the fingerprint changes so the clamp happens on the commit.
+    /// `apply_pointer_capture` keeps the focus-owned capture rules: it captures only a
+    /// keyboard-owned window and never revives a released owner.
+    fn recheck_constraint_region(&mut self, surface: &WlSurface) {
+        let tracked = CONSTRAINT_REGIONS.with(|regions| {
+            regions.borrow().iter().any(|(seen, _)| seen == surface)
+        });
+        if !tracked {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let changed = CONSTRAINT_REGIONS.with(|regions| {
+            let mut regions = regions.borrow_mut();
+            let Some(index) = regions.iter().position(|(seen, _)| seen == surface) else {
+                return false;
+            };
+            let constraint = with_pointer_constraint(surface, &pointer, |constraint| {
+                constraint.map(|constraint| {
+                    (
+                        constraint.is_active(),
+                        constraint_region_fingerprint(constraint.region()),
+                    )
+                })
+            });
+            let Some((active, region)) = constraint else {
+                regions.remove(index);
+                return false;
+            };
+            let changed = active && constraint_region_changed(Some(&regions[index].1), &region);
+            regions[index].1 = region;
+            changed
+        });
+        if changed {
+            self.apply_pointer_capture();
+        }
+    }
+}
+
 impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
         // Recorded before any focus check: the motion path's constraint gate depends on it.
         self.note_pointer_constraint(surface);
+        note_constraint_region(surface, pointer);
         // A constraint created on the focused surface takes effect at once; its region is checked
         // on the next motion, when the compositor syncs constraints with the pointer position.
         if pointer.current_focus().as_ref() != Some(surface) {
@@ -1862,8 +1964,8 @@ mod tests {
     }
 
     use super::{
-        CommitPixels, children_changed, classify_commit, exchange_children, region_facts,
-        transform_id,
+        CommitPixels, children_changed, classify_commit, constraint_region_changed,
+        constraint_region_fingerprint, exchange_children, region_facts, transform_id,
     };
     use crate::state::{InvalidationKind, InvalidationReason};
     use smithay::reexports::wayland_server::backend::ObjectId;
@@ -2010,6 +2112,19 @@ mod tests {
             region_facts(&Some(RegionAttributes::default())),
             Some(Vec::new())
         );
+    }
+
+    /// A constraint region change re-clamps, but a first sight does not: creation already applied
+    /// it. `None` (whole surface) and an empty region stay different states.
+    #[test]
+    fn constraint_region_change_keeps_none_distinct_from_empty() {
+        let whole = constraint_region_fingerprint(None);
+        let empty = constraint_region_fingerprint(Some(&RegionAttributes::default()));
+        assert_ne!(whole, empty);
+        assert!(!constraint_region_changed(None, &whole));
+        assert!(!constraint_region_changed(Some(&whole), &whole));
+        assert!(constraint_region_changed(Some(&whole), &empty));
+        assert!(constraint_region_changed(Some(&empty), &whole));
     }
 
     /// A surface first seen as an ancestor has no child list recorded; treating that as a

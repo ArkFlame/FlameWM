@@ -366,6 +366,14 @@ impl PowerRegistry {
         self.request_all(&names, PowerMode::On, OffReason::Client)
     }
 
+    /// True when input would wake at least one output: some output is off because of idle. Same
+    /// filter as [`input_activity`](Self::input_activity), read-only, so it can be sampled before the wake.
+    pub fn wakes_on_input(&self) -> bool {
+        self.outputs
+            .values()
+            .any(|s| s.target == PowerMode::Off && s.off_reason == Some(OffReason::Idle))
+    }
+
     fn request_all(&mut self, names: &[String], mode: PowerMode, reason: OffReason) -> Vec<Apply> {
         let mut issued = Vec::new();
         for name in names {
