@@ -607,6 +607,8 @@ fn run()->Result<(),String>{
             // A row dragged out of the window starts the XDND drag here, once the event is handled.
             if let Some(paths)=app.file_drag_out.take()
                 && let Err(error)=document.begin_file_drag(paths) {app.model.status=error;}
+            // A dialog that just closed (or any event that ended a blocker) releases its deferred relist.
+            app.relist_deferred_if_idle();
             app.list_dirty=false;
             app.project(document)
         },
@@ -664,6 +666,8 @@ fn run()->Result<(),String>{
             }
             app.resume_deferred_transfer();
             app.sync_scroll();
+            // A batch or operation that just finished (even one that completed nothing) releases its deferred relist.
+            app.relist_deferred_if_idle();
             changed|=std::mem::take(&mut app.list_dirty);
             // A covered window paints nothing: worker results stay in the model, and the uncover
             // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and

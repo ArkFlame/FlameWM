@@ -53,6 +53,16 @@ impl ExplorerApp {
     pub(crate) fn focus_lost(&mut self) {
         if self.rubber.take().is_some() { self.model.tab_mut().band_cancel(); }
     }
+    /// Relists once for every directory change deferred by a cover, a running job, an open dialog or a
+    /// navigation. Called on uncover, after every UI event and after every worker wake, so a deferral
+    /// ends as soon as its blocker clears (a dialog closed, a failed batch that completed nothing).
+    /// Pure repaint work stays skipped while covered: a covered window keeps its change pending.
+    pub(crate) fn relist_deferred_if_idle(&mut self) {
+        if self.hidden.is_hidden() || !self.pending_directory_dirty {return;}
+        let idle=self.pending_navigation.is_none() && !self.busy && self.dialog.is_none();
+        if idle {self.request_listing();}
+    }
+
     /// Window visibility. A covered window keeps its decoded rows through one short grace (a quick
     /// alt-tab back stays warm), then drops the cache and abandons queued decodes. One long-lived
     /// timer lane is reused for every hidden period, so no thread is spawned per event and no poll
@@ -63,9 +73,7 @@ impl ExplorerApp {
         let was_hidden=self.hidden.is_hidden();
         self.hidden.set_hidden(obscured,Instant::now());
         if !obscured {
-            // Relist once for every directory change deferred while covered, not once per burst.
-            let idle=self.pending_navigation.is_none() && !self.busy && self.dialog.is_none();
-            if idle && self.pending_directory_dirty {self.request_listing();}
+            self.relist_deferred_if_idle();
             return;
         }
         if self.hidden_timer.is_none() {
