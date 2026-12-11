@@ -297,8 +297,7 @@ impl Service {
         // same as the snap preview. Do not re-add one; see the top of `crate::marquee`.
         if let Some(change) = self.host.borrow_mut().take_desktop_marquee() {
             busy = true;
-            let output = state.output_rect();
-            let output = (output.x, output.y, output.w, output.h);
+            let output = crate::marquee::layout_rect(state);
             let desktop = crate::marquee::desktop_origin(state);
             let damage = match change {
                 Some(marquee) => {
@@ -404,10 +403,9 @@ impl Service {
 }
 
 /// What a desktop rubber-band change owes the paint. A change whose old outline is known scopes the
-/// paint to the union of the changed outline edges; an unknown old outline (first frame, output or
-/// desktop-origin change) keeps the whole-ring cursor-slice repaint. A repeat changes nothing. There
-/// is no scene variant: the band is never part of the cached scene, so no change can owe a rebuild.
-/// Nothing here touches the shell mirror.
+/// repaint to the union of the changed outline edges (`request_paint_in`); an unknown old outline
+/// (first frame, output or desktop-origin change) keeps the whole-ring cursor-slice repaint. A
+/// repeat changes nothing. Nothing here touches the shell mirror.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarqueeRepaint {
     None,

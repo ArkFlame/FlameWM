@@ -314,11 +314,6 @@ impl ShapedCache {
     fn shrink_to_fit(&mut self) {
         self.entries.shrink_to_fit();
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 struct FontCache {
@@ -382,7 +377,7 @@ where
     let batch = (map.len() / 8).max(1);
     let mut coldest: Vec<(u64, K)> = map
         .iter()
-        .map(|(key, value)| (used(value), key.clone()))
+        .map(|(key, value)| (used(value), K::clone(key)))
         .collect();
     coldest.select_nth_unstable_by_key(batch - 1, |entry| entry.0);
     coldest.truncate(batch);
@@ -883,7 +878,7 @@ impl Run<'_> {
                 (Some(left), Some(first)) => self.kern(left, first),
                 _ => 0.0,
             };
-            replay_chunk(&mut origins, &mut pen, boundary, &steps);
+            replay_chunk(&mut origins, &mut pen, boundary, &*steps);
             prev = chunk.chars().last();
             rest = tail;
         }
@@ -1381,7 +1376,7 @@ mod tests {
         for i in 0..SHAPED_SLOTS * 2 {
             assert!(run.shape(&format!("label {i}")).is_some());
         }
-        assert!(run.cache.shaped.len() <= SHAPED_SLOTS as usize);
+        assert!(run.cache.shaped.entries.len() <= SHAPED_SLOTS as usize);
         let long = "W".repeat(SHAPED_TEXT_CAP + 1);
         let mut reference = Vec::new();
         walk_origins(&long, &mut run, |_, pen| reference.push(pen));
@@ -1869,7 +1864,7 @@ mod tests {
 
     fn shaped_entry(key: &RunKey, text: &str) -> ShapedEntry {
         ShapedEntry {
-            key: key.clone(),
+            key: (*key).clone(),
             text: text.into(),
             run: fake_run(Vec::new()),
         }
@@ -1887,14 +1882,14 @@ mod tests {
             cache.get(hash, &key, "two").is_some(),
             "second way survives"
         );
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
         // "one" was just used; a third colliding run must evict "two".
         let _ = cache.get(hash, &key, "one");
         cache.insert(hash, shaped_entry(&key, "three"));
         assert!(cache.get(hash, &key, "one").is_some());
         assert!(cache.get(hash, &key, "three").is_some());
         assert!(cache.get(hash, &key, "two").is_none(), "LRU way evicted");
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
         assert!(
             cache.get(hash, &run_key(13), "one").is_none(),
             "style is part of the key"

@@ -222,7 +222,7 @@ struct LayoutKeyRef<'a> {
 impl LayoutKeyRef<'_> {
     /// True when this borrowed key names exactly the stored key.
     fn matches(&self, key: &LayoutKey) -> bool {
-        self.text == key.text
+        self.text == key.text.as_str()
             && self.size_bits == key.size_bits
             && self.weight == key.weight
             && self.avail_bits == key.avail_bits

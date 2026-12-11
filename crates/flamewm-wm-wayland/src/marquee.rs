@@ -57,6 +57,20 @@ pub(crate) fn root_origin(desktop: (i32, i32), rect: Rect) -> (i32, i32) {
     )
 }
 
+/// Bounding rect of the whole output layout, or the primary output when nothing is placed. A band
+/// change can only show inside it, so it is the clip for the live damage pieces.
+pub(crate) fn layout_rect(state: &crate::state::State) -> OutputRect {
+    let primary = state.output_rect();
+    let Some(first) = state.pointer_layout.first() else {
+        return (primary.x, primary.y, primary.w, primary.h);
+    };
+    let mut out = (first.x, first.y, first.w, first.h);
+    for r in &state.pointer_layout[1..] {
+        out = union(&[out, (r.x, r.y, r.w, r.h)]).unwrap_or(out);
+    }
+    out
+}
+
 /// Output rectangle `(x, y, w, h)` in the same root-local logical space as [`MarqueeLayer::ring_rects`].
 pub(crate) type OutputRect = (i32, i32, i32, i32);
 

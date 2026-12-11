@@ -297,190 +297,9 @@ pub(super) fn init_backend(
         .session
         .bus_fd()
         .ok_or("logind bus has no descriptor")?;
-    let session_drm = Rc::clone(&drm);
-    // Set by a `Prepare` that quiesced scanout, consumed by the matching `Resumed`. Shared with the
-    // timer that finishes a held sleep, so it is a cell.
-    let sleep_quiesced = Rc::new(std::cell::Cell::new(false));
-    let hold_quiesced = Rc::clone(&sleep_quiesced);
-    // Bumped by every `Prepare` and every `Resumed`. A held-sleep timer captures the value it was armed
-    // with and drops itself when it no longer matches, so a resume that arrives first cannot be undone.
-    let sleep_gen = Rc::new(std::cell::Cell::new(0_u64));
-    let hold_gen = Rc::clone(&sleep_gen);
-    let hold_drm = Rc::clone(&drm);
-    let hold_handle = handle.clone();
-    // Set when a lock client was spawned; suppresses a second spawn for LOCK_SPAWN_SUPPRESS.
-    let mut lock_spawn_pending: Option<Instant> = None;
-    // Latest tracked lock client, its relaunch plan and launch history. Polled by a Timer only while a handle is live.
-    let relaunch_state = Rc::new(RefCell::new(LockRelaunch::default()));
-    let relaunch_in = Rc::clone(&relaunch_state);
-    let relaunch_loop = handle.clone();
-    // FLAMEWM_LOCK_ON_SLEEP=1 opts in to a lock before suspend. Off by default; read once at startup.
-    let lock_on_sleep = parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok().as_deref());
-    // FLAMEWM_LOCK_ON_LOGIND=1 opts in to starting a lock client on logind Session.Lock. Off by default;
-    // read once. Same affirmative grammar as FLAMEWM_LOCK_ON_SLEEP.
-    let lock_policy = crate::session_lock::LockPolicy {
-        lock_on_sleep,
-        honour_logind_lock: parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_LOGIND").ok().as_deref()),
-    };
-    // Lock client program (FLAMEWM_LOCK_CLIENT) and the flamewm-lock binary beside the compositor, both read once.
-    let lock_env_client = std::env::var(crate::session_lock::LOCK_CLIENT_ENV).ok();
-    let lock_default_client = crate::session_lock::default_lock_client();
-    // Set once the "Session.Lock ignored" line is written, so a repeated signal logs only once.
-    let mut lock_ignored_logged = false;
-    handle.insert_source(
-        Generic::new(
-            BorrowedRawFd(session_fd),
-            Interest::READ,
-            smithay::reexports::calloop::Mode::Level,
-        ),
-        move |_, _, state| {
-            let events = {
-                let d = session_drm.borrow();
-                d.session.pump();
-                d.session.take_events()
-            };
-            for event in events {
-                on_logind_event(state, &session_drm, event);
-            }
-            // Sleep: while the delay inhibitor is held logind waits for us. Scanout is quiesced, then the
-            // inhibitor is released so the suspend proceeds. Resume re-takes it and reuses the kept-fd
-            // resume path. Quiesce only happens while the inhibitor is held, so logind is always waiting
-            // on us and the resume that follows is guaranteed; without it, suspend runs as before.
-            // Session.Lock / Session.Unlock. Unlock is client-driven (the lock client unlocks itself), so it
-            // is not acted on here. Lock needs a lock client: with none able to paint, it is logged once
-            // and ignored, so the compositor never enters a locked state it cannot leave.
-            let locks = session_drm.borrow().session.take_session_lock_events();
-            for lock in locks {
-                match lock {
-                    crate::logind::SessionLockEvent::Lock => {
-                        let now = Instant::now();
-                        let live = state.lock_surface().is_some();
-                        let suppressed = spawn_suppressed(lock_spawn_pending, now);
-                        // Spawn only when a lock client resolves and launches; never while one already paints
-                        // or was spawned moments ago.
-                        let plan = if live || suppressed {
-                            None
-                        } else {
-                            crate::session_lock::lock_launch_plan(
-                                crate::session_lock::LockTrigger::LogindLock,
-                                lock_policy,
-                                lock_env_client.as_deref(),
-                                lock_default_client.as_deref(),
-                                crate::session_lock::program_is_launchable,
-                            )
-                        };
-                        if let Some(command) = plan {
-                            track_lock_spawn(&relaunch_in, &relaunch_loop, command, now);
-                            lock_spawn_pending = Some(now);
-                        } else if !suppressed && !crate::session_lock::lock_client_available(live) && !lock_ignored_logged {
-                            lock_ignored_logged = true;
-                            eprintln!(
-                                "flamewm-wayland: logind Session.Lock ignored detail=no_lock_client"
-                            );
-                        }
-                    }
-                    crate::logind::SessionLockEvent::Unlock => {}
-                }
-            }
-            let sleeps = session_drm.borrow().session.take_sleep_events();
-            for sleep in sleeps {
-                match sleep {
-                    crate::logind::SleepEvent::Prepare => {
-                        let generation = sleep_gen.get().wrapping_add(1);
-                        sleep_gen.set(generation);
-                        let now = Instant::now();
-                        let live = state.lock_surface().is_some();
-                        let suppressed = spawn_suppressed(lock_spawn_pending, now);
-                        let plan = if live || suppressed {
-                            None
-                        } else {
-                            crate::session_lock::lock_launch_plan(
-                                crate::session_lock::LockTrigger::Sleep,
-                                lock_policy,
-                                lock_env_client.as_deref(),
-                                lock_default_client.as_deref(),
-                                crate::session_lock::program_is_launchable,
-                            )
-                        };
-                        let lock_config = SleepLockConfig {
-                            lock_on_sleep,
-                            lock_client_available: live || suppressed || plan.is_some(),
-                        };
-                        // When a locker was spawned (now or by a recent Lock), the inhibitor is held until it paints.
-                        let mut locker_spawned_at = None;
-                        if sleep_lock_policy(true, lock_config) == SleepLockAction::LockBeforeSuspend {
-                            match plan {
-                                Some(command) => {
-                                    track_lock_spawn(&relaunch_in, &relaunch_loop, command, now);
-                                    lock_spawn_pending = Some(now);
-                                    locker_spawned_at = Some(now);
-                                }
-                                None if suppressed => locker_spawned_at = lock_spawn_pending,
-                                // Only reachable while a lock client already paints: nothing to request.
-                                None => eprintln!(
-                                    "flamewm-wayland: logind PrepareForSleep detail=lock_client_already_painting"
-                                ),
-                            }
-                        }
-                        let held = session_drm.borrow().session.holds_sleep_inhibitor();
-                        if held {
-                            let hold_for_locker = locker_spawned_at
-                                .filter(|at| hold_inhibitor(*at, Instant::now(), state.lock_surface().is_some()));
-                            match hold_for_locker {
-                                Some(spawned_at) => {
-                                    eprintln!(
-                                        "flamewm-wayland: logind PrepareForSleep hold_for_locker detail=sleep_wait_lock_paint"
-                                    );
-                                    let (drm_t, quiesced_t, gen_t) =
-                                        (Rc::clone(&hold_drm), Rc::clone(&hold_quiesced), Rc::clone(&hold_gen));
-                                    let inserted = hold_handle.insert_source(
-                                        smithay::reexports::calloop::timer::Timer::from_duration(SLEEP_LOCK_POLL),
-                                        move |_, _, state| {
-                                            // A Resumed (or a newer Prepare) since arming makes this hold stale: drop it.
-                                            if !sleep_generation_current(generation, gen_t.get()) {
-                                                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
-                                            }
-                                            if hold_inhibitor(spawned_at, Instant::now(), state.lock_surface().is_some()) {
-                                                smithay::reexports::calloop::timer::TimeoutAction::ToDuration(SLEEP_LOCK_POLL)
-                                            } else {
-                                                finish_sleep_quiesce(&drm_t, &quiesced_t);
-                                                smithay::reexports::calloop::timer::TimeoutAction::Drop
-                                            }
-                                        },
-                                    );
-                                    // If the timer cannot be registered, suspend must not wait on it: finish now.
-                                    if let Err(error) = inserted {
-                                        eprintln!("flamewm-wayland: sleep lock hold timer failed: {error}");
-                                        finish_sleep_quiesce(&session_drm, &sleep_quiesced);
-                                    }
-                                }
-                                None => finish_sleep_quiesce(&session_drm, &sleep_quiesced),
-                            }
-                        } else {
-                            eprintln!(
-                                "flamewm-wayland: logind PrepareForSleep detail=no_inhibitor_no_quiesce"
-                            );
-                        }
-                    }
-                    crate::logind::SleepEvent::Resumed => {
-                        // Invalidate any held-sleep timer still pending from the Prepare being resumed.
-                        sleep_gen.set(sleep_gen.get().wrapping_add(1));
-                        session_drm.borrow().session.retake_sleep_inhibitor();
-                        eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
-                        if sleep_quiesced.replace(false) {
-                            on_logind_event(state, &session_drm, LogindEvent::ActivateSession);
-                        }
-                    }
-                }
-            }
-            // A dead bus is reported once and the watch dropped, never spun on (level-triggered).
-            if let Some(error) = session_drm.borrow().session.bus_error() {
-                eprintln!("flamewm-wayland: logind bus lost: {error}");
-                return Ok(PostAction::Remove);
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
+    // The watch is reinstalled on a new descriptor after a reconnect, so its shared state lives in `shared`.
+    let shared = LogindWatchShared::from_env();
+    install_logind_bus_watch(handle, &drm, session_fd, &shared)?;
     // Pauses and resumes drained while waiting for activation are answered now, in delivery order. An
     // activation is not replayed: `is_active` already reflects it and the device is live.
     for event in early_events {
@@ -694,6 +513,313 @@ fn retry_on_legacy_interface(drm: &Rc<RefCell<Drm>>, cause: Box<dyn Error>) -> B
         .env("SMITHAY_USE_LEGACY", "1")
         .exec();
     format!("{cause}; legacy retry exec failed: {error}").into()
+}
+
+/// Logind watch state that outlives one bus connection. A reconnect reinstalls the watch on the new
+/// descriptor, and the reinstalled watch must keep the same sleep generation, lock spawn suppression
+/// and log-once flag, so every mutable piece is a shared cell.
+#[derive(Clone)]
+struct LogindWatchShared {
+    sleep_quiesced: Rc<std::cell::Cell<bool>>,
+    sleep_gen: Rc<std::cell::Cell<u64>>,
+    lock_spawn_pending: Rc<std::cell::Cell<Option<Instant>>>,
+    lock_ignored_logged: Rc<std::cell::Cell<bool>>,
+    relaunch_state: Rc<RefCell<LockRelaunch>>,
+    lock_on_sleep: bool,
+    lock_policy: crate::session_lock::LockPolicy,
+    lock_env_client: Option<String>,
+    lock_default_client: Option<String>,
+}
+
+impl LogindWatchShared {
+    /// Reads the lock configuration once, at startup, exactly as the watch always did.
+    fn from_env() -> Self {
+        let lock_on_sleep =
+            parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok().as_deref());
+        Self {
+            sleep_quiesced: Rc::new(std::cell::Cell::new(false)),
+            sleep_gen: Rc::new(std::cell::Cell::new(0_u64)),
+            lock_spawn_pending: Rc::new(std::cell::Cell::new(None)),
+            lock_ignored_logged: Rc::new(std::cell::Cell::new(false)),
+            relaunch_state: Rc::new(RefCell::new(LockRelaunch::default())),
+            lock_on_sleep,
+            lock_policy: crate::session_lock::LockPolicy {
+                lock_on_sleep,
+                honour_logind_lock: parse_lock_on_sleep(
+                    std::env::var("FLAMEWM_LOCK_ON_LOGIND").ok().as_deref(),
+                ),
+            },
+            lock_env_client: std::env::var(crate::session_lock::LOCK_CLIENT_ENV).ok(),
+            lock_default_client: crate::session_lock::default_lock_client(),
+        }
+    }
+}
+
+/// Poll period for a reconnecting bus when logind gives no wait.
+const BUS_RECONNECT_TICK: Duration = Duration::from_millis(250);
+
+/// Where the bus watch stands after a dispatch.
+enum BusWatchState {
+    /// Healthy on the descriptor the watch is installed on.
+    Live,
+    /// Gone for good; the reason is logged by the caller.
+    Terminal(String),
+    /// Reconnecting, or the live descriptor changed: reinstall after this wait (zero for a changed one).
+    Reinstall(Duration),
+}
+
+fn logind_bus_watch_state(drm: &Rc<RefCell<Drm>>, installed: RawFd) -> BusWatchState {
+    let session = drm.borrow().session.clone();
+    if let Some(error) = session.bus_error() {
+        return BusWatchState::Terminal(error);
+    }
+    match session.bus_fd() {
+        Some(fd) if fd == installed => BusWatchState::Live,
+        Some(_) => BusWatchState::Reinstall(Duration::ZERO),
+        None => match session.next_reconnect_wait() {
+            Some(wait) => BusWatchState::Reinstall(wait),
+            None => BusWatchState::Terminal("logind bus has no descriptor".to_owned()),
+        },
+    }
+}
+
+/// Installs the level-triggered watch on the logind bus descriptor `session_fd`. Called again on the
+/// new descriptor after a reconnect: everything it shares lives in `shared`.
+fn install_logind_bus_watch(
+    handle: &LoopHandle<'static, State>,
+    session_drm: &Rc<RefCell<Drm>>,
+    session_fd: RawFd,
+    shared: &LogindWatchShared,
+) -> Result<(), Box<dyn Error>> {
+    let watch_handle = handle.clone();
+    let watch_drm = Rc::clone(session_drm);
+    let watch_shared = shared.clone();
+    handle.insert_source(
+        Generic::new(
+            BorrowedRawFd(session_fd),
+            Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        ),
+        move |_, _, state| {
+            dispatch_logind_bus(state, &watch_drm, &watch_handle, &watch_shared);
+            match logind_bus_watch_state(&watch_drm, session_fd) {
+                BusWatchState::Live => Ok(PostAction::Continue),
+                BusWatchState::Terminal(error) => {
+                    eprintln!("flamewm-wayland: logind bus lost: {error}");
+                    Ok(PostAction::Remove)
+                }
+                BusWatchState::Reinstall(wait) => {
+                    // The dead descriptor is level-triggered, so this source is removed rather than
+                    // spun on. The timer reinstalls it on the live descriptor.
+                    arm_logind_bus_timer(&watch_handle, &watch_drm, &watch_shared, wait)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    Ok(PostAction::Remove)
+                }
+            }
+        },
+    )?;
+    Ok(())
+}
+
+/// One-shot timer that drives a reconnecting bus: it dispatches (which runs a due reconnect attempt)
+/// and reinstalls the watch once a live descriptor is back. Its failure is fatal, because without a
+/// timer and a watch nothing would pump the bus.
+fn arm_logind_bus_timer(
+    handle: &LoopHandle<'static, State>,
+    session_drm: &Rc<RefCell<Drm>>,
+    shared: &LogindWatchShared,
+    wait: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let timer_handle = handle.clone();
+    let timer_drm = Rc::clone(session_drm);
+    let timer_shared = shared.clone();
+    handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(wait),
+        move |_, _, state| {
+            dispatch_logind_bus(state, &timer_drm, &timer_handle, &timer_shared);
+            let session = timer_drm.borrow().session.clone();
+            if let Some(error) = session.bus_error() {
+                eprintln!("flamewm-wayland: logind bus watch removed detail=bus_terminal {error}");
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
+            match session.bus_fd() {
+                Some(fd) => match install_logind_bus_watch(&timer_handle, &timer_drm, fd, &timer_shared) {
+                    Ok(()) => {
+                        eprintln!("flamewm-wayland: logind bus watch reinstalled detail=bus_reconnected");
+                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "flamewm-wayland: logind bus watch reinstall failed: {error} detail=reinstall_retry"
+                        );
+                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(BUS_RECONNECT_TICK)
+                    }
+                },
+                None => match session.next_reconnect_wait() {
+                    Some(wait) => smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait),
+                    None => {
+                        eprintln!("flamewm-wayland: logind bus watch removed detail=bus_no_descriptor");
+                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                    }
+                },
+            }
+        },
+    )?;
+    Ok(())
+}
+
+/// Drains the logind bus into the compositor: pump, then queued events, lock requests and sleep
+/// requests, in arrival order. Shared by the bus watch and its reconnect timer.
+fn dispatch_logind_bus(
+    state: &mut State,
+    session_drm: &Rc<RefCell<Drm>>,
+    handle: &LoopHandle<'static, State>,
+    shared: &LogindWatchShared,
+) {
+    let events = {
+        let d = session_drm.borrow();
+        d.session.pump();
+        d.session.take_events()
+    };
+    for event in events {
+        on_logind_event(state, session_drm, event);
+    }
+    // Sleep: while the delay inhibitor is held logind waits for us. Scanout is quiesced, then the
+    // inhibitor is released so the suspend proceeds. Resume re-takes it and reuses the kept-fd
+    // resume path. Quiesce only happens while the inhibitor is held, so logind is always waiting
+    // on us and the resume that follows is guaranteed; without it, suspend runs as before.
+    // Session.Lock / Session.Unlock. Unlock is client-driven (the lock client unlocks itself), so it
+    // is not acted on here. Lock needs a lock client: with none able to paint, it is logged once
+    // and ignored, so the compositor never enters a locked state it cannot leave.
+    let locks = session_drm.borrow().session.take_session_lock_events();
+    for lock in locks {
+        match lock {
+            crate::logind::SessionLockEvent::Lock => {
+                let now = Instant::now();
+                let live = state.lock_surface().is_some();
+                let suppressed = spawn_suppressed(shared.lock_spawn_pending.get(), now);
+                // Spawn only when a lock client resolves and launches; never while one already paints
+                // or was spawned moments ago.
+                let plan = if live || suppressed {
+                    None
+                } else {
+                    crate::session_lock::lock_launch_plan(
+                        crate::session_lock::LockTrigger::LogindLock,
+                        shared.lock_policy,
+                        shared.lock_env_client.as_deref(),
+                        shared.lock_default_client.as_deref(),
+                        crate::session_lock::program_is_launchable,
+                    )
+                };
+                if let Some(command) = plan {
+                    track_lock_spawn(&shared.relaunch_state, handle, command, now);
+                    shared.lock_spawn_pending.set(Some(now));
+                } else if !suppressed
+                    && !crate::session_lock::lock_client_available(live)
+                    && !shared.lock_ignored_logged.get()
+                {
+                    shared.lock_ignored_logged.set(true);
+                    eprintln!("flamewm-wayland: logind Session.Lock ignored detail=no_lock_client");
+                }
+            }
+            crate::logind::SessionLockEvent::Unlock => {}
+        }
+    }
+    let sleeps = session_drm.borrow().session.take_sleep_events();
+    for sleep in sleeps {
+        match sleep {
+            crate::logind::SleepEvent::Prepare => {
+                let generation = shared.sleep_gen.get().wrapping_add(1);
+                shared.sleep_gen.set(generation);
+                let now = Instant::now();
+                let live = state.lock_surface().is_some();
+                let suppressed = spawn_suppressed(shared.lock_spawn_pending.get(), now);
+                let plan = if live || suppressed {
+                    None
+                } else {
+                    crate::session_lock::lock_launch_plan(
+                        crate::session_lock::LockTrigger::Sleep,
+                        shared.lock_policy,
+                        shared.lock_env_client.as_deref(),
+                        shared.lock_default_client.as_deref(),
+                        crate::session_lock::program_is_launchable,
+                    )
+                };
+                let lock_config = SleepLockConfig {
+                    lock_on_sleep: shared.lock_on_sleep,
+                    lock_client_available: live || suppressed || plan.is_some(),
+                };
+                // When a locker was spawned (now or by a recent Lock), the inhibitor is held until it paints.
+                let mut locker_spawned_at = None;
+                if sleep_lock_policy(true, lock_config) == SleepLockAction::LockBeforeSuspend {
+                    match plan {
+                        Some(command) => {
+                            track_lock_spawn(&shared.relaunch_state, handle, command, now);
+                            shared.lock_spawn_pending.set(Some(now));
+                            locker_spawned_at = Some(now);
+                        }
+                        None if suppressed => locker_spawned_at = shared.lock_spawn_pending.get(),
+                        // Only reachable while a lock client already paints: nothing to request.
+                        None => eprintln!(
+                            "flamewm-wayland: logind PrepareForSleep detail=lock_client_already_painting"
+                        ),
+                    }
+                }
+                let held = session_drm.borrow().session.holds_sleep_inhibitor();
+                if held {
+                    let hold_for_locker = locker_spawned_at.filter(|at| {
+                        hold_inhibitor(*at, Instant::now(), state.lock_surface().is_some())
+                    });
+                    match hold_for_locker {
+                        Some(spawned_at) => {
+                            eprintln!(
+                                "flamewm-wayland: logind PrepareForSleep hold_for_locker detail=sleep_wait_lock_paint"
+                            );
+                            let (drm_t, quiesced_t, gen_t) = (
+                                Rc::clone(session_drm),
+                                Rc::clone(&shared.sleep_quiesced),
+                                Rc::clone(&shared.sleep_gen),
+                            );
+                            let inserted = handle.insert_source(
+                                smithay::reexports::calloop::timer::Timer::from_duration(SLEEP_LOCK_POLL),
+                                move |_, _, state| {
+                                    // A Resumed (or a newer Prepare) since arming makes this hold stale: drop it.
+                                    if !sleep_generation_current(generation, gen_t.get()) {
+                                        return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+                                    }
+                                    if hold_inhibitor(spawned_at, Instant::now(), state.lock_surface().is_some()) {
+                                        smithay::reexports::calloop::timer::TimeoutAction::ToDuration(SLEEP_LOCK_POLL)
+                                    } else {
+                                        finish_sleep_quiesce(&drm_t, &quiesced_t);
+                                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                                    }
+                                },
+                            );
+                            // If the timer cannot be registered, suspend must not wait on it: finish now.
+                            if let Err(error) = inserted {
+                                eprintln!("flamewm-wayland: sleep lock hold timer failed: {error}");
+                                finish_sleep_quiesce(session_drm, &shared.sleep_quiesced);
+                            }
+                        }
+                        None => finish_sleep_quiesce(session_drm, &shared.sleep_quiesced),
+                    }
+                } else {
+                    eprintln!(
+                        "flamewm-wayland: logind PrepareForSleep detail=no_inhibitor_no_quiesce"
+                    );
+                }
+            }
+            crate::logind::SleepEvent::Resumed => {
+                // Invalidate any held-sleep timer still pending from the Prepare being resumed.
+                shared.sleep_gen.set(shared.sleep_gen.get().wrapping_add(1));
+                session_drm.borrow().session.retake_sleep_inhibitor();
+                eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
+                if shared.sleep_quiesced.replace(false) {
+                    on_logind_event(state, session_drm, LogindEvent::ActivateSession);
+                }
+            }
+        }
+    }
 }
 
 /// Settings that decide whether the session locks before logind suspends it.
