@@ -230,3 +230,6 @@ dock.rs: place_dock computes moving=dock_offset_moving(offset) (0<o<1); apply_do
 
 ## logind lock signals (a477a191bc73ec276) UNBUILT
 logind/system.rs: SessionLockEvent{Lock,Unlock}, session_signal_rule, SystemBus::subscribe_session_lock (+2 tests). drm/init.rs: SleepLockConfig/SleepLockAction/sleep_lock_policy (lock on suspend only with setting AND lock client; default none) + 5 tests. WIRING LEFT: logind.rs root (Bus default method, LogindSession lock queue, subscribe after bus.subscribe_sleep ~696, take_session_lock_events), drm/init.rs loop ~315 drain + Prepare policy, session_lock.rs request path. NOTE: compositor has no lock launcher and no lock-on-sleep config key exists; never lock without a lock client (screen would blank with no unlock).
+
+## Backdrop mask/buffers (a3357c2f0968d57c6) UNBUILT
+live_backdrop.rs: hash_pixels 8-byte LE words + tail (FNV-1a), in-run only, test covers every byte; frames_behind pushes into reused self.behind. surface_backdrop.rs: node_mask(key) pure + thread_local NODE_MASK cache (key = clip w,h + node rect relative to clip + radius; ONE entry, alternating sizes rebuild), tests vs per-pixel inside_rounded. NOT DONE: BlurredCanvas::crop reuse needs crop_into in backdrop/canvas.rs (unowned); per-frame capture skip (no generation signal in owned files).
