@@ -323,3 +323,56 @@ Status: docs only. Nothing above is tested.
 - Producer gap: the consumer's requested fps is still never supplied. Production uses `StreamTable` with `NoConnection`, so no real stream opens and `consumer_fps(requested, _)` only ever sees 0. A real PipeWire `StreamBackend` needs a `param_changed` hook that feeds the Format pod to `negotiated_fps`, then `set_consumer_framerate`.
 - Dependency edge: `flamewm-screenshot` no longer uses `flamewm-pipewire` (only `stream.rs` did, and that use is removed). Dropping the `Cargo.toml` line from `b8876318d` is outside the screenshot `src` paths and is left for the owner of `crates/flamewm-screenshot/Cargo.toml`.
 - Risk: no compile or test run was done (source-only). Wayland mode dispatch and RandR field names need a `cargo test -p flamewm-screenshot` once builds are authorized.
+
+## 15 Segment 7 ledger (UNBUILT, UNTESTED)
+
+Source-only ledger of the 35 commits in `f092f3ca9..HEAD` (the range after the `docs(v19): checkpoint segment 6 ledger` commit), from `git log --format='%h %s'`. Hashes and subjects are copied from git. No cargo, tests, captures or git writes were run for this segment. Every item is UNBUILT and UNTESTED.
+
+- `8fa4178f6` docs(v19): cursor offset arithmetic audit against v0.2.47 (cause needs a live capture) - UNBUILT, UNTESTED
+- `b0d01254c` docs(v19): shell idle wake audit (usage projection error spin noted) - UNBUILT, UNTESTED
+- `c8f281342` perf(v19): desktop icon apply reads the model kind per ready slot instead of building a Vec per batch; docs: desktop idle audit (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `66be9866e` perf(v19): render-x11 resize swap reads root geometry once, wheel payload reuses the action buffer (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `39b20e92c` perf(v19): relative-pointer constraint gate takes one window lookup per report; docs: pointer-motion audit (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `6e189996b` fix(v19): lock enables DPMS before forcing the display on and confirms it, so a refused force-on no longer kills the lock via Xlib's error handler; DPMSInfo BOOL is one byte (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `6386206ca` docs(v19): terminal flood fairness and expose redraw audit - UNBUILT, UNTESTED
+- `2dc6eac38` docs(v19): wayland direct-scanout blockers (override-redirect and client_side translucent wrapper) - UNBUILT, UNTESTED
+- `d4f989337` perf(v19): close_surface clears grab_pending, dead close_helper param removed, stretched fullscreen render skips two Vec rebuilds (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `bdb79b4a1` perf(v19): shell minute clock is a self-rescheduling one-shot chain that stops while the clock is hidden; docs: lock DPMS and taskbar-hover traces (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `033098c22` perf(v19): screencast refresh probe is bounded (250 ms worker), prefers the primary output CRTC and applies interlace/doublescan (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `8ca69775b` perf(v19): wm-x11 raw record no longer arms a hot-corner sample when fullscreen gates corners and shake is off (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `a14f32e78` perf(v19): uptime card retries unknown uptime at 1 s instead of 1 ms (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `a43e83c34` perf(v19): start selection cursor resets when the app set changes or falls past the visible rows (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `f94cb7f97` perf(v19): wm-x11 deselects raw motion for hot corners while a fullscreen window is active (shake keeps it; UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `83e033829` perf(v19): explorer marquee scans painted slots only when the band's row range changes (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `7fcbc28fc` perf(v19): settings nav rows are a keyed section; sync_page forgets the key so page-only writes cannot leave it stale (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `f1ade75f0` perf(v19): start rail projection after an app-set change re-runs the selection pass so the category fill and a row highlight never show together (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `10b6f97a6` perf(v19): settings probe children poll with 5-50 ms backoff instead of fixed 10-20 ms spin (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `d01aa1231` perf(v19): uptime-only desktop cards wake on the minute/hour the text changes instead of every 4 s (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `7e955f2ae` perf(v19): screencast paces to output refresh, icon index refresh invalidates named icon caches (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `6245f3cfa` perf(v19): display service revision gates the per-turn display snapshot clones in the wm-x11 loop hook (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `e15a5a61b` perf(v19): wm-x11 opt-in FLAMEWM_UNREDIRECT_FULLSCREEN=1 unredirects opaque fullscreen frames, off by default (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `35b6b97a0` docs(v19): wm-x11 deferred chrome trace for fullscreen games - UNBUILT, UNTESTED
+- `17182a9f0` perf(v19): explorer pauses folder-size and search walkers while covered past the hidden-cache grace (ScanGate/ScanOwner; UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `6681b851c` perf(v19): terminal skips input-side repaint for mouse reports and no-op clicks; calendar and date-only cards wake at local midnight (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `6cf98b053` diag(v19): late_queue counter in FLAMEWM_CADENCE_DIAG summary (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `1dc103799` fix(v19): PanelService::set_size no-op no longer bumps revision; revision contract tests (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `4e7f44898` docs(v19): frame clock trace, late-queue hypothesis and experiment - UNBUILT, UNTESTED
+- `6f87d59da` cleanup(v19): popup close drops dead slide param, hide_now clears grab_pending, close_surface docs, test naming (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `ee9f39e58` perf(v19): tray icon projection skips unchanged named slots and ignores plain hover routing; per-slot record reset on completion (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `e54f9674e` test(v19): fix fresh-shared image tests fixture and Arc import (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `dc44e064f` perf(v19): drm keeps failed-scanout refusals across device reset, records render budget before feedback, skips empty covered-streak walk, screencopy word-wise conversion (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `363b6ff42` perf(v19): desktop downloads stale-generation branch re-arms instead of leaving a past deadline (UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+- `4d3a9725f` fix(v19): popovers close through hide/hide_now so backdrop and backbuffer cleanup runs (no ghost; UNBUILT, UNTESTED) - UNBUILT, UNTESTED
+
+### Open items (Segment 7)
+
+- Runtime 30 vs 60 fps experiment (not run). Capture with `FLAMEWM_CADENCE_DIAG=1 FLAMEWM_FLIP_TRACE=1`, then A/B with `FLAMEWM_LEGACY_WAIT_CAP=1`. Use the same clip and duration per run. The `late_queue` counter from `6cf98b053` appears in the cadence summary. Read the output before reporting.
+- Cursor offset capture recipe (not run). `docs/fusion/V19-cursor-offset.md` (read only) finds no proven defect for a 20 px single-output offset. Capture once with `FLAMEWM_CURSOR=software FLAMEWM_DEBUG_CURSOR=1` and once with the default, at the same scale, and compare the logged `G` with the observed pixel. Also print `Named.hotspot` and `CursorImageSurfaceData.hotspot`. Candidate causes are a run-time scale other than 1, a hotspot difference, or a click-point mismatch.
+- Taskbar hover capture (not run). Capture with `FLAMEWM_DEBUG_PLAN=1` and `FLAMEWM_PARANOID_DAMAGE=1`. The hover trace is in `bdb79b4a1` (docs).
+- Wayland scanout wrapper: `docs/fusion/V19-wayland-scanout-blockers.md` exists (from `2dc6eac38`). The override-redirect and client_side translucent wrapper blockers are recorded there. No wrapper is implemented.
+- Cursor plane default decision: `docs/fusion/V19-cursor-plane-default.md` is absent. No decision document exists. `FLAMEWM_CURSOR_PLANE_MOVE` stays opt-in (default off) per the cursor offset audit.
+- Unredirect opt-in: `e15a5a61b` adds `FLAMEWM_UNREDIRECT_FULLSCREEN=1`, default off. Needs an A/B capture of opaque fullscreen frames before any default change.
+- Stale golden digests: the two pins in `flamewm-render-compiler/src/utilities.rs` noted in section 13 are still stale after the FORMAT_VERSION 10 to 11 bump. Not recomputed.
+- Gate list to run once builds are authorized (not run): `.agents/runtime/pk-build-scheduler.sh <workdir> fmt --check`, `test --offline`, and `build --offline`, once per crate touched. Crates touched in this segment include flamewm-render-x11, flamewm-wm-wayland, flamewm-x11-desktop, flamewm-desktop, flamewm-shell, flamewm-explorer, flamewm-terminal, flamewm-lock, flamewm-wm-x11, flamewm-screenshot, flamewm-control-dbus, flamewm-render-core and flamewm-ui-x11. Use the crate list from `git show --stat` for each hash to confirm.
+
+Status: docs only. Nothing above is tested.
