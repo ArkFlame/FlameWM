@@ -165,6 +165,8 @@ pub struct Service {
     network: Rc<RefCell<NetworkManagerSlot>>,
     /// `BlueZ` facade shared with the action handler and the bus drain (same owner as X11).
     bluetooth: Rc<RefCell<BluetoothDeviceControl>>,
+    /// Bluetooth revision last published to the system state; `None` until the first drain publishes.
+    bluetooth_published_revision: std::cell::Cell<Option<u64>>,
     /// Sysfs battery source for the taskbar indicator. Wayland had no power source before, so the
     /// battery never appeared in a Wayland session; this polls on the reactor timer in `install`.
     power_sysfs: RefCell<flamewm_integrations_linux::SysfsPower>,
@@ -186,6 +188,22 @@ pub struct Service {
     /// Set whenever the mirror changed, cleared by the publish in `after_dispatch`. A change seen by
     /// `turn` (which builds the mirror too) must still be announced, so the flag outlives `turn`.
     publish_pending: std::cell::Cell<bool>,
+    /// Advanced by `sync` each time the mirror content changes (the session lock is part of the
+    /// mirror, so a lock change advances it too). The publish paths derive their snapshots only
+    /// from the mirror, so a cache that matched this value stays current until it moves again.
+    mirror_generation: std::cell::Cell<u64>,
+    /// `mirror_generation` the windows cache last matched. `None` until the first comparison, and
+    /// left behind when a failed send restores the old cache, so the next turn compares and retries.
+    published_windows_generation: std::cell::Cell<Option<u64>>,
+    /// `mirror_generation` the workspace cache last matched; same retry rule as the windows cache.
+    published_workspaces_generation: std::cell::Cell<Option<u64>>,
+    /// `(PlatformHost::panels_revision, session_locked)` the panels cache last matched. The snapshot
+    /// is redacted by the lock, so the lock is part of the key. `None` until the first publish; left
+    /// behind when a failed send restores the old cache, so the next turn compares and retries.
+    published_panels_key: std::cell::Cell<Option<(u64, bool)>>,
+    /// `State::clipboard_history_revision` the host was last given. `None` until the first turn,
+    /// so the first turn always publishes the list.
+    clipboard_sent: std::cell::Cell<Option<(u64, bool)>>,
     /// Write-readiness source, present only while libdbus has outbound bytes it could not flush.
     write_watch: std::cell::Cell<Option<RegistrationToken>>,
 }

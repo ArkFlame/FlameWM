@@ -54,6 +54,9 @@ fn parse_state(line: &str) -> Option<OsdState> {
 pub struct OsdProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    /// Children asked to exit by `hide`. Kept until they exit and are reaped on a later
+    /// `sync`, so a show/hide cycle never leaves a zombie process behind.
+    retiring: Vec<Child>,
 }
 
 impl OsdProcess {
@@ -61,6 +64,9 @@ impl OsdProcess {
     /// Hidden asks the child to exit; the child is spawned only for a visible state.
     /// `motion` is `motion_scale` of the parent's settings; it is sent before each state word.
     pub fn sync(&mut self, state: OsdState, motion: u16, click: impl Fn() + Send + 'static) {
+        // Reap children that have exited since the last sync; keep the ones still shutting down.
+        self.retiring
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         let exited = match self.child.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
             None => false,
@@ -73,7 +79,9 @@ impl OsdProcess {
             if let Some(mut stdin) = self.stdin.take() {
                 let _ = writeln!(stdin, "{}", state_word(state));
             }
-            self.child = None;
+            if let Some(child) = self.child.take() {
+                self.retiring.push(child);
+            }
             return;
         }
         if self.stdin.is_none() {

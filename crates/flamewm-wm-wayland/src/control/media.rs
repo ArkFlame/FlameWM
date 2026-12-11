@@ -170,13 +170,20 @@ impl Service {
     /// Dispatches `BlueZ` replies and signals, then publishes the Bluetooth snapshot when it changed.
     /// Same drain order as the X11 runtime: reply consumption, then snapshot.
     pub(super) fn drain_bluetooth(&self) {
-        let snapshot = {
+        // Revision is read after the dispatch so replies consumed here are reflected; an equal
+        // revision to the last publish means `snapshot()` would return the same content.
+        let revision = {
             let bluetooth = self.bluetooth.borrow();
             if let Err(error) = bluetooth.on_ready() {
                 eprintln!("flamewm-wayland: bluetooth dispatch failed: {error}");
             }
-            bluetooth.snapshot()
+            bluetooth.revision()
         };
+        if self.bluetooth_published_revision.get() == Some(revision) {
+            return;
+        }
+        let snapshot = self.bluetooth.borrow().snapshot();
+        self.bluetooth_published_revision.set(Some(revision));
         if self
             .host
             .borrow_mut()

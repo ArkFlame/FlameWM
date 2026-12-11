@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::MessageItem;
@@ -248,7 +249,7 @@ pub use flamewm_api::system::{BluetoothDevice as Device, BluetoothSnapshot};
 
 type Dict = [(MessageItem, MessageItem)];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct DeviceEntry {
     alias: Option<String>,
     name: Option<String>,
@@ -279,6 +280,10 @@ struct BluetoothState {
     devices: BTreeMap<String, DeviceEntry>,
     /// Serial of the in-flight `GetManagedObjects`, if any.
     pending: Option<u32>,
+    /// Bumped only when adapter or device state visible in a snapshot changes.
+    revision: u64,
+    /// Last built snapshot and its revision. Rebuilt lazily when `revision` moves.
+    cache: RefCell<Option<(u64, Arc<BluetoothSnapshot>)>>,
 }
 
 /// Unwraps a `v` value. Non-variant items are returned unchanged.
@@ -317,7 +322,21 @@ impl BluetoothState {
             powered: false,
             devices: BTreeMap::new(),
             pending: None,
+            revision: 0,
+            cache: RefCell::new(None),
         }
+    }
+
+    /// Records a change to snapshot-visible state.
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Adapter and device content only; `pending` and the revision are bookkeeping.
+    fn same_view(&self, other: &Self) -> bool {
+        self.available == other.available
+            && self.powered == other.powered
+            && self.devices == other.devices
     }
 
     fn is_device(&self, path: &str) -> bool {
@@ -327,16 +346,25 @@ impl BluetoothState {
 
     fn apply_interface(&mut self, path: &str, interface: &str, changed: &Dict) {
         if interface == ADAPTER_INTERFACE && path == self.adapter_path {
+            let before = (self.available, self.powered);
             self.available = true;
             for (key, value) in named_values(changed) {
                 if let ("Powered", MessageItem::Bool(on)) = (key, value) {
                     self.powered = *on;
                 }
             }
+            if (self.available, self.powered) != before {
+                self.bump();
+            }
         } else if interface == DEVICE_INTERFACE && self.is_device(path) {
+            let existed = self.devices.contains_key(path);
             let entry = self.devices.entry(path.to_owned()).or_default();
+            let before = entry.clone();
             for (key, value) in named_values(changed) {
                 entry.apply(key, value);
+            }
+            if !existed || *entry != before {
+                self.bump();
             }
         }
     }
@@ -353,10 +381,16 @@ impl BluetoothState {
         for item in removed {
             if let MessageItem::Str(interface) = item {
                 if interface == DEVICE_INTERFACE {
-                    self.devices.remove(path);
+                    if self.devices.remove(path).is_some() {
+                        self.bump();
+                    }
                 } else if interface == ADAPTER_INTERFACE && path == self.adapter_path {
+                    let before = (self.available, self.powered);
                     self.available = false;
                     self.powered = false;
+                    if before != (false, false) {
+                        self.bump();
+                    }
                 }
             }
         }
@@ -431,9 +465,29 @@ impl BluetoothState {
         }
         self.pending = None;
         if message.msg_type() == MessageType::MethodReturn {
-            *self = Self::from_managed_objects(&self.adapter_path, &message.get_items())?;
+            // Replace content field by field so the revision and cache survive the swap.
+            let next = Self::from_managed_objects(&self.adapter_path, &message.get_items())?;
+            if !self.same_view(&next) {
+                self.available = next.available;
+                self.powered = next.powered;
+                self.devices = next.devices;
+                self.bump();
+            }
         }
         Ok(true)
+    }
+
+    /// Shared snapshot of the current state. Reused until `revision` moves; otherwise rebuilt once.
+    fn cached_snapshot(&self) -> Arc<BluetoothSnapshot> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some((cached_revision, snapshot)) = cache.as_ref() {
+            if *cached_revision == self.revision {
+                return Arc::clone(snapshot);
+            }
+        }
+        let snapshot = Arc::new(self.snapshot());
+        *cache = Some((self.revision, Arc::clone(&snapshot)));
+        snapshot
     }
 
     fn snapshot(&self) -> BluetoothSnapshot {
@@ -567,10 +621,18 @@ impl BluetoothDeviceControl {
         self.dormant.watch(self.pump.as_ref())
     }
 
+    /// Counter of snapshot-visible state changes. Equal values mean `snapshot()` would return the
+    /// same content, so callers can skip it. Rfkill is fixed at connect and does not bump it.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.state.borrow().revision
+    }
+
     /// Latest adapter and device state. Empty and unpowered until the first reply arrives.
     #[must_use]
     pub fn snapshot(&self) -> BluetoothSnapshot {
-        let mut snapshot = self.state.borrow().snapshot();
+        let shared = self.state.borrow().cached_snapshot();
+        let mut snapshot = (*shared).clone();
         if self.rfkill_blocked {
             snapshot.available = false;
         }

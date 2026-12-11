@@ -517,6 +517,13 @@ impl<E: EnginePorts> PlatformHost<E> {
         Ok(snapshot)
     }
 
+    /// Revision of the panels state (edges, sizes, task strip, pins) without copying it; pair with
+    /// `panels_snapshot` only when it moved.
+    #[must_use]
+    pub fn panels_revision(&self) -> u64 {
+        self.panels.revision()
+    }
+
     #[must_use]
     pub fn panels_snapshot(&self) -> PanelsSnapshot {
         self.panels.snapshot()

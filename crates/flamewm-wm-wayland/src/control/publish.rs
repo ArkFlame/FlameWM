@@ -106,6 +106,39 @@ impl Service {
     }
 
     pub(super) fn publish_changes(&self) {
+        // The windows cache is a view of the mirror, and only `sync` changes the mirror. While the
+        // generation the cache last matched is current, the window scan is skipped entirely: a quiet
+        // turn costs one counter read instead of a pass over every window.
+        let generation = self.mirror_generation.get();
+        if self.published_windows_generation.get() != Some(generation) && self.publish_windows() {
+            self.published_windows_generation.set(Some(generation));
+        }
+        self.publish_workspaces();
+        // Cheap per-turn check: a Panels.SetEdge/SetSize/Pin changes only the panels snapshot. The
+        // revision and the lock are read first, so a quiet turn skips the snapshot copy entirely.
+        self.publish_panels_if_moved();
+    }
+
+    /// Takes the panels snapshot and emits it only when the key moved since the cache last matched.
+    /// The key is the host's panels revision plus the session lock that redacts the snapshot. It is
+    /// recorded only when the cache is known to match (unchanged or sent), so a failed send retries.
+    fn publish_panels_if_moved(&self) {
+        let key = (
+            self.host.borrow().panels_revision(),
+            self.mirror.borrow().session_locked,
+        );
+        if self.published_panels_key.get() == Some(key) {
+            return;
+        }
+        let snapshot = self.host.borrow().panels_snapshot();
+        if self.emit_panels_if_changed(snapshot) {
+            self.published_panels_key.set(Some(key));
+        }
+    }
+
+    /// Announces the windows when the bus view of them moved. Returns `true` when the cache matches
+    /// the mirror afterwards, and `false` when a failed send restored the previous cache.
+    fn publish_windows(&self) -> bool {
         // Compare through the mirror first: cloning every window snapshot on each quiet turn was
         // pure allocation, and the published copy is only needed once a change is known.
         // While the session is locked the bus sees blank titles and app ids; the comparison is
@@ -120,33 +153,31 @@ impl Service {
                 *self.published.borrow() != mirror.windows
             }
         };
-        if changed {
-            let windows = windows_for_bus(&self.mirror.borrow().windows, locked);
-            let revision = windows
-                .iter()
-                .map(|window| window.state_generation)
-                .max()
-                .unwrap_or(0);
-            // The one copy: the published cache keeps its own. The previous cache comes back by
-            // move, so a failed emit restores it without a second clone.
-            let before = std::mem::replace(&mut *self.published.borrow_mut(), windows.clone());
-            let sent = match self
-                .server
-                .emit_signal(&ControlSignal::WindowsSnapshotChanged { revision, windows })
-            {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("flamewm-wayland: windows signal failed: {error}");
-                    false
-                }
-            };
-            restore_on_error(&self.published, before, sent);
-            self.publish_panels();
+        if !changed {
+            return true;
         }
-        self.publish_workspaces();
-        // Cheap per-turn check: a Panels.SetEdge/SetSize/Pin changes only the panels snapshot.
-        let panels = self.host.borrow().panels_snapshot();
-        self.emit_panels_if_changed(panels);
+        let windows = windows_for_bus(&self.mirror.borrow().windows, locked);
+        let revision = windows
+            .iter()
+            .map(|window| window.state_generation)
+            .max()
+            .unwrap_or(0);
+        // The one copy: the published cache keeps its own. The previous cache comes back by
+        // move, so a failed emit restores it without a second clone.
+        let before = std::mem::replace(&mut *self.published.borrow_mut(), windows.clone());
+        let sent = match self
+            .server
+            .emit_signal(&ControlSignal::WindowsSnapshotChanged { revision, windows })
+        {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("flamewm-wayland: windows signal failed: {error}");
+                false
+            }
+        };
+        restore_on_error(&self.published, before, sent);
+        self.publish_panels();
+        sent
     }
 
     /// Announces the workspace topology/active pair the way the X11 runtime does.
@@ -155,6 +186,12 @@ impl Service {
     /// switch, the compositor switches, and no client is ever told, so the click looks like a no-op.
     /// `last_index` is `None` because the compositor has no "previous workspace" source of its own.
     pub(super) fn publish_workspaces(&self) {
+        // Every workspace field is derived from the mirror, so a cache that matched this generation
+        // needs no occupancy pass (one `Vec` per turn) and no field comparison.
+        let generation = self.mirror_generation.get();
+        if self.published_workspaces_generation.get() == Some(generation) {
+            return;
+        }
         let (revision, count, active_index, occupancy) = {
             let mirror = self.mirror.borrow();
             (
@@ -178,6 +215,7 @@ impl Service {
                     && last.occupancy == occupancy
             });
         if unchanged {
+            self.published_workspaces_generation.set(Some(generation));
             return;
         }
         let snapshot = WorkspaceSnapshot {
@@ -208,6 +246,9 @@ impl Service {
             sent = false;
         }
         restore_on_error(&self.published_workspaces, before, sent);
+        if sent {
+            self.published_workspaces_generation.set(Some(generation));
+        }
         // The task strip shows the active workspace's windows, so it moves with the pager.
         self.publish_panels();
     }
@@ -216,20 +257,31 @@ impl Service {
     /// that cache every loop turn; here it is refreshed only when the windows change, and the panels
     /// snapshot is published when the strip moved (otherwise windows opened later have no task button).
     pub(super) fn publish_panels(&self) {
-        let snapshot = {
+        {
             let mut host = self.host.borrow_mut();
             if let Err(error) = host.refresh_windows() {
                 eprintln!("flamewm-wayland: window refresh failed: {error}");
                 return;
             }
-            host.panels_snapshot()
-        };
-        self.emit_panels_if_changed(snapshot);
+        }
+        // The refresh can move the task strip, so the key is read after it.
+        let key = (
+            self.host.borrow().panels_revision(),
+            self.mirror.borrow().session_locked,
+        );
+        if self.published_panels_key.get() == Some(key) {
+            return;
+        }
+        let snapshot = self.host.borrow().panels_snapshot();
+        if self.emit_panels_if_changed(snapshot) {
+            self.published_panels_key.set(Some(key));
+        }
     }
 
     /// Emits `PanelsSnapshotChanged` once per distinct snapshot, so the shell re-projects panel
-    /// edge placement and the Dock follows without a restart.
-    fn emit_panels_if_changed(&self, snapshot: PanelsSnapshot) {
+    /// edge placement and the Dock follows without a restart. Returns `true` when the cache matches
+    /// the snapshot afterwards (unchanged or sent), and `false` when a failed send restored the old cache.
+    fn emit_panels_if_changed(&self, snapshot: PanelsSnapshot) -> bool {
         // Redacted like the windows snapshot: while locked the cache holds the blank view, so the
         // unlock publish differs from it and resends the real app ids.
         let locked = self.mirror.borrow().session_locked;
@@ -239,7 +291,7 @@ impl Service {
         let Some((snapshot, before)) =
             replace_if_changed(&mut self.published_panels.borrow_mut(), snapshot)
         else {
-            return;
+            return true;
         };
         let sent = match self
             .server
@@ -252,6 +304,7 @@ impl Service {
             }
         };
         restore_on_error(&self.published_panels, before, sent);
+        sent
     }
 }
 

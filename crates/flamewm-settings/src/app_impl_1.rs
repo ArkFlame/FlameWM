@@ -794,11 +794,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Drag acknowledgements land here, woken by the same completion source as other jobs.
         let (drag_changed, drag_errors) = self.poll_drag_writes();
         completion_errors.extend(drag_errors);
-        if (jobs_changed || fonts_changed || label_changed || gpu_changed || drag_changed)
-            && !self.obscured
-            && let Err(error) = self.sync(document)
-        {
-            completion_errors.push(error);
+        if !self.obscured {
+            if jobs_changed || fonts_changed || drag_changed {
+                if let Err(error) = self.sync(document) {
+                    completion_errors.push(error);
+                }
+            } else {
+                if label_changed
+                    && let Err(error) =
+                        document.text_ref("file-manager-value", &self.file_manager_label)
+                {
+                    completion_errors.push(error);
+                }
+                if gpu_changed && let Err(error) = self.sync_render_backend(document) {
+                    completion_errors.push(error);
+                }
+            }
         }
         let result = self
             .wallpaper_chooser

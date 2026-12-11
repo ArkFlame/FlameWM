@@ -59,6 +59,15 @@ pub type SettingsObserver = Box<dyn FnMut(&SettingsSnapshot)>;
 /// Shared, optional observer handle threaded through the reactor callbacks.
 type SharedSettingsObserver = Rc<RefCell<Option<SettingsObserver>>>;
 
+/// Revision of each integration snapshot last handed to the host. `None` means never published, so
+/// the first turn always publishes; an equal revision means `snapshot()` would return the same content.
+#[derive(Clone, Copy, Default)]
+struct PublishedIntegrationRevisions {
+    power_profiles: Option<u64>,
+    bluetooth: Option<u64>,
+    media: Option<u64>,
+}
+
 /// Wake source for a settings owner (for example the `XSettings` manager). `fd`
 /// is watched for read readiness on the reactor; `on_readable` drains the
 /// owner's pending events and must not publish. An `Err` or error/hangup
@@ -389,6 +398,7 @@ fn run_session(
     let battery_menu_open_for_hook = Rc::new(Cell::new(false));
     let battery_menu_open_for_clone = Rc::clone(&battery_menu_open_for_hook);
     let power_cpu_due_for_hook = Rc::new(Cell::new(None::<Instant>));
+    let published_revisions_for_hook = Rc::new(Cell::new(PublishedIntegrationRevisions::default()));
     let host_for_hook = Rc::clone(&host);
     let control_for_hook = Rc::clone(&control);
     let control_now_ms_for_hook = Rc::clone(&control_now_ms);
@@ -544,24 +554,40 @@ fn run_session(
                 if host.system_mut().update_power(power) {
                     emit_system_signals(host, &control_for_hook);
                 }
-                let power_profiles = integrations.power_profiles_snapshot();
-                if host.system_mut().update_power_profiles(power_profiles) {
-                    emit_system_signals(host, &control_for_hook);
+                // Snapshots are rebuilt only when their revision moved since the last publish;
+                // an equal revision means the update would be a no-op.
+                let mut published = published_revisions_for_hook.get();
+                let power_profiles_revision = integrations.power_profiles_revision();
+                if published.power_profiles != Some(power_profiles_revision) {
+                    let power_profiles = integrations.power_profiles_snapshot();
+                    if host.system_mut().update_power_profiles(power_profiles) {
+                        emit_system_signals(host, &control_for_hook);
+                    }
+                    published.power_profiles = Some(power_profiles_revision);
                 }
-                let bluetooth = integrations.bluetooth_snapshot();
-                if host.system_mut().update_bluetooth(bluetooth) {
-                    emit_system_signals(host, &control_for_hook);
+                let bluetooth_revision = integrations.bluetooth_revision();
+                if published.bluetooth != Some(bluetooth_revision) {
+                    let bluetooth = integrations.bluetooth_snapshot();
+                    if host.system_mut().update_bluetooth(bluetooth) {
+                        emit_system_signals(host, &control_for_hook);
+                    }
+                    published.bluetooth = Some(bluetooth_revision);
                 }
                 let brightness = integrations.brightness_snapshot();
                 if host.system_mut().update_brightness(brightness) {
                     emit_system_signals(host, &control_for_hook);
                 }
                 if reconciled {
-                    let media = integrations.media_snapshot();
-                    if host.system_mut().update_media(media) {
-                        emit_system_signals(host, &control_for_hook);
+                    let media_revision = integrations.media_revision();
+                    if published.media != Some(media_revision) {
+                        let media = integrations.media_snapshot();
+                        if host.system_mut().update_media(media) {
+                            emit_system_signals(host, &control_for_hook);
+                        }
+                        published.media = Some(media_revision);
                     }
                 }
+                published_revisions_for_hook.set(published);
             }
             refresh_provider(
                 &reactor_for_hook,

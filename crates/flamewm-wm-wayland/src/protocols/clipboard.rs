@@ -80,6 +80,9 @@ pub struct TextHistory {
     next_id: u64,
     items: VecDeque<HistoryItem>,
     bytes: usize,
+    /// Advanced by every mutation (`push` that keeps text, `clear`), so a reader can tell whether
+    /// the listed summaries changed since it last looked without rebuilding them.
+    revision: u64,
 }
 
 /// One kept entry. The preview is computed once at push, so listing never rescans the text.
@@ -119,7 +122,15 @@ impl TextHistory {
             };
             self.bytes -= old.bytes.len();
         }
+        self.revision += 1;
         true
+    }
+
+    /// Mutation counter for the listed summaries: unchanged means `summaries()` would return the
+    /// same entries, previews and lengths.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Listed entries newest first: id, preview and byte length. Never the full text.
@@ -145,6 +156,7 @@ impl TextHistory {
     pub fn clear(&mut self) {
         self.items.clear();
         self.bytes = 0;
+        self.revision += 1;
     }
 }
 
@@ -441,6 +453,17 @@ impl State {
             return Vec::new();
         }
         self.compat.clipboard.history.summaries()
+    }
+
+    /// Stamp for what `clipboard_history()` returns: the history revision, plus whether it is
+    /// visible at all (a lock empties the list without touching the history). Equal stamps mean
+    /// the same list, so a caller can skip rebuilding it.
+    #[must_use]
+    pub(crate) fn clipboard_history_revision(&self) -> (u64, bool) {
+        (
+            self.compat.clipboard.history.revision(),
+            history_visible(self.session_locked),
+        )
     }
 
     /// Makes history entry `id` the CLIPBOARD selection, served like a kept owner's text. False when

@@ -1,6 +1,8 @@
 //! MPRIS session-bus source adapter.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::network_manager::{item_bool, item_string, one_string, unwrap_variant};
@@ -123,6 +125,10 @@ pub struct MprisProvider {
     /// A selection change consumed by an internal reconcile (`on_ready`) that the next
     /// `reconcile()` caller must still observe.
     changed_pending: bool,
+    /// Bumped only when player state feeding `snapshot()` actually changes. Read via [`Self::revision`].
+    revision: u64,
+    /// Last built snapshot and the revision it was built at. Rebuilt lazily when `revision` moves.
+    snapshot_cache: RefCell<Option<(u64, Arc<MediaSnapshot>)>>,
 }
 
 impl MprisProvider {
@@ -144,6 +150,8 @@ impl MprisProvider {
             pending: BTreeMap::new(),
             state: MprisProviderState::Disconnected,
             changed_pending: false,
+            revision: 0,
+            snapshot_cache: RefCell::new(None),
         };
         provider.try_connect();
         Ok(provider)
@@ -235,7 +243,9 @@ impl MprisProvider {
         self.owners.clear();
         let players = self.players.keys().cloned().collect::<Vec<_>>();
         for player in players {
-            let _ = self.controller.player_vanished(&player);
+            if self.controller.player_vanished(&player) {
+                self.bump();
+            }
         }
         self.players.clear();
         self.changed_pending = true;
@@ -271,15 +281,50 @@ impl MprisProvider {
         self.controller.generation()
     }
 
+    /// Monotonic counter of player-state changes. Callers that already hold a snapshot at revision
+    /// `r` can skip `snapshot()` work while this still returns `r`.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> MediaSnapshot {
-        self.controller.snapshot()
+        (*self.shared_snapshot()).clone()
+    }
+
+    /// The snapshot as a shared handle. The same `Arc` is returned until [`Self::revision`] changes.
+    #[must_use]
+    pub fn shared_snapshot(&self) -> Arc<MediaSnapshot> {
+        let mut cache = self.snapshot_cache.borrow_mut();
+        if let Some((cached_revision, snapshot)) = cache.as_ref() {
+            if *cached_revision == self.revision {
+                return Arc::clone(snapshot);
+            }
+        }
+        let snapshot = Arc::new(self.controller.snapshot());
+        *cache = Some((self.revision, Arc::clone(&snapshot)));
+        snapshot
+    }
+
+    /// Records a change to snapshot-visible player state.
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Runs the controller's deterministic active-player pick; bumps the revision when it moved.
+    fn reconcile_controller(&mut self) -> bool {
+        let changed = self.controller.reconcile();
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     /// Reconcile a coalesced property update using the core controller's deterministic active-player
     /// policy. The native event has already supplied the player values.
     pub fn reconcile(&mut self) -> bool {
-        let changed = self.controller.reconcile();
+        let changed = self.reconcile_controller();
         changed | std::mem::take(&mut self.changed_pending)
     }
 
@@ -326,7 +371,8 @@ impl MprisProvider {
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         let Some(pump) = self.pump.as_ref() else {
             // Offline: nothing to read, but keep the coalesced-state contract for `reconcile()`.
-            self.changed_pending |= self.controller.reconcile();
+            let reconciled = self.reconcile_controller();
+            self.changed_pending |= reconciled;
             return Ok(0);
         };
         let mut incoming = Vec::new();
@@ -358,7 +404,8 @@ impl MprisProvider {
         for event in incoming {
             self.apply(event)?;
         }
-        self.changed_pending |= self.controller.reconcile();
+        let reconciled = self.reconcile_controller();
+        self.changed_pending |= reconciled;
         Ok(count)
     }
 
@@ -561,12 +608,19 @@ impl MprisProvider {
         info.identity = identity;
         self.pending_players.remove(&player);
         if self.players.contains_key(&player) {
+            // Identical values change nothing; skipping keeps the controller from re-reconciling.
+            if self.players.get(&player) == Some(&info) {
+                return Ok(());
+            }
             self.players.insert(player.clone(), info.clone());
             let generation = self.controller.generation();
-            let _ = self.controller.properties_changed(info, generation);
+            if self.controller.properties_changed(info, generation) {
+                self.bump();
+            }
         } else {
             self.players.insert(player, info.clone());
             self.controller.player_appeared(info);
+            self.bump();
         }
         Ok(())
     }
@@ -587,6 +641,7 @@ impl MprisProvider {
         let Some(info) = self.players.get_mut(&player) else {
             return Ok(());
         };
+        let before = info.clone();
         if interface == MPRIS_ROOT_INTERFACE {
             if let Some(identity) = changes.identity {
                 info.identity = identity;
@@ -596,15 +651,22 @@ impl MprisProvider {
         } else {
             return Ok(());
         }
+        if *info == before {
+            return Ok(());
+        }
         let generation = self.controller.generation();
-        let _ = self.controller.properties_changed(info.clone(), generation);
+        if self.controller.properties_changed(info.clone(), generation) {
+            self.bump();
+        }
         Ok(())
     }
 
     fn remove_player(&mut self, player: &str) {
         self.players.remove(player);
         self.pending_players.remove(player);
-        let _ = self.controller.player_vanished(player);
+        if self.controller.player_vanished(player) {
+            self.bump();
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use smithay::xwayland::X11Surface;
 
@@ -14,12 +14,27 @@ struct Desktop {
 
 thread_local! {
     static DESKTOPS: RefCell<Vec<Desktop>> = const { RefCell::new(Vec::new()) };
+    /// Rects of fullscreen windows on the current workspace, rebuilt per call. Reused buffer.
+    static FULLSCREEN: Cell<Vec<Rect>> = const { Cell::new(Vec::new()) };
+    /// Outputs fully covered by a `FULLSCREEN` rect, rebuilt per call. Reused buffer.
+    static COVERED: Cell<Vec<Rect>> = const { Cell::new(Vec::new()) };
 }
 
 // A desktop may span outputs; do not suspend it while any part remains visible.
 fn covered(desktop: Rect, outputs: &[Rect]) -> bool {
     if desktop.w <= 0 || desktop.h <= 0 {
         return false;
+    }
+    if outputs.is_empty() {
+        return false;
+    }
+    // One output containing the whole desktop covers it: the split below would reduce to nothing.
+    // Checking first keeps the common single-output case allocation-free.
+    if outputs
+        .iter()
+        .any(|output| super::rect_covers_output(*output, desktop))
+    {
+        return true;
     }
     let mut remaining = vec![desktop];
     for output in outputs {
@@ -50,24 +65,37 @@ fn covered(desktop: Rect, outputs: &[Rect]) -> bool {
 }
 
 pub(super) fn update(state: &State) {
-    let outputs = if state.pointer_layout.is_empty() {
-        vec![state.output_rect_on(&state.output.name())]
-    } else {
-        state.pointer_layout.clone()
-    };
     let current = state.model.current_workspace();
-    let covered_outputs: Vec<_> = outputs
-        .into_iter()
-        .filter(|output| {
-            state.model.managed().iter().any(|window| {
+    // Scan the managed stack once (it was rescanned per output), into a reused buffer.
+    let mut fullscreen = FULLSCREEN.take();
+    fullscreen.clear();
+    fullscreen.extend(
+        state
+            .model
+            .managed()
+            .iter()
+            .filter(|window| {
                 !window.minimized
                     && window.workspace == current
                     && window.mode == Mode::Fullscreen
-                    && super::rect_covers_output(window.rect, *output)
                     && state.window_wl_surface(window.id).is_some()
             })
-        })
-        .collect();
+            .map(|window| window.rect),
+    );
+    let single;
+    let outputs: &[Rect] = if state.pointer_layout.is_empty() {
+        single = [state.output_rect_on(&state.output.name())];
+        &single
+    } else {
+        &state.pointer_layout
+    };
+    let mut covered_outputs = COVERED.take();
+    covered_outputs.clear();
+    covered_outputs.extend(outputs.iter().copied().filter(|output| {
+        fullscreen
+            .iter()
+            .any(|rect| super::rect_covers_output(*rect, *output))
+    }));
 
     DESKTOPS.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -121,6 +149,8 @@ pub(super) fn update(state: &State) {
             }
         }
     });
+    FULLSCREEN.set(fullscreen);
+    COVERED.set(covered_outputs);
 }
 
 #[cfg(test)]

@@ -187,6 +187,7 @@ impl Service {
             backlight,
             network,
             bluetooth,
+            bluetooth_published_revision: std::cell::Cell::new(None),
             power_sysfs: RefCell::new(flamewm_integrations_linux::SysfsPower::new(
                 flamewm_integrations_linux::power_sysfs::POWER_SUPPLY_ROOT,
             )),
@@ -198,6 +199,11 @@ impl Service {
             thumbs: RefCell::new(ThumbCache::default()),
             started: Instant::now(),
             publish_pending: std::cell::Cell::new(false),
+            mirror_generation: std::cell::Cell::new(0),
+            published_windows_generation: std::cell::Cell::new(None),
+            published_workspaces_generation: std::cell::Cell::new(None),
+            published_panels_key: std::cell::Cell::new(None),
+            clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
         })
     }
@@ -259,9 +265,15 @@ impl Service {
     pub fn turn(&self, state: &mut State) -> bool {
         let _span = crate::profile::control();
         self.sync(state);
-        self.host
-            .borrow_mut()
-            .set_clipboard_history(state.clipboard_history());
+        // The host keeps the last list it was given, so an unchanged history (same revision and
+        // visibility) needs no rebuild or resend. The first turn always sends.
+        let clipboard_stamp = state.clipboard_history_revision();
+        if self.clipboard_sent.get() != Some(clipboard_stamp) {
+            self.host
+                .borrow_mut()
+                .set_clipboard_history(state.clipboard_history());
+            self.clipboard_sent.set(Some(clipboard_stamp));
+        }
         // Bounded: a same-uid peer that keeps the bus busy would otherwise pin this thread. When the
         // cap or budget stops us, the bus fd is level-triggered and `on_ready` re-arms a backlog
         // wake after a full pass, so the next loop iteration re-polls without waiting for traffic.

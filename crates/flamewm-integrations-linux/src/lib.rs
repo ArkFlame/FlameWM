@@ -211,6 +211,12 @@ impl LinuxIntegrationRuntime {
         self.mpris.snapshot()
     }
 
+    /// Media revision: equal values mean `media_snapshot()` would return the same content.
+    #[must_use]
+    pub const fn media_revision(&self) -> u64 {
+        self.mpris.revision()
+    }
+
     /// Battery indicator snapshot: sysfs first, `UPower` when sysfs has no battery.
     #[must_use]
     pub fn power_snapshot(&self) -> PowerSnapshot {
@@ -246,8 +252,20 @@ impl LinuxIntegrationRuntime {
         self.power_profiles.snapshot()
     }
 
+    /// Power-profiles revision: equal values mean `power_profiles_snapshot()` would return the same content.
+    #[must_use]
+    pub const fn power_profiles_revision(&self) -> u64 {
+        self.power_profiles.revision()
+    }
+
     pub fn bluetooth_snapshot(&self) -> flamewm_api::system::BluetoothSnapshot {
         self.bluetooth.snapshot()
+    }
+
+    /// Bluetooth revision: equal values mean `bluetooth_snapshot()` would return the same content.
+    #[must_use]
+    pub fn bluetooth_revision(&self) -> u64 {
+        self.bluetooth.revision()
     }
 
     /// Reads the panel backlight on demand; the generation only moves when the observed

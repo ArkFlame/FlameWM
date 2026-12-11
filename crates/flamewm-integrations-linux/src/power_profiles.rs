@@ -148,6 +148,8 @@ pub struct PowerProfilesProvider {
     pending_get_all: Option<u32>,
     pending_set: Option<u32>,
     snapshot: PowerProfilesSnapshot,
+    /// Bumped only when the published snapshot content changes. Read via [`Self::revision`].
+    revision: u64,
     started: bool,
     /// Failed system-bus connects since the last success; drives the backoff.
     failures: u32,
@@ -169,6 +171,7 @@ impl PowerProfilesProvider {
             pending_get_all: None,
             pending_set: None,
             snapshot: PowerProfilesSnapshot::default(),
+            revision: 0,
             started: false,
             failures,
             retry_at: None,
@@ -220,7 +223,7 @@ impl PowerProfilesProvider {
                 return false;
             };
             if pump.send(add_match).is_err() {
-                self.snapshot = PowerProfilesSnapshot::default();
+                self.replace_snapshot(PowerProfilesSnapshot::default());
                 return false;
             }
         }
@@ -290,12 +293,12 @@ impl PowerProfilesProvider {
             GET_ALL,
         )
         .map(|message| message.append1(PROFILE_INTERFACE.to_owned())) else {
-            self.snapshot = PowerProfilesSnapshot::default();
+            self.replace_snapshot(PowerProfilesSnapshot::default());
             return;
         };
         match pump.send(get_all) {
             Ok(serial) => self.pending_get_all = Some(serial),
-            Err(_) => self.snapshot = PowerProfilesSnapshot::default(),
+            Err(_) => self.replace_snapshot(PowerProfilesSnapshot::default()),
         }
     }
 
@@ -325,6 +328,13 @@ impl PowerProfilesProvider {
     #[must_use]
     pub fn watch(&self) -> BusWatch {
         self.dormant.watch(self.pump.as_ref())
+    }
+
+    /// Counter of published-state changes. Equal values mean `snapshot()` would return the same
+    /// content, so callers can skip it.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[must_use]
@@ -369,10 +379,12 @@ impl PowerProfilesProvider {
                 }
                 Event::Reply { .. } => {}
                 Event::Changed { items } => {
-                    if let Some(dict) = changed_properties(&items)
-                        && apply_property_dict(&mut self.snapshot, dict)
-                    {
-                        self.snapshot.available = true;
+                    if let Some(dict) = changed_properties(&items) {
+                        let mut next = self.snapshot.clone();
+                        if apply_property_dict(&mut next, dict) {
+                            next.available = true;
+                            self.replace_snapshot(next);
+                        }
                     }
                 }
             }
@@ -388,7 +400,7 @@ impl PowerProfilesProvider {
         let mut snapshot = PowerProfilesSnapshot::default();
         apply_property_dict(&mut snapshot, dict);
         snapshot.available = true;
-        self.snapshot = snapshot;
+        self.replace_snapshot(snapshot);
     }
 
     fn fall_back_or_absent(&mut self) {
@@ -402,7 +414,15 @@ impl PowerProfilesProvider {
     }
 
     fn mark_unavailable(&mut self) {
-        self.snapshot = PowerProfilesSnapshot::default();
+        self.replace_snapshot(PowerProfilesSnapshot::default());
+    }
+
+    /// Publishes `next` and bumps the revision only when its content differs from the current one.
+    fn replace_snapshot(&mut self, next: PowerProfilesSnapshot) {
+        if self.snapshot != next {
+            self.snapshot = next;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 }
 
@@ -578,6 +598,7 @@ mod tests {
             pending_get_all: None,
             pending_set: None,
             snapshot: PowerProfilesSnapshot::default(),
+            revision: 0,
             started: false,
             failures: 1,
             retry_at: None,

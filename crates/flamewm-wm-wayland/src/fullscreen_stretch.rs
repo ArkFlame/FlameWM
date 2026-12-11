@@ -98,12 +98,25 @@ pub fn letterbox_bars(
     target: (i32, i32, i32, i32),
     fitted: (f64, f64, f64, f64),
 ) -> Vec<(i32, i32, i32, i32)> {
+    let mut bars = Vec::with_capacity(4);
+    letterbox_bars_into(target, fitted, &mut bars);
+    bars
+}
+
+/// [`letterbox_bars`] into a caller-owned buffer: `out` is cleared, then filled. Per-frame callers
+/// keep one buffer and pay no allocation in the steady state.
+pub fn letterbox_bars_into(
+    target: (i32, i32, i32, i32),
+    fitted: (f64, f64, f64, f64),
+    out: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    out.clear();
     let (tx, ty, tw, th) = target;
     let x0 = (fitted.0.round() as i32).clamp(tx, tx + tw);
     let y0 = (fitted.1.round() as i32).clamp(ty, ty + th);
     let x1 = ((fitted.0 + fitted.2).round() as i32).clamp(tx, tx + tw);
     let y1 = ((fitted.1 + fitted.3).round() as i32).clamp(ty, ty + th);
-    let mut bars = Vec::new();
+    let bars = out;
     if x0 > tx {
         bars.push((tx, ty, x0 - tx, th));
     }
@@ -116,7 +129,6 @@ pub fn letterbox_bars(
     if y1 < ty + th {
         bars.push((tx, y1, tw, ty + th - y1));
     }
-    bars
 }
 
 /// Compat shim, legacy naming. Maps an output-global point into the client's coordinates for a
