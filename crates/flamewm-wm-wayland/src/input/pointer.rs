@@ -234,6 +234,24 @@ pub(crate) enum MotionConstraint {
     Confined,
 }
 
+impl MotionConstraint {
+    /// Whether this constraint is a pointer lock, which freezes the cursor. A confine only bounds it.
+    pub(crate) fn is_locked(self) -> bool {
+        matches!(self, Self::Locked)
+    }
+}
+
+#[cfg(test)]
+mod motion_constraint_tests {
+    use super::MotionConstraint;
+
+    #[test]
+    fn only_a_lock_freezes_the_cursor() {
+        assert!(MotionConstraint::Locked.is_locked());
+        assert!(!MotionConstraint::Confined.is_locked());
+    }
+}
+
 /// Which part of the scene owns the pixels under the pointer.
 ///
 /// A managed window splits three ways: its client area belongs to the client surface, its

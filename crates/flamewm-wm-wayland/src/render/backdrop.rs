@@ -1054,10 +1054,10 @@ pub(super) fn desktop_elements(
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
 ) -> Vec<Elem> {
-    let items: Vec<crate::scene::SceneItem> = crate::scene::front_to_back(state)
+    // Filtered lazily: the intermediate `items` Vec is gone, one allocation per capture build.
+    let items = crate::scene::front_to_back(state)
         .into_iter()
-        .filter(|item| captures_for_desktop(capture_role(state, item)))
-        .collect();
+        .filter(|item| captures_for_desktop(capture_role(state, item)));
     scene_elements(state, renderer, decorations, items, true)
 }
 

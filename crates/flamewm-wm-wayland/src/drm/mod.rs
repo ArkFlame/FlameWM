@@ -933,10 +933,9 @@ fn cursor_image_id(status: &smithay::input::pointer::CursorImageStatus) -> u64 {
 
 /// Whether a pointer constraint currently locks the pointer on the focused surface.
 fn pointer_locked(state: &State) -> bool {
-    // `MotionConstraint` is private to `input`; its Debug name is the only handle this module can read.
     state
         .motion_constraint()
-        .is_some_and(|(_, constraint)| format!("{constraint:?}") == "Locked")
+        .is_some_and(|(_, constraint)| constraint.is_locked())
 }
 
 /// Identity of the direct-scanout candidate on `output`: the fullscreen window's surface and the
