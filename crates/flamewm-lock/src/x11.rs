@@ -424,8 +424,14 @@ impl Session {
                 let mut event = XEventBuffer([0; 24]);
                 XNextEvent(self.display, &raw mut event);
                 batch.any = true;
+                // A synthetic event (XSendEvent from another client) may wake the lock but is
+                // not input: it never counts as a press, pointer or raw-input activity.
+                let synthetic = is_synthetic(&event);
                 match event.0[0] as c_int {
                     KEY_PRESS => {
+                        // Synthetic presses still count here: the keyboard path (wake gate and
+                        // key consumption in tick) is unchanged. Only pointer and raw activity
+                        // ignore synthetic events.
                         batch.keys.presses += 1;
                         let key = &*(event.0.as_ptr().cast::<XKeyEvent>());
                         batch.keys.keys.extend(decode_key(self.display, key));
@@ -440,10 +446,18 @@ impl Session {
                         reassert |= focus_out_reasserts(focus.mode);
                     }
                     KEYMAP_NOTIFY => reassert = true,
-                    BUTTON_PRESS | BUTTON_RELEASE | MOTION_NOTIFY => batch.pointer = true,
+                    BUTTON_PRESS | BUTTON_RELEASE | MOTION_NOTIFY => {
+                        if !synthetic {
+                            batch.pointer = true;
+                        }
+                    }
                     // XI2 raw events use GenericEvent; the cookie details are not needed
                     // because their only role here is to wake the loop and sample the input.
-                    GENERIC_EVENT => batch.raw_input = true,
+                    GENERIC_EVENT => {
+                        if !synthetic {
+                            batch.raw_input = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -537,6 +551,16 @@ impl Drop for Session {
 #[must_use]
 pub fn focus_out_reasserts(mode: c_int) -> bool {
     mode == NOTIFY_NORMAL
+}
+
+/// Whether the event came from `XSendEvent` (another client) rather than the input devices.
+/// Every `XEvent` variant starts with the `XAnyEvent` header, and `send_event` sits at the same
+/// offset in the key, button, motion and `GenericEvent` cookie layouts used here.
+#[must_use]
+fn is_synthetic(event: &XEventBuffer) -> bool {
+    // SAFETY: the buffer holds a full XEvent (192 bytes, 8-byte aligned); reading the shared
+    // header through the XKeyEvent layout only reads its leading `send_event` field.
+    unsafe { (*event.0.as_ptr().cast::<XKeyEvent>()).send_event != 0 }
 }
 
 /// Whether an event-driven re-grab may run now: at most one per [`REGRAB_SPACING`].

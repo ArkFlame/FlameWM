@@ -242,6 +242,11 @@ fn lock_on(
     lock.arm_saver_deadline(Instant::now());
     watch_control_signals(&mut reactor, control_signals);
     let key_fd = session.borrow().fd();
+    // Set once a genuine (non-synthetic) XI2 raw event has been read this session. Only observed
+    // raw delivery proves that motion reaches the loop as raw input; a successful XISelectEvents
+    // return does not, because server-side selection errors arrive asynchronously.
+    let raw_observed = Rc::new(Cell::new(false));
+    let raw_reader = Rc::clone(&raw_observed);
     let input_counter = Rc::clone(&input_wakes);
     let activity_counter = Rc::clone(&input_activity);
     reactor
@@ -249,6 +254,9 @@ fn lock_on(
             let read = session.borrow_mut().drain_events();
             if read.any {
                 input_counter.set(input_counter.get() + 1);
+            }
+            if read.raw_input {
+                raw_reader.set(true);
             }
             if read.pointer || read.raw_input || read.keys.presses > 0 {
                 activity_counter.set(true);
@@ -298,7 +306,13 @@ fn lock_on(
             // Power icons, the confirm strip and the Other list are action nodes; only
             // a primary press means a click. Queued here, applied in the tick.
             input_wakes.set(input_wakes.get() + 1);
-            input_activity.set(true);
+            // Hover is enter, leave or a motion without a button. X sends enter and leave when a
+            // window appears or stacks under a still pointer, so it is not user input once raw
+            // input has been observed (raw motion then carries genuine movement). Until that
+            // happens, every Hover counts: doubt keeps counting as input.
+            if event.action.phase != ActionPhase::Hover || !raw_observed.get() {
+                input_activity.set(true);
+            }
             if event.action.phase == ActionPhase::Press && event.action.button == BUTTON_PRIMARY {
                 clicks.borrow_mut().push(event.action.action);
             }
