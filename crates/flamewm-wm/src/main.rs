@@ -331,6 +331,104 @@ fn xsettings_input_with_cursor_env(
     input
 }
 
+/// Settings keys read by [`xsettings_input_from_snapshot`]. Other keys cannot change
+/// the published input, so the observer's unchanged check ignores them.
+const XSETTINGS_INPUT_KEYS: [&str; 7] = [
+    "cursorTheme",
+    "appearance",
+    "iconTheme",
+    "fontFamily",
+    "fontBold",
+    "fontSizeOffset",
+    "cursorSize",
+];
+
+/// Raw inputs of one settings sync, compared before any environment or disk probe:
+/// the feeding setting values, the pinned appearance, and the session `XCURSOR_*`
+/// env that cursor resolution reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawSettingsKey {
+    values: BTreeMap<String, SettingValue>,
+    pinned: Option<AppearanceMode>,
+    session_theme: String,
+    search_path: String,
+}
+
+/// Pure key for the observer's skip check. `revision` and keys outside
+/// [`XSETTINGS_INPUT_KEYS`] are excluded, so unrelated settings edits do not re-probe.
+fn raw_settings_key(
+    snapshot: &SettingsSnapshot,
+    pinned: Option<AppearanceMode>,
+    session_theme: &str,
+    search_path: &str,
+) -> RawSettingsKey {
+    let values = XSETTINGS_INPUT_KEYS
+        .iter()
+        .filter_map(|key| {
+            snapshot
+                .values
+                .get(*key)
+                .map(|value| ((*key).to_owned(), value.clone()))
+        })
+        .collect();
+    RawSettingsKey {
+        values,
+        pinned,
+        session_theme: session_theme.to_owned(),
+        search_path: search_path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod raw_settings_key_tests {
+    use super::*;
+
+    fn snapshot(revision: u64, pairs: &[(&str, SettingValue)]) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(revision);
+        for (key, value) in pairs {
+            snapshot.values.insert((*key).to_owned(), value.clone());
+        }
+        snapshot
+    }
+
+    #[test]
+    fn revision_and_unrelated_keys_do_not_change_the_key() {
+        let base = snapshot(1, &[("cursorTheme", SettingValue::Text("Breeze".to_owned()))]);
+        let edited = snapshot(
+            2,
+            &[
+                ("cursorTheme", SettingValue::Text("Breeze".to_owned())),
+                ("wallpaper", SettingValue::Text("x.png".to_owned())),
+            ],
+        );
+        assert_eq!(
+            raw_settings_key(&base, None, "", ""),
+            raw_settings_key(&edited, None, "", "")
+        );
+    }
+
+    #[test]
+    fn feeding_value_pinned_mode_and_session_env_each_change_the_key() {
+        let base = snapshot(1, &[("cursorTheme", SettingValue::Text("A".to_owned()))]);
+        let changed = snapshot(1, &[("cursorTheme", SettingValue::Text("B".to_owned()))]);
+        let key = raw_settings_key(&base, None, "", "");
+        assert_ne!(key, raw_settings_key(&changed, None, "", ""));
+        assert_ne!(key, raw_settings_key(&base, Some(AppearanceMode::Dark), "", ""));
+        assert_ne!(key, raw_settings_key(&base, None, "Adwaita", ""));
+        assert_ne!(key, raw_settings_key(&base, None, "", "/usr/share/icons"));
+    }
+
+    #[test]
+    fn absent_and_present_setting_differ() {
+        let absent = snapshot(1, &[]);
+        let present = snapshot(1, &[("cursorSize", SettingValue::Integer(24))]);
+        assert_ne!(
+            raw_settings_key(&absent, None, "", ""),
+            raw_settings_key(&present, None, "", "")
+        );
+    }
+}
+
 /// `cursorSize` is one of the supported pixel sizes; anything else keeps the `XSettings` default.
 fn cursor_size(snapshot: &SettingsSnapshot) -> Option<u32> {
     match snapshot.values.get("cursorSize") {
@@ -410,35 +508,48 @@ fn xsettings_owner(
     // Last input fully applied and published. Recorded only when the cursor apply and
     // republish both succeeded, so a failed step is retried on the next snapshot.
     let mut published: Option<XSettingsInput> = None;
+    // Raw key of the same successful publish. Checked first so an unchanged sync skips
+    // the env scan, cursor resolution and GTK3 theme probe entirely.
+    let mut published_key: Option<RawSettingsKey> = None;
     let observer: SettingsObserver = Box::new(move |snapshot: &SettingsSnapshot| {
-        let mut pinned_snapshot = snapshot.clone();
-        if let Some(mode) = sync.pinned {
-            pinned_snapshot.values.insert(
-                "appearance".to_owned(),
-                SettingValue::Text(mode.as_str().to_owned()),
-            );
-        }
-        let input = xsettings_input_from_snapshot(&pinned_snapshot);
-        let outcome = if published.as_ref() == Some(&input) {
-            // Unchanged input: no cursor, appearance, or publish work. Queued manager
+        let session_theme = env::var("XCURSOR_THEME").unwrap_or_default();
+        let search_path = env::var("XCURSOR_PATH").unwrap_or_default();
+        let raw_key = raw_settings_key(snapshot, sync.pinned, &session_theme, &search_path);
+        let outcome = if published_key.as_ref() == Some(&raw_key) {
+            // Unchanged raw inputs: no cursor, appearance, or publish work. Queued manager
             // events are still consumed so a lost selection is noticed at this sync point.
             observer_manager.borrow_mut().drain_events().map(|_| ())
         } else {
-            let cursor_errors = apply_live_cursor(&input);
-            if let Some(plan) = sync.change(input.appearance, input.gtk3_theme.is_some()) {
-                flamewm_session_core::apply_current_process_env(&plan.environment);
+            let mut pinned_snapshot = snapshot.clone();
+            if let Some(mode) = sync.pinned {
+                pinned_snapshot.values.insert(
+                    "appearance".to_owned(),
+                    SettingValue::Text(mode.as_str().to_owned()),
+                );
             }
-            let outcome = {
-                let mut manager = observer_manager.borrow_mut();
-                manager
-                    .drain_events()
-                    .and_then(|_| manager.republish(&input))
-                    .map(|_| ())
-            };
-            if outcome.is_ok() && cursor_errors.is_empty() {
-                published = Some(input);
+            let input = xsettings_input_from_snapshot(&pinned_snapshot);
+            if published.as_ref() == Some(&input) {
+                // Changed raw inputs that resolve to the same published input.
+                published_key = Some(raw_key);
+                observer_manager.borrow_mut().drain_events().map(|_| ())
+            } else {
+                let cursor_errors = apply_live_cursor(&input);
+                if let Some(plan) = sync.change(input.appearance, input.gtk3_theme.is_some()) {
+                    flamewm_session_core::apply_current_process_env(&plan.environment);
+                }
+                let outcome = {
+                    let mut manager = observer_manager.borrow_mut();
+                    manager
+                        .drain_events()
+                        .and_then(|_| manager.republish(&input))
+                        .map(|_| ())
+                };
+                if outcome.is_ok() && cursor_errors.is_empty() {
+                    published = Some(input);
+                    published_key = Some(raw_key);
+                }
+                outcome
             }
-            outcome
         };
         if let Err(error) = outcome
             && !reported

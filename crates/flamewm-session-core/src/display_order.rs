@@ -84,6 +84,19 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         }
         return Err(e.to_string());
     }
+    // Flush the data before the rename so a crash cannot leave the new name pointing at empty data.
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        if let Err(cleanup) = std::fs::remove_file(&temp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "flamewm: display-order stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                );
+            }
+        }
+        return Err(e.to_string());
+    }
+    drop(file);
     if let Err(e) = std::fs::rename(&temp, &dest) {
         if let Err(cleanup) = std::fs::remove_file(&temp) {
             if cleanup.kind() != std::io::ErrorKind::NotFound {
@@ -93,6 +106,10 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
             }
         }
         return Err(e.to_string());
+    }
+    // Best-effort: persist the rename itself. Failure leaves the new file in place.
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

@@ -91,8 +91,30 @@ pub(super) fn connector_edid_hz(device: &DrmDevice, conn: connector::Handle) -> 
     if blob == 0 {
         return None;
     }
+    // The parsed range is reused while the connector still reports the same EDID blob id.
+    // A replug or a new EDID gives a new blob id, so the stale entry is never reused.
+    let cached = EDID_RANGE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&u32::from(conn))
+            .and_then(|(cached_blob, range)| (*cached_blob == blob).then_some(*range))
+    });
+    if let Some(range) = cached {
+        return range;
+    }
     let bytes = device.get_property_blob(blob).ok()?;
-    super::edid::vertical_range_hz(&bytes).ok().flatten()
+    let range = super::edid::vertical_range_hz(&bytes).ok().flatten();
+    EDID_RANGE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(u32::from(conn), (blob, range));
+    });
+    range
+}
+
+thread_local! {
+    /// Parsed EDID range per connector, with the EDID blob id it came from. Bounded by the
+    /// connector count, since each connector handle holds one entry.
+    static EDID_RANGE_CACHE: std::cell::RefCell<std::collections::HashMap<u32, (u64, Option<(u32, u32)>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Writes one power change to `out` as an atomic commit. Returns whether the kernel accepted it.

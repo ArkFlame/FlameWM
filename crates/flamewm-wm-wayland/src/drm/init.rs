@@ -318,6 +318,8 @@ pub(super) fn init_backend(
     let udev_drm = Rc::clone(&drm);
     let udev_handle = handle.clone();
     let burst = Rc::new(RefCell::new(hotplug::HotplugDebounce::default()));
+    // Set by an Added or Changed pool event; the next settle callback drops the GPU pool once.
+    let pool_dirty = Rc::new(std::cell::Cell::new(false));
     handle.insert_source(udev_backend, move |event, (), _state| {
         // Only the primary card matters here: a change, add or removal of any other device is not ours.
         let (device_id, kind) = match event {
@@ -338,11 +340,17 @@ pub(super) fn init_backend(
                     .iter()
                     .any(|node| node.opened.as_ref().is_some_and(|gpu| gpu.dev == device_id)),
             };
-            if device::pool_event_affects(kind, device_id == primary, is_render)
-                && let Ok(mut d) = udev_drm.try_borrow_mut()
-            {
-                d.gpu.invalidate();
-                d.render_nodes.clear();
+            if device::pool_event_affects(kind, device_id == primary, is_render) {
+                if matches!(kind, hotplug::UdevKind::Removed) {
+                    // A removed node must leave the pool now, before any paint can open it.
+                    if let Ok(mut d) = udev_drm.try_borrow_mut() {
+                        d.gpu.invalidate();
+                        d.render_nodes.clear();
+                    }
+                } else {
+                    // Added and changed nodes are applied by the settle callback, which owns the Drm borrow.
+                    pool_dirty.set(true);
+                }
             }
         }
         if hotplug::primary_action(kind, device_id == primary) == hotplug::PrimaryAction::Ignore {
@@ -360,6 +368,7 @@ pub(super) fn init_backend(
         }
         let settle_burst = Rc::clone(&burst);
         let settle_drm = Rc::clone(&udev_drm);
+        let settle_pool_dirty = Rc::clone(&pool_dirty);
         let armed = udev_handle.insert_source(
             Timer::from_duration(hotplug::HOTPLUG_SETTLE),
             move |_, (), state| {
@@ -373,7 +382,13 @@ pub(super) fn init_backend(
                 // dropped. The burst stays armed, so new events do not add a second timer, and the
                 // settle window runs again (V16-063 item 10).
                 let scanned = match settle_drm.try_borrow_mut() {
-                    Ok(mut d) => scan_connectors(&mut d, state),
+                    Ok(mut d) => {
+                        if settle_pool_dirty.replace(false) {
+                            d.gpu.invalidate();
+                            d.render_nodes.clear();
+                        }
+                        scan_connectors(&mut d, state)
+                    }
                     Err(_) => return TimeoutAction::ToDuration(hotplug::HOTPLUG_SETTLE),
                 };
                 settle_burst.borrow_mut().fire();
