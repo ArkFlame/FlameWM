@@ -1567,7 +1567,7 @@ fn on_render_fence(
         out.render_watch = None;
         // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
         out.render_fence_deadline = None;
-        out.frames.wake();
+        out.frames.wake(&mut out.flips);
     }
     let readiness = if decision == Decision::Present {
         Readiness::Signaled
@@ -1641,7 +1641,7 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
                         out.pending_frames.reset();
                         out.frames.fail();
                     }
-                    _ => out.frames.defer_sync(0),
+                    _ => out.frames.defer_sync(0, &out.flips),
                 }
                 eprintln!(
                     "flamewm-wayland: held frame not queued on {} errno={errno:?} action={action:?}: {error}",
@@ -1754,7 +1754,7 @@ fn arm_hung_fence_guard(
                             HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
                         );
-                        out.frames.wake();
+                        out.frames.wake(&mut out.flips);
                         // Hung maps to Repaint: the fence is unsignaled, so queuing would break the in-fence contract.
                         resolve_held_frame(&*state, d, index, &again, Readiness::Hung);
                     }
@@ -1961,13 +1961,13 @@ impl Drm {
         }
         // Every watch is gone, so an output whose held frame died must be owed a fresh render.
         for other in &mut self.surfaces {
-            other.frames.wake();
+            other.frames.wake(&mut other.flips);
         }
         let out = &mut self.surfaces[index];
         out.escalated_generation = Some(generation);
         out.retry_attempts = 0;
-        out.frames.park();
-        out.frames.wake();
+        out.frames.park(&mut out.flips);
+        out.frames.wake(&mut out.flips);
         out.flips.clear();
         // The flip the watchdog guarded is gone: remove its timer so a later flip can arm its own.
         if let Some(token) = out.stall_token.take() {
@@ -2039,7 +2039,7 @@ impl Drm {
         let generation = self.next_surface_generation();
         for out in &mut self.surfaces {
             out.generation = generation;
-            out.frames.park();
+            out.frames.park(&mut out.flips);
             // Pending-frame counter: the flips in flight are gone with the session (resume follows a pause).
             out.pending_frames.reset();
             // The flip is gone with the session, so its stall is not ours to report any more.
@@ -2667,7 +2667,7 @@ impl Drm {
                     // vblank cannot be attributed to the repaint that follows.
                     let generation = self.next_surface_generation();
                     for out in &mut self.surfaces {
-                        out.frames.wake();
+                        out.frames.wake(&mut out.flips);
                         out.generation = generation;
                         out.flips.clear();
                         cancel_surface_timers(&self.handle, out);
@@ -3064,7 +3064,7 @@ impl Drm {
                             if result.is_empty {
                                 out.frames.empty(false);
                                 if self.first_frame.queued_count() == 0 {
-                                    out.frames.wake();
+                                    out.frames.wake(&mut out.flips);
                                 }
                             } else {
                                 // DMA-BUF feedback follows what KMS actually did, per output.
@@ -3117,7 +3117,7 @@ impl Drm {
                                         Ok(watch) => {
                                             out.render_watch = Some(watch);
                                             arm_hung_fence_guard(&self.handle, drm, out);
-                                            out.frames.wake();
+                                            out.frames.wake(&mut out.flips);
                                         }
                                         Err(error) => {
                                             // No loop source: the bounded retry repaints this output instead.
@@ -3125,7 +3125,7 @@ impl Drm {
                                                 "flamewm-wayland: render fence watch not armed on {}: {error}",
                                                 out.output.name()
                                             );
-                                            out.frames.defer_sync(0);
+                                            out.frames.defer_sync(0, &out.flips);
                                         }
                                     }
                                     // This output's frame is decided: the Glow fallback must not render again.
@@ -3192,7 +3192,7 @@ impl Drm {
                                                     out.frames.fail();
                                                 }
                                                 // VT not master or a refused commit: skip the frame, keep the output.
-                                                _ => out.frames.defer_sync(0),
+                                                _ => out.frames.defer_sync(0, &out.flips),
                                             }
                                             eprintln!(
                                                 "flamewm-wayland: commit errno={errno:?} action={action:?} output={}",
@@ -3215,7 +3215,7 @@ impl Drm {
                                         } else {
                                             deferred += 1;
                                         }
-                                        out.frames.defer_sync(waited.saturating_sub(already_waited));
+                                        out.frames.defer_sync(waited.saturating_sub(already_waited), &out.flips);
                                     }
                                 }
                             }
@@ -3237,7 +3237,7 @@ impl Drm {
                                     "flamewm-wayland: render rejected on {} detail=test-failed",
                                     out.output.name()
                                 );
-                                out.frames.wake();
+                                out.frames.wake(&mut out.flips);
                                 continue;
                             }
                             out.frames.fail();

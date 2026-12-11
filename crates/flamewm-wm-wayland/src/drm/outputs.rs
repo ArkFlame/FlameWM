@@ -381,7 +381,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     // A device reset disables every connector and plane, so the outputs that are
                     // already up have to be painted again in full.
                     for out in &mut d.surfaces {
-                        out.frames.wake();
+                        out.frames.wake(&mut out.flips);
                         if let Err(error) = out.compositor.reset_state() {
                             eprintln!(
                                 "flamewm-wayland: reset failed on {}: {error}",

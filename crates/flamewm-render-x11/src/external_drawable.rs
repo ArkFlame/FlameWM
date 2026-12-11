@@ -3,9 +3,34 @@
 //! backends; targets retarget those backends per drawable. No silent
 //! fallback: text/alpha paths error when their backend is unavailable.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::ptr;
+
+thread_local! {
+    /// Reused NUL-terminated ASCII buffer for the core-path `draw_text`.
+    /// Painting is single-threaded, so one buffer per thread is enough.
+    static CORE_TEXT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Fill `out` with `text` as NUL-terminated ASCII (non-ASCII becomes `?`) and
+/// return the byte length before the NUL. Rejects an interior NUL exactly as
+/// `CString::new` did, without allocating a new buffer per call.
+fn fill_ascii_nul(text: &str, out: &mut Vec<u8>) -> Result<usize, String> {
+    out.clear();
+    for ch in text.chars() {
+        let byte = if ch.is_ascii() { ch as u8 } else { b'?' };
+        if byte == 0 {
+            out.clear();
+            return Err("text contains NUL".to_string());
+        }
+        out.push(byte);
+    }
+    let len = out.len().min(i32::MAX as usize);
+    out.push(0);
+    Ok(len)
+}
 
 use flamewm_api::graphics::{DisplayProtocol, GraphicsProvider, choose_provider};
 use flamewm_render_core::{Color, Rect, RuntimeDocument};
@@ -36,6 +61,9 @@ struct ExternalImageKey {
 struct ExternalCachedImage {
     pixmap: Pixmap,
     bytes: usize,
+    /// Every pixel alpha is 255. Computed once at upload so the no-XRender
+    /// path can judge a cache hit without rebuilding the ARGB words.
+    opaque: bool,
 }
 
 /// XCopyArea requires identical depths. Query once per uncached core blit; a
@@ -522,18 +550,31 @@ impl ExternalDrawableTarget {
         let drawable = self.drawable;
         // The X11 core copy path has no alpha blending. Reject unsupported paints
         // before creating a pixmap or altering the live destination drawable.
+        let cached_hit = self.image_cache.get(&key).copied();
         let mut built: Option<Vec<u32>> = None;
         if self.xrender.is_none() {
             if require_xrender {
                 return Err("external semantic icon requires XRender (unavailable)".to_string());
             }
-            let words = argb();
-            if has_non_opaque_word(&words) {
-                return Err("external alpha blit requires XRender (unavailable)".to_string());
+            match cached_hit {
+                // Hit: the opaque flag was recorded at upload; no argb() rebuild.
+                Some(cached) => {
+                    if !cached.opaque {
+                        return Err(
+                            "external alpha blit requires XRender (unavailable)".to_string()
+                        );
+                    }
+                }
+                None => {
+                    let words = argb();
+                    if has_non_opaque_word(&words) {
+                        return Err("external alpha blit requires XRender (unavailable)".to_string());
+                    }
+                    built = Some(words);
+                }
             }
-            built = Some(words);
         }
-        let pixmap = match self.image_cache.get(&key).copied() {
+        let pixmap = match cached_hit {
             Some(cached) => {
                 image_lru_touch(&mut self.image_lru, key);
                 cached.pixmap
@@ -560,6 +601,8 @@ impl ExternalDrawableTarget {
                 }
                 .map_err(|error| format!("external image cache: {error}"))?;
                 let words = built.take().unwrap_or_else(argb);
+                // Core path already proved opacity above; XRender path scans once here.
+                let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
                 let upload = if self.xrender.is_some() {
                     match match_argb32_visual(view_display, view_screen) {
                         Some(visual) => unsafe {
@@ -597,6 +640,7 @@ impl ExternalDrawableTarget {
                     ExternalCachedImage {
                         pixmap: fresh,
                         bytes,
+                        opaque,
                     },
                 );
                 image_lru_touch(&mut self.image_lru, key);
@@ -682,24 +726,22 @@ impl<'a> NativeDrawableRenderer<'a> {
         if let Some(font) = unsafe { self.app.font_for_size_pub(size) } {
             unsafe { XSetFont(self.app.display, self.app.gc, font) };
         }
-        let ascii: String = text
-            .chars()
-            .map(|ch| if ch.is_ascii() { ch } else { '?' })
-            .collect();
-        let string = std::ffi::CString::new(ascii).map_err(|_| "text contains NUL".to_string())?;
-        let len = string.as_bytes().len().min(i32::MAX as usize) as i32;
-        unsafe {
-            XDrawString(
-                self.app.display,
-                self.app.backbuffer,
-                self.app.gc,
-                x.round() as i32,
-                y.round() as i32,
-                string.as_ptr(),
-                len,
-            )
-        };
-        Ok(())
+        CORE_TEXT_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let len = fill_ascii_nul(text, &mut buf)? as i32;
+            unsafe {
+                XDrawString(
+                    self.app.display,
+                    self.app.backbuffer,
+                    self.app.gc,
+                    x.round() as i32,
+                    y.round() as i32,
+                    buf.as_ptr().cast(),
+                    len,
+                )
+            };
+            Ok(())
+        })
     }
 
     /// Blit straight RGBA8 pixels at device rect via ARGB32/XRender.
@@ -1064,11 +1106,25 @@ mod tests {
     }
 
     #[test]
+    fn fill_ascii_nul_maps_and_terminates() {
+        let mut buf = Vec::new();
+        let len = fill_ascii_nul("aé\u{1F600}b", &mut buf).expect("ascii fill");
+        assert_eq!(len, 4);
+        assert_eq!(buf, b"a??b\0");
+        // Reuse: a shorter string overwrites the buffer without stale tail bytes.
+        let len = fill_ascii_nul("x", &mut buf).expect("reuse");
+        assert_eq!(len, 1);
+        assert_eq!(buf, b"x\0");
+        assert!(fill_ascii_nul("a\0b", &mut buf).is_err());
+    }
+
+    #[test]
     fn cache_bytes_count_native_words() {
         // 2x3 pixmap costs 2*3*4 bytes.
         let cached = ExternalCachedImage {
             pixmap: 7,
             bytes: 2usize * 3 * 4,
+            opaque: true,
         };
         assert_eq!(cached.bytes, 24);
     }
@@ -1079,7 +1135,14 @@ mod tests {
         let key = one_px_key(external_content_hash(&[1, 2, 3, 255]));
         // Miss: first insert grows the cache and records native bytes.
         let bytes = external_pixmap_byte_estimate(1, 1);
-        cache.insert(key, ExternalCachedImage { pixmap: 7, bytes });
+        cache.insert(
+            key,
+            ExternalCachedImage {
+                pixmap: 7,
+                bytes,
+                opaque: true,
+            },
+        );
         assert_eq!(cache.len(), 1);
         // Hit: same key reuses the entry (zero reupload), no growth.
         let hit = cache.get(&key).copied().expect("cache hit");
@@ -1091,7 +1154,14 @@ mod tests {
             ..key
         };
         assert!(!cache.contains_key(&miss_key));
-        cache.insert(miss_key, ExternalCachedImage { pixmap: 8, bytes });
+        cache.insert(
+            miss_key,
+            ExternalCachedImage {
+                pixmap: 8,
+                bytes,
+                opaque: true,
+            },
+        );
         assert_eq!(cache.len(), 2);
     }
 

@@ -115,6 +115,19 @@ impl XftBackend {
         primary: *mut XftFont,
         text: &str,
     ) -> Vec<FaceRun> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        // All-primary fast path: one run, no per-char face lookup or regrowth.
+        // Same result as the loop below, which would merge every char into it.
+        // SAFETY: `primary` is live per this function's contract.
+        if text.chars().all(|c| unsafe { self.covers(primary, c) }) {
+            return vec![FaceRun {
+                face: primary,
+                start: 0,
+                end: text.len(),
+            }];
+        }
         let mut runs: Vec<FaceRun> = Vec::new();
         for (start, c) in text.char_indices() {
             let end = start + c.len_utf8();

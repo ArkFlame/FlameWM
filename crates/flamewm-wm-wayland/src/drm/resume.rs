@@ -13,7 +13,7 @@ pub(super) fn kept_fd_resume(
     // A held frame rendered before the session was taken is stale after the compositor reset below.
     d.cancel_all_fence_watches();
     for out in &mut d.surfaces {
-        out.frames.wake();
+        out.frames.wake(&mut out.flips);
         out.retry_attempts = 0;
         if let Err(error) = out.compositor.reset_state() {
             eprintln!(

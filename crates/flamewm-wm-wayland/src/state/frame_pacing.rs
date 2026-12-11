@@ -382,10 +382,11 @@ impl OutputFrames {
     /// output pending (so a bounded retry re-plans it) and ask for that retry.
     ///
     /// The frame is *not* queued: submitting a buffer the GPU is still writing is what corrupts the
-    /// scanout and produces the repeated buffer/IO errors.
-    pub fn defer_sync(&mut self, waited_ms: u128) {
+    /// scanout and produces the repeated buffer/IO errors. Flips already in flight are not abandoned
+    /// by this pass, so `queued` follows the FIFO: it stays set while any of them is still owed.
+    pub fn defer_sync(&mut self, waited_ms: u128, flips: &FlipFifo) {
         self.sync_waited_ms = self.sync_waited_ms.saturating_add(waited_ms);
-        self.queued = false;
+        self.queued = !flips.is_empty();
         self.dirty = true;
         self.needs_retry = true;
     }
@@ -409,17 +410,21 @@ impl OutputFrames {
         }
     }
 
-    /// Everything stopped (pause, device loss): no frame in flight, nothing owed.
-    pub fn park(&mut self) {
+    /// Everything stopped (pause, device loss): every flip in flight is abandoned with the FIFO, so
+    /// the flag and the FIFO are both empty and nothing is owed.
+    pub fn park(&mut self, flips: &mut FlipFifo) {
+        flips.clear();
         self.queued = false;
         self.dirty = false;
         self.needs_retry = false;
         self.sync_waited_ms = 0;
     }
 
-    /// Coming back from a session pause: scanout was reset, so this output is stale and has to be
-    /// painted in full.
-    pub fn wake(&mut self) {
+    /// Coming back from a session pause or a reset: scanout was reset, so this output is stale and has to
+    /// be painted in full. Every flip in flight is abandoned with the FIFO, matching the flag, which was
+    /// always cleared here.
+    pub fn wake(&mut self, flips: &mut FlipFifo) {
+        flips.clear();
         self.queued = false;
         self.dirty = true;
         self.needs_retry = false;
@@ -579,9 +584,8 @@ pub fn apply_vblank(
     match submission {
         VblankSubmission::Failed if !matched => VblankDisposition::Ignored,
         VblankSubmission::Failed => {
-            frames.park();
-            frames.wake();
-            flips.clear();
+            frames.park(flips);
+            frames.wake(flips);
             VblankDisposition::Failed
         }
         VblankSubmission::None | VblankSubmission::Completed if !matched => {
@@ -994,14 +998,78 @@ mod tests {
         flips.push(1, Instant::now());
         frames.queue();
         flips.push(1, Instant::now());
-        flips.clear();
-        frames.park();
-        frames.wake();
+        frames.park(&mut flips);
+        frames.wake(&mut flips);
         assert!(flips.is_empty());
+        assert!(!frames.queued);
         assert_eq!(
             apply_vblank(&mut frames, &mut flips, 1, VblankSubmission::Completed),
             VblankDisposition::Ignored
         );
+    }
+
+    /// Depth 2 disagreement: a deferred fence on a pass that queued nothing must not hide the flip
+    /// still in flight. `queued` stays set while the FIFO owes a vblank, and the vblank clears it.
+    #[test]
+    fn defer_sync_keeps_queued_while_a_flip_is_in_flight() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(4, Instant::now());
+        frames.dirty = true;
+        frames.defer_sync(0, &flips);
+        assert!(frames.queued, "the in-flight flip must keep the flag set");
+        assert!(frames.dirty && frames.needs_retry);
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
+            VblankDisposition::Presented
+        );
+        assert!(!frames.queued);
+        assert!(flips.is_empty());
+    }
+
+    /// Depth 2 disagreement: with nothing in flight, a deferred fence clears the flag as before.
+    #[test]
+    fn defer_sync_with_an_empty_fifo_clears_queued() {
+        let mut frames = OutputFrames::default();
+        let flips = FlipFifo::default();
+        frames.queued = true;
+        frames.defer_sync(0, &flips);
+        assert!(!frames.queued);
+    }
+
+    /// Depth 2 disagreement: a park abandons every flip, so no stale vblank can answer one.
+    #[test]
+    fn park_abandons_the_whole_fifo() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(7, Instant::now());
+        frames.queue();
+        flips.push(7, Instant::now());
+        frames.park(&mut flips);
+        assert!(flips.is_empty());
+        assert!(!frames.queued);
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 7, VblankSubmission::Completed),
+            VblankDisposition::Ignored
+        );
+    }
+
+    /// Depth 2 disagreement: a wake (reset) abandons both flips, so the flag and the FIFO agree that
+    /// nothing is in flight, and a stale vblank cannot present a flip the reset already dropped.
+    #[test]
+    fn wake_abandons_the_fifo_with_the_flag() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(2, Instant::now());
+        frames.queue();
+        flips.push(3, Instant::now());
+        frames.wake(&mut flips);
+        assert!(!frames.queued);
+        assert!(frames.dirty);
+        assert!(flips.is_empty());
     }
 
     /// A full FIFO keeps its depth: a push replaces the newest entry, as the single slot did at depth 1.
@@ -1106,8 +1174,9 @@ mod tests {
         frames.queue();
         // Recovery: the flip tag is cleared with the stalled flip, and the repaint is queued again
         // under the new generation (5); the old flip was tagged 4.
-        frames.park();
-        frames.wake();
+        let mut stalled = one_flip(4);
+        frames.park(&mut stalled);
+        frames.wake(&mut stalled);
         frames.queue();
         let mut flips = one_flip(5);
         assert_eq!(
@@ -1258,12 +1327,12 @@ mod wake_invariant_tests {
             }
             Op::DeferSync => {
                 if m.plan() == FrameDecision::Draw {
-                    m.frames.defer_sync(SYNC_WAITED_MS);
+                    m.frames.defer_sync(SYNC_WAITED_MS, &m.flips);
                 }
             }
             Op::Fail => m.frames.fail(),
-            Op::Wake => m.frames.wake(),
-            Op::Park => m.frames.park(),
+            Op::Wake => m.frames.wake(&mut m.flips),
+            Op::Park => m.frames.park(&mut m.flips),
             Op::VblankCompleted => {
                 let tag = m.generation;
                 vblank(&mut m, tag, VblankSubmission::Completed);
@@ -1412,7 +1481,7 @@ mod wake_invariant_tests {
     fn deferred_fence_is_served_by_the_retry_then_goes_idle() {
         let mut f = OutputFrames::default();
         f.dirty = true;
-        f.defer_sync(SYNC_WAITED_MS);
+        f.defer_sync(SYNC_WAITED_MS, &FlipFifo::default());
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
         assert!(retry_owed(f.needs_retry, f.dirty, f.sync_waited_ms, false));
         f.empty(false);

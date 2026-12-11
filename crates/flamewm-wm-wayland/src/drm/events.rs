@@ -179,8 +179,8 @@ pub(super) fn on_pageflip_stall(
             for out in &mut inner.surfaces {
                 // The reset took the planes with it, so nothing is in flight; the output is repainted in full.
                 out.generation = generation;
-                out.frames.park();
-                out.frames.wake();
+                out.frames.park(&mut out.flips);
+                out.frames.wake(&mut out.flips);
                 out.flips.clear();
                 cancel_surface_timers(&inner.handle, out);
                 out.vrr_enabled = false;
@@ -288,7 +288,7 @@ pub(super) fn on_drm_event(
             }
             d.cancel_all_timers();
             for out in &mut d.surfaces {
-                out.frames.park();
+                out.frames.park(&mut out.flips);
             }
             d.first_frame.pause();
         }
