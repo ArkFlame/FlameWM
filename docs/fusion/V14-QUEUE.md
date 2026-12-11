@@ -172,3 +172,6 @@ flamewm-applications launch_feedback.rs: completed ring -> tombstones BTreeMap<S
 
 ## Screencopy output/cursor (ab118880ca7a0bddc) UNBUILT
 screencopy.rs: PendingCopy.output:String + overlay_cursor:bool; capture_output_name pure fn; CaptureOutput refuses unknown/non-exported outputs (+4 tests); CaptureOutputRegion still refuses. TODO readers: render/mod.rs serve_screencopy ~2306-2318 partition by copy.output == state.output.name(), fail mismatched, pass overlay_cursor into readback elements; drm/mod.rs ~807 per-output veto (dispatched to a5d1de0ee841ccaae, owner of drm/mod.rs). Only primary output exported; non-primary refused. ASSUMED wlr field order (frame, overlay_cursor:i32, output).
+
+## Scene damage consumer + per-output veto (a5d1de0ee841ccaae) UNBUILT
+CORRECTION: scene damage consumer IS wired (drm/mod.rs:2028 paint_scene_damage, :2139 scene_owed_to_output); scout was wrong; stale dead_code allows replaced by cfg_attr(not drm) in redraw.rs; +test a_merged_two_output_damage_reaches_both_outputs. drm/mod.rs: pure screencopy_vetoes_output + test, caller still maps every copy to None (all outputs vetoed) pending PendingCopy.output (now exists) -> wiring dispatched (adbf83a0f3f330f94). Game fast path overlay_clear still global (only caller before per-output loop). frame_pacing.rs:1326 dead_code allow cosmetic.
