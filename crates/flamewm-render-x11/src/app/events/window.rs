@@ -42,8 +42,10 @@ impl X11App {
             };
             // A drop waiting on a silent source wakes at its stage timeout, so it cannot stay open.
             let stall_wait = self.xdnd_stall_wait();
+            // A reactor callback held back behind input is owed: wait zero so it runs once the queue
+            // has drained, instead of blocking for a wake that may never come.
             let timeout = reactor_wait_timeout(
-                unsafe { XEventsQueued(self.display, 0) } > 0,
+                unsafe { XEventsQueued(self.display, 0) } > 0 || deferred_reactor_turns > 0,
                 (!self.pending_damage.is_empty() && !self.paint_gated_by_visibility())
                     || self.pending_window_resize.is_some(),
                 match (backdrop_wait, stall_wait) {
@@ -94,6 +96,9 @@ impl X11App {
                 if self.close_requested {
                     return Ok(());
                 }
+                // A drag requested by a callback that ran on an empty queue starts here; no X
+                // event turn will follow to start it.
+                unsafe { self.start_pending_file_drag() };
                 continue;
             }
             self.single_event = true;
