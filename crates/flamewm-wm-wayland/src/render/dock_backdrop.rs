@@ -32,6 +32,35 @@ thread_local! {
     static MANAGED_POSITIONS: RefCell<HashMap<WindowId, usize>> = RefCell::new(HashMap::new());
     /// Cheap scene stamp, refilled per site and reused so a steady frame allocates nothing.
     static CHEAP_STAMP: RefCell<Vec<CheapProbe>> = const { RefCell::new(Vec::new()) };
+    /// Dock capture damage tracker, kept across captures and rebuilt when the target size changes.
+    /// Each capture renders at age 0, so no damage state carries over; only its buffers are reused.
+    static DOCK_TRACKER: RefCell<Option<((usize, usize), OutputDamageTracker)>> =
+        const { RefCell::new(None) };
+}
+
+/// Reuse key of an output damage tracker: the mode size, scale and transform it was built for.
+/// Equal keys mean the cached tracker still describes the output; any change rebuilds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TrackerKey {
+    size: (i32, i32),
+    /// Fractional scale as its IEEE bits, so the key stays `PartialEq` without float compares.
+    scale: u64,
+    transform: Transform,
+}
+
+/// Builds the reuse key for an output's mode size, fractional scale and transform.
+pub(super) fn tracker_key(size: (i32, i32), scale: f64, transform: Transform) -> TrackerKey {
+    TrackerKey {
+        size,
+        scale: scale.to_bits(),
+        transform,
+    }
+}
+
+/// Whether a cached buffer or tracker built for `have` serves a request for `want`. Sizes are
+/// compared exactly: a buffer of a different texel size has a different byte length.
+pub(super) fn size_fits<T: PartialEq>(have: T, want: T) -> bool {
+    have == want
 }
 
 const MAX_POSITION_CAPACITY: usize = 256;
@@ -723,6 +752,7 @@ fn capture_dock(
     mut elements: Vec<Elem>,
     key: BackdropKey,
     region: Rectangle<i32, Physical>,
+    spare: Option<(MemoryRenderBuffer, (usize, usize))>,
 ) -> Result<DockBacking, Box<dyn Error>> {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
@@ -756,9 +786,21 @@ fn capture_dock(
     give_scene_buffer(elements);
     let rendered = (|| -> Result<(), Box<dyn Error>> {
         let mut target = renderer.bind(&mut texture)?;
-        let mut tracker = OutputDamageTracker::new(target_size, 1.0, Transform::Normal);
-        let rendered = tracker.render_output(renderer, &mut target, 0, &shifted, CLEAR)?;
-        clock.gpu_wait(&rendered.sync);
+        let cached = DOCK_TRACKER.with(|slot| slot.borrow_mut().take());
+        let mut tracker = match cached {
+            Some((tracked, tracker)) if size_fits(tracked, dims) => tracker,
+            _ => OutputDamageTracker::new(target_size, 1.0, Transform::Normal),
+        };
+        // The render result borrows the tracker, so the wait happens before the tracker is stored.
+        let waited = match tracker.render_output(renderer, &mut target, 0, &shifted, CLEAR) {
+            Ok(rendered) => {
+                clock.gpu_wait(&rendered.sync);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        DOCK_TRACKER.with(|slot| *slot.borrow_mut() = Some((dims, tracker)));
+        waited?;
         Ok(())
     })();
     shifted.clear();
@@ -787,14 +829,28 @@ fn capture_dock(
         // Straight RGBA in, little-endian BGRA with an opaque alpha out.
         *px = [px[2], px[1], px[0], 255];
     }
-    let buffer = MemoryRenderBuffer::from_slice(
-        &reduced,
-        Fourcc::Argb8888,
-        (sw as i32, sh as i32),
-        1,
-        Transform::Normal,
-        None,
-    );
+    let buffer = match spare {
+        // The previous backing of this site had the same reduced size: rewrite its buffer in place
+        // with the whole image as damage, keeping its GL texture.
+        Some((mut buffer, previous)) if size_fits(previous, (sw, sh)) => {
+            let full = Rectangle::<i32, Buffer>::from_size(Size::from((sw as i32, sh as i32)));
+            let mut ctx = buffer.render();
+            let _ = ctx.draw(|mem| {
+                mem.copy_from_slice(&reduced);
+                Ok::<_, std::convert::Infallible>(vec![full])
+            });
+            drop(ctx);
+            buffer
+        }
+        _ => MemoryRenderBuffer::from_slice(
+            &reduced,
+            Fourcc::Argb8888,
+            (sw as i32, sh as i32),
+            1,
+            Transform::Normal,
+            None,
+        ),
+    };
     clock.split("store");
     clock.report(dims.1);
     Ok(DockBacking {
@@ -1106,7 +1162,14 @@ pub(crate) fn refresh_dock_backdrops(
                 .get(&site.site)
                 .map(|backing| &backing.key),
         ) {
-            let mut backing = capture_dock(renderer, &mut decorations, elements, key, region)?;
+            // The site's previous buffer is handed to the capture for reuse; a failed capture drops
+            // it, and the next frame recaptures the site.
+            let spare = decorations
+                .docks
+                .remove(&site.site)
+                .map(|old| (old.buffer, old.reduced));
+            let mut backing =
+                capture_dock(renderer, &mut decorations, elements, key, region, spare)?;
             backing.cheap = cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect());
             decorations.docks.insert(site.site, backing);
         } else {
@@ -1189,6 +1252,27 @@ impl Decorations {
             radii,
             backing.reduced,
         )))
+    }
+}
+
+#[cfg(test)]
+mod reuse_key_tests {
+    use super::*;
+
+    #[test]
+    fn tracker_key_is_equal_only_for_the_same_size_scale_and_transform() {
+        let base = tracker_key((1920, 1080), 1.0, Transform::Normal);
+        assert_eq!(base, tracker_key((1920, 1080), 1.0, Transform::Normal));
+        assert_ne!(base, tracker_key((1280, 1080), 1.0, Transform::Normal));
+        assert_ne!(base, tracker_key((1920, 1080), 1.25, Transform::Normal));
+        assert_ne!(base, tracker_key((1920, 1080), 1.0, Transform::_90));
+    }
+
+    #[test]
+    fn size_fits_compares_exact_texel_sizes() {
+        assert!(size_fits((64usize, 8usize), (64, 8)));
+        assert!(!size_fits((64usize, 8usize), (63, 8)));
+        assert!(!size_fits((64usize, 8usize), (64, 9)));
     }
 }
 

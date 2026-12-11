@@ -228,6 +228,27 @@ impl ChromeBuffer {
     }
 }
 
+/// Repaints a `width`-wide bar into its existing render buffer. The buffer was created at this
+/// width and [`TITLEBAR_HEIGHT`], so the pixels fit without a reallocation.
+#[allow(clippy::too_many_arguments)]
+fn paint_bar_into(
+    buffer: &mut MemoryRenderBuffer,
+    width: i32,
+    active: bool,
+    maximized: bool,
+    rounded: bool,
+    feedback: Feedback,
+    title: &str,
+) {
+    let full = Rectangle::<i32, Buffer>::from_size(Size::from((width, TITLEBAR_HEIGHT)));
+    let mut ctx = buffer.render();
+    let _ = ctx.draw(|mem| {
+        chrome_pixels_into(mem, width, active, maximized, rounded, feedback, title, None);
+        Ok::<_, std::convert::Infallible>(vec![full])
+    });
+    drop(ctx);
+}
+
 /// Columns `x0..x1` clipped to a `w`-wide bar, or `None` when the bar owns none of them.
 fn owned_span(x0: i32, x1: i32, w: i32) -> Option<(i32, i32)> {
     let (x0, x1) = (x0.clamp(0, w), x1.clamp(0, w));
@@ -562,6 +583,29 @@ impl Decorations {
                 part.repaint_feedback(feedback);
                 part.origin = origin;
             }
+        } else if let Some(part) = self
+            .parts
+            .get_mut(&window)
+            .filter(|part| super::dock_backdrop::size_fits(part.width, rect.w))
+        {
+            // Same bar width: repaint the existing texture in place. The buffer and its element id
+            // survive the title or state change, and no pixel Vec is allocated.
+            paint_bar_into(
+                &mut part.buffer,
+                rect.w,
+                active,
+                maximized,
+                rounded,
+                feedback,
+                title,
+            );
+            part.origin = origin;
+            part.active = active;
+            part.maximized = maximized;
+            part.rounded = rounded;
+            part.feedback = feedback;
+            part.title.clear();
+            part.title.push_str(title);
         } else {
             let pixels =
                 chrome_pixels_over(rect.w, active, maximized, rounded, feedback, title, None);
@@ -666,8 +710,16 @@ impl Decorations {
             // `UPLOAD_MARGIN_TEXELS`). The crop is written straight into the render buffer.
             let padded = padded_crop_region(stored, region);
             let size = (padded.size.0 as i32, padded.size.1 as i32);
-            let mut buffer =
-                MemoryRenderBuffer::new(Fourcc::Argb8888, size, 1, Transform::Normal, None);
+            // A previous upload of the same texel size keeps its GL texture: the whole crop is
+            // rewritten below and damaged as one rect. A size change allocates a new buffer.
+            let mut buffer = match part.desktop.take() {
+                Some(previous)
+                    if super::dock_backdrop::size_fits(previous.size, padded.size) =>
+                {
+                    previous.buffer
+                }
+                _ => MemoryRenderBuffer::new(Fourcc::Argb8888, size, 1, Transform::Normal, None),
+            };
             let mut ctx = buffer.render();
             let _ = ctx.draw(|mem| {
                 desktop_crop_into(mem, &desktop.pixels, stored, padded.origin, padded.size);
@@ -1117,6 +1169,26 @@ pub(super) fn chrome_pixels_over(
     let w = width.max(1).min(32767) as usize;
     let h = TITLEBAR_HEIGHT as usize;
     let mut out = vec![0u8; w * h * 4];
+    chrome_pixels_into(&mut out, width, active, maximized, rounded, feedback, title, backdrop);
+    out
+}
+
+/// Titlebar pixels written into `out`, a `width` x [`TITLEBAR_HEIGHT`] ARGB buffer. `out` is zeroed
+/// first, so a reused buffer yields the same bytes as [`chrome_pixels_over`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chrome_pixels_into(
+    out: &mut [u8],
+    width: i32,
+    active: bool,
+    maximized: bool,
+    rounded: bool,
+    feedback: Feedback,
+    title: &str,
+    backdrop: Option<&[u8]>,
+) {
+    let w = width.max(1).min(32767) as usize;
+    let h = TITLEBAR_HEIGHT as usize;
+    out.fill(0);
     paint_background(&mut out, w, h, rounded, backdrop, 0, w as i32);
     for slot in control_slots(width, maximized) {
         chrome_buttons::paint_control(
@@ -1189,7 +1261,35 @@ pub(super) fn chrome_pixels_over(
             }
         }
     }
-    out
+}
+
+#[cfg(test)]
+mod in_place_paint_tests {
+    use super::*;
+
+    #[test]
+    fn into_a_reused_buffer_matches_a_fresh_bar_byte_for_byte() {
+        let _guard = crate::render::GLASS_STATICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let width = 320;
+        let fresh = chrome_pixels_over(width, true, false, false, Feedback::default(), "A", None);
+        // A buffer holding a previous title's pixels must be fully overwritten.
+        let previous =
+            chrome_pixels_over(width, false, true, true, Feedback::default(), "Old", None);
+        let mut reused = previous;
+        chrome_pixels_into(
+            &mut reused,
+            width,
+            true,
+            false,
+            false,
+            Feedback::default(),
+            "A",
+            None,
+        );
+        assert_eq!(reused, fresh);
+    }
 }
 
 #[cfg(test)]

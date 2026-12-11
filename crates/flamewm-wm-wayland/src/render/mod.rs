@@ -2062,10 +2062,16 @@ fn render_into(
                             ring_now,
                         );
                     }
-                    cache
-                        .elements
-                        .splice(0..cache.cursor_len, cursor)
-                        .for_each(drop);
+                    if cache.cursor_len == cursor_len {
+                        // Same slot count: each cursor element overwrites its slot. No splice, so
+                        // the scene tail is not moved.
+                        let slots = cache.elements[..cursor_len].iter_mut();
+                        for (slot, element) in slots.zip(cursor) {
+                            *slot = element;
+                        }
+                    } else {
+                        cache.elements.splice(0..cache.cursor_len, cursor).for_each(drop);
+                    }
                     (
                         cache.elements,
                         Some((cursor_len, generation, scene_scale, cache.ring)),
@@ -2192,8 +2198,25 @@ fn render_into(
     let damage = if let Some(program) = &composite_program {
         // The composite pass repaints the full output with a fresh tracker, so the window tracker's
         // partial-repaint state is left intact for when the composite is off again.
-        let mut tracker = OutputDamageTracker::from_output(&state.output);
-        crate::colour_pass::draw_composite(
+        // The tracker is kept across frames and rebuilt only when the output's mode size, scale or
+        // transform changes. draw_composite renders at age 0, so no damage state carries over.
+        thread_local! {
+            static COMPOSITE_TRACKER: RefCell<
+                Option<(dock_backdrop::TrackerKey, OutputDamageTracker)>,
+            > = const { RefCell::new(None) };
+        }
+        let mode = state.output.current_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
+        let key = dock_backdrop::tracker_key(
+            mode,
+            state.output.current_scale().fractional_scale(),
+            state.output.current_transform(),
+        );
+        let cached = COMPOSITE_TRACKER.with(|slot| slot.borrow_mut().take());
+        let mut tracker = match cached {
+            Some((tracked, tracker)) if tracked == key => tracker,
+            _ => OutputDamageTracker::from_output(&state.output),
+        };
+        let drawn = crate::colour_pass::draw_composite(
             backend,
             program,
             &matrix,
@@ -2201,7 +2224,9 @@ fn render_into(
             &mut tracker,
             &elements,
             size,
-        )?;
+        );
+        COMPOSITE_TRACKER.with(|slot| *slot.borrow_mut() = Some((key, tracker)));
+        drawn?;
         None
     } else {
         let (renderer, mut framebuffer) = backend.bind()?;
