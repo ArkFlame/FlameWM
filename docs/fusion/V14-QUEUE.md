@@ -347,3 +347,6 @@ alt_return_route (input/keyboard.rs:138) toggles only when fullscreen_now || ask
 
 ## USER Alt+Enter + CS capture round (UNBUILT)
 Alt+Enter: keyboard.rs two-way toggle (x11_fullscreen early-forward removed; borderless fact; no capture input); xwayland_fullscreen.rs Intent::Left stops leave-bounce (CoversOutput re-entry); keyboard.rs clear_stale_swallow + focus.rs set_focus calls forget_swallowed_keys on focus change. CS capture after desktop switch: capture.rs release_unfocused_capture_owner + RELEASED_OWNER, set_focus/handlers/xwayland call it, pointer.rs Managed arm withholds pointer focus from released owner (click-to-focus kept). Open: pub(crate) HIDDEN_CURSOR owner accessor for exact cursor_reset_on_owner_change; game re-capture needs client cursor resend; compile checks (keyboard_on closure, filter borrows).
+
+## Exact cursor reset (ad2a59dc5cd05d0b7) UNBUILT
+capture.rs hidden_cursor_keeps_keyboard(); pointer.rs cursor_reset_on_owner_change(hidden, owner_keeps_keyboard) = hidden && !owner_keeps_keyboard (hover input dropped; resets on the capture_owner_transition itself). Re-lock on return: no change needed, apply_pointer_capture->sync_constraints_for_focus re-activates persistent constraints once pointer is over the owner; oneshot locks are gone after release (a oneshot-lock game must re-request).
