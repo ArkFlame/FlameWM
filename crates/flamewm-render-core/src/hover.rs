@@ -22,6 +22,9 @@ impl HoverChange {
     /// the node it last heard about, and the enter of the node the pointer is over now.
     #[must_use]
     pub fn then(self, later: HoverChange) -> HoverChange {
+        if later.is_empty() {
+            return self;
+        }
         // The later leave names the node this change enters. Its enter was never delivered, so
         // the owner never heard of that node: both halves cancel, and the owner keeps the leave
         // of the node it last heard about.

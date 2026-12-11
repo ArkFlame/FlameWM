@@ -163,7 +163,8 @@ impl AutoHide {
         if self.animate && (self.progress - target).abs() > f32::EPSILON {
             return Some(now + FRAME);
         }
-        self.hide_at.filter(|at| *at > now)
+        self.hide_at
+            .filter(|at| (self.auto_hide || self.fullscreen) && *at > now)
     }
 }
 

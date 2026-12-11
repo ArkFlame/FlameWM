@@ -21,6 +21,7 @@ use flamewm_frame_source::{
     validate_dmabuf_size,
 };
 
+use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
 use smithay::reexports::wayland_server::{
@@ -657,6 +658,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
             zwlr_screencopy_frame_v1::Request::Destroy => {}
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrScreencopyFrameV1,
+        _data: &FrameData,
+    ) {
+        state
+            .screencopy_pending
+            .retain(|copy| copy.frame.id() != resource.id());
     }
 }
 

@@ -416,8 +416,12 @@ pub(crate) struct X11App {
     pub(crate) published_window_material: Option<[u32; 2]>,
     /// Latest client size from ConfigureNotify, reported once the X queue drains.
     pub(crate) pending_window_resize: Option<(u32, u32)>,
-    /// Latest VisibilityNotify verdict (`true` = fully obscured), dispatched once per loop turn.
+    /// Combined obscuration change, dispatched before returning from the event loop.
     pub(crate) pending_visibility: Option<bool>,
+    pub(crate) visibility_fully_obscured: bool,
+    pub(crate) state_hidden: bool,
+    pub(crate) net_wm_state: Atom,
+    pub(crate) net_wm_state_hidden: Atom,
     /// A FocusOut that is a real focus loss (not a grab), dispatched once per loop turn.
     pub(crate) pending_focus_lost: bool,
     /// When a throttled live window backdrop refresh is due.
@@ -594,7 +598,13 @@ impl X11App {
             }
             return Err("XCreateWindow failed for native surface".to_string());
         }
-        let event_mask = window_event_mask();
+        const PROPERTY_CHANGE_MASK: std::ffi::c_long = 1 << 22;
+        let event_mask = window_event_mask()
+            | if config.role == X11WindowRole::Desktop {
+                PROPERTY_CHANGE_MASK
+            } else {
+                0
+            };
         unsafe {
             XSelectInput(display, window, event_mask);
         }
@@ -901,6 +911,18 @@ impl X11App {
             published_window_material: None,
             pending_window_resize: None,
             pending_visibility: None,
+            visibility_fully_obscured: false,
+            state_hidden: false,
+            net_wm_state: if config.role == X11WindowRole::Desktop {
+                intern_atom(display, "_NET_WM_STATE")
+            } else {
+                0
+            },
+            net_wm_state_hidden: if config.role == X11WindowRole::Desktop {
+                intern_atom(display, "_NET_WM_STATE_HIDDEN")
+            } else {
+                0
+            },
             pending_focus_lost: false,
             backdrop_deadline: None,
             shadow_pixmap: None,

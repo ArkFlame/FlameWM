@@ -1,6 +1,20 @@
 use super::super::window_backdrop::configure_requires_refresh;
 use super::*;
 
+const PROPERTY_NOTIFY: c_int = 28;
+
+#[repr(C)]
+struct PropertyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+    time: Time,
+    state: c_int,
+}
+
 /// Delivers a hover change: `leave` gets `inside == false`, `enter` gets `inside == true`.
 /// Returns whether any owner handled one of the two notifications.
 pub(crate) fn fire_hover_change<F>(
@@ -58,6 +72,69 @@ struct PrimaryRelease {
 }
 
 impl X11App {
+    fn update_obscured(&mut self, fully_obscured: bool, hidden: bool) {
+        let previous = self.visibility_fully_obscured || self.state_hidden;
+        self.visibility_fully_obscured = fully_obscured;
+        self.state_hidden = hidden;
+        let obscured = fully_obscured || hidden;
+        if obscured != previous {
+            self.pending_visibility = Some(obscured);
+        }
+    }
+
+    unsafe fn read_state_hidden(&self) -> Option<bool> {
+        let mut offset = 0;
+        loop {
+            let mut actual_type = 0;
+            let mut format = 0;
+            let mut count = 0;
+            let mut remaining = 0;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the display and window are live and all output pointers are valid.
+            let status = unsafe {
+                crate::xlib_ext::XGetWindowProperty(
+                    self.display,
+                    self.window,
+                    self.net_wm_state,
+                    offset,
+                    64,
+                    0,
+                    XA_ATOM,
+                    &mut actual_type,
+                    &mut format,
+                    &mut count,
+                    &mut remaining,
+                    &mut data,
+                )
+            };
+            let valid =
+                status == 0 && (actual_type == 0 || (actual_type == XA_ATOM && format == 32));
+            let found = valid
+                && !data.is_null()
+                && unsafe {
+                    std::slice::from_raw_parts(data.cast::<Atom>(), count as usize)
+                        .contains(&self.net_wm_state_hidden)
+                };
+            if !data.is_null() {
+                // SAFETY: XGetWindowProperty allocated the buffer.
+                unsafe { XFree(data.cast()) };
+            }
+            if !valid {
+                return None;
+            }
+            if found {
+                return Some(true);
+            }
+            if remaining == 0 {
+                return Some(false);
+            }
+            if count == 0 {
+                return None;
+            }
+            offset += count as std::os::raw::c_long;
+        }
+    }
+
     /// Ends a primary-button press the way ButtonRelease always has: an active range drag emits its
     /// final value, then the pressed node gets its Release. A lost release takes the same path with
     /// `inside == false`, so owners treat it as a cancel and no click fires. Returns the hit under the
@@ -219,7 +296,17 @@ impl X11App {
                     // window-level hand-offs below, so the host sees the latest verdict per turn.
                     // SAFETY: type_ selects the XVisibilityEvent variant of the union.
                     let state = unsafe { event.xvisibility.state };
-                    self.pending_visibility = Some(state == VISIBILITY_FULLY_OBSCURED);
+                    self.update_obscured(state == VISIBILITY_FULLY_OBSCURED, self.state_hidden);
+                }
+                PROPERTY_NOTIFY if self.net_wm_state != 0 => {
+                    // SAFETY: PropertyNotify has the XPropertyEvent layout.
+                    let property = unsafe { &*(&event as *const XEvent).cast::<PropertyEvent>() };
+                    if property.window == self.window && property.atom == self.net_wm_state {
+                        // SAFETY: this app owns the live display and window.
+                        if let Some(hidden) = unsafe { self.read_state_hidden() } {
+                            self.update_obscured(self.visibility_fully_obscured, hidden);
+                        }
+                    }
                 }
                 FOCUS_OUT => {
                     // SAFETY: type_ selects the XFocusChangeEvent variant of the union.

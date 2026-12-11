@@ -731,7 +731,12 @@ fn resolve_node_damage(
             return SurfaceDamage::Full;
         }
         let halo = paint_halo(&document.runtime_style_cow(node, interaction));
-        for rect in [old_box.rect, new_box.rect] {
+        let old_rect = old_box.rect;
+        let new_rect = new_box.rect;
+        for rect in [Some(old_rect), (new_rect != old_rect).then_some(new_rect)]
+            .into_iter()
+            .flatten()
+        {
             if let Some(region) = pixel_rect_transformed(rect, halo, viewport, transform) {
                 regions.push(region);
             }
