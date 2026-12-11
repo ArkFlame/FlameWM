@@ -339,3 +339,8 @@ drm/mod.rs ~2927 until_flip now computed when early_callback_enabled() || legacy
 
 ## drop_outputs narrowed (ac3c61412f30e8a38) UNBUILT
 outputs.rs: drop_outputs keeps timer cancels only; new pub(crate) reset_fullscreen_on_gone_outputs(state, live_names) (owner not in live set => reapply_fullscreen_on(false) + drop_hidden_cursor_if_not_allowed); owned_by_removed tests the live set. Caller edits dispatched: resume.rs rebuild() after scan_connectors; events.rs on_primary_lost after drop_outputs with &[]. PauseKind::Gone intentionally no reset.
+
+## Fullscreen reset callers (ab609bf1e3d468016) UNBUILT
+resume.rs rebuild() calls reset_fullscreen_on_gone_outputs(state, &live_names) after scan_connectors; events.rs on_primary_lost calls it with &[] after the drm borrow is released. Unchecked: whether reapply_fullscreen_on re-borrows drm internally during rebuild.
+## USER REQUEST (2026-12-10): borderless windows + Alt+Enter => true fullscreen, not requiring mouse capture
+alt_return_route (input/keyboard.rs:138) toggles only when fullscreen_now || asked_fullscreen; borderless windows that never asked fullscreen forward the key. Writer dispatched to add a `borderless` fact (borderless_detached() or covers output) and verify no capture predicate blocks the toggle. UNBUILT.
