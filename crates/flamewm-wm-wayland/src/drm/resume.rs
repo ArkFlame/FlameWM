@@ -28,8 +28,10 @@ pub(super) fn kept_fd_resume(
             Ok(()) => {
                 out.vrr_enabled = false;
                 out.vrr_candidate = false;
+                out.vrr_exit_left = 0;
             }
             Err(error) => {
+                out.vrr_exit_left = 0;
                 out.vrr_enabled = out.compositor.vrr_enabled();
                 eprintln!(
                     "flamewm-wayland: vrr reset failed on {}: {error}",

@@ -185,6 +185,7 @@ pub(super) fn on_pageflip_stall(
                 cancel_surface_timers(&inner.handle, out);
                 out.vrr_enabled = false;
                 out.vrr_candidate = false;
+                out.vrr_exit_left = 0;
                 if let Err(error) = out.compositor.reset_state() {
                     eprintln!(
                         "flamewm-wayland: reset failed on {}: {error}",

@@ -66,7 +66,11 @@ pub(crate) fn remote_pool()->&'static JobPool {
 
 /// Decodes queued image keys one at a time, oldest first; the UI reads results from the cache, never waits on this thread.
 /// A decode whose row scrolled away is abandoned at the next stage check and its result is never cached.
-pub(crate) fn thumb_worker(queue:Arc<thumbs::ThumbQueue>, result:Sender<WorkerResult>, wake:UnixStream) {
+pub(crate) fn thumb_worker(
+    queue:Arc<thumbs::ThumbQueue>,
+    result:Sender<WorkerResult>,
+    wake:UnixStream,
+) {
     let mut last_wake:Option<Instant>=None;
     loop {
         let key=queue.pop();

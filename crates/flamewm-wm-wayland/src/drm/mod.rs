@@ -1571,7 +1571,7 @@ fn on_render_fence(
         out.render_watch = None;
         // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
         out.render_fence_deadline = None;
-        out.frames.wake(&mut out.flips);
+        out.frames.wake_keep_flips();
     }
     let readiness = if decision == Decision::Present {
         Readiness::Signaled
@@ -1758,7 +1758,7 @@ fn arm_hung_fence_guard(
                             HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
                         );
-                        out.frames.wake(&mut out.flips);
+                        out.frames.wake_keep_flips();
                         // Hung maps to Repaint: the fence is unsignaled, so queuing would break the in-fence contract.
                         resolve_held_frame(&*state, d, index, &again, Readiness::Hung);
                     }
@@ -1966,10 +1966,12 @@ impl Drm {
         // Every watch is gone, so an output whose held frame died must be owed a fresh render.
         for other in &mut self.surfaces {
             other.frames.wake(&mut other.flips);
+            other.vrr_exit_left = 0;
         }
         let out = &mut self.surfaces[index];
         out.escalated_generation = Some(generation);
         out.retry_attempts = 0;
+        out.vrr_exit_left = 0;
         out.frames.park(&mut out.flips);
         out.frames.wake(&mut out.flips);
         out.flips.clear();
@@ -2051,6 +2053,7 @@ impl Drm {
             // A paused session loses planes and VRR state: re-evaluate both on the next paint.
             out.vrr_enabled = false;
             out.vrr_candidate = false;
+            out.vrr_exit_left = 0;
             out.cursor_change = CursorChange::None;
             out.last_present = None;
             out.frame_target = None;
@@ -2679,6 +2682,7 @@ impl Drm {
                         // pass from re-applying VRR to the fresh atomic state.
                         out.vrr_enabled = false;
                         out.vrr_candidate = false;
+                        out.vrr_exit_left = 0;
                         // A modeset makes every earlier scanout refusal stale.
                         out.failed_scanout.clear();
                         // A held fence frame belongs to the old atomic state: cancel its watch first.
@@ -3073,7 +3077,7 @@ impl Drm {
                             if result.is_empty {
                                 out.frames.empty(false);
                                 if self.first_frame.queued_count() == 0 {
-                                    out.frames.wake(&mut out.flips);
+                                    out.frames.wake_keep_flips();
                                 }
                             } else {
                                 // DMA-BUF feedback follows what KMS actually did, per output.
@@ -3126,7 +3130,7 @@ impl Drm {
                                         Ok(watch) => {
                                             out.render_watch = Some(watch);
                                             arm_hung_fence_guard(&self.handle, drm, out);
-                                            out.frames.wake(&mut out.flips);
+                                            out.frames.wake_keep_flips();
                                         }
                                         Err(error) => {
                                             // No loop source: the bounded retry repaints this output instead.
@@ -3224,7 +3228,8 @@ impl Drm {
                                         } else {
                                             deferred += 1;
                                         }
-                                        out.frames.defer_sync(waited.saturating_sub(already_waited), &out.flips);
+                                        out.frames
+                                            .defer_sync(waited.saturating_sub(already_waited), &out.flips);
                                     }
                                 }
                             }
@@ -3246,7 +3251,7 @@ impl Drm {
                                     "flamewm-wayland: render rejected on {} detail=test-failed",
                                     out.output.name()
                                 );
-                                out.frames.wake(&mut out.flips);
+                                out.frames.wake_keep_flips();
                                 continue;
                             }
                             out.frames.fail();

@@ -459,7 +459,9 @@ fn run()->Result<(),String>{
     let tick_flag=Arc::clone(&search_tick_pending);
     let (search_tx,search_wake)=(result_tx.clone(),writer.try_clone().map_err(|e|e.to_string())?);
     let search=SearchWorker::spawn(move||{
-        if workers::claim_tick(&tick_flag) && search_tx.send(WorkerResult::SearchTick).is_ok() {workers::wake_byte(&search_wake);}
+        if workers::claim_tick(&tick_flag) && search_tx.send(WorkerResult::SearchTick).is_ok() {
+            workers::wake_byte(&search_wake);
+        }
     }).map_err(|e|e.to_string())?;
     let settings_wake=writer.try_clone().map_err(|e|e.to_string())?;
     std::thread::Builder::new().name("flamewm-explorer-io".into()).spawn(move||worker(jobs,result_tx,writer)).map_err(|e|e.to_string())?;
@@ -603,7 +605,9 @@ fn run()->Result<(),String>{
             let mut changed=snapshot_changed;
             while let Ok(message)=results.try_recv(){
                 // Clear before the app reads search results, so a tick claimed after this point is sent again.
-                if matches!(message,WorkerResult::SearchTick) {tick_clear.store(false,Ordering::Release);}
+                if matches!(message,WorkerResult::SearchTick) {
+                    tick_clear.store(false,Ordering::Release);
+                }
                 app.wake(message);changed=true;
             }
             for rx in std::mem::take(&mut app.ark_extracts) {

@@ -421,10 +421,18 @@ impl OutputFrames {
     }
 
     /// Coming back from a session pause or a reset: scanout was reset, so this output is stale and has to
-    /// be painted in full. Every flip in flight is abandoned with the FIFO, matching the flag, which was
-    /// always cleared here.
+    /// be painted in full. Every flip in flight is abandoned with the FIFO, matching the flag.
+    /// Only true reset sites use this (device reset, kept-fd resume, mode change, stall recovery).
     pub fn wake(&mut self, flips: &mut FlipFifo) {
         flips.clear();
+        self.wake_keep_flips();
+    }
+
+    /// Repaint owed without abandoning the flips already in the kernel. The flag is cleared and the
+    /// output is dirty, but the FIFO is left alone, so a late vblank of an in-flight flip still
+    /// presents it. Fence, empty-frame and refused-draw paths use this: none of them resets scanout.
+    /// At depth 1 this is exactly the old `wake`, whose flag was cleared while its flip slot was kept.
+    pub fn wake_keep_flips(&mut self) {
         self.queued = false;
         self.dirty = true;
         self.needs_retry = false;
@@ -1072,6 +1080,27 @@ mod tests {
         assert!(flips.is_empty());
     }
 
+    /// Fence/empty/refused paths keep the in-flight flip: `wake_keep_flips` clears the flag and leaves the
+    /// FIFO alone, so the late vblank still presents it, as the depth-1 slot did before.
+    #[test]
+    fn wake_keep_flips_lets_a_late_vblank_present_the_in_flight_flip() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(4, Instant::now());
+        frames.wake_keep_flips();
+        assert!(!frames.queued);
+        assert!(frames.dirty);
+        assert!(!frames.needs_retry);
+        assert_eq!(flips.len(), 1);
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
+            VblankDisposition::Presented
+        );
+        assert!(flips.is_empty());
+        assert!(!frames.queued);
+    }
+
     /// A full FIFO keeps its depth: a push replaces the newest entry, as the single slot did at depth 1.
     #[test]
     fn push_onto_full_fifo_replaces_the_newest() {
@@ -1199,7 +1228,7 @@ mod tests {
 mod wake_invariant_tests {
     use super::*;
 
-    /// Number of transitions explored from the idle state. 17 ops at depth 4 is 83,521 sequences.
+    /// Number of transitions explored from the idle state. 18 ops at depth 4 is 104,976 sequences.
     const SEQUENCE_DEPTH: usize = 4;
     /// Fence wait charged by `DeferSync`; any value below the budget keeps the deferral bounded.
     const SYNC_WAITED_MS: u128 = 1;
@@ -1224,8 +1253,10 @@ mod wake_invariant_tests {
         DeferSync,
         /// A failure outside any flip.
         Fail,
-        /// Session resume.
+        /// Session resume: a true reset, the in-flight flips are abandoned.
         Wake,
+        /// A fence, empty or refused pass: repaint owed, in-flight flips kept.
+        WakeKeep,
         /// Pause or device loss.
         Park,
         /// Vblank of the in-flight flip reports completion.
@@ -1242,7 +1273,7 @@ mod wake_invariant_tests {
         RetryTick,
     }
 
-    const OPS: [Op; 17] = [
+    const OPS: [Op; 18] = [
         Op::Request,
         Op::Callback,
         Op::Keep,
@@ -1253,6 +1284,7 @@ mod wake_invariant_tests {
         Op::DeferSync,
         Op::Fail,
         Op::Wake,
+        Op::WakeKeep,
         Op::Park,
         Op::VblankCompleted,
         Op::VblankNone,
@@ -1332,6 +1364,7 @@ mod wake_invariant_tests {
             }
             Op::Fail => m.frames.fail(),
             Op::Wake => m.frames.wake(&mut m.flips),
+            Op::WakeKeep => m.frames.wake_keep_flips(),
             Op::Park => m.frames.park(&mut m.flips),
             Op::VblankCompleted => {
                 let tag = m.generation;
