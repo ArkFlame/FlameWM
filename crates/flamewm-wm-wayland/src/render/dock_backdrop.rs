@@ -59,7 +59,7 @@ pub(super) fn tracker_key(size: (i32, i32), scale: f64, transform: Transform) ->
 
 /// Whether a cached buffer or tracker built for `have` serves a request for `want`. Sizes are
 /// compared exactly: a buffer of a different texel size has a different byte length.
-pub(super) fn size_fits<T: PartialEq>(have: T, want: T) -> bool {
+pub(super) fn same_size<T: PartialEq>(have: T, want: T) -> bool {
     have == want
 }
 
@@ -788,7 +788,7 @@ fn capture_dock(
         let mut target = renderer.bind(&mut texture)?;
         let cached = DOCK_TRACKER.with(|slot| slot.borrow_mut().take());
         let mut tracker = match cached {
-            Some((tracked, tracker)) if size_fits(tracked, dims) => tracker,
+            Some((tracked, tracker)) if same_size(tracked, dims) => tracker,
             _ => OutputDamageTracker::new(target_size, 1.0, Transform::Normal),
         };
         // The render result borrows the tracker, so the wait happens before the tracker is stored.
@@ -832,7 +832,11 @@ fn capture_dock(
     let buffer = match spare {
         // The previous backing of this site had the same reduced size: rewrite its buffer in place
         // with the whole image as damage, keeping its GL texture.
-        Some((mut buffer, previous)) if size_fits(previous, (sw, sh)) => {
+        // The length guard keeps `copy_from_slice` from panicking if the blur output ever
+        // disagrees with the reduced size; such a frame allocates a fresh buffer instead.
+        Some((mut buffer, previous))
+            if same_size(previous, (sw, sh)) && reduced.len() == sw * sh * 4 =>
+        {
             let full = Rectangle::<i32, Buffer>::from_size(Size::from((sw as i32, sh as i32)));
             let mut ctx = buffer.render();
             let _ = ctx.draw(|mem| {
@@ -1269,10 +1273,10 @@ mod reuse_key_tests {
     }
 
     #[test]
-    fn size_fits_compares_exact_texel_sizes() {
-        assert!(size_fits((64usize, 8usize), (64, 8)));
-        assert!(!size_fits((64usize, 8usize), (63, 8)));
-        assert!(!size_fits((64usize, 8usize), (64, 9)));
+    fn same_size_compares_exact_texel_sizes() {
+        assert!(same_size((64usize, 8usize), (64, 8)));
+        assert!(!same_size((64usize, 8usize), (63, 8)));
+        assert!(!same_size((64usize, 8usize), (64, 9)));
     }
 }
 

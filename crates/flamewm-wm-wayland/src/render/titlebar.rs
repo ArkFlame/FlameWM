@@ -212,6 +212,12 @@ impl ChromeBuffer {
             TITLEBAR_HEIGHT as usize,
         );
         let slots = control_slots(self.width, self.maximized);
+        // No control on this bar changed (or every changed one lies outside it): store the new
+        // state without opening the buffer, so its commit and cached element stay untouched.
+        if feedback_damage(previous, feedback, &slots, w as i32).is_none() {
+            self.feedback = feedback;
+            return false;
+        }
         let rounded = self.rounded;
         let ChromeBuffer { buffer, .. } = self;
         let mut ctx = buffer.render();
@@ -586,7 +592,7 @@ impl Decorations {
         } else if let Some(part) = self
             .parts
             .get_mut(&window)
-            .filter(|part| super::dock_backdrop::size_fits(part.width, rect.w))
+            .filter(|part| super::dock_backdrop::same_size(part.width, rect.w))
         {
             // Same bar width: repaint the existing texture in place. The buffer and its element id
             // survive the title or state change, and no pixel Vec is allocated.
@@ -714,7 +720,7 @@ impl Decorations {
             // rewritten below and damaged as one rect. A size change allocates a new buffer.
             let mut buffer = match part.desktop.take() {
                 Some(previous)
-                    if super::dock_backdrop::size_fits(previous.size, padded.size) =>
+                    if super::dock_backdrop::same_size(previous.size, padded.size) =>
                 {
                     previous.buffer
                 }
@@ -1575,6 +1581,42 @@ mod hover_repaint_tests {
             buffer.repaint_feedback(rest);
         }
         assert_eq!(buffer.feedback, rest);
+    }
+
+    #[test]
+    fn repaint_feedback_with_no_visible_change_skips_the_buffer() {
+        let _guard = crate::render::GLASS_STATICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Minimize lies outside a bar this narrow, so its hover changes no pixel.
+        let narrow = 10;
+        let rest = Feedback::default();
+        let minimize = Feedback {
+            hover: Some(Button::Minimize),
+            pressed: None,
+        };
+        let mut buffer = ChromeBuffer {
+            origin: (0, 0),
+            width: narrow,
+            active: true,
+            maximized: false,
+            rounded: false,
+            feedback: rest,
+            title: String::new(),
+            buffer: MemoryRenderBuffer::from_slice(
+                &chrome_pixels_over(narrow, true, false, false, rest, "", None),
+                Fourcc::Argb8888,
+                (narrow, TITLEBAR_HEIGHT),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            desktop: None,
+        };
+        let commit = buffer.buffer.current_commit();
+        assert!(!buffer.repaint_feedback(minimize));
+        assert_eq!(buffer.feedback, minimize);
+        assert_eq!(buffer.buffer.current_commit(), commit);
     }
 
     #[test]
