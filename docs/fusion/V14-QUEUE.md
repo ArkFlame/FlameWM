@@ -67,3 +67,7 @@ RISKS: Alt+Return is consumed in ALL non-fullscreen-X11 windows (apps that use A
 ## Scanout veto / Desktop row (agent a191579f407205b52) UNBUILT
 A: scanout_overlay_veto.rs switcher_card_overlaps (+tests); drm/mod.rs scanout_candidate routes via helper passing None (behaviour unchanged). No gain until shell publishes the card rect to the WM (card is centred on the fullscreen output, so veto must hold anyway) -> NEXT UNIT: publish card rect / own hardware plane.
 B: reveal_desktop early return removed: Desktop minimises fullscreen windows (mode kept, restore exact), refocus + capture_owner_transition run. RISK: game exit/restore path on minimise; no model test.
+
+## Cross-review round 1 (a8360ea5f9e630509, abefcb298de714e3b; ab4dbb68360867efc pending) - applied by integrator, UNBUILT
+APPLIED: drm/mod.rs early callbacks only on VblankDisposition::Presented; escalate_retry wakes all outputs after device reset; launch_feedback.rs removed stale indicator_deadline test (compile error); rubber.rs send() failure now backs off (capable_retry_at/capable_failures) and drops latched gesture_bus to node path.
+NOTED: redraw.rs fullscreen_exact is DEFAULT-ON fast-path precondition (intended: only exact fullscreen takes it); focus.rs capture_owner_transition re-entry from pointer dispatch unverified; duplicate cancel_fence_watch cosmetic; stale cursor attr until pointer moves (pre-existing); repaint gating assumes every visible drag effect bumps revision.
