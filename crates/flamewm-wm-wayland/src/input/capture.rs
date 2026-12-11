@@ -853,4 +853,55 @@ mod tests {
             "layout row count changed"
         );
     }
+
+    #[test]
+    fn desktop_focus_releases_the_owner_and_motion_cannot_regrab_it() {
+        // release_unfocused_capture_owner: the hidden-cursor owner lost the keyboard to the Desktop.
+        assert!(hidden_owner_unfocused(true, false));
+        // pointer_hit_suppressed: its hover yields to the desktop instead of taking relative motion.
+        assert!(pointer_hit_suppressed_for(true, false));
+        // A motion event cannot rebuild the capture while the keyboard is elsewhere, even with a
+        // live constraint and a hidden cursor on the surface.
+        assert!(!capture_wanted(true, false, true, true));
+    }
+
+    #[test]
+    fn return_to_the_game_allows_a_single_reacquisition() {
+        // Keyboard back on the owner: suppression lifts and it is not released again.
+        assert!(!pointer_hit_suppressed_for(true, true));
+        assert!(!hidden_owner_unfocused(true, true));
+        // The still-hidden cursor captures again.
+        assert!(capture_wanted(true, true, false, true));
+        // The deferred re-sync queued before the Desktop trip is dropped; the hidden cursor is
+        // restamped exactly once under the returned generation, and a visible cursor re-arms none.
+        assert!(!resync_applies(5, 7));
+        assert_eq!(stale_resync_restamp(true, 7), Some(7));
+        assert!(resync_applies(7, 7));
+        assert_eq!(stale_resync_restamp(false, 7), None);
+    }
+
+    #[test]
+    fn closing_the_owner_while_captured_clears_it() {
+        // A closed window cannot hold the keyboard: the owner is released and no longer allowed.
+        assert!(hidden_owner_unfocused(true, false));
+        assert!(hidden_owner_released(true, false));
+        // The release targets the old surface even when the pointer has no focus left...
+        assert_eq!(choose_release_surface::<u8>(Some(1), None), Some(1));
+        // ...and falls back to pointer focus when the closed window no longer resolves.
+        assert_eq!(choose_release_surface::<u8>(None, Some(2)), Some(2));
+        // Once cleared, nothing is owned any more.
+        assert!(!hidden_owner_unfocused(false, false));
+    }
+
+    #[test]
+    fn repeated_release_of_the_same_owner_is_idempotent() {
+        // First call: owned and unfocused, so it releases.
+        assert!(hidden_owner_unfocused(true, false));
+        // Second call: the owner was cleared, so nothing is released a second time.
+        assert!(!hidden_owner_unfocused(false, false));
+        assert!(!hidden_owner_released(false, false));
+        // The released record is unchanged by the repeat: suppression holds until return.
+        assert!(pointer_hit_suppressed_for(true, false));
+        assert!(!pointer_hit_suppressed_for(true, true));
+    }
 }
