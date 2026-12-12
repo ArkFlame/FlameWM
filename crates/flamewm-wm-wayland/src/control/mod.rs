@@ -277,7 +277,13 @@ pub fn install(
     state: &mut State,
     status_publisher: Option<StatusPublisher>,
 ) -> Result<(), Box<dyn Error>> {
+    let status_wake = status_publisher.as_ref().and_then(service::status_wake);
     let service = Rc::new(Service::connect(state, status_publisher)?);
+    if let Some(source) = status_wake {
+        state
+            .loop_handle
+            .insert_source(source, |(), _, _| Ok(PostAction::Continue))?;
+    }
     let bus = flamewm_reactor::BorrowedRawFd(service.server.watch().fd);
     // The NetworkManager fd is fixed for the provider's lifetime (owner changes arrive as bus
     // messages on it), so one level-triggered source is enough.

@@ -136,6 +136,26 @@ impl ControlServer {
         publish_signal(&self.pump, &self.published, signal)?;
         publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
     }
+
+    /// Re-emits `ResourceStatus` only when the runner stored a new verdict since the last sync. The
+    /// WM calls it after the runner's wake; without a change it costs one atomic swap.
+    ///
+    /// # Errors
+    ///
+    /// Forwards the bus send error; the change flag is re-armed so the next sync retries.
+    pub fn sync_resource_status(&self) -> FlameResult<()> {
+        let Some(publisher) = self.resource_status.as_ref() else {
+            return Ok(());
+        };
+        if !publisher.take_changed() {
+            return Ok(());
+        }
+        let result = publish_resource_status(&self.pump, &self.published, Some(publisher));
+        if result.is_err() {
+            publisher.mark_changed();
+        }
+        result
+    }
 }
 
 /// Keys for the `SettingsChanged` mirror signal. An empty transaction is a no-op that changes no

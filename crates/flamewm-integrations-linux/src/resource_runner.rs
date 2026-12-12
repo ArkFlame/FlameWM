@@ -350,11 +350,36 @@ impl<F: FactSource> Runner<F> {
             generation: snapshot.generation,
         });
         self.conflict = false;
+        self.adopt_app_scopes(&snapshot);
         self.coordinator
             .as_mut()
             .map_or_else(Vec::new, |coordinator| {
                 coordinator.on_snapshot(&snapshot, now_us / 1000)
             })
+    }
+
+    /// Registers the verified `flamewm-app-*.scope` units from this snapshot so `reconcile` may act on
+    /// them. The launcher created each scope before exec; nothing here moves a PID. Re-registering
+    /// refreshes the recorded control group, so a reused unit name cannot keep a stale identity.
+    fn adopt_app_scopes(&mut self, snapshot: &WindowResourceSnapshot) {
+        for app in &snapshot.apps {
+            let Some(unit) = app.unit.as_ref() else {
+                continue;
+            };
+            if !unit.unit.starts_with("flamewm-app-") || !unit.unit.ends_with(".scope") {
+                continue;
+            }
+            if unit.cgroup_identity.is_empty() {
+                continue;
+            }
+            let Some(name) = ScopeName::new(&unit.unit) else {
+                continue;
+            };
+            self.owned.insert(
+                unit.unit.clone(),
+                OwnedUnit::new(name, unit.cgroup_identity.clone()),
+            );
+        }
     }
 
     fn drain(&mut self, mut queue: VecDeque<Action>, now_us: u64) {
@@ -722,8 +747,8 @@ impl<F: FactSource> Runner<F> {
         if self.last_published.as_ref() == Some(&status) {
             return;
         }
-        if let Ok(mut slot) = self.status.lock() {
-            *slot = Some(status.clone());
+        // `store` flags the change and wakes the WM loop, which re-emits the verdict on the bus.
+        if self.status.store(status.clone()).is_ok() {
             self.last_published = Some(status);
         }
     }

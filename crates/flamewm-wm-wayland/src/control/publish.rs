@@ -119,6 +119,14 @@ impl Service {
         self.publish_panels_if_moved();
     }
 
+    /// Re-emits `ResourceStatus` when the runner stored a new verdict. `after_dispatch` runs on every
+    /// wake, including the runner's ping, so an unchanged verdict costs one atomic swap.
+    pub(super) fn sync_resource_status(&self) {
+        if let Err(error) = self.server.sync_resource_status() {
+            eprintln!("flamewm-wayland: resource status signal failed: {error}");
+        }
+    }
+
     /// Takes the panels snapshot and emits it only when the key moved since the cache last matched.
     /// The key is the host's panels revision plus the session lock that redacts the snapshot. It is
     /// recorded only when the cache is known to match (unchanged or sent), so a failed send retries.

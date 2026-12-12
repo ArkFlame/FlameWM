@@ -48,7 +48,7 @@ pub struct UnitCpuProps {
 /// Accepts only bounded, application-owned scope names.
 pub fn validate_scope_name(name: &str) -> Result<(), String> {
     let Some(body) = name
-        .strip_prefix("app-flamewm-")
+        .strip_prefix("flamewm-app-")
         .and_then(|s| s.strip_suffix(".scope"))
     else {
         return Err("not an application-owned scope name".into());

@@ -33,6 +33,23 @@ fn drain_bus_passes(
     (busy, true)
 }
 
+/// Wakes the compositor loop when the runner stores a status change. `install` inserts the source; its
+/// callback does nothing because `after_dispatch` runs after every wake and performs the sync.
+pub(super) fn status_wake(
+    publisher: &StatusPublisher,
+) -> Option<smithay::reexports::calloop::ping::PingSource> {
+    match smithay::reexports::calloop::ping::make_ping() {
+        Ok((ping, source)) => {
+            publisher.set_waker(move || ping.ping());
+            Some(source)
+        }
+        Err(error) => {
+            eprintln!("flamewm-wayland: resource status wake unavailable: {error:?}");
+            None
+        }
+    }
+}
+
 impl Service {
     /// Connects to the session bus, owns `com.arkflame.FlameWM1` and starts the platform host.
     pub fn connect(
@@ -381,6 +398,7 @@ impl Service {
         if self.publish_pending.replace(false) {
             self.publish_changes();
         }
+        self.sync_resource_status();
         self.focus_new_popup(state);
         self.finish_switcher_if_released(state);
         // Runs on every loop dispatch, input included: the bus wake alone never fires for a settings

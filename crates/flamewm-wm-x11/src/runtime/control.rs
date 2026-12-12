@@ -60,10 +60,18 @@ pub(super) fn connect_control_session(
         Ok(server) => {
             retry.reset(now);
             let server = match status {
-                Some(publisher) => server.with_resource_status(publisher.clone()),
+                Some(publisher) => {
+                    // A fresh bus connection has published nothing, so the current verdict is due.
+                    publisher.mark_changed();
+                    server.with_resource_status(publisher.clone())
+                }
                 None => server,
             };
-            Some(Rc::new(server))
+            let server = Rc::new(server);
+            if let Err(error) = server.sync_resource_status() {
+                eprintln!("flamewm: control D-Bus status publish failed: {error}");
+            }
+            Some(server)
         }
         Err(error) => {
             retry.failed(now);
@@ -73,6 +81,48 @@ pub(super) fn connect_control_session(
             None
         }
     }
+}
+
+/// Wakes the reactor when the runner stores a status change. One byte goes over a nonblocking socket
+/// pair (the audio helper's wake shape); the callback re-emits the verdict on the current link.
+pub(super) fn register_status_wake(
+    reactor: &Rc<RefCell<Reactor>>,
+    slot: &ControlSlot,
+    status: &StatusPublisher,
+) -> Result<RegistrationToken, AnyError> {
+    use std::io::{Read, Write};
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    status.set_waker(move || {
+        // A full pipe already holds a pending wake, so WouldBlock is the outcome that is wanted.
+        let _ = (&writer).write(&[1]);
+    });
+    let slot = Rc::clone(slot);
+    let token = reactor.borrow_mut().register_fd_with_source_action(
+        reader,
+        Interest::READ,
+        move |_, source, _| {
+            let mut wake_buffer = [0_u8; 128];
+            loop {
+                match source.read(&mut wake_buffer) {
+                    Ok(0) => return FdAction::Remove,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => return FdAction::Remove,
+                }
+            }
+            let server = slot.borrow().clone();
+            if let Some(server) = server
+                && let Err(error) = server.sync_resource_status()
+            {
+                eprintln!("flamewm: control D-Bus status emit failed, reconnecting: {error}");
+                *slot.borrow_mut() = None;
+            }
+            FdAction::Continue
+        },
+    )?;
+    Ok(token)
 }
 
 /// Emits one control signal when the bus is connected. A failed write drops the link so the

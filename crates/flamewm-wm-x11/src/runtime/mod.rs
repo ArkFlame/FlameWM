@@ -176,6 +176,11 @@ fn run_session(
         Rc::new(RefCell::new(Reactor::new().map_err(|error| {
             crate::startup_failure::startup_stage("reactor", error)
         })?));
+    // Runner status changes wake this reactor, so the verdict reaches the bus without a control call.
+    let _status_wake = resource_status
+        .as_ref()
+        .map(|publisher| register_status_wake(&reactor, &control, publisher))
+        .transpose()?;
     // Non-fatal: a failed connect or start leaves the integrations disabled (`None`), the WM runs
     // without them, and every hook site below treats `None` as "no integration data".
     let integrations: Rc<RefCell<Option<LinuxIntegrationRuntime>>> =

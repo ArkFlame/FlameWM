@@ -2,11 +2,11 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, SessionId, UnitId, WindowResourceSnapshot};
-use flamewm_api::resource_status::{StatusPublisher, StatusSlot};
+use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -68,8 +68,9 @@ pub struct ResourceEmitter {
 impl ResourceEmitter {
     #[must_use]
     pub fn new(session: SessionId, prefs: &ResourceSchedulerPrefs) -> Self {
+        flamewm_applications::set_app_scopes(prefs.adaptive_priority);
         let sender = Mailbox::new();
-        let status: StatusSlot = Arc::new(Mutex::new(None));
+        let status: StatusSlot = Arc::new(StatusCell::default());
         let runner = if prefs.adaptive_priority {
             let runner_prefs = prefs.runner_prefs();
             match resource_runner::spawn(

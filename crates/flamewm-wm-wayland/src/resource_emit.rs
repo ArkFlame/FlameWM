@@ -5,12 +5,12 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
-use flamewm_api::resource_status::{StatusPublisher, StatusSlot};
+use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -41,11 +41,12 @@ impl ResourceEmitter {
     /// Returns `None` when adaptive priority is off or the runner cannot start, so no snapshot is
     /// ever built or posted.
     pub(crate) fn start(prefs: &ResourceSchedulerPrefs) -> Option<Self> {
+        flamewm_applications::set_app_scopes(prefs.adaptive_priority);
         if !prefs.adaptive_priority {
             return None;
         }
         let mailbox = Mailbox::new();
-        let status: StatusSlot = Arc::new(Mutex::new(None));
+        let status: StatusSlot = Arc::new(StatusCell::default());
         let runner_prefs = prefs.runner_prefs();
         let runner = match resource_runner::spawn(
             runner_prefs,

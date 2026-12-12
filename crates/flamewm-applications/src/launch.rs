@@ -1,4 +1,52 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Set by the compositor from the Performance pref `adaptive_priority`. Off means launches are unchanged.
+static APP_SCOPES: AtomicBool = AtomicBool::new(false);
+/// Per-process sequence for scope names; the name is unique for this WM process lifetime.
+static SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Enables or disables launching applications inside FlameWM-owned transient scopes.
+pub fn set_app_scopes(enabled: bool) {
+    APP_SCOPES.store(enabled, Ordering::Release);
+}
+
+/// Builds `systemd-run --user --scope` around `command`, so the application is exec'd inside a new
+/// `flamewm-app-<pid>-<seq>.scope`. The compositor never moves a PID; systemd-run creates the scope
+/// before exec. Returns `None` (launch unchanged) when the pref is off or no user manager is present.
+fn scoped_command(command: &Command) -> Option<Command> {
+    if !APP_SCOPES.load(Ordering::Acquire) || !user_manager_present() {
+        return None;
+    }
+    let seq = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut wrapped = Command::new("systemd-run");
+    wrapped
+        .args(["--user", "--scope", "--collect", "--quiet"])
+        .arg("--slice=app.slice")
+        .arg(format!("--unit=flamewm-app-{}-{seq}", std::process::id()))
+        .args(["-p", "CPUWeight=100", "-p", "Delegate=no", "--"])
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    Some(wrapped)
+}
+
+/// True when systemd is the init and a user manager socket directory exists for this session.
+fn user_manager_present() -> bool {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    std::path::Path::new("/run/systemd/system").is_dir()
+        && std::path::Path::new(&runtime).join("systemd").is_dir()
+}
 
 /// Select a desktop's native MIME opener once, without depending on `FlameWM`
 /// pretending to be another desktop or modifying the user's MIME database.
@@ -119,7 +167,14 @@ pub(super) fn spawn_with_startup(
     if sent {
         command.env("DESKTOP_STARTUP_ID", id.as_deref().unwrap_or_default());
     }
-    match spawn_reaped_with_id(command, if sent { id.clone() } else { None }) {
+    let startup_id = if sent { id.clone() } else { None };
+    // Fail open: a scoped spawn that fails (systemd-run missing, bus refused) launches unchanged.
+    let spawned = match scoped_command(command) {
+        Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone())
+            .or_else(|_| spawn_reaped_with_id(command, startup_id.clone())),
+        None => spawn_reaped_with_id(command, startup_id.clone()),
+    };
+    match spawned {
         Ok(_) => Ok(()),
         Err(error) => {
             if sent {

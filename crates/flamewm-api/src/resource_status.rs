@@ -1,7 +1,8 @@
 //! Redacted projection of resource scheduler status.
 
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::resource_policy::PriorityClass;
 
@@ -107,8 +108,63 @@ impl ResourceStatus {
     }
 }
 
-/// Per-WM slot. The worker replaces the whole value; it never queues.
-pub type StatusSlot = Arc<Mutex<Option<ResourceStatus>>>;
+/// Wake hook the owner installs so its event loop runs the control sync after a store.
+type StatusWaker = Box<dyn Fn() + Send + Sync>;
+
+/// Per-WM slot. The worker replaces the whole value; it never queues. Each store sets a change flag
+/// and calls the owner's waker, so the owner's loop re-emits the verdict without polling.
+#[derive(Default)]
+pub struct StatusCell {
+    value: Mutex<Option<ResourceStatus>>,
+    changed: AtomicBool,
+    waker: OnceLock<StatusWaker>,
+}
+
+impl StatusCell {
+    /// Stores the whole snapshot, flags it changed and wakes the owner.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when the slot is poisoned.
+    pub fn store(&self, status: ResourceStatus) -> Result<(), StatusError> {
+        *self.value.lock().map_err(|_| StatusError::Unavailable)? = Some(status);
+        self.changed.store(true, Ordering::Release);
+        if let Some(wake) = self.waker.get() {
+            wake();
+        }
+        Ok(())
+    }
+
+    /// Copies the stored snapshot. Missing or poisoned is an error, never a fabricated status.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when no status was stored or the slot is poisoned.
+    pub fn load(&self) -> Result<ResourceStatus, StatusError> {
+        self.value
+            .lock()
+            .map_err(|_| StatusError::Unavailable)?
+            .clone()
+            .ok_or(StatusError::Unavailable)
+    }
+
+    /// Clears and returns the change flag. Set by every `store` and by `mark_changed`.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Re-arms the change flag, so a sync that failed to write is retried.
+    pub fn mark_changed(&self) {
+        self.changed.store(true, Ordering::Release);
+    }
+
+    /// Installs the owner's waker. The first installed waker is kept; later calls are ignored.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(wake));
+    }
+}
+
+pub type StatusSlot = Arc<StatusCell>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusError {
@@ -141,9 +197,22 @@ impl StatusPublisher {
         if !is_bounded(&status) {
             return Err(StatusError::Oversize);
         }
-        let mut guard = self.slot.lock().map_err(|_| StatusError::Unavailable)?;
-        *guard = Some(status);
-        Ok(())
+        self.slot.store(status)
+    }
+
+    /// Clears and returns the slot's change flag; the owner re-emits the verdict only when it is set.
+    pub fn take_changed(&self) -> bool {
+        self.slot.take_changed()
+    }
+
+    /// Re-arms the change flag after a failed write, so the next sync retries.
+    pub fn mark_changed(&self) {
+        self.slot.mark_changed();
+    }
+
+    /// Installs the wake that the runner's store calls, so the owner's loop runs its sync.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.slot.set_waker(wake);
     }
 
     /// Redacted at read time: rebuilds through `ResourceStatus::new` with the current lock.
@@ -153,10 +222,7 @@ impl StatusPublisher {
     ///
     /// `Unavailable` when no status was published or the slot is poisoned.
     pub fn snapshot(&self) -> Result<ResourceStatus, StatusError> {
-        let status = {
-            let guard = self.slot.lock().map_err(|_| StatusError::Unavailable)?;
-            guard.clone().ok_or(StatusError::Unavailable)?
-        };
+        let status = self.slot.load()?;
         Ok(ResourceStatus::new(
             status.generation,
             status.capabilities.clone(),
