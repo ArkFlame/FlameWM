@@ -638,12 +638,6 @@ pub fn project_start_highlight(
         slot_id.clear();
         let _ = write!(&mut slot_id, "start-app-slot-{}", index + 1);
         document.background(&slot_id, color)?;
-        // Same treatment as the rail: a soft fill plus a lighter outline.
-        if selected {
-            document.border(&slot_id, UiColor { a: 0x80, ..accent })?;
-        } else {
-            document.border_clear(&slot_id)?;
-        }
     }
     Ok(())
 }
@@ -700,11 +694,6 @@ pub fn project_start_highlight_delta(
             UiColor { a: 0, ..accent }
         };
         document.background(&slot_id, color)?;
-        if selected {
-            document.border(&slot_id, UiColor { a: 0x80, ..accent })?;
-        } else {
-            document.border_clear(&slot_id)?;
-        }
     }
     Ok(())
 }
