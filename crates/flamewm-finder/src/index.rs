@@ -3,6 +3,7 @@
 //! last walk is cached on disk so the next launch can search before the new walk finishes.
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -21,6 +22,11 @@ const WALK_YIELD_BUDGET: Duration = Duration::from_millis(2);
 pub const RECENT_LIMIT: usize = 50;
 
 const CACHE_HEADER: &str = "flamewm-finder-index 1";
+/// Header written for a completed walk; same records as [`CACHE_HEADER`].
+const CACHE_HEADER_COMPLETE: &str = "flamewm-finder-index 2";
+/// Header written when the walk stopped at an entry, depth or time limit, so a reloaded cache
+/// keeps reporting the index as truncated instead of claiming a complete listing.
+const CACHE_HEADER_TRUNCATED: &str = "flamewm-finder-index 2 t";
 const MAX_CACHE_RECORD_BYTES: u64 = 8192;
 const SKIPPED_DIRS: [&str; 3] = ["node_modules", "target", "__pycache__"];
 
@@ -120,13 +126,38 @@ pub struct Index {
 impl Index {
     #[must_use]
     pub fn new(entries: Vec<Entry>, truncated: bool) -> Self {
+        // Adopt the walked buffer instead of copying every row into a second one: a full walk
+        // holds up to `MAX_ENTRIES` rows, so the old `with_capacity` + `upsert` loop kept two
+        // entry buffers alive at the peak. Rows past the cap are dropped like `upsert` did.
         let mut index = Self {
-            entries: Vec::with_capacity(entries.len().min(MAX_ENTRIES)),
-            truncated,
+            truncated: truncated || entries.len() > MAX_ENTRIES,
+            entries,
             ..Self::default()
         };
-        for entry in entries {
-            index.upsert(entry);
+        index.entries.truncate(MAX_ENTRIES);
+        // Build the auxiliary views in one pass over the owned rows. A repeated path keeps its
+        // first row; the last unprocessed row is swapped into the duplicate's slot, so no row
+        // is visited twice and the vector keeps its original allocation.
+        let mut pos = 0;
+        while pos < index.entries.len() {
+            let path = Arc::clone(&index.entries[pos].path);
+            let BTreeEntry::Vacant(slot) = index.positions.entry(path) else {
+                index.entries.swap_remove(pos);
+                continue;
+            };
+            {
+                let entry = &index.entries[pos];
+                if !entry.is_dir {
+                    index
+                        .newest
+                        .insert((Reverse(entry.modified), Arc::clone(&entry.path)));
+                }
+                if let Some(id) = entry.file_id() {
+                    index.aliases.insert((id, pos));
+                }
+            }
+            slot.insert(pos);
+            pos += 1;
         }
         index.publish();
         index
@@ -234,7 +265,9 @@ impl Index {
         self.forget(pos);
         self.entries.swap_remove(pos);
         if let Some(moved) = self.entries.get(pos) {
-            *self.positions.get_mut(moved.path.as_ref()).unwrap() = pos;
+            if let Some(slot) = self.positions.get_mut(moved.path.as_ref()) {
+                *slot = pos;
+            }
             if let Some(id) = moved.file_id() {
                 self.aliases.remove(&(id, self.entries.len()));
                 self.aliases.insert((id, pos));
@@ -511,6 +544,8 @@ pub fn cache_path(cache_home: Option<OsString>, home: Option<OsString>) -> Optio
     let base = cache_home
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        // The XDG basedir spec says a relative cache directory is invalid and must be ignored.
+        .filter(|path| path.is_absolute())
         .or_else(|| home.map(|home| PathBuf::from(home).join(".cache")))?;
     Some(base.join("flamewm-finder").join("index.tsv"))
 }
@@ -527,10 +562,15 @@ pub fn load_cache(path: &Path) -> Option<Index> {
         .read_line(&mut line)
         .ok()?
         == 0
-        || line.trim_end_matches(['\n', '\r']) != CACHE_HEADER
     {
         return None;
     }
+    // Version 2 carries the truncation state; version 1 predates it and was always complete.
+    let truncated = match line.trim_end_matches(['\n', '\r']) {
+        CACHE_HEADER | CACHE_HEADER_COMPLETE => false,
+        CACHE_HEADER_TRUNCATED => true,
+        _ => return None,
+    };
     let mut entries = Vec::new();
     loop {
         line.clear();
@@ -544,7 +584,9 @@ pub fn load_cache(path: &Path) -> Option<Index> {
         if read as u64 == MAX_CACHE_RECORD_BYTES || entries.len() >= MAX_ENTRIES {
             return None;
         }
-        let record = line.trim_end_matches(['\n', '\r']);
+        // Only the newline that `writeln!` appends is removed. Trimming a trailing `\r` too
+        // would corrupt a path whose file name really ends with that byte.
+        let record = line.strip_suffix('\n').unwrap_or(&line);
         let mut fields = record.splitn(4, '\t');
         let is_dir = fields.next()? == "d";
         let modified = fields.next()?.parse().ok()?;
@@ -552,7 +594,7 @@ pub fn load_cache(path: &Path) -> Option<Index> {
         let path = fields.next()?.to_owned();
         entries.push(Entry::new(path, is_dir, size, modified));
     }
-    Some(Index::new(entries, false))
+    Some(Index::new(entries, truncated))
 }
 
 /// Writes the index through a temporary file so a reader never sees a half-written cache.
@@ -563,7 +605,12 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
     let temp = path.with_extension("tsv.tmp");
     {
         let mut out = io::BufWriter::new(fs::File::create(&temp)?);
-        writeln!(out, "{CACHE_HEADER}")?;
+        let header = if index.truncated {
+            CACHE_HEADER_TRUNCATED
+        } else {
+            CACHE_HEADER_COMPLETE
+        };
+        writeln!(out, "{header}")?;
         for entry in &index.entries {
             writeln!(
                 out,
