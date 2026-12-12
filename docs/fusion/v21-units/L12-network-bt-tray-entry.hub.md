@@ -51,6 +51,17 @@ Shared files the parent must coordinate before editing include
 document/compiler inputs. No standalone Bluetooth popup or duplicate
 subscription should be introduced.
 
+## L47 source implementation handoff
+
+L47 implements the compatible initial-tab wire token and origin actions in its
+assigned files. Parent integration remains required for the visible Bluetooth
+tray entry: the common writer is
+`crates/flamewm-shell/src/projection/panel.rs`, outside L47's authorized paths.
+Exact integration: add a `bluetooth` visibility value to `TrayState`, derive it
+only from `SystemSnapshot.bluetooth.available`, write `tray-bluetooth` visibility
+and button state in `apply_tray_state`, and preserve existing network behavior.
+Unavailable Bluetooth must not receive a synthetic fallback.
+
 ## Route evidence
 
 Loaded skills: `lean-code`, `no-adhoc-scripts`, `flamewm-source-first`,
