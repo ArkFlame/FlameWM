@@ -65,7 +65,7 @@ pub fn is_sorted_by(entries: &[Entry], sort: ColumnSort) -> bool {
 pub(crate) fn column_order(a: &Entry, b: &Entry, sort: ColumnSort) -> std::cmp::Ordering {
     b.directory.cmp(&a.directory).then_with(|| {
         let order = match sort.column {
-            Column::Name => a.cmp_lower_name(b),
+            Column::Name => natural_name_order(&a.name, &b.name),
             Column::Size => a.size.cmp(&b.size),
             Column::Modified => a.modified.cmp(&b.modified),
             // Comparing the label values instead of the formatted labels: "Type" used to format two
@@ -79,6 +79,45 @@ pub(crate) fn column_order(a: &Entry, b: &Entry, sort: ColumnSort) -> std::cmp::
         }
         .then_with(|| a.name.cmp(&b.name))
     })
+}
+
+/// Compare digit runs by numeric value without parsing into a bounded integer.
+pub(crate) fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
+    if !a.is_ascii() || !b.is_ascii() {
+        return a.to_lowercase().cmp(&b.to_lowercase());
+    }
+    let (mut a, mut b) = (a.bytes().peekable(), b.bytes().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut ac = a.clone();
+                let mut bc = b.clone();
+                while ac.peek() == Some(&b'0') { ac.next(); }
+                while bc.peek() == Some(&b'0') { bc.next(); }
+                let alen = ac.clone().take_while(u8::is_ascii_digit).count();
+                let blen = bc.clone().take_while(u8::is_ascii_digit).count();
+                let mut order = alen.cmp(&blen);
+                if order == std::cmp::Ordering::Equal {
+                    for _ in 0..alen {
+                        order = ac.next().cmp(&bc.next());
+                        if order != std::cmp::Ordering::Equal { break; }
+                    }
+                }
+                while a.peek().is_some_and(u8::is_ascii_digit) { a.next(); }
+                while b.peek().is_some_and(u8::is_ascii_digit) { b.next(); }
+                if order != std::cmp::Ordering::Equal { return order; }
+            }
+            (Some(x), Some(y)) => {
+                let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+                a.next();
+                b.next();
+                if order != std::cmp::Ordering::Equal { return order; }
+            }
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
 }
 
 /// Comparable form of the Type label that borrows the extension instead of formatting a String.

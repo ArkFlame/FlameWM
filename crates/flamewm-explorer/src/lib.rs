@@ -97,11 +97,6 @@ impl Entry {
     #[must_use] pub fn new(path: PathBuf, name: String, directory: bool, symlink: bool, size: u64, modified: Option<SystemTime>) -> Self {
         Self { path, name, directory, symlink, size, modified, locked: false, facts_pending: false }
     }
-    /// Case-insensitive name order with `name.to_lowercase()` semantics, without keeping a
-    /// lowercase copy per entry: ASCII names fold bytewise, only the rare non-ASCII pair allocates.
-    #[must_use] pub(crate) fn cmp_lower_name(&self, other: &Self) -> std::cmp::Ordering {
-        lower_cmp(&self.name, &other.name)
-    }
     #[must_use] pub fn size_label(&self) -> String {
         if self.directory { return "—".into(); }
         flamewm_api::format::human_size(self.size)
@@ -124,20 +119,10 @@ pub fn sort_listing(entries: &mut [Entry], sort: SortBy) {
 fn listing_order(a: &Entry, b: &Entry, sort: SortBy) -> std::cmp::Ordering {
     b.directory.cmp(&a.directory).then_with(|| match sort {
         // Allocation-free fold: no per-entry lowercase copy is kept or compared.
-        SortBy::Name => a.cmp_lower_name(b),
+        SortBy::Name => view::natural_name_order(&a.name, &b.name),
         SortBy::Size => a.size.cmp(&b.size),
         SortBy::Modified => b.modified.cmp(&a.modified),
     }).then_with(|| a.name.cmp(&b.name))
-}
-
-/// Orders two names as their `to_lowercase()` forms would. ASCII-only names (the common case, and
-/// every entry of a 100k-row folder) compare folded bytes with no allocation at all.
-fn lower_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        return a.bytes().map(|byte|byte.to_ascii_lowercase())
-            .cmp(b.bytes().map(|byte|byte.to_ascii_lowercase()));
-    }
-    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 /// Rows per worker batch of the metadata fill; each batch is one stat per row.
