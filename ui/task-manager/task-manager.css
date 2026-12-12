@@ -49,7 +49,11 @@ button.head:active { background:var(--pressed-fill); }
 .stat-head { align-items:flex-end; }
 .hairline { width:100%; height:1px; flex-grow:0; background:var(--line); }
 
-.process-list { width:100%; height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; padding:4px 16px 0 16px; }
+.process-list { position:relative; width:100%; height:100%; flex-grow:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; padding:4px 16px 0 16px; }
+/* Track spans the row viewport (top:4px is the list's padding, so it starts at the first row). */
+.scroll-track { position:absolute; top:4px; right:2px; bottom:0; width:8px; border-radius:4px; background:transparent; }
+.scroll-thumb { position:absolute; left:0; top:0; width:8px; min-height:24px; border-radius:4px; background:var(--rim); }
+.scroll-thumb:hover { background:var(--muted); }
 .row { width:100%; height:30px; flex-grow:0; display:flex; flex-direction:row; align-items:center; white-space:nowrap; overflow:hidden; border-radius:4px; }
 .row:hover { background:var(--accent-soft); }
 .cell { height:30px; flex-grow:0; display:flex; flex-direction:row; align-items:center; padding:0 10px; overflow:hidden; white-space:nowrap; font-size:12px; }

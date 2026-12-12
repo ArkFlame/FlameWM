@@ -21,6 +21,8 @@ const CORES: usize = 32;
 const CORES_PER_COLUMN: usize = 8;
 const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
 const ROW_HEIGHT: u32 = 30;
+const SCROLLBAR_WIDTH: f32 = 8.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const LIST_TOP: u32 = 50 + 196 + 46 + 1 + 4;
 const FIXED_HEIGHT: u32 = LIST_TOP + 30;
 const MENU_WIDTH: f32 = 215.0;
@@ -49,6 +51,47 @@ pub(super) fn visible_rows(height: u32) -> usize {
 fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<usize> {
     0..viewport.min(hits.saturating_sub(first)).min(ROWS)
 }
+
+/// Thumb geometry for the bounded process viewport, derived from the same first/visible/total
+/// triple as the row projection.
+#[derive(Clone, Copy)]
+struct ScrollbarGeometry {
+    track: f32,
+    thumb: f32,
+    top: f32,
+}
+
+impl ScrollbarGeometry {
+    fn for_view(first: usize, visible: usize, rows: usize, track: f32) -> Option<Self> {
+        if rows <= visible || visible == 0 || track <= 0.0 {
+            return None;
+        }
+        let thumb = (track * visible as f32 / rows as f32)
+            .max(SCROLLBAR_MIN_THUMB)
+            .min(track);
+        let span = track - thumb;
+        let top = span * first as f32 / (rows - visible) as f32;
+        Some(Self { track, thumb, top })
+    }
+
+    /// Inverse drag mapping: the first row for a pointer at `y` holding `grab` px inside the thumb.
+    fn first_at(self, y: f32, grab: f32, rows: usize, visible: usize) -> usize {
+        let span = self.track - self.thumb;
+        if span <= 0.0 {
+            return 0;
+        }
+        let fraction = ((y - grab) / span).clamp(0.0, 1.0);
+        (fraction * rows.saturating_sub(visible) as f32).round() as usize
+    }
+}
+
+/// Last thumb geometry written to the document; equal geometry repeats no document calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaintedScrollbar {
+    visible: bool,
+    thumb_top: u32,
+    thumb_height: u32,
+}
 pub(super) struct Application {
     snapshot: model::Snapshot,
     histories: Histories,
@@ -74,6 +117,10 @@ pub(super) struct Application {
     search_active: bool,
     query: String,
     first: usize,
+    /// Pointer offset inside the scrollbar thumb while it is dragged; `None` when idle.
+    scroll_drag: Option<f32>,
+    /// Last scrollbar geometry emitted, so an unchanged viewport costs no document calls.
+    scrollbar: Option<PaintedScrollbar>,
     selected: Option<(u32, u64)>,
     /// Hovered process identity, not its slot: a sample re-sort or a scroll moves rows between
     /// slots, and the highlight must stay on the process under the pointer.
@@ -121,6 +168,8 @@ impl Application {
             search_active: false,
             query: String::new(),
             first: 0,
+            scroll_drag: None,
+            scrollbar: None,
             selected: None,
             hovered: None,
             rows: Vec::new(),
@@ -214,6 +263,122 @@ impl Application {
         {
             self.hits.sort_unstable_by(compare);
         }
+    }
+    /// Pixel height of the row viewport: the model track between the first row and the footer.
+    fn list_height(&self) -> f32 {
+        self.window.1 - FIXED_HEIGHT as f32
+    }
+    /// Shared row-window model: the single authority for clamping and ensure-visible.
+    fn list_model(&self) -> flamewm_ui_core::virtual_list::VirtualListModel {
+        flamewm_ui_core::virtual_list::VirtualListModel {
+            row_count: self.hits.len(),
+            row_height: ROW_HEIGHT,
+            viewport_height: self.viewport as u32 * ROW_HEIGHT,
+            scroll_offset: (self.first as u32).saturating_mul(ROW_HEIGHT),
+        }
+    }
+    fn clamp_first(&mut self) {
+        self.first = (self.list_model().clamped_offset() / ROW_HEIGHT) as usize;
+    }
+    fn reveal(&mut self, row: usize) {
+        let model = self.list_model().ensure_row_visible(row);
+        self.first = (model.clamped_offset() / ROW_HEIGHT) as usize;
+    }
+    fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        ScrollbarGeometry::for_view(
+            self.first,
+            self.viewport,
+            self.hits.len(),
+            self.list_height(),
+        )
+    }
+    /// Paints the track/thumb only when its geometry moved; a hidden track also ends a drag.
+    fn paint_scrollbar(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let next = self.scrollbar_geometry().map_or(
+            PaintedScrollbar {
+                visible: false,
+                thumb_top: 0,
+                thumb_height: 0,
+            },
+            |geometry| PaintedScrollbar {
+                visible: true,
+                thumb_top: geometry.top.round() as u32,
+                thumb_height: geometry.thumb.round() as u32,
+            },
+        );
+        if self.scrollbar == Some(next) {
+            return Ok(());
+        }
+        self.scrollbar = Some(next);
+        doc.visible("process-scroll-track", next.visible)?;
+        if !next.visible {
+            self.scroll_drag = None;
+            return Ok(());
+        }
+        doc.size(
+            "process-scroll-thumb",
+            SCROLLBAR_WIDTH,
+            next.thumb_height as f32,
+        )?;
+        // Track-relative: the thumb's containing block is the track, not the window.
+        doc.position("process-scroll-thumb", 0.0, next.thumb_top as f32)
+    }
+    fn drag_scrollbar(
+        &mut self,
+        event: &UiActionEvent,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        self.ensure_hits();
+        match event.phase {
+            UiActionPhase::Press => {
+                self.scroll_drag = self
+                    .scrollbar_geometry()
+                    .map(|geometry| event.y - LIST_TOP as f32 - geometry.top);
+            }
+            UiActionPhase::Motion => {
+                if let (Some(grab), Some(geometry)) = (self.scroll_drag, self.scrollbar_geometry())
+                {
+                    let first = geometry.first_at(
+                        event.y - LIST_TOP as f32,
+                        grab,
+                        self.hits.len(),
+                        self.viewport,
+                    );
+                    self.first = first.min(self.hits.len().saturating_sub(self.viewport));
+                    return self.paint(doc);
+                }
+            }
+            UiActionPhase::Release => self.scroll_drag = None,
+            UiActionPhase::Hover => {}
+        }
+        Ok(())
+    }
+    fn click_scrollbar(
+        &mut self,
+        event: &UiActionEvent,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        // A press captures the track node, so this release is a track click, not a thumb drag.
+        if event.phase != UiActionPhase::Release || event.button != 1 {
+            return Ok(());
+        }
+        self.ensure_hits();
+        let Some(geometry) = self.scrollbar_geometry() else {
+            return Ok(());
+        };
+        let max_first = self.hits.len().saturating_sub(self.viewport);
+        let y = (event.y - LIST_TOP as f32).clamp(0.0, geometry.track);
+        self.first = if y < geometry.top {
+            self.first.saturating_sub(self.viewport)
+        } else if y > geometry.top + geometry.thumb {
+            (self.first + self.viewport).min(max_first)
+        } else {
+            geometry
+                .first_at(y, geometry.thumb / 2.0, self.hits.len(), self.viewport)
+                .min(max_first)
+        };
+        self.context = false;
+        self.paint(doc)
     }
     fn selected_process(&self) -> Option<&model::Process> {
         let (pid, start) = self.selected?;
@@ -453,11 +618,13 @@ impl Application {
         for cells in &mut self.row_text {
             cells.painted = None;
         }
+        // The thumb overrides are re-emitted after a resize or uncover for the same reason.
+        self.scrollbar = None;
     }
     fn paint_table(&mut self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
         self.ensure_hits();
-        let max_first = self.hits.len().saturating_sub(self.viewport);
-        self.first = self.first.min(max_first);
+        self.clamp_first();
+        self.paint_scrollbar(doc)?;
         // One id buffer and one value buffer for the search box and the column headers: a repaint
         // costs no `String` per cell, and `text_ref` skips unchanged text inside the document. Row
         // cells come from the per-slot `RowText` cache and are re-formatted only when they change.
@@ -672,6 +839,7 @@ impl Application {
                 .unwrap_or(0.0);
             if dy != 0.0 && event.y >= LIST_TOP as f32 {
                 self.ensure_hits();
+                self.clamp_first();
                 let max = self.hits.len().saturating_sub(self.viewport);
                 if dy > 0.0 {
                     self.first = (self.first + 3).min(max);
@@ -682,6 +850,12 @@ impl Application {
                 return self.paint(doc);
             }
             return Ok(());
+        }
+        if event.action == "tm.scroll.thumb" {
+            return self.drag_scrollbar(event, doc);
+        }
+        if event.action == "tm.scroll.track" {
+            return self.click_scrollbar(event, doc);
         }
         if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion) {
             let next = event
@@ -846,23 +1020,28 @@ impl Application {
                         "page_up" | "page_down" | "prior" | "next" => self.viewport,
                         _ => 1,
                     };
-                    // With nothing selected every navigation key lands on a row: Down/PageDown
-                    // start at the top instead of skipping it, End at the bottom.
+                    // With no selection, Page/Home/End scroll the viewport itself; Up/Down land
+                    // on the first row. With a selection they move it and keep it visible.
                     let index = match (pos, name.as_str()) {
                         (_, "home") => 0,
                         (_, "end") => len - 1,
                         (Some(pos), "up" | "page_up" | "prior") => pos.saturating_sub(step),
                         (Some(pos), _) => (pos + step).min(len - 1),
+                        (None, "page_up" | "prior") => {
+                            self.first = self.first.saturating_sub(self.viewport);
+                            return self.paint(doc);
+                        }
+                        (None, "page_down" | "next") => {
+                            self.first = self.first.saturating_add(self.viewport);
+                            self.clamp_first();
+                            return self.paint(doc);
+                        }
                         (None, _) => 0,
                     };
                     let proc_index = self.hits[index];
                     let p = &self.snapshot.processes[proc_index];
                     self.selected = Some((p.pid, p.start));
-                    if index < self.first {
-                        self.first = index;
-                    } else if index >= self.first + self.viewport {
-                        self.first = index + 1 - self.viewport;
-                    }
+                    self.reveal(index);
                 }
                 "f7" | "f8" => {
                     if let Some(p) = self.selected_process() {
