@@ -1021,6 +1021,17 @@ pub fn project_bluetooth_row(
     document.text_ref(
         "network-bluetooth-status",
         status.as_deref().unwrap_or_default(),
+    )?;
+    let device = bluetooth.devices.iter().find(|device| device.paired);
+    document.visible(
+        "network-bluetooth-trust",
+        bluetooth.available && bluetooth.powered && device.is_some(),
+    )?;
+    document.text_ref(
+        "network-bluetooth-trust",
+        device.map_or("Trust", |device| {
+            if device.trusted { "Untrust" } else { "Trust" }
+        }),
     )
 }
 
