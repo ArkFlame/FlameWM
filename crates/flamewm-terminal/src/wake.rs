@@ -1,5 +1,5 @@
 //! One UI dispatch: parse the session output queued since the last wake, in arrival order, then commit one frame.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ fn tab_of(event: &SessionEvent) -> Option<u64> {
 pub struct OutputBacklog {
     /// One queue per tab, in first-seen order. A queue is removed as soon as it empties.
     tabs: Vec<(u64, VecDeque<SessionEvent>)>,
+    /// Queue slot for each live tab id; removing a drained queue repairs only the shifted suffix.
+    tab_slots: HashMap<u64, usize>,
     global: VecDeque<SessionEvent>,
     /// Slot of the tab served next.
     next: usize,
@@ -60,9 +62,12 @@ impl OutputBacklog {
                 self.global.push_back(event);
                 continue;
             };
-            match self.tabs.iter_mut().find(|(tab, _)| *tab == id) {
-                Some((_, queue)) => queue.push_back(event),
-                None => self.tabs.push((id, VecDeque::from([event]))),
+            match self.tab_slots.get(&id).copied() {
+                Some(slot) => self.tabs[slot].1.push_back(event),
+                None => {
+                    self.tab_slots.insert(id, self.tabs.len());
+                    self.tabs.push((id, VecDeque::from([event])));
+                }
             }
         }
     }
@@ -82,7 +87,11 @@ impl OutputBacklog {
         let event = self.tabs[slot].1.pop_front()?;
         if self.tabs[slot].1.is_empty() {
             // The next tab has moved into this slot, so the rotation resumes at the same index.
-            self.tabs.remove(slot);
+            let (id, _) = self.tabs.remove(slot);
+            self.tab_slots.remove(&id);
+            for shifted in slot..self.tabs.len() {
+                self.tab_slots.insert(self.tabs[shifted].0, shifted);
+            }
             self.next = slot;
         } else {
             self.next = slot + 1;

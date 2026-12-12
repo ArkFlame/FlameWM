@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L49-audio-revision-wire
 
 ## Ownership
@@ -11,3 +11,18 @@ CORRECTNESS BLOCKER: L36 added `revision` to the audio snapshot (flamewm-api sys
 5, 11 (A01, A03, A04)
 
 ## Evidence
+
+- Route evidence: `flamewm-source-first`, `flamewm-rust-systems`, `flamewm-reference-mining`, `lean-code`, `no-adhoc-scripts`.
+- Required contract/handoff and current audio protocol, helper fixture, API snapshot, and consumer were read. `audio_protocol.rs` was the production encode/decode owner; the helper fixture used the same header format.
+- `.vendor/**` is absent; no vendor precedent used.
+- `audio_protocol.rs` now encodes and decodes revision in the snapshot header; the round-trip fixture gives it a nonzero value. Updated decoder malformed-header fixtures and the helper's source fixture.
+- Remaining shared scope is unchanged: route/profile choices and demand-gated level meters have no complete backend/protocol/UI contract in this ownership slice; see `L36-audio-mixer-r3.hub.md`.
+
+## Status: partial
+
+- `crates/flamewm-integrations-linux/src/audio_protocol.rs` — propagated revision through wire format and round-trip fixture.
+- `crates/flamewm-integrations-linux/src/audio_helper.rs` — updated source fixture to the revision-bearing header.
+- Blocker: routes/profiles and meter demand need the cross-owner backend/UI changes identified in `L36-audio-mixer-r3.hub.md`; no L49 hub file exists, and that handoff already captures the exact shared asks.
+- Next worst source-confirmed problems: implement real endpoint route/profile capability through authoritative backend and helper; then add demand-gated meter lifecycle.
+- Future acceptance observations: round-trip retains a nonzero revision; helper-decoded revisions reach snapshot consumers and invalidate memoized rows on change.
+- Checks: none; source-only handoff prohibited commands and parent owns verification.
