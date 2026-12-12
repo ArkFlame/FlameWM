@@ -26,7 +26,7 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 }
 
 use super::damage_plan::{
-    DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, damage_buffer_from_base,
+    CommandDiff, DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
     planning_base_after_paint, pointer_gesture_ended, region_translucent, stroke_coverage_xor_into,
     tile_damage_enabled, tile_damage_env_override, tile_damage_strips_into,
@@ -338,7 +338,64 @@ impl X11App {
                 self.compositor_backdrop,
                 self.surface_backdrop.is_some() || self.window_backdrop_pixmap.is_some(),
             );
+            let spans = super::scroll::take_paint_spans(&mut self.paint_nodes);
             let previous = self.cached_paint.take();
+            let span_diff = previous.as_ref().and_then(|old| {
+                if !interaction_only
+                    || old.scroll_fingerprint != scroll_fp
+                    || old.spans.is_empty()
+                    || spans.len() != old.spans.len()
+                    || old.spans.iter().zip(&spans).any(|(before, after)| {
+                        before.node != after.node
+                            || before.start != after.start
+                            || before.end != after.end
+                            || before.start > before.end
+                            || after.start > after.end
+                            || before.end as usize > old.commands.len()
+                            || after.end as usize > fresh.len()
+                    })
+                {
+                    return None;
+                }
+                let mut region = None;
+                for (before, after) in old.spans.iter().zip(&spans) {
+                    if before.generation == after.generation && before.generation != u64::MAX {
+                        continue;
+                    }
+                    if before.end - before.start != after.end - after.start {
+                        return None;
+                    }
+                    match super::damage_plan::diff_commands_at(
+                        &old.commands[before.start as usize..before.end as usize],
+                        &fresh[after.start as usize..after.end as usize],
+                        (self.width, self.height),
+                        scale,
+                    ) {
+                        CommandDiff::Identical => {}
+                        CommandDiff::Changed(Some(next)) => {
+                            region = Some(match region {
+                                None => next,
+                                Some(current) => {
+                                    let x = current.x.min(next.x);
+                                    let y = current.y.min(next.y);
+                                    let right = (current.x + current.width as i32)
+                                        .max(next.x + next.width as i32);
+                                    let bottom = (current.y + current.height as i32)
+                                        .max(next.y + next.height as i32);
+                                    PixelRegion {
+                                        x,
+                                        y,
+                                        width: (right - x) as u32,
+                                        height: (bottom - y) as u32,
+                                    }
+                                }
+                            });
+                        }
+                        CommandDiff::Changed(None) => return None,
+                    }
+                }
+                Some(region)
+            });
             // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
             // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
             // pixmap, not its mere presence, forces Full. Removing a backdrop the backbuffer was painted
@@ -375,7 +432,24 @@ impl X11App {
             };
             self.render_counters.note_plan_input(&plan_input);
             let translucent = plan_input.translucent;
-            plan = plan_region_paint(plan_input);
+            plan = if let Some(region) = span_diff {
+                match region {
+                    None => plan_region_paint(plan_input),
+                    Some(region)
+                        if plan_input.viewport_unchanged
+                            && !plan_input.backdrops
+                            && plan_input.surface_backdrop_unchanged
+                            && !plan_input.full_latched
+                            && plan_input.base_valid
+                            && (self.region_paint || interaction_only) =>
+                    {
+                        RedrawPlan::Region(region)
+                    }
+                    _ => plan_region_paint(plan_input),
+                }
+            } else {
+                plan_region_paint(plan_input)
+            };
             if let RedrawPlan::Region(region) = plan {
                 if let Some(old) = previous.as_ref() {
                     // On `None` the fill leaves `strips` empty, as `unwrap_or_default` did.
@@ -422,6 +496,7 @@ impl X11App {
             draw_cost = fresh.len() as u64;
             self.cached_paint = Some(CachedPaint {
                 commands: fresh,
+                spans,
                 revision: document.revision(),
                 interaction: self.interaction,
                 scroll_fingerprint: scroll_fp,

@@ -293,6 +293,7 @@ fn build_clipped(
     interaction: Interaction,
     scratch: &mut PaintScratch,
     mut out: Vec<PaintCommand>,
+    mut spans: Option<&mut Vec<PaintSpan>>,
     mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>),
 ) -> Vec<PaintCommand> {
     let any_clip = clip_chains(document, layout, interaction, scratch);
@@ -319,6 +320,9 @@ fn build_clipped(
         if !any_clip {
             paint_run(layout, order.as_slice(), &mut out);
         } else {
+            if let Some(spans) = spans.as_deref_mut() {
+                spans.clear();
+            }
             let mut start = 0;
             while start < order.len() {
                 let id = ids[order[start] as usize];
@@ -397,6 +401,7 @@ pub(crate) fn build_scrolled_paint(
         interaction,
         &mut PaintScratch::default(),
         Vec::new(),
+        None,
         |layout, nodes, out| {
             layout.z_order.clear();
             layout.z_order.extend_from_slice(nodes);
@@ -411,8 +416,8 @@ pub(crate) fn build_scrolled_paint(
 }
 
 /// Per-node paint memo kept across frames by the window. A node's emitted commands are a
-/// pure function of the inputs captured in `NodeKey` plus the document's colour variables,
-/// so replaying a memoised run yields exactly what a full rebuild would emit.
+/// pure function of the inputs captured in `NodeKey` plus document colour variables. Equal
+/// generations therefore emit identical commands; span boundaries must also match.
 #[derive(Default)]
 pub(crate) struct PaintNodeCache {
     variables: Vec<Color>,
@@ -422,6 +427,7 @@ pub(crate) struct PaintNodeCache {
     /// Command buffer handed back by the caller after the previous frame's list was diffed.
     /// The next build fills it instead of allocating a fresh list on every hover.
     spare: Vec<PaintCommand>,
+    spans: Vec<PaintSpan>,
     /// Document revision of the previous build: while it is unchanged, only was/is hovered,
     /// active or focused nodes can resolve a different style.
     revision: Option<u64>,
@@ -447,7 +453,18 @@ struct NodeEntry {
     key: NodeKey,
     style: Style,
     commands: Vec<PaintCommand>,
+    generation: u64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintSpan {
+    pub(crate) node: u32,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) generation: u64,
+}
+
+pub(crate) type Span = PaintSpan;
 
 /// Every input the emission of one visible node reads: its resolved style, layout box and content
 /// extent, text, node backdrop, and its own scroll state. Hidden nodes (including ancestors) emit
@@ -522,6 +539,7 @@ fn paint_memo(
     let revision_unchanged = cache.revision == Some(document.revision());
     let before = cache.interaction;
     for &index in nodes {
+        let command_start = out.len();
         let style_may_change =
             !revision_unchanged || interaction_touches(index, before, interaction);
         let slot = &mut cache.nodes[index as usize];
@@ -531,6 +549,12 @@ fn paint_memo(
                     || NodeKey::style_matches(document, interaction, index, &entry.style))
         }) {
             out.extend_from_slice(&entry.commands);
+            cache.spans.push(PaintSpan {
+                node: index,
+                start: command_start as u32,
+                end: out.len() as u32,
+                generation: entry.generation,
+            });
             #[cfg(test)]
             {
                 cache.hits += 1;
@@ -551,11 +575,21 @@ fn paint_memo(
                 document.scroll_offset(i)
             });
             out.extend_from_slice(&commands);
+            let generation = slot
+                .as_ref()
+                .map_or(1, |entry| entry.generation.wrapping_add(1));
             *slot = Some(Box::new(NodeEntry {
                 key,
                 style,
                 commands,
+                generation,
             }));
+            cache.spans.push(PaintSpan {
+                node: index,
+                start: command_start as u32,
+                end: out.len() as u32,
+                generation,
+            });
         } else {
             layout.z_order.clear();
             layout.z_order.push(index);
@@ -564,6 +598,14 @@ fn paint_memo(
             });
             out.extend(commands);
             *slot = None;
+            // Unmemoised (image) nodes get the always-diff generation so the span fast path
+            // never skips their commands.
+            cache.spans.push(PaintSpan {
+                node: index,
+                start: command_start as u32,
+                end: out.len() as u32,
+                generation: u64::MAX,
+            });
         }
     }
 }
@@ -576,6 +618,7 @@ pub(crate) fn build_scrolled_paint_cached(
     interaction: Interaction,
     cache: &mut PaintNodeCache,
 ) -> Vec<PaintCommand> {
+    cache.spans.clear();
     let count = document.document.nodes.len();
     if cache.nodes.len() != count || cache.variables != document.variable_values {
         cache.nodes.clear();
@@ -590,10 +633,12 @@ pub(crate) fn build_scrolled_paint_cached(
         interaction,
         &mut scratch,
         spare,
+        Some(&mut cache.spans),
         |layout, nodes, out| {
             paint_memo(document, cache, interaction, layout, nodes, out);
         },
     );
+    // Spans are finalized after clipping so each node owns its complete emitted range.
     for (slot, &shown) in cache.nodes.iter_mut().zip(&scratch.visible) {
         if !shown {
             *slot = None;
@@ -603,6 +648,10 @@ pub(crate) fn build_scrolled_paint_cached(
     cache.revision = Some(document.revision());
     cache.interaction = interaction;
     out
+}
+
+pub(crate) fn take_paint_spans(cache: &mut PaintNodeCache) -> Vec<PaintSpan> {
+    std::mem::take(&mut cache.spans)
 }
 
 #[cfg(test)]
