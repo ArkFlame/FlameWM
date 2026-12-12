@@ -160,11 +160,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.sync_color_picker(document)?;
         self.sync_glass_rows(document)?;
         for (key, id) in [
-            ("surfaceBlurPercent", "surface-blur-value"),
             ("surfaceSaturationPercent", "surface-saturation-value"),
-            ("dock.surfaceBlurPercent", "dock-surface-blur-value"),
             ("dock.surfaceOutlineOpacity", "dock-outline-opacity-value"),
-            ("accentOpacity", "accent-opacity-value"),
         ] {
             if let Ok(value) = self.percent_setting(key) {
                 document.text(id, format!("{value}%"))?;
@@ -974,15 +971,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
         }
         document.text_ref("file-manager-value", &self.file_manager_label)?;
-        if let Some(value) = percent("surfaceOpacity") {
-            document.text("surface-opacity-value", format!("{value}%"))?;
-        }
-        if let Some(value) = percent("dock.surfaceOpacity") {
-            document.text("dock-surface-opacity-value", format!("{value}%"))?;
-        }
-        if let Some(value) = percent("surfaceOutlineOpacity") {
-            document.text("surface-outline-opacity-value", format!("{value}%"))?;
-        }
         if let Some(value) = percent("windowOutlineOpacity") {
             document.text("window-outline-opacity-value", format!("{value}%"))?;
         }

@@ -1177,9 +1177,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let id = format!("nav-{slug}");
                 document.visible(
                     &id,
-                    nav_needle
-                        .as_deref()
-                        .is_none_or(|needle| nav_page_matches_at(row_index, needle)),
+                    nav_needle.as_deref().is_none_or(|needle| {
+                        nav_page_matches_at(row_index, needle) || field_page_matches(slug, needle)
+                    }),
                 )?;
                 if let Some(ink) = ink {
                     if slug == selected && !filtering {

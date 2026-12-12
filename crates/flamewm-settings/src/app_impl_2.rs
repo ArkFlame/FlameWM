@@ -335,13 +335,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
-    /// Applies typed keys to the picker: Escape closes, Enter applies, Backspace
-    /// edits and hex digits append only while the field is focused.
     /// Edits the sidebar search from typed text. Enter opens the first matching page and clears the
     /// filter, so the selection indicator returns; Escape clears the filter and leaves the field.
     pub(crate) fn nav_search_text(&mut self, text: &str) -> Result<(), String> {
         if apply_search_keys(&mut self.nav_query, &mut self.nav_search_focused, text)
-            && let Some(slug) = nav_first_match(&self.nav_query)
+            && let Some(slug) =
+                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query))
         {
             self.nav_query.clear();
             self.execute(parse_action(&format!("settings.page.{slug}"))?)?;
@@ -349,6 +348,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
+    /// Applies typed keys to the picker: Escape closes, Enter applies, Backspace
+    /// edits and hex digits append only while the field is focused.
     pub(crate) fn color_picker_text(&mut self, text: &str) -> Result<(), String> {
         for ch in text.chars() {
             match ch {
@@ -1008,9 +1009,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let id = format!("nav-{slug}");
                 document.visible(
                     &id,
-                    nav_needle
-                        .as_deref()
-                        .is_none_or(|needle| nav_page_matches_at(index, needle)),
+                    nav_needle.as_deref().is_none_or(|needle| {
+                        nav_page_matches_at(index, needle) || field_page_matches(slug, needle)
+                    }),
                 )?;
                 if let Some(ink) = nav_ink {
                     if slug == selected_slug && !filtering {
@@ -1023,7 +1024,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Ok(())
         })?;
         document.visible("nav-selection", !filtering)?;
-        document.visible("nav-empty", !nav_has_matches(&self.nav_query) && filtering)?;
+        document.visible(
+            "nav-empty",
+            !nav_has_matches(&self.nav_query) && !field_has_matches(&self.nav_query) && filtering,
+        )?;
         let search_text = match (self.nav_search_focused, self.nav_query.is_empty()) {
             (false, true) => "Search".to_owned(),
             (true, _) => format!("{}|", self.nav_query),

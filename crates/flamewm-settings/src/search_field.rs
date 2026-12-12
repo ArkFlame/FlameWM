@@ -1,5 +1,313 @@
 //! Typed-key editing shared by the single-line search fields: the sidebar search and the font picker filter.
 
+/// Field-level search index: the sidebar page slug (from `nav::NAV_PAGES`) and the lowercased
+/// labels and keywords of the controls that page actually shows. The page list only matches page
+/// titles, so this lets a query like "dock opacity" or "night shift" find the page that owns the
+/// control. Every word of the query must appear on the page, so terms do not need whole phrases.
+const FIELD_SEARCH: [(&str, &[&str]); 19] = [
+    (
+        "theme",
+        &[
+            "accent color",
+            "application appearance",
+            "file manager",
+            "icon theme",
+            "custom cursor",
+            "cursor theme",
+            "cursor size",
+            "pointer speed",
+            "pointer acceleration",
+            "keyboard layout",
+            "install theme",
+        ],
+    ),
+    (
+        "start-menu",
+        &[
+            "start icon",
+            "all programs button",
+            "open in all programs",
+            "search box",
+            "launcher",
+        ],
+    ),
+    (
+        "surfaces",
+        &[
+            "custom surface",
+            "surface opacity",
+            "surface blur",
+            "surface saturation",
+            "outlines",
+            "surface outline",
+            "outline opacity",
+            "outline thickness",
+            "custom window outline",
+            "window outline opacity",
+            "liquid glass",
+            "glass opacity",
+            "glass blur",
+            "glass preset",
+            "reduce transparency",
+            "reset glass",
+            "taskbar material",
+            "taskbar opacity",
+            "taskbar tint",
+            "accent opacity",
+            "corner radius",
+            "surface padding",
+            "widget opacity",
+            "window decoration",
+            "titlebar button style",
+            "render backend",
+        ],
+    ),
+    (
+        "animations",
+        &[
+            "animation speed",
+            "start menu style",
+            "start menu animation",
+            "window open style",
+            "window open animation",
+            "window close style",
+            "minimize style",
+            "minimize animation",
+            "maximize style",
+            "maximize animation",
+        ],
+    ),
+    (
+        "lock-screen",
+        &[
+            "lock background color",
+            "background image",
+            "background blur",
+            "background darkening",
+            "dim",
+            "clock format",
+            "show date",
+            "show username",
+            "avatar",
+            "idle timeout",
+        ],
+    ),
+    (
+        "screensaver",
+        &[
+            "screensaver mode",
+            "start after lock",
+            "turn displays off",
+            "ribbon count",
+            "ribbon width",
+        ],
+    ),
+    (
+        "desktop",
+        &[
+            "wallpaper",
+            "wallpaper fit",
+            "share wallpaper",
+            "sticky notes",
+            "organize downloads",
+            "desktop entry size",
+            "focus follows mouse",
+            "titlebars",
+            "show content while dragging",
+            "window margin",
+            "snap preview",
+            "selection rectangle opacity",
+            "selection opacity",
+            "snap opacity",
+            "window layout preview opacity",
+        ],
+    ),
+    (
+        "taskbar",
+        &[
+            "custom panel",
+            "taskbar edge",
+            "taskbar size",
+            "taskbar layout",
+            "separate taskbar",
+            "show taskbar",
+            "taskbar surface",
+            "gradient edge",
+            "custom items",
+            "show weather",
+            "show volume",
+            "show wifi",
+            "show battery",
+            "show date and time",
+            "show seconds",
+            "start opens in all programs",
+            "show desktop button",
+            "workspaces",
+            "workspace switch popup",
+            "clock format",
+            "time zone",
+            "enable weather",
+            "tint weather icon",
+            "detect my location",
+            "units",
+            "location",
+            "floating margin",
+            "floating corner radius",
+            "taskbar activities",
+        ],
+    ),
+    (
+        "dock",
+        &[
+            "show dock",
+            "dock position",
+            "corner style",
+            "icon size",
+            "automatically hide",
+            "reserve space",
+            "hide only when covered",
+            "show running apps",
+            "trash",
+            "hover magnify",
+            "launch bounce",
+            "pinned apps",
+            "custom surface",
+            "surface colour",
+            "surface opacity",
+            "dock blur",
+            "dock outline colour",
+            "dock outline opacity",
+            "dock outline thickness",
+        ],
+    ),
+    (
+        "displays",
+        &[
+            "night light schedule",
+            "fullscreen scaling",
+            "display position",
+            "primary display",
+            "rotation",
+            "resolution",
+            "display mode",
+            "scale",
+            "night shift",
+            "colour temperature",
+            "schedule",
+            "starts at",
+            "ends at",
+        ],
+    ),
+    (
+        "fonts",
+        &[
+            "custom typography",
+            "font family",
+            "installed fonts",
+            "global bold text",
+            "text shadow",
+            "size offset",
+            "font size",
+        ],
+    ),
+    (
+        "accessibility",
+        &[
+            "high contrast",
+            "text scale",
+            "reduced motion",
+            "sticky keys",
+            "slow keys",
+            "shake to locate",
+        ],
+    ),
+    ("hotkeys", &["shortcut", "binding", "keyboard"]),
+    ("startup", &["autostart", "startup applications", "session"]),
+    (
+        "defaults",
+        &[
+            "browser",
+            "mail",
+            "terminal",
+            "image viewer",
+            "video",
+            "audio",
+            "text editor",
+            "default applications",
+        ],
+    ),
+    (
+        "assistant",
+        &[
+            "enable ark ai",
+            "show ark ai in taskbar",
+            "speech to text",
+            "text to speech",
+            "api key",
+            "open ark ai",
+        ],
+    ),
+    (
+        "usage",
+        &[
+            "chatgpt",
+            "codex usage",
+            "claude usage",
+            "opencode go usage",
+            "command code usage",
+            "opendesign usage",
+            "usage refresh",
+        ],
+    ),
+    (
+        "performance",
+        &[
+            "adaptive priority",
+            "profile",
+            "hard cpu quota",
+            "fullscreen boost",
+            "excluded applications",
+            "game mode",
+        ],
+    ),
+    ("about", &["version", "system info"]),
+];
+
+fn field_terms(slug: &str) -> Option<&'static [&'static str]> {
+    FIELD_SEARCH
+        .iter()
+        .find(|(page, _)| *page == slug)
+        .map(|(_, terms)| *terms)
+}
+
+/// True when every word of an already lowercased `needle` appears in a control label or keyword
+/// on `slug`. An empty needle never matches here; the page list handles the idle query.
+pub(crate) fn field_page_matches(slug: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && field_terms(slug).is_some_and(|terms| {
+            needle
+                .split_whitespace()
+                .all(|word| terms.iter().any(|term| term.contains(word)))
+        })
+}
+
+/// True when any page has a control matching `query`, folded once for the whole check.
+pub(crate) fn field_has_matches(query: &str) -> bool {
+    let needle = query.to_ascii_lowercase();
+    FIELD_SEARCH
+        .iter()
+        .any(|(slug, _)| field_page_matches(slug, &needle))
+}
+
+/// Slug of the first page, in index order, with a control matching `query`.
+pub(crate) fn field_first_match(query: &str) -> Option<&'static str> {
+    let needle = query.to_ascii_lowercase();
+    FIELD_SEARCH
+        .iter()
+        .find(|(slug, _)| field_page_matches(slug, &needle))
+        .map(|(slug, _)| *slug)
+}
+
 /// Applies typed text to a search query. Printable characters append, backspace deletes, Escape clears the
 /// query and leaves the field, and Enter leaves the field with the query kept. Returns true when Enter was typed,
 /// so the caller can act on the query; the rest of this text is then not applied.

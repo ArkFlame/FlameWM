@@ -4,7 +4,7 @@ use flamewm_settings_core::{DISPLAY_SCALE_MIN, DISPLAY_SCALE_STEP};
 
 pub(crate) const ANIMATION_SPEED_SLIDER: &str = "slider.animation-speed";
 
-/// One glass slider: its drag action, the integer-valued percent or px key it writes, its
+/// One range slider: its drag action, the integer-valued percent or px key it writes, its
 /// inclusive range, and the HTML slug of its value text, fill and thumb nodes.
 pub(crate) struct GlassSlider {
     pub(crate) action: &'static str,
@@ -14,7 +14,7 @@ pub(crate) struct GlassSlider {
     pub(crate) slug: &'static str,
 }
 
-pub(crate) static GLASS_SLIDERS: [GlassSlider; 3] = [
+pub(crate) static GLASS_SLIDERS: [GlassSlider; 10] = [
     GlassSlider {
         action: "slider.glass-opacity",
         key: "glassOpacityPercent",
@@ -35,6 +35,55 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 3] = [
         minimum: 0,
         maximum: 75,
         slug: "taskbar-opacity",
+    },
+    GlassSlider {
+        action: "slider.surface-opacity",
+        key: "surfaceOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "surface-opacity",
+    },
+    GlassSlider {
+        action: "slider.surface-outline-opacity",
+        key: "surfaceOutlineOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "surface-outline-opacity",
+    },
+    GlassSlider {
+        action: "slider.surface-blur",
+        key: "surfaceBlurPercent",
+        minimum: 0,
+        maximum: 100,
+        slug: "surface-blur",
+    },
+    GlassSlider {
+        action: "slider.dock-surface-opacity",
+        key: "dock.surfaceOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "dock-surface-opacity",
+    },
+    GlassSlider {
+        action: "slider.dock-surface-blur",
+        key: "dock.surfaceBlurPercent",
+        minimum: 0,
+        maximum: 100,
+        slug: "dock-surface-blur",
+    },
+    GlassSlider {
+        action: "slider.accent-opacity",
+        key: "accentOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "accent-opacity",
+    },
+    GlassSlider {
+        action: "slider.blue-light",
+        key: "blueLightFilter",
+        minimum: 0,
+        maximum: 100,
+        slug: "blue-light",
     },
 ];
 
