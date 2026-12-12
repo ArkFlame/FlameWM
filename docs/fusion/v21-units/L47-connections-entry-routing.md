@@ -11,3 +11,20 @@ APPLY the request in L12-network-bt-tray-entry.hub.md and L23-connections-popup-
 4, 11 (U05)
 
 ## Evidence
+
+- Loaded routes: `flamewm-source-first`, `flamewm-rust-systems`,
+  `flamewm-reference-mining`, `lean-code`, `no-adhoc-scripts`; read workspace
+  governance, V21 handoff sections 3–12, architecture, and both shared hub specs.
+- `.vendor/**`: no local reference checkout; no revision/license evidence
+  available. No external reference fetched.
+- The protocol/surface/routing change is partial and has not been source-reviewed.
+- Blocker: explicit tab encoding and host retention are incomplete; tray status,
+  dismissal, tab UI/keyboard/content region, and scan->land cycles are not done.
+- Next-worst: complete compatibility-preserving protocol frame parsing and tab
+  host behavior, then wire both panel variants and authoritative Bluetooth
+  availability projection before UI keyboard/content work.
+- Future acceptance: legacy OPEN decodes as Wi-Fi, explicit origins override,
+  generic open retains tab, both entry points share the Network popup lease and
+  network dismissal latch, unknown/unavailable Bluetooth remains hidden; verify
+  arrow switching and stable content geometry in the authorized verification
+  phase.
