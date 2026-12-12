@@ -85,3 +85,8 @@
 ## Slice 17 (UNBUILT after edit)
 - Sweep restores CPU quota leases (Op::RestoreQuota under RestoreGate, works with quotas off); Abandoned quota phase avoids stray ReleaseAck.
 - Residuals: unknown record kind aborts whole sweep (fail closed, not per-record); restore not CAS; Abandoned clear needs QuotaGate (stuck while quotas disabled); systemd 242 threshold still unverified (.vendor/systemd man lacks version; NEWS only dates CPUQuotaPeriodSec).
+
+## Slice 18 (UNBUILT after edit)
+- Restore-only sweep when disabled (restore_stale, sweep_clean shared); quota restore through RestoreGate; ClearQuota removed.
+- Static architecture-guard prediction: no failures, no new exceptions (python guard NOT executed). Push blocked on running that guard (python3 rule) — user decision.
+- Residual: Journal::open creates private dirs even when disabled on fresh install; exclusions read once at startup; systemd >= 242 threshold unverified; nothing compiled since 5d51c5f45.

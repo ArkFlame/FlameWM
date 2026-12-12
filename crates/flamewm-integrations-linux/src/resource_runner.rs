@@ -28,7 +28,7 @@ use flamewm_api::resource_status::{
     Availability, CapabilitiesSummary, ResourceStatus, RestoreHealth, StatusSlot,
 };
 use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
-use flamewm_platform::resource_journal::Journal;
+use flamewm_platform::resource_journal::{Journal, SessionMarker};
 use flamewm_platform::resource_lease::{AppliedLease, Property, Value, encode_lease};
 
 use crate::process_identity::is_app_scope;
@@ -38,7 +38,7 @@ use crate::resource_backend::{
 };
 use crate::resource_capabilities;
 use crate::resource_facts::{LinuxFactSource, TrackedUnit, isolated_member, read_usage};
-use crate::resource_supervisor::{Authority, Refusal, Refused, supervise};
+use crate::resource_supervisor::{Authority, Refusal, Refused, restore_stale, supervise};
 use crate::resource_sweep_io::{SystemdSweepIo, current_boot_id};
 use crate::resource_systemd_backend::SystemdResourceBackend;
 
@@ -108,7 +108,8 @@ impl Drop for RunnerHandle {
 }
 
 /// Starts the runner thread. Supervision and backend setup run on that thread, so the caller
-/// never blocks on the bus or the journal. Disabled prefs keep the runner inert.
+/// never blocks on the bus or the journal. Disabled prefs keep the runner inert, after a restore-only
+/// sweep of any leases an earlier enabled session journaled.
 ///
 /// # Errors
 ///
@@ -146,6 +147,7 @@ pub fn spawn(
                 journal: supervision.journal,
                 boot_id,
                 _refused: supervision.refused,
+                _session: supervision.session,
                 started: origin,
                 coordinator: None,
                 stamp: None,
@@ -184,24 +186,62 @@ struct Supervision {
     journal: Option<Journal>,
     /// Kept alive until the runner stops, so a session marker keeps guarding this session.
     refused: Option<Refused>,
+    /// Liveness mark of a restore-only disabled session; `None` when nothing was journaled.
+    session: Option<SessionMarker>,
+}
+
+impl Supervision {
+    /// No authority, no journal and no session: every runner operation stays closed.
+    fn inert(refused: Option<Refused>) -> Self {
+        Self {
+            backend: Box::new(NoopResourceBackend::default()),
+            authority: None,
+            journal: None,
+            refused,
+            session: None,
+        }
+    }
 }
 
 /// Runs supervision on the runner thread. A refusal leaves the runner degraded and read-only.
 fn supervise_runner(prefs: Prefs, origin: Instant) -> Supervision {
     if !prefs.enabled {
-        return Supervision {
-            backend: Box::new(NoopResourceBackend::default()),
-            authority: None,
-            journal: None,
-            refused: None,
+        return match restore_disabled(origin) {
+            Ok(session) => Supervision {
+                session,
+                ..Supervision::inert(None)
+            },
+            Err(refused) => Supervision::inert(Some(refused)),
         };
     }
-    try_supervise(prefs, origin).unwrap_or_else(|refused| Supervision {
-        backend: Box::new(NoopResourceBackend::default()),
-        authority: None,
-        journal: None,
-        refused: Some(refused),
-    })
+    try_supervise(prefs, origin).unwrap_or_else(|refused| Supervision::inert(Some(refused)))
+}
+
+/// Reverts leases journaled by an earlier enabled session while resource control is off.
+///
+/// Without journaled records this opens the private journal directory and returns, with no bus
+/// connection and no capability probe. With records it connects one systemd backend for the
+/// restore-only sweep and mints no mutation authority.
+fn restore_disabled(origin: Instant) -> Result<Option<SessionMarker>, Refused> {
+    let dirs = XdgDirs::from_env();
+    let runtime = dirs.runtime_dir().ok_or(Refusal::Io)?;
+    let journal = Journal::open(runtime).map_err(|_| Refusal::Io)?;
+    // An unreadable journal may hold leases, so only a readable empty one skips the sweep.
+    if journal
+        .read()
+        .is_ok_and(|snapshot| snapshot.records.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut sweep_backend =
+        SystemdResourceBackend::connect().map_err(|_| Refusal::ManagerCapability)?;
+    let capabilities = resource_capabilities::probe();
+    restore_stale(
+        &journal,
+        &capabilities,
+        |gate| SystemdSweepIo::new(&mut sweep_backend, gate, &journal),
+        origin,
+    )
 }
 
 /// Connects the systemd backends and mints authority. Setup failures are refusals as well.
@@ -229,13 +269,9 @@ fn try_supervise(prefs: Prefs, origin: Instant) -> Result<Supervision, Refused> 
             authority: Some(authority),
             journal: Some(journal),
             refused: None,
+            session: None,
         },
-        Err(refused) => Supervision {
-            backend: Box::new(NoopResourceBackend::default()),
-            authority: None,
-            journal: None,
-            refused: Some(refused),
-        },
+        Err(refused) => Supervision::inert(Some(refused)),
     })
 }
 
@@ -331,6 +367,8 @@ struct Runner {
     boot_id: String,
     /// Liveness guard for a refused session; never read, only held.
     _refused: Option<Refused>,
+    /// Liveness mark kept by a restore-only disabled session; never read, only held.
+    _session: Option<SessionMarker>,
     started: Instant,
     coordinator: Option<Coordinator>,
     stamp: Option<Stamp>,

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::resource_policy::UnitId;
 use flamewm_api::resource_worker::Prefs;
-use flamewm_platform::resource_journal::{Journal, SessionMarker};
+use flamewm_platform::resource_journal::{Journal, LockGuard, SessionMarker};
 use flamewm_platform::resource_lease::RestoreStep;
 use flamewm_platform::resource_recovery::{Observation, SweepIo, SweepReport, run_sweep};
 use rustix::fs::{Mode, OFlags};
@@ -199,28 +199,7 @@ pub fn supervise<I: SweepIo>(
     let token = session_token(&boot_id, session, uid);
 
     let mut io = sweep_io(RestoreGate::open(RestoreProof { _seal: Seal }));
-    let mut audited = Audited {
-        inner: &mut io,
-        boot_id,
-        boot_mismatch: false,
-        ambiguous: 0,
-    };
-    let report = run_sweep(&guard, &mut audited, elapsed_ms(origin), token);
-    // Taken after the sweep: held earlier, this session's own marker would make its leftover
-    // leases look live and block their recovery. Held under the journal lock, so no other sweep
-    // can probe the marker in between. From here on every refusal returns the marker.
-    let session = journal.hold_session(token).map_err(|_| Refusal::Io)?;
-    if let Err(reason) = sweep_verdict(&report, audited.ambiguous, audited.boot_mismatch) {
-        return Err(Refused::holding(reason, session));
-    }
-    // Checked independently of the report: any record, from this session or another, blocks.
-    let after = match guard.read() {
-        Ok(after) => after,
-        Err(_) => return Err(Refused::holding(Refusal::Io, session)),
-    };
-    if !after.records.is_empty() {
-        return Err(Refused::holding(Refusal::Leftovers, session));
-    }
+    let session = sweep_clean(journal, &guard, &mut io, boot_id, token, origin)?;
 
     let gate = MutationGate::open(RecoveryProof { _seal: Seal });
     let restore = RestoreGate::open(RestoreProof { _seal: Seal });
@@ -239,6 +218,75 @@ pub fn supervise<I: SweepIo>(
         session_token: token,
         _session: session,
     })
+}
+
+/// Restore-only supervision for a disabled profile. It reverts leases journaled by an earlier
+/// enabled session and mints no mutation, quota or recovery authority, so it never boosts.
+///
+/// Returns `Ok(None)` without any further checks when the journal holds no records. Otherwise the
+/// journal lock, the boot identity and the manager presence are required, the sweep runs through
+/// `sweep_io` with the restore-only gate, and the session marker is returned to keep this session
+/// guarded for the caller's lifetime.
+///
+/// # Errors
+/// Returns the first condition that is not positively verified, as [`supervise`] does.
+pub fn restore_stale<I: SweepIo>(
+    journal: &Journal,
+    capabilities: &Capabilities,
+    sweep_io: impl FnOnce(RestoreGate) -> I,
+    origin: Instant,
+) -> Result<Option<SessionMarker>, Refused> {
+    let uid = rustix::process::getuid().as_raw();
+    let pid = i32::try_from(std::process::id()).map_err(|_| Refusal::SessionIdentity)?;
+    let guard = journal.try_lock().map_err(|_| Refusal::JournalLocked)?;
+    let pending = guard.read().map_err(|_| Refusal::Io)?;
+    if pending.records.is_empty() {
+        return Ok(None);
+    }
+    let boot_id = read_boot_id(uid)?;
+    if capabilities.manager.is_err() {
+        return Err(Refusal::ManagerCapability.into());
+    }
+    let session = authenticate_session(uid, pid)?;
+    let token = session_token(&boot_id, session, uid);
+
+    let mut io = sweep_io(RestoreGate::open(RestoreProof { _seal: Seal }));
+    sweep_clean(journal, &guard, &mut io, boot_id, token, origin).map(Some)
+}
+
+/// Runs the audited sweep under the journal lock. Returns the session marker only when the sweep
+/// failed nowhere, observed nothing ambiguous, saw no boot change and left no record behind.
+fn sweep_clean<I: SweepIo>(
+    journal: &Journal,
+    guard: &LockGuard<'_>,
+    io: &mut I,
+    boot_id: String,
+    token: u64,
+    origin: Instant,
+) -> Result<SessionMarker, Refused> {
+    let mut audited = Audited {
+        inner: io,
+        boot_id,
+        boot_mismatch: false,
+        ambiguous: 0,
+    };
+    let report = run_sweep(guard, &mut audited, elapsed_ms(origin), token);
+    // Taken after the sweep: held earlier, this session's own marker would make its leftover
+    // leases look live and block their recovery. Held under the journal lock, so no other sweep
+    // can probe the marker in between. From here on every refusal returns the marker.
+    let session = journal.hold_session(token).map_err(|_| Refusal::Io)?;
+    if let Err(reason) = sweep_verdict(&report, audited.ambiguous, audited.boot_mismatch) {
+        return Err(Refused::holding(reason, session));
+    }
+    // Checked independently of the report: any record, from this session or another, blocks.
+    let after = match guard.read() {
+        Ok(after) => after,
+        Err(_) => return Err(Refused::holding(Refusal::Io, session)),
+    };
+    if !after.records.is_empty() {
+        return Err(Refused::holding(Refusal::Leftovers, session));
+    }
+    Ok(session)
 }
 
 /// Accepts a sweep only when it failed nowhere, observed nothing ambiguous and saw no boot change.
