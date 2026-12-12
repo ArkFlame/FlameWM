@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L167-appearance-quota-default
 
 ## Ownership
@@ -15,8 +15,51 @@ V20 carry: verify resource quotas default OFF at every enable site; cite file:li
 - `crates/flamewm-integrations-linux/src/resource_runner.rs:619` forwards the preference; `resource_supervisor.rs:207-212` creates quota authority only when opted in and capable; `resource_backend.rs:125-126` requires the opt-in boolean to open `QuotaGate`.
 - No default-on quota path found in the inspected source; no code change indicated. This is static source evidence, not runtime validation.
 
-## Status
+## Status (superseded by the V21 rerun below)
 
 UNVERIFIED — owned review complete; no implementation change. No code compiled or tested, as required by the source-only constraint. Future acceptance: explicitly enabled preference may open quota authority only when capability checks pass; absent/false preference must never create it. Verify only in a later authorized phase.
 
 ## Evidence
+
+- No `.vendor` reference was needed: the quota chain is FlameWM-owned, and the V20 design
+  (`docs/fusion/V20-design-sampler.md:152-164`) fixes the per-unit quota at the 0.10-core floor over a
+  100,000 us period, which matches `crates/flamewm-api/src/resource_sampler.rs:622-628`.
+
+## Status (V21 rerun)
+
+Landed (source-only).
+
+Files changed:
+- `crates/flamewm-integrations-linux/src/resource_facts.rs:208`: `cpu_count` computes each cpuset
+  span with `checked_sub`/`checked_add`, so a malformed range such as `0-4294967295` fails closed
+  (`None`) instead of panicking on u32 overflow in debug builds or wrapping in release.
+- `crates/flamewm-integrations-linux/src/resource_runner.rs:462-466,1285-1303`: `release_quotas`
+  moves every requested/applied quota lease to releasing when the coordinator is replaced by a new
+  session, as shutdown already did, so an applied cap cannot outlive the sampler that admitted it;
+  `settle_restores` now reuses the same helper.
+
+Quota default verification (unchanged, every enable site off by default):
+- `crates/flamewm-platform/src/settings/product.rs:370` initializes `hard_quota_opt_in: false`;
+  `crates/flamewm-platform/src/settings/types.rs:81` derives `quota_opt_in` only from an opted-in
+  percent; `crates/flamewm-platform/src/settings/stable.rs:174` maps `gameModeQuotasEnabled`.
+- `crates/flamewm-api/src/resource_worker.rs:111` intersects the snapshot with the preference;
+  `crates/flamewm-integrations-linux/src/resource_runner.rs:619-620` intersects with the
+  supervisor's quota gate; `crates/flamewm-integrations-linux/src/resource_supervisor.rs:207-213`
+  mints that gate only on opt-in and capability; `crates/flamewm-integrations-linux/src/resource_backend.rs:125-129`
+  refuses to open it without opt-in.
+
+Blockers: none.
+
+Next worst problems found:
+- `backgroundQuotaPercent` is persisted and bounded
+  (`crates/flamewm-platform/src/settings/stable.rs:181`, `crates/flamewm-platform/src/settings/slots.rs:25`)
+  but is dropped at `runner_prefs` (`types.rs:81` carries only a boolean), and the applied cap is the
+  fixed 0.10-core V20 floor (`crates/flamewm-api/src/resource_sampler.rs:622-628`). No UI exposes it
+  and the V20 design fixes the floor, so wiring it needs a design decision, not a blind patch.
+- `QuotaGate::is_enabled` (`crates/flamewm-integrations-linux/src/resource_backend.rs:133`) can
+  never be false: `open` only returns `Some` when opted in. The field is redundant, not unsafe.
+
+Future acceptance observations (not tests): with quotas enabled, a session replacement must clear
+every cap through the restore-only gate; a malformed `cpuset.cpus.effective` must leave capacity
+unknown rather than panic. Nothing was compiled or tested in this source-only phase.
+
