@@ -1,3 +1,5 @@
+use super::sampling::CustomNeeds;
+#[cfg(test)]
 use super::sampling::custom_needs;
 use super::*;
 
@@ -113,10 +115,10 @@ pub(super) fn widget_placeholders(state: &DesktopState, time: WallTime) -> Place
 
 /// True for widget kinds whose drawn output reads the wall clock. A custom card reads it only
 /// when its template names a clock placeholder (`%time%`, `%date%`, `%weekday%`).
-fn uses_wall_time(widget: &Widget) -> bool {
+fn uses_wall_time(widget: &Widget, needs: CustomNeeds) -> bool {
     match widget.kind {
         WidgetKind::Clock | WidgetKind::Calendar => true,
-        WidgetKind::Custom => custom_needs(&widget.template).clock,
+        WidgetKind::Custom => needs.clock,
         _ => false,
     }
 }
@@ -142,9 +144,15 @@ pub(crate) fn sync_widgets(
     if state.widgets.obscured {
         return Ok(());
     }
+    state.widgets.refresh_custom_needs();
     // Wall time only reaches the document through time-showing widgets; without one, a
     // second-by-second clock must not force a sync and the local time need not be read at all.
-    let needs_time = state.widgets.store.widgets().iter().any(uses_wall_time);
+    let needs_time = state
+        .widgets
+        .store
+        .widgets()
+        .iter()
+        .any(|widget| uses_wall_time(widget, state.widgets.custom_needs_for(widget.id)));
     let time = if needs_time {
         local_wall_time()
     } else {
@@ -199,7 +207,7 @@ pub(crate) fn sync_widgets(
                 )?;
             }
             let (widgets, mut caches) = split_cards(state);
-            for slot in sample_slots(widgets) {
+            for slot in sample_slots_with_needs(widgets, caches.custom_needs) {
                 let id = widget_id(slot);
                 let widget = &widgets[slot];
                 let editing = editing_text(caches.editing, widget);
@@ -309,6 +317,7 @@ struct CardCaches<'a> {
     graphs: &'a mut [Option<GraphKey>; MAX_WIDGETS],
     faces: &'a mut [Option<FaceKey>; MAX_WIDGETS],
     analog_labels: &'a mut [Option<AnalogLabelKey>; MAX_WIDGETS],
+    custom_needs: &'a [CustomNeedsEntry],
 }
 
 /// Splits `state` into the read-only widget list and the card caches. The borrows are of
@@ -326,6 +335,7 @@ fn split_cards(state: &mut DesktopState) -> (&[Widget], CardCaches<'_>) {
         graphs,
         faces,
         analog_labels,
+        custom_needs,
         ..
     } = widgets;
     (
@@ -339,6 +349,7 @@ fn split_cards(state: &mut DesktopState) -> (&[Widget], CardCaches<'_>) {
             graphs,
             faces,
             analog_labels,
+            custom_needs,
         },
     )
 }
@@ -501,7 +512,12 @@ fn sync_wall_time_slots(
         let Some(widget) = widgets.get(slot) else {
             continue;
         };
-        if !uses_wall_time(widget) {
+        let needs = caches
+            .custom_needs
+            .iter()
+            .find(|entry| entry.widget == widget.id)
+            .map_or_else(CustomNeeds::default, |entry| entry.needs);
+        if !uses_wall_time(widget, needs) {
             continue;
         }
         if widget.kind == WidgetKind::Calendar
@@ -587,14 +603,14 @@ fn sync_key_inputs_match_except_samples(
 
 /// True when the card's drawn content reads a live sample: gauges, histories, network and
 /// custom templates naming `%cpu%`, `%memory%`/`%ram%` or `%uptime%`.
-fn reads_samples(widget: &Widget) -> bool {
+fn reads_samples_with_needs(widget: &Widget, needs: CustomNeeds) -> bool {
     match widget.kind {
         WidgetKind::Cpu
         | WidgetKind::Memory
         | WidgetKind::Ring
         | WidgetKind::History
         | WidgetKind::Network => true,
-        WidgetKind::Custom => custom_needs(&widget.template).any_sample(),
+        WidgetKind::Custom => needs.any_sample(),
         _ => false,
     }
 }
@@ -603,6 +619,30 @@ fn reads_samples(widget: &Widget) -> bool {
 /// Proof obligation (unbuilt, no pure test yet): the samples-only path redraws exactly these
 /// slots, so every card that `sync_card_content` derives from `Samples` must satisfy
 /// `reads_samples`. Adding a sample-reading kind or placeholder requires updating `reads_samples`.
+fn sample_slots_with_needs(
+    widgets: &[Widget],
+    needs: &[CustomNeedsEntry],
+) -> impl Iterator<Item = usize> + '_ {
+    widgets
+        .iter()
+        .take(MAX_WIDGETS)
+        .enumerate()
+        .filter(|(_, widget)| {
+            let requirements = needs
+                .iter()
+                .find(|entry| entry.widget == widget.id)
+                .map_or_else(CustomNeeds::default, |entry| entry.needs);
+            reads_samples_with_needs(widget, requirements)
+        })
+        .map(|(slot, _)| slot)
+}
+
+#[cfg(test)]
+fn reads_samples(widget: &Widget) -> bool {
+    reads_samples_with_needs(widget, custom_needs(&widget.template))
+}
+
+#[cfg(test)]
 fn sample_slots(widgets: &[Widget]) -> impl Iterator<Item = usize> + '_ {
     widgets
         .iter()

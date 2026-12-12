@@ -18,6 +18,7 @@ impl WidgetState {
             sample_due: None,
             uptime_due: None,
             sync_key: None,
+            custom_needs: Vec::new(),
             obscured: false,
             covered: false,
             game_mode: false,
@@ -42,6 +43,7 @@ impl WidgetState {
     }
 
     pub(super) fn arm(&mut self, now: Instant) {
+        self.refresh_custom_needs();
         if self.obscured {
             self.due = None;
             self.sample_due = None;
@@ -64,7 +66,7 @@ impl WidgetState {
                 // placeholder renders at minute (or coarser) resolution, so it needs the minute
                 // tick, never the 1 Hz one. A date-only template changes just at local midnight.
                 WidgetKind::Custom => {
-                    let needs = custom_needs(&widget.template);
+                    let needs = self.custom_needs_for(widget.id);
                     sampling |= needs.cpu || needs.memory;
                     uptime |= needs.uptime;
                     minute |= needs.minute;
@@ -141,13 +143,14 @@ impl WidgetState {
         if self.obscured {
             return;
         }
+        self.refresh_custom_needs();
         // One pass decides every metric: four separate scans walked the same widget list and
         // re-matched the same kinds for each flag.
         let (mut cpu, mut memory, mut network, mut uptime) = (false, false, false, false);
         for widget in self.store.widgets() {
             match widget.kind {
                 WidgetKind::Custom => {
-                    let needs = custom_needs(&widget.template);
+                    let needs = self.custom_needs_for(widget.id);
                     cpu |= needs.cpu;
                     memory |= needs.memory;
                     uptime |= needs.uptime;
@@ -171,6 +174,45 @@ impl WidgetState {
     /// output, so a sync records and compares one integer.
     pub(super) fn sample_key(&self) -> SampleKey {
         SampleKey(self.samples.generation)
+    }
+
+    /// Parse only new or changed templates and discard entries for removed widgets.
+    pub(super) fn refresh_custom_needs(&mut self) {
+        let widgets = self.store.widgets();
+        self.custom_needs.retain(|entry| {
+            widgets
+                .iter()
+                .any(|widget| widget.id == entry.widget && widget.kind == WidgetKind::Custom)
+        });
+        for widget in widgets
+            .iter()
+            .take(MAX_WIDGETS)
+            .filter(|widget| widget.kind == WidgetKind::Custom)
+        {
+            if let Some(entry) = self
+                .custom_needs
+                .iter_mut()
+                .find(|entry| entry.widget == widget.id)
+            {
+                if entry.template != widget.template {
+                    entry.template.clone_from(&widget.template);
+                    entry.needs = custom_needs(&widget.template);
+                }
+            } else {
+                self.custom_needs.push(CustomNeedsEntry {
+                    widget: widget.id,
+                    template: widget.template.clone(),
+                    needs: custom_needs(&widget.template),
+                });
+            }
+        }
+    }
+
+    pub(super) fn custom_needs_for(&self, widget: u32) -> CustomNeeds {
+        self.custom_needs
+            .iter()
+            .find(|entry| entry.widget == widget)
+            .map_or_else(CustomNeeds::default, |entry| entry.needs)
     }
 
     /// True when no drawn sample value changed since `key` was taken.

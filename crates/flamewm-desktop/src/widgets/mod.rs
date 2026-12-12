@@ -182,6 +182,14 @@ struct SyncKey {
     samples: SampleKey,
 }
 
+/// Parsed custom-template requirements retained by stable widget identity.
+#[derive(Debug, Clone)]
+struct CustomNeedsEntry {
+    widget: u32,
+    template: String,
+    needs: sampling::CustomNeeds,
+}
+
 /// Generation of the drawn sample values (`Samples::generation`) at sync time. Equal generations
 /// mean every drawn number and graph point is unchanged, so no card needs a repaint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +246,8 @@ pub(crate) struct WidgetState {
     uptime_due: Option<Instant>,
     /// Inputs of the last document sync; an equal key skips the sync.
     sync_key: Option<SyncKey>,
+    /// Bounded by `MAX_WIDGETS`; refreshed during scheduling, sampling and rendering.
+    custom_needs: Vec<CustomNeedsEntry>,
     /// True while the desktop window is fully obscured: sampling and document sync are suspended.
     /// This is the combined verdict `covered || game_mode`, the single edge `set_obscured` gates on.
     obscured: bool,
