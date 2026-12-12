@@ -63,3 +63,28 @@ Future acceptance observations (not tests): with quotas enabled, a session repla
 every cap through the restore-only gate; a malformed `cpuset.cpus.effective` must leave capacity
 unknown rather than panic. Nothing was compiled or tested in this source-only phase.
 
+## V21 rerun
+
+Status: UNVERIFIED — source change landed; validation is forbidden by the source-only brief.
+
+Fresh owned-source scan:
+- `resource_facts.rs:197-214`: `cpu_count` parsed each comma-separated entry and summed its span,
+  but did not reject overlapping or out-of-order ranges. An input such as `0-3,2-5` was counted
+  as eight CPUs, overstating effective capacity and potentially permitting excess quota admission.
+- `resource_runner.rs:1358-1378`: deadline handling is already bounded; `saturating_sub` and
+  `WAIT_CAP` avoid an expired-deadline underflow or unbounded wait.
+- `resource_backend.rs:120-135`: the enabled gate is created only by explicit opt-in; its redundant
+  `enabled` field remains harmless and was not widened into this repair.
+
+Change: `resource_facts.rs:198-215` now rejects a range whose lower endpoint is not greater than
+the previous range's upper endpoint. Malformed duplicate, overlapping, and out-of-order CPU lists
+therefore yield unknown capacity instead of inflating the quota budget. This is conservative and
+matches the existing fail-closed behavior for malformed/overflowing spans. No applicable vendor
+precedent was found: this is a narrow parser invariant in FlameWM's cgroup capacity path; the
+previously inspected `.vendor/plasma-desktop/applets/kickoff/` reference is unrelated. Vendor
+revision/license are not applicable.
+
+Future acceptance observation (not a test): a valid ordered list such as `0-3,8` counts five CPUs;
+`0-3,2-5`, `0-3,1`, and `3,0` yield unknown capacity. No tests were authored or run, and nothing
+was compiled.
+

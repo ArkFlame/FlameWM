@@ -331,9 +331,9 @@ impl ShellLoop {
                             | "weather"
                     ) {
                         // Network and Bluetooth share one popup session. Replacing
-                        // an already-open network session lets the explicit Bluetooth
-                        // opener apply its initial tab instead of being treated as Keep.
-                        if name == "bluetooth"
+                        // it for either explicit tray route lets its initial tab apply
+                        // instead of treating the route as Keep.
+                        if matches!(name.as_str(), "network" | "bluetooth")
                             && self.quick_kind_open
                                 == Some(flamewm_shell::quick_controls::QuickControlKind::Network)
                         {

@@ -170,8 +170,8 @@ impl ShellLoop {
                 format_args!("flamewm-shell: quick-control result poll failed: {error}"),
             ),
         }
-        self.tick_auto_location();
-        // Game mode: one decision per tick. The WM's resource-status verdict wins when cached; the
+        // Game mode: one decision per tick, before the polling schedulers below so the entry
+        // tick already pauses them. The WM's resource-status verdict wins when cached; the
         // focused-fullscreen window scan decides only while the status is unavailable. An edge
         // forces one clock re-arm and repaint (seconds off while active, back on at exit).
         let game_edge = {
@@ -191,6 +191,13 @@ impl ShellLoop {
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;
             flamewm_ui_x11::set_live_backdrop_paused(self.game_mode.active());
+        }
+        // Auto-location is weather polling: pause it while game mode is active so no lookup
+        // worker, zone-file write or clock repaint runs behind a fullscreen game. Its deadline
+        // is filtered from the shared wake below. The first tick after exit runs it once: the
+        // stored last-start deadline is already past, so the lookup catches up immediately.
+        if !self.game_mode.active() {
+            self.tick_auto_location();
         }
         let now_instant = Instant::now();
         let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);
@@ -423,7 +430,11 @@ impl ShellLoop {
             self.weather
                 .next_deadline(now)
                 .filter(|_| !self.game_mode.active()),
-            self.auto_lookup.next_deadline(),
+            // Auto-location shares the weather pause: no wake while game mode is active. The
+            // exit tick re-reads the same stored deadline (already past) and catches up once.
+            self.auto_lookup
+                .next_deadline()
+                .filter(|_| !self.game_mode.active()),
             self.dock_stage
                 .autohide
                 .and_then(|model| model.deadline(now)),
