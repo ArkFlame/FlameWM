@@ -767,9 +767,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let focused = document.focused_action();
         // Derive every focused-control fact before any branch mutates the document: the branches
         // below need `&mut document` while the `focused` borrow would otherwise still be live.
-        let scale_focused = self.scale_slider_focused || focused == Some(DISPLAY_SCALE_SLIDER);
+        // A pointer press does not move keyboard focus, so the pressed-scale flag stands in for
+        // it, but another slider that Tab focused owns the arrow keys instead.
         let animation_focused = focused == Some(ANIMATION_SPEED_SLIDER);
         let glass_focused = focused.and_then(glass_slider);
+        let scale_focused = focused == Some(DISPLAY_SCALE_SLIDER)
+            || (self.scale_slider_focused && glass_focused.is_none() && !animation_focused);
         if event.phase == UiKeyPhase::Release
             && !self.hotkey_armed
             && !self.keyboard_captured()

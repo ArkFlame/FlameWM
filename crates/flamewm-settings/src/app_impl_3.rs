@@ -189,8 +189,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             "animation-speed-value",
             format!("{:.2}x", speed as f64 / 100.0),
         )?;
-        let ratio =
-            (speed - ANIMATION_SPEED_MIN) as f64 / (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
+        let span = (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
+        let ratio = (speed - ANIMATION_SPEED_MIN) as f64 / span;
         let fill = ratio * ANIMATION_SPEED_TRACK_TRAVEL;
         let fill_width = (fill + ANIMATION_SPEED_THUMB / 2.0).min(ANIMATION_SPEED_TRACK_WIDTH);
         document.size(
