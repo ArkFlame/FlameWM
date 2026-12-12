@@ -298,6 +298,10 @@ enum QuotaPhase {
     Applied,
     /// The quota must be cleared. The lease and its record stay until the clear is confirmed.
     Releasing,
+    /// The request failed after the sampler was already told `QuotaAck { ok: false }`, so it never
+    /// held this lease. The quota may still be in place, so it is cleared, then the record is
+    /// dropped without a `ReleaseAck`.
+    Abandoned,
 }
 
 /// A runner-owned quota lease. Its journal record exists from before the quota write until a
@@ -695,6 +699,10 @@ impl Runner {
             .get_mut(&release.unit)
             .filter(|entry| entry.lease == release.lease)
         {
+            // The sampler never held an abandoned lease, so it is not acknowledged here.
+            if entry.phase == QuotaPhase::Abandoned {
+                return Vec::new();
+            }
             entry.phase = QuotaPhase::Releasing;
             entry.retry_after_ms = 0;
             return Vec::new();
@@ -934,24 +942,25 @@ impl Runner {
         }
         // The record already names this lease, so it is cleared rather than forgotten.
         if let Some(entry) = self.quotas.get_mut(unit) {
-            entry.phase = QuotaPhase::Releasing;
+            entry.phase = QuotaPhase::Abandoned;
             entry.retry_after_ms = 0;
         }
         self.ack_quota(unit, false)
     }
 
     /// Records a quota write's outcome. A confirmed write is acknowledged to the sampler. A failed
-    /// write leaves the lease releasing, because the quota may have landed, and `reconcile` clears
-    /// it after the backoff.
+    /// write is acknowledged as a refusal and becomes abandoned, because the quota may have landed:
+    /// `reconcile` clears it after the backoff and then drops the record silently. A write that
+    /// fails during a release stays releasing, since the sampler still awaits its `ReleaseAck`.
     fn on_quota_set(&mut self, unit: &UnitId, applied: bool, now_ms: u64) -> Vec<Action> {
         let Some(entry) = self.quotas.get_mut(unit) else {
             return Vec::new();
         };
         let requested = entry.phase == QuotaPhase::Requested;
-        entry.phase = if requested && applied {
-            QuotaPhase::Applied
-        } else {
-            QuotaPhase::Releasing
+        entry.phase = match (requested, applied) {
+            (true, true) => QuotaPhase::Applied,
+            (true, false) => QuotaPhase::Abandoned,
+            (false, _) => QuotaPhase::Releasing,
         };
         entry.retry_after_ms = if applied {
             0
@@ -998,6 +1007,9 @@ impl Runner {
         let Some(entry) = self.quotas.remove(unit) else {
             return Vec::new();
         };
+        if entry.phase == QuotaPhase::Abandoned {
+            return Vec::new();
+        }
         self.ack(Input::ReleaseAck {
             stamp: entry.stamp,
             unit: unit.clone(),
@@ -1196,7 +1208,7 @@ impl Runner {
             .quotas
             .iter()
             .filter(|(unit, entry)| {
-                entry.phase == QuotaPhase::Releasing
+                matches!(entry.phase, QuotaPhase::Releasing | QuotaPhase::Abandoned)
                     && now_ms >= entry.retry_after_ms
                     && !self
                         .pending

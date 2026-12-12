@@ -81,3 +81,7 @@
 - Opt-in quota path (default off): track() isolated background launcher scopes, QuotaGate minted only with prefs.quota_opt_in + delegated cpu + systemd >= 242 (threshold from memory, unverified), quota lease lifecycle with write-ahead journal and backoff.
 - RISKS: sweep (resource_sweep_io.rs) has no CpuQuota restore arm, so a crash can leave a cap and the next sweep may refuse; refuse_quota/on_quota_set failure leaves Releasing and may emit a ReleaseAck for a lease the sampler dropped; restore is unconditional clear (no CAS). Do NOT enable hard quotas until the sweep arm exists.
 - X11 unit cache + exact protected app ids; exclusions still read once at startup.
+
+## Slice 17 (UNBUILT after edit)
+- Sweep restores CPU quota leases (Op::RestoreQuota under RestoreGate, works with quotas off); Abandoned quota phase avoids stray ReleaseAck.
+- Residuals: unknown record kind aborts whole sweep (fail closed, not per-record); restore not CAS; Abandoned clear needs QuotaGate (stuck while quotas disabled); systemd 242 threshold still unverified (.vendor/systemd man lacks version; NEWS only dates CPUQuotaPeriodSec).

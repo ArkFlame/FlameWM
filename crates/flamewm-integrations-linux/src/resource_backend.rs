@@ -184,6 +184,13 @@ pub enum Op<'a> {
         unit: &'a OwnedUnit,
         weight: Option<u16>,
     },
+    /// Restores a leased scope's CPU quota: `Some` sets it, `None` clears it. Needs no
+    /// [`QuotaGate`], so a cap left by a crash is removed even when quotas are not enabled.
+    RestoreQuota {
+        gate: &'a RestoreGate,
+        unit: &'a OwnedUnit,
+        per_second_usec: Option<u64>,
+    },
 }
 
 /// Observed properties of a unit.

@@ -23,8 +23,8 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{CgroupMembership, cgroup_membership, read_identity, same_process};
 use crate::resource_backend::{
-    Op, OwnedUnit, Outcome, ReadAccess, Reason, ResourceBackend, RestoreGate, Ticket, UnitId,
-    UnitProps,
+    Op, OwnedUnit, Outcome, QUOTA_UNSET, ReadAccess, Reason, ResourceBackend, RestoreGate, Ticket,
+    UnitId, UnitProps,
 };
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
@@ -55,7 +55,27 @@ pub struct SystemdSweepIo<'a, B> {
 /// A re-proven leased incarnation and the values read from it.
 struct Incarnation {
     control_group: String,
-    cpu_weight: u64,
+    /// `None` when the manager reports no readable weight.
+    cpu_weight: Option<u64>,
+    /// Raw `CPUQuotaPerSecUSec`; [`QUOTA_UNSET`] when no quota is configured.
+    cpu_quota: Option<u64>,
+}
+
+impl Incarnation {
+    /// The journal-comparable state of a restorable property, or `None` when it is unreadable.
+    fn value(&self, property: Property) -> Option<Value> {
+        match property {
+            Property::CpuWeight => self.cpu_weight.map(Value::U64),
+            Property::CpuQuota => self.cpu_quota.map(|raw| {
+                if raw == QUOTA_UNSET {
+                    Value::Unset
+                } else {
+                    Value::U64(raw)
+                }
+            }),
+            Property::IoWeight => None,
+        }
+    }
 }
 
 impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
@@ -129,10 +149,10 @@ fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
     let UnitProps {
         control_group,
         cpu_weight,
+        cpu_quota_per_second,
         ..
     } = props;
     let control_group = control_group.filter(|group| *group == unit.cgroup_identity)?;
-    let cpu_weight = cpu_weight?;
     let directory = cgroup_directory(&control_group)?;
     let procs = read_bounded(&directory.join("cgroup.procs"), PROCS_MAX_BYTES).ok()?;
     let expected = CgroupMembership::Unit {
@@ -151,6 +171,7 @@ fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
     (members > 0).then_some(Incarnation {
         control_group,
         cpu_weight,
+        cpu_quota: cpu_quota_per_second,
     })
 }
 
@@ -175,44 +196,64 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
             return Observation::Ambiguous;
         }
         match self.verify(unit) {
-            Ok(incarnation) => Observation::Present(vec![(
-                Property::CpuWeight,
-                Value::U64(incarnation.cpu_weight),
-            )]),
+            Ok(incarnation) => Observation::Present(
+                [Property::CpuWeight, Property::CpuQuota]
+                    .into_iter()
+                    .filter_map(|property| {
+                        incarnation.value(property).map(|value| (property, value))
+                    })
+                    .collect(),
+            ),
             Err(observation) => observation,
         }
     }
 
     fn restore(&mut self, step: &RestoreStep) -> io::Result<bool> {
         let lease = &step.lease;
-        if lease.property != Property::CpuWeight || !is_flamewm_scope(&lease.unit.unit) {
+        if !is_flamewm_scope(&lease.unit.unit) {
             return Ok(false);
         }
-        let target: Option<u16> = match &lease.original {
-            Value::Unset => None,
-            Value::U64(weight) => match u16::try_from(*weight) {
-                Ok(weight) if WEIGHT_RANGE.contains(&weight) => Some(weight),
-                _ => return Ok(false),
-            },
-            Value::Inherited => return Ok(false),
-        };
         let Ok(current) = self.verify(&lease.unit) else {
             return Ok(false);
         };
-        if Value::U64(current.cpu_weight) != lease.applied {
+        if current.value(lease.property).as_ref() != Some(&lease.applied) {
             return Ok(false);
         }
         let name = UnitId::new(&lease.unit.unit)
             .ok_or_else(|| io::Error::other("leased unit name rejected"))?;
         let owned = OwnedUnit::new(name, current.control_group);
-        let ticket = self
-            .backend
-            .submit(Op::RestoreWeight {
-                gate: &self.gate,
-                unit: &owned,
-                weight: target,
-            })
-            .map_err(|_| io::Error::other("resource backend busy"))?;
+        // Unknown properties fall through to retention: nothing is written for them.
+        let submitted = match lease.property {
+            Property::CpuWeight => {
+                let weight: Option<u16> = match &lease.original {
+                    Value::Unset => None,
+                    Value::U64(weight) => match u16::try_from(*weight) {
+                        Ok(weight) if WEIGHT_RANGE.contains(&weight) => Some(weight),
+                        _ => return Ok(false),
+                    },
+                    Value::Inherited => return Ok(false),
+                };
+                self.backend.submit(Op::RestoreWeight {
+                    gate: &self.gate,
+                    unit: &owned,
+                    weight,
+                })
+            }
+            Property::CpuQuota => {
+                let per_second_usec: Option<u64> = match &lease.original {
+                    Value::Unset => None,
+                    Value::U64(quota) if *quota > 0 && *quota != QUOTA_UNSET => Some(*quota),
+                    _ => return Ok(false),
+                };
+                self.backend.submit(Op::RestoreQuota {
+                    gate: &self.gate,
+                    unit: &owned,
+                    per_second_usec,
+                })
+            }
+            Property::IoWeight => return Ok(false),
+        };
+        let ticket = submitted.map_err(|_| io::Error::other("resource backend busy"))?;
         match self.await_ticket(ticket) {
             Some(Outcome::Applied) => Ok(true),
             Some(_) => Err(io::Error::other("conditional restore rejected")),
