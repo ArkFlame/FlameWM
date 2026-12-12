@@ -8,7 +8,7 @@
 //! `<target>` is `sink:<id>`, `source:<id>` or `stream:<id>`.
 //!
 //! Events (helper to WM): one block per published snapshot, terminated by `end`:
-//! - `snapshot <availability> <generation> <server_generation> <volume> <muted> <sink_name>`
+//! - `snapshot <availability> <revision> <generation> <server_generation> <volume> <muted> <sink_name>`
 //! - `endpoint <sink|source> <id> <volume> <muted> <is_default> <name> <description>`
 //! - `stream <id> <endpoint_id> <volume> <muted> <name> <app_name> <app_id> <icon_name> <process_binary> <media_name>`
 //! - `end`
@@ -86,14 +86,14 @@ pub fn parse_request(line: &str) -> FlameResult<AudioRequest> {
 /// Format a whole snapshot block, including the `end` line and trailing newlines.
 #[must_use]
 pub fn encode_snapshot(snapshot: &AudioSnapshot) -> String {
-    // Written straight into one buffer: a per-line `format!` + `push_str` allocated a String for
-    // every endpoint and stream on each helper emit. The bytes are unchanged.
+    // Write straight into one buffer to avoid allocating a String per endpoint and stream.
     let mut out =
         String::with_capacity(64 + 96 * (snapshot.endpoints.len() + snapshot.streams.len()));
     let _ = writeln!(
         out,
-        "snapshot {} {} {} {} {} {}",
+        "snapshot {} {} {} {} {} {} {}",
         encode_availability(snapshot.availability),
+        snapshot.revision,
         snapshot.generation,
         snapshot.server_generation,
         snapshot.volume_percent,
@@ -147,6 +147,7 @@ impl SnapshotDecoder {
             [
                 "snapshot",
                 availability,
+                revision,
                 generation,
                 server_generation,
                 volume,
@@ -158,6 +159,7 @@ impl SnapshotDecoder {
                 }
                 self.pending = Some(AudioSnapshot {
                     availability: parse_availability(availability)?,
+                    revision: parse_number(revision, "revision")?,
                     generation: parse_number(generation, "generation")?,
                     server_generation: parse_number(server_generation, "server generation")?,
                     sink_name: unescape(sink_name)?,
@@ -377,6 +379,7 @@ mod tests {
     fn sample_snapshot() -> AudioSnapshot {
         AudioSnapshot {
             availability: ServiceAvailability::Available,
+            revision: 23,
             generation: 7,
             server_generation: 3,
             sink_name: "alsa output\tmain\\x".to_owned(),
@@ -479,11 +482,11 @@ mod tests {
         let mut decoder = SnapshotDecoder::default();
         assert!(
             decoder
-                .push_line("snapshot unknown 0 0 0 0 ")
+                .push_line("snapshot unknown 0 0 0 0 0 ")
                 .expect("header")
                 .is_none()
         );
-        assert!(decoder.push_line("snapshot unknown 0 0 0 0 ").is_err());
+        assert!(decoder.push_line("snapshot unknown 0 0 0 0 0 ").is_err());
     }
 
     #[test]

@@ -430,7 +430,7 @@ mod tests {
     /// helper would. Runs over real stdin/stdout pipes; never touches `PulseAudio`.
     /// The short sleep keeps the child alive long enough for a poll to observe its pid.
     const ONE_SHOT_HELPER: &str =
-        "read _line; printf 'snapshot available 1 1 50 0 x\\nend\\n'; sleep 0.2; exit 0";
+        "read _line; printf 'snapshot available 9 1 1 50 0 x\\nend\\n'; sleep 0.2; exit 0";
 
     fn recorder() -> (Arc<Mutex<Vec<AudioSnapshot>>>, AudioHelper) {
         let seen = Arc::new(Mutex::new(Vec::new()));

@@ -28,6 +28,11 @@ pub const AUDIO_TRACK_HEIGHT: f32 = 16.0;
 /// its centre travels from `AUDIO_THUMB_SIZE / 2` to `AUDIO_TRACK_WIDTH - AUDIO_THUMB_SIZE / 2`.
 pub const AUDIO_THUMB_SIZE: f32 = 16.0;
 
+thread_local! {
+    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<((u64, u64), flamewm_shell_core::status::AudioTab, u32, Vec<RowSource>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioRowKind {
     Endpoint,
@@ -211,6 +216,19 @@ pub fn visible_rows(
     tab: flamewm_shell_core::status::AudioTab,
     scroll_offset: u32,
 ) -> Vec<RowSource> {
+    if let Some(rows) = VISIBLE_ROWS_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .and_then(|(revision, cached_tab, cached_offset, rows)| {
+                (*revision == (snapshot.revision, snapshot.server_generation)
+                    && *cached_tab == tab
+                    && *cached_offset == scroll_offset)
+                    .then(|| rows.clone())
+            })
+    }) {
+        return rows;
+    }
     use flamewm_api::system::AudioEndpointKind;
     use flamewm_shell_core::status::AudioTab;
     // The window is computed from the row count, so only the visible rows build
@@ -226,7 +244,7 @@ pub fn visible_rows(
         scroll_offset,
     );
     let shown = last.saturating_sub(first).min(AUDIO_POPUP_ROWS);
-    match tab {
+    let rows = match tab {
         AudioTab::Applications => snapshot
             .streams()
             .iter()
@@ -249,7 +267,16 @@ pub fn visible_rows(
                 .map(RowSource::from_endpoint)
                 .collect()
         }
-    }
+    };
+    VISIBLE_ROWS_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some((
+            (snapshot.revision, snapshot.server_generation),
+            tab,
+            scroll_offset,
+            rows.clone(),
+        ));
+    });
+    rows
 }
 
 #[must_use]
