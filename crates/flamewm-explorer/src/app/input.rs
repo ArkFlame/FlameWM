@@ -175,7 +175,7 @@ impl ExplorerApp {
             return;
         }
         if action=="explorer.surface" {
-            if e.button==3 && e.phase==UiActionPhase::Release && e.inside {
+            if e.button==3 && e.phase==UiActionPhase::Press && e.inside {
                 self.context_on_entry=false;
                 self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
                 self.rubber=None;
@@ -222,6 +222,28 @@ impl ExplorerApp {
             }
             return;
         }
+        if e.phase==UiActionPhase::Press && e.button==3 && e.inside {
+            if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
+                if let Some(entry)=self.row_entry(slot).cloned() {
+                    if !self.model.tab().selected_paths.contains(&entry.path) {
+                        self.model.tab_mut().select_one(entry.path);
+                    }
+                    self.last_click=None;
+                    self.context_on_entry=true;
+                    self.context_place=None;
+                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
+                }
+                return;
+            }
+            if let Some(row)=action.strip_prefix("explorer.place.").and_then(|v|v.parse::<usize>().ok()) {
+                if let Some(SidebarRow::Place(index))=sidebar_rows(&self.places).get(row).copied() {
+                    self.context_on_entry=false;
+                    self.context_place=Some(index);
+                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
+                }
+                return;
+            }
+        }
         if e.phase!=UiActionPhase::Release || !e.inside {return;}
         if let Some(slot)=action.strip_prefix("explorer.breadcrumb.").and_then(|v|v.parse::<usize>().ok()) {
             if e.button==1 && self.edit.is_none()
@@ -231,16 +253,7 @@ impl ExplorerApp {
         if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
             if let Some(entry)=self.row_entry(slot).cloned() {
                 let path=entry.path;
-                if e.button == 3 {
-                    // Context-click on a selected file preserves the full batch selection.
-                    if !self.model.tab().selected_paths.contains(&path) {
-                        self.model.tab_mut().select_one(path.clone());
-                    }
-                    self.last_click=None;
-                    self.context_on_entry=true;
-                    self.context_place=None;
-                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
-                } else if e.button == 1 && e.shift_down() {
+                if e.button == 1 && e.shift_down() {
                     // Shift selects a contiguous range using the existing anchor.
                     // Ctrl+Shift adds that range to the current selection.
                     self.model.tab_mut().select_range_to_with_mode(path,e.ctrl_down());
@@ -264,12 +277,7 @@ impl ExplorerApp {
         if let Some(row)=action.strip_prefix("explorer.place.").and_then(|v|v.parse::<usize>().ok()) {
             // `row` is a sidebar slot; headings have no place and ignore clicks.
             if let Some(SidebarRow::Place(index))=sidebar_rows(&self.places).get(row).copied() {
-                if e.button==3 {
-                    // Right-click on a sidebar item opens the place menu instead of navigating.
-                    self.context_on_entry=false;
-                    self.context_place=Some(index);
-                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
-                } else {self.activate_place(index);}
+                if e.button==1 {self.activate_place(index);}
             }
             return;
         }
@@ -409,7 +417,11 @@ impl ExplorerApp {
                 "right"=>{let to=self.field.caret+1;self.field.move_caret(to);},
                 "keysym(0xff50)"=>self.field.move_caret(0),
                 "keysym(0xff57)"=>self.field.move_caret(usize::MAX),
-                _=>if let Some(text)=&key.text&& !ctrl && !text.chars().any(char::is_control) {self.field.insert(text);},
+                _=>if let Some(text)=&key.text&& !ctrl && !text.chars().any(char::is_control) {
+                    self.field.insert(text);
+                    // Only typed text completes: after Backspace/Delete the user is removing characters.
+                    if matches!(edit,EditMode::Path) {self.complete_from_listing();}
+                },
             }
             return;
         }
