@@ -18,7 +18,7 @@ use flamewm_weather::weather::{
 
 use crate::weather_provider::{CurlFetcher, OpenMeteo};
 
-/// Default spacing between periodic weather fetches (opening the popup always fetches).
+/// Default spacing between weather fetches while the widget or popup is visible.
 /// Configurable through the `weatherRefreshMinutes` setting, 1 to 60. Current conditions
 /// update on a quarter-hour step upstream, so faster polling mostly re-reads the same payload.
 pub const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -143,7 +143,7 @@ pub fn spawn_worker<T: Send + 'static>(
 type WeatherResult = Result<flamewm_weather::weather::WeatherSnapshot, WeatherError>;
 
 /// Weather refresh scheduler. It never fetches while disabled or without a location,
-/// fetches once when the popup opens, then at most every [`WEATHER_REFRESH_INTERVAL`]
+/// fetches when visible data is stale, then at most every [`WEATHER_REFRESH_INTERVAL`]
 /// while enabled. Network work runs on a worker thread; the caller only polls the channel.
 #[derive(Debug, Clone)]
 pub struct WeatherHost {
@@ -160,12 +160,13 @@ pub struct WeatherHost {
     /// Periodic refresh spacing; set from the `weatherRefreshMinutes` setting.
     refresh_interval: Duration,
     /// Tray weather item currently shown. Periodic, retry and enable-time fetches run only
-    /// while true; an explicit popup open still fetches. Starts false until the first tick.
+    /// while true; a stale popup-open request is also eligible. Starts false until the first tick.
     tray_visible: bool,
     /// Enable or location change, or a stale tray becoming visible: fetch once the tray is shown.
     fetch_when_visible: bool,
     /// Network is not reported unavailable. While false, periodic, retry and tray fetches wait;
-    /// a popup open still tries once. Unknown counts as online so startup is not held back.
+    /// a popup-open request still allows one freshness-qualified attempt. Unknown counts as online
+    /// so startup is not held back.
     online: bool,
 }
 
@@ -245,7 +246,7 @@ impl WeatherHost {
         });
     }
 
-    /// Called when the weather popup opens: fetch on the next tick, even with the tray hidden.
+    /// Called when the weather popup opens: check freshness on the next tick, even with the tray hidden.
     pub fn request_open_fetch(&mut self) {
         self.fetch_on_open = true;
     }
@@ -273,7 +274,7 @@ impl WeatherHost {
             return false;
         }
         if self.fetch_on_open {
-            return true;
+            return self.is_stale(now) && self.retry_at.is_none_or(|retry_at| now >= retry_at);
         }
         if !self.tray_visible || !self.online {
             return false;
@@ -300,7 +301,8 @@ impl WeatherHost {
             return None;
         }
         if self.fetch_on_open {
-            return Some(now);
+            return self.is_stale(now)
+                .then(|| self.retry_at.map_or(now, |retry_at| retry_at.max(now)));
         }
         if !self.tray_visible || !self.online {
             return None;
@@ -355,6 +357,12 @@ impl WeatherHost {
                 self.consecutive_failures = 0;
                 self.retry_at = None;
             }
+        }
+        // Opening the popup is only a visibility signal, not a request to bypass the
+        // freshness window. Clear it when the current data is fresh so normal tray
+        // refresh deadlines remain armed.
+        if self.fetch_on_open && !self.is_stale(now) {
+            self.fetch_on_open = false;
         }
         if self.fetch_due(now) {
             if let Some(location) = self.settings.location.clone() {

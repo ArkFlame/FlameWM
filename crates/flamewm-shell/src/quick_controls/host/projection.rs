@@ -95,6 +95,15 @@ pub(crate) fn project_snapshot(
                         document,
                         &"*".repeat(snapshot.network_secret_masked_len),
                     )?;
+                    document.attribute(
+                        "network-secret-input",
+                        "type",
+                        if snapshot.network_secret_visible { "text" } else { "password" },
+                    )?;
+                    document.text_ref(
+                        "network-secret-visibility",
+                        if snapshot.network_secret_visible { "Hide" } else { "Show" },
+                    )?;
                     document.text_ref(
                         "network-secret-error",
                         if snapshot.network_secret_error {

@@ -6,6 +6,7 @@ pub(crate) fn clear_network_secret(snapshot: &mut QuickControlSnapshot) {
     snapshot.network_secret_request = None;
     snapshot.network_secret_submit_id = None;
     snapshot.network_secret_error = false;
+    snapshot.network_secret_visible = false;
 }
 
 /// Persists the chosen location, enables weather, and turns automatic location off so
@@ -132,6 +133,9 @@ pub(crate) fn submit_network_secret(
     };
     snapshot.network_secret_submit_id =
         crate::control_actions::enqueue_network_secret(dispatcher, identity, request);
+    snapshot.network_secret.clear();
+    snapshot.network_secret_masked_len = 0;
+    snapshot.network_secret_visible = false;
     if snapshot.network_secret_submit_id.is_none() {
         snapshot.network_secret_error = true;
     }

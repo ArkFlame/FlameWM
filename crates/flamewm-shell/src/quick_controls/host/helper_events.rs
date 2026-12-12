@@ -340,6 +340,10 @@ pub fn route_helper_event(
                 *reprojection = true;
                 return submit_network_secret(snapshot, dispatcher);
             }
+            "network.secret.visibility" => {
+                snapshot.network_secret_visible = !snapshot.network_secret_visible;
+                *reprojection = true;
+            }
             value if value.starts_with("network.filter.") => {
                 value["network.filter.".len()..].clone_into(&mut snapshot.network_query.filter);
                 snapshot.network_scroll_offset = 0;
