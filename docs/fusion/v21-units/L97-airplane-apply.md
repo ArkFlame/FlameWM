@@ -14,7 +14,10 @@ Read L52-radio-airplane.hub.md and L70-bt-power-action.md (SetBluetoothPowered a
   `crates/flamewm-control-core/protocol/com.arkflame.FlameWM1.xml`: typed action encoding,
   decoding, method signature and unit reply recognition.
 - `crates/flamewm-integrations-linux/src/airplane.rs`: local XDG runtime state and per-radio
-  request error accumulation; `lib.rs` dispatches through existing NetworkManager and BlueZ owners.
+  request error accumulation; initial-on intent is durably written before radio requests, and
+  repeated enable calls retry shutdown for initially-on radios still observed on. Request acceptance
+  does not update the snapshots or count as observed state; `lib.rs` dispatches through existing
+  NetworkManager and BlueZ owners.
 - `crates/flamewm-shell/src/quick_controls/host/audio_input.rs`,
   `ui/shell/network.html`, and `crates/flamewm-shell/src/projection/network.rs`: Airplane action,
   Connections control, and active-state projection from both observed radios plus the runtime file.

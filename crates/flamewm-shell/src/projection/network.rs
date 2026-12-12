@@ -178,6 +178,18 @@ pub fn project_network_full(
         )?;
         document.visible("network-filter-placeholder", filter_empty)?;
         document.visible("network-wifi-toggle", true)?;
+        let airplane_state_path = flamewm_api::paths::XdgDirs::from_env()
+            .runtime_dir()
+            .map(|path| path.join("flamewm-airplane-radios"));
+        let airplane_active = !snapshot.system.network.wifi_enabled
+            && !snapshot.system.bluetooth.powered
+            && airplane_state_path.is_some_and(|path| path.is_file());
+        document.visible("network-airplane-toggle", true)?;
+        document.toggle(
+            "network-airplane-track",
+            "network-airplane-knob",
+            airplane_active,
+        )?;
         document.toggle(
             "network-wifi-track",
             "network-wifi-knob",

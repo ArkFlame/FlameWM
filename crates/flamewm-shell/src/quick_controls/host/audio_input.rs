@@ -217,6 +217,13 @@ pub(crate) fn helper_control_request(
             expected_revision: system.revision,
         });
     }
+    if action == "network.airplane.toggle" {
+        let enabled = system.network.wifi_enabled || system.bluetooth.powered;
+        return Some(ControlRequest::SystemAction {
+            action: flamewm_api::system::SystemAction::SetAirplaneMode(enabled),
+            expected_revision: system.revision,
+        });
+    }
     if action == "network.scan" {
         return crate::taskbar::status::network::system_action_for_path(system, "", true, false);
     }

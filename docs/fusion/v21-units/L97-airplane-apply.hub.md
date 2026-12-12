@@ -5,9 +5,10 @@ Status: implementation slice landed, but this is not an end-to-end verified rout
 ## Implemented
 
 - Added typed `SystemAction::SetAirplaneMode(bool)` with wire method/action support.
-- Added Linux integration coordinator storing the initially-on Wi-Fi/Bluetooth flags in
-  `$XDG_RUNTIME_DIR/flamewm-airplane-radios`; it requests changes only through NetworkManager and
-  BlueZ, and preserves the journal on per-radio errors for retry.
+- Added Linux integration coordinator persisting initially-on Wi-Fi/Bluetooth flags to
+  `$XDG_RUNTIME_DIR/flamewm-airplane-radios` before radio requests. Repeated enable calls retry
+  shutdown for those radios still observed on. Requests use NetworkManager and BlueZ; accepted
+  requests do not change observed snapshots.
 - Added Connections Airplane action and projected state from observed Wi-Fi/Bluetooth off plus the
   runtime journal.
 
@@ -15,8 +16,8 @@ Status: implementation slice landed, but this is not an end-to-end verified rout
 
 - Control service dispatch in the X11/Wayland crates is outside L97's assigned paths; parent must
   route `SetAirplaneMode` through their existing Linux integration dispatch.
-- Journal currently captures initial-on state before requests; request success is not equivalent to
-  confirmed native state. Confirmed per-radio outcomes, adapter/service generations and
+- Request acceptance is not equivalent to confirmed native state. Confirmed per-radio outcomes,
+  adapter/service generations and
   compare-before-restore are required before claiming robust airplane policy.
 - If an external actor turns a radio off while policy is active, current journal cannot distinguish
   that from a radio this policy successfully turned off. Do not claim external-change-safe restore.

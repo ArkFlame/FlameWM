@@ -18,6 +18,7 @@ pub(crate) mod tracing {
 }
 
 pub mod absent_service;
+pub mod airplane;
 pub mod audio_helper;
 pub mod audio_protocol;
 pub mod background;
@@ -99,6 +100,7 @@ pub enum LinuxIntegrationSource {
 
 /// The single owner of Linux integration provider lifecycles.
 pub struct LinuxIntegrationRuntime {
+    airplane: airplane::AirplanePolicy,
     network_manager: NetworkManagerSlot,
     mpris: MprisProvider,
     power: PowerProvider,
@@ -115,6 +117,7 @@ impl LinuxIntegrationRuntime {
     /// Connect both optional providers without creating a second event loop.
     pub fn connect() -> FlameResult<Self> {
         Ok(Self {
+            airplane: airplane::AirplanePolicy::default(),
             network_manager: NetworkManagerSlot::connect()?,
             mpris: MprisProvider::connect()?,
             power: PowerProvider::connect()?,
@@ -326,6 +329,11 @@ impl LinuxIntegrationRuntime {
         media: &MediaSnapshot,
     ) -> FlameResult<()> {
         match action {
+            SystemAction::SetAirplaneMode(enabled) => {
+                self.airplane.apply(enabled, network, &self.bluetooth.snapshot(), |wifi| {
+                    self.network_manager.perform_action(SystemAction::SetWifiEnabled(wifi), network)
+                }, |powered| self.bluetooth.set_powered(powered))
+            }
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }

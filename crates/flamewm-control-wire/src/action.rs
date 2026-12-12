@@ -74,6 +74,17 @@ pub(crate) fn system_action_request(
                 required_u64(&call.args[1], "expectedRevision")?,
             )
         }
+        "SetAirplaneMode" => {
+            expect_arity(call, 2)?;
+            (
+                SystemAction::SetAirplaneMode(
+                    call.args[0]
+                        .as_bool()
+                        .ok_or_else(|| invalid("enabled must be bool"))?,
+                ),
+                required_u64(&call.args[1], "expectedRevision")?,
+            )
+        }
         "ConnectKnown" => {
             expect_arity(call, 2)?;
             (
@@ -262,6 +273,9 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
             "SetBluetoothPowered",
             vec![WireValue::Bool(*powered)],
         ),
+        SystemAction::SetAirplaneMode(enabled) => {
+            ("SetAirplaneMode", vec![WireValue::Bool(*enabled)])
+        }
         SystemAction::ConnectKnown { access_point_path } => (
             "ConnectKnown",
             vec![WireValue::String(access_point_path.clone())],
