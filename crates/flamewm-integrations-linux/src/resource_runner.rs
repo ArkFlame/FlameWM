@@ -27,6 +27,7 @@ use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
 use flamewm_platform::resource_journal::Journal;
 use flamewm_platform::resource_lease::{AppliedLease, Property, Value, encode_lease};
 
+use crate::process_identity::is_app_scope;
 use crate::resource_backend::{
     Completion, NoopResourceBackend, Op, OwnedUnit, Outcome, ReadAccess, Reason,
     ResourceBackend, Ticket, UnitId as ScopeName, UnitProps,
@@ -52,6 +53,8 @@ const SETTLE_PAUSE: Duration = Duration::from_millis(5);
 const MAX_STEPS: usize = 256;
 /// Systemd's accepted `CPUWeight` range.
 const WEIGHT_RANGE: RangeInclusive<u16> = 1..=10_000;
+/// How long a registered scope may stay absent from the latest snapshot before it is forgotten.
+const OWNED_GRACE_MS: u64 = 30_000;
 
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
@@ -140,6 +143,7 @@ pub fn spawn(
                 fullscreen_active: false,
                 last_published: None,
                 owned: BTreeMap::new(),
+                owned_absent: BTreeMap::new(),
                 targets: BTreeMap::new(),
                 leases: BTreeMap::new(),
                 pending: Vec::new(),
@@ -275,6 +279,9 @@ struct Runner<F> {
     last_published: Option<ResourceStatus>,
     /// Scopes this runner created, keyed by manager unit name. Shared units never appear here.
     owned: BTreeMap<String, OwnedUnit>,
+    /// Milliseconds at which each registered scope went missing from the latest snapshot.
+    /// Present only while the scope is absent; a reappearing scope is removed from this map.
+    owned_absent: BTreeMap<String, u64>,
     /// Desired weight per policy unit from the latest plan. Units absent from it are restored.
     targets: BTreeMap<UnitId, u16>,
     /// Leases this session holds, keyed by policy unit.
@@ -312,6 +319,7 @@ impl<F: FactSource> Runner<F> {
             }
             queue.extend(self.tick(now_us));
             self.drain(queue, now_us);
+            self.prune_owned(now_us / 1000);
             self.reconcile(now_us);
             self.publish_status();
             if wake.closed {
@@ -351,6 +359,7 @@ impl<F: FactSource> Runner<F> {
         });
         self.conflict = false;
         self.adopt_app_scopes(&snapshot);
+        self.track_absence(&snapshot, now_us / 1000);
         self.coordinator
             .as_mut()
             .map_or_else(Vec::new, |coordinator| {
@@ -366,10 +375,7 @@ impl<F: FactSource> Runner<F> {
             let Some(unit) = app.unit.as_ref() else {
                 continue;
             };
-            if !unit.unit.starts_with("flamewm-app-") || !unit.unit.ends_with(".scope") {
-                continue;
-            }
-            if unit.cgroup_identity.is_empty() {
+            if !is_app_scope(&unit.unit) || unit.cgroup_identity.is_empty() {
                 continue;
             }
             let Some(name) = ScopeName::new(&unit.unit) else {
@@ -379,6 +385,46 @@ impl<F: FactSource> Runner<F> {
                 unit.unit.clone(),
                 OwnedUnit::new(name, unit.cgroup_identity.clone()),
             );
+        }
+    }
+
+    /// Marks when each registered scope went missing from this snapshot, which is the complete
+    /// inventory. A scope present again loses its mark, so only continuous absence counts.
+    fn track_absence(&mut self, snapshot: &WindowResourceSnapshot, now_ms: u64) {
+        let present: BTreeSet<&str> = snapshot
+            .apps
+            .iter()
+            .filter_map(|app| app.unit.as_ref())
+            .map(|unit| unit.unit.as_str())
+            .collect();
+        for name in self.owned.keys() {
+            if present.contains(name.as_str()) {
+                self.owned_absent.remove(name);
+            } else {
+                self.owned_absent.entry(name.clone()).or_insert(now_ms);
+            }
+        }
+    }
+
+    /// Forgets registered scopes absent for the grace period that hold no lease and no in-flight
+    /// operation. A scope with a lease stays until the lease is restored and removed.
+    fn prune_owned(&mut self, now_ms: u64) {
+        let stale: Vec<String> = self
+            .owned_absent
+            .iter()
+            .filter(|(name, since)| {
+                now_ms.saturating_sub(**since) >= OWNED_GRACE_MS
+                    && !self.leases.keys().any(|id| id.unit == **name)
+                    && !self
+                        .pending
+                        .iter()
+                        .any(|(_, pending)| pending.unit().unit == **name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            self.owned.remove(&name);
+            self.owned_absent.remove(&name);
         }
     }
 

@@ -1,29 +1,42 @@
 //! Feeds the resource scheduler mailbox from authoritative compositor state after each dispatch.
 //!
 //! Facts without an authoritative source are passed as `Unknown` or `None`, never as a negative
-//! fact. Membership is not established, so every window sits in one untouchable app without a unit.
+//! fact. A window's app carries a unit only when its Wayland client's launcher scope is proven from
+//! the client's peer credentials; every other window sits in an untouchable app without a unit.
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
-use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
+use flamewm_api::resource_policy::{
+    Fact, MemberSafety, Rect, UnitId, WindowKind, WindowResourceSnapshot,
+};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
+use flamewm_integrations_linux::process_identity::launcher_scope;
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
 use flamewm_platform::settings::{ProductSettings, ResourceSchedulerPrefs, load_settings};
 use flamewm_wm_wayland::resource_snapshot::{
-    AppView, OutputView, ResourceSnapshotBuilder, SessionView, WindowView,
+    AppView, OutputView, ResourceSnapshotBuilder, SessionView, UnitView, WindowView,
 };
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 
-use crate::model::{FullscreenPhase, Mode, Rect as ModelRect};
+use crate::model::{FullscreenPhase, Mode, Rect as ModelRect, WindowId};
 use crate::state::State;
 
 /// The mailbox queues eight urgent releases; the ninth post collapses the queue into release-all.
 const RELEASE_ALL_POSTS: usize = 9;
+
+/// Wayland clients whose launcher scope is cached at once.
+const CLIENT_SCOPE_CAP: usize = 64;
+
+/// Manager identity recorded on every unit proven from a Wayland client.
+const USER_MANAGER: &str = "systemd-user";
 
 /// Owns the snapshot builder and the mailbox sender for one compositor session.
 pub(crate) struct ResourceEmitter {
@@ -31,6 +44,7 @@ pub(crate) struct ResourceEmitter {
     mailbox: Mailbox<WindowResourceSnapshot, ()>,
     session: String,
     runner: RunnerHandle,
+    scopes: ClientScopes,
     /// Written by the runner, read by the control server through `status_publisher`.
     status: StatusSlot,
     /// Latest session lock fact from `emit`; the control server treats it as the lock source.
@@ -65,6 +79,7 @@ impl ResourceEmitter {
             mailbox,
             session: session_epoch(),
             runner,
+            scopes: ClientScopes::default(),
             status,
             // Unknown lock state counts as locked until the first emit reports it.
             locked: Rc::new(Cell::new(true)),
@@ -84,14 +99,27 @@ impl ResourceEmitter {
         self.locked.set(state.session_locked);
         let primary = state.output.name();
         let outputs = output_views(state, &primary);
-        let windows = window_views(state, outputs.as_deref());
-        let app = AppView {
-            unit: None,
-            safety: MemberSafety::Untouchable,
-            excluded: true,
-            fullscreen_opt_out: true,
-            windows: &windows,
-        };
+        let mut groups: Vec<(Option<ClientId>, Vec<WindowView>)> = Vec::new();
+        for (client, view) in window_views(state, outputs.as_deref(), &mut self.scopes) {
+            match groups.iter().position(|(key, _)| *key == client) {
+                Some(index) => groups[index].1.push(view),
+                None => groups.push((client, vec![view])),
+            }
+        }
+        if groups.is_empty() {
+            groups.push((None, Vec::new()));
+        }
+        let scopes = &self.scopes;
+        let apps: Vec<AppView<'_>> = groups
+            .iter()
+            .map(|(client, windows)| AppView {
+                unit: client.as_ref().and_then(|id| scopes.get(id)).map(unit_view),
+                safety: MemberSafety::Untouchable,
+                excluded: true,
+                fullscreen_opt_out: true,
+                windows,
+            })
+            .collect();
         let session = SessionView {
             id: &self.session,
             enabled: true,
@@ -102,10 +130,7 @@ impl ResourceEmitter {
                 Fact::No
             },
         };
-        match self
-            .builder
-            .build(session, outputs.as_deref(), std::slice::from_ref(&app))
-        {
+        match self.builder.build(session, outputs.as_deref(), &apps) {
             Ok(snapshot) => {
                 let _ = self.builder.emit(snapshot, &self.mailbox);
             }
@@ -187,7 +212,11 @@ fn output_views<'a>(state: &'a State, primary: &'a str) -> Option<Vec<OutputView
 
 /// Window facts. Mapping and occlusion are unproven, so they stay unknown. The output index is set
 /// only when the inventory has exactly one output, which is then the only possible holder.
-fn window_views(state: &State, outputs: Option<&[OutputView<'_>]>) -> Vec<WindowView> {
+fn window_views(
+    state: &State,
+    outputs: Option<&[OutputView<'_>]>,
+    scopes: &mut ClientScopes,
+) -> Vec<(Option<ClientId>, WindowView)> {
     let single_output: Option<usize> = outputs.is_some_and(|list| list.len() == 1).then_some(0);
     let current = state.model.current_workspace();
     let focused = state.focused.as_ref();
@@ -195,20 +224,87 @@ fn window_views(state: &State, outputs: Option<&[OutputView<'_>]>) -> Vec<Window
         .model
         .managed()
         .iter()
-        .map(|window| WindowView {
-            mapped: Fact::Unknown,
-            workspace_visible: if window.workspace == current && !window.minimized {
-                Fact::Yes
-            } else {
-                Fact::No
-            },
-            occluded: Fact::Unknown,
-            focused: focus_fact(state, focused.is_some_and(|id| *id == window.id)),
-            fullscreen: fullscreen_kind(window.mode, window.fullscreen_phase),
-            bounds: area(window.rect),
-            output: single_output,
+        .map(|window| {
+            let client = window_client(state, window.id).map(|client| {
+                scopes.ensure(&client, &state.display);
+                client.id()
+            });
+            let view = WindowView {
+                mapped: Fact::Unknown,
+                workspace_visible: if window.workspace == current && !window.minimized {
+                    Fact::Yes
+                } else {
+                    Fact::No
+                },
+                occluded: Fact::Unknown,
+                focused: focus_fact(state, focused.is_some_and(|id| *id == window.id)),
+                fullscreen: fullscreen_kind(window.mode, window.fullscreen_phase),
+                bounds: area(window.rect),
+                output: single_output,
+            };
+            (client, view)
         })
         .collect()
+}
+
+/// The Wayland client owning a toplevel. XWayland windows belong to the X server process, which
+/// is never the game, so they have no client here.
+fn window_client(state: &State, id: WindowId) -> Option<Client> {
+    if state.x11_window(id).is_some() {
+        return None;
+    }
+    state.toplevel(id)?.wl_surface().client()
+}
+
+/// Borrowed unit view of a cached identity.
+fn unit_view(unit: &UnitId) -> UnitView<'_> {
+    UnitView {
+        manager: &unit.manager,
+        unit: &unit.unit,
+        cgroup_identity: &unit.cgroup_identity,
+        generation: unit.generation,
+    }
+}
+
+/// Launcher scopes proven per Wayland client. Each client is proven once on first sight, so no
+/// `/proc` read happens per event. Bounded: the oldest client is evicted first and, if it returns,
+/// is proven again. An unproven client caches `None`, which fails closed.
+#[derive(Default)]
+struct ClientScopes {
+    entries: HashMap<ClientId, Option<UnitId>>,
+    order: VecDeque<ClientId>,
+}
+
+impl ClientScopes {
+    fn ensure(&mut self, client: &Client, display: &DisplayHandle) {
+        let id = client.id();
+        if self.entries.contains_key(&id) {
+            return;
+        }
+        if self.order.len() >= CLIENT_SCOPE_CAP {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+        let scope = client
+            .get_credentials(display)
+            .ok()
+            .and_then(|credentials| launcher_scope(credentials.pid));
+        // Scope names are unique per launch and the exact cgroup path pins the instance, so a
+        // re-proof after eviction yields the same identity and any journaled lease still matches.
+        let unit = scope.map(|(name, path)| UnitId {
+            manager: USER_MANAGER.to_owned(),
+            unit: name,
+            cgroup_identity: path,
+            generation: 0,
+        });
+        self.order.push_back(id.clone());
+        self.entries.insert(id, unit);
+    }
+
+    fn get(&self, id: &ClientId) -> Option<&UnitId> {
+        self.entries.get(id)?.as_ref()
+    }
 }
 
 /// Keyboard focus, unknown while the session lock owns the input.

@@ -196,6 +196,25 @@ pub fn cgroup_membership(identity: &ProcessIdentity) -> CgroupMembership {
     }
 }
 
+/// Whether a unit name is a launcher-created application scope (`flamewm-app-*.scope`).
+#[must_use]
+pub fn is_app_scope(name: &str) -> bool {
+    name.starts_with("flamewm-app-") && name.ends_with(".scope")
+}
+
+/// The launcher scope a same-user process sits in alone, as `(unit name, exact cgroup path)`.
+///
+/// Any other unit, a shared cgroup or an unproven identity yields `None`. The identity is read
+/// once per call, so callers must cache the result rather than call this per event.
+#[must_use]
+pub fn launcher_scope(pid: i32) -> Option<(String, String)> {
+    let identity = read_identity(pid).ok()?;
+    match cgroup_membership(&identity) {
+        CgroupMembership::Unit { name, path } if is_app_scope(&name) => Some((name, path)),
+        _ => None,
+    }
+}
+
 /// Walk at most sixteen same-user ancestors for a new association, stopping on uncertainty.
 pub fn lineage(identity: &ProcessIdentity) -> Vec<ProcessIdentity> {
     let mut result = Vec::new();
