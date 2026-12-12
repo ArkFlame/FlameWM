@@ -1,8 +1,0 @@
-[Unit]
-Description=FlameWM resource worker for session %i
-
-[Service]
-Type=exec
-ExecStart=/usr/bin/flamewm-session --resource-worker --session-token=%i
-ExecStopPost=/usr/bin/flamewm-session --resource-recover --session-token=%i
-TimeoutStopSec=30s

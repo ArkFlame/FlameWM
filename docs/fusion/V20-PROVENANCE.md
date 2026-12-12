@@ -172,8 +172,8 @@ session status snapshot, not re-verified with git in this pass.
 | 51 | Status DTO (`resource_status.rs`) | IMPLEMENTED | `crates/flamewm-api/src/resource_status.rs`; unbuilt | UI consumption pending |
 | 52 | Lease and write-ahead journal | IMPLEMENTED | `crates/flamewm-platform/src/resource_lease.rs`, `resource_journal.rs`; unbuilt, `836ee17a9` | Not exercised |
 | 53 | Recovery sweep | DEFERRED | `crates/flamewm-platform/src/resource_recovery.rs`; `crates/flamewm-wm/src/bin/flamewm-session.rs:151-154` observation-only | Restore path not built |
-| 54 | Worker coordinator and mailbox | DEFERRED | `crates/flamewm-api/src/resource_worker.rs`, `resource_mailbox.rs` exist; `flamewm-session.rs:116-138` `resource_worker_unavailable` stub | Session has no worker dispatch |
-| 55 | Worker service unit `flamewm-resource-worker@.service` | UNSAFE (do not ship) | `packaging/systemd/user/flamewm-resource-worker@.service`; `V20-CHECKPOINT.md` line 22 | Ship only after worker dispatch and recovery exist |
+| 54 | Worker coordinator and mailbox | DEFERRED | `crates/flamewm-api/src/resource_worker.rs`, `resource_mailbox.rs` exist; no session-side worker stub | Lease custody lives inside the compositor process (`supervise()` in `resource_supervisor.rs`); no separate worker process |
+| 55 | Worker service unit `flamewm-resource-worker@.service` | RETIRED | Unit and `--resource-worker` arm removed; no worker unit exists | Not applicable: lease custody is in-process |
 | 56 | Settings Performance page (profiles, exclusions, fullscreen row) | IMPLEMENTED | `crates/flamewm-settings/src/nav.rs:121`, `exclusions_editor.rs`, `consts.rs:43-44`; commit `39a177267` | UI strings not exactly "Fullscreen GameMode"; not run |
 
 Counts (56 rows): IMPLEMENTED 13 (unbuilt), ALREADY PRESENT 8, DEFERRED 22, UNSAFE 9, UNSUPPORTED 4. Each item is recorded once; several rows

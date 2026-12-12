@@ -17,7 +17,7 @@ use flamewm_api::resource_policy::UnitId;
 use flamewm_api::resource_worker::Prefs;
 use flamewm_platform::resource_journal::{Journal, SessionMarker};
 use flamewm_platform::resource_lease::RestoreStep;
-use flamewm_platform::resource_recovery::{Observation, SweepIo, run_sweep};
+use flamewm_platform::resource_recovery::{Observation, SweepIo, SweepReport, run_sweep};
 use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{lineage, read_identity};
@@ -60,6 +60,39 @@ pub enum Refusal {
     Io,
     /// The worker cgroup is not an isolated service holding only this process.
     IsolatedGroup,
+}
+
+/// A refused supervision attempt. Once the session token is known it carries the session marker,
+/// so the caller must keep this value alive for the process lifetime. Dropping it earlier would
+/// let a second compositor of the same session sweep and restore this session's leases.
+pub struct Refused {
+    reason: Refusal,
+    /// Liveness mark held from the sweep onward; `None` when refused before the token existed.
+    _session: Option<SessionMarker>,
+}
+
+impl Refused {
+    /// The condition that was not positively verified.
+    #[must_use]
+    pub fn reason(&self) -> Refusal {
+        self.reason
+    }
+
+    fn holding(reason: Refusal, session: SessionMarker) -> Self {
+        Self {
+            reason,
+            _session: Some(session),
+        }
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(reason: Refusal) -> Self {
+        Self {
+            reason,
+            _session: None,
+        }
+    }
 }
 
 /// Proof that supervised recovery completed for this session. Constructible only in this module.
@@ -105,16 +138,17 @@ impl Authority {
 /// ambiguous observation, boot mismatch, conflict or restore failure.
 ///
 /// # Errors
-/// Returns the first condition that is not positively verified.
+/// Returns the first condition that is not positively verified. Every refusal after the session
+/// token is known returns the session marker inside [`Refused`].
 pub fn supervise(
     journal: &Journal,
     capabilities: &Capabilities,
     prefs: Prefs,
     io: &mut impl SweepIo,
     now_ms: u64,
-) -> Result<Authority, Refusal> {
+) -> Result<Authority, Refused> {
     if !prefs.enabled {
-        return Err(Refusal::Disabled);
+        return Err(Refusal::Disabled.into());
     }
     let uid = rustix::process::getuid().as_raw();
     let pid = i32::try_from(std::process::id()).map_err(|_| Refusal::SessionIdentity)?;
@@ -133,20 +167,18 @@ pub fn supervise(
     let report = run_sweep(&guard, &mut audited, now_ms, token);
     // Taken after the sweep: held earlier, this session's own marker would make its leftover
     // leases look live and block their recovery. Held under the journal lock, so no other sweep
-    // can probe the marker in between.
+    // can probe the marker in between. From here on every refusal returns the marker.
     let session = journal.hold_session(token).map_err(|_| Refusal::Io)?;
-    if report.journal_error.is_some()
-        || report.conflicts != 0
-        || report.restore_failures != 0
-        || audited.ambiguous != 0
-        || audited.boot_mismatch
-    {
-        return Err(Refusal::Sweep);
+    if let Err(reason) = sweep_verdict(&report, audited.ambiguous, audited.boot_mismatch) {
+        return Err(Refused::holding(reason, session));
     }
     // Checked independently of the report: any record, from this session or another, blocks.
-    let after = guard.read().map_err(|_| Refusal::Io)?;
+    let after = match guard.read() {
+        Ok(after) => after,
+        Err(_) => return Err(Refused::holding(Refusal::Io, session)),
+    };
     if !after.records.is_empty() {
-        return Err(Refusal::Leftovers);
+        return Err(Refused::holding(Refusal::Leftovers, session));
     }
 
     let gate = MutationGate::open(RecoveryProof { _seal: Seal });
@@ -163,6 +195,24 @@ pub fn supervise(
         quota,
         _session: session,
     })
+}
+
+/// Accepts a sweep only when it failed nowhere, observed nothing ambiguous and saw no boot change.
+fn sweep_verdict(
+    report: &SweepReport,
+    ambiguous: usize,
+    boot_mismatch: bool,
+) -> Result<(), Refusal> {
+    if report.journal_error.is_some()
+        || report.conflicts != 0
+        || report.restore_failures != 0
+        || ambiguous != 0
+        || boot_mismatch
+    {
+        Err(Refusal::Sweep)
+    } else {
+        Ok(())
+    }
 }
 
 /// Records the sweep's observations and forwards every call to the real implementation.

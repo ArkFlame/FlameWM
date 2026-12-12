@@ -117,10 +117,12 @@ would outlive a reboot and the runtime journal.
 
 ## Supervision and crash recovery
 
-Recommend a per-session systemd user service whose main process is the
-long-lived resource worker and whose `ExecStopPost=` invokes a small recovery
-mode of an existing binary for that token. Both compositor and worker may die:
-the user manager, not either process, starts the recovery command. Bind the
+Superseded: no separate worker process or worker unit exists. Lease custody
+lives inside the compositor (`supervise()` in `resource_supervisor.rs`), and
+recovery is the `--resource-recover` mode of the session binary. The
+original proposal (a per-session user service whose `ExecStopPost=` runs
+recovery) is retired. Where compositor death must still be recovered, the user
+manager, not the compositor, starts the recovery command. Bind the
 worker lifetime to the actual session and detect compositor disappearance;
 place it in a supervised unit whose stop or unexpected main-process exit
 reaches the post-stop action. The current target and environment oneshot alone

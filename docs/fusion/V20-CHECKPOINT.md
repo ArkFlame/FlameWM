@@ -19,7 +19,7 @@
 
 ## Wave 2 status (parent)
 - Landed UNBUILT: resource_lease/journal (platform, mods registered), process_identity/resource_conflicts/resource_backend (integrations-linux, mods registered; backend = contract+Noop only, gates closed), resource_sampler/status (api, registered).
-- packaging/systemd/user/flamewm-resource-worker@.service exists but is NOT SAFE TO SHIP: the session binary has no worker/recovery mode dispatch (would start a normal session). Do not wire into packaging until the dispatch + recovery sweep land.
+- Decision: no separate resource worker process. Lease custody lives inside the compositor (`supervise()` in `resource_supervisor.rs`). `packaging/systemd/user/flamewm-resource-worker@.service` and the session binary's `--resource-worker` arm were removed; no worker unit exists.
 - BLOCKED/open: systemd backend implementation (split: trait submit/poll, resource_systemd.rs codec), worker coordinator (needs mailbox + FactSource), settings bounds/UI, control status hunks, wayland/x11 emit hunks (sender decision: Mailbox in flamewm-api), consolidation.
 - Nothing built or tested. Local commit 2aaa31c09 is slice 1; later slices uncommitted.
 - PUSH BLOCKER: .githooks/pre-push runs 'cargo fmt --all --check' and python3 tools/architecture_guard.py; both are forbidden in the source-only phase (python3 also by user rule). Commits stay local: 2aaa31c09, 836ee17a9 + manifest commit.
@@ -33,7 +33,7 @@
 ## Open blockers (parent, 2026-12-11, post first compile)
 - First compile + dev .deb succeeded (one-time exception). Nothing executed/tested.
 - game_mode.rs cut-over: blocked on policy decision (fullscreen_active vs focused&&Fullscreen), session epoch, status producer + change signal in both WMs.
-- Worker body (--resource-worker) stays exit 69: no production Capabilities probe, no Prefs source, SystemdSweepIo::context returns no live session tokens (stop-release unsafe), idle lock hold makes compositor supervise() return JournalLocked. Unit file must not ship.
+- Worker body (--resource-worker) removed; no worker unit exists. Open items: no production Capabilities probe, no Prefs source, SystemdSweepIo::context returns no live session tokens (stop-release unsafe), idle lock hold makes compositor supervise() return JournalLocked. Unit file must not ship.
 - Sweep ReadUnit/MutationGate deadlock: fixed in source (ReadAccess, Reason::NoSuchUnit); UNBUILT after the fix.
 - Push blocked: pre-push needs cargo fmt + python3.
 

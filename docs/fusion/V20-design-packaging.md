@@ -41,20 +41,11 @@ instance alone. The worker's cgroup must contain only the worker and its own
 helpers, not application processes. No `[Install]` section: do not globally
 enable this template.
 
-Added `packaging/systemd/user/flamewm-resource-worker@.service`:
+Retired: the proposed `packaging/systemd/user/flamewm-resource-worker@.service`
+(`ExecStart=... --resource-worker`, `ExecStopPost=... --resource-recover`) is
+removed. No worker unit exists; lease custody runs inside the compositor.
 
-```ini
-[Unit]
-Description=FlameWM resource worker for session %i
-
-[Service]
-Type=exec
-ExecStart=/usr/bin/flamewm-session --resource-worker --session-token=%i
-ExecStopPost=/usr/bin/flamewm-session --resource-recover --session-token=%i
-TimeoutStopSec=30s
-```
-
-The modes are proposed interfaces, not current interfaces. Recovery must be
+The recover mode is a proposed interface, not a current one. Recovery must be
 bounded within the stop timeout, report nonzero on unresolved work, retain the
 private runtime journal, and never start a compositor or policy worker. The
 supervisor starts this exact instance only after establishing the session
@@ -73,36 +64,14 @@ write-ahead identity and operation state. No separate recovery binary is
 specified by this design. Complete those interfaces and supervision first;
 do not treat the template as a functioning recovery mechanism.
 
-Add to `packaging/install-manifest.txt` next to the existing session target:
+The worker unit is withdrawn: no install-manifest, `scripts/package` check or staging entry is added for it.
 
-```diff
- packaging/systemd/user/flamewm-session.target    usr/lib/systemd/user/flamewm-session.target
-+packaging/systemd/user/flamewm-resource-worker@.service    usr/lib/systemd/user/flamewm-resource-worker@.service
-```
-
-Add to the explicit source checks and staging in `scripts/package`:
-
-```diff
-     "$ROOT/packaging/install-manifest.txt" \
-+    "$ROOT/packaging/systemd/user/flamewm-resource-worker@.service" \
-     "$ROOT/packaging/debian/control.in" \
-```
-
-```diff
- install -m 0755 "$ROOT/scripts/flamewm-session-systemd.sh" "$STAGE$LIBEXECDIR/flamewm-session-systemd.sh"
-+install -d -m 0755 "$STAGE/usr/lib/systemd/user"
-+install -m 0644 "$ROOT/packaging/systemd/user/flamewm-resource-worker@.service" \
-+    "$STAGE/usr/lib/systemd/user/flamewm-resource-worker@.service"
- install -m 0755 "$ROOT/tools/flamewm_desktop_services.py" "$STAGE$LIBEXECDIR/flamewm-desktop-services"
-```
-
-The release staging path above installs the binary in `/usr/bin`. Source
+The release staging path installs the binary in `/usr/bin`. Source
 installs can use a different `--prefix`, and the current rewrite in `install.sh`
-only scans `usr/share`. Extend it so the unit executes the matching binary:
+only scans `usr/share`. Any future packaged unit must be rewritten the same way:
 
 ```diff
          run find "$STAGE/usr/share" \( -name '*.desktop' -o -name '*.service' \) -exec sed -i "s|/usr/|$PREFIX/|g" {} +
-+        run find "$STAGE/usr/lib/systemd/user" -name 'flamewm-resource-worker@.service' -exec sed -i "s|/usr/|$PREFIX/|g" {} +
 ```
 
 For a nonstandard prefix, discovery by the user manager is not guaranteed:
@@ -157,8 +126,7 @@ Add under the appropriate unreleased heading in `CHANGELOG.md` only after the
 corresponding implementation lands:
 
 ```markdown
-- Resource recovery: package a per-session worker unit with post-stop lease
-  recovery. Recovery and upgrade/removal safety are not runtime-verified;
+- Resource recovery: post-stop lease recovery via `flamewm-session --resource-recover`. Recovery and upgrade/removal safety are not runtime-verified;
   resource mutations remain disabled until the recovery gates are proven.
 ```
 
@@ -187,7 +155,7 @@ run, install or Git command was run. Every hunk below is a design target.
 - Today `main()` installs the panic hook and last-gasp hook, then only checks
   `env::args().nth(1) == "--check"`. Any other argument falls through to
   `execute()`, which forwards `env::args().skip(1)` into `build_launch_plan`.
-  So `--resource-worker` or `--resource-recover` today would start a full
+  So `--resource-recover` today would start a full
   session. This is the defect the unit file exposes.
 - `crates/flamewm-wm/src/bin/flamewm.rs` (WM) and
   `crates/flamewm-shell/src/main.rs` (shell, `--quick-control-host` only) are
@@ -199,8 +167,10 @@ run, install or Git command was run. Every hunk below is a design target.
   `SweepIo` has `context`, `observe`, `restore`. Journal:
   `crates/flamewm-platform/src/resource_journal.rs` `Journal::open(&Path)`,
   `try_lock(&self) -> LockGuard`, `read`, `write`.
-- No worker loop exists anywhere in the tree. `--resource-worker` has no
-  implementation to dispatch to.
+- No worker process or worker unit exists. Decision: lease custody lives inside
+  the compositor (`supervise()` in `resource_supervisor.rs`). The
+  `--resource-worker` arm and `packaging/systemd/user/flamewm-resource-worker@.service`
+  were retired; `--resource-recover` is the only session-binary recovery mode.
 
 ### Hunk 1: strict early dispatch (flamewm-session.rs)
 
@@ -218,7 +188,6 @@ const EXIT_UNRESOLVED: i32 = 1;
 const EXIT_USAGE: i32 = 64;        // EX_USAGE: unknown or malformed argv
 const EXIT_CONFIG: i32 = 78;       // EX_CONFIG: no XDG_RUNTIME_DIR, journal open or boot id failure
 const EXIT_TEMPFAIL: i32 = 75;     // EX_TEMPFAIL: journal lock busy, retry later
-const EXIT_NO_WORKER: i32 = 69;    // EX_UNAVAILABLE: worker role not implemented
 
 /// Returns `Some(code)` for every non-session invocation. `None` means the normal
 /// session path, reachable only with no arguments or exactly `--check`.
@@ -229,10 +198,6 @@ fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
     };
     match text.as_slice() {
         [] | ["--check"] => None,
-        ["--resource-worker", token] => match parse_session_token(token) {
-            Some(_) => Some(EXIT_NO_WORKER),
-            None => Some(EXIT_USAGE),
-        },
         ["--resource-recover", token] => match parse_session_token(token) {
             Some(t) => Some(run_resource_recover(t)),
             None => Some(EXIT_USAGE),
@@ -259,9 +224,9 @@ fn main() {
     let fallback = fallback_log_path(getuid().as_raw());
 ```
 
-The unit passes two argv elements, `--resource-worker` and
-`--session-token=%i`, which is the shape the two-element arms match. Any other
-shape, including a single `--session-token=` element or extra flags, is 64.
+The recover arm takes two argv elements, `--resource-recover` and
+`--session-token=<n>`. Any other shape, including a single `--session-token=`
+element or extra flags, is 64.
 
 ### Hunk 2: recover mode (flamewm-session.rs)
 
@@ -327,7 +292,6 @@ impl SweepIo for ObservationOnlySweepIo {
 | 0 | Recover ran; no leases, conflicts, restore failures or journal error remain |
 | 1 | Recover ran; unresolved work retained (expected while gates are closed) |
 | 64 | Unknown flag, extra argument, malformed or zero token, non-UTF-8 argv |
-| 69 | `--resource-worker`: role not implemented; no session started |
 | 75 | Journal lock busy; retry |
 | 78 | Missing `XDG_RUNTIME_DIR`, journal open failure, or unreadable boot id |
 | `--check` | Unchanged: 0 OK, 1 cannot start, 2 starts with fallbacks |
@@ -339,37 +303,12 @@ A normal session start with no arguments is unchanged.
 These are the hunks from the sections above, gathered here. They are not applied.
 Actuation stays off until the gaps below are closed.
 
-1. `packaging/install-manifest.txt`, after the session target line:
-```diff
- packaging/systemd/user/flamewm-session.target    usr/lib/systemd/user/flamewm-session.target
-+packaging/systemd/user/flamewm-resource-worker@.service    usr/lib/systemd/user/flamewm-resource-worker@.service
-```
-2. `scripts/package`, explicit source check list:
-```diff
-     "$ROOT/packaging/install-manifest.txt" \
-+    "$ROOT/packaging/systemd/user/flamewm-resource-worker@.service" \
-```
-3. `scripts/package`, staging after `flamewm-session-systemd.sh` install:
-```diff
-+install -d -m 0755 "$STAGE/usr/lib/systemd/user"
-+install -m 0644 "$ROOT/packaging/systemd/user/flamewm-resource-worker@.service" \
-+    "$STAGE/usr/lib/systemd/user/flamewm-resource-worker@.service"
-```
-4. `install.sh` prefix rewrite, for custom prefixes:
-```diff
-         run find "$STAGE/usr/share" \( -name '*.desktop' -o -name '*.service' \) -exec sed -i "s|/usr/|$PREFIX/|g" {} +
-+        run find "$STAGE/usr/lib/systemd/user" -name 'flamewm-resource-worker@.service' -exec sed -i "s|/usr/|$PREFIX/|g" {} +
-```
-5. Unit file `packaging/systemd/user/flamewm-resource-worker@.service`: no text change.
-   Its `ExecStart` and `ExecStopPost` argv match Hunk 1. Hunk 1 makes
-   `--resource-worker` exit 69 without starting a session, so the unit is no
-   longer unsafe in the way it was. It still does nothing useful until the
-   worker exists. Do not enable the template; there is no `[Install]`.
+1. Worker unit hunks (manifest, `scripts/package` checks and staging): withdrawn. No worker unit is packaged.
+2. Unit file `packaging/systemd/user/flamewm-resource-worker@.service`: retired and deleted. No worker unit exists.
 
 ### Gaps (must close before actuation)
 
-- `--resource-worker` has no implementation. Exit 69 is a stub, and
-  `scripts/flamewm-session-recovery` (manifest line 61) is an unrelated name; do not confuse them.
+- Recovery actuation is still gated on the lease journal and conditional restore. `scripts/flamewm-session-recovery` (manifest line 61) is an unrelated name.
 - The unit passes `%i` as an arbitrary instance token. `run_sweep` needs a `u64`
   and the design promises a restricted alphabet. Pick one: decimal `u64` in the
   unit, or a hashed token. Hunk 1 accepts only decimal.

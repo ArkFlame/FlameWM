@@ -101,7 +101,6 @@ const EXIT_UNRESOLVED: i32 = 1;
 const EXIT_USAGE: i32 = 64; // EX_USAGE: unknown or malformed argv
 const EXIT_CONFIG: i32 = 78; // EX_CONFIG: no XDG_RUNTIME_DIR, journal open or boot id failure
 const EXIT_TEMPFAIL: i32 = 75; // EX_TEMPFAIL: journal lock busy, retry later
-const EXIT_NO_WORKER: i32 = 69; // EX_UNAVAILABLE: worker role not implemented
 
 /// Returns `Some(code)` for every non-session invocation. `None` means the normal
 /// session path, reachable only with no arguments or exactly `--check`.
@@ -112,10 +111,6 @@ fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
     };
     match text.as_slice() {
         [] | ["--check"] => None,
-        ["--resource-worker", token] => match parse_session_token(token) {
-            Some(_) => Some(resource_worker_unavailable()),
-            None => Some(EXIT_USAGE),
-        },
         ["--resource-recover", token] => match parse_session_token(token) {
             Some(t) => Some(run_resource_recover(t)),
             None => Some(EXIT_USAGE),
@@ -131,13 +126,6 @@ fn parse_session_token(arg: &str) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok().filter(|t| *t != 0)
-}
-
-/// The worker role has no owner loop yet: `Coordinator` is caller-driven and no fact source or
-/// action executor is wired. Starting nothing and reporting why is the only honest result.
-fn resource_worker_unavailable() -> i32 {
-    eprintln!("flamewm-session: --resource-worker is not implemented; no session started");
-    EXIT_NO_WORKER
 }
 
 /// Monotonic milliseconds since boot, the clock `run_sweep` expects.
