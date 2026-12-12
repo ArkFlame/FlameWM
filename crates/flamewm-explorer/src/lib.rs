@@ -36,6 +36,10 @@ pub mod view;
 #[rustfmt::skip]
 pub mod jobs;
 pub mod progress;
+/// Marquee row-span arithmetic. The file lives under `src/app/` (the marquee owner) but belongs to
+/// the library, where the band selection state is defined.
+#[path = "app/marquee.rs"]
+mod marquee;
 /// Row widgets in the template. The list viewport decides how many of them are shown.
 pub const ROW_SLOTS: usize = 24;
 
@@ -273,11 +277,6 @@ struct BandDrag { base: HashSet<PathBuf>, pre: HashSet<PathBuf>, applied: Option
 #[derive(Clone, Debug)]
 struct BandApplied { rows: Option<(usize, usize)>, scroll: usize, search: String, revision: u64, selected_len: usize }
 
-/// Inclusive window slots of a band; an empty range when there is no band.
-fn band_span(rows: Option<(usize, usize)>) -> std::ops::RangeInclusive<usize> {
-    match rows { Some((lo, hi)) => lo..=hi, None => 1..=0 }
-}
-
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub selected_paths: HashSet<PathBuf>,
@@ -429,17 +428,30 @@ impl Tab {
             if additive {self.toggle_selection(target);} else {self.select_one(target);}
             return;
         };
-        let query=&self.search;
-        let range=self.entries.iter().filter(|e| {
-            entry_matches(e, query)
-        }).skip(start.min(target_index)).take(start.abs_diff(target_index)+1)
-            .map(|e|e.path.clone());
+        // Read the range from the cached match index: filtering the listing from its start on
+        // every shift-click walked every row above the anchor. Without a query the rows are the
+        // entries themselves, so the range is one slice with no index build.
+        let (lo,hi)=(start.min(target_index),start.max(target_index));
+        let range=if self.search.is_empty() {
+            self.entries.get(lo..=hi).unwrap_or_default().iter().map(|entry|entry.path.clone()).collect::<Vec<_>>()
+        } else {
+            self.with_matches(|rows| rows.get(lo..=hi).unwrap_or_default().iter()
+                .filter_map(|&row|self.entries.get(row)).map(|entry|entry.path.clone()).collect::<Vec<_>>())
+        };
         if !additive {self.selected_paths.clear();}
         self.selected_paths.extend(range);
         self.selected=Some(target);
     }
     pub fn select_all_filtered(&mut self) {
-        self.selected_paths=self.visible().map(|e|e.path.clone()).collect();
+        // With a query active, read the cached match index instead of re-testing every entry; an
+        // empty query matches everything, so the listing is taken directly with no index build.
+        let all=if self.search.is_empty() {
+            self.entries.iter().map(|entry|entry.path.clone()).collect()
+        } else {
+            self.with_matches(|rows| rows.iter().filter_map(|&row|self.entries.get(row))
+                .map(|entry|entry.path.clone()).collect())
+        };
+        self.selected_paths=all;
         self.selected=self.entries.iter().find(|e|self.selected_paths.contains(&e.path)).map(|e|e.path.clone());
         self.anchor=self.selected.clone();
     }
@@ -451,10 +463,13 @@ impl Tab {
     pub fn clear_selection(&mut self) { self.selected_paths.clear();self.selected=None;self.anchor=None; }
     /// Select the window rows `from_row..=to_row` (slots relative to the scroll offset).
     pub fn select_vertical_band(&mut self, from_row: usize, to_row: usize, rows: usize) {
-        let (lo,hi)=(from_row.min(to_row),from_row.max(to_row));
-        let paths=self.visible_window(rows).into_iter().enumerate()
-            .filter(|(i,_)| (lo..=hi).contains(i))
-            .map(|(_,entry)|entry.path.clone()).collect::<Vec<_>>();
+        let start=self.window_start(rows);
+        let window_len=rows.min(self.filtered_count().saturating_sub(start));
+        // Clamp the slot span once and fetch exactly those rows; enumerating the whole window only
+        // to drop every row outside the band does work proportional to the viewport for a band
+        // that is usually a few rows.
+        let paths=marquee::clamp_span(Some((from_row,to_row)),window_len)
+            .map_or_else(Vec::new,|span|marquee::visible_paths(self,start,span));
         self.selected=paths.first().cloned();
         self.anchor=self.selected.clone();
         self.selected_paths=paths.into_iter().collect();
@@ -485,11 +500,11 @@ impl Tab {
     pub fn band_update(&mut self, desired: Option<(usize, usize)>, rows: usize) -> bool {
         let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), pre: HashSet::new(), applied: None, additive: false });
         let start = self.window_start(rows);
-        let window_len = self.visible_slice(start, rows).len();
-        let wanted = desired.and_then(|(a, b)| {
-            let lo = a.min(b);
-            (lo < window_len).then(|| (lo, a.max(b).min(window_len - 1)))
-        });
+        // Window length by arithmetic: the filtered rows from `start`, capped at the viewport.
+        // Reading `visible_slice(start, rows).len()` would skip over every row above the window on
+        // each pointer motion.
+        let window_len = rows.min(self.filtered_count().saturating_sub(start));
+        let wanted = marquee::clamp_span(desired, window_len);
         let valid = drag.applied.as_ref().is_some_and(|a| {
             a.scroll == start && a.revision == self.revision && a.search == self.search && a.selected_len == self.selected_paths.len()
         });
@@ -500,30 +515,38 @@ impl Tab {
             self.band = Some(drag);
             return false;
         }
-        let changed = !valid || previous != wanted;
+        // Reaching this point always means the applied rows changed: the unchanged case returned
+        // above.
         if valid {
-            let mut leave = Vec::new();
-            let mut enter = Vec::new();
-            for i in band_span(previous).filter(|i| !band_span(wanted).contains(i)) {
-                leave.extend(self.visible_path_at(start + i));
+            // One window slice per changed range: each row of a range is fetched by index
+            // arithmetic, never by walking the listing for every band row.
+            let diff = marquee::span_diff(previous, wanted);
+            for span in diff.leave.into_iter().flatten() {
+                for path in marquee::visible_paths(self, start, span) {
+                    if !drag.base.contains(&path) { self.selected_paths.remove(&path); }
+                }
             }
-            for i in band_span(wanted).filter(|i| !band_span(previous).contains(i)) {
-                enter.extend(self.visible_path_at(start + i));
+            for span in diff.enter.into_iter().flatten() {
+                let paths = marquee::visible_paths(self, start, span);
+                self.selected_paths.extend(paths);
             }
-            for path in leave {
-                if !drag.base.contains(&path) { self.selected_paths.remove(&path); }
+            // The basis holds: record the moved rows and the selection size in place instead of
+            // rebuilding `BandApplied` (and cloning the query) on every pointer motion.
+            if let Some(applied) = drag.applied.as_mut() {
+                applied.rows = wanted;
+                applied.selected_len = self.selected_paths.len();
             }
-            self.selected_paths.extend(enter);
         } else {
-            let window: Vec<PathBuf> = self.visible_window(rows).into_iter().map(|entry| entry.path.clone()).collect();
+            // The basis moved (scroll, query, listing or outside selection): rewrite the band from
+            // the base, fetching only the band range instead of the whole window.
             let mut selection = drag.base.clone();
-            if let Some((lo, hi)) = wanted { selection.extend(window[lo..=hi].iter().cloned()); }
+            if let Some(span) = wanted { selection.extend(marquee::visible_paths(self, start, span)); }
             self.selected_paths = selection;
+            drag.applied = Some(BandApplied { rows: wanted, scroll: start, search: self.search.clone(), revision: self.revision, selected_len: self.selected_paths.len() });
         }
-        drag.applied = Some(BandApplied { rows: wanted, scroll: start, search: self.search.clone(), revision: self.revision, selected_len: self.selected_paths.len() });
-        if changed { self.band_epoch += 1; }
+        self.band_epoch += 1;
         self.band = Some(drag);
-        changed
+        true
     }
     /// Right-click ends the drag without a commit: the base selection comes back.
     pub fn band_cancel(&mut self) {
@@ -544,11 +567,9 @@ impl Tab {
         self.band_update(desired, rows);
         self.band = None;
         let start = self.window_start(rows);
-        let window_len = self.visible_slice(start, rows).len();
-        let first = desired.and_then(|(a, b)| {
-            let lo = a.min(b);
-            (lo < window_len).then(|| self.visible_path_at(start + lo)).flatten()
-        });
+        let window_len = rows.min(self.filtered_count().saturating_sub(start));
+        let first = marquee::clamp_span(desired, window_len)
+            .and_then(|(lo, _)| self.visible_path_at(start + lo));
         let kept = self.selected.clone().filter(|path| self.selected_paths.contains(path))
             .or_else(|| self.selected_paths.iter().min().cloned());
         let focus = first.or(kept);
