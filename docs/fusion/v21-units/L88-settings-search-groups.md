@@ -1,4 +1,4 @@
-V21-DONE
+V21-OPEN
 # L88-settings-search-groups
 
 ## Ownership
@@ -11,19 +11,18 @@ Settings grouped search: results show section headers (group by page) with a com
 * Active owner: `crates/flamewm-settings/src/search_field.rs`; search data lives in `FIELD_SEARCH`, and keyed projection is `SettingsApp::keyed_section` in `app_impl_2.rs`.
 * `app_impl_1.rs:1159-1193` hashes projection inputs and calls `keyed_section` for `nav-rows`.
 * `.vendor/**` has no applicable reference corpus in this checkout; no upstream path, revision, or license is available.
-* `field_match_groups` currently provides a single aggregate Settings group with matched page count; HTML has the header slot. Full page-grouped visible projection and keyed DOM wiring remain partial.
+* Search row projection and shared `keyed_section` live in `app_impl_2.rs`, outside source ownership; first-match selection lives in `app_impl_2.rs`/`app_impl_1.rs`. Shared implementation request is in the unit hub.
 
 ## Changed
-* `crates/flamewm-settings/src/search_field.rs`: add aggregate matched-page count projection.
-* `ui/settings.html`: add group heading/count nodes.
+* `crates/flamewm-settings/src/search_field.rs`: project matching pages with titles and compact counts.
+* `ui/settings.html`: add per-page group heading/count nodes.
 
 ## Status / blockers
-* Partial: group header exists but is not wired to runtime projection; per-page headers and first-match keyboard focus are not implemented.
-* No tests/build/checks run, as explicitly forbidden.
+* Partial pending hub integration: group nodes exist but require keyed runtime projection and first-match focus wiring.
+* No tests/build/checks run, as explicitly forbidden. Nothing compiled or tested.
 
 ## Next worst source-confirmed problems
-* Wire group visibility/count with the keyed nav-row projection in `app_impl_2.rs` (outside assigned code ownership; only `.hub.md` may record shared changes).
-* Render separate page-group headers around matching page rows and focus the first match.
+* Apply the shared Rust integration specified in `L88-settings-search-groups.hub.md`.
 
 ## Future acceptance observations (not tests)
 * Matching searches display one header per matching page-group with compact counts.

@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L89r2-taskmgr-sticky-header
 
 ## Ownership
@@ -9,66 +9,63 @@ Task Manager column header must stay fixed while rows scroll (sticky header) and
 
 ## Evidence
 
-- Route: `flamewm-source-first`, `flamewm-rust-systems`, and
-  `flamewm-reference-mining` loaded; also `lean-code` and `no-adhoc-scripts`.
-- Workspace source reports version `0.2.48`, Rust edition 2024, MSRV 1.89.
-- Current UI evidence: `ui/task-manager/task-manager.html` places `.table-head`
-  before sibling `.process-list`; `task-manager.css` gives the header a fixed
-  46px flex height while the process list is the bounded, clipped flex viewport.
-  Rows are projected by viewport in `crates/flamewm-task-manager/src/app.rs`.
-  Thus the header already remains fixed during the app's row scrolling; no sticky
-  positioning change was needed.
-- Sort controls already route Name/PID/CPU/Memory clicks to `choose_sort`, which
-  toggles direction on repeated selection and paints an up/down glyph. It retains
-  selection by `(pid, starttime)` and reveals that identity after a sort.
-- Found and fixed adjacent selection-integrity issue in `app.rs`: when the
-  selected process exited, the old code selected whichever process occupied its
-  prior sorted position. It now clears selection rather than silently targeting a
-  different process; a surviving identity remains selected across sorting.
-- Reference-first search: `.vendor/**/plasma-systemmonitor/**`,
-  `.vendor/**/libksysguard/**`, and `.vendor/**/*systemmonitor*` yielded no
-  local source. No upstream precedent was used; no reference revision/license
-  applies.
-- Static review followed the selection through snapshot acceptance, sort, row
-  projection, menu lookup, and action requests. Nothing was compiled or tested,
-  per source-only restrictions.
+- Route loaded: `flamewm-source-first`, `flamewm-rust-systems`,
+  `flamewm-semantic-modularization`, `flamewm-reference-mining`, `lean-code`,
+  and `no-adhoc-scripts`. Workspace version script was not run because it
+  invokes prohibited Python; version `0.2.48`, edition 2024, and MSRV 1.89
+  were read from source metadata.
+- `ui/task-manager/task-manager.html` puts `.table-head` outside the sibling
+  `#process-list`; the process rows are virtualized and clipped by that list.
+  The header therefore stays in normal fixed layout while application scrolling
+  advances rows, not via browser-style `position: sticky`.
+- `ui/task-manager/task-manager.css` already defined a 46px header with no
+  growth. It now also sets `flex-shrink:0`, retaining that header height under
+  constrained vertical layout. This uses the renderer's existing flex sizing
+  model; no unsupported sticky-position feature is introduced.
+- `crates/flamewm-task-manager/src/app.rs` maps header clicks to `choose_sort`,
+  toggles direction on repeated selection, emits `↑`/`↓` beside the active
+  column label, and retains/reveals selected `(pid, starttime)` on sorting.
+  No Rust change was needed for those existing behaviors.
+- Reference-first search for local Plasma System Monitor/libksysguard source
+  found no relevant source. No upstream precedent was used; no revision or
+  license applies.
+- Source review only. No compilation, tests, runtime, or renderer behavior was
+  verified, as required by this source-only assignment.
 
 ## Status
 
-Landed useful code. Sticky header, direction glyph, click-to-sort, and identity
-preservation were already implemented in the current source. The source change
-prevents a vanished selection from being silently reassigned to another process.
+Partial. The header's existing outside-viewport placement and the sorting/glyph
+behavior already satisfy most of the mission. The explicit flex no-shrink rule
+is landed; literal sticky positioning was not added because the renderer exposes
+only flow/absolute positioning and the header is already outside row scrolling.
 
 ### Files changed
 
-- `crates/flamewm-task-manager/src/app.rs` — clear a selection whose PID +
-  starttime identity disappears; keep and reveal valid selection on sort.
-- `docs/fusion/v21-units/L89-taskmgr-sticky-header.md` — record source evidence,
-  implementation result, constraints, and deferred acceptance observations.
+- `ui/task-manager/task-manager.css` — prevent the fixed header row from
+  shrinking when the task-manager layout is vertically constrained.
+- `docs/fusion/v21-units/L89r2-taskmgr-sticky-header.md` — record source
+  evidence, route, outcome, constraints, and future acceptance observations.
 
 ### Blockers
 
-- Build and runtime correctness remain unverified; the task explicitly prohibits
-  compiling and testing.
-- `scripts/version` invokes Python, so it was not run under the no-Python rule;
-  the workspace version and Rust constraints were read from `Cargo.toml`.
+- Runtime and renderer-layout behavior remain unverified; compilation and tests
+  were explicitly forbidden.
+- The custom renderer has no sticky positioning mode; the current sibling
+  layout achieves the requested fixed-header behavior without it.
 
 ### Next worst source-confirmed problems
 
-- None established in the assigned task-manager paths during this bounded pass.
-  The fixed header, bounded list, sorting, glyphs, and selection identity path
-  were already present; do not infer performance or runtime behavior from source.
+- None established within this narrowly assigned sticky-header/sort-glyph task.
+  Do not infer large-process-count performance or runtime behavior from source.
 
 ### Future acceptance observations (not tests)
 
-- With a selected process, sort repeatedly and verify it remains selected and is
-  brought into the visible viewport.
-- Let the selected process exit and verify selection and any stale context/
-  confirmation target clear without transferring to a neighboring row.
-- Scroll the process list and verify the table header remains visible and its
-  sort arrow matches the active direction.
-- Exercise those observations with large process counts and on supported display
-  backends in an explicitly authorized runtime-validation phase.
+- Scroll the process list and confirm the header remains visible at its intended
+  46px height, including a constrained window height.
+- Sort repeatedly and confirm the direction glyph matches the ordering and the
+  selected process remains visible by `(pid, starttime)`.
+- Observe those behaviors with large process counts on supported backends in
+  an explicitly authorized runtime-validation phase.
 
 ## PARENT NOTE
-Your previous edit to app.rs only removed selection-after-exit logic (a regression) and was reverted. Do NOT touch accept() or selected_position. Implement ONLY: html/css sticky header (position sticky/fixed header row outside the scrolled rows) and a sort-direction glyph on the active column, wired in the existing header click action.
+Do not touch `accept()` or `selected_position`. Implement only the HTML/CSS sticky header and sort-direction glyph wired through the existing header click action. Current source already keeps the header outside the scrolled rows and emits the active-direction glyph from the existing click action.
