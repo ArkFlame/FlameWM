@@ -634,6 +634,7 @@ impl ShellLoop {
             return self.shell.network_system_action_for_path("", true, false);
         }
         if action == "network.disconnect" {
+            self.network_secret.clear();
             return self.shell.network_system_action_for_path("", false, true);
         }
         if let Some(slot) = action
@@ -648,10 +649,18 @@ impl ShellLoop {
                 .network_system_action_for_path(&path, false, false);
         }
         if action == "network.secret.cancel" {
-            return self.network_secret_request(false);
+            let request = self.network_secret_request(false);
+            if request.is_none() {
+                self.network_secret.clear();
+            }
+            return request;
         }
         if action == "network.secret.submit" {
-            return self.network_secret_request(true);
+            let request = self.network_secret_request(true);
+            if request.is_none() {
+                self.network_secret.clear();
+            }
+            return request;
         }
         None
     }

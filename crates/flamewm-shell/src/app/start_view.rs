@@ -236,6 +236,9 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         delta: isize,
     ) -> Result<(), UiBackendError> {
+        if delta == 0 {
+            return Ok(());
+        }
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
         // list serves both the edge test and the header map.
