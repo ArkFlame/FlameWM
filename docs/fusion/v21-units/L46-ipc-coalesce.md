@@ -1,5 +1,5 @@
 V21-OPEN
-# R26-ipc-coalesce
+# L46-ipc-coalesce
 
 ## Ownership
 flamewm-control-*, shell IPC publishers (L32 owns x11 reactor files; you own control crates + shell publishers).

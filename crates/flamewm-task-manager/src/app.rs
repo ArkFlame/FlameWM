@@ -75,7 +75,9 @@ pub(super) struct Application {
     query: String,
     first: usize,
     selected: Option<(u32, u64)>,
-    hovered: Option<usize>,
+    /// Hovered process identity, not its slot: a sample re-sort or a scroll moves rows between
+    /// slots, and the highlight must stay on the process under the pointer.
+    hovered: Option<(u32, u64)>,
     rows: Vec<(u32, u64)>,
     /// Formatted cells for the visible row slots, indexed by slot.
     row_text: Vec<RowText>,
@@ -516,7 +518,7 @@ impl Application {
             let memory_share = 100.0 * p.rss_kib as f64 / total as f64;
             let background = if self.selected == Some((p.pid, p.start)) {
                 RowBackground::Selected(accent)
-            } else if self.hovered == Some(slot) {
+            } else if self.hovered == Some((p.pid, p.start)) {
                 RowBackground::Hovered(accent)
             } else {
                 RowBackground::Clear
@@ -587,7 +589,13 @@ impl Application {
             .selected_process()
             .map(|process| (process.pid, process.nice, Arc::clone(&process.name)))
         else {
-            return Ok(());
+            // The selected process exited (or its PID was recycled): a menu that still names it
+            // would offer an action on a stale identity, so close both menus instead.
+            self.context = false;
+            self.confirm = false;
+            self.menu_text = None;
+            doc.visible("context", false)?;
+            return doc.visible("confirm", false);
         };
         // The menu strings depend only on PID, nice value and name. A sample that leaves them
         // unchanged (the usual case while a menu stays open) keeps the strings already in the document.
@@ -669,23 +677,26 @@ impl Application {
                 .action
                 .strip_prefix("tm.row.")
                 .and_then(|slot| slot.parse::<usize>().ok())
-                .filter(|slot| *slot < self.rows.len());
+                .and_then(|slot| self.rows.get(slot).copied());
             if next != self.hovered {
                 let previous = std::mem::replace(&mut self.hovered, next);
                 let accent = accent_color(&self.theme);
-                // One reused id buffer for the two rows that changed highlight.
+                // One reused id buffer for the two rows that changed highlight. The identity is
+                // resolved back to its current slot: a sample may have reordered rows since the
+                // pointer event was produced, and the highlight belongs to the process.
                 let mut id = String::with_capacity(16);
-                for slot in [previous, next].into_iter().flatten() {
+                for identity in [previous, next].into_iter().flatten() {
+                    let Some(slot) = self.rows.iter().position(|&row| row == identity) else {
+                        continue;
+                    };
                     id.clear();
                     let _ = write!(id, "row-{slot}");
-                    if let Some((pid, start)) = self.rows.get(slot).copied() {
-                        if self.selected == Some((pid, start)) {
-                            doc.background(&id, UiColor::from_rgb(accent, 60))?;
-                        } else if next == Some(slot) {
-                            doc.background(&id, UiColor::from_rgb(accent, 32))?;
-                        } else {
-                            doc.background_clear(&id)?;
-                        }
+                    if self.selected == Some(identity) {
+                        doc.background(&id, UiColor::from_rgb(accent, 60))?;
+                    } else if next == Some(identity) {
+                        doc.background(&id, UiColor::from_rgb(accent, 32))?;
+                    } else {
+                        doc.background_clear(&id)?;
                     }
                 }
             }
@@ -760,8 +771,17 @@ impl Application {
         }
         let name = key.key.to_lowercase();
         if self.confirm {
-            if name == "escape" {
-                self.confirm = false;
+            match name.as_str() {
+                "escape" => self.confirm = false,
+                // Enter confirms the same action as the mouse path; the worker re-checks the
+                // PID/start-time identity before touching the process.
+                "return" | "enter" => {
+                    self.confirm = false;
+                    if let Some((pid, start)) = self.selected {
+                        self.enqueue(ProcessRequest::Terminate { pid, start });
+                    }
+                }
+                _ => {}
             }
             return self.paint(doc);
         }
@@ -805,24 +825,24 @@ impl Application {
                     if len == 0 {
                         return Ok(());
                     }
-                    let pos = self
-                        .selected
-                        .and_then(|identity| {
-                            self.hits.iter().position(|&i| {
-                                let p = &self.snapshot.processes[i];
-                                (p.pid, p.start) == identity
-                            })
+                    let pos = self.selected.and_then(|identity| {
+                        self.hits.iter().position(|&i| {
+                            let p = &self.snapshot.processes[i];
+                            (p.pid, p.start) == identity
                         })
-                        .unwrap_or(0);
+                    });
                     let step = match name.as_str() {
                         "page_up" | "page_down" | "prior" | "next" => self.viewport,
                         _ => 1,
                     };
-                    let index = match name.as_str() {
-                        "home" => 0,
-                        "end" => len - 1,
-                        "up" | "page_up" | "prior" => pos.saturating_sub(step),
-                        _ => (pos + step).min(len - 1),
+                    // With nothing selected every navigation key lands on a row: Down/PageDown
+                    // start at the top instead of skipping it, End at the bottom.
+                    let index = match (pos, name.as_str()) {
+                        (_, "home") => 0,
+                        (_, "end") => len - 1,
+                        (Some(pos), "up" | "page_up" | "prior") => pos.saturating_sub(step),
+                        (Some(pos), _) => (pos + step).min(len - 1),
+                        (None, _) => 0,
                     };
                     let proc_index = self.hits[index];
                     let p = &self.snapshot.processes[proc_index];

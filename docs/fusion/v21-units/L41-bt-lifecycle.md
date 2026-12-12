@@ -1,5 +1,5 @@
 V21-OPEN
-# R16-bt-lifecycle
+# L41-bt-lifecycle
 
 ## Ownership
 bluetooth backend + shell bluetooth projection (L22 edits concurrently; re-read before edits).

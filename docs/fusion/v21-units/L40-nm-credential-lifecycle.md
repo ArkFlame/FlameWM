@@ -1,5 +1,5 @@
 V21-OPEN
-# R15-nm-credential-lifecycle
+# L40-nm-credential-lifecycle
 
 ## Ownership
 flamewm-integrations-linux network_manager secret agent / activate paths, flamewm-api network DTO pending/auth states, shell network projection password prompt (re-read; L21/L35 edit the snapshot DTO concurrently, coordinate by re-reading before each edit).

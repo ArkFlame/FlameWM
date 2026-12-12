@@ -1,5 +1,5 @@
 V21-OPEN
-# R25-renderer-shared-cache
+# L45-renderer-shared-cache
 
 ## Ownership
 flamewm-render-* text/icon/geometry caches.

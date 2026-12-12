@@ -1,5 +1,5 @@
 V21-OPEN
-# R19-taskmgr-sampler
+# L42-taskmgr-sampler
 
 ## Ownership
 flamewm-task-manager sampler/sample_gate/model (L29 edits app.rs; you own sample*.rs, model.rs).

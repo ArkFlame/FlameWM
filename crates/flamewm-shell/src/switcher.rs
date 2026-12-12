@@ -189,7 +189,11 @@ impl AppliedSwitcher {
             open,
             immediate,
             selected,
-            entries: entries.iter().map(identity_entry).collect(),
+            entries: if open {
+                entries.iter().map(identity_entry).collect()
+            } else {
+                entries.iter().map(identity_entry_without_thumb).collect()
+            },
         }
     }
 
@@ -208,11 +212,13 @@ impl AppliedSwitcher {
             && self.immediate == immediate
             && self.selected == selected
             && self.entries.len() == entries.len()
-            && self
-                .entries
-                .iter()
-                .zip(entries)
-                .all(|(held, incoming)| same_signal_entry(held, incoming))
+            && self.entries.iter().zip(entries).all(|(held, incoming)| {
+                if open {
+                    same_signal_entry(held, incoming)
+                } else {
+                    same_entry_metadata(held, incoming)
+                }
+            })
     }
 }
 
@@ -234,6 +240,23 @@ fn identity_entry(entry: &SwitcherEntry) -> SwitcherEntry {
             },
         }),
     }
+}
+
+fn identity_entry_without_thumb(entry: &SwitcherEntry) -> SwitcherEntry {
+    SwitcherEntry {
+        title: entry.title.clone(),
+        app_id: entry.app_id.clone(),
+        minimised: entry.minimised,
+        other_workspace: entry.other_workspace,
+        thumb: None,
+    }
+}
+
+fn same_entry_metadata(held: &SwitcherEntry, incoming: &SwitcherEntry) -> bool {
+    held.title == incoming.title
+        && held.app_id == incoming.app_id
+        && held.minimised == incoming.minimised
+        && held.other_workspace == incoming.other_workspace
 }
 
 fn same_signal_entry(held: &SwitcherEntry, incoming: &SwitcherEntry) -> bool {

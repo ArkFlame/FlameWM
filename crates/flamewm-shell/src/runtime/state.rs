@@ -114,7 +114,17 @@ impl ShellRuntime {
                         *open, *immediate, *selected, entries,
                     ));
                     let mut entries = entries.clone();
-                    let previews = self.switcher_thumbs.resolve(&mut entries);
+                    let previews = if *open {
+                        self.switcher_thumbs.resolve(&mut entries)
+                    } else {
+                        // Closed switcher snapshots can still carry thumbnail pixels. Do not
+                        // resolve or retain them until the overlay is actually open.
+                        self.switcher_thumbs = Default::default();
+                        for entry in &mut entries {
+                            entry.thumb = None;
+                        }
+                        vec![None; entries.len()]
+                    };
                     self.switcher = Some(crate::switcher::SwitcherFrame {
                         open: *open,
                         immediate: *immediate,

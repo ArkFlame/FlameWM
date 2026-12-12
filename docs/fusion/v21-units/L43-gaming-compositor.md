@@ -1,5 +1,5 @@
 V21-OPEN
-# R22-gaming-compositor
+# L43-gaming-compositor
 
 ## Ownership
 flamewm-wm-wayland composition/copy/backdrop paths (L34 overlaps; coordinate: you own backdrop/blur paths, L34 owns pacing/scanout).
