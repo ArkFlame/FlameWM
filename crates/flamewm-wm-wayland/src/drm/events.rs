@@ -1170,16 +1170,17 @@ fn send_frame_callbacks_with(
         if !layer_gets_callback(powered_on, state.output_rect_on(&layer_name), answer) {
             continue;
         }
-        // Under this output's fullscreen cover the scene hides its Top, Bottom and Background layers (Overlay
-        // stays visible). A hidden layer is not on screen, so it takes the occluded cadence (`is_covered`).
-        let cover_here = crate::scene::walk_cover_on(state, layer_output).is_some();
+        // Only a genuinely opaque cover hides the lower layers visually. A translucent fullscreen
+        // surface still needs those layers' normal callback cadence so their content can keep moving.
+        let opaque_cover = crate::scene::walk_cover_on(state, layer_output)
+            .is_some_and(|cover| super::surface_opaque(state, cover));
         let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
             let surface = layer.layer_surface().wl_surface();
             if !has_pending_frame_callback(surface) {
                 continue;
             }
-            let hidden = cover_here
+            let hidden = opaque_cover
                 && matches!(
                     layer.layer(),
                     Layer::Top | Layer::Bottom | Layer::Background
