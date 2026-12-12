@@ -86,10 +86,13 @@ impl LauncherState {
     }
 
     /// Sets the transient pointer target for a visible row without changing keyboard selection.
-    /// Returns false for the same target or a slot that does not currently contain a result.
+    /// Returns false for the same target. A slot that holds no result clears the target instead.
     pub fn hover_slot(&mut self, slot: usize) -> bool {
-        if slot >= LAUNCHER_ROWS || self.first + slot >= self.count {
-            return false;
+        let Some(index) = self.first.checked_add(slot) else {
+            return self.clear_hover();
+        };
+        if slot >= LAUNCHER_ROWS || index >= self.count {
+            return self.clear_hover();
         }
         if self.hovered_slot == Some(slot) {
             return false;
@@ -163,8 +166,11 @@ impl LauncherState {
     /// when the selection is unchanged or the slot shows no result, so callers skip work.
     /// The window never scrolls: a hovered row is already visible.
     pub fn select_slot(&mut self, slot: usize) -> bool {
-        let index = self.first + slot;
-        slot < LAUNCHER_ROWS && self.selection.hover(index, self.count)
+        slot < LAUNCHER_ROWS
+            && self
+                .first
+                .checked_add(slot)
+                .is_some_and(|index| self.selection.hover(index, self.count))
     }
 
     /// Application at result index `index`, in the same order the rows are shown.
@@ -279,7 +285,6 @@ impl LauncherState {
             },
         )?;
         document.visible("launcher-empty", apps.is_empty())?;
-        document.visible("launcher-highlight", !apps.is_empty())?;
         self.project_highlight(document)?;
         self.project_hover(document)?;
         // WAI-ARIA 1.2 listbox of options; the selected option carries aria-selected="true".
