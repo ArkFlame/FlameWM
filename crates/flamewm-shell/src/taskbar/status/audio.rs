@@ -4,6 +4,7 @@ use flamewm_api::system::{
     AudioVolumeAction, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 use flamewm_control_core::ControlRequest;
+use flamewm_shell_core::status::AudioSettings;
 use flamewm_shell_core::{AudioPopoverModel, AudioView};
 
 use super::super::intent::StatusIntent;
@@ -12,6 +13,9 @@ use super::super::intent::StatusIntent;
 /// currently exposes only summary nodes, so paging selects which model rows
 /// are visible to callers; the model itself is never truncated.
 pub const AUDIO_SLOT_COUNT: usize = 3;
+
+/// One explicit boost press on a mixer row, in percent.
+pub const AUDIO_BOOST_STEP: u8 = 10;
 
 /// Rows materialized by the Audio Volume popup template (`audio-slot-1..4`).
 pub const AUDIO_POPUP_ROWS: usize = 4;
@@ -178,6 +182,39 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<AudioPopoverView> {
     })
 }
 
+/// Devices-tab rank: default output, other outputs, then inputs.
+fn endpoint_rank(endpoint: &AudioEndpointSnapshot) -> u8 {
+    match (endpoint.kind, endpoint.is_default) {
+        (AudioEndpointKind::Sink, true) => 0,
+        (AudioEndpointKind::Sink, false) => 1,
+        (AudioEndpointKind::Source, _) => 2,
+    }
+}
+
+/// Devices-tab order without allocating or sorting a pointer vector: three
+/// filtered passes over the provider slice, equivalent to a stable sort by
+/// [`endpoint_rank`] because each pass preserves provider order.
+fn ordered_endpoints(snapshot: &AudioSnapshot) -> impl Iterator<Item = &AudioEndpointSnapshot> {
+    (0..=2).flat_map(move |rank| {
+        snapshot
+            .endpoints()
+            .iter()
+            .filter(move |endpoint| endpoint_rank(endpoint) == rank)
+    })
+}
+
+/// Total rows on `tab`, without materializing row labels or ids.
+#[must_use]
+pub fn tab_row_count(
+    snapshot: &AudioSnapshot,
+    tab: flamewm_shell_core::status::AudioTab,
+) -> usize {
+    match tab {
+        flamewm_shell_core::status::AudioTab::Applications => snapshot.streams().len(),
+        flamewm_shell_core::status::AudioTab::Devices => snapshot.endpoints().len(),
+    }
+}
+
 /// Tab rows in popup order. Devices: default output, other outputs, then
 /// inputs (endpoints only). Applications: playback/recording streams.
 #[must_use]
@@ -185,7 +222,6 @@ pub fn tab_rows(
     snapshot: &AudioSnapshot,
     tab: flamewm_shell_core::status::AudioTab,
 ) -> Vec<RowSource> {
-    use flamewm_api::system::AudioEndpointKind;
     use flamewm_shell_core::status::AudioTab;
     match tab {
         AudioTab::Applications => snapshot
@@ -193,18 +229,7 @@ pub fn tab_rows(
             .iter()
             .map(RowSource::from_stream)
             .collect(),
-        AudioTab::Devices => {
-            let mut endpoints: Vec<_> = snapshot.endpoints().iter().collect();
-            endpoints.sort_by_key(|endpoint| match (endpoint.kind, endpoint.is_default) {
-                (AudioEndpointKind::Sink, true) => 0,
-                (AudioEndpointKind::Sink, false) => 1,
-                (AudioEndpointKind::Source, _) => 2,
-            });
-            endpoints
-                .into_iter()
-                .map(RowSource::from_endpoint)
-                .collect()
-        }
+        AudioTab::Devices => ordered_endpoints(snapshot).map(RowSource::from_endpoint).collect(),
     }
 }
 
@@ -229,14 +254,10 @@ pub fn visible_rows(
     }) {
         return rows;
     }
-    use flamewm_api::system::AudioEndpointKind;
     use flamewm_shell_core::status::AudioTab;
     // The window is computed from the row count, so only the visible rows build
     // their owned ids and labels; the full tab list used to be materialized first.
-    let total = match tab {
-        AudioTab::Applications => snapshot.streams().len(),
-        AudioTab::Devices => snapshot.endpoints().len(),
-    };
+    let total = tab_row_count(snapshot, tab);
     let (first, last) = flamewm_shell_core::status::visible_window(
         total,
         AUDIO_ROW_HEIGHT,
@@ -252,21 +273,12 @@ pub fn visible_rows(
             .take(shown)
             .map(RowSource::from_stream)
             .collect(),
-        AudioTab::Devices => {
-            // Same ordering as `tab_rows`: default output, other outputs, then inputs.
-            let mut endpoints: Vec<_> = snapshot.endpoints().iter().collect();
-            endpoints.sort_by_key(|endpoint| match (endpoint.kind, endpoint.is_default) {
-                (AudioEndpointKind::Sink, true) => 0,
-                (AudioEndpointKind::Sink, false) => 1,
-                (AudioEndpointKind::Source, _) => 2,
-            });
-            endpoints
-                .into_iter()
-                .skip(first)
-                .take(shown)
-                .map(RowSource::from_endpoint)
-                .collect()
-        }
+        // Same ordering as `tab_rows`: default output, other outputs, then inputs.
+        AudioTab::Devices => ordered_endpoints(snapshot)
+            .skip(first)
+            .take(shown)
+            .map(RowSource::from_endpoint)
+            .collect(),
     };
     VISIBLE_ROWS_CACHE.with(|cache| {
         *cache.borrow_mut() = Some((
@@ -513,6 +525,54 @@ impl RowSource {
             selected: self.selected,
         }
     }
+}
+
+/// True for input (source) endpoint rows: `endpoint:source:<id>`.
+#[must_use]
+pub fn row_is_input(row: &RowSource) -> bool {
+    row.id.starts_with("endpoint:source:")
+}
+
+/// Slider cap for one row: input devices allow the full explicit boost range
+/// ([`MAX_VOLUME_PERCENT`]) so a microphone can be raised above 100% without
+/// enabling the output "raise maximum" switch; every other row keeps that switch.
+#[must_use]
+pub fn row_max_percent(settings: AudioSettings, row: &RowSource) -> u8 {
+    if row_is_input(row) {
+        MAX_VOLUME_PERCENT
+    } else {
+        settings.max_percent()
+    }
+}
+
+/// Slider spec for one row at `value` under its own cap.
+#[must_use]
+pub fn row_slider_spec(
+    settings: AudioSettings,
+    row: &RowSource,
+    value: u8,
+) -> flamewm_ui_core::range::RangeSpec {
+    flamewm_ui_core::range::RangeSpec::new(
+        0.0,
+        f32::from(row_max_percent(settings, row)),
+        1.0,
+        f32::from(value),
+    )
+}
+
+/// One explicit boost press: raise the row by [`AUDIO_BOOST_STEP`], capped at
+/// [`MAX_VOLUME_PERCENT`]. `None` when the row is already at the cap or audio is
+/// unavailable, so a clamped press sends nothing.
+#[must_use]
+pub fn boost_request(snapshot: &SystemSnapshot, row: &RowSource) -> Option<ControlRequest> {
+    let percent = row
+        .volume_percent
+        .saturating_add(AUDIO_BOOST_STEP)
+        .min(MAX_VOLUME_PERCENT);
+    if percent == row.volume_percent {
+        return None;
+    }
+    system_action_for_row(snapshot, &row.id, Some(percent), None)
 }
 
 #[must_use]

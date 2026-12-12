@@ -8,8 +8,10 @@ pub(crate) fn scroll_audio_rows(snapshot: &mut QuickControlSnapshot, dy: f32) {
     if dy == 0.0 {
         return;
     }
-    let total =
-        crate::taskbar::status::audio::tab_rows(&snapshot.system.audio, snapshot.audio_tab).len();
+    let total = crate::taskbar::status::audio::tab_row_count(
+        &snapshot.system.audio,
+        snapshot.audio_tab,
+    );
     let max_rows = total.saturating_sub(AUDIO_POPUP_ROWS);
     let row = (snapshot.audio_scroll_offset / AUDIO_ROW_HEIGHT) as usize;
     let next = if dy > 0.0 {
@@ -109,7 +111,7 @@ pub(crate) fn audio_key_request(
         &row.id,
         row.volume_percent,
     );
-    let spec = snapshot.audio_settings.slider_spec(base);
+    let spec = crate::taskbar::status::audio::row_slider_spec(snapshot.audio_settings, &row, base);
     let percent = slider_key_value(key, spec)?.round() as u8;
     let request = crate::taskbar::status::audio::system_action_for_row(
         &snapshot.system,
@@ -145,7 +147,11 @@ pub(crate) fn audio_pointer_request(
     )
     .into_iter()
     .nth(slot)?;
-    let spec = snapshot.audio_settings.slider_spec(row.volume_percent);
+    let spec = crate::taskbar::status::audio::row_slider_spec(
+        snapshot.audio_settings,
+        &row,
+        row.volume_percent,
+    );
     // The knob centre travels inside the track: pointer at knob centre reads back its value.
     let value = flamewm_ui_core::range::RangeState::value_from_pointer(
         spec,
@@ -267,16 +273,12 @@ pub(crate) fn helper_control_request(
         None
     }?;
     let command = action.rsplit('.').next()?;
-    let cap = snapshot.audio_settings.max_percent();
+    if command == "boost" {
+        return crate::taskbar::status::audio::boost_request(system, &row);
+    }
+    let cap = crate::taskbar::status::audio::row_max_percent(snapshot.audio_settings, &row);
     let (percent, muted) = match command {
-        "up" => (
-            Some(
-                snapshot
-                    .audio_settings
-                    .clamp_percent(row.volume_percent.saturating_add(5)),
-            ),
-            None,
-        ),
+        "up" => (Some(row.volume_percent.saturating_add(5).min(cap)), None),
         "down" => (Some(row.volume_percent.saturating_sub(5).min(cap)), None),
         "mute" => (None, Some(!row.muted)),
         _ => return None,
