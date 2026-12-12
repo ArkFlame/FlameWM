@@ -266,22 +266,37 @@ impl Application {
     }
     /// Pixel height of the row viewport: the model track between the first row and the footer.
     fn list_height(&self) -> f32 {
-        self.window.1 - FIXED_HEIGHT as f32
+        (self.window.1 - FIXED_HEIGHT as f32).max(0.0)
     }
     /// Shared row-window model: the single authority for clamping and ensure-visible.
     fn list_model(&self) -> flamewm_ui_core::virtual_list::VirtualListModel {
         flamewm_ui_core::virtual_list::VirtualListModel {
             row_count: self.hits.len(),
             row_height: ROW_HEIGHT,
-            viewport_height: self.viewport as u32 * ROW_HEIGHT,
+            viewport_height: (self.window.1 - FIXED_HEIGHT as f32).max(0.0) as u32,
             scroll_offset: (self.first as u32).saturating_mul(ROW_HEIGHT),
         }
     }
-    fn clamp_first(&mut self) {
-        self.first = (self.list_model().clamped_offset() / ROW_HEIGHT) as usize;
+    fn row_keys(&self) -> Vec<(u32, u64)> {
+        self.hits
+            .iter()
+            .map(|&index| {
+                let process = &self.snapshot.processes[index];
+                (process.pid, process.start)
+            })
+            .collect()
     }
-    fn reveal(&mut self, row: usize) {
-        let model = self.list_model().ensure_row_visible(row);
+    fn visible_model(&self) -> flamewm_ui_core::virtual_list::VirtualListModel {
+        let mut model = self.list_model();
+        model.scroll_offset = model.clamped_offset();
+        model
+    }
+    fn clamp_first(&mut self) {
+        self.first = (self.visible_model().scroll_offset / ROW_HEIGHT) as usize;
+    }
+    fn reveal_key(&mut self, key: (u32, u64)) {
+        let keys = self.row_keys();
+        let model = self.visible_model().ensure_key_visible(&keys, &key);
         self.first = (model.clamped_offset() / ROW_HEIGHT) as usize;
     }
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
@@ -671,7 +686,9 @@ impl Application {
         // Row slots that can be visible with the current first row. Their visibility flags are
         // emitted only when this count moves: restating all 40 slots (25 of them always empty at
         // the default window size) cost 40 document calls on every sample, repaint and scroll.
-        let shown_slots = visible_slots(self.first, self.viewport, self.hits.len());
+        let model = self.list_model();
+        let visible_rows = model.visible_rows();
+        let shown_slots = visible_slots(self.first, visible_rows.len(), self.hits.len());
         let shown = shown_slots.end;
         if shown != self.painted_rows {
             // A slot whose visibility flips is re-emitted in full on its next paint, so the row
@@ -821,7 +838,7 @@ impl Application {
                 (process.pid, process.start) == identity
             })
         }) {
-            self.first = index.min(self.hits.len().saturating_sub(self.viewport));
+            self.reveal_key(self.selected.unwrap_or_default());
         }
     }
     pub(super) fn action(
@@ -1039,9 +1056,10 @@ impl Application {
                         (None, _) => 0,
                     };
                     let proc_index = self.hits[index];
-                    let p = &self.snapshot.processes[proc_index];
-                    self.selected = Some((p.pid, p.start));
-                    self.reveal(index);
+                    let process = &self.snapshot.processes[proc_index];
+                    let key = (process.pid, process.start);
+                    self.selected = Some(key);
+                    self.reveal_key(key);
                 }
                 "f7" | "f8" => {
                     if let Some(p) = self.selected_process() {
