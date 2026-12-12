@@ -2,7 +2,6 @@
 //! no X round trip on the emit path. Observations not validated here stay `Fact::Unknown`.
 
 use flamewm_api::resource_policy::{Fact, Rect as PolicyRect};
-use flamewm_integrations_linux::process_identity::window_unit;
 
 use crate::resource_emit::{AppFacts, OutputFacts, WmFacts, fact};
 use crate::resource_snapshot::WindowView;
@@ -33,8 +32,9 @@ fn window_view(state: &ManagedClient, active: Option<Window>) -> WindowView {
 }
 
 impl<C: Connection> Wm<'_, C> {
-    /// Snapshot of the cached WM state for one resource emit. No X round trip.
-    pub(crate) fn resource_facts(&self) -> WmFacts {
+    /// Snapshot of the cached WM state for one resource emit. No X round trip. Unit proofs come from
+    /// the per-window cache in `XresIdentity`, so a steady window costs one `stat` read, not a proof.
+    pub(crate) fn resource_facts(&mut self) -> WmFacts {
         let active = self.active;
         // Sorted by client window so change detection never sees hash-map order.
         let mut clients: Vec<&ManagedClient> = self.clients.values().collect();
@@ -46,10 +46,7 @@ impl<C: Connection> Wm<'_, C> {
                 AppFacts {
                     // Only a validated, nonzero XRes PID may name a launcher scope. The XWayland
                     // server is never launched into one, so it cannot resolve to a unit.
-                    unit: pid
-                        .filter(|entry| entry.local_owner_validated && entry.pid != 0)
-                        .and_then(|entry| i32::try_from(entry.pid).ok())
-                        .and_then(window_unit),
+                    unit: pid.and_then(|entry| self.xres.unit_for(state.client, entry)),
                     app_id: state.wm_class.to_string(),
                     fullscreen_opt_out: true,
                     pid,

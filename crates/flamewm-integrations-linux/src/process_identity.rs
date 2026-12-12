@@ -16,24 +16,39 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 /// Manager identity recorded on every unit proven from a window's process.
 pub const USER_MANAGER: &str = "systemd-user";
 
-/// Application-id prefixes that are never control targets: the compositor and its shell helpers,
-/// audio and input daemons, the lock screen, portals and the XWayland server. Matched ASCII
-/// case-insensitively.
-const PROTECTED_APP_PREFIXES: &[&str] = &[
+/// Application ids that are never control targets, matched ASCII case-insensitively. FlameWM's own
+/// binaries are the compositor (`flamewm`, `flamewm-wayland`, `flamewm-wm`), the shell processes
+/// (`flamewm-shell`, `flamewm-desktop`, `flamewm-quick-control`), the lock screen and the audio
+/// helper. Terminal, explorer, settings and the other apps are ordinary user apps and stay eligible.
+const PROTECTED_APP_IDS: &[&str] = &[
     "flamewm",
-    "flame-",
+    "flamewm-wayland",
+    "flamewm-wm",
+    "flamewm-shell",
+    "flamewm-desktop",
+    "flamewm-quick-control",
+    "flamewm-lock",
+    "flamewm-audio-helper",
     "xwayland",
     "xdg-desktop-portal",
-    "org.freedesktop.portal.",
     "pipewire",
     "wireplumber",
     "pulseaudio",
     "swaylock",
     "gtklock",
-    "ibus",
-    "fcitx",
-    "polkit",
-    "gnome-keyring",
+    "gnome-keyring-daemon",
+    "ibus-daemon",
+    "fcitx5",
+];
+
+/// Protected id families: an id that starts with one of these hyphen- or dot-terminated prefixes.
+const PROTECTED_APP_FAMILIES: &[&str] = &[
+    "xdg-desktop-portal-",
+    "org.freedesktop.portal.",
+    "polkit-",
+    "gnome-keyring-",
+    "ibus-",
+    "fcitx5-",
 ];
 
 /// A process instance, optionally pinned by a kernel process descriptor.
@@ -102,6 +117,16 @@ fn stat(pid: i32) -> io::Result<(i32, u64)> {
     Ok((parent, start))
 }
 
+/// Kernel start time of a live, non-kernel process: one bounded `stat` read. `None` when the
+/// process is gone, a zombie, a kernel thread or not a valid identity.
+#[must_use]
+pub fn process_start_time(pid: i32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    stat(pid).ok().map(|(_, start)| start)
+}
+
 fn uid(pid: i32) -> io::Result<u32> {
     let data = read_proc(pid, "status")?;
     data.lines()
@@ -146,7 +171,6 @@ pub fn same_process(identity: &ProcessIdentity) -> bool {
     }
     if !matches!(stat(identity.pid), Ok((_, start)) if start == identity.start_time_ticks)
         || !matches!(uid(identity.pid), Ok(user) if user == identity.uid)
-        || !matches!(stat(identity.pid), Ok((_, start)) if start == identity.start_time_ticks)
     {
         return false;
     }
@@ -267,9 +291,12 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 #[must_use]
 pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
     app_id.is_empty()
-        || PROTECTED_APP_PREFIXES
+        || PROTECTED_APP_IDS
             .iter()
-            .any(|prefix| starts_with_ignore_case(app_id, prefix))
+            .any(|id| app_id.eq_ignore_ascii_case(id))
+        || PROTECTED_APP_FAMILIES
+            .iter()
+            .any(|family| starts_with_ignore_case(app_id, family))
         || user_exclusions
             .iter()
             .any(|entry| entry.eq_ignore_ascii_case(app_id))

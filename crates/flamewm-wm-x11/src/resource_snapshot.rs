@@ -44,6 +44,8 @@ pub struct WindowView {
 pub struct XresPid {
     /// Client PID reported by XRes; zero is never trusted.
     pub pid: u32,
+    /// Kernel start time of the owning process at validation; zero when not validated.
+    pub start_time: u64,
     /// Whether the cache entry is validated as the same local X server and owner.
     pub local_owner_validated: bool,
 }

@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use flamewm_api::resource_policy::UnitId;
+use flamewm_integrations_linux::process_identity::{process_start_time, window_unit};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::Window;
 use x11rb::rust_connection::RustConnection;
@@ -31,8 +33,9 @@ enum Lookup {
     Failed,
     /// The server reports no local PID for this client.
     Remote,
-    /// Local PID reported by XRes. `validated` is set only when the owner check passed.
-    Valid { pid: u32, validated: bool },
+    /// Local PID reported by XRes. `owner_start` holds the process start time only when the
+    /// owner check passed.
+    Valid { pid: u32, owner_start: Option<u64> },
 }
 
 struct Request {
@@ -70,8 +73,17 @@ enum Link {
     Disabled,
 }
 
+/// A verified launcher unit, keyed by the process instance it was proven for. `unit` is `None`
+/// when the proof failed, which is cached as well so an unproven process is not re-read per emit.
+struct UnitSlot {
+    pid: u32,
+    start_time: u64,
+    unit: Option<UnitId>,
+}
+
 /// Bounded per-window XRes PID cache. Queued, running, cached and forgotten-in-flight work share
-/// one cap of `XRES_CACHE_CAP`; overflow enqueues nothing and reads as `None`.
+/// one cap of `XRES_CACHE_CAP`; overflow enqueues nothing and reads as `None`. The unit cache holds
+/// at most `XRES_CACHE_CAP` windows and is dropped per window in `forget`.
 #[derive(Default)]
 pub(crate) struct XresIdentity {
     link: Link,
@@ -79,6 +91,7 @@ pub(crate) struct XresIdentity {
     entries: HashMap<Window, Entry>,
     /// Requests whose window was forgotten before the reply; they still occupy the queue.
     stale: usize,
+    units: HashMap<Window, UnitSlot>,
 }
 
 impl XresIdentity {
@@ -164,11 +177,45 @@ impl XresIdentity {
 
     /// Ends a window's lifetime. A reply still in flight for it is ignored on arrival.
     pub(crate) fn forget(&mut self, window: Window) {
+        self.units.remove(&window);
         if let Some(entry) = self.entries.remove(&window)
             && entry.in_flight
         {
             self.stale += 1;
         }
+    }
+
+    /// The verified launcher unit of a validated XRes PID. A hit costs one `stat` read to confirm
+    /// the same process instance; a miss runs the full proof and is cached for the window. A
+    /// process whose start time moved (a reused PID) yields `None` and drops its cache slot.
+    pub(crate) fn unit_for(&mut self, window: Window, xres: XresPid) -> Option<UnitId> {
+        if !xres.local_owner_validated || xres.pid == 0 {
+            return None;
+        }
+        let raw = i32::try_from(xres.pid).ok()?;
+        if let Some(slot) = self.units.get(&window)
+            && slot.pid == xres.pid
+            && slot.start_time == xres.start_time
+            && process_start_time(raw) == Some(xres.start_time)
+        {
+            return slot.unit.clone();
+        }
+        let unit = window_unit(raw);
+        if process_start_time(raw) != Some(xres.start_time) {
+            self.units.remove(&window);
+            return None;
+        }
+        if self.units.len() < XRES_CACHE_CAP || self.units.contains_key(&window) {
+            self.units.insert(
+                window,
+                UnitSlot {
+                    pid: xres.pid,
+                    start_time: xres.start_time,
+                    unit: unit.clone(),
+                },
+            );
+        }
+        unit
     }
 
     /// Caps the reactor wait at 1 ms while any lookup is queued, so its reply is drained promptly.
@@ -190,9 +237,10 @@ impl XresIdentity {
     #[must_use]
     pub(crate) fn pid_for(&self, window: Window) -> Option<XresPid> {
         match self.entries.get(&window)?.lookup {
-            Lookup::Valid { pid, validated } => Some(XresPid {
+            Lookup::Valid { pid, owner_start } => Some(XresPid {
                 pid,
-                local_owner_validated: validated,
+                start_time: owner_start.unwrap_or(0),
+                local_owner_validated: owner_start.is_some(),
             }),
             Lookup::Pending | Lookup::Failed | Lookup::Remote => None,
         }
@@ -215,16 +263,7 @@ fn wm_uid() -> Option<u32> {
 
 fn process_identity(pid: u32) -> Option<ProcIdentity> {
     let meta = std::fs::metadata(format!("/proc/{pid}")).ok()?;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `comm` is parenthesised and may hold spaces; field 3 (state) starts after the last ')',
-    // so start time (field 22) is the 20th token there.
-    let start_time = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse::<u64>()
-        .ok()?;
+    let start_time = process_start_time(i32::try_from(pid).ok()?)?;
     Some(ProcIdentity {
         uid: meta.uid(),
         start_time,
@@ -233,16 +272,21 @@ fn process_identity(pid: u32) -> Option<ProcIdentity> {
 
 /// Validates a PID as a same-uid local owner. The XRes answer is queried again and the process
 /// identity sampled before and after it: a reused PID, a changed owner or a changed start time
-/// fails the bracket. A window that dies between the two reads is handled by `forget`.
-fn validated_owner(conn: &RustConnection, window: Window, pid: u32, own_uid: u32) -> bool {
-    let Some(before) = process_identity(pid) else {
-        return false;
-    };
+/// fails the bracket. Returns the validated start time. A window that dies between the two reads
+/// is handled by `forget`.
+fn validated_owner(
+    conn: &RustConnection,
+    window: Window,
+    pid: u32,
+    own_uid: u32,
+) -> Option<u64> {
+    let before = process_identity(pid)?;
     if before.uid != own_uid {
-        return false;
+        return None;
     }
-    matches!(query_pid(conn, window), Lookup::Valid { pid: again, .. } if again == pid)
-        && process_identity(pid) == Some(before)
+    let same_answer =
+        matches!(query_pid(conn, window), Lookup::Valid { pid: again, .. } if again == pid);
+    (same_answer && process_identity(pid) == Some(before)).then_some(before.start_time)
 }
 
 fn ensure_worker(link: &mut Link) -> Option<&mut Worker> {
@@ -320,8 +364,8 @@ fn lookup_pid(conn: &RustConnection, window: Window, own_uid: Option<u32>) -> Lo
     let Lookup::Valid { pid, .. } = first else {
         return first;
     };
-    let validated = own_uid.is_some_and(|uid| validated_owner(conn, window, pid, uid));
-    Lookup::Valid { pid, validated }
+    let owner_start = own_uid.and_then(|uid| validated_owner(conn, window, pid, uid));
+    Lookup::Valid { pid, owner_start }
 }
 
 fn query_pid(conn: &RustConnection, window: Window) -> Lookup {
@@ -349,7 +393,7 @@ fn query_pid(conn: &RustConnection, window: Window) -> Lookup {
         Some(entry) => match entry.value.as_slice() {
             &[pid] if pid != 0 => Lookup::Valid {
                 pid,
-                validated: false,
+                owner_start: None,
             },
             _ => Lookup::Failed,
         },
