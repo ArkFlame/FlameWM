@@ -27,11 +27,14 @@ Land the shared compact components (header, tabs, icon button, switch row, range
 - The existing Wi-Fi popup and projection have live scan, toggle, filter,
   connect, disconnect, secret-prompt and row actions. The template is a
   standalone `wifi-popup`; Bluetooth is only an informational status row.
+  `SystemSnapshot` does expose broad Bluetooth adapter availability/power and
+  device records, but lacks the adapter-to-device, discovery and per-operation
+  result details required for truthful quick-control actions.
   Building a replacement in this unit without the parent-owned shared OPEN
   kind/surface routing or L02/L03 adapter-aware DTO/action contracts would
   require duplicate routing or speculative/fake controls.
-- `.vendor` contains no relevant local source; no external reference was
-  fetched or copied. No production code was changed because the missing
+- `.vendor/**` search found no files; no external reference was fetched or
+  copied. No production code was changed because the missing
   protocol, registry and backend contracts are outside this unit's ownership.
 
 ## Status
@@ -62,8 +65,8 @@ partial
 ## Next worst problems found
 
 - Bluetooth remains a passive status row in the live Wi-Fi popup; no
-  adapter-aware Bluetooth device management surface exists in the reviewed
-  quick-control path.
+  Connections-specific adapter/device management surface exists in the
+  reviewed quick-control path.
 - The current network template uses a standalone Wi-Fi popup and its own
   hard-coded component styles, rather than the unified shared component
   grammar.

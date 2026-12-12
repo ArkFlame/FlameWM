@@ -17,11 +17,11 @@ second popup or edit their owned paths here.
 
 ## Required backend contract
 
-The current `SystemSnapshot` exposes broad `network` and `bluetooth`
-snapshots, but the quick-control host has no Bluetooth device list/action
-workflow and does not expose the adapter-level confirmation, pending/error,
-discovery lifecycle, or stable per-device action identity needed by a truthful
-Connections surface. L02/L03 own those contracts. Publish typed snapshots and
+The current `SystemSnapshot` exposes Wi-Fi access points and Bluetooth
+devices, but not the adapter-level confirmation, pending/error, discovery
+lifecycle, or adapter-to-device identity needed by a truthful Connections
+surface. The quick-control host has no Connections-specific Bluetooth device
+list/action workflow. L02/L03 own those contracts. Publish typed snapshots and
 action results before L23 binds switch, airplane, connect, pair, forget, or
 refresh controls. The UI must not infer success or target an implicit primary
 device.
@@ -38,10 +38,12 @@ device.
 - `crates/flamewm-shell/src/projection/network.rs`: Wi-Fi projection binds
   current scan, toggle, connection, filtering, secret prompt and visible row
   actions; replacing it with decorative controls would regress live behavior.
-- `crates/flamewm-api/src/system.rs`: shared system snapshot types need
-  backend-owned expansion for adapter-aware and confirmed Bluetooth controls.
-- `.vendor` has no relevant local vendor source in this checkout; no external
-  reference was fetched or copied.
+- `crates/flamewm-api/src/system.rs`: `NetworkAccessPointSnapshot` has display
+  SSID and AP path; `BluetoothSnapshot` has adapter availability/power and a
+  device vector, but no adapter-to-device mapping, discovery, or operation
+  result fields.
+- `.vendor/**` search found no files in this checkout; no external reference
+  was fetched or copied.
 
 ## Parent action
 

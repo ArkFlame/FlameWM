@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L30-v20-gaps
 
 ## Ownership
@@ -11,3 +11,15 @@ Close V20 gaps WITHOUT enabling quotas or changing defaults: (1) exclusions are 
 11 (G05), V20 docs
 
 ## Evidence
+
+- Route: `flamewm-source-first` and `flamewm-rust-systems`; additional loaded skills: `lean-code`, `no-adhoc-scripts`.
+- Current source: `crates/flamewm-integrations-linux/src/resource_runner.rs` (`restore_disabled` and `try_supervise`); `crates/flamewm-platform/src/resource_journal.rs` (`Journal::open`); `crates/flamewm-platform/src/resource_recovery.rs` (`run_sweep`).
+- Reference check: `.vendor/systemd/README` describes CPUQuota's controller requirement; `.vendor/systemd/NEWS` contains historical CPUQuota entries, but the exact introduction release/API threshold is not verified. Revision/license not inspected; no behavioral implementation was taken from it.
+- Files changed:
+  - `crates/flamewm-platform/src/resource_journal.rs` — added `Journal::open_existing`, sharing secure traversal and validation with normal open while avoiding directory creation.
+  - `crates/flamewm-integrations-linux/src/resource_runner.rs` — disabled-mode recovery now opens only an existing journal.
+  - `crates/flamewm-platform/src/resource_recovery.rs` — shortened the sweep documentation line.
+- Status: landed (useful source change); uncompiled and untested as required.
+- Blockers: shared checkout/Git state could not be inspected because the brief forbids `git`; architecture exceptions file exceeds the available Read limit and no permitted bounded-read route was available. No full runtime exclusion refresh was implemented. The unknown-record-kind behavior remains unresolved because current snapshot validation rejects invalid records before `run_sweep`; per-record preservation requires changing the journal's validation/retention contract. Exact systemd CPUQuota threshold remains unverified.
+- Next worst source-confirmed problems: exclusions are copied into each backend's emitter at construction and no refresh path is visible in the inspected caller chain; recovery journal handling is all-or-nothing at read/validation; X11 app exclusion currently uses app ID only (`resource_emit.rs`), with launcher-scope app-id availability requiring a full caller trace; check-and-restore behavior requires auditing the backend's property-write implementation.
+- Future acceptance observations (not tests): with resource control disabled and no existing journal directory, startup must not create the private journal path; with an existing journal, restore behavior must still be available. Later acceptance should verify settings changes refresh both backends and restore newly excluded leases, understood journal records recover despite an unknown kind, external property changes are preserved, app-id exclusions work from launcher scope, and the CPUQuota threshold has a cited exact upstream source.
