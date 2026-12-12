@@ -496,6 +496,17 @@ impl ShellLoop {
         {
             eprintln!("flamewm-shell: workspace OSD failed (nonfatal): {error:?}");
         }
+        if changed.workspaces {
+            if let Some(index) = active {
+                let name = names.get(index).map_or("", String::as_str);
+                if let Err(error) = self
+                    .osd
+                    .workspace_renamed(index, name, runtime, settings)
+                {
+                    eprintln!("flamewm-shell: workspace OSD rename failed (nonfatal): {error:?}");
+                }
+            }
+        }
         // The two levels only move with a system snapshot change, and the hide deadline owns
         // expiry. Once the baseline observation has run, an idle or pointer-motion turn (no
         // system change, no deadline) can skip the sink/brightness reads and the card update.

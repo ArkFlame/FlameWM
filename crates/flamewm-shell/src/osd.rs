@@ -272,6 +272,9 @@ pub struct OsdController {
     surface: Option<SurfaceHandle>,
     /// True while the surface shows the workspace card; that surface is destroyed at hide.
     workspace_card: bool,
+    /// Workspace identity and label currently painted on the retained workspace card.
+    workspace_index: Option<usize>,
+    workspace_label: Option<String>,
     /// Settings revision last applied to [`OsdState::set_motion`]. A sampled tick repeats while a
     /// key is held or a card fades, so the `reducedMotion`/`animationSpeed` lookups run only when
     /// the snapshot revision moves.
@@ -340,6 +343,8 @@ impl OsdController {
         let (work, scale) = target();
         let surface = self.ensure_surface(runtime)?;
         self.workspace_card = false;
+        self.workspace_index = None;
+        self.workspace_label = None;
         // Taken before the document write: after a part-way failure no level is trusted, so the
         // next paint writes every visibility.
         let previous = self.painted.take();
@@ -437,7 +442,36 @@ impl OsdController {
         )?;
         runtime.show(surface)?;
         self.workspace_card = true;
+        self.workspace_index = Some(index);
+        self.workspace_label = Some(label);
         runtime.redraw(surface)
+    }
+
+    /// Refreshes only the label when the visible workspace card's identity was renamed.
+    /// This does not alter the shared hold deadline or reproject the card.
+    pub fn workspace_renamed(
+        &mut self,
+        id: usize,
+        new_name: &str,
+        runtime: &mut SurfaceRuntime,
+        _settings: Option<&SettingsSnapshot>,
+    ) -> Result<(), UiBackendError> {
+        if !self.workspace_card || self.workspace_index != Some(id) {
+            return Ok(());
+        }
+        let label = workspace_label_from_name(id, new_name);
+        if self.workspace_label.as_deref() == Some(label.as_str()) {
+            return Ok(());
+        }
+        let Some(surface) = self.surface else {
+            return Ok(());
+        };
+        runtime.with_document(surface, |document| {
+            document.text("osd-workspace", label.clone())
+        })?;
+        runtime.redraw(surface)?;
+        self.workspace_label = Some(label);
+        Ok(())
     }
 
     fn ensure_surface(
@@ -465,6 +499,8 @@ impl OsdController {
         };
         if self.workspace_card {
             self.workspace_card = false;
+            self.workspace_index = None;
+            self.workspace_label = None;
             self.surface = None;
             runtime.destroy(surface)
         } else {
@@ -502,12 +538,18 @@ pub fn workspace_osd_enabled(settings: Option<&SettingsSnapshot>) -> bool {
 /// Card text for the 0-based workspace `index`: "N  Name" when named, else "Workspace N".
 #[must_use]
 pub fn workspace_label(index: usize, names: &[String]) -> String {
-    let number = index + 1;
-    match names
+    let name = names
         .get(index)
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())
-    {
+        .unwrap_or("");
+    workspace_label_from_name(index, name)
+}
+
+fn workspace_label_from_name(index: usize, name: &str) -> String {
+    let number = index + 1;
+    let name = name.trim();
+    match (!name.is_empty()).then_some(name) {
         Some(name) => format!("{number}  {name}"),
         None => format!("Workspace {number}"),
     }
