@@ -60,7 +60,9 @@ tray entry: the common writer is
 Exact integration: add a `bluetooth` visibility value to `TrayState`, derive it
 only from `SystemSnapshot.bluetooth.available`, write `tray-bluetooth` visibility
 and button state in `apply_tray_state`, and preserve existing network behavior.
-Unavailable Bluetooth must not receive a synthetic fallback.
+Add the `tray-bluetooth` action button to both panel document variants so the
+retained anchor exists; its action is `bluetooth.open`. Unavailable Bluetooth
+must not receive a synthetic fallback.
 
 ## Route evidence
 

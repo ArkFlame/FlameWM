@@ -28,9 +28,16 @@ APPLY the request in L12-network-bt-tray-entry.hub.md and L23-connections-popup-
   host state retains the selected tab; explicit requests change the host state.
 - Added a status projection based only on `SystemSnapshot.bluetooth.available`
   and powered state.
+- Reverted out-of-scope edits to `app/control.rs`, `runtime/dispatch.rs`,
+  `taskbar/intent.rs`, and `taskbar/status/mod.rs`; their exact parent contract
+  is captured in the L47 hub.
 - Remaining ownership blocker: the tray node visibility/action projection is
   owned by `crates/flamewm-shell/src/projection/panel.rs`, not in this unit's
-  authorized paths. Exact parent integration is recorded in L12 hub.
+  authorized paths. Exact parent integration is recorded in
+  `L47-connections-entry-routing.hub.md`.
+- The attempted tray button edits were removed because without the authorized
+  `TrayState` writer they would render unconditionally; panel button/anchor and
+  visibility integration are explicitly handed to the parent in the L47 hub.
 - No source formatter or build/check/test was run. Source changes remain
   unverified.
 - Next-worst: parent integrates Bluetooth tray visibility and retained anchor
