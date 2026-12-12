@@ -1131,19 +1131,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     output.connector
                 ),
             )?;
-            let resolution = output
-                .modes
-                .iter()
-                .find(|mode| mode.id == output.current_mode)
-                .map_or(output.geometry.size(), |mode| mode.resolution);
-            document.text(
-                &format!("display-output-size-{slot}"),
-                if shown {
-                    format!("{} × {}", resolution.width, resolution.height)
-                } else {
-                    "Disconnected".to_owned()
-                },
-            )?;
+            let mode = output.modes.iter().find(|mode| mode.id == output.current_mode);
+            let resolution = mode.map_or(output.geometry.size(), |mode| mode.resolution);
+            let summary = if shown {
+                let refresh = mode
+                    .filter(|mode| mode.refresh_millihz > 0)
+                    .map(|mode| format!(" · {}", refresh_hz_label(mode.refresh_millihz)))
+                    .unwrap_or_default();
+                format!(
+                    "{} × {}{refresh} · {}%",
+                    resolution.width, resolution.height, output.shell_scale_percent
+                )
+            } else {
+                "Disconnected".to_owned()
+            };
+            document.text(&format!("display-output-size-{slot}"), summary)?;
             let selected = self.client.ui().selected_output.as_ref() == Some(&output.id);
             document.visible(&format!("display-output-selected-{slot}"), selected)?;
             document.visible(&format!("display-output-unselected-{slot}"), !selected)?;

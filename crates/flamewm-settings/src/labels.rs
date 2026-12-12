@@ -12,7 +12,18 @@ pub fn panel_edge_label(edge: PanelEdge) -> &'static str {
     }
 }
 
-/// Label for one display-mode slot, e.g. `1920 x 1080 @ 60.00 Hz · current`.
+/// Compact refresh-rate label: `60 Hz` for whole rates, `59.94 Hz` otherwise.
+#[must_use]
+pub fn refresh_hz_label(millihz: i32) -> String {
+    let millihz = millihz.max(0);
+    if millihz % 1000 == 0 {
+        format!("{} Hz", millihz / 1000)
+    } else {
+        format!("{:.2} Hz", f64::from(millihz) / 1000.0)
+    }
+}
+
+/// Label for one display-mode slot, e.g. `1920 x 1080 @ 60 Hz · current`.
 #[must_use]
 pub fn display_mode_label(mode: &flamewm_api::display::DisplayMode, current: bool) -> String {
     let tag = if current {
@@ -23,10 +34,10 @@ pub fn display_mode_label(mode: &flamewm_api::display::DisplayMode, current: boo
         ""
     };
     format!(
-        "{} x {} @ {:.2} Hz{tag}",
+        "{} x {} @ {}{tag}",
         mode.resolution.width,
         mode.resolution.height,
-        f64::from(mode.refresh_millihz) / 1000.0
+        refresh_hz_label(mode.refresh_millihz)
     )
 }
 
