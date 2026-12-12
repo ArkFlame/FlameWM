@@ -1145,10 +1145,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
-        // This writes nav-row foreground from the page/accent inputs of the `nav-rows` key without
-        // recording it. Forget that key before the first write so any later sync re-projects the
-        // rows instead of skipping on a stale key, including after a failed write below.
-        self.section_revisions.borrow_mut().remove("nav-rows");
         self.error = None;
         self.sync_error(document);
         let index = self.nav_index();
@@ -1158,17 +1154,43 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Some(SettingValue::Text(value)) => Some(solid_color(value.as_str())?),
             _ => None,
         };
-        if let Some(ink) = accent.map(flamewm_ui_x11::on_accent_color) {
-            let selected = NAV_PAGES[index].0;
-            for (slug, _, _) in NAV_PAGES {
+        let selected = NAV_PAGES[index].0;
+        let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
+        let row_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            selected.hash(&mut hasher);
+            filtering.hash(&mut hasher);
+            self.nav_query.hash(&mut hasher);
+            match self.setting_value("accent") {
+                Some(SettingValue::Text(value)) => Some(value),
+                _ => None,
+            }
+            .hash(&mut hasher);
+            hasher.finish()
+        };
+        // Keep the shared section complete: keyed_section records the key only after this closure
+        // has projected both row visibility and selected-row ink.
+        self.keyed_section("nav-rows", Some(row_key), document, |document| {
+            let ink = accent.map(flamewm_ui_x11::on_accent_color);
+            for (row_index, (slug, _, _)) in NAV_PAGES.into_iter().enumerate() {
                 let id = format!("nav-{slug}");
-                if slug == selected && !filtering {
-                    document.foreground(&id, ink)?;
-                } else {
-                    document.foreground_clear(&id)?;
+                document.visible(
+                    &id,
+                    nav_needle
+                        .as_deref()
+                        .is_none_or(|needle| nav_page_matches_at(row_index, needle)),
+                )?;
+                if let Some(ink) = ink {
+                    if slug == selected && !filtering {
+                        document.foreground(&id, ink)?;
+                    } else {
+                        document.foreground_clear(&id)?;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         self.sync_page_visibility(document)?;
         if self.client.ui().page == SettingsPage::Fonts {
             self.sync_font_picker(document)?;
