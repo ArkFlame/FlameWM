@@ -35,6 +35,12 @@ pub struct UiCache {
     empty: Option<Row>,
     /// Reused no-break-space text buffer for one run, so a projected row allocates no string per run.
     text: String,
+    /// A full walk is required when row-to-node mapping or all row content may have changed.
+    full_projection: bool,
+    /// Last frame layout and cell geometry, so moved rows are reprojected even with reused handles.
+    layout: Option<(usize, usize, (f32, f32))>,
+    /// Reused list of output rows whose handles or contents changed.
+    dirty_rows: Vec<usize>,
 }
 
 /// Fits a row into the pool: when a row has more runs than slots, the tail merges into the last slot. Those cells
@@ -106,21 +112,36 @@ impl App {
         let frame = self.frame();
         let pool = self.pool();
         let cell = (self.cell_w, self.cell_h);
-        let unchanged = self.ui.rows.len() == pool.rows
-            && self.ui.slots.len() == pool.rows * pool.runs
-            && self.ui.rows.iter().enumerate().all(|(index, previous)| {
-                previous
-                    .as_ref()
-                    .is_some_and(|previous| match frame.get(index) {
-                        Some(row) => Arc::ptr_eq(previous, row) || previous[..] == row[..],
-                        None => previous.is_empty(),
-                    })
-            });
-        let written = if unchanged {
-            Ok(())
+        let ui = &mut self.ui;
+        let layout = (self.cols, self.grid_rows, cell);
+        let full_projection = ui.full_projection
+            || ui.rows.len() != pool.rows
+            || ui.slots.len() != pool.rows * pool.runs
+            || ui.layout != Some(layout);
+        let mut dirty_rows = std::mem::take(&mut ui.dirty_rows);
+        dirty_rows.clear();
+        if full_projection {
+            dirty_rows.extend(0..pool.rows);
         } else {
-            self.ui.project_rows(doc, pool, cell, &frame)
-        };
+            for index in 0..pool.rows {
+                let changed = match (ui.rows[index].as_ref(), frame.get(index)) {
+                    (Some(previous), Some(row)) => {
+                        !Arc::ptr_eq(previous, row) && previous[..] != row[..]
+                    }
+                    (Some(previous), None) => !previous.is_empty(),
+                    (None, _) => true,
+                };
+                if changed {
+                    dirty_rows.push(index);
+                }
+            }
+        }
+        let written = ui.project_dirty_rows(doc, pool, cell, &frame, &dirty_rows);
+        ui.dirty_rows = dirty_rows;
+        if written.is_ok() {
+            ui.full_projection = false;
+            ui.layout = Some(layout);
+        }
         // Give the row buffer back: the next frame clears and refills it instead of allocating a new one.
         self.frame_rows = frame;
         written
@@ -162,6 +183,8 @@ impl App {
         // is pixel-identical; clearing rows and slots below re-applies it to every shown node on a font change.
         self.ui.font = Some(font);
         self.ui.rows.clear();
+        self.ui.full_projection = true;
+        self.ui.layout = None;
         // The new font changes every box and the node's font size, so forget the written attributes too.
         self.ui.slots.fill(SlotState::default());
         Ok(())
@@ -169,7 +192,7 @@ impl App {
 }
 
 impl UiCache {
-    /// Writes every pooled row of `frame`. Rows whose runs did not change write nothing.
+    /// Writes every pooled row; retained for direct projection callers.
     pub fn project_rows(
         &mut self,
         doc: &mut impl UiDocumentAccess,
@@ -177,13 +200,35 @@ impl UiCache {
         cell: (f32, f32),
         frame: &[Row],
     ) -> Result<(), String> {
+        self.full_projection = true;
+        self.dirty_rows.clear();
+        self.dirty_rows.extend(0..pool.rows);
+        let rows = std::mem::take(&mut self.dirty_rows);
+        let written = self.project_dirty_rows(doc, pool, cell, frame, &rows);
+        self.dirty_rows = rows;
+        if written.is_ok() {
+            self.full_projection = false;
+        }
+        written
+    }
+
+    fn project_dirty_rows(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+        pool: Pool,
+        cell: (f32, f32),
+        frame: &[Row],
+        dirty_rows: &[usize],
+    ) -> Result<(), String> {
         if self.rows.len() != pool.rows {
             self.rows = vec![None; pool.rows];
+            self.full_projection = true;
         }
         // A new pool means new nodes, whose written attributes are unknown.
         let slots = pool.rows * pool.runs;
         if self.slots.len() != slots {
             self.slots = vec![SlotState::default(); slots];
+            self.full_projection = true;
         }
         let empty = self
             .empty
@@ -192,7 +237,10 @@ impl UiCache {
         // `project_font` records the active size before any rows are written. Direct callers (tests and the
         // projection bench) have no configured size, where 0 only feeds the counting recorder.
         let font_size = self.font.as_ref().map_or(0, |(size, _)| *size);
-        for row in 0..pool.rows {
+        for &row in dirty_rows {
+            if row >= pool.rows {
+                continue;
+            }
             self.project_row(
                 doc,
                 pool,
