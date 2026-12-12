@@ -11,6 +11,12 @@ use std::time::Instant;
 
 const SCROLL_LINES_PER_NOTCH: usize = 3;
 
+/// Whole-line span between two absolute rows of a pane `cols` wide.
+fn line_span(cols: usize, from: usize, to: usize) -> Span {
+    let (first, last) = if from <= to { (from, to) } else { (to, from) };
+    Span::normalised((first, 0), (last, cols.saturating_sub(1)))
+}
+
 /// Absolute line index for a pane-local grid row under that pane's scroll position.
 fn absolute_row(pane: &Pane, grid_row: usize) -> Option<usize> {
     let screen = &pane.session.screen;
@@ -248,16 +254,14 @@ impl App {
                     2 => {
                         changed = true;
                         self.select_word(target, abs_row, pane_col);
+                        self.set_drag_anchor(target, abs_row, pane_col);
                     }
                     3 => {
                         changed = true;
                         self.select_line(target, abs_row);
+                        self.set_drag_anchor(target, abs_row, pane_col);
                     }
-                    _ => {
-                        if let Some(pane) = self.pane_mut(target) {
-                            pane.drag_anchor = Some((abs_row, pane_col));
-                        }
-                    }
+                    _ => self.set_drag_anchor(target, abs_row, pane_col),
                 }
             }
             // The renderer only fires Press for button 1; buttons 2 and 3 are delivered on Release.
@@ -266,11 +270,18 @@ impl App {
                 changed = true;
             }
             UiActionPhase::Motion | UiActionPhase::Hover => {
-                if let Some(pane) = self.pane_mut(target)
-                    && let Some(anchor) = pane.drag_anchor
-                {
-                    let span = Span::normalised(anchor, (abs_row, pane_col));
-                    if pane.selection != Some(span) {
+                // The press count decides what a drag extends: cells, whole words after a double press, or whole
+                // lines after a triple press.
+                let drag = self.pane(target).and_then(|pane| {
+                    pane.drag_anchor
+                        .map(|anchor| (anchor, pane.last_click.map_or(1, |click| click.3)))
+                });
+                if let Some((anchor, count)) = drag {
+                    let span =
+                        self.drag_span(target, rect.cols, anchor, count, (abs_row, pane_col));
+                    if let Some(pane) = self.pane_mut(target)
+                        && pane.selection != Some(span)
+                    {
                         pane.selection = Some(span);
                         changed = true;
                     }
@@ -281,7 +292,23 @@ impl App {
                     .pane_mut(target)
                     .and_then(|pane| pane.drag_anchor.take())
                 {
-                    if anchor == (abs_row, pane_col) {
+                    let count = if event.button == 1 {
+                        self.pane(target)
+                            .and_then(|pane| pane.last_click)
+                            .map_or(1, |click| click.3)
+                    } else {
+                        1
+                    };
+                    if count > 1 {
+                        // The press already selected a word or line and published it; a drag extends the span, so
+                        // publish the final one only when the pointer moved it.
+                        let span =
+                            self.drag_span(target, rect.cols, anchor, count, (abs_row, pane_col));
+                        if self.pane(target).and_then(|pane| pane.selection) != Some(span) {
+                            self.select_span(target, span);
+                            changed = true;
+                        }
+                    } else if anchor == (abs_row, pane_col) {
                         // A click without a drag only clears the selection, so it repaints only if one was shown.
                         changed |= self.pane_mut(target).is_some_and(|pane| {
                             let had = pane.selection.is_some();
@@ -297,6 +324,55 @@ impl App {
             UiActionPhase::Press => {}
         }
         changed
+    }
+
+    /// Records the press position a drag extends from.
+    fn set_drag_anchor(&mut self, id: u64, row: usize, col: usize) {
+        if let Some(pane) = self.pane_mut(id) {
+            pane.drag_anchor = Some((row, col));
+        }
+    }
+
+    /// Span a drag from `anchor` to `pointer` selects: cells, whole words after a double press, or whole lines after
+    /// a triple press. Falls back to cells when the anchor is not on a word.
+    fn drag_span(
+        &self,
+        id: u64,
+        cols: usize,
+        anchor: (usize, usize),
+        count: u8,
+        pointer: (usize, usize),
+    ) -> Span {
+        let span = match count {
+            2 => self.word_drag_span(id, anchor, pointer),
+            3 => Some(line_span(cols, anchor.0, pointer.0)),
+            _ => None,
+        };
+        span.unwrap_or_else(|| Span::normalised(anchor, pointer))
+    }
+
+    /// Whole words at both ends of a double-press drag, across rows.
+    fn word_drag_span(
+        &self,
+        id: u64,
+        anchor: (usize, usize),
+        pointer: (usize, usize),
+    ) -> Option<Span> {
+        let anchor_word = self.word_at(id, anchor.0, anchor.1)?;
+        let pointer_word = self
+            .word_at(id, pointer.0, pointer.1)
+            .unwrap_or((pointer.1, pointer.1));
+        if pointer < anchor {
+            Some(Span::normalised(
+                (pointer.0, pointer_word.0),
+                (anchor.0, anchor_word.1),
+            ))
+        } else {
+            Some(Span::normalised(
+                (anchor.0, anchor_word.0),
+                (pointer.0, pointer_word.1),
+            ))
+        }
     }
 
     /// Wheel over a pane: mouse report or arrow keys to that pane, else its scrollback moves. The pane under the

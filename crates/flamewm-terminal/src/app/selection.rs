@@ -40,6 +40,20 @@ pub(super) fn word_bounds(chars: &[char], col: usize) -> Option<(usize, usize)> 
     Some((start, end))
 }
 
+/// Cells as chars for word bounds: a wide glyph's second cell carries the glyph itself, so double-clicking either
+/// half of it selects the whole character.
+fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
+    let mut out = Vec::with_capacity(line.len());
+    for cell in line {
+        if cell.attrs & crate::screen::attr::SPACER != 0 {
+            out.push(out.last().copied().unwrap_or(' '));
+        } else {
+            out.push(cell.ch);
+        }
+    }
+    out
+}
+
 impl App {
     /// Text of a pane's selection, also kept on the pane for the in-process paste fallback. Returns whether the pane
     /// has a selection to copy.
@@ -132,16 +146,33 @@ impl App {
     }
 
     pub(super) fn select_word(&mut self, id: u64, abs_row: usize, col: usize) {
-        let chars: Vec<char> = match self
+        let chars = match self
             .pane(id)
             .and_then(|pane| pane.session.screen.line_abs(abs_row))
         {
-            Some(line) => line.iter().map(|cell| cell.ch).collect(),
+            Some(line) => word_chars(line.as_slice()),
             None => return,
         };
         if let Some((start, end)) = word_bounds(&chars, col) {
             self.select_span(id, Span::normalised((abs_row, start), (abs_row, end)));
         }
+    }
+
+    /// Word bounds at `col` of a pane's absolute line `row`, used to extend a double-click drag by whole words.
+    pub(super) fn word_at(&self, id: u64, row: usize, col: usize) -> Option<(usize, usize)> {
+        let pane = self.pane(id)?;
+        let screen = &pane.session.screen;
+        let mut decoded = crate::screen::Line::new();
+        let line: &[crate::screen::Cell] = match screen.live_line(row) {
+            Some(line) => line,
+            None => {
+                if !screen.line_abs_into(row, &mut decoded) {
+                    return None;
+                }
+                decoded.as_slice()
+            }
+        };
+        word_bounds(&word_chars(line), col)
     }
 
     pub(super) fn select_line(&mut self, id: u64, abs_row: usize) {
