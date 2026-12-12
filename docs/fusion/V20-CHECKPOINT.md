@@ -52,3 +52,16 @@
 - RestoreGate/RestoreProof (supervisor-minted, restore-only, flamewm-*.scope only); sweep restores via Op::RestoreWeight; monotonic origin Instant shared by supervise/sweep/runner.
 - game_mode.rs cut-over deliberately deferred: needs status-changed signal, shell status cache, desktop client in the signal arm (see design doc "Status update").
 - Residuals: check-then-write restore (no CAS in systemd), Yield/Retain sessions stay degraded, boost ops have no constructors yet.
+
+## Slice 12 (UNBUILT, source only)
+- Authority::session_token() exposes the token; Refused carries no token (not needed by the runner).
+- current_boot_id is pub(crate) and reused by the runner for lease records.
+- Runner actuation: ApplyPolicy records desired weights; reconcile acts only on scopes in the runner's `owned` registry whose control group matches the policy identity. Lease flow: ReadUnit original, journal write (write-ahead, whole snapshot rewritten under LockGuard), then SetWeight. Release, demotion and shutdown restore via SetWeight or ClearWeight, then remove the record. Busy retries on the next pass. Journal failure sets degraded and submits nothing.
+- Accepted residual: restores are check-free (no CAS in systemd). A weight changed externally between read and restore is overwritten.
+- Registry is filled only by a Created completion. Nothing submits CreateOwnedScope yet, so actuation is inert until the launcher path lands. Untested at runtime: source only, no build.
+- Quota: still acked as failed. LinuxFactSource::track has no callers and no isolated worker group is known, so quotas stay off and recovery_ready stays false. Left unwired on purpose.
+- Shutdown waits up to 6 s for restores. Drop joins only 500 ms, so a late restore can outlive the handle. A missed restore stays journaled for the next sweep.
+
+### Deferred acceptance: launcher-scope path (item 4, not implemented)
+- Acceptance: app launches from FlameWM run inside a FlameWM-named transient scope, and the compositor can cap or restore that scope's weight.
+- Design question: the launcher creates a transient scope at spawn and the compositor adopts it by cgroup path. The compositor never moves a PID between cgroups. Who owns scope creation for launches, and how is the scope name bound to the policy UnitId before the first weight write?

@@ -125,6 +125,8 @@ struct Seal;
 pub struct Authority {
     gate: MutationGate,
     quota: Option<QuotaGate>,
+    /// Owning session token written into every lease record this session creates.
+    session_token: u64,
     /// Keeps this session's liveness marker locked for the authority's lifetime.
     _session: SessionMarker,
 }
@@ -134,6 +136,12 @@ impl Authority {
     #[must_use]
     pub fn gate(&self) -> &MutationGate {
         &self.gate
+    }
+
+    /// The session token this authority stamps on lease records.
+    #[must_use]
+    pub fn session_token(&self) -> u64 {
+        self.session_token
     }
 
     /// The quota gate, present only with a profile opt-in and an isolated worker cgroup.
@@ -216,6 +224,7 @@ pub fn supervise<I: SweepIo>(
     Ok(Authority {
         gate,
         quota,
+        session_token: token,
         _session: session,
     })
 }

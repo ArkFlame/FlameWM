@@ -248,7 +248,7 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<String> {
 }
 
 /// Returns the kernel boot identity, or an empty string when it cannot be validated.
-fn current_boot_id() -> String {
+pub(crate) fn current_boot_id() -> String {
     read_bounded(Path::new(BOOT_ID_PATH), BOOT_ID_MAX_BYTES)
         .ok()
         .map(|raw| raw.trim_end_matches('\n').to_owned())
