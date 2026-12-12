@@ -1,6 +1,6 @@
 @import "../base/tokens.css";
 :root {
-  --rim:#ffffff7f; --urgent-critical:#da4453; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#000000; --panel:#000000bf; --surface:#000000bf; --sidebar:#000000bf; --text:#f1f2f3; --muted:#aeb4bb; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --strong:#ffffff; --c-ffffff1f:#ffffff1f; --start-highlight:#5a1f24; --start-highlight-outline:#9b4048;
+  --rim:#ffffff7f; --urgent-critical:#da4453; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#000000; --panel:#000000bf; --surface:#000000bf; --sidebar:#000000bf; --text:#f1f2f3; --muted:#aeb4bb; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --strong:#ffffff; --c-ffffff1f:#ffffff1f;
   --c-00000080:#00000080; --c-050607:#050607; --c-0c0d0e:#0c0d0e; --c-111315:#111315; --c-151719:#151719; --c-17191b:#17191b;
   --c-181a1c:#181a1c; --c-191b1d:#191b1d; --c-1abc9c:#1abc9c; --c-1c2740:#1c2740; --c-1e1e1e:#1e1e1e; --c-202224:#202224;
   --c-232629:#232629; --c-24272a:#24272a; --c-25282b:#25282b; --c-25314a:#25314a; --c-27292b:#27292b; --c-272a2d:#272a2d;
@@ -105,7 +105,6 @@ input { cursor:text; }
 .start-category div { flex-grow:1; }
 .start-category .chevron { width:16px; display:flex; align-items:center; justify-content:flex-end; color:var(--muted); }
 .start-view-toggle { width:100%; height:32px; padding:0px 9px; display:flex; align-items:center; gap:var(--sp-2); background:transparent; color:var(--muted); border-radius:8px; font-weight:600; }
-.start-view-toggle:hover { background:var(--hover-fill); }
 .start-view-toggle-label { flex-grow:1; }
 .start-empty { box-sizing:border-box; width:100%; padding:var(--sp-3) 9px; color:var(--text); font-size:var(--fs-sm); white-space:normal; }
 /* Just the bar: no outer card behind or around the search field. */
@@ -117,6 +116,9 @@ input { cursor:text; }
 .start-app { box-sizing:border-box; width:100%; height:36px; padding:0px 8px; display:flex; align-items:center; gap:8px; background:transparent; color:var(--text); border:1px solid transparent; border-radius:6px; cursor:default; font-weight:600; }
 /* Projection owns the single hover/selection fill; keyboard focus stays independently visible. */
 .start-app:focus-visible { outline:2px solid var(--focus-ring); outline-offset:-2px; }
+/* Session rows are not slot-highlighted by the projection; their group owns one hover fill,
+   the same runtime accent at the same alpha as a highlighted application row. */
+#start-group-power .start-app:hover { background:var(--accent-soft); }
 /* Long application names end in an ellipsis inside the row instead of running under the scroll gutter. */
 .start-app > div { flex-grow:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }.start-status { min-height:18px; padding:var(--sp-2) var(--sp-3); display:flex; align-items:center; color:var(--c-ff9c9f); font-size:var(--fs-xs); }
 .taskbar { border:1px solid var(--rim); box-sizing:border-box; position:absolute; left:0px; top:0px; width:100%; height:44px; display:flex; align-items:center; padding:1px var(--sp-1); background:var(--panel); }

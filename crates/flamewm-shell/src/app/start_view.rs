@@ -26,7 +26,9 @@ impl ShellLoop {
         if !self.start_open {
             self.start_scroll = 0;
             self.start_selection.reset();
-            self.start_highlight = None;
+            // `start_highlight` is deliberately kept: the selection pass below clears the slot
+            // it painted through its delta. Forgetting it here would strand that fill on a slot
+            // the fresh projection has already rebound to another application.
         }
         self.project_start(runtime)?;
         let _measure = shell_stage!("shell.start.open.measure");
@@ -396,8 +398,11 @@ impl ShellLoop {
     /// icon bindings are stale, because only that path re-requests icons for a new theme.
     fn project_start_window(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
         // Search rows live in the rail, whose window is rewritten by the full projection;
-        // the flyout window path only serves category / All Programs lists.
+        // the flyout window path only serves category / All Programs lists. The full projection
+        // rebinds every slot, so drop the transient highlight first: its own selection pass then
+        // clears the old row instead of re-painting a different application in that slot.
         if self.start_icons_stale || !self.start_query.trim().is_empty() {
+            self.start_selection.reset();
             return self.project_start(runtime);
         }
         self.ensure_loader();
@@ -645,6 +650,9 @@ impl ShellLoop {
         let encoded = flamewm_shell_core::start_menu::encode_favorites(&ids);
         self.start_model.set_favorites(ids);
         self.leave_empty_favorites_category();
+        // Favorites reorder and remove rows under the pointer: the slot that was highlighted
+        // now holds a different application, so the transient highlight must not follow it.
+        self.start_selection.reset();
         self.project_start(runtime)?;
         self.submit(ControlRequest::ApplySettings(SettingsTransaction {
             expected_revision: self.settings_revision,
@@ -657,12 +665,19 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// The Favorites view has no entry without favorites: it falls back to All.
+    /// The Favorites view has no entry without favorites: it falls back to All. A category
+    /// change rebinds every row, so it clears the transient highlight and the list offset here
+    /// instead of leaving them to whichever caller happens to reproject next.
     pub(crate) fn leave_empty_favorites_category(&mut self) {
-        self.start_category = crate::start::category_after_favorites(
+        let next = crate::start::category_after_favorites(
             self.start_category,
             self.start_model.favorites().is_empty(),
         );
+        if next != self.start_category {
+            self.start_category = next;
+            self.start_scroll = 0;
+            self.start_selection.reset();
+        }
     }
 
     /// Apply Start launch results drained from the mutation result source.
@@ -692,6 +707,9 @@ impl ShellLoop {
             return self.close_transients(runtime);
         }
         self.active_start_launch = None;
+        // The error line changes the flyout's row layout, so the highlighted slot may now hold a
+        // different row; clear the transient highlight before the full reprojection.
+        self.start_selection.reset();
         // Reproject both Start documents so the flyout reserves the error line's row, then
         // re-fit the rail and reposition the flyout.
         self.project_start(runtime)?;
