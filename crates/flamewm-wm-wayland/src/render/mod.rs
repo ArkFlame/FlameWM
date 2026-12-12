@@ -2034,6 +2034,12 @@ pub fn render_frame(state: &mut State) {
         return;
     }
     let Some(mut backend) = state.backend.take() else {
+        // Taking the scene flag transfers the repaint obligation to this frame. If the
+        // backend is temporarily unavailable, put the obligation back rather than dropping
+        // the newest scene state before the next present opportunity.
+        if scene_dirty {
+            state.request_paint();
+        }
         return;
     };
     state.flush_pending_configure();
