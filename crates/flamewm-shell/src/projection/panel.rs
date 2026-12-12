@@ -46,6 +46,7 @@ const TRAY_GLYPH_IDS: &[&str] = &[
     "tray-volume-icon",
     "tray-volume-muted-icon",
     "tray-wifi",
+    "tray-bluetooth-icon",
     "tray-battery-caution",
     "tray-battery-caution-charging",
     "tray-battery-020",
@@ -286,6 +287,7 @@ pub(crate) fn tray_any_visible(
     media
         || (status.audio.visible && items.volume)
         || (status.network.visible && items.network)
+        || crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
         || crate::taskbar::status::battery::tray_visible(
             &system.power,
             items.battery,
@@ -1285,6 +1287,7 @@ pub(crate) struct TrayState {
     volume: bool,
     muted: bool,
     network: bool,
+    bluetooth: bool,
     battery: BatteryTrayState,
     clock: bool,
     desktop: bool,
@@ -1328,6 +1331,7 @@ pub(crate) fn tray_state(
         volume: status.audio.visible && items.volume,
         muted: status.audio.muted,
         network: status.network.visible && items.network,
+        bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth),
         battery: battery_tray_state(&system.power, items),
         clock: items.clock,
         desktop: items.desktop_button,
@@ -1355,6 +1359,8 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
     project_tray_button(document, "tray-network", state.network)?;
+    document.visible("tray-bluetooth", state.bluetooth)?;
+    project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
     apply_battery_tray(document, state.battery)?;
     document.visible("clock-button", state.clock)?;
     document.visible("show-desktop", state.desktop)?;

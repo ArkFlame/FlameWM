@@ -14,4 +14,5 @@ pub enum StatusIntent {
     Audio,
     Media,
     Network,
+    Bluetooth,
 }

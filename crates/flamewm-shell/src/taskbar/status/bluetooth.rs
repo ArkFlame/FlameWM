@@ -16,11 +16,18 @@ pub fn project(snapshot: &SystemSnapshot) -> BluetoothView {
     project_state(&snapshot.bluetooth)
 }
 
+/// Tray entry visibility: only an authoritative adapter makes the entry real.
+/// Unknown or unavailable Bluetooth stays hidden instead of showing a dead control.
+#[must_use]
+pub fn tray_visible(bluetooth: &BluetoothSnapshot) -> bool {
+    bluetooth.available
+}
+
 #[must_use]
 pub fn project_state(bluetooth: &BluetoothSnapshot) -> BluetoothView {
     BluetoothView {
-        visible: bluetooth.available,
-        enabled: bluetooth.available,
+        visible: tray_visible(bluetooth),
+        enabled: tray_visible(bluetooth),
         powered: bluetooth.powered,
         label: if bluetooth.powered {
             "Bluetooth on"
@@ -33,8 +40,5 @@ pub fn project_state(bluetooth: &BluetoothSnapshot) -> BluetoothView {
 
 #[must_use]
 pub fn intent(snapshot: &SystemSnapshot) -> Option<StatusIntent> {
-    snapshot
-        .bluetooth
-        .available
-        .then_some(StatusIntent::Bluetooth)
+    tray_visible(&snapshot.bluetooth).then_some(StatusIntent::Bluetooth)
 }

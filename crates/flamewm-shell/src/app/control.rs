@@ -323,11 +323,12 @@ impl ShellLoop {
                     else {
                         continue;
                     };
-                    // J07: media stays in-process; audio/network/clock/battery
+                    // J07: media stays in-process; audio/network/bluetooth/clock/battery
                     // forward to the supervisor, then return immediately.
                     if matches!(
                         name.as_str(),
-                        "volume" | "audio" | "network" | "clock" | "battery" | "weather"
+                        "volume" | "audio" | "network" | "bluetooth" | "clock" | "battery"
+                            | "weather"
                     ) {
                         self.open_quick_control(runtime, &name, target);
                         self.end_start_session();

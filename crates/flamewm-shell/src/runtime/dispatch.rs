@@ -38,8 +38,9 @@ impl ShellRuntime {
                         output,
                         interaction,
                     }),
-                "media.open" | "media.toggle" | "volume.open" | "network.open" | "battery.open"
-                | "clock.open" | "weather.open" | "usage.open" => Some(ShellControl::OpenPopover {
+                "media.open" | "media.toggle" | "volume.open" | "network.open"
+                | "bluetooth.open" | "battery.open" | "clock.open" | "weather.open"
+                | "usage.open" => Some(ShellControl::OpenPopover {
                     name: action.split('.').next().unwrap_or(action).to_owned(),
                     output,
                     interaction,
