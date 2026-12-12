@@ -216,8 +216,9 @@ pub(super) fn ms_until_uptime_text_change(uptime_centis: u64) -> u64 {
     } else {
         MINUTE_CENTIS
     };
-    let next = (uptime_centis / step + 1) * step;
-    (next - uptime_centis) * 10
+    // Work from the remainder instead of constructing the next absolute boundary: a malformed
+    // or saturated `/proc/uptime` value near `u64::MAX` must not overflow the multiplication.
+    (step - uptime_centis % step) * 10
 }
 
 #[cfg(test)]
