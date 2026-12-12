@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NetworkTab {
+    #[default]
+    Wifi,
+    Bluetooth,
+}
+
 /// Snapshot projection for the helper: one [`ControlClient`] fetch round
 /// over the System domain only. No secret is ever carried: secrets travel
 /// via the `SecretAgent` snapshot, never in this struct or the protocol.
@@ -22,6 +29,7 @@ pub struct QuickControlSnapshot {
     pub power_focus: Option<usize>,
     /// Wi-Fi row holding keyboard focus (Tab, Up/Down); cleared when the network card closes.
     pub network_focus: Option<usize>,
+    pub network_tab: NetworkTab,
     /// Row id and percent of the last key-driven slider request; cleared with the focus.
     pub audio_key_base: Option<(String, u8)>,
     pub network_query: NetworkQuery,
@@ -63,6 +71,7 @@ impl QuickControlSnapshot {
             audio_focus_slot: None,
             power_focus: None,
             network_focus: None,
+            network_tab: NetworkTab::default(),
             audio_key_base: None,
             network_query: NetworkQuery::default(),
             network_scroll_offset: 0,

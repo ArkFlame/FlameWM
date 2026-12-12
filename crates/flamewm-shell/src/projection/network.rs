@@ -20,6 +20,16 @@ pub fn project_network_secret(
 #[must_use]
 pub fn connection_sentence(system: &flamewm_api::system::SystemSnapshot) -> Cow<'static, str> {
     let network = &system.network;
+    if let Some(target) = network.wifi_pending {
+        return Cow::Borrowed(if target {
+            "Turning Wi-Fi on"
+        } else {
+            "Turning Wi-Fi off"
+        });
+    }
+    if !network.wifi_hardware_enabled && network.kind != flamewm_api::system::NetworkKind::Wired {
+        return Cow::Borrowed("Wi-Fi is blocked by hardware");
+    }
     if !network.wifi_enabled && network.kind != flamewm_api::system::NetworkKind::Wired {
         return Cow::Borrowed("Wi-Fi is off");
     }
@@ -89,7 +99,7 @@ pub fn project_network_details(
     let details = format!(
         "Signal {}% · {} · {} · AP {}",
         row.strength_percent,
-        if row.secured { "secured" } else { "open" },
+        crate::taskbar::status::network::security_label(row.security, row.secured),
         if row.known {
             "saved profile"
         } else {
@@ -179,7 +189,12 @@ pub fn project_network_full(
         }
         // The connected tile follows the live accent; the stylesheet keeps no fixed blue.
         document.background("network-connected-tile", crate::projection::task_accent())?;
-        document.visible("network-scan", popover.can_scan)?;
+        document.visible(
+            "network-scan",
+            popover.can_scan
+                && snapshot.system.network.wifi_enabled
+                && snapshot.system.network.wifi_hardware_enabled,
+        )?;
         document.visible("network-disconnect", popover.can_disconnect)?;
         let secret_masked = network.pending_secret.is_some();
         document.visible("network-secret", secret_masked)?;
@@ -389,6 +404,7 @@ mod network_template_tests {
                 strength_percent: 80,
                 secured: true,
                 known: true,
+                ..flamewm_api::system::NetworkAccessPointSnapshot::default()
             },
             flamewm_api::system::NetworkAccessPointSnapshot {
                 path: "/org/freedesktop/NetworkManager/AccessPoint/2".to_owned(),
@@ -396,6 +412,7 @@ mod network_template_tests {
                 strength_percent: 42,
                 secured: false,
                 known: false,
+                ..flamewm_api::system::NetworkAccessPointSnapshot::default()
             },
         ];
         let mut recorder = NetworkRecorder::new(&mut document);
@@ -538,6 +555,7 @@ mod network_template_tests {
                     strength_percent: strength,
                     secured: true,
                     known: false,
+                    ..flamewm_api::system::NetworkAccessPointSnapshot::default()
                 },
             )
             .collect();
@@ -762,6 +780,7 @@ mod network_template_tests {
                 strength_percent: 50,
                 secured: false,
                 known: false,
+                ..flamewm_api::system::NetworkAccessPointSnapshot::default()
             })
             .collect();
         let mut recorder = NetworkRecorder::new(&mut document);

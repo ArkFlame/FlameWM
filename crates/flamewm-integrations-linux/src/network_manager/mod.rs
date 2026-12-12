@@ -21,11 +21,11 @@ use std::ffi::CString;
 use dbus::arg::messageitem::MessageItem;
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
-use flamewm_api::system::{NetworkKind, NetworkSnapshot, SystemAction};
+use flamewm_api::system::{NetworkKind, NetworkSecurity, NetworkSnapshot, SystemAction};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 use flamewm_integrations_core::network::{
-    AccessPoint, NetworkController, NetworkIntent, NetworkStatus,
+    AccessPoint, NetworkController, NetworkIntent, NetworkStatus, security_compatible,
 };
 
 pub const NETWORK_MANAGER_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -86,6 +86,8 @@ const DEVICE_REASON_SUPPLICANT_TIMEOUT: u32 = 11;
 pub struct NetworkManagerProperties {
     pub networking_enabled: Option<bool>,
     pub wireless_enabled: Option<bool>,
+    /// Hardware (rfkill) switch state for Wi-Fi; false means hard blocked.
+    pub wireless_hardware_enabled: Option<bool>,
     pub primary_connection: Option<String>,
     pub state: Option<u32>,
     pub last_scan: Option<i64>,
@@ -120,10 +122,12 @@ enum PendingRequest {
     },
     AccessPoints {
         generation: u64,
+        device: String,
     },
     AccessPointProperties {
         generation: u64,
         access_point: String,
+        device: String,
     },
     Profiles {
         generation: u64,
@@ -134,6 +138,11 @@ enum PendingRequest {
     },
     RegisterSecretAgent,
     Scan {
+        generation: u64,
+    },
+    /// `WirelessEnabled` property write. The target clears on the confirmed property or an error.
+    SetWifiEnabled {
+        target: bool,
         generation: u64,
     },
     Action,
@@ -209,6 +218,8 @@ struct WifiDevice {
     active_connection: String,
     active_access_point: String,
     last_scan: Option<i64>,
+    /// `NMDeviceState`; scans are only requested from `DISCONNECTED` (30) or later.
+    state: u32,
 }
 
 /// Event-driven `NetworkManager` provider. Native replies and signals are sole state authority.
@@ -221,7 +232,10 @@ pub struct NetworkManagerProvider {
     reconcile_pending: bool,
     wifi_devices: BTreeMap<String, WifiDevice>,
     access_points: BTreeMap<String, AccessPointProperties>,
-    profile_ssids: BTreeMap<String, String>,
+    /// Saved wireless profiles by settings path: raw SSID bytes plus security identity.
+    wireless_profiles: BTreeMap<String, WirelessProfile>,
+    /// Requested `WirelessEnabled` target while its property write is unconfirmed.
+    wifi_pending: Option<bool>,
     secret_prompt: Option<SecretPrompt>,
     secret_context: Option<SecretContext>,
     attempts: ConnectAttempts,
@@ -260,7 +274,8 @@ impl NetworkManagerProvider {
             reconcile_pending: false,
             wifi_devices: BTreeMap::new(),
             access_points: BTreeMap::new(),
-            profile_ssids: BTreeMap::new(),
+            wireless_profiles: BTreeMap::new(),
+            wifi_pending: None,
             secret_prompt: None,
             secret_context: None,
             attempts: ConnectAttempts::default(),
@@ -312,12 +327,14 @@ impl NetworkManagerProvider {
         }
         self.state = NetworkManagerProviderState::Disconnected;
         self.reconcile_pending = false;
+        let _ = self.cancel_secret_context();
         self.pending.clear();
         self.controller.service_vanished();
         self.status = NetworkStatus::default();
         self.wifi_devices.clear();
         self.access_points.clear();
-        self.profile_ssids.clear();
+        self.wireless_profiles.clear();
+        self.wifi_pending = None;
         self.secret_prompt = None;
         self.secret_context = None;
         self.attempts.clear();
@@ -519,22 +536,27 @@ impl NetworkManagerProvider {
     /// `Unknown` as visible but not enabled.
     fn mark_degraded(&mut self) {
         self.reconcile_pending = false;
+        self.settle_wifi_pending();
         self.status.snapshot.availability = flamewm_api::system::ServiceAvailability::Unknown;
         self.publish_status();
     }
 
     fn publish_access_points(&mut self) {
         self.refresh_active_access_point();
-        let known_ssids = self.profile_ssids.values().collect::<BTreeSet<_>>();
         let mut access_points = self
             .access_points
             .iter()
             .map(|(path, properties)| AccessPoint {
                 path: path.clone(),
+                device_path: properties.device.clone(),
                 ssid: properties.ssid.clone(),
+                ssid_bytes: properties.ssid_bytes.clone(),
                 strength_percent: properties.strength_percent,
                 secured: properties.secured,
-                known: known_ssids.contains(&properties.ssid),
+                security: properties.security,
+                known: self
+                    .profile_for(&properties.ssid_bytes, properties.security)
+                    .is_some(),
             })
             .collect::<Vec<_>>();
         access_points.sort_by(|left, right| {
@@ -542,6 +564,7 @@ impl NetworkManagerProvider {
                 .strength_percent
                 .cmp(&left.strength_percent)
                 .then_with(|| left.ssid.cmp(&right.ssid))
+                .then_with(|| left.device_path.cmp(&right.device_path))
                 .then_with(|| left.path.cmp(&right.path))
         });
         self.status.visible_access_points = access_points;
@@ -560,6 +583,26 @@ impl NetworkManagerProvider {
             .or_else(|| self.status.visible_access_points.first())
             .map_or(0, |ap| ap.strength_percent);
         self.publish_status();
+    }
+
+    /// Saved profile path whose SSID bytes and security can authenticate this access point.
+    fn profile_for(&self, ssid: &[u8], security: NetworkSecurity) -> Option<&str> {
+        self.wireless_profiles.iter().find_map(|(path, profile)| {
+            (profile.ssid == ssid && security_compatible(profile.security, security))
+                .then_some(path.as_str())
+        })
+    }
+
+    /// Records the requested Wi-Fi target while its property write is unconfirmed.
+    fn mark_wifi_pending(&mut self, target: bool) {
+        self.wifi_pending = Some(target);
+        self.status.snapshot.wifi_pending = Some(target);
+    }
+
+    /// Clears the pending Wi-Fi target: a confirmed property change or a failed write settled it.
+    fn settle_wifi_pending(&mut self) {
+        self.wifi_pending = None;
+        self.status.snapshot.wifi_pending = None;
     }
 }
 

@@ -99,8 +99,11 @@ fn access_point_parser_decodes_ssid_security_and_strength() {
         parse_access_point_properties(Some(&item)).expect("valid access point"),
         AccessPointProperties {
             ssid: "FlameNet".to_owned(),
+            ssid_bytes: b"FlameNet".to_vec(),
             strength_percent: 87,
             secured: true,
+            security: NetworkSecurity::Unknown,
+            device: String::new(),
         }
     );
 }
@@ -110,9 +113,12 @@ fn header_label_never_claims_connection_when_disconnected() {
     assert_eq!(header_label_for(None, false), "Not connected");
     let connected = AccessPoint {
         path: "/nm/ap/1".to_owned(),
+        device_path: "/nm/dev/0".to_owned(),
         ssid: "FlameNet".to_owned(),
+        ssid_bytes: b"FlameNet".to_vec(),
         strength_percent: 80,
         secured: true,
+        security: NetworkSecurity::WpaPsk,
         known: true,
     };
     assert_eq!(header_label_for(Some(&connected), true), "FlameNet");
@@ -126,9 +132,12 @@ fn header_label_never_claims_connection_when_disconnected() {
 fn header_label_follows_active_path_when_it_arrives_after_scan() {
     let scan = vec![AccessPoint {
         path: "/nm/ap/7".to_owned(),
+        device_path: "/nm/dev/0".to_owned(),
         ssid: "LinsaFTW Guest".to_owned(),
+        ssid_bytes: b"LinsaFTW Guest".to_vec(),
         strength_percent: 97,
         secured: true,
+        security: NetworkSecurity::WpaPsk,
         known: true,
     }];
     assert_eq!(header_label_for_active("", &scan), "Not connected");
@@ -159,7 +168,7 @@ fn profile_parser_ignores_non_wireless_profiles() {
     )])
     .expect("valid profile settings");
     assert_eq!(
-        parse_profile_ssid(Some(&item)).expect("valid profile"),
+        parse_profile_identity(Some(&item)).expect("valid profile"),
         None
     );
 }
@@ -204,6 +213,7 @@ fn device_signal_requests_ap_refresh_only_for_changed_ap_or_scan() {
         active_connection: "/c/3".to_owned(),
         active_access_point: "/ap/7".to_owned(),
         last_scan: Some(10),
+        state: 100,
     };
     let signal = |ap: Option<&str>, scan: Option<i64>| NetworkManagerProperties {
         active_access_point: ap.map(str::to_owned),

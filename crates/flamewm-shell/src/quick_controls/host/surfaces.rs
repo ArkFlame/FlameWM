@@ -170,6 +170,7 @@ pub fn open_via_supervisor_nonfatal(
         work_area,
         panel_edge,
         dock,
+        initial_tab: None,
         scope: None,
     }) {
         eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");
@@ -184,6 +185,7 @@ pub fn open_via_supervisor_scoped_nonfatal(
     panel_edge: flamewm_api::PanelEdge,
     dock: Option<flamewm_api::Rect>,
     scope: super::super::protocol::OpenScope,
+    initial_tab: Option<super::super::protocol::NetworkTab>,
 ) -> bool {
     let _span = crate::runtime::shell_span("shell.quick_control.open_request").start();
     let request = super::super::protocol::OpenRequest {
@@ -192,6 +194,7 @@ pub fn open_via_supervisor_scoped_nonfatal(
         work_area,
         panel_edge,
         dock,
+        initial_tab,
         scope: None,
     };
     match supervisor.open_scoped(request, scope) {

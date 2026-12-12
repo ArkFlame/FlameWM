@@ -145,6 +145,7 @@ mod tests {
             work_area: output,
             panel_edge: edge,
             dock: None,
+            initial_tab: None,
             scope: None,
         }
     }

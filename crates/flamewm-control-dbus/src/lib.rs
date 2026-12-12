@@ -480,8 +480,8 @@ fn name_owner_lost(message: &Message) -> Option<String> {
 /// cover the whole content (window snapshots carry a max `state_generation`, workspace occupancy is
 /// derived from cached windows), so an equal revision can still mean new content. The full
 /// `ControlSignal` is kept, so an identical payload (revision included) is dropped and any real
-/// change is sent. Settings snapshots have derived keys published without a revision bump and always
-/// send.
+/// change is sent. Settings snapshots are compared structurally because derived keys may change
+/// without a revision bump; this does not change delivery of the separate `SettingsChanged` event.
 ///
 /// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
 /// any new or replaced subscriber receive their first snapshot.
@@ -492,6 +492,7 @@ struct PublishedState {
     system: Option<u64>,
     weather: Option<u64>,
     shortcuts: Option<u64>,
+    settings: Option<flamewm_api::settings::SettingsSnapshot>,
     windows: Option<ControlSignal>,
     workspaces: Option<ControlSignal>,
     displays: Option<ControlSignal>,
@@ -514,6 +515,9 @@ impl PublishedState {
                 self.weather == Some(snapshot.revision)
             }
             ControlSignal::ShortcutsChanged { revision } => self.shortcuts == Some(*revision),
+            ControlSignal::SettingsSnapshotChanged { snapshot } => {
+                self.settings.as_ref() == Some(snapshot)
+            }
             ControlSignal::WindowsSnapshotChanged { .. } => self.windows.as_ref() == Some(signal),
             ControlSignal::WorkspacesSnapshotChanged { .. } => {
                 self.workspaces.as_ref() == Some(signal)
@@ -540,6 +544,9 @@ impl PublishedState {
                 self.weather = Some(snapshot.revision);
             }
             ControlSignal::ShortcutsChanged { revision } => self.shortcuts = Some(*revision),
+            ControlSignal::SettingsSnapshotChanged { snapshot } => {
+                self.settings = Some(snapshot.clone());
+            }
             ControlSignal::WindowsSnapshotChanged { .. } => self.windows = Some(signal.clone()),
             ControlSignal::WorkspacesSnapshotChanged { .. } => {
                 self.workspaces = Some(signal.clone());

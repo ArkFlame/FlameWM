@@ -185,7 +185,9 @@ impl ControlMutationQueue {
 
     fn drain_wake_byte(&self) {
         use std::io::Read;
-        let mut discard = [0_u8; 64];
+        // Each queued result owns one readiness byte. Removing more than the
+        // result just popped can leave results queued with no reactor wake.
+        let mut discard = [0_u8; 1];
         let _ = lock_unpoisoned(&self.wake_reader).read(&mut discard);
     }
 

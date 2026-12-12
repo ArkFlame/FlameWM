@@ -18,6 +18,7 @@ pub enum PulseState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseStatus {
     pub state: PulseState,
+    pub revision: u64,
     pub endpoints: Vec<AudioEndpointSnapshot>,
     pub streams: Vec<AudioStreamSnapshot>,
 }
@@ -26,6 +27,7 @@ impl Default for PulseStatus {
     fn default() -> Self {
         Self {
             state: PulseState::Unavailable,
+            revision: 0,
             endpoints: Vec::new(),
             streams: Vec::new(),
         }
@@ -83,6 +85,7 @@ impl PulseController {
 
     pub fn connect_started(&mut self) {
         self.generation = self.generation.saturating_add(1).max(1);
+        self.status.revision = self.status.revision.saturating_add(1);
         self.status.state = PulseState::Connecting;
         self.reconcile_in_flight = false;
         self.reconcile_pending = false;
@@ -93,6 +96,7 @@ impl PulseController {
             return false;
         }
         self.status.state = PulseState::Ready;
+        self.status.revision = self.status.revision.saturating_add(1);
         self.reconnect_attempts = 0;
         self.reconnect_pending = false;
         self.slow_retry_attempts = 0;
@@ -102,7 +106,9 @@ impl PulseController {
     pub fn server_restarted(&mut self) {
         self.generation = self.generation.saturating_add(1).max(1);
         self.server_generation = self.server_generation.saturating_add(1).max(1);
+        let revision = self.status.revision.saturating_add(1);
         self.status = PulseStatus::default();
+        self.status.revision = revision;
         self.reconcile_in_flight = false;
         self.reconcile_pending = false;
         self.reconnect_pending = true;
@@ -120,8 +126,10 @@ impl PulseController {
         {
             return false;
         }
+        let revision = self.status.revision.saturating_add(1);
         self.status = PulseStatus {
             state: PulseState::Ready,
+            revision,
             endpoints,
             streams,
         };
@@ -206,6 +214,7 @@ impl PulseController {
             } else {
                 ServiceAvailability::Unavailable
             },
+            revision: self.status.revision,
             generation: self.generation,
             server_generation: self.server_generation,
             sink_name: default_sink.map_or_else(String::new, |sink| sink.name.clone()),

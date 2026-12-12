@@ -176,9 +176,64 @@ pub(super) fn is_credential_reason(reason: u32) -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AccessPointProperties {
+    /// Wireless device that reported this access point.
+    pub(super) device: String,
+    /// Display form of the SSID; invalid UTF-8 is replaced here only.
     pub(super) ssid: String,
+    /// Raw SSID bytes: identity, never rendered directly.
+    pub(super) ssid_bytes: Vec<u8>,
     pub(super) strength_percent: u8,
     pub(super) secured: bool,
+    pub(super) security: NetworkSecurity,
+}
+
+/// `NM_802_11_AP_SEC_KEY_MGMT_*` bits of `WpaFlags`/`RsnFlags` (`nm-dbus-interface.h`).
+const AP_SEC_KEY_MGMT_PSK: u32 = 0x100;
+const AP_SEC_KEY_MGMT_802_1X: u32 = 0x200;
+const AP_SEC_KEY_MGMT_SAE: u32 = 0x400;
+const AP_SEC_KEY_MGMT_OWE: u32 = 0x800;
+const AP_SEC_KEY_MGMT_OWE_TM: u32 = 0x1000;
+const AP_SEC_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x2000;
+
+/// Security identity from the access-point `Flags`/`WpaFlags`/`RsnFlags`.
+fn access_point_security(flags: u32, wpa_flags: u32, rsn_flags: u32) -> NetworkSecurity {
+    let key_mgmt = wpa_flags | rsn_flags;
+    if key_mgmt & AP_SEC_KEY_MGMT_EAP_SUITE_B_192 != 0 {
+        NetworkSecurity::Enterprise192
+    } else if key_mgmt & AP_SEC_KEY_MGMT_802_1X != 0 {
+        NetworkSecurity::WpaEap
+    } else if key_mgmt & AP_SEC_KEY_MGMT_SAE != 0 {
+        NetworkSecurity::Sae
+    } else if key_mgmt & (AP_SEC_KEY_MGMT_OWE | AP_SEC_KEY_MGMT_OWE_TM) != 0 {
+        NetworkSecurity::Owe
+    } else if key_mgmt & AP_SEC_KEY_MGMT_PSK != 0 {
+        NetworkSecurity::WpaPsk
+    } else if flags & 1 != 0 || key_mgmt != 0 {
+        // WEP or an unknown key-management suite: secured, but not a known identity.
+        NetworkSecurity::Unknown
+    } else {
+        NetworkSecurity::Open
+    }
+}
+
+/// One saved wireless profile's identity: raw SSID bytes plus security family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WirelessProfile {
+    pub(super) ssid: Vec<u8>,
+    pub(super) security: NetworkSecurity,
+}
+
+/// Saved-profile security from the `802-11-wireless-security.key-mgmt` value.
+fn profile_security(key_mgmt: &str) -> NetworkSecurity {
+    match key_mgmt {
+        "" | "none" => NetworkSecurity::Open,
+        "wpa-psk" => NetworkSecurity::WpaPsk,
+        "wpa-eap" | "ieee8021x" => NetworkSecurity::WpaEap,
+        "sae" => NetworkSecurity::Sae,
+        "owe" => NetworkSecurity::Owe,
+        "wpa-eap-suite-b-192" => NetworkSecurity::Enterprise192,
+        _ => NetworkSecurity::Unknown,
+    }
 }
 
 /// Strength change (percentage points) below which an access-point reply does not republish.
@@ -199,8 +254,9 @@ const fn strength_band(strength: u8) -> u8 {
 /// True when `next` differs from `cached` only by a strength move under `STRENGTH_PUBLISH_DELTA`
 /// that stays inside one icon band.
 fn strength_only_change(cached: &AccessPointProperties, next: &AccessPointProperties) -> bool {
-    cached.ssid == next.ssid
-        && cached.secured == next.secured
+    cached.device == next.device
+        && cached.ssid_bytes == next.ssid_bytes
+        && cached.security == next.security
         && cached.strength_percent.abs_diff(next.strength_percent) < STRENGTH_PUBLISH_DELTA
         && strength_band(cached.strength_percent) == strength_band(next.strength_percent)
 }
@@ -386,6 +442,9 @@ pub(super) fn parse_property_dict(
         match key.as_str() {
             "NetworkingEnabled" => properties.networking_enabled = Some(item_bool(&value, &key)?),
             "WirelessEnabled" => properties.wireless_enabled = Some(item_bool(&value, &key)?),
+            "WirelessHardwareEnabled" => {
+                properties.wireless_hardware_enabled = Some(item_bool(&value, &key)?);
+            }
             "PrimaryConnection" => {
                 properties.primary_connection = Some(item_object_path(&value, &key)?);
             }
@@ -406,6 +465,8 @@ pub(super) fn parse_property_dict(
 pub(super) struct DeviceProperties {
     pub(super) is_wifi: bool,
     pub(super) active_connection: String,
+    /// `NMDeviceState`; scans are only legal from `DISCONNECTED` (30) or later.
+    pub(super) state: u32,
 }
 
 /// Parses the `org.freedesktop.NetworkManager.Device` `GetAll` dict. `ActiveAccessPoint` is not on
@@ -413,18 +474,21 @@ pub(super) struct DeviceProperties {
 pub(super) fn parse_device_properties(item: Option<&MessageItem>) -> FlameResult<DeviceProperties> {
     let mut is_wifi = false;
     let mut active_connection = String::new();
+    let mut state = 0;
     for (key, value) in dict_entries(item, "NetworkManager device properties")? {
         let key = item_string(&key, "NetworkManager device property name")?;
         let value = unwrap_variant(value);
         match key.as_str() {
             "DeviceType" => is_wifi = item_u32(&value, &key)? == 2,
             "ActiveConnection" => active_connection = item_object_path(&value, &key)?,
+            "State" => state = item_u32(&value, &key)?,
             _ => {}
         }
     }
     Ok(DeviceProperties {
         is_wifi,
         active_connection,
+        state,
     })
 }
 
@@ -458,7 +522,8 @@ pub(super) fn parse_access_point_properties(
         let value = unwrap_variant(value);
         match key.as_str() {
             "Ssid" => {
-                properties.ssid = String::from_utf8_lossy(&item_bytes(&value, &key)?).into_owned();
+                properties.ssid_bytes = item_bytes(&value, &key)?;
+                properties.ssid = String::from_utf8_lossy(&properties.ssid_bytes).into_owned();
             }
             "Strength" => properties.strength_percent = item_byte(&value, &key)?,
             "Flags" => flags = item_u32(&value, &key)?,
@@ -467,33 +532,64 @@ pub(super) fn parse_access_point_properties(
             _ => {}
         }
     }
-    properties.secured = flags & 1 != 0 || wpa_flags != 0 || rsn_flags != 0;
+    properties.security = access_point_security(flags, wpa_flags, rsn_flags);
+    properties.secured = properties.security.is_secured();
     Ok(properties)
 }
 
-pub(super) fn parse_profile_ssid(item: Option<&MessageItem>) -> FlameResult<Option<String>> {
+/// Identity of one saved wireless profile: raw SSID bytes plus security family.
+///
+/// The SSID is compared as bytes, never as its rendered form, so invalid UTF-8 and byte-distinct
+/// SSIDs that render identically stay distinct.
+pub(super) fn parse_profile_identity(
+    item: Option<&MessageItem>,
+) -> FlameResult<Option<WirelessProfile>> {
+    let mut ssid = None;
+    let mut security = NetworkSecurity::Open;
     for (section, value) in dict_entries(item, "NetworkManager profile settings")? {
-        if item_string(&section, "NetworkManager profile section")? != "802-11-wireless" {
-            continue;
-        }
+        let section = item_string(&section, "NetworkManager profile section")?;
         let MessageItem::Dict(properties) = unwrap_variant(value) else {
-            return Err(FlameError::invalid(
-                "NetworkManager wireless profile section is not a dictionary",
-            ));
+            continue;
         };
-        for (key, value) in properties.into_vec() {
-            if item_string(&key, "NetworkManager profile property")? == "ssid" {
-                return Ok(Some(
-                    String::from_utf8_lossy(&item_bytes(
-                        &unwrap_variant(value),
-                        "NetworkManager profile ssid",
-                    )?)
-                    .into_owned(),
-                ));
+        match section.as_str() {
+            "802-11-wireless" => {
+                for (key, value) in properties.into_vec() {
+                    if item_string(&key, "NetworkManager profile property")? == "ssid" {
+                        ssid = Some(item_bytes(
+                            &unwrap_variant(value),
+                            "NetworkManager profile ssid",
+                        )?);
+                    }
+                }
             }
+            "802-11-wireless-security" => {
+                // A security section without a recognized key-mgmt is still secured.
+                let mut key_mgmt = None;
+                let mut wep = false;
+                for (key, value) in properties.into_vec() {
+                    let name = item_string(&key, "NetworkManager profile property")?;
+                    if name == "key-mgmt" {
+                        key_mgmt = Some(item_string(
+                            &unwrap_variant(value),
+                            "NetworkManager profile key management",
+                        )?);
+                    } else if name.starts_with("wep-key") {
+                        wep = true;
+                    }
+                }
+                security = if wep {
+                    // WEP key material: the AP identity is a privacy bit, not a known suite.
+                    NetworkSecurity::Unknown
+                } else {
+                    key_mgmt
+                        .as_deref()
+                        .map_or(NetworkSecurity::Unknown, profile_security)
+                };
+            }
+            _ => {}
         }
     }
-    Ok(None)
+    Ok(ssid.map(|ssid| WirelessProfile { ssid, security }))
 }
 
 impl NetworkManagerProvider {
@@ -518,7 +614,8 @@ impl NetworkManagerProvider {
                     self.status = NetworkStatus::default();
                     self.wifi_devices.clear();
                     self.access_points.clear();
-                    self.profile_ssids.clear();
+                    self.wireless_profiles.clear();
+                    self.wifi_pending = None;
                     self.secret_prompt = None;
                     self.attempts.clear();
                     self.reconcile_pending = false;
@@ -526,6 +623,7 @@ impl NetworkManagerProvider {
                 } else if old_owner != new_owner {
                     self.controller.service_appeared();
                     self.ap_props_epoch = None;
+                    self.wifi_pending = None;
                     self.status = NetworkStatus {
                         snapshot: NetworkSnapshot {
                             availability: flamewm_api::system::ServiceAvailability::Available,
@@ -550,12 +648,16 @@ impl NetworkManagerProvider {
                     let generation = self.controller.generation();
                     let refresh = device_signal_refresh(self.wifi_devices.get(&path), &properties);
                     let mut scan_advanced = false;
-                    if let Some(device) = self.wifi_devices.get_mut(&path)
-                        && let Some(scan) = properties.last_scan
-                        && device.last_scan != Some(scan)
-                    {
-                        device.last_scan = Some(scan);
-                        scan_advanced = true;
+                    if let Some(device) = self.wifi_devices.get_mut(&path) {
+                        if let Some(state) = properties.state {
+                            device.state = state;
+                        }
+                        if let Some(scan) = properties.last_scan
+                            && device.last_scan != Some(scan)
+                        {
+                            device.last_scan = Some(scan);
+                            scan_advanced = true;
+                        }
                     }
                     if scan_advanced {
                         self.scan_epoch = self.scan_epoch.wrapping_add(1);
@@ -569,8 +671,12 @@ impl NetworkManagerProvider {
                     } else if refresh.access_points {
                         self.queue_access_points(generation, path)?;
                     }
-                } else if self.access_points.contains_key(&path) {
-                    self.queue_access_point_properties(self.controller.generation(), path)?;
+                } else if let Some(device) = self
+                    .access_points
+                    .get(&path)
+                    .map(|properties| properties.device.clone())
+                {
+                    self.queue_access_point_properties(self.controller.generation(), path, device)?;
                 } else if path.starts_with("/org/freedesktop/NetworkManager/Settings") {
                     self.queue_profiles(self.controller.generation())?;
                 }
@@ -584,6 +690,9 @@ impl NetworkManagerProvider {
             } => {
                 if !self.controller.is_available() {
                     return Ok(());
+                }
+                if let Some(wifi) = self.wifi_devices.get_mut(&path) {
+                    wifi.state = new_state;
                 }
                 if new_state == DEVICE_STATE_ACTIVATED {
                     // The activated profile must appear in the saved-profile list.
@@ -631,6 +740,12 @@ impl NetworkManagerProvider {
                     return Ok(());
                 }
                 PendingRequest::Action | PendingRequest::RegisterSecretAgent => return Ok(()),
+                PendingRequest::SetWifiEnabled { generation, .. } => {
+                    if generation == self.controller.generation() {
+                        self.settle_wifi_pending();
+                    }
+                    return Ok(());
+                }
                 PendingRequest::ActivateConnection { attempt }
                 | PendingRequest::AddAndActivateSecure { attempt }
                 | PendingRequest::SavedSettings { attempt, .. }
@@ -641,7 +756,7 @@ impl NetworkManagerProvider {
                 PendingRequest::Devices { generation }
                 | PendingRequest::DeviceProperties { generation, .. }
                 | PendingRequest::WirelessProperties { generation, .. }
-                | PendingRequest::AccessPoints { generation }
+                | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
                 | PendingRequest::Profiles { generation }
                 | PendingRequest::ProfileSettings { generation, .. } => {
@@ -709,6 +824,7 @@ impl NetworkManagerProvider {
             }
             PendingRequest::AddMatch
             | PendingRequest::Action
+            | PendingRequest::SetWifiEnabled { .. }
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent => Ok(()),
             PendingRequest::SavedSettings {
@@ -768,8 +884,10 @@ impl NetworkManagerProvider {
                 if !owner.is_empty() {
                     if !self.controller.is_available() {
                         self.controller.service_appeared();
+                        self.settle_wifi_pending();
                         self.status.snapshot.availability =
                             flamewm_api::system::ServiceAvailability::Available;
+                        self.publish_status();
                     }
                     self.reconcile_pending = true;
                     self.queue_register_secret_agent()?;
@@ -788,7 +906,18 @@ impl NetworkManagerProvider {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
-                for device in object_paths(&items, "NetworkManager device reply")? {
+                let devices = object_paths(&items, "NetworkManager device reply")?;
+                let current = devices.iter().cloned().collect::<BTreeSet<_>>();
+                // A removed adapter must not stay addressable: drop it and every AP it reported.
+                let before = (self.wifi_devices.len(), self.access_points.len());
+                self.wifi_devices.retain(|path, _| current.contains(path));
+                let live_devices = self.wifi_devices.keys().cloned().collect::<BTreeSet<_>>();
+                self.access_points
+                    .retain(|_, properties| live_devices.contains(&properties.device));
+                if (self.wifi_devices.len(), self.access_points.len()) != before {
+                    self.publish_access_points();
+                }
+                for device in devices {
                     self.queue_device_properties(generation, device)?;
                 }
                 Ok(())
@@ -810,6 +939,7 @@ impl NetworkManagerProvider {
                             active_connection: properties.active_connection,
                             active_access_point,
                             last_scan,
+                            state: properties.state,
                         },
                     );
                     self.refresh_active_access_point();
@@ -836,14 +966,18 @@ impl NetworkManagerProvider {
                 self.publish_access_points();
                 Ok(())
             }
-            PendingRequest::AccessPoints { generation } => {
+            PendingRequest::AccessPoints { generation, device } => {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
                 let current = object_paths(&items, "NetworkManager access point reply")?
                     .into_iter()
                     .collect::<BTreeSet<_>>();
-                self.access_points.retain(|path, _| current.contains(path));
+                // Only this adapter's stale paths drop: another adapter's list must not erase
+                // access points it never reported.
+                self.access_points.retain(|path, properties| {
+                    properties.device != device || current.contains(path)
+                });
                 // Strengths only move with scans, so every AP is re-read once per scan epoch. Other
                 // list replies (ActiveAccessPoint changes) read only unseen APs and the connected one.
                 let full = self.ap_props_epoch != Some(self.scan_epoch);
@@ -854,7 +988,11 @@ impl NetworkManagerProvider {
                         .values()
                         .any(|wifi| wifi.active_access_point == access_point);
                     if full || connected || !self.access_points.contains_key(&access_point) {
-                        self.queue_access_point_properties(generation, access_point)?;
+                        self.queue_access_point_properties(
+                            generation,
+                            access_point,
+                            device.clone(),
+                        )?;
                     }
                 }
                 self.publish_access_points();
@@ -863,11 +1001,13 @@ impl NetworkManagerProvider {
             PendingRequest::AccessPointProperties {
                 generation,
                 access_point,
+                device,
             } => {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
-                let properties = parse_access_point_properties(items.first())?;
+                let mut properties = parse_access_point_properties(items.first())?;
+                properties.device = device;
                 // A small in-band strength move is stored but not published. The connected AP always
                 // publishes: its percentage is shown in the status row, not only as an icon band.
                 let connected = self
@@ -890,11 +1030,18 @@ impl NetworkManagerProvider {
                     return Ok(());
                 }
                 let listed = object_paths(&items, "NetworkManager profile reply")?;
-                // A profile deleted since the last listing drops out of the VPN rows.
+                // A profile deleted since the last listing drops out of the VPN rows and the
+                // saved-network matching set.
                 let before = self.vpn_profiles.len();
+                let before_wireless = self.wireless_profiles.len();
                 self.vpn_profiles.retain(|path, _| listed.contains(path));
+                self.wireless_profiles
+                    .retain(|path, _| listed.contains(path));
                 if self.vpn_profiles.len() != before {
                     self.publish_vpn();
+                }
+                if self.wireless_profiles.len() != before_wireless {
+                    self.publish_access_points();
                 }
                 for profile in listed {
                     self.queue_profile_settings(generation, profile)?;
@@ -912,8 +1059,8 @@ impl NetworkManagerProvider {
                     self.vpn_profiles.insert(profile.clone(), vpn_profile);
                     self.publish_vpn();
                 }
-                if let Some(ssid) = parse_profile_ssid(items.first())? {
-                    self.profile_ssids.insert(profile, ssid);
+                if let Some(profile_identity) = parse_profile_identity(items.first())? {
+                    self.wireless_profiles.insert(profile, profile_identity);
                     self.publish_access_points();
                 }
                 Ok(())
@@ -928,6 +1075,12 @@ impl NetworkManagerProvider {
         }
         if let Some(value) = properties.wireless_enabled {
             self.status.snapshot.wifi_enabled = value;
+            // A confirmed property value settles the pending toggle, whether it matches the
+            // request or an external change superseded it.
+            self.settle_wifi_pending();
+        }
+        if let Some(value) = properties.wireless_hardware_enabled {
+            self.status.snapshot.wifi_hardware_enabled = value;
         }
         if let Some(value) = properties.primary_connection {
             self.status.active_path = if value == "/" { String::new() } else { value };

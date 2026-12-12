@@ -17,4 +17,10 @@ pub(crate) struct HostState {
     pub(crate) cursor_theme: crate::cursor_theme::CursorThemeSync,
     pub(crate) latest_sequence: u64,
     pub(crate) active_sequence: Option<u64>,
+    /// Local date the open calendar was last armed for. `None` while the popup is closed or
+    /// after a fired midnight wake, so the next tick re-arms for the following day.
+    pub(crate) calendar_day: Option<(i32, u8, u8)>,
+    /// Generation of the armed calendar midnight timer. A closed or re-armed popup bumps it, so
+    /// a stale one-shot callback is a no-op instead of reprojecting a different popup.
+    pub(crate) calendar_midnight: u64,
 }

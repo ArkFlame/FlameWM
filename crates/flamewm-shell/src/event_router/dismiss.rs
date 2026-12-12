@@ -56,6 +56,7 @@ pub(crate) fn opener_group(action: &str) -> Option<&'static str> {
         "start.toggle" => Some("start"),
         TRAY_VOLUME_ACTION => Some("audio"),
         "network.open" => Some("network"),
+        "bluetooth.open" => Some("network"),
         "battery.open" => Some("battery"),
         "weather.open" => Some("weather"),
         "clock.open" => Some("calendar"),

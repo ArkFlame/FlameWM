@@ -76,6 +76,16 @@ impl NetworkManagerProvider {
         }
         match action {
             SystemAction::SetWifiEnabled(enabled) => {
+                if !self.status.snapshot.wifi_hardware_enabled {
+                    return Err(FlameError::unavailable(
+                        "Wi-Fi is blocked by a hardware switch",
+                    ));
+                }
+                if self.wifi_pending == Some(enabled)
+                    || (self.wifi_pending.is_none() && self.status.snapshot.wifi_enabled == enabled)
+                {
+                    return Ok(());
+                }
                 let _ = self.controller.request_set_wifi_enabled(enabled)?;
                 let mut message = method_call(
                     NETWORK_MANAGER_SERVICE,
@@ -88,7 +98,21 @@ impl NetworkManagerProvider {
                     MessageItem::Str("WirelessEnabled".to_owned()),
                     MessageItem::Variant(Box::new(MessageItem::Bool(enabled))),
                 ]);
-                self.queue(message, PendingRequest::Action)
+                let generation = self.controller.generation();
+                self.mark_wifi_pending(enabled);
+                self.publish_status();
+                let queued = self.queue(
+                    message,
+                    PendingRequest::SetWifiEnabled {
+                        target: enabled,
+                        generation,
+                    },
+                );
+                if queued.is_err() {
+                    self.settle_wifi_pending();
+                    self.publish_status();
+                }
+                queued
             }
             SystemAction::Disconnect => {
                 let _ = self.controller.request_disconnect(snapshot.generation)?;
@@ -119,7 +143,7 @@ impl NetworkManagerProvider {
                     let _ = self
                         .controller
                         .request_connect_open(&access_point_path, snapshot.generation)?;
-                    let ssid = self.ssid_for_access_point(&access_point_path)?;
+                    let ssid = self.ssid_bytes_for_access_point(&access_point_path)?;
                     self.queue_add_and_activate_open(ssid, device, access_point_path)
                 } else {
                     let _ = self
@@ -172,14 +196,29 @@ impl NetworkManagerProvider {
                 }
             },
             SystemAction::Scan => {
+                if !self.status.snapshot.wifi_hardware_enabled {
+                    return Err(FlameError::unavailable(
+                        "Wi-Fi is blocked by a hardware switch",
+                    ));
+                }
+                if !self.status.snapshot.wifi_enabled {
+                    return Err(FlameError::unavailable("Wi-Fi is disabled"));
+                }
                 let Some(_) = self.controller.request_scan()? else {
                     return Ok(());
                 };
-                let devices = self.wifi_devices.keys().cloned().collect::<Vec<_>>();
+                // Scans are only legal once a device can scan: NMDeviceState DISCONNECTED (30)
+                // or later. Unavailable (20) and unmanaged devices are skipped, not failed.
+                let devices = self
+                    .wifi_devices
+                    .iter()
+                    .filter(|(_, wifi)| wifi.state >= DEVICE_STATE_DISCONNECTED)
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
                 if devices.is_empty() {
                     let _ = self.controller.complete_scan(self.controller.generation());
                     return Err(FlameError::unsupported(
-                        "NetworkManager has no wireless device",
+                        "NetworkManager has no scan-capable wireless device",
                     ));
                 }
                 let controller = &mut self.controller;
@@ -273,13 +312,14 @@ impl NetworkManagerProvider {
             "org.freedesktop.NetworkManager.Device.Wireless",
             GET_ACCESS_POINTS,
         )?;
-        self.queue(message, PendingRequest::AccessPoints { generation })
+        self.queue(message, PendingRequest::AccessPoints { generation, device })
     }
 
     pub(super) fn queue_access_point_properties(
         &mut self,
         generation: u64,
         access_point: String,
+        device: String,
     ) -> FlameResult<()> {
         let message = get_all_message(
             NETWORK_MANAGER_SERVICE,
@@ -291,6 +331,7 @@ impl NetworkManagerProvider {
             PendingRequest::AccessPointProperties {
                 generation,
                 access_point,
+                device,
             },
         )
     }
@@ -383,15 +424,16 @@ impl NetworkManagerProvider {
 
     pub(super) fn queue_add_and_activate_open(
         &mut self,
-        ssid: String,
+        ssid: Vec<u8>,
         device: String,
         access_point: String,
     ) -> FlameResult<()> {
+        let label = String::from_utf8_lossy(&ssid).into_owned();
         let wireless = string_dict(
             "open wireless",
-            vec![("ssid".to_owned(), MessageItem::from(ssid.as_bytes()))],
+            vec![("ssid".to_owned(), MessageItem::from(ssid.as_slice()))],
         )?;
-        let connection = string_dict("open connection", connection_entries(ssid))?;
+        let connection = string_dict("open connection", connection_entries(label))?;
         let settings = MessageItem::new_dict(vec![
             (MessageItem::Str("connection".to_owned()), connection),
             (MessageItem::Str("802-11-wireless".to_owned()), wireless),
@@ -404,14 +446,14 @@ impl NetworkManagerProvider {
     pub(super) fn queue_add_and_activate_secure(
         &mut self,
         attempt: u64,
-        ssid: String,
+        ssid: Vec<u8>,
         device: String,
         access_point: String,
         secret: String,
     ) -> FlameResult<()> {
         let wireless = string_dict(
             "secure wireless",
-            vec![("ssid".to_owned(), MessageItem::from(ssid.as_bytes()))],
+            vec![("ssid".to_owned(), MessageItem::from(ssid.as_slice()))],
         )?;
         // psk-flags NONE (0) stores the password in the profile, so it survives a successful connect.
         let security = string_dict(
@@ -425,7 +467,10 @@ impl NetworkManagerProvider {
                 ("psk-flags".to_owned(), MessageItem::UInt32(0)),
             ],
         )?;
-        let connection = string_dict("secure connection", connection_entries(ssid))?;
+        let connection = string_dict(
+            "secure connection",
+            connection_entries(String::from_utf8_lossy(&ssid).into_owned()),
+        )?;
         let settings = MessageItem::new_dict(vec![
             (MessageItem::Str("connection".to_owned()), connection),
             (MessageItem::Str("802-11-wireless".to_owned()), wireless),
@@ -439,10 +484,12 @@ impl NetworkManagerProvider {
         self.queue(message, PendingRequest::AddAndActivateSecure { attempt })
     }
 
-    pub(super) fn ssid_for_access_point(&self, access_point: &str) -> FlameResult<String> {
+    /// Raw SSID bytes of a scanned access point. Never used for display; the connection label
+    /// renders them lossily.
+    pub(super) fn ssid_bytes_for_access_point(&self, access_point: &str) -> FlameResult<Vec<u8>> {
         self.access_points
             .get(access_point)
-            .map(|access_point| access_point.ssid.clone())
+            .map(|access_point| access_point.ssid_bytes.clone())
             .ok_or_else(|| {
                 FlameError::new(
                     ErrorCode::NotFound,
@@ -505,7 +552,7 @@ impl NetworkManagerProvider {
             return Err(Self::busy_error());
         }
         self.device_for_access_point(&access_point)?;
-        self.ssid_for_access_point(&access_point)?;
+        self.ssid_bytes_for_access_point(&access_point)?;
         self.reopen_prompt(SecretPrompt::NewNetwork { access_point })
     }
 
@@ -612,7 +659,7 @@ impl NetworkManagerProvider {
         secret: String,
     ) -> FlameResult<()> {
         let device = self.device_for_access_point(&access_point)?;
-        let ssid = self.ssid_for_access_point(&access_point)?;
+        let ssid = self.ssid_bytes_for_access_point(&access_point)?;
         let NetworkIntent::SubmitSecret { secret, .. } = self
             .controller
             .request_submit_secret(request_id, generation, secret)?
@@ -640,7 +687,7 @@ impl NetworkManagerProvider {
                 profile,
             } => {
                 if let Some(profile) = profile {
-                    self.profile_ssids.remove(&profile);
+                    self.wireless_profiles.remove(&profile);
                     self.queue_delete_profile(profile)?;
                     self.publish_access_points();
                 }
@@ -669,37 +716,32 @@ impl NetworkManagerProvider {
     }
 
     pub(super) fn device_for_access_point(&self, access_point: &str) -> FlameResult<String> {
-        self.wifi_devices
-            .keys()
-            .next()
-            .cloned()
-            .ok_or_else(|| FlameError::unsupported("NetworkManager wireless device was not found"))
-            .and_then(|device| {
-                if self.access_points.contains_key(access_point) {
-                    Ok(device)
-                } else {
-                    Err(FlameError::new(
-                        ErrorCode::NotFound,
-                        "NetworkManager access point was not found",
-                    ))
-                }
-            })
+        let properties = self.access_points.get(access_point).ok_or_else(|| {
+            FlameError::new(
+                ErrorCode::NotFound,
+                "NetworkManager access point was not found",
+            )
+        })?;
+        if self.wifi_devices.contains_key(&properties.device) {
+            Ok(properties.device.clone())
+        } else {
+            // The adapter disappeared after the scan: the stale AP path must not target it.
+            Err(FlameError::new(
+                ErrorCode::NotFound,
+                "NetworkManager wireless device for access point was not found",
+            ))
+        }
     }
 
     pub(super) fn profile_for_access_point(&self, access_point: &str) -> FlameResult<String> {
-        let ssid = self
-            .access_points
-            .get(access_point)
-            .map(|access_point| &access_point.ssid)
-            .ok_or_else(|| {
-                FlameError::new(
-                    ErrorCode::NotFound,
-                    "NetworkManager access point was not found",
-                )
-            })?;
-        self.profile_ssids
-            .iter()
-            .find_map(|(profile, known_ssid)| (known_ssid == ssid).then_some(profile.clone()))
+        let properties = self.access_points.get(access_point).ok_or_else(|| {
+            FlameError::new(
+                ErrorCode::NotFound,
+                "NetworkManager access point was not found",
+            )
+        })?;
+        self.profile_for(&properties.ssid_bytes, properties.security)
+            .map(str::to_owned)
             .ok_or_else(|| {
                 FlameError::new(
                     ErrorCode::NotFound,

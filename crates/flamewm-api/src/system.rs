@@ -34,12 +34,45 @@ pub enum NetworkKind {
     Wireless,
 }
 
+/// Wi-Fi security identity of an access point or saved profile.
+///
+/// Derived from the `NetworkManager` access-point flags and the saved profile key management.
+/// Distinct networks can share an SSID with different security, so identity and saved-profile
+/// matching compare this value, never the rendered SSID alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkSecurity {
+    /// No usable security information: treat as secured for matching.
+    #[default]
+    Unknown,
+    Open,
+    WpaPsk,
+    WpaEap,
+    Sae,
+    Owe,
+    Enterprise192,
+}
+
+impl NetworkSecurity {
+    /// True unless the network is open. Unknown is treated as secured, never as open.
+    #[must_use]
+    pub const fn is_secured(self) -> bool {
+        !matches!(self, Self::Open)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkAccessPointSnapshot {
     pub path: String,
+    /// Object path of the wireless device that reported this access point.
+    pub device_path: String,
+    /// Display form of the SSID. Invalid UTF-8 is replaced for display only.
     pub ssid: String,
+    /// Raw SSID bytes from `NetworkManager`: the identity used for selection and profile matching.
+    pub ssid_bytes: Vec<u8>,
     pub strength_percent: u8,
     pub secured: bool,
+    /// Security identity for compatibility decisions; `secured` stays the display lock.
+    pub security: NetworkSecurity,
     pub known: bool,
 }
 
@@ -57,6 +90,11 @@ pub struct NetworkSnapshot {
     pub label: String,
     pub strength_percent: u8,
     pub wifi_enabled: bool,
+    /// `NetworkManager` `WirelessHardwareEnabled`: false when an rfkill hardware switch blocks
+    /// Wi-Fi. Unknown defaults to enabled, never to a fabricated block.
+    pub wifi_hardware_enabled: bool,
+    /// Requested `WirelessEnabled` target while the asynchronous toggle is unconfirmed.
+    pub wifi_pending: Option<bool>,
     pub networking_enabled: bool,
     pub active_path: String,
     /// Object path of the access point the wireless device is connected to (empty when none).
@@ -86,6 +124,8 @@ impl Default for NetworkSnapshot {
             label: String::new(),
             strength_percent: 0,
             wifi_enabled: false,
+            wifi_hardware_enabled: true,
+            wifi_pending: None,
             networking_enabled: false,
             active_path: String::new(),
             active_access_point_path: String::new(),
@@ -292,6 +332,7 @@ pub struct BrightnessAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub availability: ServiceAvailability,
+    pub revision: u64,
     pub generation: u64,
     pub server_generation: u64,
     pub sink_name: String,
@@ -305,6 +346,7 @@ impl Default for AudioSnapshot {
     fn default() -> Self {
         Self {
             availability: ServiceAvailability::Unknown,
+            revision: 0,
             generation: 0,
             server_generation: 0,
             sink_name: String::new(),

@@ -25,6 +25,68 @@ fn apply_control_signal(state: &std::rc::Rc<std::cell::RefCell<HostState>>, sign
     }
 }
 
+/// Milliseconds from `now` to the next local midnight: the only instant the open calendar's
+/// "today" marker changes. Built from the zoned calendar so DST and zone offsets are honoured;
+/// a zone whose DST gap swallows midnight starts its day at the first valid local hour.
+fn ms_until_next_local_midnight(now: chrono::DateTime<chrono::Local>) -> u64 {
+    const FALLBACK_MS: u64 = 60 * 60 * 1000;
+    let Some(next_day) = now.date_naive().succ_opt() else {
+        return FALLBACK_MS;
+    };
+    for hour in 0..=3 {
+        let Some(naive) = next_day.and_hms_opt(hour, 0, 0) else {
+            continue;
+        };
+        if let Some(boundary) = naive.and_local_timezone(chrono::Local).earliest() {
+            let delta_ms = boundary.signed_duration_since(now).num_milliseconds();
+            return u64::try_from(delta_ms).unwrap_or(0);
+        }
+    }
+    FALLBACK_MS
+}
+
+/// Arms the open calendar's one-shot midnight wake. The popup's "today" marker only moves at
+/// local midnight, so a long-open popup would otherwise keep yesterday's date until the next
+/// action. The timer exists only while the popup is open and re-arms itself after firing; a
+/// stale callback (popup closed or reopened) is fenced by the generation.
+fn arm_calendar_midnight(
+    state: &std::rc::Rc<std::cell::RefCell<HostState>>,
+    handle: &flamewm_reactor::ReactorHandle,
+) {
+    let generation = {
+        let mut host = state.borrow_mut();
+        // An existing arm is left alone even across a wall-clock jump: its callback owns the
+        // date-change reprojection and the re-arm, so replacing it here would silently move the
+        // wake to the following midnight and leave the open popup stale all day.
+        if host.calendar_day.is_some() {
+            return;
+        }
+        host.calendar_day = Some(crate::projection::local_date());
+        host.calendar_midnight = host.calendar_midnight.wrapping_add(1);
+        host.calendar_midnight
+    };
+    let delay = Duration::from_millis(ms_until_next_local_midnight(chrono::Local::now()).max(1));
+    let timer_state = std::rc::Rc::clone(state);
+    let timer_handle = handle.clone();
+    // A failed registration only loses today's wake: the day stays recorded so it is not
+    // retried on every tick, and a close or the next date clears it for one fresh attempt.
+    let _ = handle.register_timer(delay, move || {
+        {
+            let mut host = timer_state.borrow_mut();
+            if host.calendar_midnight != generation
+                || host.surfaces.open != Some(QuickControlKind::Calendar)
+            {
+                return;
+            }
+            // The projected "today" is now stale: reproject on this turn, then let the tick
+            // arm the following midnight.
+            host.calendar_day = None;
+            host.system_reprojection_pending = true;
+        }
+        arm_calendar_midnight(&timer_state, &timer_handle);
+    });
+}
+
 /// Run the quick-control host loop.
 ///
 /// Connects its own control client, creates the three helper-owned popup
@@ -73,6 +135,8 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         cursor_theme,
         latest_sequence: 0,
         active_sequence: None,
+        calendar_day: None,
+        calendar_midnight: 0,
     }));
 
     // Nonblocking parent command FD: duplicate the stdin description so
@@ -213,6 +277,8 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     // Surfaces are created lazily on OPEN, so zero surfaces is the normal idle
     // state: keep running until shutdown was requested and surfaces are torn down.
     let keep_state = std::rc::Rc::clone(&state);
+    // Cloned before the loop borrows the reactor: the tick arms the calendar midnight wake.
+    let calendar_wake = reactor.handle();
     let run_result = flamewm_ui_x11::run_surface_runtime_until(
         &mut runtime,
         &mut reactor,
@@ -286,6 +352,18 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 let result = state.surfaces.shutdown(runtime);
                 battery_menu_edge(open_before, None, &state.snapshot, state.dispatcher.as_ref());
                 result?;
+            }
+            // The open calendar shows "today", which only moves at local midnight: keep one
+            // one-shot wake armed exactly while it is open. Every other popup has no date
+            // consumer, so it arms nothing and a closed host stays fully idle.
+            if tick_state.borrow().surfaces.open == Some(QuickControlKind::Calendar) {
+                arm_calendar_midnight(&tick_state, &calendar_wake);
+            } else {
+                let mut state = tick_state.borrow_mut();
+                if state.calendar_day.is_some() {
+                    state.calendar_day = None;
+                    state.calendar_midnight = state.calendar_midnight.wrapping_add(1);
+                }
             }
             Ok(())
         },

@@ -238,6 +238,19 @@ pub fn route_helper_event(
         && !snapshot.network_filter_focused
     {
         if let Some(payload) = event.action.text.as_deref() {
+            if let Some((_, key)) = flamewm_shell::launcher::parse_typed_key(payload) {
+                let next = match (snapshot.network_tab, key) {
+                    (NetworkTab::Wifi, "Right") => Some(NetworkTab::Bluetooth),
+                    (NetworkTab::Bluetooth, "Left") => Some(NetworkTab::Wifi),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    snapshot.network_tab = next;
+                    snapshot.network_focus = None;
+                    *reprojection = true;
+                    return true;
+                }
+            }
             let rows = network_row_count(snapshot);
             if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
                 snapshot.network_focus = Some(next);
@@ -282,6 +295,11 @@ pub fn route_helper_event(
     }
     if event.action.phase == ActionPhase::Release && event.action.inside {
         match action {
+            "network.tab.wifi" | "network.tab.bluetooth" => {
+                if select_network_tab(snapshot, action) {
+                    *reprojection = true;
+                }
+            }
             "audio.back" => surfaces.close(runtime),
             "audio.tab.devices" | "audio.tab.apps" => {
                 if select_audio_tab(snapshot, action) {

@@ -1,5 +1,6 @@
 use flamewm_api::system::{
-    NetworkAccessPointSnapshot, NetworkSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
+    NetworkAccessPointSnapshot, NetworkSecurity, NetworkSnapshot, ServiceAvailability,
+    SystemAction, SystemSnapshot,
 };
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::{NetworkPopoverModel, NetworkView};
@@ -18,8 +19,24 @@ pub struct NetworkRowView {
     pub label: String,
     pub strength_percent: u8,
     pub secured: bool,
+    pub security: NetworkSecurity,
     pub known: bool,
     pub connected: bool,
+}
+
+/// Short human label for a security identity; `secured` covers peers that predate the enum.
+#[must_use]
+pub const fn security_label(security: NetworkSecurity, secured: bool) -> &'static str {
+    match security {
+        NetworkSecurity::Open => "open",
+        NetworkSecurity::WpaPsk => "WPA personal",
+        NetworkSecurity::Sae => "WPA3 personal",
+        NetworkSecurity::WpaEap => "enterprise",
+        NetworkSecurity::Owe => "encrypted",
+        NetworkSecurity::Enterprise192 => "enterprise 192-bit",
+        NetworkSecurity::Unknown if secured => "secured",
+        NetworkSecurity::Unknown => "open",
+    }
 }
 
 /// Paged AP rows with stable AP path identity plus the wifi/scan/disconnect
@@ -76,8 +93,15 @@ pub fn project_visible_rows(
         })
         .collect();
 
-    let (first, last) =
-        flamewm_shell_core::status::visible_window(rows.len(), 44, 180, scroll_offset);
+    let model = flamewm_ui_core::virtual_list::VirtualListModel {
+        row_count: rows.len(),
+        row_height: 44,
+        viewport_height: 180,
+        scroll_offset,
+    };
+    let range = model.visible_rows();
+    let first = range.start;
+    let last = range.end;
     rows.into_iter()
         .skip(first)
         .take(last.saturating_sub(first).min(NETWORK_SLOT_COUNT))
@@ -88,6 +112,7 @@ pub fn project_visible_rows(
             label: row_label(access_point).to_owned(),
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
+            security: access_point.security,
             known: access_point.known,
             connected: false,
         })
@@ -168,6 +193,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             label: label_for(&access_point.ssid),
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
+            security: access_point.security,
             known: access_point.known,
             connected: true,
         },
@@ -177,6 +203,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
             label: label_for(&network.label),
             strength_percent: network.strength_percent.min(100),
             secured: false,
+            security: NetworkSecurity::Unknown,
             known: false,
             connected: true,
         },
@@ -221,6 +248,7 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
             },
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
+            security: access_point.security,
             known: access_point.known,
             connected: is_connected_path(network, &access_point.path),
         })
@@ -345,6 +373,7 @@ mod tests {
                 strength_percent: 80,
                 secured: true,
                 known: true,
+                ..NetworkAccessPointSnapshot::default()
             });
         assert_eq!(
             system_action_for_path(&snapshot, "/ap/1", false, false),
@@ -370,6 +399,7 @@ mod tests {
                 strength_percent: 60,
                 secured: true,
                 known: true,
+                ..NetworkAccessPointSnapshot::default()
             })
             .collect();
         snapshot
@@ -445,6 +475,7 @@ mod tests {
                 strength_percent: 50,
                 secured: false,
                 known: false,
+                ..NetworkAccessPointSnapshot::default()
             })
             .collect();
         // Connected AP is on page 2 (index 9) of the model, but it is excluded

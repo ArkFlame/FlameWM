@@ -69,6 +69,14 @@ pub(crate) fn tick_host(
                 flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
+                if request.kind == QuickControlKind::Network {
+                    if let Some(tab) = request.initial_tab {
+                        guard.snapshot.network_tab = match tab {
+                            super::super::protocol::NetworkTab::Wifi => NetworkTab::Wifi,
+                            super::super::protocol::NetworkTab::Bluetooth => NetworkTab::Bluetooth,
+                        };
+                    }
+                }
                 // One helper popup at a time: close the current one first,
                 // timing the real close turn for the slow-open line.
                 let close_start = std::time::Instant::now();

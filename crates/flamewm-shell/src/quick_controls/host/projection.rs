@@ -55,6 +55,22 @@ pub(crate) fn project_snapshot(
                 }),
                 QuickControlKind::Network => {
                     let query = &snapshot.network_query;
+                    document.visible(
+                        "network-wifi-content",
+                        snapshot.network_tab == NetworkTab::Wifi,
+                    )?;
+                    document.visible(
+                        "network-bluetooth-content",
+                        snapshot.network_tab == NetworkTab::Bluetooth,
+                    )?;
+                    document.visible(
+                        "network-tab-wifi-selected",
+                        snapshot.network_tab == NetworkTab::Wifi,
+                    )?;
+                    document.visible(
+                        "network-tab-bluetooth-selected",
+                        snapshot.network_tab == NetworkTab::Bluetooth,
+                    )?;
                     crate::projection::project_network_full(
                         document,
                         &shell,
@@ -134,5 +150,17 @@ pub(crate) fn select_audio_tab(snapshot: &mut QuickControlSnapshot, action: &str
     let changed = snapshot.audio_tab != tab || snapshot.audio_scroll_offset != 0;
     snapshot.audio_tab = tab;
     snapshot.audio_scroll_offset = 0;
+    changed
+}
+
+pub(crate) fn select_network_tab(snapshot: &mut QuickControlSnapshot, action: &str) -> bool {
+    let tab = match action {
+        "network.tab.wifi" => NetworkTab::Wifi,
+        "network.tab.bluetooth" => NetworkTab::Bluetooth,
+        _ => return false,
+    };
+    let changed = snapshot.network_tab != tab;
+    snapshot.network_tab = tab;
+    snapshot.network_focus = None;
     changed
 }

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use flamewm_api::system::{
-    NetworkAccessPointSnapshot, NetworkKind, NetworkSecretRequestSnapshot, NetworkSnapshot,
-    ServiceAvailability,
+    NetworkAccessPointSnapshot, NetworkKind, NetworkSecretRequestSnapshot, NetworkSecurity,
+    NetworkSnapshot, ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
@@ -11,10 +11,37 @@ use crate::backoff::next_reconnect_delay_ms;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPoint {
     pub path: String,
+    /// Object path of the wireless device that reported this access point.
+    pub device_path: String,
     pub ssid: String,
+    /// Raw SSID bytes: identity, never rendered directly.
+    pub ssid_bytes: Vec<u8>,
     pub strength_percent: u8,
     pub secured: bool,
+    pub security: NetworkSecurity,
     pub known: bool,
+}
+
+/// True when a saved-profile security can authenticate against an access-point security.
+///
+/// `NetworkManager` reports transition-mode access points with several key-management suites,
+/// so WPA2-PSK and WPA3-SAE are one family. An unknown side only matches when the other side is
+/// secured: an open profile never matches a secured access point or the reverse.
+#[must_use]
+pub const fn security_compatible(profile: NetworkSecurity, access_point: NetworkSecurity) -> bool {
+    match (profile, access_point) {
+        (NetworkSecurity::Open, NetworkSecurity::Open)
+        | (NetworkSecurity::WpaPsk, NetworkSecurity::WpaPsk)
+        // A WPA2-PSK profile can use a WPA2/WPA3 transition AP, which advertises SAE.
+        | (NetworkSecurity::WpaPsk, NetworkSecurity::Sae)
+        | (NetworkSecurity::Sae, NetworkSecurity::Sae)
+        | (NetworkSecurity::WpaEap, NetworkSecurity::WpaEap)
+        | (NetworkSecurity::Owe, NetworkSecurity::Owe)
+        | (NetworkSecurity::Enterprise192, NetworkSecurity::Enterprise192) => true,
+        (NetworkSecurity::Unknown, access_point) => access_point.is_secured(),
+        (profile, NetworkSecurity::Unknown) => profile.is_secured(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -146,9 +173,12 @@ impl NetworkController {
             .iter()
             .map(|ap| NetworkAccessPointSnapshot {
                 path: ap.path.clone(),
+                device_path: ap.device_path.clone(),
                 ssid: ap.ssid.clone(),
+                ssid_bytes: ap.ssid_bytes.clone(),
                 strength_percent: ap.strength_percent.min(100),
                 secured: ap.secured,
+                security: ap.security,
                 known: ap.known,
             })
             .collect();
@@ -440,9 +470,12 @@ mod tests {
             NetworkStatus {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/secure".to_owned(),
+                    device_path: "/nm/dev/0".to_owned(),
                     ssid: "Secure".to_owned(),
+                    ssid_bytes: b"Secure".to_vec(),
                     strength_percent: 80,
                     secured: true,
+                    security: NetworkSecurity::WpaPsk,
                     known: false,
                 }],
                 ..NetworkStatus::default()
@@ -478,9 +511,12 @@ mod tests {
                 active_path: "/ap/1".to_owned(),
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/1".to_owned(),
+                    device_path: "/nm/dev/0".to_owned(),
                     ssid: "FlameNet".to_owned(),
+                    ssid_bytes: b"FlameNet".to_vec(),
                     strength_percent: 140,
                     secured: true,
+                    security: NetworkSecurity::WpaPsk,
                     known: true,
                 }],
                 networking_enabled: true,
@@ -510,9 +546,12 @@ mod tests {
             NetworkStatus {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/open".to_owned(),
+                    device_path: "/nm/dev/0".to_owned(),
                     ssid: "Open".to_owned(),
+                    ssid_bytes: b"Open".to_vec(),
                     strength_percent: 50,
                     secured: false,
+                    security: NetworkSecurity::Open,
                     known: false,
                 }],
                 ..NetworkStatus::default()
@@ -536,9 +575,12 @@ mod tests {
             NetworkStatus {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/secure".to_owned(),
+                    device_path: "/nm/dev/0".to_owned(),
                     ssid: "Secure".to_owned(),
+                    ssid_bytes: b"Secure".to_vec(),
                     strength_percent: 80,
                     secured: true,
+                    security: NetworkSecurity::WpaPsk,
                     known: false,
                 }],
                 ..NetworkStatus::default()

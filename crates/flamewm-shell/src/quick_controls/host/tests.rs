@@ -109,6 +109,7 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
             strength_percent: 50,
             secured: false,
             known: true,
+            ..NetworkAccessPointSnapshot::default()
         })
         .collect();
     let quick = QuickControlSnapshot {
@@ -251,6 +252,7 @@ fn open_cmd(kind: QuickControlKind) -> Command {
         work_area: flamewm_api::Rect::new(0, 0, 100, 100),
         panel_edge: flamewm_api::PanelEdge::Bottom,
         dock: None,
+        initial_tab: None,
         scope: None,
     })
 }
