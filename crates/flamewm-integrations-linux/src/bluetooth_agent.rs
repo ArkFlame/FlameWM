@@ -21,7 +21,10 @@ use dbus::{Message, MessageType, Path};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
-use crate::bluetooth::{BLUEZ_SERVICE, address_from_path, device_name, device_props_message};
+use crate::bluetooth::{
+    BLUEZ_SERVICE, MATCH_OWNER, add_match_message, address_from_path, bluez_owner_change,
+    device_name, device_props_message,
+};
 use crate::sender_pin::{OwnerPin, access_denied, name_owner};
 
 pub const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
@@ -49,7 +52,8 @@ const REQUEST_DEFAULT: &str = "RequestDefaultAgent";
 const UNREGISTER: &str = "UnregisterAgent";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Agent methods that carry no decision (display notices, cancel, release). They get an empty reply.
+/// Agent methods that carry no decision (display notices, cancel, release). They get an empty
+/// reply; `Cancel` and `Release` also retire every pending request.
 pub const ACKNOWLEDGED_METHODS: [&str; 4] =
     ["DisplayPinCode", "DisplayPasskey", "Cancel", "Release"];
 
@@ -166,6 +170,8 @@ impl PromptQueue {
     /// Holds one decision request. The reply is sent only after `decide` or `expire`.
     pub fn enqueue(&mut self, call: &Message, kind: PromptKind, now: Instant) -> u64 {
         self.next_id += 1;
+        // A decision request supersedes a display notice: the card now needs an answer.
+        self.notice = None;
         let pending = Pending {
             kind,
             accept: call.method_return(),
@@ -219,6 +225,16 @@ impl PromptQueue {
         for id in ids {
             self.decide(id, Decision::Reject);
         }
+    }
+
+    /// Answers every pending prompt with `Canceled` and hides the notice, for a service-side
+    /// cancel, a release, or a `BlueZ` restart.
+    pub fn cancel_all(&mut self) {
+        let ids: Vec<u64> = self.pending.keys().copied().collect();
+        for id in ids {
+            self.decide(id, Decision::Cancel);
+        }
+        self.notice = None;
     }
 
     /// Takes the replies to send on the bus, in the order they were decided.
@@ -305,6 +321,13 @@ pub fn unregister_message() -> FlameResult<Message> {
     manager_call(UNREGISTER, AGENT_PATH)
 }
 
+/// Subscribes the agent connection to `BlueZ` owner changes, so a restart can cancel prompts and
+/// register again. Best effort: a failure only loses that recovery.
+fn watch_owner(pump: &BusPump) -> FlameResult<()> {
+    pump.send(add_match_message(MATCH_OWNER)?)?;
+    Ok(())
+}
+
 fn error_reply(call: &Message, name: &str, text: &str) -> Message {
     let text = CString::new(text).unwrap_or_default();
     // The name is a constant that is always a valid D-Bus error name.
@@ -364,6 +387,11 @@ pub fn handle_agent_call(
         return MessageDisposition::Unhandled;
     }
     let member = member.to_string();
+    if member == "Cancel" || member == "Release" {
+        // BlueZ withdrew the pairing (cancel) or the agent (release): no request may stay open.
+        queue.cancel_all();
+        return MessageDisposition::Reply(message.method_return());
+    }
     if let Some(kind) = prompt_kind(message, &member) {
         if queue.is_full() {
             let refused = error_reply(message, REJECTED_ERR, REJECTED_TEXT);
@@ -445,9 +473,12 @@ fn take_name_reply(
         MessageType::MethodReturn => device_name(&message.get_items()),
         _ => None,
     };
-    // The cache is capped; a refused name leaves the card on the address fallback.
+    // The cache is capped: drop the first path to make room. Refusing to store the name instead
+    // would leave it out of the cache, and `resolve_names` would ask for it again every turn.
     if !names.contains_key(&device) && names.len() >= MAX_DEVICE_NAMES {
-        return MessageDisposition::Handled;
+        if let Some(evicted) = names.keys().next().cloned() {
+            names.remove(&evicted);
+        }
     }
     names.insert(device, name.unwrap_or_default());
     MessageDisposition::Handled
@@ -472,6 +503,9 @@ impl BluetoothAgent {
     /// # Errors
     /// Returns the encoding or bus error of either manager call.
     pub fn register_on(pump: BusPump) -> FlameResult<Self> {
+        if let Err(error) = watch_owner(&pump) {
+            eprintln!("flamewm-integrations-linux: bluetooth agent match failed: {error}");
+        }
         pump.send_with_reply(register_message()?, REPLY_TIMEOUT)?;
         if let Err(error) = pump.send_with_reply(request_default_message()?, REPLY_TIMEOUT) {
             if let Ok(call) = unregister_message() {
@@ -565,6 +599,8 @@ impl BluetoothAgent {
             bluez,
         } = self;
         let bus: &BusPump = pump;
+        let mut owner_lost = false;
+        let mut owner_gained = false;
         let visited = bus.on_ready_with_object_path(
             AGENT_PATH,
             |message| {
@@ -574,11 +610,47 @@ impl BluetoothAgent {
                 }
                 handle_agent_call(message, prompts, now)
             },
-            |message| take_name_reply(message, names, lookups),
+            |message| {
+                if let Some(lost) = bluez_owner_change(message) {
+                    if lost {
+                        owner_lost = true;
+                        // Cached names and lookups belong to the daemon that just left.
+                        names.clear();
+                        lookups.clear();
+                    } else {
+                        owner_gained = true;
+                    }
+                    return MessageDisposition::Handled;
+                }
+                take_name_reply(message, names, lookups)
+            },
         )?;
+        if owner_lost {
+            self.prompts.cancel_all();
+            if let Err(error) = self.flush() {
+                eprintln!("flamewm-integrations-linux: bluetooth agent cancel failed: {error}");
+            }
+        }
+        if owner_gained {
+            // A restarted daemon forgot the agent and the pinned owner name.
+            self.bluez = OwnerPin::default();
+            if let Err(error) = self.reregister() {
+                eprintln!(
+                    "flamewm-integrations-linux: bluetooth agent re-register failed: {error}"
+                );
+            }
+        }
         self.resolve_names()?;
         self.expire_due()?;
         Ok(visited)
+    }
+
+    /// Registers again after a `BlueZ` restart, which forgets every agent. The owner-change match
+    /// rule stays installed on the bus daemon, so no new subscription is needed.
+    fn reregister(&mut self) -> FlameResult<()> {
+        self.pump.send(register_message()?)?;
+        self.pump.send(request_default_message()?)?;
+        Ok(())
     }
 
     /// Rejects prompts past their timeout and sends the replies. The shell calls this on every tick

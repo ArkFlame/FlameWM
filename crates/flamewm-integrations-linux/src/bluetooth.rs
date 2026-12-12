@@ -38,8 +38,7 @@ const MATCH_PROPERTIES: &str = "type='signal',sender='org.bluez',interface='org.
 const MATCH_OBJECTS: &str =
     "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'";
 /// Owner changes of the `BlueZ` service: a restart drops the object tree and agent registration.
-pub(crate) const MATCH_BLUEZ_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
-const MATCH_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
+pub(crate) const MATCH_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
 
 /// Validates an adapter name (`hciN`) so it cannot inject path segments.
 /// Address of a device object path (`.../dev_AA_BB_CC_DD_EE_FF`), or empty when absent.
@@ -457,24 +456,30 @@ impl BluetoothState {
                 }
                 _ => false,
             },
-            (Some(DBUS_SERVICE), Some("NameOwnerChanged"))
-                if matches!(
-                    items.as_slice(),
-                    [
-                        MessageItem::Str(name),
-                        MessageItem::Str(_),
-                        MessageItem::Str(_)
-                    ] if name == BLUEZ_SERVICE
-                ) =>
-            {
-                self.pending = None;
-                self.available = false;
-                self.powered = false;
-                self.devices.clear();
-                self.owner_changed = true;
-                self.bump();
-                true
-            }
+            (Some(DBUS_SERVICE), Some("NameOwnerChanged")) => match items.as_slice() {
+                [
+                    MessageItem::Str(name),
+                    MessageItem::Str(_),
+                    MessageItem::Str(new),
+                ] if name.as_str() == BLUEZ_SERVICE => {
+                    // Any in-flight object list belongs to the previous owner.
+                    self.pending = None;
+                    if new.is_empty() {
+                        // The daemon is gone: its objects are stale.
+                        let changed = self.available || self.powered || !self.devices.is_empty();
+                        self.available = false;
+                        self.powered = false;
+                        self.devices.clear();
+                        if changed {
+                            self.bump();
+                        }
+                    }
+                    // A (re)appeared daemon needs one fresh object list on the next turn.
+                    self.owner_changed = !new.is_empty();
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -654,6 +659,14 @@ impl BluetoothDeviceControl {
         pump.send(add_match_message(MATCH_PROPERTIES)?)?;
         pump.send(add_match_message(MATCH_OBJECTS)?)?;
         pump.send(add_match_message(MATCH_OWNER)?)?;
+        self.request_objects()
+    }
+
+    /// Requests the object list and remembers its serial so only that reply replaces the state.
+    fn request_objects(&self) -> FlameResult<()> {
+        let Some(pump) = self.pump.as_ref() else {
+            return Ok(());
+        };
         let serial = pump.send(managed_objects_message()?)?;
         self.state.borrow_mut().pending = Some(serial);
         Ok(())
@@ -712,7 +725,8 @@ impl BluetoothDeviceControl {
             std::mem::take(&mut state.owner_changed)
         };
         if resubscribe {
-            self.subscribe()?;
+            // The match rules survive a daemon restart on the bus; only the object list is stale.
+            self.request_objects()?;
         }
         Ok(count)
     }
