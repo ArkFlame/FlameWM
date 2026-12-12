@@ -43,7 +43,7 @@ Replace `terminate`/`terminate_with` (currently lines 834-874):
 
 ```rust
 pub fn terminate(pid: u32, start: u64, force: bool) -> Result<(), String> {
-    terminate_with(pid, start, force, |pid| pidfd_open(pid, PfdFlags::empty()))
+    terminate_with(pid, start, force, |pid| pidfd_open(pid, PidfdFlags::empty()))
 }
 
 fn terminate_with(
@@ -99,9 +99,10 @@ fn terminate_with(
   `terminate_with(pid, start, false, |_| {`.
 - `terminate_refuses_stale_identity_and_signals_the_matching_child`:
   `terminate(pid, start ^ 1)` becomes `terminate(pid, start ^ 1, false)`, `terminate(pid, start)`
-  becomes `terminate(pid, start, false)`, `terminate(1, 0)` becomes `terminate(1, 0, false)`, and
-  `terminate(u32::MAX, 0)` becomes `terminate(u32::MAX, 0, false)`.
-- Add to that test: `assert!(terminate(std::process::id(), 0, false).is_err());` and
-  `assert_eq!(terminate(1, 0, false), Err("Refusing to signal PID 1".into()));`.
+  becomes `terminate(pid, start, false)`, and `terminate(u32::MAX, 0)` becomes
+  `terminate(u32::MAX, 0, false)`.
+- Replace `assert!(terminate(1, 0).is_err());` with
+  `assert_eq!(terminate(1, 0, false), Err("Refusing to signal PID 1".into()));` and add
+  `assert!(terminate(std::process::id(), 0, false).is_err());`.
 
 `Signal` is already imported in `model.rs`; `std::process::id()` needs no new import.
