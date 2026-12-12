@@ -131,6 +131,8 @@ pub enum Input {
         lease: LeaseToken,
         ok: bool,
     },
+    /// The owner is revoking every held lease. Returns urgent releases and admits nothing.
+    Revoke,
 }
 
 /// An urgent conditional restore of a journaled lease.
@@ -339,7 +341,15 @@ impl SamplerState {
 pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
     let mut read = Vec::new();
     let mut normal = Vec::new();
+    let mut revoked = false;
     match input {
+        Input::Revoke => {
+            revoked = true;
+            let held: Vec<UnitId> = state.leases.keys().cloned().collect();
+            for key in held {
+                state.release(&key);
+            }
+        }
         Input::Snapshot(mut ctx) => {
             let valid = state.context.as_ref().is_none_or(|old| {
                 ctx.stamp.session == old.stamp.session
@@ -589,7 +599,7 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
     if state.degraded {
         state.refresh(state.last_time);
     }
-    if state.gated() && state.releases.is_empty() && state.pending.is_none() {
+    if !revoked && state.gated() && state.releases.is_empty() && state.pending.is_none() {
         let occupied = state.leases.len();
         if occupied < state.admissions {
             if let Some(key) = state

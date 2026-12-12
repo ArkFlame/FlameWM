@@ -5,8 +5,10 @@
 //! without a supervisor recovery proof, so weight mutations stay closed unless supervision minted
 //! authority. Without authority the runner submits nothing. With authority it actuates only scopes
 //! it registered itself, and only after a write-ahead lease record reaches the journal. Reads need
-//! only `ReadAccess`. Each refused read or release becomes a failed acknowledgement, which keeps
-//! the coordinator fail-closed. Any refusal sets the `degraded` flag; nothing panics.
+//! only `ReadAccess`. Quotas follow the same rule and additionally need a `QuotaGate`; they are
+//! applied only to lone, childless app scopes that are background and unlimited. Each refused read
+//! or release becomes a failed acknowledgement, which keeps the coordinator fail-closed. Any
+//! refusal sets the `degraded` flag; nothing panics.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -18,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::paths::XdgDirs;
 use flamewm_api::resource_mailbox::{FactSource, Receiver};
-use flamewm_api::resource_policy::{UnitId, WindowResourceSnapshot};
-use flamewm_api::resource_sampler::{Context, Decision, Input, PsiState, Stamp};
+use flamewm_api::resource_policy::{PriorityClass, UnitId, WindowResourceSnapshot};
+use flamewm_api::resource_sampler::{
+    Context, Counter, Decision, Input, LeaseToken, PsiState, QuotaChange, Release, Stamp,
+};
 use flamewm_api::resource_status::{
     Availability, CapabilitiesSummary, ResourceStatus, RestoreHealth, StatusSlot,
 };
@@ -29,10 +33,11 @@ use flamewm_platform::resource_lease::{AppliedLease, Property, Value, encode_lea
 
 use crate::process_identity::is_app_scope;
 use crate::resource_backend::{
-    Completion, NoopResourceBackend, Op, OwnedUnit, Outcome, ReadAccess, Reason,
+    Completion, NoopResourceBackend, Op, OwnedUnit, Outcome, QUOTA_UNSET, ReadAccess, Reason,
     ResourceBackend, Ticket, UnitId as ScopeName, UnitProps,
 };
 use crate::resource_capabilities;
+use crate::resource_facts::{LinuxFactSource, TrackedUnit, isolated_member, read_usage};
 use crate::resource_supervisor::{Authority, Refusal, Refused, supervise};
 use crate::resource_sweep_io::{SystemdSweepIo, current_boot_id};
 use crate::resource_systemd_backend::SystemdResourceBackend;
@@ -56,8 +61,12 @@ const MAX_STEPS: usize = 256;
 const WEIGHT_RANGE: RangeInclusive<u16> = 1..=10_000;
 /// How long a registered scope may stay absent from the latest snapshot before it is forgotten.
 const OWNED_GRACE_MS: u64 = 30_000;
-/// Backoff before a refused lease begin or weight write is attempted again.
+/// Backoff before a refused lease begin, weight write, quota write or clear is attempted again.
 const RETRY_BACKOFF_MS: u64 = 5_000;
+/// Microseconds per second, the unit of `CPUQuotaPerSecUSec`.
+const SECOND_USEC: u64 = 1_000_000;
+/// Smallest `CPUQuotaPerSecUSec` systemd accepts.
+const MIN_QUOTA_PER_SEC_USEC: u64 = 1_000;
 
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
@@ -107,7 +116,7 @@ impl Drop for RunnerHandle {
 pub fn spawn(
     prefs: Prefs,
     receiver: Receiver<WindowResourceSnapshot, ()>,
-    facts: impl FactSource + Send + 'static,
+    facts: LinuxFactSource,
     status: StatusSlot,
 ) -> io::Result<RunnerHandle> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -150,7 +159,10 @@ pub fn spawn(
                 owned_absent: BTreeMap::new(),
                 retry_after: BTreeMap::new(),
                 targets: BTreeMap::new(),
+                cap_candidates: BTreeSet::new(),
+                tracked: BTreeSet::new(),
                 leases: BTreeMap::new(),
+                quotas: BTreeMap::new(),
                 pending: Vec::new(),
             };
             runner.run(receiver, thread_stop, finished_tx);
@@ -235,6 +247,12 @@ enum Pending {
     Set { unit: UnitId, weight: u16 },
     /// Restoration of a leased unit's original weight.
     Restore { unit: UnitId },
+    /// Read-back of a unit that requested a quota. The write waits for its validation.
+    QuotaRead { unit: UnitId },
+    /// Quota write for a unit whose write-ahead record has been journaled.
+    QuotaSet { unit: UnitId },
+    /// Restoration of a quota lease by clearing its quota.
+    QuotaClear { unit: UnitId },
     /// Read-back of a scope named by a snapshot. It is adopted only if its control group matches
     /// `identity`, the same check a lease needs.
     Adopt { name: String, identity: String },
@@ -244,7 +262,12 @@ impl Pending {
     /// The policy unit this operation concerns; adoption read-backs concern no policy unit yet.
     fn unit(&self) -> Option<&UnitId> {
         match self {
-            Self::Read { unit, .. } | Self::Set { unit, .. } | Self::Restore { unit } => Some(unit),
+            Self::Read { unit, .. }
+            | Self::Set { unit, .. }
+            | Self::Restore { unit }
+            | Self::QuotaRead { unit }
+            | Self::QuotaSet { unit }
+            | Self::QuotaClear { unit } => Some(unit),
             Self::Adopt { .. } => None,
         }
     }
@@ -266,10 +289,36 @@ struct Lease {
     retry_after_ms: u64,
 }
 
+/// Where a quota lease stands in its lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaPhase {
+    /// Validation and the quota write are in flight; the sampler awaits its acknowledgement.
+    Requested,
+    /// The quota is confirmed and acknowledged to the sampler.
+    Applied,
+    /// The quota must be cleared. The lease and its record stay until the clear is confirmed.
+    Releasing,
+}
+
+/// A runner-owned quota lease. Its journal record exists from before the quota write until a
+/// confirmed clear removes it, so a crash leaves a record that the next sweep can act on.
+struct QuotaLease {
+    /// Stamp and token echoed in acknowledgements to the sampler.
+    stamp: Stamp,
+    lease: LeaseToken,
+    /// The quota applied, in microseconds of CPU time per second.
+    per_second_usec: u64,
+    /// The journal record, present once it has been written.
+    line: Option<String>,
+    phase: QuotaPhase,
+    /// Earliest millisecond at which a refused clear may be submitted again.
+    retry_after_ms: u64,
+}
+
 /// Runner-thread state: coordinator, backend, journaled leases and the in-flight operations.
-struct Runner<F> {
+struct Runner {
     backend: Box<dyn ResourceBackend>,
-    facts: F,
+    facts: LinuxFactSource,
     prefs: Prefs,
     authority: Option<Authority>,
     /// Lease journal; present exactly when authority was minted.
@@ -298,26 +347,33 @@ struct Runner<F> {
     retry_after: BTreeMap<UnitId, u64>,
     /// Desired weight per policy unit from the latest plan. Units absent from it are restored.
     targets: BTreeMap<UnitId, u16>,
-    /// Leases this session holds, keyed by policy unit.
+    /// Units the latest plan marks background and quota-eligible. Only these may be tracked.
+    cap_candidates: BTreeSet<UnitId>,
+    /// Units the facts source currently tracks as quota candidates.
+    tracked: BTreeSet<UnitId>,
+    /// Weight leases this session holds, keyed by policy unit.
     leases: BTreeMap<UnitId, Lease>,
+    /// Quota leases this session requested or holds, keyed by policy unit.
+    quotas: BTreeMap<UnitId, QuotaLease>,
     /// Submitted operations awaiting completion.
     pending: Vec<(Ticket, Pending)>,
 }
 
-impl<F: FactSource> Runner<F> {
+impl Runner {
     fn run(
         mut self,
         receiver: Receiver<WindowResourceSnapshot, ()>,
         stop: Arc<AtomicBool>,
         _finished: mpsc::Sender<()>,
     ) {
+        // Readiness is granted only by minted authority, which exists only after a clean sweep.
+        self.facts.set_recovery_ready(self.authority.is_some());
         while !stop.load(Ordering::Acquire) {
             let now_us = self.now_us();
             let wake = receiver.wait(self.wait_timeout(now_us));
             let completions = self.backend.poll(now_us / 1000);
-            self.complete(completions);
+            let mut queue = VecDeque::from(self.complete(completions));
 
-            let mut queue = VecDeque::new();
             // Urgent messages carry no unit identity, so any of them, or an overflow of the
             // urgent lane, requests a release of everything. The flag is then cleared so the
             // next snapshot can re-establish the plan.
@@ -334,7 +390,8 @@ impl<F: FactSource> Runner<F> {
             queue.extend(self.tick(now_us));
             self.drain(queue, now_us);
             self.prune_owned(now_us / 1000);
-            self.reconcile(now_us);
+            let reconciled = self.reconcile(now_us);
+            self.drain(reconciled.into(), now_us);
             self.publish_status();
             if wake.closed {
                 break;
@@ -440,7 +497,7 @@ impl<F: FactSource> Runner<F> {
     }
 
     /// Forgets registered scopes absent for the grace period that hold no lease and no in-flight
-    /// operation. A scope with a lease stays until the lease is restored and removed.
+    /// operation. A scope with a weight or quota lease stays until that lease is restored.
     fn prune_owned(&mut self, now_ms: u64) {
         let stale: Vec<String> = self
             .owned_absent
@@ -448,6 +505,7 @@ impl<F: FactSource> Runner<F> {
             .filter(|(name, since)| {
                 now_ms.saturating_sub(**since) >= OWNED_GRACE_MS
                     && !self.leases.keys().any(|id| id.unit == **name)
+                    && !self.quotas.keys().any(|id| id.unit == **name)
                     && !self.pending.iter().any(|(_, pending)| {
                         pending.unit().is_some_and(|unit| unit.unit == **name)
                     })
@@ -473,12 +531,21 @@ impl<F: FactSource> Runner<F> {
                 Action::ReleaseAll => {
                     self.fullscreen_active = false;
                     self.targets.clear();
+                    self.cap_candidates.clear();
                     Vec::new()
                 }
-                // Records the desired weights. Without authority or a registered scope, `reconcile`
-                // submits nothing for them.
+                // Records the desired weights and quota candidates. Without authority or a
+                // registered scope, `reconcile` submits nothing for them.
                 Action::ApplyPolicy(plan) => {
                     self.fullscreen_active = plan.fullscreen_active;
+                    self.cap_candidates = plan
+                        .units
+                        .iter()
+                        .filter(|(_, unit)| {
+                            unit.cap_eligible && unit.class == PriorityClass::Background
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
                     self.targets = plan
                         .units
                         .iter()
@@ -487,7 +554,7 @@ impl<F: FactSource> Runner<F> {
                     Vec::new()
                 }
                 Action::ReadFacts { .. } => self.read_facts(now_us),
-                Action::Sample(decision) => self.sample(decision),
+                Action::Sample(decision) => self.sample(decision, now_us),
             };
             queue.extend(next);
         }
@@ -497,9 +564,10 @@ impl<F: FactSource> Runner<F> {
         let Some(stamp) = self.stamp.clone() else {
             return Vec::new();
         };
-        // Capacity is unknown to the runner, so the sampler stays gated off (fail-closed).
-        // Fullscreen and quota opt-in are intersected again by the coordinator. Readiness and
-        // quota need both the supervisor's authority and the facts source to agree.
+        self.sync_tracking();
+        // Readiness and quota opt-in are intersected again by the coordinator. Quota needs the
+        // supervisor's quota gate, and capacity is derived from the tracked units' cgroups, so
+        // an unreadable hierarchy keeps the sampler closed.
         let authority = self.authority.as_ref();
         let context = Context {
             stamp,
@@ -508,7 +576,7 @@ impl<F: FactSource> Runner<F> {
             quota_opt_in: self.prefs.quota_opt_in
                 && authority.is_some_and(|granted| granted.quota().is_some()),
             recovery_ready: self.facts.recovery_ready() && authority.is_some(),
-            capacity_cores: None,
+            capacity_cores: self.facts.capacity_cores(),
             units: self.facts.unit_facts(now_us / 1000),
             psi: PsiState::Unavailable,
         };
@@ -519,66 +587,215 @@ impl<F: FactSource> Runner<F> {
             })
     }
 
-    fn sample(&mut self, decision: Decision) -> Vec<Action> {
+    /// Makes the facts source track exactly the isolated app scopes that the latest plan marks as
+    /// background and quota-eligible. Each is re-proven here, and its weight status is copied in,
+    /// so eligibility follows the weight policy that is actually applied.
+    fn sync_tracking(&mut self) {
+        let wanted: BTreeSet<UnitId> = self
+            .cap_candidates
+            .iter()
+            .filter(|id| is_app_scope(&id.unit) && owned_for(&self.owned, id).is_some())
+            .cloned()
+            .collect();
+        let stale: Vec<UnitId> = self
+            .tracked
+            .iter()
+            .filter(|id| !wanted.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.facts.untrack(&id);
+            self.tracked.remove(&id);
+        }
+        for id in wanted {
+            let Some(member) = isolated_member(&id) else {
+                self.facts.untrack(&id);
+                self.tracked.remove(&id);
+                continue;
+            };
+            let weight_applied = self.leases.get(&id).is_some_and(|lease| {
+                lease.confirmed == Some(lease.target)
+                    && self.targets.get(&id) == Some(&lease.target)
+            });
+            let accepted = self.facts.track(TrackedUnit {
+                unit: id.clone(),
+                member,
+                class: PriorityClass::Background,
+                exclusive: true,
+                visibility_known: true,
+                weight_applied,
+            });
+            if accepted {
+                self.tracked.insert(id);
+            }
+        }
+    }
+
+    fn sample(&mut self, decision: Decision, now_us: u64) -> Vec<Action> {
         self.next_wake_us = decision.next_wake_us;
-        let refused = decision.degraded
-            || !decision.plan.urgent.is_empty()
-            || !decision.plan.normal.is_empty()
-            || !decision.read.is_empty();
-        if refused {
+        if decision.degraded {
             self.degraded.store(true, Ordering::Release);
         }
         let Some(stamp) = decision.plan.stamp.clone().or_else(|| self.stamp.clone()) else {
             return Vec::new();
         };
-        let Some(coordinator) = self.coordinator.as_mut() else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
         for release in decision.plan.urgent {
-            out.extend(coordinator.on_ack(Input::ReleaseAck {
-                stamp: stamp.clone(),
-                unit: release.unit,
-                lease: release.lease,
-                ok: false,
-            }));
+            out.extend(self.release_quota(release, &stamp));
         }
-        for quota in decision.plan.normal {
-            out.extend(coordinator.on_ack(Input::QuotaAck {
-                stamp: quota.stamp,
-                unit: quota.unit,
-                lease: quota.lease,
-                ok: false,
-            }));
+        for change in decision.plan.normal {
+            out.extend(self.begin_quota(change));
         }
         if !decision.read.is_empty() {
-            // Every requested read fails, identifying each unit so the sampler drops it.
-            let values = decision.read.into_iter().map(Err).collect();
-            out.extend(coordinator.on_sample(Input::Samples { stamp, values }));
+            // Reads are synchronous cgroup file reads of at most 24 units per tick. An untracked
+            // or unreadable unit fails, which the sampler treats as neither hot nor low.
+            let values: Vec<Result<Counter, UnitId>> = decision
+                .read
+                .into_iter()
+                .map(|unit| self.read_counter(unit, &stamp, now_us))
+                .collect();
+            let input = Input::Samples { stamp, values };
+            out.extend(
+                self.coordinator
+                    .as_mut()
+                    .map_or_else(Vec::new, |coordinator| coordinator.on_sample(input)),
+            );
         }
         out
     }
 
-    fn tick(&mut self, now_us: u64) -> Vec<Action> {
-        if !self.next_wake_us.is_some_and(|at| at <= now_us) {
-            return Vec::new();
+    /// Reads one tracked unit's cumulative CPU usage for the sampler.
+    fn read_counter(&self, unit: UnitId, stamp: &Stamp, now_us: u64) -> Result<Counter, UnitId> {
+        if !self.tracked.contains(&unit) {
+            return Err(unit);
         }
-        self.next_wake_us = None;
-        let Some(stamp) = self.stamp.clone() else {
-            return Vec::new();
-        };
+        match read_usage(&unit.cgroup_identity) {
+            Some(usage_usec) => Ok(Counter {
+                unit,
+                stamp: stamp.clone(),
+                at_us: now_us,
+                usage_usec,
+            }),
+            None => Err(unit),
+        }
+    }
+
+    /// Forwards one acknowledgement to the coordinator and returns the work it produces.
+    fn ack(&mut self, input: Input) -> Vec<Action> {
         self.coordinator
             .as_mut()
-            .map_or_else(Vec::new, |coordinator| {
-                coordinator.on_sample(Input::Tick { stamp, now_us })
-            })
+            .map_or_else(Vec::new, |coordinator| coordinator.on_ack(input))
+    }
+
+    /// Marks the matching quota lease for clearing, which `reconcile` performs. A release with no
+    /// matching lease has nothing to restore, so it is acknowledged at once.
+    fn release_quota(&mut self, release: Release, stamp: &Stamp) -> Vec<Action> {
+        if let Some(entry) = self
+            .quotas
+            .get_mut(&release.unit)
+            .filter(|entry| entry.lease == release.lease)
+        {
+            entry.phase = QuotaPhase::Releasing;
+            entry.retry_after_ms = 0;
+            return Vec::new();
+        }
+        self.ack(Input::ReleaseAck {
+            stamp: stamp.clone(),
+            unit: release.unit,
+            lease: release.lease,
+            ok: true,
+        })
+    }
+
+    /// Validates a quota request and starts its read. Any refusal is acknowledged as failed, so
+    /// the sampler never believes a cap exists that the runner did not write.
+    fn begin_quota(&mut self, change: QuotaChange) -> Vec<Action> {
+        let per_second = per_second_usec(change.quota_us, change.period_us);
+        let scope = ScopeName::new(&change.unit.unit);
+        let admitted = per_second.filter(|_| {
+            scope.is_some()
+                && self.authority.as_ref().and_then(Authority::quota).is_some()
+                && owned_for(&self.owned, &change.unit).is_some()
+                && !self.quotas.contains_key(&change.unit)
+                && !self
+                    .pending
+                    .iter()
+                    .any(|(_, pending)| pending.unit() == Some(&change.unit))
+        });
+        let (Some(per_second_usec), Some(scope)) = (admitted, scope) else {
+            return self.reject_quota(change.stamp, change.unit, change.lease);
+        };
+        let submitted = submit(
+            self.backend.as_mut(),
+            &mut self.pending,
+            Op::ReadUnit {
+                access: ReadAccess,
+                unit: scope,
+            },
+            Pending::QuotaRead {
+                unit: change.unit.clone(),
+            },
+        );
+        if !submitted {
+            return self.reject_quota(change.stamp, change.unit, change.lease);
+        }
+        self.quotas.insert(
+            change.unit,
+            QuotaLease {
+                stamp: change.stamp,
+                lease: change.lease,
+                per_second_usec,
+                line: None,
+                phase: QuotaPhase::Requested,
+                retry_after_ms: 0,
+            },
+        );
+        Vec::new()
+    }
+
+    /// Fails a quota request before any mutation and reports the failure to the sampler.
+    fn reject_quota(&mut self, stamp: Stamp, unit: UnitId, lease: LeaseToken) -> Vec<Action> {
+        self.degraded.store(true, Ordering::Release);
+        self.ack(Input::QuotaAck {
+            stamp,
+            unit,
+            lease,
+            ok: false,
+        })
+    }
+
+    /// Removes a requested lease that failed before its quota was written, then reports it.
+    fn refuse_quota(&mut self, unit: &UnitId) -> Vec<Action> {
+        let Some(entry) = self.quotas.remove(unit) else {
+            return Vec::new();
+        };
+        self.reject_quota(entry.stamp, unit.clone(), entry.lease)
+    }
+
+    /// Acknowledges a quota lease's outcome to the sampler using the lease's own stamp and token.
+    fn ack_quota(&mut self, unit: &UnitId, ok: bool) -> Vec<Action> {
+        let Some(entry) = self.quotas.get(unit) else {
+            return Vec::new();
+        };
+        let input = Input::QuotaAck {
+            stamp: entry.stamp.clone(),
+            unit: unit.clone(),
+            lease: entry.lease.clone(),
+            ok,
+        };
+        if !ok {
+            self.degraded.store(true, Ordering::Release);
+        }
+        self.ack(input)
     }
 
     /// Interprets completed operations: registers created scopes, takes original weights into
-    /// leases, and records confirmed weights and restorations.
-    fn complete(&mut self, completions: Vec<Completion>) {
+    /// leases, records confirmed weights and restorations, and advances quota leases. Returns the
+    /// coordinator work produced by quota acknowledgements.
+    fn complete(&mut self, completions: Vec<Completion>) -> Vec<Action> {
         let token = self.authority.as_ref().map(Authority::session_token);
         let now_ms = self.now_us() / 1000;
+        let mut actions = Vec::new();
         for Completion { ticket, result } in completions {
             let result = match result {
                 Outcome::Created(scope) => {
@@ -639,8 +856,154 @@ impl<F: FactSource> Runner<F> {
                         }
                     }
                 }
+                Pending::QuotaRead { unit } => {
+                    actions.extend(self.on_quota_read(&unit, result, token, now_ms));
+                }
+                Pending::QuotaSet { unit } => {
+                    let applied = matches!(result, Outcome::Applied);
+                    actions.extend(self.on_quota_set(&unit, applied, now_ms));
+                }
+                Pending::QuotaClear { unit } => {
+                    let restored = matches!(
+                        result,
+                        Outcome::Applied | Outcome::Failed(Reason::NoSuchUnit)
+                    );
+                    actions.extend(self.on_quota_clear(&unit, restored, now_ms));
+                }
             }
         }
+        actions
+    }
+
+    /// Validates a quota target's live state, journals the lease, and submits the quota write.
+    /// The unit must be unlimited with a matching identity. Any existing limit is never raised or
+    /// replaced, so a unit with a finite quota is refused.
+    fn on_quota_read(
+        &mut self,
+        unit: &UnitId,
+        result: Outcome,
+        token: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let Some(entry) = self.quotas.get(unit) else {
+            return Vec::new();
+        };
+        let requested = entry.phase == QuotaPhase::Requested;
+        let per_second = entry.per_second_usec;
+        if !requested {
+            // A release overtook the read, so nothing was written and nothing needs restoring.
+            return self.finish_quota(unit, now_ms);
+        }
+        let Outcome::UnitProps(props) = result else {
+            return self.refuse_quota(unit);
+        };
+        let unlimited = props.cpu_quota_per_second == Some(QUOTA_UNSET)
+            && props.control_group.as_deref() == Some(unit.cgroup_identity.as_str());
+        let owned = owned_for(&self.owned, unit).is_some();
+        let Some(token) = token.filter(|_| unlimited && owned) else {
+            return self.refuse_quota(unit);
+        };
+        let Some(line) = quota_line(unit, per_second, token, now_ms) else {
+            return self.refuse_quota(unit);
+        };
+        if !swap_record(self.journal.as_ref(), &self.boot_id, None, Some(&line)) {
+            return self.refuse_quota(unit);
+        }
+        if let Some(entry) = self.quotas.get_mut(unit) {
+            entry.line = Some(line);
+        }
+        let submitted = match (self.authority.as_ref(), owned_for(&self.owned, unit)) {
+            (Some(authority), Some(scope)) => match authority.quota() {
+                Some(quota_gate) => submit(
+                    self.backend.as_mut(),
+                    &mut self.pending,
+                    Op::SetQuota {
+                        gate: authority.gate(),
+                        quota_gate,
+                        unit: scope,
+                        per_second_usec: per_second,
+                    },
+                    Pending::QuotaSet { unit: unit.clone() },
+                ),
+                None => false,
+            },
+            _ => false,
+        };
+        if submitted {
+            return Vec::new();
+        }
+        // The record already names this lease, so it is cleared rather than forgotten.
+        if let Some(entry) = self.quotas.get_mut(unit) {
+            entry.phase = QuotaPhase::Releasing;
+            entry.retry_after_ms = 0;
+        }
+        self.ack_quota(unit, false)
+    }
+
+    /// Records a quota write's outcome. A confirmed write is acknowledged to the sampler. A failed
+    /// write leaves the lease releasing, because the quota may have landed, and `reconcile` clears
+    /// it after the backoff.
+    fn on_quota_set(&mut self, unit: &UnitId, applied: bool, now_ms: u64) -> Vec<Action> {
+        let Some(entry) = self.quotas.get_mut(unit) else {
+            return Vec::new();
+        };
+        let requested = entry.phase == QuotaPhase::Requested;
+        entry.phase = if requested && applied {
+            QuotaPhase::Applied
+        } else {
+            QuotaPhase::Releasing
+        };
+        entry.retry_after_ms = if applied {
+            0
+        } else {
+            now_ms.saturating_add(RETRY_BACKOFF_MS)
+        };
+        if !applied {
+            self.degraded.store(true, Ordering::Release);
+        }
+        if !requested {
+            return Vec::new();
+        }
+        self.ack_quota(unit, applied)
+    }
+
+    /// Records a quota clear's outcome. A refused clear is retried after the backoff.
+    fn on_quota_clear(&mut self, unit: &UnitId, restored: bool, now_ms: u64) -> Vec<Action> {
+        if !restored {
+            self.degraded.store(true, Ordering::Release);
+            if let Some(entry) = self.quotas.get_mut(unit) {
+                entry.retry_after_ms = now_ms.saturating_add(RETRY_BACKOFF_MS);
+            }
+            return Vec::new();
+        }
+        self.finish_quota(unit, now_ms)
+    }
+
+    /// Drops a lease whose quota is gone: removes its journal record, then acknowledges the release
+    /// to the sampler. A failed journal write keeps the lease and retries after the backoff.
+    fn finish_quota(&mut self, unit: &UnitId, now_ms: u64) -> Vec<Action> {
+        let Some(entry) = self.quotas.get(unit) else {
+            return Vec::new();
+        };
+        let cleared = entry.line.as_deref().is_none_or(|line| {
+            swap_record(self.journal.as_ref(), &self.boot_id, Some(line), None)
+        });
+        if !cleared {
+            self.degraded.store(true, Ordering::Release);
+            if let Some(entry) = self.quotas.get_mut(unit) {
+                entry.retry_after_ms = now_ms.saturating_add(RETRY_BACKOFF_MS);
+            }
+            return Vec::new();
+        }
+        let Some(entry) = self.quotas.remove(unit) else {
+            return Vec::new();
+        };
+        self.ack(Input::ReleaseAck {
+            stamp: entry.stamp,
+            unit: unit.clone(),
+            lease: entry.lease,
+            ok: true,
+        })
     }
 
     /// Writes the lease record for a freshly read original weight, before any weight write.
@@ -665,7 +1028,7 @@ impl<F: FactSource> Runner<F> {
             self.defer_lease(unit, now_ms);
             return;
         };
-        let Some(line) = record_line(&unit, original, target, token, now_ms) else {
+        let Some(line) = weight_line(&unit, original, target, token, now_ms) else {
             self.degraded.store(true, Ordering::Release);
             self.defer_lease(unit, now_ms);
             return;
@@ -698,9 +1061,10 @@ impl<F: FactSource> Runner<F> {
     /// Moves every unit toward its desired state: leases what it must, writes changed targets to
     /// the journal first, applies weights and restores what is no longer wanted. One operation per
     /// unit is in flight at a time, and a refused submission simply waits for the next pass.
-    fn reconcile(&mut self, now_us: u64) {
+    /// Returns the coordinator work produced by quota clears that were acknowledged.
+    fn reconcile(&mut self, now_us: u64) -> Vec<Action> {
         let Some(authority) = self.authority.as_ref() else {
-            return;
+            return Vec::new();
         };
         let token = authority.session_token();
         let gate = authority.gate();
@@ -759,7 +1123,7 @@ impl<F: FactSource> Runner<F> {
                 }
                 (Some(weight), Some(lease)) => {
                     if lease.target != weight {
-                        let Some(line) = record_line(&id, lease.original, weight, token, now_ms)
+                        let Some(line) = weight_line(&id, lease.original, weight, token, now_ms)
                         else {
                             self.degraded.store(true, Ordering::Release);
                             continue;
@@ -821,6 +1185,52 @@ impl<F: FactSource> Runner<F> {
                 (None, None) => {}
             }
         }
+        self.reconcile_quotas(now_ms)
+    }
+
+    /// Clears every releasing quota lease once its backoff has elapsed and no operation for its
+    /// unit is in flight. A lease whose scope is gone has nothing left to clear, so its record is
+    /// dropped as with weights. Returns the sampler acknowledgements that result.
+    fn reconcile_quotas(&mut self, now_ms: u64) -> Vec<Action> {
+        let due: Vec<UnitId> = self
+            .quotas
+            .iter()
+            .filter(|(unit, entry)| {
+                entry.phase == QuotaPhase::Releasing
+                    && now_ms >= entry.retry_after_ms
+                    && !self
+                        .pending
+                        .iter()
+                        .any(|(_, pending)| pending.unit() == Some(*unit))
+            })
+            .map(|(unit, _)| unit.clone())
+            .collect();
+        let mut actions = Vec::new();
+        for unit in due {
+            let Some(scope) = owned_for(&self.owned, &unit) else {
+                actions.extend(self.finish_quota(&unit, now_ms));
+                continue;
+            };
+            let Some(authority) = self.authority.as_ref() else {
+                continue;
+            };
+            let Some(quota_gate) = authority.quota() else {
+                self.degraded.store(true, Ordering::Release);
+                continue;
+            };
+            let op = Op::ClearQuota {
+                gate: authority.gate(),
+                quota_gate,
+                unit: scope,
+            };
+            submit(
+                self.backend.as_mut(),
+                &mut self.pending,
+                op,
+                Pending::QuotaClear { unit },
+            );
+        }
+        actions
     }
 
     /// Restores every lease and waits, bounded, for the restorations to complete.
@@ -832,9 +1242,12 @@ impl<F: FactSource> Runner<F> {
         loop {
             let now_us = self.now_us();
             let completions = self.backend.poll(now_us / 1000);
-            self.complete(completions);
-            self.reconcile(now_us);
-            if (self.leases.is_empty() && self.pending.is_empty()) || now_us >= deadline {
+            let mut actions = self.complete(completions);
+            actions.extend(self.reconcile(now_us));
+            self.drain(actions.into(), now_us);
+            if (self.leases.is_empty() && self.quotas.is_empty() && self.pending.is_empty())
+                || now_us >= deadline
+            {
                 break;
             }
             thread::sleep(SETTLE_PAUSE);
@@ -906,19 +1319,67 @@ fn original_weight(observed: Option<u64>) -> Option<Option<u16>> {
     }
 }
 
-/// Encodes the journal record for one lease.
-fn record_line(
+/// Converts a quota request in microseconds per period to systemd's per-second unit. Only exact
+/// conversions are accepted, so the applied bandwidth never rounds up past the requested one.
+fn per_second_usec(quota_us: u64, period_us: u64) -> Option<u64> {
+    let scaled = quota_us.checked_mul(SECOND_USEC)?;
+    if period_us == 0 || scaled % period_us != 0 {
+        return None;
+    }
+    let value = scaled / period_us;
+    (value >= MIN_QUOTA_PER_SEC_USEC).then_some(value)
+}
+
+/// The journal value of an original or applied CPU weight, where `None` means unset.
+fn weight_value(weight: Option<u16>) -> Value {
+    weight.map_or(Value::Unset, |weight| Value::U64(u64::from(weight)))
+}
+
+/// Encodes the journal record for one weight lease.
+fn weight_line(
     unit: &UnitId,
     original: Option<u16>,
     applied: u16,
     token: u64,
     now_ms: u64,
 ) -> Option<String> {
+    record_line(
+        unit,
+        Property::CpuWeight,
+        weight_value(original),
+        Value::U64(u64::from(applied)),
+        token,
+        now_ms,
+    )
+}
+
+/// Encodes the journal record for one quota lease. The original state is always unset, because a
+/// cap is only ever taken from an unlimited unit.
+fn quota_line(unit: &UnitId, per_second_usec: u64, token: u64, now_ms: u64) -> Option<String> {
+    record_line(
+        unit,
+        Property::CpuQuota,
+        Value::Unset,
+        Value::U64(per_second_usec),
+        token,
+        now_ms,
+    )
+}
+
+/// Encodes one lease record from its property, original and applied values.
+fn record_line(
+    unit: &UnitId,
+    property: Property,
+    original: Value,
+    applied: Value,
+    token: u64,
+    now_ms: u64,
+) -> Option<String> {
     encode_lease(&AppliedLease {
         unit: unit.clone(),
-        property: Property::CpuWeight,
-        original: original.map_or(Value::Unset, |weight| Value::U64(u64::from(weight))),
-        applied: Value::U64(u64::from(applied)),
+        property,
+        original,
+        applied,
         generation: unit.generation,
         session_token: token,
         applied_at_ms: now_ms,
@@ -950,15 +1411,19 @@ fn swap_record(
     guard.write(boot_id, &lines).is_ok()
 }
 
-/// Submits an operation and remembers how to interpret its completion. Busy leaves the unit
-/// untouched, so the next reconcile pass retries it.
+/// Submits an operation and remembers how to interpret its completion. Returns false when the
+/// backend is busy, so the unit is untouched and the next reconcile pass retries it.
 fn submit(
     backend: &mut dyn ResourceBackend,
     pending: &mut Vec<(Ticket, Pending)>,
     op: Op<'_>,
     entry: Pending,
-) {
-    if let Ok(ticket) = backend.submit(op) {
-        pending.push((ticket, entry));
+) -> bool {
+    match backend.submit(op) {
+        Ok(ticket) => {
+            pending.push((ticket, entry));
+            true
+        }
+        Err(_) => false,
     }
 }

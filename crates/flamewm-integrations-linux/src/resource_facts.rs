@@ -1,14 +1,21 @@
 //! Fail-closed resource facts for supervisor-tracked units, re-proven through process identity.
 
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
 use flamewm_api::resource_mailbox::FactSource;
 use flamewm_api::resource_policy::{PriorityClass, UnitId};
 use flamewm_api::resource_sampler::UnitFacts;
 
-use crate::process_identity::{CgroupMembership, ProcessIdentity, cgroup_membership};
+use crate::process_identity::{
+    CgroupMembership, ProcessIdentity, cgroup_membership, read_identity,
+};
 use crate::resource_conflicts::{ConflictReason, ConflictStatus, PropertyClass, ResourceConflicts};
 
 /// Maximum number of tracked units, bounding both storage and per-query verification work.
 pub const MAX_TRACKED_UNITS: usize = 64;
+/// The unified cgroup v2 hierarchy root.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// A unit the supervisor leased, paired with one member process as identity evidence.
 pub struct TrackedUnit {
@@ -71,6 +78,18 @@ impl LinuxFactSource {
     pub fn conflicts_mut(&mut self) -> &mut ResourceConflicts {
         &mut self.conflicts
     }
+
+    /// Conservative effective CPU capacity across every tracked unit, or `None` when any tracked
+    /// unit's cpuset or ancestor bandwidth limits cannot be read. With nothing tracked it is `None`.
+    #[must_use]
+    pub fn capacity_cores(&self) -> Option<f64> {
+        let mut capacity: Option<f64> = None;
+        for item in &self.tracked {
+            let cores = cgroup_capacity(&item.unit.cgroup_identity)?;
+            capacity = Some(capacity.map_or(cores, |current| current.min(cores)));
+        }
+        capacity
+    }
 }
 
 /// Re-proves that the member is still a same-user process in exactly the tracked unit.
@@ -109,4 +128,100 @@ impl FactSource for LinuxFactSource {
             ConflictStatus::None(ConflictReason::Clear)
         )
     }
+}
+
+/// Maps a manager `ControlGroup` path to its directory under the cgroup root. Only plain absolute
+/// paths qualify, so no `..` component can leave the hierarchy.
+#[must_use]
+pub fn cgroup_dir(identity: &str) -> Option<PathBuf> {
+    let path = Path::new(identity);
+    let plain = path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)));
+    plain.then(|| Path::new(CGROUP_ROOT).join(identity.trim_start_matches('/')))
+}
+
+/// Returns the sole member process of a lone, childless cgroup. A unit with several members,
+/// child groups, or any unreadable file yields `None`, so shared and multi-process scopes never
+/// become quota candidates.
+#[must_use]
+pub fn isolated_member(unit: &UnitId) -> Option<ProcessIdentity> {
+    let dir = cgroup_dir(&unit.cgroup_identity)?;
+    let procs = fs::read_to_string(dir.join("cgroup.procs")).ok()?;
+    let mut members = procs.lines();
+    let pid: i32 = members.next()?.trim().parse().ok()?;
+    if members.next().is_some() {
+        return None;
+    }
+    let has_child_group = fs::read_dir(&dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+    if has_child_group {
+        return None;
+    }
+    read_identity(pid).ok()
+}
+
+/// Reads the cumulative `usage_usec` counter of a unit's cgroup, which includes its descendants.
+#[must_use]
+pub fn read_usage(identity: &str) -> Option<u64> {
+    let text = fs::read_to_string(cgroup_dir(identity)?.join("cpu.stat")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Effective capacity of one cgroup in logical cores: its cpuset, bounded by every finite
+/// `cpu.max` from the cgroup up to, but excluding, the root. Any unreadable level yields `None`.
+fn cgroup_capacity(identity: &str) -> Option<f64> {
+    let leaf = cgroup_dir(identity)?;
+    let cpus = cpu_count(&fs::read_to_string(leaf.join("cpuset.cpus.effective")).ok()?)?;
+    let root = Path::new(CGROUP_ROOT);
+    let mut capacity = f64::from(cpus);
+    let mut dir = leaf.as_path();
+    while dir != root {
+        let text = fs::read_to_string(dir.join("cpu.max")).ok()?;
+        if let Some(cores) = parse_cpu_max(&text)? {
+            capacity = capacity.min(cores);
+        }
+        dir = dir.parent()?;
+    }
+    (capacity.is_finite() && capacity > 0.0).then_some(capacity)
+}
+
+/// Counts the CPUs in a cpuset list such as `0-3,8`. Malformed or empty lists yield `None`.
+fn cpu_count(text: &str) -> Option<u32> {
+    let mut total: u32 = 0;
+    for part in text.trim().split(',') {
+        let (low, high) = match part.split_once('-') {
+            Some((low, high)) => (low.parse::<u32>().ok()?, high.parse::<u32>().ok()?),
+            None => {
+                let single = part.parse::<u32>().ok()?;
+                (single, single)
+            }
+        };
+        if high < low {
+            return None;
+        }
+        total = total.checked_add(high - low + 1)?;
+    }
+    (total > 0).then_some(total)
+}
+
+/// Parses `cpu.max` as `$MAX $PERIOD`. The outer `None` is a malformed file; the inner `None` is
+/// an unlimited `max` quota.
+fn parse_cpu_max(text: &str) -> Option<Option<f64>> {
+    let mut fields = text.split_whitespace();
+    let quota = fields.next()?;
+    let period: u64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || period == 0 {
+        return None;
+    }
+    if quota == "max" {
+        return Some(None);
+    }
+    let quota: u64 = quota.parse().ok()?;
+    Some(Some(quota as f64 / period as f64))
 }

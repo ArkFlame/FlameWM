@@ -33,8 +33,6 @@ const CGROUP_CONTROLLERS: &str = "/sys/fs/cgroup/cgroup.controllers";
 const OP_TIMEOUT_MS: u64 = 5_000;
 /// Systemd reports an unset cgroup property as `UINT64_MAX`.
 const UNSET_U64: u64 = u64::MAX;
-/// One percent of one CPU is 10 000 microseconds of quota per second.
-const USEC_PER_PERCENT: u64 = 10_000;
 const FAILED: Outcome = Outcome::Failed(Reason::Unavailable);
 
 /// Systemd-backed resource backend with a bounded in-flight table.
@@ -197,14 +195,16 @@ impl SystemdResourceBackend {
             Op::SetQuota {
                 quota_gate,
                 unit,
-                percent,
+                per_second_usec,
                 ..
             } => {
                 if !quota_gate.is_enabled() {
                     return Err(FAILED);
                 }
-                let quota = u64::from(percent) * USEC_PER_PERCENT;
-                (set_props(unit, &[Prop::CpuQuotaPerSecUsec(quota)])?, Stage::Mutate)
+                (
+                    set_props(unit, &[Prop::CpuQuotaPerSecUsec(per_second_usec)])?,
+                    Stage::Mutate,
+                )
             }
             Op::ClearQuota {
                 quota_gate, unit, ..
@@ -451,7 +451,7 @@ impl UnitRead {
             unit,
             control_group: self.control_group,
             cpu_weight: known(self.cpu.cpu_weight),
-            cpu_quota_per_second: known(self.cpu.cpu_quota_per_sec_usec),
+            cpu_quota_per_second: self.cpu.cpu_quota_per_sec_usec,
         }
     }
 }

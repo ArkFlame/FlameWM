@@ -76,3 +76,8 @@
 - classify_scope/window_unit/app_excluded shared helper; Wayland+X11 map windows to launcher scopes; Eligible only for verified flamewm-app-*.scope and non-excluded app id.
 - Review fixes: adopt via ReadUnit read-back, retry backoff, vanished-scope lease drop, probe-based launcher fallback, bus-safe status emit, NoSuchUnit-only Gone.
 - Gaps: X11 per-pid cache (wm/mod.rs), X11 start time not pinned, protected-prefix list unchecked against real shell app ids, exclusions read at startup only, calloop Ping Send+Sync unverified, quota path still acks failed.
+
+## Slice 16 (UNBUILT after edit)
+- Opt-in quota path (default off): track() isolated background launcher scopes, QuotaGate minted only with prefs.quota_opt_in + delegated cpu + systemd >= 242 (threshold from memory, unverified), quota lease lifecycle with write-ahead journal and backoff.
+- RISKS: sweep (resource_sweep_io.rs) has no CpuQuota restore arm, so a crash can leave a cap and the next sweep may refuse; refuse_quota/on_quota_set failure leaves Releasing and may emit a ReleaseAck for a lease the sampler dropped; restore is unconditional clear (no CAS). Do NOT enable hard quotas until the sweep arm exists.
+- X11 unit cache + exact protected app ids; exclusions still read once at startup.

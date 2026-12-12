@@ -165,12 +165,12 @@ pub enum Op<'a> {
         gate: &'a MutationGate,
         unit: &'a OwnedUnit,
     },
-    /// Sets the quota of an owned scope.
+    /// Sets the CPU quota of an owned scope, in microseconds of CPU time per second.
     SetQuota {
         gate: &'a MutationGate,
         quota_gate: &'a QuotaGate,
         unit: &'a OwnedUnit,
-        percent: u16,
+        per_second_usec: u64,
     },
     /// Clears the quota of an owned scope.
     ClearQuota {
@@ -194,9 +194,13 @@ pub struct UnitProps {
     pub control_group: Option<String>,
     /// The observed CPU weight, if available.
     pub cpu_weight: Option<u64>,
-    /// The observed CPU quota per second, if available.
+    /// The raw `CPUQuotaPerSecUSec` value, if the manager reported it. [`QUOTA_UNSET`] means no
+    /// quota is configured.
     pub cpu_quota_per_second: Option<u64>,
 }
+
+/// Systemd's encoding of an unset `CPUQuotaPerSecUSec` (`USEC_INFINITY`).
+pub const QUOTA_UNSET: u64 = u64::MAX;
 
 /// Reason an accepted operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

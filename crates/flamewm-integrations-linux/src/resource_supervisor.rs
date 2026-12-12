@@ -26,11 +26,13 @@ use crate::process_identity::{lineage, read_identity};
 use crate::resource_backend::{
     Capabilities, MutationGate, Op, Outcome, QuotaGate, ReadAccess, ResourceBackend, RestoreGate,
 };
+use crate::resource_facts::CGROUP_ROOT;
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const AUDIT_SESSION_PATH: &str = "/proc/self/sessionid";
 const SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// The first systemd release whose manager exposes `CPUQuotaPerSecUSec`.
+const QUOTA_PROPERTY_MIN_SYSTEMD: u64 = 242;
 const LOGIND_SESSIONS: &str = "/run/systemd/sessions";
 const BOOT_ID_MAX: usize = 64;
 const BOOT_ID_MAX_BYTES: u64 = 64;
@@ -214,7 +216,7 @@ pub fn supervise<I: SweepIo>(
 
     let gate = MutationGate::open(RecoveryProof { _seal: Seal });
     // Quota failure degrades only quotas: weights remain available under the recovery proof.
-    let quota = if prefs.quota_opt_in {
+    let quota = if prefs.quota_opt_in && quota_capable(&probed) {
         isolated_worker_group(uid, pid)
             .ok()
             .and_then(|proof| QuotaGate::open(proof, true))
@@ -370,6 +372,23 @@ fn verify_capabilities(capabilities: &Capabilities) -> Result<(), Refusal> {
     } else {
         Err(Refusal::ManagerCapability)
     }
+}
+
+/// Reports whether the verified manager can apply a CPU quota: a delegated `cpu` controller and a
+/// systemd release that exposes `CPUQuotaPerSecUSec`. An unparsable version is not capable.
+fn quota_capable(capabilities: &Capabilities) -> bool {
+    capabilities.delegated_cpu.is_ok()
+        && capabilities
+            .systemd_version
+            .as_deref()
+            .and_then(leading_number)
+            .is_some_and(|major| major >= QUOTA_PROPERTY_MIN_SYSTEMD)
+}
+
+/// Parses the leading decimal digits of a systemd version such as `256.5-1ubuntu1`.
+fn leading_number(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// Returns the single value of `key` in a `KEY=value` file, refusing duplicates.

@@ -74,7 +74,7 @@ impl Coordinator {
         self.plan = Some(decision.plan.clone());
         let mut actions = Vec::new();
         if release || !snapshot.enabled {
-            actions.push(Action::ReleaseAll);
+            actions.extend(self.revoke());
         }
         actions.push(Action::ApplyPolicy(decision.plan));
         if let Some(deadline_ms) = decision.next_deadline_ms {
@@ -204,6 +204,14 @@ impl Coordinator {
     fn release_all(&mut self) -> Vec<Action> {
         self.plan = None;
         self.sampler_ready = false;
-        vec![Action::ReleaseAll]
+        self.revoke()
+    }
+
+    /// Revokes every sampler lease so the owner receives urgent releases for each one, then
+    /// restores the policy-level state. The sampler is advanced here, not on a later snapshot,
+    /// so a lease cannot outlive the decision that ended it.
+    fn revoke(&mut self) -> Vec<Action> {
+        let decision = resource_sampler::advance(&mut self.sampler, Input::Revoke);
+        vec![Action::ReleaseAll, Action::Sample(decision)]
     }
 }
