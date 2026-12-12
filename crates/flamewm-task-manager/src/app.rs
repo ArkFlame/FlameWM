@@ -9,6 +9,7 @@ use std::sync::mpsc::SyncSender;
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_ui_core::context_menu::menu_surface;
 use flamewm_ui_core::surface::surface_fill;
+use flamewm_ui_core::virtual_list::VirtualListModel;
 use flamewm_ui_x11::{
     UiActionEvent, UiActionPhase, UiColor, UiDocumentAccess, UiKeyEvent, UiKeyPhase,
 };
@@ -22,6 +23,10 @@ const CORES: usize = 32;
 const CORES_PER_COLUMN: usize = 8;
 const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
 const ROW_HEIGHT: u32 = 30;
+/// At most `ROWS` row slots exist, so a taller viewport can never paint more rows than this.
+const MAX_VIEWPORT_HEIGHT: u32 = ROWS as u32 * ROW_HEIGHT;
+/// Rows per wheel notch: a notch always moves a whole number of rows.
+const WHEEL_ROWS: usize = 3;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const BODY_BORDER: u32 = 1;
@@ -56,8 +61,9 @@ fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<
     0..viewport.min(hits.saturating_sub(first)).min(ROWS)
 }
 
-/// Thumb geometry for the bounded process viewport, derived from the same first/visible/total
-/// triple as the row projection.
+/// Thumb geometry for the bounded process viewport, derived from the same model as the row
+/// projection: thumb size is the viewport's exact share of the content, and its travel covers
+/// the whole scrollable extent.
 #[derive(Clone, Copy)]
 struct ScrollbarGeometry {
     track: f32,
@@ -66,26 +72,30 @@ struct ScrollbarGeometry {
 }
 
 impl ScrollbarGeometry {
-    fn for_view(first: usize, visible: usize, rows: usize, track: f32) -> Option<Self> {
-        if rows <= visible || visible == 0 || track <= 0.0 {
+    fn for_model(model: VirtualListModel, track: f32) -> Option<Self> {
+        let content = model.content_height();
+        let viewport = model.viewport_height.min(content);
+        if viewport == 0 || content <= viewport || track <= 0.0 {
             return None;
         }
-        let thumb = (track * visible as f32 / rows as f32)
+        let thumb = (track * viewport as f32 / content as f32)
             .max(SCROLLBAR_MIN_THUMB)
             .min(track);
         let span = track - thumb;
-        let top = span * first as f32 / (rows - visible) as f32;
+        let top = span * model.clamped_offset() as f32 / (content - viewport) as f32;
         Some(Self { track, thumb, top })
     }
 
     /// Inverse drag mapping: the first row for a pointer at `y` holding `grab` px inside the thumb.
-    fn first_at(self, y: f32, grab: f32, rows: usize, visible: usize) -> usize {
+    fn first_at(self, y: f32, grab: f32, model: VirtualListModel) -> usize {
         let span = self.track - self.thumb;
-        if span <= 0.0 {
+        let content = model.content_height();
+        let viewport = model.viewport_height.min(content);
+        if span <= 0.0 || content <= viewport {
             return 0;
         }
         let fraction = ((y - grab) / span).clamp(0.0, 1.0);
-        (fraction * rows.saturating_sub(visible) as f32).round() as usize
+        (fraction * (content - viewport) as f32 / ROW_HEIGHT as f32) as usize
     }
 }
 
@@ -243,6 +253,9 @@ impl Application {
                     });
             }
         }
+        // A shrinking snapshot can leave the first row past the table. The exact clamp needs the
+        // filtered ordering (paint), but the process count is a cheap upper bound until then.
+        self.first = self.first.min(self.snapshot.processes.len());
         self.metrics_dirty = true;
     }
     /// Matching processes in display order, rebuilt only after the snapshot, sort or query changed.
@@ -320,13 +333,22 @@ impl Application {
         (self.window.1 - FIXED_HEIGHT as f32).max(0.0)
     }
     /// Shared row-window model: the single authority for clamping and ensure-visible.
-    fn list_model(&self) -> flamewm_ui_core::virtual_list::VirtualListModel {
-        flamewm_ui_core::virtual_list::VirtualListModel {
+    fn list_model(&self) -> VirtualListModel {
+        VirtualListModel {
             row_count: self.hits.len(),
             row_height: ROW_HEIGHT,
-            viewport_height: (self.window.1 - FIXED_HEIGHT as f32).max(0.0) as u32,
+            // Only `ROWS` slots exist, so rows past the 40th could never be painted; counting
+            // them as visible would make the tail of a tall table unreachable and the thumb
+            // disproportionately small.
+            viewport_height: self.list_height().min(MAX_VIEWPORT_HEIGHT as f32) as u32,
             scroll_offset: (self.first as u32).saturating_mul(ROW_HEIGHT),
         }
+    }
+    /// Last first row the model can scroll to; every scroll action clamps against it so the
+    /// thumb reaches the track end instead of snapping back on the next paint.
+    fn max_first(&self) -> usize {
+        let model = self.list_model();
+        (model.content_height().saturating_sub(model.viewport_height) / ROW_HEIGHT) as usize
     }
     fn row_keys(&self) -> Vec<(u32, u64)> {
         self.hits
@@ -337,7 +359,7 @@ impl Application {
             })
             .collect()
     }
-    fn visible_model(&self) -> flamewm_ui_core::virtual_list::VirtualListModel {
+    fn visible_model(&self) -> VirtualListModel {
         let mut model = self.list_model();
         model.scroll_offset = model.clamped_offset();
         model
@@ -351,12 +373,7 @@ impl Application {
         self.first = (model.clamped_offset() / ROW_HEIGHT) as usize;
     }
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
-        ScrollbarGeometry::for_view(
-            self.first,
-            self.viewport,
-            self.hits.len(),
-            self.list_height(),
-        )
+        ScrollbarGeometry::for_model(self.visible_model(), self.list_height())
     }
     /// Paints the track/thumb only when its geometry moved; a hidden track also ends a drag.
     fn paint_scrollbar(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
@@ -395,6 +412,7 @@ impl Application {
         doc: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
         self.ensure_hits();
+        self.clamp_first();
         match event.phase {
             UiActionPhase::Press => {
                 self.scroll_drag = self
@@ -407,10 +425,9 @@ impl Application {
                     let first = geometry.first_at(
                         event.y - LIST_TOP as f32,
                         grab,
-                        self.hits.len(),
-                        self.viewport,
+                        self.visible_model(),
                     );
-                    self.first = first.min(self.hits.len().saturating_sub(self.viewport));
+                    self.first = first.min(self.max_first());
                     return self.paint(doc);
                 }
             }
@@ -429,10 +446,11 @@ impl Application {
             return Ok(());
         }
         self.ensure_hits();
+        self.clamp_first();
         let Some(geometry) = self.scrollbar_geometry() else {
             return Ok(());
         };
-        let max_first = self.hits.len().saturating_sub(self.viewport);
+        let max_first = self.max_first();
         let y = (event.y - LIST_TOP as f32).clamp(0.0, geometry.track);
         self.first = if y < geometry.top {
             self.first.saturating_sub(self.viewport)
@@ -440,7 +458,7 @@ impl Application {
             (self.first + self.viewport).min(max_first)
         } else {
             geometry
-                .first_at(y, geometry.thumb / 2.0, self.hits.len(), self.viewport)
+                .first_at(y, geometry.thumb / 2.0, self.visible_model())
                 .min(max_first)
         };
         self.context = false;
@@ -908,11 +926,11 @@ impl Application {
             if dy != 0.0 && event.y >= LIST_TOP as f32 {
                 self.ensure_hits();
                 self.clamp_first();
-                let max = self.hits.len().saturating_sub(self.viewport);
+                let max = self.max_first();
                 if dy > 0.0 {
-                    self.first = (self.first + 3).min(max);
+                    self.first = (self.first + WHEEL_ROWS).min(max);
                 } else {
-                    self.first = self.first.saturating_sub(3);
+                    self.first = self.first.saturating_sub(WHEEL_ROWS);
                 }
                 self.context = false;
                 return self.paint(doc);

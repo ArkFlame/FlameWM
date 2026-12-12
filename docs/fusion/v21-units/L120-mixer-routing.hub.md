@@ -39,15 +39,21 @@ document.visible(&slot_id, is_input)?;
 it should call `crate::taskbar::status::audio::row_is_input(row)` instead of the
 inline prefix test so there is one owner of the identity rule.
 
-## 2. Tray popup row step uses the same cap
+## 2. In-process popup row step and boost use the same cap
 
 File: `crates/flamewm-shell/src/app/control.rs`, around lines 585-605. The
 `up`/`down` branch uses `self.audio_settings.max_percent()` and
-`clamp_percent`. Requested change: compute
-`let cap = flamewm_shell::taskbar::status::audio::row_max_percent(self.audio_settings, &row);`
-and use `.min(cap)` for both directions, matching the host routing. Without this,
-the same input row steps to 150 in the quick-controls popup but stops at 100 in
-the tray popup.
+`clamp_percent`, and has no `boost` arm, while `ui/shell/audio.html` is shared by
+this in-process popup and the quick-controls helper. Requested change: compute
+`let cap = flamewm_shell::taskbar::status::audio::row_max_percent(self.audio_settings, &row);`,
+use `.min(cap)` for both directions, and add the same explicit boost arm:
+
+```rust
+"boost" => flamewm_shell::taskbar::status::audio::boost_request(&snapshot.system, &row),
+```
+
+Without this, the boost control exists in this popup but does nothing, and the
+same input row steps to 150 in the quick-controls popup but stops at 100 here.
 
 ## 3. Per-app output routing backend contract
 
