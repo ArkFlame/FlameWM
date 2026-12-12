@@ -103,11 +103,26 @@ pub(crate) fn slider_key_target(
     minimum: i64,
     maximum: i64,
 ) -> Option<i64> {
+    stepped_slider_key_target(key, current, minimum, maximum, 1)
+}
+
+/// Target of a WAI-ARIA slider key on a stepped range anchored at `minimum`: arrows move to the
+/// next grid point, PageUp/PageDown ten grid points away, Home and End jump to the bounds. Off-grid
+/// values snap to the next step, as the display-scale slider always did. `None` for other keys.
+pub(crate) fn stepped_slider_key_target(
+    key: &str,
+    current: i64,
+    minimum: i64,
+    maximum: i64,
+    step: i64,
+) -> Option<i64> {
+    let step = step.max(1);
+    let offset = current - minimum;
     let target = match key {
-        "Right" | "Up" => current + 1,
-        "Left" | "Down" => current - 1,
-        "PageUp" => current + 10,
-        "PageDown" => current - 10,
+        "Right" | "Up" => minimum + (offset.div_euclid(step) + 1) * step,
+        "Left" | "Down" => minimum + (offset - 1).div_euclid(step) * step,
+        "PageUp" => minimum + (offset.div_euclid(step) + 10) * step,
+        "PageDown" => minimum + (offset.div_euclid(step) - 10) * step,
         "Home" => minimum,
         "End" => maximum,
         _ => return None,
@@ -146,12 +161,14 @@ pub(crate) fn display_scale_from_slider(text: &str) -> Result<u16, String> {
     Ok(DISPLAY_SCALE_MIN + ticks * DISPLAY_SCALE_STEP)
 }
 
-pub(crate) const ANIMATION_SPEED_MIN: i64 = 25;
-pub(crate) const ANIMATION_SPEED_MAX: i64 = 200;
+// One authority for the speed bounds: the motion policy that consumes the value.
+pub(crate) const ANIMATION_SPEED_MIN: i64 = flamewm_api::motion::MIN_SPEED;
+pub(crate) const ANIMATION_SPEED_MAX: i64 = flamewm_api::motion::MAX_SPEED;
+pub(crate) const ANIMATION_SPEED_DEFAULT: i64 = flamewm_api::motion::DEFAULT_SPEED;
 pub(crate) const ANIMATION_SPEED_STEP: f64 = 5.0;
-/// Must match the `.slider-track` width in ui/settings.css.
-pub(crate) const ANIMATION_SPEED_TRACK_WIDTH: f64 = 180.0;
-pub(crate) const ANIMATION_SPEED_THUMB: f64 = 15.0;
+/// The slider track is the shared `.slider-track` in ui/settings.css.
+pub(crate) const ANIMATION_SPEED_TRACK_WIDTH: f64 = GLASS_SLIDER_TRACK_WIDTH;
+pub(crate) const ANIMATION_SPEED_THUMB: f64 = GLASS_SLIDER_THUMB;
 pub(crate) const ANIMATION_SPEED_TRACK_TRAVEL: f64 =
     ANIMATION_SPEED_TRACK_WIDTH - ANIMATION_SPEED_THUMB;
 

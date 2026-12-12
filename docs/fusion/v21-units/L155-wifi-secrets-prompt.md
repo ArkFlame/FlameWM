@@ -8,3 +8,12 @@ May edit crates/flamewm-shell/src/** network/wifi dialog code, ui/shell/network.
 Wi-Fi secured network connect: password prompt with show/hide, wrong-password retry state from NM result, no secret kept after submit.
 
 ## Evidence
+
+- Route: FlameWM source-first and Rust systems; lean-code and no-adhoc-scripts. Workspace version script cannot be run because it invokes prohibited Python; no version assertion made.
+- Contract: `docs/fusion/V21-HANDOFF.md` §§3–12; source-only ban honored. `.opencode/HARNESS.md`, `.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, and `.agents/JOBS.md` consulted.
+- Existing path: `host/weather_network.rs` submits a non-empty secret and clears state on identity change/success; `host/run.rs` maps failed NetworkManager result to a retry message and retains the prompt; `host/projection.rs` projects only a mask; `network.html` contains a password input. Existing check source `host/network_secret_prompt_tests.rs` confirms submit identity and reprojection behavior, but was not run or modified.
+- Missing: no show/hide action or state; current projection always masks the secret. Dynamic input reveal requires a supported document property path not established from bounded source inspection. No safe end-to-end change landed; unit remains OPEN.
+- Vendor precedent: none used; no source/revision/license evidence to record.
+- Outcome: UNVERIFIED / no source changes. Next source-confirmed gap: implement and wire show/hide using verified document input-type projection; then inspect whether submit clears secret immediately (current failure path retains it for retry).
+- Future acceptance observations: verify reveal toggles only display, secret is never included in projection/logs, submit and cancel clear editor value, wrong-password result keeps prompt and accepts a fresh value.
+- Checks: none permitted or run. Build, tests, runtime, and formatting all unrun.

@@ -959,6 +959,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.client.settings().map(|snapshot| snapshot.revision)
     }
 
+    pub(crate) fn sync_nav_selection_position(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let index = self.nav_index();
+        self.keyed_section(
+            "nav-selection-position",
+            Some(index as u64),
+            document,
+            |document| document.position("nav-selection", 8.0, nav_top(index)),
+        )
+    }
+
     pub(crate) fn sync_nodes(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         if let Some(snapshot) = self.client.settings() {
             self.keyed_section(
@@ -975,7 +988,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 },
             )?;
         }
-        document.position("nav-selection", 8.0, nav_top(self.nav_index()))?;
+        self.sync_nav_selection_position(document)?;
         let filtering = !self.nav_query.is_empty();
         let selected_slug = NAV_PAGES[self.nav_index()].0;
         // Both the accent fill and the contrast-picked ink come from one resolved accent, so a

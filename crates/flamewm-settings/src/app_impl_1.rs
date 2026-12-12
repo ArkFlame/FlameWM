@@ -139,6 +139,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         event: &UiActionEvent,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        // Any press moves keyboard-slider intent to the pressed control; the display-scale
+        // handler re-arms its own flag on press. Clearing before the slider dispatch matters:
+        // those handlers return early and would otherwise leave a stale scale focus behind.
+        if event.phase == UiActionPhase::Press {
+            self.scale_slider_focused = false;
+        }
         if event.action == DISPLAY_SCALE_SLIDER {
             return self.handle_display_scale_drag(event, document);
         }
@@ -195,9 +201,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                 }
             }
-        }
-        if event.phase == UiActionPhase::Press {
-            self.scale_slider_focused = false;
         }
         if event.phase != UiActionPhase::Release || !event.inside {
             return Ok(());
@@ -264,22 +267,36 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let Some(text) = event.text.as_deref() else {
                     if event.phase == UiActionPhase::Release {
                         self.scale_drag = None;
+                        return self.settle(document);
                     }
                     return Ok(());
                 };
-                let percent = display_scale_from_slider(text)?;
+                let percent = match display_scale_from_slider(text) {
+                    Ok(percent) => percent,
+                    Err(error) if event.phase == UiActionPhase::Release => {
+                        self.scale_drag = None;
+                        return self.settle_slider_release(Err(error), document);
+                    }
+                    Err(error) => return Err(error),
+                };
                 if event.phase == UiActionPhase::Release {
                     self.scale_drag = None;
-                    let (current_id, current_generation, current_scale) = self.scale_selection()?;
-                    if current_id != id || current_generation != generation {
-                        return Err("display topology changed during scale adjustment".into());
-                    }
-                    if percent != current_scale {
-                        self.client
-                            .set_shell_scale(percent)
-                            .map_err(control_error)?;
-                    }
-                    return self.settle(document);
+                    let write = match self.scale_selection() {
+                        Ok((current_id, current_generation, current_scale))
+                            if current_id == id && current_generation == generation =>
+                        {
+                            if percent == current_scale {
+                                Ok(())
+                            } else {
+                                self.client.set_shell_scale(percent).map_err(control_error)
+                            }
+                        }
+                        Ok(_) => {
+                            Err("display topology changed during scale adjustment".to_owned())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    return self.settle_slider_release(write, document);
                 }
                 self.scale_drag = Some((id, generation, percent));
                 self.sync_display_scale(document, Some(percent))?;
@@ -315,7 +332,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let Some(text) = event.text.as_deref() else {
             return Ok(());
         };
-        let speed = animation_speed_from_slider(text)?;
+        let speed = match animation_speed_from_slider(text) {
+            Ok(speed) => speed,
+            Err(error) if event.phase == UiActionPhase::Release => {
+                self.drag_preview = None;
+                return self.settle_slider_release(Err(error), document);
+            }
+            Err(error) => return Err(error),
+        };
         let changed = self.integer_setting("animationSpeed").ok() != Some(speed);
         if event.phase == UiActionPhase::Motion {
             // The pill, fill and thumb follow every pointer sample from the preview; the
@@ -330,10 +354,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         self.drag_preview = None;
         let sent = self.drag_write.take().is_some();
-        if drag_release_writes(changed, sent) {
-            self.release_drag_write("animationSpeed", speed, SettingValue::Integer(speed))?;
-        }
-        self.settle(document)
+        let write = if drag_release_writes(changed, sent) {
+            self.release_drag_write("animationSpeed", speed, SettingValue::Integer(speed))
+        } else {
+            Ok(())
+        };
+        self.settle_slider_release(write, document)
     }
 
     /// Live drag for the glass sliders: the native track reports 0..=100 on Motion and Release.
@@ -351,9 +377,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         };
         if slider.key == "taskbarOpacityPercent" && self.taskbar_inherits() {
+            // The row is hidden while the taskbar inherits its material: never write, and do not
+            // leave a preview or throttle marker behind if the mode changed mid-drag.
+            if event.phase == UiActionPhase::Release {
+                self.drag_preview = None;
+                self.drag_write = None;
+            }
             return Ok(());
         }
-        let value = glass_slider_value(text, slider)?;
+        let value = match glass_slider_value(text, slider) {
+            Ok(value) => value,
+            Err(error) if event.phase == UiActionPhase::Release => {
+                self.drag_preview = None;
+                return self.settle_slider_release(Err(error), document);
+            }
+            Err(error) => return Err(error),
+        };
         let changed = self.number_setting(slider.key) != Some(value);
         if event.phase == UiActionPhase::Motion {
             // The three glass sliders redraw from the preview on every sample; the blocking
@@ -364,15 +403,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let percent = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
                 self.write_drag_value(slider.key, SettingValue::Percent(percent))?;
             }
-            return self.sync_glass_rows(document);
+            return self.sync_glass_slider(document, slider, value);
         }
         self.drag_preview = None;
         let sent = self.drag_write.take().is_some();
-        if drag_release_writes(changed, sent) {
-            let percent = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
-            self.release_drag_write(slider.key, value, SettingValue::Percent(percent))?;
-        }
-        self.settle(document)
+        let write = if drag_release_writes(changed, sent) {
+            match u8::try_from(value) {
+                Ok(percent) => {
+                    self.release_drag_write(slider.key, value, SettingValue::Percent(percent))
+                }
+                Err(_) => Err("glass slider value out of range".to_owned()),
+            }
+        } else {
+            Ok(())
+        };
+        self.settle_slider_release(write, document)
     }
 
     /// A live drag sends at most one authoritative write per interval; the release path is never
@@ -428,6 +473,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.drag_preview = Some((key, shown));
         }
         Ok(())
+    }
+
+    /// Re-projects after a slider release, even when its write was refused: a drag preview must
+    /// never outlive a failed commit. The write error wins over a projection error, so the
+    /// refusal is what the user sees.
+    fn settle_slider_release(
+        &mut self,
+        write: Result<(), String>,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let settled = self.settle(document);
+        write.and(settled)
     }
 
     /// Applies every writer reply that has landed. Returns whether the document needs a settle,
@@ -511,9 +568,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             DragWriteReply::Outcome(DragWriteOutcome::Failed { key, value, error }) => {
                 self.settle_drag_pending(&key, &value);
-                // The refused value may have left the cache behind the server: resync it.
-                let _ = self.client.refresh_settings();
-                errors.push(error);
+                // The refused value may have left the cache behind the server: resync it. The
+                // write error is the one the user needs; a failed resync keeps the last known
+                // value and is reported with it instead of being dropped.
+                match self.client.refresh_settings() {
+                    Ok(()) => errors.push(error),
+                    Err(resync) => {
+                        errors.push(format!("{error} (resync failed: {})", control_error(resync)));
+                    }
+                }
             }
         }
     }
@@ -702,9 +765,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return self.settle(document);
         }
         let focused = document.focused_action();
+        // Derive every focused-control fact before any branch mutates the document: the branches
+        // below need `&mut document` while the `focused` borrow would otherwise still be live.
+        let scale_focused = self.scale_slider_focused || focused == Some(DISPLAY_SCALE_SLIDER);
+        let animation_focused = focused == Some(ANIMATION_SPEED_SLIDER);
+        let glass_focused = focused.and_then(glass_slider);
         if event.phase == UiKeyPhase::Release
             && !self.hotkey_armed
-            && (self.scale_slider_focused || focused == Some(DISPLAY_SCALE_SLIDER))
+            && !self.keyboard_captured()
+            && scale_focused
         {
             if event.key == "Escape" {
                 self.scale_slider_focused = false;
@@ -718,25 +787,26 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 )
             {
                 let (_, _, current) = self.scale_selection()?;
-                let current = i32::from(current);
-                let minimum = i32::from(DISPLAY_SCALE_MIN);
-                let maximum = i32::from(DISPLAY_SCALE_MAX);
-                let step = i32::from(DISPLAY_SCALE_STEP);
-                let target = match event.key.as_str() {
-                    "Left" | "Down" => minimum + (current - minimum - 1).div_euclid(step) * step,
-                    "Right" | "Up" => minimum + ((current - minimum) / step + 1) * step,
-                    "Home" => minimum,
-                    "End" => maximum,
-                    _ => unreachable!(),
-                }
-                .clamp(minimum, maximum) as u16;
-                if i32::from(target) != current {
-                    self.client.set_shell_scale(target).map_err(control_error)?;
-                }
-                return self.settle(document);
+                let Some(target) = stepped_slider_key_target(
+                    &event.key,
+                    i64::from(current),
+                    i64::from(DISPLAY_SCALE_MIN),
+                    i64::from(DISPLAY_SCALE_MAX),
+                    i64::from(DISPLAY_SCALE_STEP),
+                ) else {
+                    return Ok(());
+                };
+                let write = match u16::try_from(target) {
+                    Ok(target) if target != current => {
+                        self.client.set_shell_scale(target).map_err(control_error)
+                    }
+                    Ok(_) => Ok(()),
+                    Err(_) => Err("display scale out of range".to_owned()),
+                };
+                return self.settle_slider_release(write, document);
             }
         }
-        if let Some(slider) = focused.and_then(glass_slider)
+        if let Some(slider) = glass_focused
             && event.phase == UiKeyPhase::Release
             && !self.hotkey_armed
             && event.modifiers.is_empty()
@@ -745,14 +815,43 @@ impl<T: ControlTransport> SettingsApplication<T> {
             && let Some(target) =
                 slider_key_target(&event.key, current, slider.minimum, slider.maximum)
         {
-            if target != current {
-                let target = u8::try_from(target).map_err(|_| "glass slider value out of range")?;
+            let write = if target != current {
+                match u8::try_from(target) {
+                    Ok(target) => {
+                        self.flush_drag_writes()?;
+                        self.client
+                            .apply_setting(slider.key, SettingValue::Percent(target))
+                            .map_err(control_error)
+                    }
+                    Err(_) => Err("glass slider value out of range".to_owned()),
+                }
+            } else {
+                Ok(())
+            };
+            return self.settle_slider_release(write, document);
+        }
+        if animation_focused
+            && event.phase == UiKeyPhase::Release
+            && !self.hotkey_armed
+            && event.modifiers.is_empty()
+            && let Ok(current) = self.integer_setting("animationSpeed")
+            && let Some(target) = stepped_slider_key_target(
+                &event.key,
+                current,
+                ANIMATION_SPEED_MIN,
+                ANIMATION_SPEED_MAX,
+                ANIMATION_SPEED_STEP as i64,
+            )
+        {
+            let write = if target != current {
                 self.flush_drag_writes()?;
                 self.client
-                    .apply_setting(slider.key, SettingValue::Percent(target))
-                    .map_err(control_error)?;
-            }
-            return self.settle(document);
+                    .apply_setting("animationSpeed", SettingValue::Integer(target))
+                    .map_err(control_error)
+            } else {
+                Ok(())
+            };
+            return self.settle_slider_release(write, document);
         }
         let mut captured_key = false;
         if event.phase == UiKeyPhase::Release && self.hotkey_armed {
@@ -1147,9 +1246,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         self.error = None;
         self.sync_error(document);
-        let index = self.nav_index();
         let filtering = !self.nav_query.is_empty();
-        document.position("nav-selection", 8.0, nav_top(index))?;
+        let index = self.nav_index();
+        self.sync_nav_selection_position(document)?;
         let accent = match self.setting_value("accent") {
             Some(SettingValue::Text(value)) => Some(solid_color(value.as_str())?),
             _ => None,

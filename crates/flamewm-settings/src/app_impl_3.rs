@@ -129,18 +129,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document: &mut impl UiDocumentAccess,
         preview: Option<u16>,
     ) -> Result<(), String> {
-        let value = preview
-            .or_else(|| {
-                self.selected_display()
-                    .map(|output| output.shell_scale_percent)
-            })
-            .unwrap_or(100);
+        let value = preview.or_else(|| {
+            self.selected_display()
+                .map(|output| output.shell_scale_percent)
+        });
+        // No selected output: the pill must not claim a scale the slider cannot change.
+        let Some(value) = value else {
+            document.text("display-scale-value", "\u{200b}".to_owned())?;
+            document.size("display-scale-fill", 0.0, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
+            return document.position("display-scale-thumb", 0.0, 8.5);
+        };
         document.text("display-scale-value", format!("{value}%"))?;
         let ratio = f32::from(value.saturating_sub(100)) / 100.0;
-        let thumb = ratio * ANIMATION_SPEED_TRACK_TRAVEL as f32;
+        let thumb = ratio * GLASS_SLIDER_TRAVEL as f32;
         document.size(
             "display-scale-fill",
-            thumb + (ANIMATION_SPEED_THUMB / 2.0) as f32,
+            thumb + (GLASS_SLIDER_THUMB / 2.0) as f32,
             GLASS_SLIDER_TRACK_HEIGHT as f32,
         )?;
         document.position("display-scale-thumb", thumb, 8.5)
@@ -179,28 +183,55 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         let speed = self
             .drag_value("animationSpeed")
-            .or_else(|| self.integer_setting("animationSpeed").ok());
-        if let Some(speed) = speed {
-            document.text(
-                "animation-speed-value",
-                format!("{:.2}x", speed as f64 / 100.0),
-            )?;
-            let ratio = (speed - ANIMATION_SPEED_MIN) as f64
-                / (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
-            let fill = ratio * ANIMATION_SPEED_TRACK_TRAVEL;
-            let fill_width = (fill + ANIMATION_SPEED_THUMB / 2.0).min(ANIMATION_SPEED_TRACK_WIDTH);
-            document.size(
-                "animation-speed-fill",
-                fill_width as f32,
-                GLASS_SLIDER_TRACK_HEIGHT as f32,
-            )?;
-            document.position(
-                "animation-speed-thumb",
-                fill as f32,
-                GLASS_SLIDER_THUMB_TOP as f32,
-            )?;
-        }
-        Ok(())
+            .or_else(|| self.integer_setting("animationSpeed").ok())
+            .unwrap_or(ANIMATION_SPEED_DEFAULT);
+        document.text(
+            "animation-speed-value",
+            format!("{:.2}x", speed as f64 / 100.0),
+        )?;
+        let ratio =
+            (speed - ANIMATION_SPEED_MIN) as f64 / (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
+        let fill = ratio * ANIMATION_SPEED_TRACK_TRAVEL;
+        let fill_width = (fill + ANIMATION_SPEED_THUMB / 2.0).min(ANIMATION_SPEED_TRACK_WIDTH);
+        document.size(
+            "animation-speed-fill",
+            fill_width as f32,
+            GLASS_SLIDER_TRACK_HEIGHT as f32,
+        )?;
+        document.position(
+            "animation-speed-thumb",
+            fill as f32,
+            GLASS_SLIDER_THUMB_TOP as f32,
+        )
+    }
+
+    /// Projects one glass slider's value pill, fill and thumb. A drag calls this per pointer
+    /// sample, so it touches only the row being dragged.
+    pub(crate) fn sync_glass_slider(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        slider: &GlassSlider,
+        value: i64,
+    ) -> Result<(), String> {
+        let ratio = (value - slider.minimum) as f64 / (slider.maximum - slider.minimum) as f64;
+        let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
+        let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
+        let label = if slider.key == "glassBlurPx" {
+            format!("{value} px")
+        } else {
+            format!("{value}%")
+        };
+        document.text(&format!("{}-value", slider.slug), label)?;
+        document.size(
+            &format!("{}-fill", slider.slug),
+            fill_width as f32,
+            GLASS_SLIDER_TRACK_HEIGHT as f32,
+        )?;
+        document.position(
+            &format!("{}-thumb", slider.slug),
+            fill as f32,
+            GLASS_SLIDER_THUMB_TOP as f32,
+        )
     }
 
     /// Projects the glass sliders, the taskbar material segments and the twins that show
@@ -217,25 +248,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             else {
                 continue;
             };
-            let ratio = (value - slider.minimum) as f64 / (slider.maximum - slider.minimum) as f64;
-            let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
-            let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
-            let label = if slider.key == "glassBlurPx" {
-                format!("{value} px")
-            } else {
-                format!("{value}%")
-            };
-            document.text(&format!("{}-value", slider.slug), label)?;
-            document.size(
-                &format!("{}-fill", slider.slug),
-                fill_width as f32,
-                GLASS_SLIDER_TRACK_HEIGHT as f32,
-            )?;
-            document.position(
-                &format!("{}-thumb", slider.slug),
-                fill as f32,
-                GLASS_SLIDER_THUMB_TOP as f32,
-            )?;
+            self.sync_glass_slider(document, slider, value)?;
         }
         let mode = self
             .text_setting("taskbarMaterialMode")
