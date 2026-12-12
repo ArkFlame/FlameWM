@@ -835,9 +835,25 @@ pub fn terminate(pid: u32, start: u64) -> Result<(), String> {
     terminate_with(pid, start, |pid| pidfd_open(pid, PidfdFlags::empty()))
 }
 
+/// Unconditional kill, offered only behind its own confirmation.
+pub fn kill(pid: u32, start: u64) -> Result<(), String> {
+    signal_with(pid, start, Signal::KILL, |pid| {
+        pidfd_open(pid, PidfdFlags::empty())
+    })
+}
+
 fn terminate_with(
     pid: u32,
     start: u64,
+    open: impl FnOnce(Pid) -> rustix::io::Result<std::os::fd::OwnedFd>,
+) -> Result<(), String> {
+    signal_with(pid, start, Signal::TERM, open)
+}
+
+fn signal_with(
+    pid: u32,
+    start: u64,
+    signal: Signal,
     open: impl FnOnce(Pid) -> rustix::io::Result<std::os::fd::OwnedFd>,
 ) -> Result<(), String> {
     let changed = || "Process exited or PID changed".to_owned();
@@ -857,7 +873,7 @@ fn terminate_with(
             if !check_identity(pid, start) {
                 return Err(changed());
             }
-            match pidfd_send_signal(&pidfd, Signal::TERM) {
+            match pidfd_send_signal(&pidfd, signal) {
                 Err(Errno::NOSYS) => {}
                 result => return result.map_err(|error| error.to_string()),
             }
@@ -870,7 +886,7 @@ fn terminate_with(
     if !check_identity(pid, start) {
         return Err(changed());
     }
-    kill_process(target, Signal::TERM).map_err(|error| error.to_string())
+    kill_process(target, signal).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

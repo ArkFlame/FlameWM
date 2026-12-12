@@ -33,7 +33,7 @@ const BODY_BORDER: u32 = 1;
 const LIST_TOP: u32 = BODY_BORDER + 50 + 196 + 46 + 1 + 4;
 const FIXED_HEIGHT: u32 = LIST_TOP + 30 + BODY_BORDER;
 const MENU_WIDTH: f32 = 215.0;
-const MENU_HEIGHT: f32 = 290.0;
+const MENU_HEIGHT: f32 = 320.0;
 const NICE_LEVELS: [(i32, &str); 5] = [
     (-5, "Above normal priority"),
     (0, "Normal priority"),
@@ -106,6 +106,23 @@ struct PaintedScrollbar {
     thumb_top: u32,
     thumb_height: u32,
 }
+
+/// The signal a confirmation dialog will send. End task and Force kill are never interchangeable,
+/// so each one has its own dialog and its own confirmation state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmAction {
+    Terminate,
+    Kill,
+}
+
+/// An open confirmation, bound to the process identity it was opened for. The selection can move
+/// to a neighbouring row when that process exits, and a confirmation must never retarget itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Confirm {
+    action: ConfirmAction,
+    pid: u32,
+    start: u64,
+}
 pub(super) struct Application {
     snapshot: model::Snapshot,
     histories: Histories,
@@ -156,10 +173,11 @@ pub(super) struct Application {
     /// alive, so the next sample draws into the uniquely-owned alternate instead of a new `Vec`.
     graph_rasters: [[Arc<Vec<u8>>; 2]; 3],
     graph_phase: [usize; 3],
-    /// Process identity, nice value and name last written into the context and confirm menus.
-    menu_text: Option<(u32, i32, String)>,
+    /// Process identity, nice value, name and confirmation kind last written into the menus.
+    menu_text: Option<(u32, i32, String, Option<Confirm>)>,
     context: bool,
-    confirm: bool,
+    /// Open confirmation, if any, bound to the action and process identity it was opened for.
+    confirm: Option<Confirm>,
     pub(super) viewport: usize,
     pub(super) window: (f32, f32),
     pub(super) message: String,
@@ -203,7 +221,7 @@ impl Application {
             graph_phase: [0; 3],
             menu_text: None,
             context: false,
-            confirm: false,
+            confirm: None,
             viewport: visible_rows(HEIGHT),
             window: (WIDTH as f32, HEIGHT as f32),
             message: "Monitoring active · updates every second".into(),
@@ -471,6 +489,51 @@ impl Application {
             .iter()
             .find(|p| p.pid == pid && p.start == start)
     }
+    /// PIDs the task manager must never signal: PID 1 anchors the system, and its own process
+    /// hosts both this UI and the sampler worker that would deliver the signal.
+    fn protected(pid: u32) -> Option<&'static str> {
+        if pid <= 1 {
+            Some("PID 1 is the init process and cannot be ended")
+        } else if pid == std::process::id() {
+            Some("The task manager cannot end its own process")
+        } else {
+            None
+        }
+    }
+    /// Opens the confirmation for the selected process, or reports why it cannot be signalled.
+    fn ask(&mut self, action: ConfirmAction) {
+        self.context = false;
+        self.confirm = None;
+        let Some((pid, start)) = self.selected_process().map(|process| (process.pid, process.start))
+        else {
+            return;
+        };
+        match Self::protected(pid) {
+            Some(reason) => self.message = reason.into(),
+            None => self.confirm = Some(Confirm { action, pid, start }),
+        }
+    }
+    /// Sends the confirmed signal. The worker re-checks PID/start identity; the protected PIDs are
+    /// refused here too because the confirmation may predate a fresh sample.
+    fn dispatch(&mut self, action: ConfirmAction) {
+        // A button can only fire the dialog that is actually open for the action it names.
+        let Some(confirm) = self.confirm.filter(|confirm| confirm.action == action) else {
+            return;
+        };
+        self.confirm = None;
+        if self.selected != Some((confirm.pid, confirm.start)) {
+            self.message = "The selected process changed; the action was cancelled".into();
+            return;
+        }
+        match Self::protected(confirm.pid) {
+            Some(reason) => self.message = reason.into(),
+            None => self.enqueue(ProcessRequest::Signal {
+                pid: confirm.pid,
+                start: confirm.start,
+                force: action == ConfirmAction::Kill,
+            }),
+        }
+    }
     pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let accent = accent_color(&self.theme);
         if std::mem::take(&mut self.theme_dirty) {
@@ -504,14 +567,15 @@ impl Application {
             flamewm_ui_x11::surface_style::surface_outline(&self.theme),
         )?;
         let menu = menu_surface(&self.theme);
-        for id in ["context", "confirm"] {
+        for id in ["context", "confirm", "confirm-kill"] {
             doc.background(
                 id,
                 UiColor::from_rgb(menu.fill.rgb, menu.fill.alpha.max(242)),
             )?;
             doc.corner_radius(id, menu.radius as f32)?;
         }
-        doc.foreground("menu-end-text", UiColor::from_rgb(DANGER_RGB, 255))
+        doc.foreground("menu-end-text", UiColor::from_rgb(DANGER_RGB, 255))?;
+        doc.foreground("menu-kill-text", UiColor::from_rgb(DANGER_RGB, 255))
     }
     fn paint_metrics(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let snapshot = &self.snapshot;
@@ -844,30 +908,49 @@ impl Application {
     }
     fn paint_menus(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         doc.visible("context", self.context)?;
-        doc.visible("confirm", self.confirm)?;
         // No menu open: skip the title/label formatting and the selected-process scan entirely.
-        if !self.context && !self.confirm {
-            return Ok(());
+        if !self.context && self.confirm.is_none() {
+            doc.visible("confirm", false)?;
+            return doc.visible("confirm-kill", false);
         }
-        let Some((pid, nice, name)) = self
-            .selected_process()
-            .map(|process| (process.pid, process.nice, Arc::clone(&process.name)))
-        else {
+        let Some((pid, start, nice, name)) = self.selected_process().map(|process| {
+            (
+                process.pid,
+                process.start,
+                process.nice,
+                Arc::clone(&process.name),
+            )
+        }) else {
             // The selected process exited (or its PID was recycled): a menu that still names it
             // would offer an action on a stale identity, so close both menus instead.
             self.context = false;
-            self.confirm = false;
+            self.confirm = None;
             self.menu_text = None;
             doc.visible("context", false)?;
-            return doc.visible("confirm", false);
+            doc.visible("confirm", false)?;
+            return doc.visible("confirm-kill", false);
         };
-        // The menu strings depend only on PID, nice value and name. A sample that leaves them
-        // unchanged (the usual case while a menu stays open) keeps the strings already in the document.
+        // The selection follows the nearest row when a process exits; a confirmation opened for
+        // another identity must close instead of silently retargeting the signal it will send.
         if self
-            .menu_text
-            .as_ref()
-            .is_some_and(|(p, n, s)| *p == pid && *n == nice && s.as_str() == name.as_ref())
+            .confirm
+            .is_some_and(|confirm| confirm.pid != pid || confirm.start != start)
         {
+            self.confirm = None;
+            self.menu_text = None;
+        }
+        let action = self.confirm.map(|confirm| confirm.action);
+        doc.visible("confirm", action == Some(ConfirmAction::Terminate))?;
+        doc.visible("confirm-kill", action == Some(ConfirmAction::Kill))?;
+        // A protected process keeps its priority entries but must not offer a signal action.
+        let protected = Self::protected(pid).is_some();
+        doc.visible("menu-end", !protected)?;
+        doc.visible("menu-kill", !protected)?;
+        // The menu strings depend only on PID, nice value, name and the open confirmation. A
+        // sample that leaves them unchanged keeps the strings already in the document.
+        if self.menu_text.as_ref().is_some_and(|(p, n, s, c)| {
+            *p == pid && *n == nice && s.as_str() == name.as_ref() && *c == self.confirm
+        }) {
             return Ok(());
         }
         doc.text("context-title", format!("{name} · PID {pid}"))?;
@@ -875,8 +958,16 @@ impl Application {
             let mark = if nice == level { "✓  " } else { "    " };
             doc.text(&format!("menu-nice-{level}-text"), format!("{mark}{label}"))?;
         }
-        doc.text("confirm-text", format!("End {name} (PID {pid})?"))?;
-        self.menu_text = Some((pid, nice, name.to_string()));
+        match action {
+            Some(ConfirmAction::Terminate) => {
+                doc.text("confirm-text", format!("End {name} (PID {pid})?"))?;
+            }
+            Some(ConfirmAction::Kill) => {
+                doc.text("confirm-kill-text", format!("Force kill {name} (PID {pid})?"))?;
+            }
+            None => {}
+        }
+        self.menu_text = Some((pid, nice, name.to_string(), self.confirm));
         Ok(())
     }
     fn enqueue(&mut self, request: ProcessRequest) {
@@ -982,7 +1073,7 @@ impl Application {
             .and_then(|s| s.parse::<usize>().ok())
         {
             self.choose(slot);
-            self.confirm = false;
+            self.confirm = None;
             self.context = event.button == 3;
             if self.context {
                 let (width, height) = self.window;
@@ -1005,18 +1096,12 @@ impl Application {
                 "tm.refresh" => self.message = "Live data refreshes every second".into(),
                 "tm.cancel" => {
                     self.context = false;
-                    self.confirm = false;
+                    self.confirm = None;
                 }
-                "tm.terminate" => {
-                    self.context = false;
-                    self.confirm = self.selected_process().is_some();
-                }
-                "tm.confirm-terminate" => {
-                    self.confirm = false;
-                    if let Some((pid, start)) = self.selected {
-                        self.enqueue(ProcessRequest::Terminate { pid, start });
-                    }
-                }
+                "tm.terminate" => self.ask(ConfirmAction::Terminate),
+                "tm.kill" => self.ask(ConfirmAction::Kill),
+                "tm.confirm-terminate" => self.dispatch(ConfirmAction::Terminate),
+                "tm.confirm-kill" => self.dispatch(ConfirmAction::Kill),
                 _ => {
                     if let Some(nice) = action
                         .strip_prefix("tm.nice.")
@@ -1041,17 +1126,12 @@ impl Application {
             return Ok(());
         }
         let name = key.key.to_lowercase();
-        if self.confirm {
+        if let Some(confirm) = self.confirm {
             match name.as_str() {
-                "escape" => self.confirm = false,
+                "escape" => self.confirm = None,
                 // Enter confirms the same action as the mouse path; the worker re-checks the
                 // PID/start-time identity before touching the process.
-                "return" | "enter" => {
-                    self.confirm = false;
-                    if let Some((pid, start)) = self.selected {
-                        self.enqueue(ProcessRequest::Terminate { pid, start });
-                    }
-                }
+                "return" | "enter" => self.dispatch(confirm.action),
                 _ => {}
             }
             return self.paint(doc);
@@ -1144,7 +1224,7 @@ impl Application {
                         });
                     }
                 }
-                "f9" => self.confirm = self.selected_process().is_some(),
+                "f9" => self.ask(ConfirmAction::Terminate),
                 _ => (),
             }
         }

@@ -34,7 +34,8 @@ const HEIGHT: u32 = 805;
 // UI callbacks enqueue requests without blocking X11 input or document rendering.
 enum ProcessRequest {
     Nice { pid: u32, start: u64, nice: i32 },
-    Terminate { pid: u32, start: u64 },
+    /// `force` sends SIGKILL; otherwise SIGTERM. Each is confirmed separately by the UI.
+    Signal { pid: u32, start: u64, force: bool },
 }
 impl ProcessRequest {
     fn execute(self) -> String {
@@ -43,9 +44,21 @@ impl ProcessRequest {
                 Ok(()) => format!("PID {pid} priority changed to nice {nice}"),
                 Err(error) => format!("Cannot change PID {pid}: {error}"),
             },
-            Self::Terminate { pid, start } => match model::terminate(pid, start) {
+            Self::Signal {
+                pid,
+                start,
+                force: false,
+            } => match model::terminate(pid, start) {
                 Ok(()) => format!("SIGTERM sent to {pid}"),
                 Err(error) => format!("Cannot terminate {pid}: {error}"),
+            },
+            Self::Signal {
+                pid,
+                start,
+                force: true,
+            } => match model::kill(pid, start) {
+                Ok(()) => format!("SIGKILL sent to {pid}"),
+                Err(error) => format!("Cannot kill {pid}: {error}"),
             },
         }
     }
