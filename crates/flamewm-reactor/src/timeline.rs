@@ -159,13 +159,23 @@ impl<K: Copy> Timeline<K> {
             return Start::Immediate;
         }
         let from = index.map_or(span.0, |i| self.transitions[i].1.value(now));
+        let from = if from.is_finite() {
+            from.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let to = if span.1.is_finite() {
+            span.1.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let transition = Transition {
             kind,
             start: now,
             duration: self.duration_for(base_ms),
             easing,
             from,
-            to: span.1,
+            to,
         };
         match index {
             Some(i) => self.transitions[i].1 = transition,

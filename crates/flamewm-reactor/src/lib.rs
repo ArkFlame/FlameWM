@@ -152,7 +152,13 @@ fn next_repeat_deadline(anchor: Instant, delay: Duration, now: Instant) -> Insta
         .saturating_mul(period)
         .saturating_sub(elapsed);
     let wait = Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX));
-    now.checked_add(wait).unwrap_or(now)
+    // `now` is a poor overflow fallback: it makes an unrepresentably distant timer due
+    // immediately, so each callback can re-arm another immediate callback.
+    now.checked_add(wait).unwrap_or_else(|| {
+        now.checked_add(Duration::from_secs(1))
+            .or_else(|| anchor.checked_add(delay))
+            .unwrap_or(now)
+    })
 }
 
 impl Reactor {

@@ -469,16 +469,25 @@ fn write_all_nonblocking<W: Write>(
 
 /// Waits up to `patience` for `socket` to accept more bytes. False when it still will not.
 fn wait_for_writable(socket: &UnixStream, patience: Duration) -> bool {
-    let Ok(timeout) = rustix::time::Timespec::try_from(patience) else {
-        return false;
-    };
     let mut fds = [rustix::event::PollFd::new(
         socket,
         rustix::event::PollFlags::OUT,
     )];
-    match rustix::event::poll(&mut fds, Some(&timeout)) {
-        Ok(ready) => ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::OUT),
-        Err(_) => false,
+    let deadline = Instant::now() + patience;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(timeout) = rustix::time::Timespec::try_from(remaining) else {
+            return false;
+        };
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(ready) => {
+                return ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::OUT);
+            }
+            Err(error) if error == rustix::io::Errno::INTR && Instant::now() < deadline => {
+                continue;
+            }
+            Err(_) => return false,
+        }
     }
 }
 
