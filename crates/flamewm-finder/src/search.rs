@@ -229,7 +229,14 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
     !prev.is_empty()
         && prev.types == next.types
         && prev.scope == next.scope
-        && prev.terms.iter().all(|term| next.terms.contains(term))
+        && prev.terms.len() <= next.terms.len()
+        && prev.terms.iter().zip(&next.terms).all(|(term, next_term)| {
+            next_term.starts_with(term)
+                // One- and two-character terms do not use fuzzy matching. Extending one to fuzzy
+                // length can add filename matches absent from the old pool.
+                && (term.chars().count() >= FUZZY_MIN_CHARS
+                    || next_term.chars().count() < FUZZY_MIN_CHARS)
+        })
 }
 
 /// Ranks the index for `query`. An empty query returns the recent-files view.
@@ -621,6 +628,19 @@ mod tests {
     fn narrows_only_when_filters_match_and_terms_are_kept() {
         let base = Query::parse("report", "/h");
         assert!(narrows(&base, &Query::parse("report 2024", "/h")));
+        assert!(narrows(&base, &Query::parse("reports", "/h")));
+        assert!(narrows(
+            &Query::parse("re", "/h"),
+            &Query::parse("rep", "/h")
+        ));
+        assert!(!narrows(
+            &Query::parse("ab", "/h"),
+            &Query::parse("abc", "/h")
+        ));
+        assert!(!narrows(
+            &Query::parse("a b", "/h"),
+            &Query::parse("ab", "/h")
+        ));
         assert!(!narrows(&base, &Query::parse("other 2024", "/h")));
         assert!(!narrows(&base, &Query::parse("report type:pdf", "/h")));
         assert!(!narrows(&Query::parse("", "/h"), &base));
