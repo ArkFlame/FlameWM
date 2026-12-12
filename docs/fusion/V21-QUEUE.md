@@ -11,3 +11,7 @@ Ownership: one writer per path; parent owns Cargo manifests, wire enums, registr
 
 ## Pending push ledger
 Remote main = bac1497a3 (v0.2.48). Every V21 commit is local until a source-only route exists. Pre-push hook runs `cargo fmt --check` + `python3 -I tools/architecture_guard.py`; the guard is a verification script and is NOT authorized in this phase, so V21 commits stay local (blocker recorded).
+
+## Checkpoint 2026-12-12T23:58:21Z
+Landed (local, UNBUILT/UNTESTED): audio popup pitch, finder paint keys, bluetooth path/ids, notification stale actions, reactor EINTR/deadline/timeline, rubber comment. Reverted: NM reply.rs hunks (multi-hint reject, strength error, state map).
+Pool d9a78f64ee: briefs through L246; L236-L246 hunts queued/running. Open: V20 resource_facts/runner quota-lease diff (needs review), L167, L192/L199 r2 results.

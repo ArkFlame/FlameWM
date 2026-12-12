@@ -7,3 +7,7 @@
 - UI specimen persisted: docs/fusion/V21-UI-REFERENCE.html (static mock; panels Connections/Volume/Settings/Task Manager/states).
 
 - 2026-12-12 22:00: round 1 landed ~53 lines (workers stopped at hub requests/analysis). Brief rewritten (shared edits allowed, analysis-only = failure). Round 2 units L21-L29 launched on luna (L28/L29 spilled to subq at cap). Start-ghost worker run mxkyj3hm-d0355f separate.
+
+## Checkpoint 2026-12-12T23:58:21Z
+Landed (local, UNBUILT/UNTESTED): audio popup pitch, finder paint keys, bluetooth path/ids, notification stale actions, reactor EINTR/deadline/timeline, rubber comment. Reverted: NM reply.rs hunks (multi-hint reject, strength error, state map).
+Pool d9a78f64ee: briefs through L246; L236-L246 hunts queued/running. Open: V20 resource_facts/runner quota-lease diff (needs review), L167, L192/L199 r2 results.
