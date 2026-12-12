@@ -1,4 +1,4 @@
-use super::sampling::CustomNeeds;
+use super::sampling::{CustomNeeds, clock_tick};
 #[cfg(test)]
 use super::sampling::custom_needs;
 use super::*;
@@ -532,10 +532,23 @@ fn sync_wall_time_slots(
         // widget is cloned on the per-second path.
         match widget.kind {
             WidgetKind::Clock if !is_analog(widget) => {
+                // A seconds clock wakes this pass every second; a minute or date-only clock on
+                // the same desktop must not rewrite identical text each time.
+                if previous_time
+                    .is_some_and(|before| !clock_content_changed(widget, before, time))
+                {
+                    continue;
+                }
                 sync_clock(document, id, widget, time, accent)?;
             }
             WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
             WidgetKind::Custom => {
+                // A seconds clock elsewhere must not re-expand a minute-resolution template.
+                if previous_time
+                    .is_some_and(|before| !custom_clock_changed(needs, before, time))
+                {
+                    continue;
+                }
                 let editing = editing_text(caches.editing, widget);
                 sync_custom_card(document, id, widget, editing, placeholders)?;
             }
@@ -556,6 +569,38 @@ fn sync_wall_time_slots(
         }
     }
     Ok(())
+}
+
+/// Whether a clock card's drawn content differs between two wall times. Mirrors [`clock_tick`]:
+/// the second hand moves every second, a digital time changes at the minute, and a date-only
+/// card changes at local midnight. A mixed desktop (seconds clock plus minute clock) then
+/// rewrites only the slots whose own boundary was crossed.
+fn clock_content_changed(widget: &Widget, before: WallTime, after: WallTime) -> bool {
+    match clock_tick(widget) {
+        Some(TickRate::Second) => true,
+        // Compare the date too: a resume after a whole-day suspend can land on the same hour and
+        // minute while the date (drawn by `showDate`) moved on.
+        Some(TickRate::Minute) => {
+            (before.year, before.month, before.day, before.hour, before.minute)
+                != (after.year, after.month, after.day, after.hour, after.minute)
+        }
+        Some(TickRate::Day) => {
+            (before.year, before.month, before.day) != (after.year, after.month, after.day)
+        }
+        None => false,
+    }
+}
+
+/// Whether a custom card's clock placeholders changed between two wall times. `%time%` renders
+/// hours and minutes (and may sit next to a date placeholder), while every other clock
+/// placeholder derives from the date alone.
+fn custom_clock_changed(needs: CustomNeeds, before: WallTime, after: WallTime) -> bool {
+    if needs.minute {
+        (before.year, before.month, before.day, before.hour, before.minute)
+            != (after.year, after.month, after.day, after.hour, after.minute)
+    } else {
+        (before.year, before.month, before.day) != (after.year, after.month, after.day)
+    }
 }
 
 /// Field-wise equality between the last stored sync key and the live inputs. Equivalent to

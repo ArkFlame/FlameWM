@@ -1,3 +1,4 @@
+use super::sync::COMPACT_CARD_WIDTH;
 use super::*;
 
 impl WidgetState {
@@ -72,13 +73,12 @@ impl WidgetState {
                     minute |= needs.minute;
                     day |= needs.clock && !needs.minute;
                 }
-                WidgetKind::Clock => {
-                    if widget.flag("showSeconds") || is_analog(widget) {
-                        second = true;
-                    } else {
-                        minute = true;
-                    }
-                }
+                WidgetKind::Clock => match clock_tick(widget) {
+                    Some(TickRate::Second) => second = true,
+                    Some(TickRate::Minute) => minute = true,
+                    Some(TickRate::Day) => day = true,
+                    None => {}
+                },
                 // A calendar's cells depend only on the date, which changes at local midnight.
                 WidgetKind::Calendar => day = true,
                 _ => {}
@@ -265,6 +265,30 @@ pub(super) struct CustomNeeds {
 impl CustomNeeds {
     pub(super) fn any_sample(self) -> bool {
         self.cpu || self.memory || self.uptime
+    }
+}
+
+/// Finest wall-clock boundary a clock card's drawn content crosses. Mirrors what `sync_clock`
+/// and `sync_analog` write: an analog face always draws a second hand, a digital card changes at
+/// the minute only while it shows the time, and a date-only card changes at local midnight. A
+/// card that draws neither (time hidden and the date hidden on a compact card) needs no tick.
+pub(super) fn clock_tick(widget: &Widget) -> Option<TickRate> {
+    if is_analog(widget) {
+        return Some(TickRate::Second);
+    }
+    let compact = widget.rect.width < COMPACT_CARD_WIDTH;
+    let show_time = widget.flag("showTime");
+    let show_date = widget.flag("showDate") && !compact;
+    if show_time {
+        Some(if widget.flag("showSeconds") {
+            TickRate::Second
+        } else {
+            TickRate::Minute
+        })
+    } else if show_date {
+        Some(TickRate::Day)
+    } else {
+        None
     }
 }
 
