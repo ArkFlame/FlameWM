@@ -53,7 +53,8 @@ pub(super) struct NotificationHost {
     provider: flamewm_integrations_linux::notifications::NotificationProvider,
     surface: SurfaceHandle,
     visible: Option<flamewm_integrations_linux::notifications::NotificationView>,
-    center: SurfaceHandle,
+    center: Option<SurfaceHandle>,
+    center_position: (i32, i32),
     center_open: bool,
     center_view: notification_center::CenterView,
     /// Latest popup backdrop percents for the centre, reapplied before each show.
@@ -384,42 +385,11 @@ impl NotificationHost {
             .saturating_add(output.geometry.height)
             .saturating_sub(center_height)
             .saturating_sub(NOTIFICATION_CENTER_CLEARANCE);
-        let center_document = decode_document(NOTIFICATION_CENTER_ARTIFACT)
-            .map_err(|error| format!("decode notification center UI: {error:?}"))?;
         // Spawn the named-icon loader here so its wake fd can be registered with the reactor
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
         let icons = IconLoader::spawn(icon_root.clone(), String::new());
-        let center = runtime
-            .create_surface(
-                UiTemplate::new(center_document),
-                SurfaceConfig {
-                    width: NOTIFICATION_CENTER_WIDTH,
-                    height: NOTIFICATION_CENTER_HEIGHT,
-                    title: "FlameWM notification center".to_owned(),
-                    role: SurfaceRole::Overlay,
-                    input: SurfaceInputMode::Interactive,
-                    initially_visible: false,
-                    x: center_x,
-                    y: center_y,
-                },
-            )
-            .map_err(|error| format!("create notification center surface: {error:?}"))?;
-        // Settings arrive asynchronously through the shell loop, so project the shipped defaults
-        // now: the centre is never a transparent hole before the first snapshot, and its
-        // open-time backdrop registration always has percents to install.
         let defaults = SettingsSnapshot::new(0);
         let backdrop = Some(settings_projection::surface_backdrop_percents(&defaults));
-        if let Err(error) = runtime.with_document(center, |document| {
-            settings_projection::project(
-                document,
-                &defaults,
-                settings_projection::SurfaceKind::NotificationCenter,
-            )
-        }) {
-            eprintln!(
-                "flamewm-shell: notification center default projection failed (nonfatal): {error:?}"
-            );
-        }
         // The toast root is projected with the same defaults, so it is never an opaque CSS card
         // before the first settings snapshot arrives.
         if let Err(error) = runtime.with_document(surface, |document| {
@@ -439,7 +409,8 @@ impl NotificationHost {
             provider,
             surface,
             visible: None,
-            center,
+            center: None,
+            center_position: (center_x, center_y),
             center_open: false,
             center_view: notification_center::CenterView::default(),
             backdrop,
@@ -515,10 +486,13 @@ impl NotificationHost {
     /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
     /// first show, so the open path reapplies it as well as settings updates.
     fn apply_backdrop(&self, runtime: &mut SurfaceRuntime) {
+        let Some(center) = self.center else {
+            return;
+        };
         let Some(percents) = self.backdrop else {
             return;
         };
-        if let Err(error) = runtime.set_popup_backdrop(self.center, Some(percents)) {
+        if let Err(error) = runtime.set_popup_backdrop(center, Some(percents)) {
             eprintln!("flamewm-shell: notification center backdrop failed (nonfatal): {error:?}");
         }
     }
@@ -538,16 +512,18 @@ impl NotificationHost {
         }
         self.settings_projected = Some(settings.clone());
         self.backdrop = Some(settings_projection::surface_backdrop_percents(settings));
-        if let Err(error) = runtime.with_document(self.center, |document| {
-            settings_projection::project(
-                document,
-                settings,
-                settings_projection::SurfaceKind::NotificationCenter,
-            )
-        }) {
-            eprintln!(
-                "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
-            );
+        if let Some(center) = self.center {
+            if let Err(error) = runtime.with_document(center, |document| {
+                settings_projection::project(
+                    document,
+                    settings,
+                    settings_projection::SurfaceKind::NotificationCenter,
+                )
+            }) {
+                eprintln!(
+                    "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
+                );
+            }
         }
         if let Err(error) = runtime.with_document(self.surface, |document| {
             settings_projection::apply_surface_glass(document, settings, "notification-card")
@@ -564,7 +540,9 @@ impl NotificationHost {
         }
         self.apply_backdrop(runtime);
         if self.center_open {
-            let _ = runtime.redraw(self.center);
+            if let Some(center) = self.center {
+                let _ = runtime.redraw(center);
+            }
         }
     }
 
@@ -574,7 +552,7 @@ impl NotificationHost {
         runtime: &mut SurfaceRuntime,
     ) -> bool {
         if event.action.phase == flamewm_ui_x11::ActionPhase::Release
-            && event.surface == self.center
+            && self.center == Some(event.surface)
             && notification_center::outside_press_closes(
                 &event.action.action,
                 event.action.inside,
@@ -587,7 +565,7 @@ impl NotificationHost {
             return true;
         }
         if self.center_open
-            && event.surface == self.center
+            && self.center == Some(event.surface)
             && event.action.phase == flamewm_ui_x11::ActionPhase::Press
             && event.action.action == "__flamewm.ui.key"
         {
@@ -603,11 +581,12 @@ impl NotificationHost {
                 event.action.text.as_deref(),
             )
         {
+            let center_had_focus = self.center == Some(event.surface);
             self.toggle_center(runtime);
             // Escape still reaches the shell's own popups unless the center had focus.
-            return event.surface == self.center;
+            return center_had_focus;
         }
-        if event.surface == self.center {
+        if self.center == Some(event.surface) {
             if let Some(command) = notification_center::Command::parse(&event.action.action) {
                 self.apply_center_command(command, runtime);
             }
@@ -662,36 +641,97 @@ impl NotificationHost {
     }
 
     fn toggle_center(&mut self, runtime: &mut SurfaceRuntime) {
-        self.center_open = !self.center_open;
-        self.center_focus = None;
-        self.center_revision = None;
-        let shown = if self.center_open {
-            self.apply_backdrop(runtime);
-            let shown = runtime.show(self.center);
+        if self.center_open {
+            self.center_open = false;
+            self.center_focus = None;
+            self.center_revision = None;
+            self.center_active.clear();
+            let Some(center) = self.center.take() else {
+                return;
+            };
+            let _ = runtime.ungrab_pointer(center);
+            if let Err(error) = runtime.destroy(center) {
+                eprintln!("flamewm-shell: notification center teardown failed: {error:?}");
+            }
+            return;
+        }
+        let center = match self.create_center(runtime) {
+            Ok(center) => center,
+            Err(error) => {
+                eprintln!("flamewm-shell: notification center creation failed: {error}");
+                return;
+            }
+        };
+        self.center = Some(center);
+        self.apply_backdrop(runtime);
+        let shown = {
+            let shown = runtime.show(center);
             // The pointer grab hands the override-redirect centre keyboard focus, so Escape
             // reaches it. A refused grab leaves the centre open without that focus.
             if shown.is_ok() {
-                if let Err(error) = runtime.grab_pointer(self.center) {
+                if let Err(error) = runtime.grab_pointer(center) {
                     eprintln!("flamewm-shell: notification center focus grab failed: {error:?}");
                 }
             }
             shown
-        } else {
-            // Releases the focus handoff; a centre that never took it has nothing to restore.
-            let _ = runtime.ungrab_pointer(self.center);
-            runtime.hide(self.center)
         };
         if let Err(error) = shown {
             eprintln!("flamewm-shell: notification center toggle failed: {error:?}");
-            self.center_open = false;
+            self.center = None;
+            if let Err(destroy_error) = runtime.destroy(center) {
+                eprintln!(
+                    "flamewm-shell: notification center teardown failed: {destroy_error:?}"
+                );
+            }
             return;
         }
+        self.center_open = true;
+        self.center_focus = None;
+        self.center_revision = None;
         // Opening after a toast may have expired: project against the live active set. A closed
         // centre keeps the last known ids; a queued provider update reprojects on the next tick.
         let active = self.center_open.then(|| self.provider.active());
         if let Err(error) = self.refresh_center(runtime, active.as_deref()) {
             eprintln!("flamewm-shell: notification center update failed: {error}");
         }
+    }
+
+    fn create_center(&self, runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, String> {
+        let document = decode_document(NOTIFICATION_CENTER_ARTIFACT)
+            .map_err(|error| format!("decode notification center UI: {error:?}"))?;
+        let (x, y) = self.center_position;
+        let center = runtime
+            .create_surface(
+                UiTemplate::new(document),
+                SurfaceConfig {
+                    width: NOTIFICATION_CENTER_WIDTH,
+                    height: NOTIFICATION_CENTER_HEIGHT,
+                    title: "FlameWM notification center".to_owned(),
+                    role: SurfaceRole::Overlay,
+                    input: SurfaceInputMode::Interactive,
+                    initially_visible: false,
+                    x,
+                    y,
+                },
+            )
+            .map_err(|error| format!("create notification center surface: {error:?}"))?;
+        let settings = self
+            .settings_projected
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| SettingsSnapshot::new(0));
+        if let Err(error) = runtime.with_document(center, |document| {
+            settings_projection::project(
+                document,
+                &settings,
+                settings_projection::SurfaceKind::NotificationCenter,
+            )
+        }) {
+            eprintln!(
+                "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
+            );
+        }
+        Ok(center)
     }
 
     fn apply_center_command(
@@ -825,6 +865,9 @@ impl NotificationHost {
         if !self.center_open {
             return Ok(());
         }
+        let Some(center) = self.center else {
+            return Ok(());
+        };
         let revision = self.provider.history().revision();
         // Compare the live ids without materializing a `Vec` first: an unchanged open centre
         // reprojects on every wake, and cloning its id list there allocated needlessly.
@@ -851,7 +894,7 @@ impl NotificationHost {
         notification_center::hide_inactive_actions(&mut view, |id| active_ids.contains(&id));
         let nodes = notification_center::nodes_with_focus(&view, self.center_focus);
         runtime
-            .with_document(self.center, |document| {
+            .with_document(center, |document| {
                 for node in &nodes {
                     match node {
                         notification_center::Node::Text { id, value } => {
