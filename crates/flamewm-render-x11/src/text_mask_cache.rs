@@ -15,6 +15,9 @@ use std::hash::{Hash, Hasher};
 
 /// Upper bound on the summed mask bytes held by one cache.
 pub const TEXT_MASK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Bounds key storage and per-entry map/index overhead, which are not included in mask bytes.
+const MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_KEY_BYTES: usize = 256;
 
 /// Read-only view of the key fields. Owned and borrowed keys both implement it,
 /// and the map hashes and compares through it so they always agree.
@@ -202,7 +205,9 @@ impl TextMaskCache {
 
     /// Store a mask. Masks larger than the whole budget are not retained.
     pub fn insert(&mut self, key: TextMaskKey, width: u32, height: u32, mask: &[u8]) {
-        if mask.len() > self.budget {
+        if mask.len() > self.budget
+            || key.family.len().saturating_add(key.text.len()) > MAX_KEY_BYTES
+        {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
@@ -221,7 +226,7 @@ impl TextMaskCache {
                 stamp: self.clock,
             },
         );
-        while self.bytes > self.budget {
+        while self.bytes > self.budget || self.entries.len() > MAX_CACHE_ENTRIES {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };

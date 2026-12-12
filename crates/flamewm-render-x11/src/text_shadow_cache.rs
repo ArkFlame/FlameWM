@@ -26,6 +26,9 @@ use std::rc::Rc;
 /// draws. Each cached image also has a server-side pixmap of the same size, so this is up to
 /// 16 MiB on the client and 16 MiB on the X server per process.
 pub const TEXT_SHADOW_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Bounds key storage and per-entry map/index overhead, which are not included in image bytes.
+const MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_KEY_BYTES: usize = 256;
 
 /// Identity of one shadow image. `size` and `radius` are stored as bit patterns, so keys compare
 /// exactly as the pixels were computed.
@@ -276,6 +279,9 @@ impl TextShadowCache {
     ) -> Rc<ShadowImage> {
         let image = Rc::new(image);
         let size = image.bytes();
+        if key.family.len().saturating_add(key.text.len()) > MAX_KEY_BYTES {
+            return image;
+        }
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.image.bytes();
             self.order.remove(&old.last_used);
@@ -284,7 +290,9 @@ impl TextShadowCache {
         if size > self.capacity {
             return image;
         }
-        while self.bytes + size > self.capacity {
+        while self.bytes.saturating_add(size) > self.capacity
+            || self.entries.len() >= MAX_CACHE_ENTRIES
+        {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
