@@ -13,7 +13,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use flamewm_api::paths::XdgDirs;
 use flamewm_api::resource_mailbox::{FactSource, Receiver};
@@ -99,7 +99,9 @@ pub fn spawn(
     let thread = thread::Builder::new()
         .name("flamewm-resource-runner".to_owned())
         .spawn(move || {
-            let supervision = supervise_runner(prefs);
+            // One monotonic origin for every timestamp this thread gives a backend or the sweep.
+            let origin = Instant::now();
+            let supervision = supervise_runner(prefs, origin);
             if supervision.refused.is_some() {
                 thread_degraded.store(true, Ordering::Release);
             }
@@ -109,7 +111,7 @@ pub fn spawn(
                 prefs,
                 authority: supervision.authority,
                 _refused: supervision.refused,
-                started: Instant::now(),
+                started: origin,
                 coordinator: None,
                 stamp: None,
                 next_wake_us: None,
@@ -139,7 +141,7 @@ struct Supervision {
 }
 
 /// Runs supervision on the runner thread. A refusal leaves the runner degraded and read-only.
-fn supervise_runner(prefs: Prefs) -> Supervision {
+fn supervise_runner(prefs: Prefs, origin: Instant) -> Supervision {
     if !prefs.enabled {
         return Supervision {
             backend: Box::new(NoopResourceBackend::default()),
@@ -147,7 +149,7 @@ fn supervise_runner(prefs: Prefs) -> Supervision {
             refused: None,
         };
     }
-    try_supervise(prefs).unwrap_or_else(|refused| Supervision {
+    try_supervise(prefs, origin).unwrap_or_else(|refused| Supervision {
         backend: Box::new(NoopResourceBackend::default()),
         authority: None,
         refused: Some(refused),
@@ -155,7 +157,7 @@ fn supervise_runner(prefs: Prefs) -> Supervision {
 }
 
 /// Connects the systemd backends and mints authority. Setup failures are refusals as well.
-fn try_supervise(prefs: Prefs) -> Result<Supervision, Refused> {
+fn try_supervise(prefs: Prefs, origin: Instant) -> Result<Supervision, Refused> {
     let dirs = XdgDirs::from_env();
     let runtime = dirs.runtime_dir().ok_or(Refusal::Io)?;
     let journal = Journal::open(runtime).map_err(|_| Refusal::Io)?;
@@ -165,17 +167,14 @@ fn try_supervise(prefs: Prefs) -> Result<Supervision, Refused> {
     let mut sweep_backend =
         SystemdResourceBackend::connect().map_err(|_| Refusal::ManagerCapability)?;
     let capabilities = resource_capabilities::probe();
-    let outcome = {
-        let mut io = SystemdSweepIo::new(&mut sweep_backend, None, &journal);
-        supervise(
-            &journal,
-            &capabilities,
-            prefs,
-            &mut probe,
-            &mut io,
-            epoch_ms(),
-        )
-    };
+    let outcome = supervise(
+        &journal,
+        &capabilities,
+        prefs,
+        &mut probe,
+        |gate| SystemdSweepIo::new(&mut sweep_backend, gate, &journal),
+        origin,
+    );
     Ok(match outcome {
         Ok(authority) => Supervision {
             backend: Box::new(probe),
@@ -188,15 +187,6 @@ fn try_supervise(prefs: Prefs) -> Result<Supervision, Refused> {
             refused: Some(refused),
         },
     })
-}
-
-/// Wall-clock milliseconds since the Unix epoch, saturating at the bounds.
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 struct Runner<F> {

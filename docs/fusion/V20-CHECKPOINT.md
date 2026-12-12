@@ -47,3 +47,8 @@
 - supervise() now called on the runner thread; Ok(Authority) -> systemd backend; Err(Refused) -> Noop, degraded, marker kept.
 - Residuals: SystemdSweepIo gets no gate so restores return Ok(false) (leftover leases keep session degraded until restore wiring); now_ms basis (wall vs monotonic) unverified; second D-Bus connection; shutdown release is a no-op without leases.
 - Open: game_mode.rs cut-over (policy decision), push (pre-push needs fmt+python3).
+
+## Slice 11 (UNBUILT after edit)
+- RestoreGate/RestoreProof (supervisor-minted, restore-only, flamewm-*.scope only); sweep restores via Op::RestoreWeight; monotonic origin Instant shared by supervise/sweep/runner.
+- game_mode.rs cut-over deliberately deferred: needs status-changed signal, shell status cache, desktop client in the signal arm (see design doc "Status update").
+- Residuals: check-then-write restore (no CAS in systemd), Yield/Retain sessions stay degraded, boost ops have no constructors yet.

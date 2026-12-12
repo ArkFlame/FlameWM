@@ -24,7 +24,7 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{lineage, read_identity};
 use crate::resource_backend::{
-    Capabilities, MutationGate, Op, Outcome, QuotaGate, ReadAccess, ResourceBackend,
+    Capabilities, MutationGate, Op, Outcome, QuotaGate, ReadAccess, ResourceBackend, RestoreGate,
 };
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
@@ -107,6 +107,11 @@ pub struct RecoveryProof {
     _seal: Seal,
 }
 
+/// Proof that restore authority was minted for one sweep. Constructible only in this module.
+pub struct RestoreProof {
+    _seal: Seal,
+}
+
 /// Proof that this process is the only member of its isolated worker cgroup.
 /// Constructible only in this module.
 pub struct HotGroupProof {
@@ -142,20 +147,25 @@ impl Authority {
 ///
 /// The journal lock is held from the sweep through the final journal check, so no other
 /// FlameWM writer can interleave. The manager version is probed through `backend` with read-only
-/// access before the capability check, so no mutation gate is needed to learn it. The sweep runs
-/// through an auditing wrapper that refuses any ambiguous observation, boot mismatch, conflict or
-/// restore failure.
+/// access before the capability check, so no mutation gate is needed to learn it. Once the
+/// capabilities and session are verified, a [`RestoreGate`] is minted and handed to `sweep_io`,
+/// which builds the only sweep backend allowed to restore. The sweep runs through an auditing
+/// wrapper that refuses any ambiguous observation, boot mismatch, conflict or restore failure.
+///
+/// `origin` is the monotonic clock origin shared with every backend this process drives. Callers
+/// must pass the same origin to any backend they keep using afterwards, because backend deadlines
+/// are measured against the timestamps passed to `poll`.
 ///
 /// # Errors
 /// Returns the first condition that is not positively verified. Every refusal after the session
 /// token is known returns the session marker inside [`Refused`].
-pub fn supervise(
+pub fn supervise<I: SweepIo>(
     journal: &Journal,
     capabilities: &Capabilities,
     prefs: Prefs,
     backend: &mut impl ResourceBackend,
-    io: &mut impl SweepIo,
-    now_ms: u64,
+    sweep_io: impl FnOnce(RestoreGate) -> I,
+    origin: Instant,
 ) -> Result<Authority, Refused> {
     if !prefs.enabled {
         return Err(Refusal::Disabled.into());
@@ -165,18 +175,19 @@ pub fn supervise(
     let guard = journal.try_lock().map_err(|_| Refusal::JournalLocked)?;
     let boot_id = read_boot_id(uid)?;
     let mut probed = capabilities.clone();
-    probed.systemd_version = Some(probe_systemd_version(backend)?);
+    probed.systemd_version = Some(probe_systemd_version(backend, origin)?);
     verify_capabilities(&probed)?;
     let session = authenticate_session(uid, pid)?;
     let token = session_token(&boot_id, session, uid);
 
+    let mut io = sweep_io(RestoreGate::open(RestoreProof { _seal: Seal }));
     let mut audited = Audited {
-        inner: io,
+        inner: &mut io,
         boot_id,
         boot_mismatch: false,
         ambiguous: 0,
     };
-    let report = run_sweep(&guard, &mut audited, now_ms, token);
+    let report = run_sweep(&guard, &mut audited, elapsed_ms(origin), token);
     // Taken after the sweep: held earlier, this session's own marker would make its leftover
     // leases look live and block their recovery. Held under the journal lock, so no other sweep
     // can probe the marker in between. From here on every refusal returns the marker.
@@ -297,19 +308,26 @@ fn read_boot_id(uid: u32) -> Result<String, Refusal> {
     }
 }
 
+/// Milliseconds elapsed on the monotonic clock since `origin`, saturating at the bounds.
+fn elapsed_ms(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Submits a read-only version probe and waits for its completion, refusing on any failure.
 ///
 /// The backend's own deadline fails a silent manager, and `PROBE_TIMEOUT_MS` bounds the wait
 /// independently so a backend that never expires operations still cannot stall supervision.
-fn probe_systemd_version(backend: &mut impl ResourceBackend) -> Result<String, Refusal> {
-    let started = Instant::now();
+fn probe_systemd_version(
+    backend: &mut impl ResourceBackend,
+    origin: Instant,
+) -> Result<String, Refusal> {
     let ticket = backend
         .submit(Op::Probe {
             access: ReadAccess,
         })
         .map_err(|_| Refusal::ManagerCapability)?;
     loop {
-        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now_ms = elapsed_ms(origin);
         let completed = backend
             .poll(now_ms)
             .into_iter()

@@ -1,13 +1,13 @@
 //! Systemd-backed [`SweepIo`]: identity-proven observation and conditional restoration.
 //!
-//! Observations use [`ReadAccess`], which carries no mutation power, so the sweep that gates
-//! minting can observe before any [`MutationGate`] exists. Restores need the gate, which only
-//! `resource_supervisor` can mint after a sweep succeeds; without it every restore returns
-//! `Ok(false)` and the journal keeps the lease.
+//! Observations use [`ReadAccess`], which carries no mutation power. Restores need a
+//! [`RestoreGate`], which only `resource_supervisor` mints, after its capability and session checks
+//! pass and while the journal lock is held, and which only this sweep receives. A restore is only
+//! attempted for a FlameWM-named scope whose recorded value the journal says this session changed.
 //!
 //! The backend offers no atomic compare-and-set. Restoration re-proves the incarnation and compares
-//! the applied value immediately before the single `SetWeight` or `ClearWeight` write; a change
-//! landing between that read and the write is not detected.
+//! the applied value immediately before the single `RestoreWeight` write; a change landing between
+//! that read and the write is not detected.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -23,12 +23,15 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{CgroupMembership, cgroup_membership, read_identity, same_process};
 use crate::resource_backend::{
-    MutationGate, Op, OwnedUnit, Outcome, ReadAccess, Reason, ResourceBackend, Ticket, UnitId,
+    Op, OwnedUnit, Outcome, ReadAccess, Reason, ResourceBackend, RestoreGate, Ticket, UnitId,
     UnitProps,
 };
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// Prefix of every scope this backend creates; restores never touch any other unit.
+const FLAMEWM_SCOPE_PREFIX: &str = "flamewm-";
+const FLAMEWM_SCOPE_SUFFIX: &str = ".scope";
 const BOOT_ID_MAX_BYTES: u64 = 64;
 const PROCS_MAX_BYTES: u64 = 16 * 1024;
 /// Longer than the backend's own five-second operation timeout, so the backend expires first.
@@ -43,7 +46,7 @@ const WEIGHT_RANGE: std::ops::RangeInclusive<u16> = 1..=10_000;
 /// completions for any other ticket.
 pub struct SystemdSweepIo<'a, B> {
     backend: &'a mut B,
-    gate: Option<&'a MutationGate>,
+    gate: RestoreGate,
     journal: &'a Journal,
     boot_id: String,
     started: Instant,
@@ -56,11 +59,11 @@ struct Incarnation {
 }
 
 impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
-    /// Creates a sweep backend. Pass `None` until the supervisor has minted a gate.
+    /// Creates a sweep backend around the restore gate the supervisor minted for this sweep.
     ///
     /// `journal` supplies the session liveness markers that `context` probes.
     #[must_use]
-    pub fn new(backend: &'a mut B, gate: Option<&'a MutationGate>, journal: &'a Journal) -> Self {
+    pub fn new(backend: &'a mut B, gate: RestoreGate, journal: &'a Journal) -> Self {
         Self {
             backend,
             gate,
@@ -182,10 +185,7 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
 
     fn restore(&mut self, step: &RestoreStep) -> io::Result<bool> {
         let lease = &step.lease;
-        let Some(gate) = self.gate else {
-            return Ok(false);
-        };
-        if lease.property != Property::CpuWeight {
+        if lease.property != Property::CpuWeight || !is_flamewm_scope(&lease.unit.unit) {
             return Ok(false);
         }
         let target: Option<u16> = match &lease.original {
@@ -205,17 +205,13 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
         let name = UnitId::new(&lease.unit.unit)
             .ok_or_else(|| io::Error::other("leased unit name rejected"))?;
         let owned = OwnedUnit::new(name, current.control_group);
-        let op = match target {
-            Some(weight) => Op::SetWeight {
-                gate,
-                unit: &owned,
-                weight,
-            },
-            None => Op::ClearWeight { gate, unit: &owned },
-        };
         let ticket = self
             .backend
-            .submit(op)
+            .submit(Op::RestoreWeight {
+                gate: &self.gate,
+                unit: &owned,
+                weight: target,
+            })
             .map_err(|_| io::Error::other("resource backend busy"))?;
         match self.await_ticket(ticket) {
             Some(Outcome::Applied) => Ok(true),
@@ -226,6 +222,11 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
             )),
         }
     }
+}
+
+/// Reports whether a leased unit is a scope named by this backend, the only kind a restore may touch.
+fn is_flamewm_scope(unit: &str) -> bool {
+    unit.starts_with(FLAMEWM_SCOPE_PREFIX) && unit.ends_with(FLAMEWM_SCOPE_SUFFIX)
 }
 
 /// Reads a regular file without following symlinks, failing when it exceeds `limit` bytes.

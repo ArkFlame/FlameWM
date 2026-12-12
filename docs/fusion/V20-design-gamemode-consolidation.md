@@ -38,6 +38,63 @@ request, signal, or consumer wiring is present in the inspected source. The
 following is a proposed contract and exact local source edits where the
 necessary interfaces can be named; transport integration is explicitly open.
 
+## Status update: producer and request now exist (2026-12-11)
+
+Source-only re-check; nothing built or run. The earlier "no status producer,
+control request" statement is superseded for the producer and request, not
+for the consumers:
+
+- Request: `ControlRequest::ResourceSchedulerStatus` (`flamewm-control-core/src/lib.rs:99`),
+  wire `ResourceScheduler.Status` (`flamewm-control-wire/src/call.rs:304`), dispatch
+  returns `ResourceSchedulerStatus` or `Unavailable` when no snapshot is supplied
+  (`flamewm-control-core/src/lib.rs:339-346`). The D-Bus client `call_with_timeout`
+  (`flamewm-control-dbus/src/lib.rs:587`) accepts any `ControlRequest`, so a status
+  query can use the same bounded-timeout path as `GetWindows`.
+- Both WMs wire a `StatusPublisher` into the control server:
+  `flamewm-wm-x11/src/runtime/control.rs:63`, `flamewm-wm-wayland/src/control/service.rs:44`.
+  `StatusPublisher::snapshot` returns `Unavailable` when the slot is empty, so no
+  fabricated status is possible.
+- Producer: `flamewm-integrations-linux/src/resource_runner.rs:405-435` publishes
+  `fullscreen_active` from the last `ApplyPolicy`/`ReleaseAll` plan (lines 305-310).
+  It publishes only after a stamp exists (line 406), so `Some(status)` is the
+  scheduler-active signal. `ResourceStatus` has no separate "active" field; do not
+  invent one.
+
+Still missing, and why no consumer cutover landed:
+
+1. No status-change signal. The shell tick and desktop signal arm are driven by
+   window signals; a window change can arrive before the runner's next sample, and
+   no later wake is guaranteed. Polling status per tick would add a D-Bus round trip
+   to the shell loop, which `app/tests.rs` (`red_t08_...`) forbids (no `ControlClient`
+   in `ShellLoop` steady state).
+2. Shell has no status cache field. Adding one touches `app.rs`, `runtime/state.rs`
+   and `startup.rs`, which are outside this unit's ownership.
+3. Desktop startup client is dropped at `main.rs:244`, and the `WindowsSnapshotChanged`
+   arm (`main.rs:848-862`) runs in a signal closure with no client. A per-signal
+   client connect would be wrong.
+4. Desktop startup seed alone would diverge from steady state: it would take the status
+   verdict at launch and the window scan afterwards. Two sources for one flag are
+   refused by the "no second detector" rule.
+
+### Decision
+
+Consolidation is blocked on a status-change signal (or a cached status fed by the
+signal fd) plus a shell status field. Until then the shell and desktop keep the
+`focused && Fullscreen` window scan unchanged. When the transport lands, the rule is:
+status `Some` means use `fullscreen_active`; `Unavailable`/`None` means the window scan.
+
+### Accepted semantic difference (to record when cut over)
+
+`fullscreen_active` is stricter than `focused && Fullscreen`. It also requires an
+active seat, an unlocked session, known outputs, mapped and visible windows, and
+coverage of a powered output (`resource_policy.rs:239-249,274-284`). It is computed
+before unit filters and `enabled`, so it does not depend on resource control. A
+focused fullscreen window on an inactive seat, while locked, or on an uncovered output
+will read false after cutover. That is accepted as game-mode suspension following
+actual presentation rather than window focus alone. The bit is not redacted by the
+lock (only `boost_app` and `cap_groups` are), so the privacy note in the next section
+still applies to the status wire field.
+
 ## One new accessor and its feed
 
 Add exactly one presentation accessor, `ResourceStatus::fullscreen_active(&self)

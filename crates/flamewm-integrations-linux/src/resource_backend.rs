@@ -3,7 +3,7 @@
 //! Mutation authority exists only as values minted by `resource_supervisor`, whose
 //! proof types have private constructors. This module never contacts D-Bus.
 
-use crate::resource_supervisor::{HotGroupProof, RecoveryProof};
+use crate::resource_supervisor::{HotGroupProof, RecoveryProof, RestoreProof};
 
 /// Why a resource operation is unavailable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +90,22 @@ impl MutationGate {
     }
 }
 
+/// Authority to undo this session's own recorded leases during the supervisor's sweep.
+///
+/// Distinct from [`MutationGate`]: it converts to nothing, and only the restore operation accepts
+/// it. Only `resource_supervisor` can open it, and only for the sweep it runs.
+pub struct RestoreGate {
+    _proof: RestoreProof,
+}
+
+impl RestoreGate {
+    /// Opens the gate with a supervisor-minted restore proof.
+    #[must_use]
+    pub fn open(proof: RestoreProof) -> Self {
+        Self { _proof: proof }
+    }
+}
+
 /// Authority to observe unit properties. Carries no mutation power, so observation runs before
 /// any gate exists, including during the supervisor's sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +177,12 @@ pub enum Op<'a> {
         gate: &'a MutationGate,
         quota_gate: &'a QuotaGate,
         unit: &'a OwnedUnit,
+    },
+    /// Restores a leased scope's CPU weight: `Some` sets it, `None` clears it.
+    RestoreWeight {
+        gate: &'a RestoreGate,
+        unit: &'a OwnedUnit,
+        weight: Option<u16>,
     },
 }
 

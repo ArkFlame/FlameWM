@@ -217,6 +217,10 @@ impl SystemdResourceBackend {
                 }
                 (set_props(unit, &[Prop::ClearCpuQuota])?, Stage::Mutate)
             }
+            Op::RestoreWeight { unit, weight, .. } => {
+                let prop = weight.map_or(Prop::ClearCpuWeight, Prop::CpuWeight);
+                (set_props(unit, &[prop])?, Stage::Mutate)
+            }
         };
         Ok(built)
     }
