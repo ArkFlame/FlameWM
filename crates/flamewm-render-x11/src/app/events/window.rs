@@ -5,6 +5,12 @@ use super::*;
 /// reactor ticks from starving behind a sustained stream of input.
 const REACTOR_DEFERRAL_LIMIT: u32 = 64;
 
+/// Most consecutive trailing hover passes delivered before waiting for new input. A paint
+/// re-tests hover under a still pointer and queues the owners' leave/enter; nothing else wakes
+/// the reactor for that final state, so it is delivered here. The bound keeps an owner that
+/// keeps moving the item under the pointer from spinning the loop.
+const HOVER_TRAILING_LIMIT: u32 = 8;
+
 impl X11App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn event_loop_with_reactor<F, R, P>(
@@ -25,9 +31,30 @@ impl X11App {
         // No unconditional redraw on entry; reactor ticks/damage drive paints.
         // Consecutive turns that deferred the reactor callback behind queued input.
         let mut deferred_reactor_turns: u32 = 0;
+        // Reusable action-name buffers for hover notifications delivered outside the event loop.
+        let mut buffers = ActionBuffers::default();
+        // Consecutive trailing hover passes since the queue was last empty.
+        let mut trailing_hover_passes: u32 = 0;
         loop {
             // SAFETY: the press watch is only read here; sync touches this app's live display.
             unsafe { self.sync_raw_press_observer(press_watch) };
+            // A paint can queue a hover change for the owners while the pointer stops moving.
+            // Deliver it and paint the response before the reactor may block: the change is the
+            // trailing state of the last present, not a frame to drop.
+            if self.pending_hover.is_empty() {
+                trailing_hover_passes = 0;
+            } else if self.pending_window_resize.is_none()
+                && trailing_hover_passes < HOVER_TRAILING_LIMIT
+            {
+                trailing_hover_passes += 1;
+                if self.flush_pending_hover(document, on_action, &mut buffers)? {
+                    unsafe { self.redraw_if_dirty(document)? };
+                }
+                self.close_requested |= document.take_close_request();
+                if self.close_requested {
+                    return Ok(());
+                }
+            }
             // XNextEvent can leave already-read events in Xlib's queue after
             // single_event returns. Avoid blocking on the fd reactor in that case.
             // A throttled live backdrop refresh wakes the loop when it is due. While the window is
@@ -64,7 +91,16 @@ impl X11App {
                     .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 self.backdrop_deadline = None;
-                self.mark_full();
+                // Run the deferred recapture now instead of latching a Full repaint blindly: the
+                // live composition may prove the sampled pixels unchanged. Only a real backdrop
+                // change bumps the generation, and only that owes a paint; otherwise this wake
+                // returns to blocking with no frame.
+                let generation = self.window_backdrop.as_ref().map(|state| state.generation);
+                // SAFETY: the display is live and owned by this app, on this thread.
+                unsafe { self.refresh_window_backdrop() };
+                if self.window_backdrop.as_ref().map(|state| state.generation) != generation {
+                    self.mark_full();
+                }
             }
             // SAFETY: the display is live and owned by this app.
             unsafe { self.expire_stalled_drop(document, on_action)? };

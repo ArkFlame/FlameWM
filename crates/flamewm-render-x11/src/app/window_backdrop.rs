@@ -391,6 +391,10 @@ impl X11App {
             state.stale = false;
             state.last_capture = Some(now);
         }
+        // The recapture the deadline was armed for is running now: drop the wake, or the loop
+        // would sleep until it and then find nothing left to do. A capture that paints nothing
+        // unchanged leaves no deadline behind either.
+        self.backdrop_deadline = None;
         if let Err(error) = unsafe { self.capture_window_backdrop() } {
             eprintln!("FLAMEWM_WINDOW_BACKDROP degraded reason={error}");
             self.clear_window_backdrop();

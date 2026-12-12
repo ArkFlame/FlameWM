@@ -210,8 +210,9 @@ impl X11App {
     }
 
     /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when a
-    /// change was delivered, so the caller repaints the owners' response once.
-    fn flush_pending_hover<F>(
+    /// change was delivered, so the caller repaints the owners' response once. Also called by the
+    /// reactor turn, which would otherwise block on a final hover state queued by its paint.
+    pub(super) fn flush_pending_hover<F>(
         &mut self,
         document: &mut RuntimeDocument,
         on_action: &mut F,
