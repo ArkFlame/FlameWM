@@ -120,6 +120,27 @@ impl App {
         let col = (event.x / self.cell_w).floor().max(0.0) as usize;
         // Window row of the first grid row: 1 under the tab strip, 0 when the strip is hidden.
         let strip = self.strip_rows();
+        if row < strip {
+            let changed = self.set_tab_hover(Some(col));
+            if event.phase == UiActionPhase::Press && event.button == 1 {
+                let hit = self
+                    .tab_bar_cached()
+                    .hits
+                    .iter()
+                    .find(|(start, end, _)| (*start..*end).contains(&col))
+                    .map(|(_, _, hit)| *hit);
+                if let Some(hit) = hit {
+                    self.tab_hit(hit);
+                    return true;
+                }
+            }
+            return changed;
+        }
+        let hover_changed = if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion) {
+            self.set_tab_hover(None)
+        } else {
+            false
+        };
         if let (View::Settings(settings), UiActionPhase::Hover | UiActionPhase::Motion) =
             (&mut self.view, event.phase)
         {
@@ -129,7 +150,7 @@ impl App {
             // frame per pointer move over the settings view.
             let changed = !matches!(&command, Command::None);
             self.settings_command(command);
-            return changed;
+            return changed || hover_changed;
         }
         // Closing an open menu changes the projection even when the click then falls through.
         let mut changed = false;
@@ -162,38 +183,25 @@ impl App {
             ));
             return true;
         }
-        if row < strip {
-            if event.phase == UiActionPhase::Press && event.button == 1 {
-                let (_, hits) = self.tab_bar();
-                if let Some((_, _, hit)) = hits
-                    .into_iter()
-                    .find(|(start, end, _)| (*start..*end).contains(&col))
-                {
-                    self.tab_hit(hit);
-                    return true;
-                }
-            }
-            return changed;
-        }
         if !matches!(self.view, View::Terminal) {
-            return changed;
+            return changed || hover_changed;
         }
         let Some(grid_row) = (row - strip).checked_sub(self.banner_rows()) else {
-            return changed;
+            return changed || hover_changed;
         };
         if grid_row >= self.grid_rows || col >= self.cols {
-            return changed;
+            return changed || hover_changed;
         }
         // The pane under the pointer, except during a drag: that press belongs to the pane it started in.
         let drag = self.drag_pane();
         let target = drag.or_else(|| self.pane_at(grid_row, col).map(|(id, _)| id));
-        let Some(target) = target else { return changed };
+        let Some(target) = target else { return changed || hover_changed };
         let Some(rect) = self.pane_rect(target) else {
-            return changed;
+            return changed || hover_changed;
         };
         let inside = rect.contains(grid_row, col);
         if !inside && drag.is_none() {
-            return changed;
+            return changed || hover_changed;
         }
         // A drag that leaves its pane keeps selecting up to the pane's edge.
         let pane_row = grid_row
@@ -232,13 +240,13 @@ impl App {
                 // comes back as PTY output, which marks the backlog dirty and commits its own frame.
                 self.send_to(target, bytes);
             }
-            return changed;
+            return changed || hover_changed;
         }
         let Some(abs_row) = self
             .pane(target)
             .and_then(|pane| absolute_row(pane, pane_row))
         else {
-            return changed;
+            return changed || hover_changed;
         };
         match event.phase {
             UiActionPhase::Press if event.button == 1 => {
@@ -323,7 +331,7 @@ impl App {
             }
             UiActionPhase::Press => {}
         }
-        changed
+        changed || hover_changed
     }
 
     /// Records the press position a drag extends from.

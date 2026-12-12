@@ -56,7 +56,9 @@ pub(super) struct TabBarCache {
     titles: Vec<String>,
     /// The bar's runs as a shared row; frames hand this out as row 0.
     pub(super) row: Row,
-    hits: Vec<(usize, usize, Hit)>,
+    pub(super) hits: Vec<(usize, usize, Hit)>,
+    hover: Option<Hit>,
+    base_row: Row,
 }
 
 impl TabBarCache {
@@ -68,6 +70,8 @@ impl TabBarCache {
             titles: Vec::new(),
             row: Row::from(Vec::<Run>::new()),
             hits: Vec::new(),
+            hover: None,
+            base_row: Row::from(Vec::<Run>::new()),
         }
     }
 }
@@ -254,13 +258,16 @@ impl App {
             }
             BarShape::Hidden | BarShape::Unbuilt => {}
         }
+        let row = Row::from(runs);
         TabBarCache {
             shape,
             active: self.active,
             colours,
             titles,
-            row: Row::from(runs),
+            row: row.clone(),
             hits,
+            hover: None,
+            base_row: row,
         }
     }
 
@@ -285,6 +292,51 @@ impl App {
             self.bar_cache = self.build_tab_bar(shape, colours);
         }
         &self.bar_cache
+    }
+
+    /// Update only the cached tab-bar row's hover colours; geometry and hit areas remain stable.
+    pub(super) fn set_tab_hover(&mut self, col: Option<usize>) -> bool {
+        self.tab_bar_cached();
+        let cache = &self.bar_cache;
+        let hover = col.and_then(|col| {
+            cache
+                .hits
+                .iter()
+                .find(|(start, end, _)| (*start..*end).contains(&col))
+                .map(|(_, _, hit)| *hit)
+        });
+        if cache.hover == hover {
+            return false;
+        }
+        let cache = &mut self.bar_cache;
+        cache.hover = hover;
+        let Some(hit) = hover else {
+            cache.row = cache.base_row.clone();
+            return true;
+        };
+        let Some((start, end, _)) = cache
+            .hits
+            .iter()
+            .find(|(_, _, candidate)| *candidate == hit)
+            .copied()
+        else {
+            cache.hover = None;
+            cache.row = cache.base_row.clone();
+            return true;
+        };
+        let selection = cache.colours.2;
+        cache.row = cache
+            .base_row
+            .iter()
+            .map(|run| {
+                let mut run = run.clone();
+                if run.col < end && run.col + run.cells > start {
+                    run.bg = Some(selection);
+                }
+                run
+            })
+            .collect();
+        true
     }
 
     /// Ends an inline rename. A blank name clears the custom title, so the shell's title shows again.
