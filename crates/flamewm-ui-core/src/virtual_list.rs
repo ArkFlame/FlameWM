@@ -1,5 +1,7 @@
-//! Pure virtual-list window model: which rows are visible for a scroll
-//! offset, row height, and viewport height. No rendering here.
+//! Pure keyed viewport model: bounded scrolling, row visibility, and keyboard
+//! ensure-visible behavior. Painting and hit testing consume its clipped range.
+
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtualListModel {
@@ -10,15 +12,83 @@ pub struct VirtualListModel {
 }
 
 impl VirtualListModel {
+    /// Clamp the pixel offset to the content extent.
+    #[must_use]
+    pub fn clamped_offset(self) -> u32 {
+        self.scroll_offset
+            .min(self.content_height().saturating_sub(self.viewport_height))
+    }
+
+    /// Total content extent in pixels, saturating rather than overflowing.
+    #[must_use]
+    pub fn content_height(self) -> u32 {
+        self.row_height
+            .saturating_mul(self.row_count.min(u32::MAX as usize) as u32)
+    }
+
+    /// The visible row interval, clamped to content and nonempty only when the viewport is usable.
     #[must_use]
     pub fn visible_range(self) -> (usize, usize) {
         if self.row_count == 0 || self.row_height == 0 || self.viewport_height == 0 {
             return (0, 0);
         }
-        let first = (self.scroll_offset / self.row_height) as usize;
+        let first = (self.clamped_offset() / self.row_height) as usize;
         let first = first.min(self.row_count);
         let rows_visible = self.viewport_height.div_ceil(self.row_height) as usize;
-        let last = (first + rows_visible.max(1)).min(self.row_count);
+        let last = first
+            .saturating_add(rows_visible.max(1))
+            .min(self.row_count);
         (first, last)
+    }
+
+    /// Return a model whose offset minimally reveals `row`.
+    #[must_use]
+    pub fn ensure_row_visible(self, row: usize) -> Self {
+        if self.row_height == 0 || self.viewport_height == 0 || self.row_count == 0 {
+            return Self {
+                scroll_offset: 0,
+                ..self
+            };
+        }
+        let row = row.min(self.row_count - 1);
+        let top = (row.min(u32::MAX as usize) as u32).saturating_mul(self.row_height);
+        let bottom = top.saturating_add(self.row_height);
+        let offset = self.clamped_offset();
+        let next = if top < offset {
+            top
+        } else if bottom > offset.saturating_add(self.viewport_height) {
+            bottom.saturating_sub(self.viewport_height)
+        } else {
+            offset
+        };
+        Self {
+            scroll_offset: next,
+            ..self
+        }
+    }
+
+    /// Resolve a stable row key against the current projection and reveal it.
+    #[must_use]
+    pub fn ensure_key_visible<K: Eq>(self, keys: &[K], key: &K) -> Self {
+        keys.iter().position(|candidate| candidate == key).map_or(
+            Self {
+                scroll_offset: self.clamped_offset(),
+                ..self
+            },
+            |row| self.ensure_row_visible(row),
+        )
+    }
+
+    /// Visible row range as a range suitable for both paint and hit-test projection.
+    #[must_use]
+    pub fn visible_rows(self) -> Range<usize> {
+        let (start, end) = self.visible_range();
+        start..end
+    }
+
+    /// Whether a point in viewport-local coordinates is inside its clipped bounds.
+    #[must_use]
+    pub fn contains_viewport_point(self, x: u32, y: u32, width: u32) -> bool {
+        x < width && y < self.viewport_height
     }
 }
