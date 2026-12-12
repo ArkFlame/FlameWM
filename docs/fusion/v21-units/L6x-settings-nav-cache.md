@@ -23,13 +23,15 @@ runtime acceptance remains deferred.
 
 ## Status
 
-Landed (source-only; runtime acceptance deferred).
+Landed and parent-review repair applied (source-only; runtime acceptance
+deferred).
 
 ## Changed files
 
 - `crates/flamewm-settings/src/app_impl_1.rs` — page-only projection shares
-  `nav-rows` keyed section with full sync, avoiding duplicate row writes after a
-  prior eligible projection; key includes selection, query, and accent.
+  `nav-rows` keyed section with full sync and projects both row visibility and
+  selected-row ink before the key can be recorded; key includes selection,
+  query, and accent.
 
 ## Evidence
 
@@ -38,6 +40,9 @@ Landed (source-only; runtime acceptance deferred).
 - `app_impl_2.rs::sync_nodes` writes row visibility and selected-row foreground
   with matching inputs. `sync` clears section revisions on failed document
   writes, so the shared nav key retries after failure.
+- Parent review identified that the first page-only closure projected ink only
+  while marking the full nav key valid. Repaired it to project visibility and
+  ink together, matching the full-sync projection.
 - `nodes.rs::NodeFailures` records rejected writes while allowing remaining
   projection operations to proceed.
 - Page/appearance-tab actions route through `sync_page`; query edits and
@@ -68,7 +73,7 @@ Landed (source-only; runtime acceptance deferred).
 ## Future observable acceptance
 
 - Change pages repeatedly while selected row, accent, and query remain stable:
-  no nav-row writes after an eligible projection.
+  the shared keyed section skips redundant writes only after complete projection.
 - Change selection/query/accent and confirm the next sync updates rows.
 - Reject one document row write and confirm the following eligible sync retries
   nav rows and restores correct visibility/ink.

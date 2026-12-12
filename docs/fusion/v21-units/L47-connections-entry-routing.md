@@ -17,12 +17,25 @@ APPLY the request in L12-network-bt-tray-entry.hub.md and L23-connections-popup-
   governance, V21 handoff sections 3–12, architecture, and both shared hub specs.
 - `.vendor/**`: no local reference checkout; no revision/license evidence
   available. No external reference fetched.
-- The protocol/surface/routing change is partial and has not been source-reviewed.
-- Blocker: explicit tab encoding and host retention are incomplete; tray status,
-  dismissal, tab UI/keyboard/content region, and scan->land cycles are not done.
-- Next-worst: complete compatibility-preserving protocol frame parsing and tab
-  host behavior, then wire both panel variants and authoritative Bluetooth
-  availability projection before UI keyboard/content work.
+- Scan -> land cycle 1: inspected `decode_line`/`encode_command`; extended OPEN
+  with `wifi|bluetooth|last`, retained `network` kind/wire value, accepted legacy
+  14-field payloads as Wi-Fi and scoped/unscoped 15-field payloads explicitly.
+- Scan -> land cycle 2: traced the helper key route and popup projection; added
+  left/right tab switching and fixed-height Wi-Fi/Bluetooth content containers
+  with separate tab selection indicators.
+- Implemented shared Network popup dispatch, explicit tray-origin tab override,
+  and the common `"network"` dismissal latch. Generic opens encode `last` and
+  host state retains the selected tab; explicit requests change the host state.
+- Added a status projection based only on `SystemSnapshot.bluetooth.available`
+  and powered state.
+- Remaining ownership blocker: the tray node visibility/action projection is
+  owned by `crates/flamewm-shell/src/projection/panel.rs`, not in this unit's
+  authorized paths. Exact parent integration is recorded in L12 hub.
+- No source formatter or build/check/test was run. Source changes remain
+  unverified.
+- Next-worst: parent integrates Bluetooth tray visibility and retained anchor
+  through the panel status writer; then independently review the complete diff
+  and perform authorized verification later.
 - Future acceptance: legacy OPEN decodes as Wi-Fi, explicit origins override,
   generic open retains tab, both entry points share the Network popup lease and
   network dismissal latch, unknown/unavailable Bluetooth remains hidden; verify
