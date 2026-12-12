@@ -21,18 +21,34 @@ thread_local! {
     static CHROME_KEY:std::cell::Cell<Option<ChromeKey>>=const { std::cell::Cell::new(None) };
 }
 
-/// Everything a full row pass renders beyond the entry text: the window it filled, the day its
-/// relative dates were built for, the column widths and the literal theme fills. Equal means a new
-/// full pass only has to move the rows the last one filled to the current glide offset.
+/// Everything a full row pass renders beyond the entry text: the app it belongs to, the window it
+/// filled, the day its relative dates were built for, the column widths and the literal theme
+/// fills. Equal means a new full pass only has to move the rows the last one filled to the current
+/// glide offset.
 #[derive(Clone,Copy,PartialEq)]
 struct RowsKey {
-    epoch:u64, origin:usize, rows:usize, first:usize, day:chrono::NaiveDate,
+    epoch:u64, app:usize, origin:usize, rows:usize, first:usize, day:chrono::NaiveDate,
     window_w:f32, name_w:f32, mod_w:f32, size_w:f32, kind_w:f32, kind_shown:bool,
     selected:flamewm_ui_x11::UiColor, clear:flamewm_ui_x11::UiColor,
     alternate:flamewm_ui_x11::UiColor, selection_fill:flamewm_ui_x11::UiColor,
 }
 thread_local! {
     static ROWS_KEY:std::cell::Cell<Option<RowsKey>>=const { std::cell::Cell::new(None) };
+}
+impl RowsKey {
+    /// Equal when only the window origin (and `first`, which derives from it) can differ: a scroll
+    /// moved the window without changing what any row renders.
+    fn same_content(self,other:Self)->bool {
+        Self{origin:other.origin,first:other.first,..self}==other
+    }
+}
+/// Item index last written to each DOM row slot, and the row-pass inputs that produced it. A slot
+/// is skipped only while it still shows that item under the same inputs. The array is never
+/// rotated: a rotated entry would claim content the slot's node does not hold.
+thread_local! {
+    static ROW_WRITTEN:std::cell::RefCell<[Option<isize>;ROW_SLOTS]>=
+        const { RefCell::new([None;ROW_SLOTS]) };
+    static ROWS_WRITTEN_KEY:std::cell::Cell<Option<RowsKey>>=const { std::cell::Cell::new(None) };
 }
 
 /// Tab strip slots compiled into the template (`tab-0`…`tab-4`).
@@ -763,7 +779,8 @@ impl ExplorerApp {
         let animating=self.glide.is_animating(Instant::now());
         let total=self.window.0-SIDEBAR_WIDTH;
         let key=RowsKey{
-            epoch:state_epoch(),origin,rows,first,day:today,window_w:self.window.0,
+            epoch:state_epoch(),app:std::ptr::from_ref(self) as usize,origin,rows,first,day:today,
+            window_w:self.window.0,
             name_w:self.widths.name_width(total,kind_shown),mod_w:self.widths.modified,
             size_w:self.widths.size,kind_w:self.widths.kind,kind_shown,
             selected:self.theme.selected(),clear:self.theme.clear(),
@@ -812,6 +829,13 @@ impl ExplorerApp {
             });
         }
         let ids=IdTables::get();
+        // Only the window origin moved since the last full pass (or nothing did): every entry is
+        // the same object at a shifted index, so a slot that still shows the same item keeps its
+        // text, icon and fill. `written` is indexed by DOM slot and never rotated.
+        let reuse=ROWS_WRITTEN_KEY.with(|cell|cell.get().is_some_and(|prev|prev.same_content(key)));
+        // An early return leaves the pass unrecorded, so the next pass rewrites every slot.
+        ROWS_WRITTEN_KEY.with(|cell|cell.set(None));
+        let mut written=ROW_WRITTEN.with(|cell|*cell.borrow());
         let occupancy=ROW_LABELS.with(|cell|->Result<[bool;ROW_SLOTS],String>{
             let mut labels=cell.borrow_mut();
             let mut occupancy=[false;ROW_SLOTS];
@@ -826,6 +850,8 @@ impl ExplorerApp {
                     // Contents are set even off-view, so a row that glides into view later already shows its entry.
                     doc.visible(&row.row,in_view)?;
                     doc.position(&row.row,SIDEBAR_WIDTH,y)?;
+                    // An inline edit rebinds the name cell, so it always rewrites.
+                    if reuse && written[slot]==Some(index) && self.edit.is_none() {continue;}
                     doc.size(&row.row,self.window.0-SIDEBAR_WIDTH,ROW_HEIGHT)?;
                     let text=row_labels(&mut labels,slot,entry,today);
 
@@ -855,10 +881,16 @@ impl ExplorerApp {
                         self.theme.selected()
                     }
                         else if index%2==0{self.theme.clear()}else{self.theme.row_alternate()})?;
-                } else {doc.visible(&row.row,false)?;}
+                    written[slot]=Some(index);
+                } else {
+                    if !reuse || written[slot].is_some() {doc.visible(&row.row,false)?;}
+                    written[slot]=None;
+                }
             }
             Ok(occupancy)
         })?;
+        ROW_WRITTEN.with(|cell|*cell.borrow_mut()=written);
+        ROWS_WRITTEN_KEY.with(|cell|cell.set(Some(key)));
         ROW_OCCUPANCY.with(|cell|*cell.borrow_mut()=occupancy);
         ROWS_KEY.with(|cell|cell.set(Some(key)));
         Ok(())
