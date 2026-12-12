@@ -116,18 +116,25 @@ pub(crate) fn stepped_slider_key_target(
     maximum: i64,
     step: i64,
 ) -> Option<i64> {
+    if minimum > maximum {
+        return None;
+    }
+
     let step = step.max(1);
-    let offset = current - minimum;
+    let offset = i128::from(current) - i128::from(minimum);
+    let minimum_wide = i128::from(minimum);
+    let maximum_wide = i128::from(maximum);
+    let step_wide = i128::from(step);
     let target = match key {
-        "Right" | "Up" => minimum + (offset.div_euclid(step) + 1) * step,
-        "Left" | "Down" => minimum + (offset - 1).div_euclid(step) * step,
-        "PageUp" => minimum + (offset.div_euclid(step) + 10) * step,
-        "PageDown" => minimum + (offset.div_euclid(step) - 10) * step,
-        "Home" => minimum,
-        "End" => maximum,
+        "Right" | "Up" => minimum_wide + (offset.div_euclid(step_wide) + 1) * step_wide,
+        "Left" | "Down" => minimum_wide + (offset - 1).div_euclid(step_wide) * step_wide,
+        "PageUp" => minimum_wide + (offset.div_euclid(step_wide) + 10) * step_wide,
+        "PageDown" => minimum_wide + (offset.div_euclid(step_wide) - 10) * step_wide,
+        "Home" => minimum_wide,
+        "End" => maximum_wide,
         _ => return None,
     };
-    Some(target.clamp(minimum, maximum))
+    Some(target.clamp(minimum_wide, maximum_wide) as i64)
 }
 
 pub(crate) fn glass_slider(action: &str) -> Option<&'static GlassSlider> {

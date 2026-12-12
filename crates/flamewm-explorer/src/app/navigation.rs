@@ -28,6 +28,7 @@ impl ExplorerApp {
 
     pub(crate) fn start_search(&mut self,query:String) {
         if remote::is_remote(self.model.tab().path()) {
+            self.clear_search();
             self.model.status="Search is not available in remote folders yet".into();
             return;
         }
@@ -51,8 +52,14 @@ impl ExplorerApp {
         let started=self.search.as_mut().map(|search|search.start(root,query,hidden));
         match started {
             Some(Ok(id))=>{self.search_id=id;self.search_text=query_text;self.search_running=true;if !keep_hits {self.search_rows=Some(Vec::new());}self.model.status="Searching…".into();},
-            Some(Err(error))=>self.model.status=format!("Search unavailable: {error}"),
-            None=>self.model.status="Search worker unavailable".into(),
+            Some(Err(error))=>{
+                self.clear_search();
+                self.model.status=format!("Search unavailable: {error}");
+            },
+            None=>{
+                self.clear_search();
+                self.model.status="Search worker unavailable".into();
+            },
         }
     }
 
@@ -399,8 +406,13 @@ impl ExplorerApp {
     pub(crate) fn open_containing(&mut self,path:PathBuf) {
         let Some(parent)=path.parent().map(Path::to_path_buf) else {return};
         self.clear_search();
-        self.navigate(parent);
-        self.model.tab_mut().select_one(path);
+        self.navigate(parent.clone());
+        if let Some((_,tab,candidate))=self.pending_navigation.as_mut()
+            && *tab==self.model.active {
+                candidate.select_one(path.clone());
+            } else if self.model.tab().path()==parent {
+                self.model.tab_mut().select_one(path);
+            }
     }
 }
 
