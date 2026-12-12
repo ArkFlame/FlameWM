@@ -452,6 +452,11 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
+        // Surface events repeat while the pointer remains in one row. Keep this semantic
+        // no-op ahead of the row-count scan, which walks the complete Start model.
+        if self.start_highlight == Some(slot) {
+            return Ok(());
+        }
         // One count per pointer motion. Every Start row is an application row (selectable),
         // and a row exists exactly when its index is below the count, so the row lookup is
         // not needed: the scroll offset and the selectable test both derive from `total`.

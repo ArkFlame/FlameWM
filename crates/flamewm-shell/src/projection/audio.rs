@@ -45,6 +45,7 @@ fn audio_projection_digest(
         row.label.hash(&mut hasher);
         row.volume_percent.hash(&mut hasher);
         row.muted.hash(&mut hasher);
+        row.selected.hash(&mut hasher);
         let is_stream = row.kind == crate::taskbar::status::audio::AudioRowKind::Stream;
         is_stream.hash(&mut hasher);
     }
@@ -104,9 +105,10 @@ pub fn project_audio_full(
             ""
         },
     )?;
-    // Reused across rows and properties; both grow to the widest id once, then never again.
+    // Reused across rows and properties; buffers grow only to the widest projected value.
     let mut slot_id = String::with_capacity(32);
     let mut value = String::with_capacity(8);
+    let mut label = String::with_capacity(64);
     for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
         let n = slot + 1;
         let row = rows.get(slot);
@@ -123,7 +125,12 @@ pub fn project_audio_full(
 
         slot_id.truncate(base);
         slot_id.push_str("-label");
-        document.text_ref(&slot_id, &row.label)?;
+        label.clear();
+        label.push_str(&row.label);
+        if row.selected {
+            label.push_str(" · Default");
+        }
+        document.text_ref(&slot_id, &label)?;
         value.clear();
         let _ = write!(value, "{}%", row.volume_percent);
         slot_id.truncate(base);

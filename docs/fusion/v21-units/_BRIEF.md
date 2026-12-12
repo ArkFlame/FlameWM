@@ -10,3 +10,9 @@ Final report: one short paragraph (files, what changed, residual risk). State pl
 
 UI specimen (static, disposable, browser CSS is illustrative only; map to native constructs): docs/fusion/V21-UI-REFERENCE.html — panels Connections, Volume, Settings, Task Manager, component states. Read it with Read/rg only; never open it in a browser.
 Read ./FLAMEWM_V0.0.21_UI_REFERENCE.html (repo root; identical copy at docs/fusion/V21-UI-REFERENCE.html) BEFORE any UI edit, and reproduce its design in native components; it is a mock only.
+
+ROUND-2 RULES (override anything above that says otherwise):
+- Shared files are NOT a blocker. You MAY edit shared DTO/wire/registry/mod files (flamewm-api, wire enums, hubs) when your vertical slice needs them: re-read the file immediately before the edit, make the smallest coherent change, update every caller/match you broke, and list it under Files changed. Parent reviews. Do NOT stop at writing a .hub.md; if a previous worker left one for your area, apply it yourself.
+- Analysis-only or doc-only output is a FAILURE. A first pass that lands ~50 lines is too little. You must land at least one complete vertical slice (model -> backend/controller -> UI/projection -> wiring) and then at least two more SCAN->LAND cycles on the next worst problems in your subsystem before reporting. Budget: use your full time; do not finish early.
+- If previous workers left a report in your unit file or a .hub.md, read it first and build on it; do not redo their scouting.
+- Read ./FLAMEWM_V0.0.21_UI_REFERENCE.html before any UI edit.

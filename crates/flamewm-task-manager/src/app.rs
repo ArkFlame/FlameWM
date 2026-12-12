@@ -628,6 +628,15 @@ impl Application {
         }
         self.hits_dirty = true;
         self.first = 0;
+        self.ensure_hits();
+        if let Some(index) = self.selected.and_then(|identity| {
+            self.hits.iter().position(|&i| {
+                let process = &self.snapshot.processes[i];
+                (process.pid, process.start) == identity
+            })
+        }) {
+            self.first = index.min(self.hits.len().saturating_sub(self.viewport));
+        }
     }
     pub(super) fn action(
         &mut self,
@@ -790,7 +799,7 @@ impl Application {
                     Sort::Pid => Sort::Name,
                     Sort::Name => Sort::Cpu,
                 }),
-                "up" | "down" | "page_up" | "page_down" | "prior" | "next" => {
+                "up" | "down" | "page_up" | "page_down" | "prior" | "next" | "home" | "end" => {
                     self.ensure_hits();
                     let len = self.hits.len();
                     if len == 0 {
@@ -809,10 +818,11 @@ impl Application {
                         "page_up" | "page_down" | "prior" | "next" => self.viewport,
                         _ => 1,
                     };
-                    let index = if matches!(name.as_str(), "up" | "page_up" | "prior") {
-                        pos.saturating_sub(step)
-                    } else {
-                        (pos + step).min(len - 1)
+                    let index = match name.as_str() {
+                        "home" => 0,
+                        "end" => len - 1,
+                        "up" | "page_up" | "prior" => pos.saturating_sub(step),
+                        _ => (pos + step).min(len - 1),
                     };
                     let proc_index = self.hits[index];
                     let p = &self.snapshot.processes[proc_index];

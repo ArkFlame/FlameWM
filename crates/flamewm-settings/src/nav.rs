@@ -131,19 +131,6 @@ pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 19] = [
     ("about", "About", &["version", "info", "system", "hardware"]),
 ];
 
-/// True when `query` is a case-insensitive substring of `title` or of one of `keywords`.
-/// An empty query matches every page.
-pub(crate) fn nav_page_matches(title: &str, keywords: &[&str], query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let needle = query.to_lowercase();
-    title.to_lowercase().contains(&needle)
-        || keywords
-            .iter()
-            .any(|keyword| keyword.to_lowercase().contains(&needle))
-}
-
 /// Lowercased title and keywords of `NAV_PAGES`, folded once. The nav search re-runs on every
 /// keystroke (once per row and again for the empty state), and each check used to fold every label
 /// and keyword into fresh strings.
@@ -163,7 +150,7 @@ static NAV_FOLDED: std::sync::LazyLock<Vec<(String, Vec<String>)>> =
             .collect()
     });
 
-/// `nav_page_matches` for `NAV_PAGES[index]`, against an already lowercased `needle`.
+/// Match `NAV_PAGES[index]` against an already lowercased `needle`.
 pub(crate) fn nav_page_matches_at(index: usize, needle: &str) -> bool {
     NAV_FOLDED.get(index).is_some_and(|(title, keywords)| {
         title.contains(needle) || keywords.iter().any(|keyword| keyword.contains(needle))
@@ -198,13 +185,15 @@ pub(crate) fn nav_top(index: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAV_PAGES, nav_first_match, nav_has_matches, nav_page_matches};
+    use super::{NAV_PAGES, nav_first_match, nav_has_matches, nav_page_matches_at};
 
     fn slugs_matching(query: &str) -> Vec<&'static str> {
+        let needle = query.to_lowercase();
         NAV_PAGES
             .iter()
-            .filter(|(_, title, keywords)| nav_page_matches(title, keywords, query))
-            .map(|(slug, _, _)| *slug)
+            .enumerate()
+            .filter(|(index, _)| query.is_empty() || nav_page_matches_at(*index, &needle))
+            .map(|(_, (slug, _, _))| *slug)
             .collect()
     }
 

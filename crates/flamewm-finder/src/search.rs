@@ -36,10 +36,15 @@ impl Query {
                 }
             } else if let Some(folder) = token.strip_prefix("in:") {
                 let folder = match folder.strip_prefix('~') {
+                    Some(rest) if home == "/" => format!("/{}", rest.trim_start_matches('/')),
                     Some(rest) => format!("{}{rest}", home.trim_end_matches('/')),
                     None => folder.to_owned(),
                 };
-                let folder = folder.trim_end_matches('/').to_owned();
+                let folder = if folder.chars().all(|character| character == '/') {
+                    "/".to_owned()
+                } else {
+                    folder.trim_end_matches('/').to_owned()
+                };
                 if !folder.is_empty() {
                     query.scope = Some(folder);
                 }
@@ -158,8 +163,11 @@ fn passes_filters(entry: &Entry, query: &Query) -> bool {
         }
     }
     if let Some(scope) = &query.scope {
-        let inside =
-            entry.path.starts_with(scope.as_str()) && entry.path[scope.len()..].starts_with('/');
+        let inside = if scope == "/" {
+            entry.path.starts_with('/')
+        } else {
+            entry.path.starts_with(scope.as_str()) && entry.path[scope.len()..].starts_with('/')
+        };
         if !inside {
             return false;
         }
