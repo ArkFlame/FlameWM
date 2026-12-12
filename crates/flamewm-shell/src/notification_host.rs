@@ -66,6 +66,8 @@ pub(super) struct NotificationHost {
     center_revision: Option<u64>,
     /// Active notification ids the center was last projected with; toast expiry changes them.
     center_active: Vec<u32>,
+    /// Live action keys/default state, since an in-place replacement keeps its notification id.
+    center_active_controls: Vec<(u32, Vec<String>, bool)>,
     /// Tab-order row with keyboard focus; `None` when no row is focused.
     center_focus: Option<usize>,
     /// True when the provider queued a view change since the last projection. Only then is
@@ -417,6 +419,7 @@ impl NotificationHost {
             settings_projected: None,
             center_revision: None,
             center_active: Vec::new(),
+            center_active_controls: Vec::new(),
             center_focus: None,
             active_dirty: true,
             closed_by_press: None,
@@ -646,6 +649,7 @@ impl NotificationHost {
             self.center_focus = None;
             self.center_revision = None;
             self.center_active.clear();
+            self.center_active_controls.clear();
             let Some(center) = self.center.take() else {
                 return;
             };
@@ -814,11 +818,25 @@ impl NotificationHost {
                     eprintln!("flamewm-shell: notification update failed: {error}");
                 }
             }
-            Ok(false) => eprintln!("flamewm-shell: notification {id} is no longer active"),
-            Err(error) => eprintln!(
-                "flamewm-shell: notification action failed: {}",
-                error.message
-            ),
+            Ok(false) => {
+                eprintln!("flamewm-shell: notification {id} is no longer active");
+                self.refresh_after_failed_center_action(runtime);
+            }
+            Err(error) => {
+                eprintln!(
+                    "flamewm-shell: notification action failed: {}",
+                    error.message
+                );
+                self.refresh_after_failed_center_action(runtime);
+            }
+        }
+    }
+
+    fn refresh_after_failed_center_action(&mut self, runtime: &mut SurfaceRuntime) {
+        self.center_revision = None;
+        let active = self.provider.active();
+        if let Err(error) = self.refresh_center(runtime, Some(&active)) {
+            eprintln!("flamewm-shell: notification center update failed: {error}");
         }
     }
 
@@ -875,10 +893,24 @@ impl NotificationHost {
             match active {
                 Some(views) => {
                     if views.len() == self.center_active.len()
+                        && views.len() == self.center_active_controls.len()
                         && views
                             .iter()
                             .zip(&self.center_active)
                             .all(|(view, id)| view.id == *id)
+                        && views
+                            .iter()
+                            .zip(&self.center_active_controls)
+                            .all(|(view, (id, actions, default_action))| {
+                                view.id == *id
+                                    && view.default_action == *default_action
+                                    && view.actions.len() == actions.len()
+                                    && view
+                                        .actions
+                                        .iter()
+                                        .zip(actions)
+                                        .all(|(action, key)| action.key == *key)
+                            })
                     {
                         return Ok(());
                     }
@@ -889,9 +921,28 @@ impl NotificationHost {
         // Reuse the stored ids when no fresh set was given: no clone of the id list per projection.
         let fresh_ids: Option<Vec<u32>> =
             active.map(|views| views.iter().map(|view| view.id).collect());
+        let fresh_controls: Option<Vec<(u32, Vec<String>, bool)>> = active.map(|views| {
+            views
+                .iter()
+                .map(|view| {
+                    (
+                        view.id,
+                        view.actions
+                            .iter()
+                            .map(|action| action.key.clone())
+                            .collect(),
+                        view.default_action,
+                    )
+                })
+                .collect()
+        });
         let active_ids: &[u32] = fresh_ids.as_deref().unwrap_or(&self.center_active);
         let mut view = notification_center::view(self.provider.history());
-        notification_center::hide_inactive_actions(&mut view, |id| active_ids.contains(&id));
+        if let Some(active_views) = active {
+            notification_center::hide_unavailable_actions(&mut view, active_views);
+        } else {
+            notification_center::hide_inactive_actions(&mut view, |id| active_ids.contains(&id));
+        }
         let nodes = notification_center::nodes_with_focus(&view, self.center_focus);
         runtime
             .with_document(center, |document| {
@@ -924,6 +975,9 @@ impl NotificationHost {
         self.center_revision = Some(revision);
         if let Some(ids) = fresh_ids {
             self.center_active = ids;
+        }
+        if let Some(controls) = fresh_controls {
+            self.center_active_controls = controls;
         }
         Ok(())
     }
@@ -1074,9 +1128,11 @@ impl NotificationHost {
         // `expire` only removes entries past their own deadline, so skipping it until the
         // earliest deadline is due is behavior-preserving.
         let now = std::time::Instant::now();
-        if self.provider.next_deadline().is_some_and(|at| at <= now) {
-            self.provider.expire(now).map_err(|error| error.message)?;
-        }
+        let expiry_error = if self.provider.next_deadline().is_some_and(|at| at <= now) {
+            self.provider.expire(now).err().map(|error| error.message)
+        } else {
+            None
+        };
         // The provider queues one typed update per view change (upsert, close, reset), so an
         // empty drain means the toasts and their history are unchanged. A passive turn then
         // never clones the active views, whose icon pixels would be copied on every wake.
@@ -1087,14 +1143,14 @@ impl NotificationHost {
         if !self.active_dirty {
             // History-only changes (dismiss, mute, DND, clear) still reproject the centre.
             self.refresh_center(runtime, None)?;
-            return Ok(());
+            return expiry_error.map_or(Ok(()), Err);
         }
         self.active_dirty = false;
         let active = self.provider.active();
         self.refresh_center(runtime, Some(&active))?;
         let next = active.into_iter().last();
         if self.visible == next {
-            return Ok(());
+            return expiry_error.map_or(Ok(()), Err);
         }
         self.visible.clone_from(&next);
         self.project_icon(runtime, next.as_ref())?;
@@ -1144,7 +1200,7 @@ impl NotificationHost {
                 .hide(self.surface)
                 .map_err(|error| format!("hide notification: {error:?}"))?;
         }
-        Ok(())
+        expiry_error.map_or(Ok(()), Err)
     }
 
     /// Publishes the earliest toast expiry as the reactor wake, keeping any earlier deadline.

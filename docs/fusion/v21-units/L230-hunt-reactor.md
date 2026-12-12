@@ -11,7 +11,7 @@ Defect hunt in reactor event sources (fd registration, EINTR, timer drift, wake 
 
 - Route: `flamewm-source-first`, `flamewm-semantic-modularization`, `flamewm-rust-systems`, and `no-adhoc-scripts`; version is `0.2.48` from `Cargo.toml`, edition 2024 and MSRV 1.89. Read the applicable governance, handoff, architecture, contracts, routes, and source files. `.vendor/**` was absent, so no upstream precedent was used.
 - `crates/flamewm-reactor/src/child_pipe.rs:470-488`: `poll` returning `EINTR` was treated as not writable. A signal interrupting a partial socket-line write therefore caused a false timeout and stream shutdown instead of retrying within the existing patience deadline. Retry `EINTR` against the remaining deadline.
-- `crates/flamewm-reactor/src/lib.rs:148-161`: an overflowing `Instant::checked_add(wait)` returned `now`, making a repeating timer immediately due after an exceptionally large delay. Fallback schedules from the original anchor where representable, otherwise a bounded future retry.
+- `crates/flamewm-reactor/src/lib.rs:148-161`: an overflowing `Instant::checked_add(wait)` returned `now`, making a repeating timer immediately due after an exceptionally large delay. Fallback schedules a bounded future retry where representable.
 - `crates/flamewm-reactor/src/timeline.rs:143-179`: `start_towards` accepted out-of-range or non-finite spans; zero-duration progress returned the invalid target directly, violating the documented `[0, 1]` progress contract. Clamp finite endpoints and map non-finite endpoints to zero.
 - Changed files:
   - `crates/flamewm-reactor/src/child_pipe.rs` — preserve the socket write wait across interrupted polls.

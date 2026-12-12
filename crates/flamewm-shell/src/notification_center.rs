@@ -6,7 +6,9 @@
 use std::time::{Duration, Instant};
 
 use flamewm_integrations_linux::notification_history::NotificationHistory;
-use flamewm_integrations_linux::notifications::{NotificationAction, NotificationUrgency};
+use flamewm_integrations_linux::notifications::{
+    NotificationAction, NotificationUrgency, NotificationView,
+};
 
 /// Width of a row's progress track in px: the row content width at the 380 px centre.
 pub const CENTER_METER_WIDTH: f32 = 296.0;
@@ -221,6 +223,28 @@ pub fn hide_inactive_actions(view: &mut CenterView, is_active: impl Fn(u32) -> b
         if !is_active(item.notification_id) {
             item.actions.clear();
         }
+    }
+}
+
+/// Removes controls that no longer match the live notification after an in-place replacement.
+pub fn hide_unavailable_actions(view: &mut CenterView, active: &[NotificationView]) {
+    for item in view
+        .groups
+        .iter_mut()
+        .flat_map(|group| group.items.iter_mut())
+    {
+        let Some(notification) = active.iter().find(|entry| entry.id == item.notification_id) else {
+            item.actions.clear();
+            item.default_action = false;
+            continue;
+        };
+        item.actions.retain(|action| {
+            notification
+                .actions
+                .iter()
+                .any(|current| current.key == action.key)
+        });
+        item.default_action &= notification.default_action;
     }
 }
 
