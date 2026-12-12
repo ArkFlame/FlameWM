@@ -9,19 +9,18 @@ use flamewm_shell_core::{AudioPopoverModel, AudioView};
 
 use super::super::intent::StatusIntent;
 
-/// Maximum audio rows a popover page can show. The compiled audio template
-/// currently exposes only summary nodes, so paging selects which model rows
-/// are visible to callers; the model itself is never truncated.
-pub const AUDIO_SLOT_COUNT: usize = 3;
+/// Rows materialized by the audio popup template on each paged view.
+pub const AUDIO_SLOT_COUNT: usize = AUDIO_POPUP_ROWS;
 
 /// One explicit boost press on a mixer row, in percent.
 pub const AUDIO_BOOST_STEP: u8 = 10;
 
 /// Rows materialized by the Audio Volume popup template (`audio-slot-1..4`).
 pub const AUDIO_POPUP_ROWS: usize = 4;
-/// Pixel height of one popup row group and of the scrolling list viewport.
-pub const AUDIO_ROW_HEIGHT: u32 = 84;
-pub const AUDIO_LIST_VIEWPORT: u32 = AUDIO_ROW_HEIGHT * AUDIO_POPUP_ROWS as u32;
+/// Vertical pitch of one popup row group, including its 8px CSS bottom margin.
+pub const AUDIO_ROW_HEIGHT: u32 = 92;
+/// Pixel height of `#audio-list` in `ui/shell/audio.html`.
+pub const AUDIO_LIST_VIEWPORT: u32 = 336;
 /// Slider track left edge and width in popup coordinates (see audio.html).
 pub const AUDIO_TRACK_X: f32 = 58.0;
 pub const AUDIO_TRACK_WIDTH: f32 = 350.0;
@@ -349,15 +348,24 @@ pub fn system_action_for_row(
                     _ => return None,
                 }
             } else {
-                // Legacy `endpoint:<id>`: resolve through the endpoint that
-                // owns the numeric id, so the result always matches row
-                // identity instead of first-match order.
+                // Legacy `endpoint:<id>` resolves sink-first, matching the
+                // documented compatibility rule when sink/source ids overlap.
                 let id = rest.parse::<u32>().ok()?;
                 let endpoint = snapshot
                     .audio
                     .endpoints()
                     .iter()
-                    .find(|endpoint| endpoint.id == id)?;
+                    .find(|endpoint| {
+                        endpoint.id == id
+                            && endpoint.kind == flamewm_api::system::AudioEndpointKind::Sink
+                    })
+                    .or_else(|| {
+                        snapshot
+                            .audio
+                            .endpoints()
+                            .iter()
+                            .find(|endpoint| endpoint.id == id)
+                    })?;
                 (endpoint.kind, id)
             };
         snapshot
