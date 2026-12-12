@@ -268,7 +268,7 @@ struct PathIndex { revision: u64, rows: HashMap<PathBuf, usize> }
 /// One rubber-band drag. `base` is the selection frozen at press; `applied` is the window band last
 /// written on top of it, with the state it was cut from (the basis that decides incremental or full).
 #[derive(Clone, Debug)]
-struct BandDrag { base: HashSet<PathBuf>, pre: HashSet<PathBuf>, applied: Option<BandApplied> }
+struct BandDrag { base: HashSet<PathBuf>, pre: HashSet<PathBuf>, applied: Option<BandApplied>, additive: bool }
 
 #[derive(Clone, Debug)]
 struct BandApplied { rows: Option<(usize, usize)>, scroll: usize, search: String, revision: u64, selected_len: usize }
@@ -457,18 +457,25 @@ impl Tab {
     }
     /// Freezes the base of a rubber-band drag at press. A plain press (`additive` false) replaces the
     /// selection, as the release always has, so its base is empty and the selection clears now.
-    /// `additive` keeps the current selection as the base instead; no caller passes it yet.
+    /// `additive` keeps the current selection as the base instead; a Ctrl/Shift modified press uses
+    /// it, mirroring the desktop's `blank_press_clears` contract.
     pub fn band_begin(&mut self, additive: bool) {
         let pre = self.selected_paths.clone();
         let base = if additive { pre.clone() } else { self.clear_selection(); HashSet::new() };
-        self.band = Some(BandDrag { base, pre, applied: None });
+        self.band = Some(BandDrag { base, pre, applied: None, additive });
+    }
+
+    /// Whether the drag in progress is additive (a Ctrl/Shift modified press). A modified press that
+    /// never moved keeps the selection instead of clearing it on release.
+    #[must_use] pub fn band_additive(&self) -> bool {
+        self.band.as_ref().is_some_and(|drag| drag.additive)
     }
     /// Applies the drag's window band (inclusive slots from the scroll offset; `None` for a click)
     /// on top of the base. While the basis holds (same scroll, query, listing and selection size as
     /// the last write) only rows in the symmetric difference with the last band are toggled. Otherwise
     /// the window is rewritten from the base. Returns true when the applied rows changed.
     pub fn band_update(&mut self, desired: Option<(usize, usize)>, rows: usize) -> bool {
-        let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), pre: HashSet::new(), applied: None });
+        let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), pre: HashSet::new(), applied: None, additive: false });
         let start = self.window_start(rows);
         let window_len = self.visible_slice(start, rows).len();
         let wanted = desired.and_then(|(a, b)| {
@@ -517,7 +524,9 @@ impl Tab {
         self.reconcile_selection();
     }
     /// Release commits the drag. A click under 5px (`desired` None) clears the selection. Otherwise the
-    /// final band is applied, and its first row becomes the selection and the anchor.
+    /// final band is applied, and its first row becomes the selection and the anchor. A band that
+    /// ends past the last window row selects nothing there, so the focus falls back to the rows the
+    /// drag kept (an additive base) or to no row at all; it never names a row outside the band.
     pub fn band_release(&mut self, desired: Option<(usize, usize)>, rows: usize) {
         if desired.is_none() {
             self.band = None;
@@ -526,9 +535,17 @@ impl Tab {
         }
         self.band_update(desired, rows);
         self.band = None;
-        let first = desired.and_then(|(lo, _)| self.visible_path_at(self.window_start(rows) + lo));
-        self.selected = first.clone();
-        self.anchor = first;
+        let start = self.window_start(rows);
+        let window_len = self.visible_slice(start, rows).len();
+        let first = desired.and_then(|(a, b)| {
+            let lo = a.min(b);
+            (lo < window_len).then(|| self.visible_path_at(start + lo)).flatten()
+        });
+        let kept = self.selected.clone().filter(|path| self.selected_paths.contains(path))
+            .or_else(|| self.selected_paths.iter().min().cloned());
+        let focus = first.or(kept);
+        self.selected = focus.clone();
+        self.anchor = focus;
     }
     /// Entries that pass the search filter, in list order.
     pub fn visible(&self) -> impl Iterator<Item=&Entry> + '_ {

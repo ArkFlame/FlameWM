@@ -185,10 +185,14 @@ impl ExplorerApp {
                 match e.phase {
                     UiActionPhase::Press if e.button==1 && e.inside && (SIDEBAR_WIDTH..).contains(&e.x) => {
                         self.context=None;
+                        // A blank press starts a fresh double-click window; a stale row click from
+                        // before must not turn the next row click into a double click.
+                        self.last_click=None;
                         let p=self.clamp_to_list(e.x,e.y);
                         self.rubber=Some((p,p));
-                        // Plain press: the base is empty, so the selection follows the band from here on.
-                        self.model.tab_mut().band_begin(false);
+                        // Ctrl/Shift keep the selection as the band's base (blank_press_clears in
+                        // flamewm-desktop-core); a plain press clears it and the band replaces it.
+                        self.model.tab_mut().band_begin(e.ctrl_down() || e.shift_down());
                     },
                     UiActionPhase::Motion => if let Some((start,_))=self.rubber {
                         let p=self.clamp_to_list(e.x,e.y);
@@ -203,7 +207,14 @@ impl ExplorerApp {
                             let end=self.clamp_to_list(e.x,e.y);
                             let top=list_top(self.model.tabs.len()>1);
                             let rows=self.visible_rows();
-                            self.model.tab_mut().band_release(rubber_rows(start,end,top,rows),rows);
+                            let desired=rubber_rows(start,end,top,rows);
+                            // A modified press that never became a band keeps the selection
+                            // (blank_release_keeps_selection); a plain click clears it.
+                            if desired.is_none() && self.model.tab().band_additive() {
+                                self.model.tab_mut().band_cancel();
+                            } else {
+                                self.model.tab_mut().band_release(desired,rows);
+                            }
                         }
                     },
                     _=>{},

@@ -162,6 +162,14 @@ impl Finder {
         }
         let len = self.item_count();
         self.selected = self.selected.min(len.saturating_sub(1));
+        // A watcher batch or a late app/frecency answer can shrink the list without a query edit
+        // (`refresh` resets the window; this path does not). Keep the selection inside the painted
+        // window so the rows never go blank while results still exist above it.
+        if self.selected < self.first {
+            self.first = self.selected;
+        } else if self.selected >= self.first + ROW_SLOTS {
+            self.first = self.selected + 1 - ROW_SLOTS;
+        }
     }
 
     /// Quick rows above the file results: calculator answer, applications, then system actions.
