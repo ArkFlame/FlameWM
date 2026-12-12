@@ -67,13 +67,18 @@ pub fn project_calendar(
             let grid = state
                 .grid(today)
                 .ok_or_else(|| "invalid calendar month".to_owned())?;
-            let (mut cell_id, mut marker) = (String::new(), String::new());
+            let (mut cell_id, mut marker, mut day_text) =
+                (String::new(), String::new(), String::new());
             for (index, cell) in grid.cells.iter().enumerate() {
                 cell_id.clear();
                 let _ = write!(cell_id, "calendar-day-{}", index + 1);
                 marker.clear();
                 let _ = write!(marker, "calendar-day-{}-marker", index + 1);
-                document.text(&marker, cell.day.to_string())?;
+                // One reused buffer for all 42 day labels: the projection runs per calendar
+                // action, and `to_string` per cell allocated one String each time.
+                day_text.clear();
+                let _ = write!(day_text, "{}", cell.day);
+                document.text_ref(&marker, &day_text)?;
                 let current = cell.month_kind == flamewm_shell_core::CalendarMonth::Current;
                 document.foreground(&marker, if current { CURRENT_FG } else { ADJACENT_FG })?;
                 let is_today = cell.today && cell.year == grid.year && cell.month == grid.month;
