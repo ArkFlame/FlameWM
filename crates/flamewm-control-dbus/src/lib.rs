@@ -15,6 +15,7 @@ use dbus::arg::messageitem::MessageItem;
 use dbus::arg::{ArgType, Iter, IterAppend};
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType, Signature};
+use flamewm_api::geometry::Rect;
 use flamewm_api::ports::EnginePorts;
 use flamewm_api::resource_status::StatusPublisher;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -36,6 +37,7 @@ pub struct ControlServer {
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
+    pending_marquee: RefCell<std::collections::HashMap<String, Rect>>,
     published: RefCell<PublishedState>,
     /// WM-owned status publisher; `None` until the WM attaches one, so `Status` is Unavailable.
     resource_status: Option<StatusPublisher>,
@@ -50,6 +52,7 @@ impl ControlServer {
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
+            pending_marquee: RefCell::new(std::collections::HashMap::new()),
             published: RefCell::new(PublishedState::default()),
             resource_status: None,
         })
@@ -75,9 +78,10 @@ impl ControlServer {
         let dispatcher = &self.dispatcher;
         let capture_owner = &self.capture_owner;
         let marquee_owner = &self.marquee_owner;
+        let pending_marquee = &self.pending_marquee;
         let published = &self.published;
         let resource_status = self.resource_status.as_ref();
-        pump.on_ready(|message| {
+        let handled = pump.on_ready(|message| {
             // Any owner change (a subscriber joined, left or was replaced) clears the payload cache,
             // so the next snapshot reaches the new peer instead of being dropped as a repeat.
             if is_name_owner_changed(message) {
@@ -85,6 +89,7 @@ impl ControlServer {
             }
             if let Some(name) = name_owner_lost(message) {
                 release_lost_capture_owner(dispatcher, host, capture_owner, &name);
+                pending_marquee.borrow_mut().remove(&name);
                 if marquee_owner.borrow_mut().owner_lost(&name) {
                     host.desktop_marquee_end();
                 }
@@ -102,6 +107,7 @@ impl ControlServer {
                 host,
                 capture_owner,
                 marquee_owner,
+                pending_marquee,
                 resource_status,
                 message,
                 now_ms,
@@ -124,7 +130,20 @@ impl ControlServer {
                 let _ = pump.send(message.error(&name, &text));
             }
             MessageDisposition::Handled
-        })
+        })?;
+        // Trailing delivery: only the newest staged marquee rect per sender reaches the host once
+        // this drain ends, so a burst of updates costs one dispatch and the band never lags a drag.
+        let staged: Vec<Rect> = pending_marquee
+            .borrow_mut()
+            .drain()
+            .map(|(_, rect)| rect)
+            .collect();
+        for rect in staged {
+            dispatcher
+                .dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
+                .map_err(to_flame_error)?;
+        }
+        Ok(handled)
     }
 
     #[must_use]
@@ -185,6 +204,7 @@ fn handle_call<E: EnginePorts>(
     host: &mut PlatformHost<E>,
     capture_owner: &RefCell<CaptureOwner>,
     marquee_owner: &RefCell<MarqueeOwner>,
+    pending_marquee: &RefCell<std::collections::HashMap<String, Rect>>,
     resource_status: Option<&StatusPublisher>,
     message: &Message,
     now_ms: u64,
@@ -221,8 +241,27 @@ fn handle_call<E: EnginePorts>(
             .authorize_update(sender.as_deref().unwrap_or(""))
             .map_err(to_flame_error)?;
     }
-    let marquee_begin_sender = matches!(&request, ControlRequest::DesktopMarqueeBegin { .. })
-        .then(|| sender_name(message));
+    let sender = sender_name(message);
+    if let ControlRequest::DesktopMarqueeUpdate { rect } = &request {
+        pending_marquee.borrow_mut().insert(sender, *rect);
+        let reply = if message.get_no_reply() {
+            None
+        } else {
+            let response = ControlResponse::Unit;
+            let encoded = encode_reply(&call, &response).map_err(to_flame_error)?;
+            let mut output = message.method_return();
+            append_wire_values(&mut output, encoded.values)?;
+            Some(output)
+        };
+        return Ok((reply, Vec::new()));
+    }
+    if let Some(rect) = pending_marquee.borrow_mut().remove(&sender) {
+        dispatcher
+            .dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
+            .map_err(to_flame_error)?;
+    }
+    let marquee_begin_sender =
+        matches!(&request, ControlRequest::DesktopMarqueeBegin { .. }).then_some(sender);
     let marquee_end = matches!(&request, ControlRequest::DesktopMarqueeEnd);
     let settings_keys = settings_signal_keys(&request);
     // Only the request *kind* is needed after dispatch; cloning the whole request (settings

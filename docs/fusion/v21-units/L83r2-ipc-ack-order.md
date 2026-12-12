@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L83r2-ipc-ack-order
 
 ## Ownership (EXTENDED by parent; this answers your hub request)
@@ -14,3 +14,11 @@ control-core/src/lib.rs:241 documents DesktopMarqueeUpdate as "Coalesced by the 
 4. Set marker V21-DONE and list files, plus honest note that nothing compiled.
 
 ## Evidence
+
+- `crates/flamewm-control-dbus/src/lib.rs`: source trace confirmed `ControlServer::on_ready` is the callback entry and has no timer/idle flush; updates are now authorized, coalesced to one `Rect` per sender, and immediately return the normal `Unit` reply. Any subsequent decoded non-update request from that sender flushes the latest update before dispatch. Owner loss discards its staged rect before ending the marquee.
+- `crates/flamewm-control-core/src/lib.rs:241-246`: Update is documented no-result and Begin/End return `Unit`; no core helper was needed.
+- Architecture: control D-Bus owns this IPC ordering; the dispatcher remains the typed product facade and host mutation owner.
+- Route skills loaded: `flamewm-source-first`, `flamewm-rust-systems`, `flamewm-semantic-modularization`, `flamewm-parallel-execution`, `no-adhoc-scripts`.
+- Commands: bounded Read/rg inspection only; no git, build, formatting, or tests by instruction.
+- Remaining: no existing timer/idle entry was present in `ControlServer`; trailing delivery therefore occurs at the next same-sender non-update call. Nothing compiled or tested.
+- Next worst source-confirmed issue: idle sender with no later request leaves its final staged rectangle unapplied; future acceptance should observe latest-only delivery, immediate superseded acknowledgements, Begin/End ordering, sender isolation, and cleanup after owner loss.

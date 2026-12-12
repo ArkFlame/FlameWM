@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L79r2-explorer-scroll-strips (retry 2, scope reduced)
 
 ## Ownership
@@ -15,3 +15,13 @@ Retry 1 found no canonical slot-to-absolute-index mapping and stopped. Do not st
 5. Mark V21-DONE with files; state nothing compiled. If after real effort only step 1 lands, that still counts as useful: mark DONE and list step 3 as next.
 
 ## Evidence
+Status: partial; step 1 landed. No `.vendor` precedent used; this is a minimal canonical mapping of the existing projection arithmetic.
+
+Files changed:
+- `crates/flamewm-explorer/src/app/projection.rs` — added `slot_index(first_visible, slot)` for full row projection and thumbnail ownership; full projection uses checked subtraction so origin-zero slot 0 remains empty while slot 1 maps to window index 0.
+
+Not compiled, tested, or run, as required by the source-only task.
+
+Next worst problems: implement the entering-slot strip update only after safe row identity and thumbnail ownership can be established; until then retain full projection as the fallback.
+
+Future acceptance observations (not tests): verify full projection, marquee hit-testing, and thumbnail ownership continue to agree on the slot-to-entry mapping; then establish that incremental updates preserve those same identities and fall back on every uncertainty condition.
