@@ -107,20 +107,72 @@ pub(super) struct RowKey {
 }
 
 impl RowKey {
+    /// True when the row already painted for this slot matches `next` in every paint input.
+    fn matches(&self, next: &RowPaint<'_>) -> bool {
+        self.item.as_ref() == next.item
+            && self.query.as_str() == next.query
+            && self.list_revision == next.list_revision
+            && self.index_revision == next.index_revision
+            && self.age == next.age
+            && self.selected == next.selected
+            && self.tiles == next.tiles
+            && self.palette == next.palette
+    }
+
     /// True when the row already painted for this slot still shows the same content and only the
     /// selection fill flipped. Such a slot repaints one background instead of its text, icon and
     /// segments.
-    fn only_selection_differs(&self, next: &Self) -> bool {
+    fn only_selection_differs(&self, next: &RowPaint<'_>) -> bool {
         self.item.is_some()
             && self.selected != next.selected
-            && self.item == next.item
-            && self.query == next.query
+            && self.item.as_ref() == next.item
+            && self.query.as_str() == next.query
             && self.list_revision == next.list_revision
             && self.index_revision == next.index_revision
             && self.age == next.age
             && self.tiles == next.tiles
             && self.palette == next.palette
     }
+}
+
+/// Borrowed paint inputs of one visible slot. Comparing through this view keeps skipped rows
+/// allocation-free: an owned `RowKey` is built only for a slot that actually changes.
+struct RowPaint<'a> {
+    item: Option<&'a Item>,
+    query: &'a str,
+    list_revision: u64,
+    index_revision: u64,
+    age: i64,
+    selected: bool,
+    tiles: bool,
+    palette: Palette,
+}
+
+impl<'a> From<RowPaint<'a>> for RowKey {
+    fn from(paint: RowPaint<'a>) -> Self {
+        Self {
+            item: paint.item.cloned(),
+            query: paint.query.to_owned(),
+            list_revision: paint.list_revision,
+            index_revision: paint.index_revision,
+            age: paint.age,
+            selected: paint.selected,
+            tiles: paint.tiles,
+            palette: paint.palette,
+        }
+    }
+}
+
+/// What the footer line shows: the selected row's identity through list/index revisions and its
+/// relative-age step. Equal to the last painted key means the document already has this text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SelectionKey {
+    list_revision: u64,
+    hits_revision: u64,
+    /// Selected row for an entry; `usize::MAX` when the footer is empty.
+    row: usize,
+    /// Relative-age step of the entry's modified time, or 0 for an empty footer.
+    age: i64,
 }
 
 /// Step of the relative age text in a row's meta line: it changes exactly when
@@ -241,10 +293,9 @@ impl Finder {
         // Folder choices depend on live filesystem state; command rows are static and can use the
         // same per-row cache as file results.
         let cacheable = !matches!(mode, Mode::Scopes(_));
-        let mut row_keys = self.row_keys.clone();
         if !cacheable {
             self.rows_key = None;
-            row_keys.fill(None);
+            self.row_keys.fill(None);
         } else if self.rows_key.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -288,6 +339,9 @@ impl Finder {
         let mut meta = String::new();
         let mut parent = String::new();
         let mut icon_id = String::with_capacity(24);
+        // Keys of the slots painted by this pass. They are committed after the index guard drops:
+        // reading the previous keys while comparing needs no clone of the whole array.
+        let mut changed: [Option<RowKey>; ROW_SLOTS] = std::array::from_fn(|_| None);
         for slot in 0..ROW_SLOTS {
             let position = self.first + slot;
             let item = match &mode_items {
@@ -303,25 +357,25 @@ impl Finder {
                     .map_or(0, |entry| age_step(entry.modified, now)),
                 _ => 0,
             };
-            let row_key = cacheable.then(|| RowKey {
-                item: item.clone(),
-                query: self.query.clone(),
+            let next = RowPaint {
+                item: item.as_ref(),
+                query: &self.query,
                 list_revision: key.list_revision,
                 index_revision: key.index_revision,
                 age,
                 selected,
                 tiles,
                 palette: self.palette,
-            });
-            let mut selection_only = false;
-            if let Some(next) = &row_key {
-                match row_keys[slot].as_ref() {
-                    Some(cached) if cached == next => continue,
-                    Some(cached) => selection_only = cached.only_selection_differs(next),
-                    None => {}
-                }
+            };
+            let cached = if cacheable {
+                self.row_keys[slot].as_ref()
+            } else {
+                None
+            };
+            if cached.is_some_and(|cached| cached.matches(&next)) {
+                continue;
             }
-            if selection_only {
+            if cached.is_some_and(|cached| cached.only_selection_differs(&next)) {
                 paint_row_fill(doc, slot, selected, tiles)?;
             } else {
                 let scratch = RowScratch {
@@ -338,12 +392,16 @@ impl Finder {
                     self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
                 }
             }
-            if let Some(row_key) = row_key {
-                row_keys[slot] = Some(row_key);
+            if cacheable {
+                changed[slot] = Some(RowKey::from(next));
             }
         }
         drop(view);
-        self.row_keys = row_keys;
+        for (slot, row_key) in changed.into_iter().enumerate() {
+            if let Some(row_key) = row_key {
+                self.row_keys[slot] = Some(row_key);
+            }
+        }
         self.rows_key = cacheable.then_some(key);
         Ok(())
     }
@@ -528,33 +586,64 @@ impl Finder {
     }
 
     pub(super) fn paint_status(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let view = self.view();
-        let text = if self.walking {
-            format!("Indexing · {} files", format::count(view.len()))
-        } else if view.truncated {
-            format!("{} files · index limit reached", format::count(view.len()))
-        } else {
-            format!("{} files", format::count(view.len()))
+        // (walking, truncated, entries): everything the index status text shows.
+        let status = {
+            let view = self.view();
+            (self.walking, view.truncated, view.len())
         };
-        doc.text("status", text)?;
+        if self.status_key != Some(status) {
+            let (walking, truncated, len) = status;
+            let text = if walking {
+                format!("Indexing · {} files", format::count(len))
+            } else if truncated {
+                format!("{} files · index limit reached", format::count(len))
+            } else {
+                format!("{} files", format::count(len))
+            };
+            doc.text("status", text)?;
+            self.status_key = Some(status);
+        }
+        let now = now_secs();
+        let key = self.selection_key_at(now);
+        if self.selection_key == Some(key) {
+            return Ok(());
+        }
         // Only the selected result's already-indexed fields are read: no stat or preview work.
-        let selected = match self.selected_item() {
-            Some(Item::Entry(position)) => self
-                .ranked_entry(&view, position)
-                .map(|entry| (entry.path.clone(), entry.is_dir, entry.size, entry.modified)),
-            _ => None,
+        let selected = {
+            let view = self.view();
+            match self.selected_item() {
+                Some(Item::Entry(position)) => self
+                    .ranked_entry(&view, position)
+                    .map(|entry| (entry.path.clone(), entry.is_dir, entry.size, entry.modified)),
+                _ => None,
+            }
         };
-        drop(view);
         // The text node keeps its last value, so the buffer is reused instead of allocated.
         let mut selection = std::mem::take(&mut self.selection_text);
         selection.clear();
         if let Some((path, is_dir, size, modified)) = selected {
             format::path_for_display_into(&path, &self.home, &mut selection);
             selection.push_str(" · ");
-            meta_into(is_dir, size, modified, now_secs(), &mut selection);
+            meta_into(is_dir, size, modified, now, &mut selection);
         }
         self.selection_text = selection;
+        self.selection_key = Some(key);
         doc.text_ref("selection", &self.selection_text)
+    }
+
+    /// Content key of the footer line for the current selection at `now`.
+    fn selection_key_at(&self, now: i64) -> SelectionKey {
+        let view = self.view();
+        let entry = match self.selected_item() {
+            Some(Item::Entry(position)) => self.ranked_entry(&view, position),
+            _ => None,
+        };
+        SelectionKey {
+            list_revision: self.list_revision,
+            hits_revision: self.hits_revision,
+            row: entry.map_or(usize::MAX, |_| self.selected),
+            age: entry.map_or(0, |entry| age_step(entry.modified, now)),
+        }
     }
 
     pub(super) fn paint_overlays(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {

@@ -90,7 +90,7 @@ fn home_prefix_len(path: &str, home: &str) -> Option<usize> {
     (!home.is_empty()
         && path.starts_with(home)
         && (path.len() == home.len() || path.as_bytes()[home.len()] == b'/'))
-    .then_some(home.len())
+        .then_some(home.len())
 }
 
 /// Appends the parent folder for display to `out`: the home folder collapses to `~`.

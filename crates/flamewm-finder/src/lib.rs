@@ -222,8 +222,12 @@ struct Finder {
     rows_key: Option<paint::RowsKey>,
     /// Previous projection key for each visible result slot.
     row_keys: [Option<paint::RowKey>; ROW_SLOTS],
+    /// Footer content key of the last paint; equal means the line is unchanged.
+    selection_key: Option<paint::SelectionKey>,
     /// Footer text for the selected result; a reused buffer filled from indexed entry fields only.
     selection_text: String,
+    /// Index state shown by the status text; equal means the text node is unchanged.
+    status_key: Option<(bool, bool, usize)>,
 }
 
 fn now_secs() -> i64 {
@@ -587,6 +591,8 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                             app.accept_changes();
                         }
                         app.rows_key = None;
+                        app.status_key = None;
+                        app.selection_key = None;
                         app.paint(doc)
                     } else {
                         Ok(())

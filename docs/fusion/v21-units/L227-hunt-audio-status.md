@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L227-hunt-audio-status
 
 ## Ownership
@@ -18,7 +18,7 @@ Defect hunt in taskbar status audio.rs (slider mapping, boost, row ordering, mut
   - `audio.rs:15`: pagination used three rows although the compiled popup provides four (`audio-slot-1..4`); a four-item model was split across a phantom second page. `AUDIO_SLOT_COUNT` now shares `AUDIO_POPUP_ROWS`.
   - `audio.rs:23`: scroll offsets advanced 84px while each CSS row occupies 84px plus an 8px bottom margin; scrolling one row left the prior row's last 8px onscreen while routing/projection had already advanced. Row pitch now includes the margin (92px).
   - `audio.rs:354-366`: legacy `endpoint:<id>` selected the first matching endpoint, so a source listed before a same-ID sink routed legacy output controls to the microphone. Resolution is now sink-first with source fallback.
-- Status: partial (three source-confirmed fixes landed; source-only verification deliberately excluded).
+- Status: landed (three source-confirmed fixes; source-only verification deliberately excluded).
 - Files changed:
   - `crates/flamewm-shell/src/taskbar/status/audio.rs` — corrected page capacity, scroll pitch, and legacy duplicate-ID resolution.
   - `docs/fusion/v21-units/L227-hunt-audio-status.md` — recorded route, evidence, defects, and deferred acceptance.

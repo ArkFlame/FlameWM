@@ -140,3 +140,29 @@ several sampler ticks; a real ancestor `cpu.max` shrink must still release the l
 precedent was used: this is FlameWM-owned cgroup accounting. Nothing was compiled or tested in
 this source-only phase.
 
+## V21 rerun (fresh source scan)
+
+Status: UNVERIFIED — no useful production-code repair was justified by this scan; checks and
+runtime validation remain prohibited.
+
+Owned production source re-read:
+- `resource_facts.rs:182-225` excludes this runner's quota from capacity only while a recorded
+  lease exists, and rejects malformed, overlapping, out-of-order, and overflowing cpuset lists.
+- `resource_runner.rs:457-485,638-679` releases leases on session replacement and synchronizes
+  leased state into fact snapshots. Quota read/set/clear paths journal before mutation, clear
+  abandoned writes, and retry failed clears (`resource_runner.rs:930-1032,1245-1298`).
+- `resource_backend.rs:120-135` still has a redundant `QuotaGate.enabled` field: construction
+  always stores `true`, because false returns `None`. This is dead state, not a reachable unsafe
+  authorization path; removing it would be cosmetic and is deferred.
+- The persisted `backgroundQuotaPercent` still does not reach the sampler's fixed
+  `10_000/100_000` request (`flamewm-api/src/resource_sampler.rs:619-628`). The prior scan
+  correctly identifies that changing it alters the V20 admission/budget contract; the allowed
+  integration source paths cannot resolve that API/design decision. No speculative change made.
+
+Changed files: this unit only; records this rerun and the evidence for deferring the two known
+items. Blockers: percent semantics require an explicit design/API decision outside owned paths.
+Next worst issues: resolve that contract, then remove the redundant gate flag if desired. Future
+acceptance observations (not tests): absent opt-in stays unable to open quota authority; enabled
+percentage semantics must agree across settings, preference, admission budget and applied lease;
+existing clear/recovery behavior must remain intact. Nothing was compiled or tested.
+
