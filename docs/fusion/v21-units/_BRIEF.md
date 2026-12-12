@@ -9,3 +9,4 @@ Finish by appending to your unit file: Status (landed/partial), files changed wi
 Final report: one short paragraph (files, what changed, residual risk). State plainly that nothing was compiled or tested.
 
 UI specimen (static, disposable, browser CSS is illustrative only; map to native constructs): docs/fusion/V21-UI-REFERENCE.html — panels Connections, Volume, Settings, Task Manager, component states. Read it with Read/rg only; never open it in a browser.
+Read ./FLAMEWM_V0.0.21_UI_REFERENCE.html (repo root; identical copy at docs/fusion/V21-UI-REFERENCE.html) BEFORE any UI edit, and reproduce its design in native components; it is a mock only.
