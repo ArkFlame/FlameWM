@@ -7,3 +7,5 @@ Method: SCAN current source (not old notes) -> trace hot path / data flow -> eva
 Reference-first: look in .vendor/** (plasma-desktop, plasma-workspace, cosmic-epoch, kwin-master, labwc, icewm, gamescope, etc.) before inventing; record path+revision+license of anything you learn from in your unit file's Evidence section. No blind copy.
 Finish by appending to your unit file: Status (landed/partial), files changed with 1-line purpose each, blockers, next worst problems found, and future acceptance observations (not tests). Then replace the line `V21-OPEN` at the top of the unit file with `V21-DONE` ONLY if you landed useful code; otherwise leave it open and explain.
 Final report: one short paragraph (files, what changed, residual risk). State plainly that nothing was compiled or tested.
+
+UI specimen (static, disposable, browser CSS is illustrative only; map to native constructs): docs/fusion/V21-UI-REFERENCE.html — panels Connections, Volume, Settings, Task Manager, component states. Read it with Read/rg only; never open it in a browser.
