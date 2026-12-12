@@ -457,6 +457,9 @@ impl ShellLoop {
             if let Some(reveal) = self.dock_stage.reveal.take() {
                 let _ = runtime.destroy(reveal);
             }
+            if let Some(label) = self.dock_stage.label.take() {
+                let _ = runtime.destroy(label);
+            }
             self.dock_stage = DockStage::default();
             return;
         }
@@ -474,6 +477,17 @@ impl ShellLoop {
         }
         let snapshot = self.shell.snapshot();
         let Some(panel) = snapshot.panels.panels.first() else {
+            if let Some(surface) = self.dock_surface {
+                let _ = runtime.hide(surface);
+            }
+            if let Some(reveal) = self.dock_stage.reveal {
+                let _ = runtime.hide(reveal);
+            }
+            if let Some(label) = self.dock_stage.label {
+                let _ = runtime.hide(label);
+            }
+            self.dock_stage.mapped = Some((false, false));
+            self.dock_stage.label_shown = None;
             return;
         };
         let Some(output) = snapshot
@@ -482,6 +496,17 @@ impl ShellLoop {
             .iter()
             .find(|o| o.id == panel.output)
         else {
+            if let Some(surface) = self.dock_surface {
+                let _ = runtime.hide(surface);
+            }
+            if let Some(reveal) = self.dock_stage.reveal {
+                let _ = runtime.hide(reveal);
+            }
+            if let Some(label) = self.dock_stage.label {
+                let _ = runtime.hide(label);
+            }
+            self.dock_stage.mapped = Some((false, false));
+            self.dock_stage.label_shown = None;
             return;
         };
         // Pinned apps missing from the shell snapshot fall back to the shared launcher catalog. It is
@@ -739,6 +764,9 @@ impl ShellLoop {
                 layout.entries.clone(),
                 squared,
             ));
+            // A rebuilt slot table may put a different app under the stationary pointer.
+            // Drop the old identity until the next real hover event hit-tests the new geometry.
+            self.dock_hover = None;
         }
         self.place_dock(
             runtime,
