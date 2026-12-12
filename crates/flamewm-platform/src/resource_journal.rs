@@ -77,6 +77,18 @@ impl Journal {
     /// # Errors
     /// Returns an error if the path is unsafe or filesystem operations fail.
     pub fn open(runtime_dir: &Path) -> io::Result<Self> {
+        Self::open_inner(runtime_dir, true)
+    }
+
+    /// Opens an existing private journal without creating its directories.
+    ///
+    /// # Errors
+    /// Returns an error if the path is unsafe, absent, insecure, or filesystem operations fail.
+    pub fn open_existing(runtime_dir: &Path) -> io::Result<Self> {
+        Self::open_inner(runtime_dir, false)
+    }
+
+    fn open_inner(runtime_dir: &Path, create: bool) -> io::Result<Self> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut runtime = fs::open(
             if runtime_dir.is_absolute() { "/" } else { "." },
@@ -105,10 +117,12 @@ impl Journal {
             ));
         }
         for name in ["flamewm", "resource-leases"] {
-            match fs::mkdirat(&runtime, name, Mode::from_raw_mode(0o700)) {
-                Ok(()) => fs::fsync(&runtime)?,
-                Err(rustix::io::Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
+            if create {
+                match fs::mkdirat(&runtime, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => fs::fsync(&runtime)?,
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             let dir = fs::openat(&runtime, name, flags, Mode::empty())?;
             let stat = fs::fstat(&dir)?;

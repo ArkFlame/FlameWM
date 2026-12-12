@@ -225,7 +225,7 @@ fn supervise_runner(prefs: Prefs, origin: Instant) -> Supervision {
 fn restore_disabled(origin: Instant) -> Result<Option<SessionMarker>, Refused> {
     let dirs = XdgDirs::from_env();
     let runtime = dirs.runtime_dir().ok_or(Refusal::Io)?;
-    let journal = Journal::open(runtime).map_err(|_| Refusal::Io)?;
+    let journal = Journal::open_existing(runtime).map_err(|_| Refusal::Io)?;
     // An unreadable journal may hold leases, so only a readable empty one skips the sweep.
     let readable_empty = journal
         .try_lock()

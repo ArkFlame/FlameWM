@@ -141,7 +141,7 @@ pub struct SweepReport {
     pub journal_error: Option<io::Error>,
 }
 
-/// Sweeps one session's leases without aborting subsequent steps after a restore failure.
+/// Sweeps one session's leases without aborting later steps after a restore failure.
 #[must_use]
 pub fn run_sweep(
     guard: &LockGuard<'_>,
