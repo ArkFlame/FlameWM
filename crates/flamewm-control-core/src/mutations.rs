@@ -191,20 +191,42 @@ impl ControlMutationQueue {
         let _ = lock_unpoisoned(&self.wake_reader).read(&mut discard);
     }
 
-    /// Submit a mutation; explicit `Busy` when pending plus undrained results fill capacity.
-    /// High-value requests are never silently dropped: the caller owns retry.
+    /// Submit a mutation; adjacent pending volume updates for one live target
+    /// collapse to the latest value. Other requests remain FIFO and capacity
+    /// pressure is reported as `Busy`.
     pub fn submit(&self, lane: MutationLane, request: ControlRequest) -> Result<u64, ControlError> {
         let mut inner = self.lock();
         if inner.closed {
             return Err(busy("mutation queue is shut down"));
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.saturating_add(1).max(1);
+        if let Some(last) = inner.pending.back_mut() {
+            if last.lane == lane
+                && matches!(
+                    (&last.request, &request),
+                    (
+                        ControlRequest::SystemAction {
+                            action: SystemAction::SetVolume(_),
+                            ..
+                        },
+                        ControlRequest::SystemAction {
+                            action: SystemAction::SetVolume(_),
+                            ..
+                        }
+                    )
+                )
+                && same_volume_target(&last.request, &request)
+            {
+                *last = ControlMutation { id, lane, request };
+                return Ok(id);
+            }
         }
         // Undrained results count against capacity too, so a reactor that stops
         // draining cannot grow `results` without bound (at most one job is in flight).
         if inner.pending.len() + inner.results.len() >= inner.capacity {
             return Err(busy("mutation queue is full"));
         }
-        let id = inner.next_id;
-        inner.next_id = inner.next_id.saturating_add(1).max(1);
         inner
             .pending
             .push_back(ControlMutation { id, lane, request });
@@ -320,6 +342,22 @@ impl ControlMutationQueue {
         self.pending_cv.notify_all();
         self.result_cv.notify_all();
     }
+}
+
+fn same_volume_target(left: &ControlRequest, right: &ControlRequest) -> bool {
+    let volume = |request: &ControlRequest| match request {
+        ControlRequest::SystemAction {
+            action: SystemAction::SetVolume(action),
+            ..
+        } => Some(*action),
+        _ => None,
+    };
+    let (Some(left), Some(right)) = (volume(left), volume(right)) else {
+        return false;
+    };
+    left.target == right.target
+        && left.generation == right.generation
+        && left.server_generation == right.server_generation
 }
 
 #[cfg(test)]
