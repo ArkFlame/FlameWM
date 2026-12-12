@@ -29,6 +29,10 @@
     <method name="Status">
       <arg name="snapshot" type="a{sv}" direction="out"/>
     </method>
+    <signal name="StatusChanged">
+      <arg name="available" type="b"/>
+      <arg name="fullscreen_active" type="b"/>
+    </signal>
   </interface>
 
   <!-- Windows -->

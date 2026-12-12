@@ -114,7 +114,8 @@ impl ControlServer {
                     publish_signal(pump, published, &signal)?;
                 }
                 Ok(())
-            });
+            })
+            .and_then(|()| publish_resource_status(pump, published, resource_status));
             if let Err(error) = result
                 && !message.get_no_reply()
                 && let Ok(name) = ErrorName::new(error_name(&error))
@@ -132,7 +133,8 @@ impl ControlServer {
     }
 
     pub fn emit_signal(&self, signal: &ControlSignal) -> FlameResult<()> {
-        publish_signal(&self.pump, &self.published, signal)
+        publish_signal(&self.pump, &self.published, signal)?;
+        publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
     }
 }
 
@@ -467,6 +469,8 @@ struct PublishedState {
     windows: Option<ControlSignal>,
     workspaces: Option<ControlSignal>,
     displays: Option<ControlSignal>,
+    /// Last `ResourceStatusChanged` verdict written; the outer `Some` means one was written.
+    resource: Option<Option<bool>>,
 }
 
 impl PublishedState {
@@ -489,6 +493,9 @@ impl PublishedState {
                 self.workspaces.as_ref() == Some(signal)
             }
             ControlSignal::DisplaysSnapshotChanged { .. } => self.displays.as_ref() == Some(signal),
+            ControlSignal::ResourceStatusChanged { fullscreen_active } => {
+                self.resource == Some(*fullscreen_active)
+            }
             _ => false,
         }
     }
@@ -512,6 +519,9 @@ impl PublishedState {
                 self.workspaces = Some(signal.clone());
             }
             ControlSignal::DisplaysSnapshotChanged { .. } => self.displays = Some(signal.clone()),
+            ControlSignal::ResourceStatusChanged { fullscreen_active } => {
+                self.resource = Some(*fullscreen_active);
+            }
             _ => {}
         }
     }
@@ -524,6 +534,28 @@ fn publish_signal(
     signal: &ControlSignal,
 ) -> FlameResult<()> {
     publish_with(published, signal, || send_signal(pump, signal))
+}
+
+/// Publishes the WM's resource status verdict when it differs from the last one written on this
+/// connection. An unavailable status (no publisher snapshot) is written as `None`, so a consumer
+/// that held `Some(true)` reverts to its window scan instead of keeping a stale verdict.
+fn publish_resource_status(
+    pump: &BusPump,
+    published: &RefCell<PublishedState>,
+    publisher: Option<&StatusPublisher>,
+) -> FlameResult<()> {
+    let Some(publisher) = publisher else {
+        return Ok(());
+    };
+    let fullscreen_active = publisher
+        .snapshot()
+        .ok()
+        .map(|status| status.fullscreen_active());
+    publish_signal(
+        pump,
+        published,
+        &ControlSignal::ResourceStatusChanged { fullscreen_active },
+    )
 }
 
 /// Records the payload only after `send` succeeds, so a failed send leaves the cache untouched and

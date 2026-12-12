@@ -171,19 +171,22 @@ impl ShellLoop {
             ),
         }
         self.tick_auto_location();
-        // Game mode: one decision per tick from the snapshot's focused/fullscreen facts. An edge
+        // Game mode: one decision per tick. The WM's resource-status verdict wins when cached; the
+        // focused-fullscreen window scan decides only while the status is unavailable. An edge
         // forces one clock re-arm and repaint (seconds off while active, back on at exit).
         let game_edge = {
             let snapshot = self.shell.snapshot();
-            self.game_mode
-                .observe(flamewm_shell::game_mode::focused_fullscreen(
-                    snapshot.windows.iter().map(|window| {
+            let verdict = self.game_mode.fullscreen_verdict(|| {
+                flamewm_shell::game_mode::focused_fullscreen(snapshot.windows.iter().map(
+                    |window| {
                         (
                             window.focused,
                             window.state == flamewm_api::window::WindowState::Fullscreen,
                         )
-                    }),
+                    },
                 ))
+            });
+            self.game_mode.observe(verdict)
         };
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;

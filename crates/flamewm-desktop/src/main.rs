@@ -365,7 +365,17 @@ pub fn main() -> Result<(), String> {
     let panel_gate = std::rc::Rc::new(std::cell::RefCell::new(
         output_layout::PanelLayoutGate::default(),
     ));
-    register_workspace_signals(&mut reactor, &state_cell, &panels_dirty, &panel_gate);
+    let game_facts = std::rc::Rc::new(std::cell::Cell::new(GameFacts {
+        scheduler: None,
+        window_scan: game_mode,
+    }));
+    register_workspace_signals(
+        &mut reactor,
+        &state_cell,
+        &panels_dirty,
+        &panel_gate,
+        &game_facts,
+    );
     let workspace_mutations = match MutationDispatcher::start(BusKind::Session, 16) {
         Ok(dispatcher) => Some(dispatcher),
         Err(error) => {
@@ -681,6 +691,20 @@ pub fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// Desktop game-mode inputs: the WM's `ResourceStatusChanged` verdict (`None` while unavailable) and
+/// the last focused-fullscreen window scan. Widgets suspend on `verdict`, which prefers the verdict.
+#[derive(Clone, Copy, Debug)]
+struct GameFacts {
+    scheduler: Option<bool>,
+    window_scan: bool,
+}
+
+impl GameFacts {
+    fn verdict(self) -> bool {
+        self.scheduler.unwrap_or(self.window_scan)
+    }
+}
+
 /// Startup read of the focused-fullscreen verdict that `WindowsSnapshotChanged` carries, so a game
 /// already focused at launch suspends widgets without waiting for the next window change. An
 /// unreachable shell leaves the flag clear, which is the previous default.
@@ -742,6 +766,7 @@ fn register_workspace_signals(
     state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
     panels_dirty: &std::rc::Rc<std::cell::Cell<bool>>,
     panel_gate: &std::rc::Rc<std::cell::RefCell<output_layout::PanelLayoutGate>>,
+    game_facts: &std::rc::Rc<std::cell::Cell<GameFacts>>,
 ) {
     // Panel strut changes arrive as control signals. The signal handler only
     // sets this flag; the reactor tick re-resolves the work area once per burst.
@@ -767,11 +792,13 @@ fn register_workspace_signals(
             let workspace_cell = std::rc::Rc::clone(state_cell);
             let panels_signal_flag = std::rc::Rc::clone(panels_dirty);
             let panel_gate_cell = std::rc::Rc::clone(panel_gate);
+            let facts_cell = std::rc::Rc::clone(game_facts);
             let registration = reactor.register_raw_fd_with_action(watch_fd, interest, {
                 move |_, _| {
                     let state_cell = &workspace_cell;
                     let panels_flag = &panels_signal_flag;
                     let gate = &panel_gate_cell;
+                    let facts = &facts_cell;
                     let ready = client.on_ready(|signal| {
                         match signal {
                             flamewm_control_wire::ControlSignal::SettingsSnapshotChanged {
@@ -850,15 +877,28 @@ fn register_workspace_signals(
                                 ..
                             } => {
                                 // Same fact as the shell's game_mode::focused_fullscreen: a focused
-                                // fullscreen window. Every snapshot is complete, so the flag is
-                                // replaced, never accumulated.
-                                let game_mode = windows.iter().any(|window| {
+                                // fullscreen window. Every snapshot is complete, so the scan is
+                                // replaced, never accumulated; the WM verdict still wins when cached.
+                                let mut facts_now = facts.get();
+                                facts_now.window_scan = windows.iter().any(|window| {
                                     window.focused
                                         && window.state
                                             == flamewm_api::window::WindowState::Fullscreen
                                 });
+                                facts.set(facts_now);
                                 let mut state = state_cell.borrow_mut();
-                                widgets::set_game_mode_flag(&mut state, game_mode);
+                                widgets::set_game_mode_flag(&mut state, facts_now.verdict());
+                            }
+                            flamewm_control_wire::ControlSignal::ResourceStatusChanged {
+                                fullscreen_active,
+                            } => {
+                                // The WM's presentation verdict; `None` (unavailable) reverts to the
+                                // window scan so an exit can never strand the widgets suspended.
+                                let mut facts_now = facts.get();
+                                facts_now.scheduler = fullscreen_active;
+                                facts.set(facts_now);
+                                let mut state = state_cell.borrow_mut();
+                                widgets::set_game_mode_flag(&mut state, facts_now.verdict());
                             }
                             _ => {}
                         }

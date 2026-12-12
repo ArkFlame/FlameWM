@@ -77,6 +77,11 @@ pub enum ControlSignal {
     WeatherFeedChanged {
         snapshot: flamewm_api::weather::WeatherFeedSnapshot,
     },
+    /// The WM's resource status verdict: `Some(fullscreen_active)` while the scheduler publishes a
+    /// status, `None` when it is unavailable. Consumers fall back to their window scan on `None`.
+    ResourceStatusChanged {
+        fullscreen_active: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +109,14 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
             interface: IFACE_WEATHER.to_owned(),
             member: "FeedChanged".to_owned(),
             args: vec![WireValue::Dict(weather_feed_dict(snapshot))],
+        },
+        ControlSignal::ResourceStatusChanged { fullscreen_active } => WireSignal {
+            interface: IFACE_RESOURCE_SCHEDULER.to_owned(),
+            member: "StatusChanged".to_owned(),
+            args: vec![
+                WireValue::Bool(fullscreen_active.is_some()),
+                WireValue::Bool(fullscreen_active.unwrap_or(false)),
+            ],
         },
         ControlSignal::SystemChanged { revision } => WireSignal {
             interface: IFACE_SYSTEM.to_owned(),
@@ -250,6 +263,14 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
                     .iter()
                     .map(window_snapshot)
                     .collect::<Result<Vec<_>, _>>()?,
+            })
+        }
+        (IFACE_RESOURCE_SCHEDULER, "StatusChanged") => {
+            expect_arity(call, 2)?;
+            let available = required_bool(&call.args[0], "available")?;
+            let fullscreen = required_bool(&call.args[1], "fullscreen_active")?;
+            Ok(ControlSignal::ResourceStatusChanged {
+                fullscreen_active: available.then_some(fullscreen),
             })
         }
         (IFACE_WEATHER, "FeedChanged") => {

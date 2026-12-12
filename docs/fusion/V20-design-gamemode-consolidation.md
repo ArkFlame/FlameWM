@@ -76,12 +76,44 @@ Still missing, and why no consumer cutover landed:
    verdict at launch and the window scan afterwards. Two sources for one flag are
    refused by the "no second detector" rule.
 
+## Status update: consumer cutover landed (2026-12-11, source only)
+
+Source only; nothing built, tested or run. The four blockers above are addressed as follows:
+
+1. Signal: `ControlSignal::ResourceStatusChanged { fullscreen_active: Option<bool> }`
+   (`crates/flamewm-control-wire/src/signal.rs`, D-Bus member
+   `ResourceScheduler.StatusChanged(available: b, fullscreen_active: b)` in
+   `crates/flamewm-control-core/protocol/com.arkflame.FlameWM1.xml`). The payload carries the
+   verdict itself, so no `ControlRequest` round trip is needed. `None` means unavailable.
+2. Emission: `ControlServer::emit_signal` and the bus `on_ready` turn both call
+   `publish_resource_status` (`crates/flamewm-control-dbus/src/lib.rs`). It reads the attached
+   `StatusPublisher`, writes a signal only when the verdict differs from the last one written on
+   that connection, and writes `None` when the snapshot is unavailable. This is the revert path.
+3. Shell: `startup.rs` caches the verdict on `GameMode` (`set_scheduler_verdict`) before
+   `note_signal`. `timers.rs` `game_edge` uses `GameMode::fullscreen_verdict`: `Some(bool)` wins,
+   `None` runs the existing `focused && Fullscreen` scan. The shell never holds a `ControlClient`,
+   so `red_t08` is not touched.
+4. Desktop: `main.rs` keeps `GameFacts { scheduler, window_scan }` in a cell shared with the signal
+   closure. `ResourceStatusChanged` and `WindowsSnapshotChanged` both recompute the widget flag from
+   `verdict()`, so the desktop and shell read one rule. The desktop does not query `Status` with a
+   client: the signal already carries the verdict, and the closure has no client.
+
+Accepted semantic difference: unchanged from the section above (`fullscreen_active` is stricter
+than focus plus fullscreen). The privacy note still applies: `fullscreen_active` is not redacted
+while locked.
+
+Open risk, not closed by this slice: the verdict is only re-published when a control-server
+method runs (a bus message or a WM `emit_signal`). The runner publishes its status on its own
+thread, so a verdict change with no later bus or WM wake can stay unseen. A stale `Some(true)`
+after exit would hold game mode until the next wake. Closing it needs the WM event loop to call
+`ControlServer` sync when the runner publishes (`crates/flamewm-wm-x11/src/runtime/control.rs`,
+`crates/flamewm-wm-wayland/src/control/publish.rs`). Those files are outside this unit's owned
+scope, so they were not changed.
+
 ### Decision
 
-Consolidation is blocked on a status-change signal (or a cached status fed by the
-signal fd) plus a shell status field. Until then the shell and desktop keep the
-`focused && Fullscreen` window scan unchanged. When the transport lands, the rule is:
-status `Some` means use `fullscreen_active`; `Unavailable`/`None` means the window scan.
+Consolidation is wired end to end in source. The remaining gate is the WM wake described above,
+and a real game-session check. Until both are proven, treat the cutover as UNVERIFIED.
 
 ### Accepted semantic difference (to record when cut over)
 

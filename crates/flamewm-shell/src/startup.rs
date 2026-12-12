@@ -1220,7 +1220,12 @@ fn register_signal_source(
                     return flamewm_reactor::FdAction::Remove;
                 };
                 client.on_ready(|signal: ControlSignal| {
-                    signal_state.borrow_mut().note_signal(&signal);
+                    let mut state = signal_state.borrow_mut();
+                    if let ControlSignal::ResourceStatusChanged { fullscreen_active } = &signal {
+                        // Cached for the next game-mode tick; `None` reverts it to the window scan.
+                        state.game_mode.set_scheduler_verdict(*fullscreen_active);
+                    }
+                    state.note_signal(&signal);
                 })
             };
             match outcome {

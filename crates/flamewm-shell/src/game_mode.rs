@@ -4,6 +4,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GameMode {
     active: bool,
+    /// Latest WM resource-status verdict; `None` while unavailable, so the window scan decides.
+    scheduler_fullscreen: Option<bool>,
 }
 
 /// The change one observation caused.
@@ -26,6 +28,17 @@ impl GameMode {
     #[must_use]
     pub const fn active(self) -> bool {
         self.active
+    }
+
+    /// Caches the WM's `ResourceStatusChanged` verdict. `None` (unavailable) reverts to the scan.
+    pub fn set_scheduler_verdict(&mut self, verdict: Option<bool>) {
+        self.scheduler_fullscreen = verdict;
+    }
+
+    /// The WM's fullscreen verdict when one is cached, otherwise the caller's window scan.
+    #[must_use]
+    pub fn fullscreen_verdict(self, window_scan: impl FnOnce() -> bool) -> bool {
+        self.scheduler_fullscreen.unwrap_or_else(window_scan)
     }
 
     /// Folds one observation in and reports the edge it caused.
