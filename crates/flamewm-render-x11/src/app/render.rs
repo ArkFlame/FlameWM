@@ -432,6 +432,18 @@ impl X11App {
             };
             self.render_counters.note_plan_input(&plan_input);
             let translucent = plan_input.translucent;
+            let interaction_regions = interaction_only
+                .then(|| {
+                    previous.as_ref().and_then(|old| {
+                        super::damage_plan::diff_command_regions_at(
+                            &old.commands,
+                            &fresh,
+                            (self.width, self.height),
+                            scale,
+                        )
+                    })
+                })
+                .flatten();
             plan = if let Some(region) = span_diff {
                 match region {
                     None => plan_region_paint(plan_input),
@@ -451,7 +463,9 @@ impl X11App {
                 plan_region_paint(plan_input)
             };
             if let RedrawPlan::Region(region) = plan {
-                if let Some(old) = previous.as_ref() {
+                if let Some(regions) = interaction_regions {
+                    strips = regions;
+                } else if let Some(old) = previous.as_ref() {
                     // On `None` the fill leaves `strips` empty, as `unwrap_or_default` did.
                     let _ = stroke_coverage_xor_into(
                         &old.commands,
@@ -522,7 +536,11 @@ impl X11App {
         if let RedrawPlan::Region(region) = plan {
             // Real base freshness, real command count and the frame role feed the §8.6 cost model;
             // it keeps precise rings, merges them, or sends the frame to the full painter.
-            let paint_plan = if tile_exact {
+            let paint_plan = if interaction_only && !strips.is_empty() {
+                // `plan_region_paint` proved the complete command diff safe. Submit the old/new
+                // interaction bounds as separate clips rather than merging distant button damage.
+                DamagePaintPlan::Regions(strips)
+            } else if tile_exact {
                 plan_exact_strip_paint(
                     region,
                     strips,

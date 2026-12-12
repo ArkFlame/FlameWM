@@ -12,7 +12,8 @@ Rows keyed by PID plus start time so a reused PID never inherits selection or sc
 - `crates/flamewm-task-manager/src/model.rs`: `Process` carries `pid` and `/proc` start time;
   cached sampling already treats a changed start time as PID reuse.
 - `crates/flamewm-task-manager/src/app.rs`: row, hover and selection identity use `(pid, start)`;
-  the CPU comparator previously sorted every sample by raw CPU value.
+  the CPU comparator previously sorted every sample by raw CPU value and disappearance fell back
+  to a row position.
 - Reference scan: no local `.vendor` Plasma System Monitor/libksysguard source directory found;
   no external source was used.
 
@@ -22,8 +23,8 @@ Landed useful source change; unbuilt and untested as required by the source-only
 
 ## Files changed
 
-- `crates/flamewm-task-manager/src/app.rs`: latch CPU sort keys per PID/start identity and ignore
-  sub-0.5-percentage-point fluctuations while preserving actual displayed CPU values.
+- `crates/flamewm-task-manager/src/app.rs`: latch CPU sort keys per PID/start identity, ignore
+  sub-0.5-percentage-point fluctuations, and clear selection when its identity disappears.
 - `docs/fusion/v21-units/L107-task-manager-stable-pid.md`: record evidence, implementation status,
   constraints and future acceptance observations.
 
@@ -33,12 +34,11 @@ Landed useful source change; unbuilt and untested as required by the source-only
 
 ## Next worst problems found
 
-- When a selected process disappears, `Application::accept` falls back to the previous visible
-  position; consider whether selection should instead clear to avoid surprising identity changes.
 - Memory sorting still responds to every sampled RSS change without hysteresis.
 
 ## Future acceptance observations
 
 - Observe ordering through small CPU fluctuations, larger changes, PID reuse, disappearance,
-  descending/ascending CPU sort, and changed snapshots while selection and scroll are active.
+  descending/ascending CPU sort, and changed snapshots while scroll is active.
+- Confirm selection clears when its `(pid, start)` disappears instead of transferring by row slot.
 - Confirm ordering remains PID-tied and the displayed CPU value remains the fresh sample value.

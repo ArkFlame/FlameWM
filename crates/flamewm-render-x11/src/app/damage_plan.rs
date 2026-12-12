@@ -1675,6 +1675,36 @@ pub(crate) fn diff_commands_at(
     }
 }
 
+/// Exact changed-command bounds for interaction-only frames. Keeping each old/new bound separate
+/// avoids repainting the empty space between two taskbar buttons when hover moves across the bar.
+/// `None` means a command cannot be bounded or the lists differ structurally.
+pub(crate) fn diff_command_regions_at(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+    scale: f32,
+) -> Option<Vec<PixelRegion>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut regions = Vec::new();
+    for (before, after) in old.iter().zip(new) {
+        if before == after {
+            continue;
+        }
+        for command in [before, after] {
+            if matches!(command, PaintCommand::PushClip { .. } | PaintCommand::PopClip) {
+                return None;
+            }
+            let bounds = command_bounds_at(command, viewport, scale)?;
+            if !regions.contains(&bounds) {
+                regions.push(bounds);
+            }
+        }
+    }
+    Some(regions)
+}
+
 /// [`diff_region_at`] for an unscaled frame.
 #[allow(dead_code)]
 pub(crate) fn diff_region(
