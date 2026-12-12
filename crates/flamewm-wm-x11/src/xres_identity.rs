@@ -318,8 +318,9 @@ fn start_worker() -> Option<Worker> {
 
 /// Only a local Unix-socket display (`:N` or `unix:N`) is eligible; TCP hosts are never queried.
 fn local_display() -> bool {
-    std::env::var("DISPLAY")
-        .is_ok_and(|display| display.starts_with(':') || display.starts_with("unix:"))
+    x11rb::reexports::x11rb_protocol::parse_display::parse_display(None).is_ok_and(|parsed| {
+        parsed.host.is_empty() && parsed.protocol.as_deref().is_none_or(|p| p == "unix")
+    })
 }
 
 /// Worker loop: one connection, negotiated once. A connection that cannot negotiate answers every
