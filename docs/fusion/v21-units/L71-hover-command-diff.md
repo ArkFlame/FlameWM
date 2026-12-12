@@ -18,3 +18,50 @@ crates/flamewm-render-x11/src/app/{scroll.rs,render.rs,damage_plan.rs,render/**}
 P0 acceptance, 5, 9
 
 ## Evidence
+
+Route: `flamewm-source-first`, `lean-code`, and `no-adhoc-scripts` loaded. The
+repository route table requires source-first for all FlameWM work; Rust-systems
+is required for Rust ownership/events/FFI and was not needed because no Rust
+change was made. `scripts/version` was read but not executed because it invokes
+Python, which this task forbids.
+
+Current source trace:
+
+- `app/render.rs:319-341` calls `build_scrolled_paint_cached` when its retained
+  paint key is invalid, then applies surface-specific command filtering.
+- `app/scroll.rs:413-433,512-569,571-605` memoizes each visible node's commands
+  and appends them into a flattened output. The node memo has no generation
+  counter or retained span metadata.
+- `app/scroll.rs:292-353` (`build_clipped`) wraps node runs with clip pushes and
+  pops. Those structural commands are emitted outside `paint_memo`; therefore
+  a direct per-node range over the flattened list cannot be inferred from the
+  node's command length alone. Spans must include the clip-chain output and
+  preserve command ordering.
+- `app/render.rs:341-428` takes the previous `CachedPaint`, compares its full
+  command list through `plan_region_paint`, then recycles the old command
+  buffer. `app/damage_plan.rs:1644-1675` compares the full equal-length lists
+  in `diff_commands_at`. `CachedPaint` is defined in shared hub
+  `app/mod.rs:108-114`, outside this unit's permitted ownership.
+
+Disposition: partial; no production code landed. The requested fast path cannot
+be wired safely within the unit's paths as written: generation/span metadata
+must cover clip commands and the prior-frame span table must persist alongside
+`CachedPaint` in `app/mod.rs`. An exact request for that shared-hub addition
+belongs in a `.hub.md`; no speculative diff was made. The existing full diff
+and all damage safety gates remain unchanged.
+
+Files changed:
+- `docs/fusion/v21-units/L71-hover-command-diff.md`: records source trace,
+ownership blocker, and deferred acceptance.
+
+Blockers: shared `app/mod.rs` ownership is excluded, and current clip-command
+emission is not represented in the per-node memo. Next worst source-confirmed
+issue: O(total flattened command count) full-list comparison on each rebuilt
+scene (`damage_plan.rs:1644-1675`), contingent on clip-aware spans being added.
+Future acceptance observations: compare fast-path `Skip`/`Regions`/`Full`
+outcomes against the unchanged full diff for identical-shape span tables; verify
+shape mismatch falls back; observe equal-length in-place patching and pixel
+equivalence across clipped hover changes.
+
+Status: partial (investigation only; no useful production code landed).
+V21-OPEN remains open.
