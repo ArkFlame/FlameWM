@@ -1,6 +1,7 @@
 //! On-demand UI facade for the process monitor: document painting, cached row/sort state,
 //! and every user interaction that runs on the X11 thread.
 //! The sampler and window lifecycle stay in the crate root facade.
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
@@ -42,6 +43,8 @@ const UPLOAD_RGB: u32 = 0x00f4_a259;
 const HEAT_RGB: u32 = 0x003d_aee9;
 const DANGER_RGB: u32 = 0x00ff_858d;
 const MIN_NETWORK_SCALE: f32 = 64.0 * 1024.0;
+/// Keep CPU ordering stable across fluctuations smaller than half a percentage point.
+const CPU_SORT_HYSTERESIS: f64 = 0.5;
 
 pub(super) fn visible_rows(height: u32) -> usize {
     (height.saturating_sub(FIXED_HEIGHT) / ROW_HEIGHT).clamp(1, ROWS as u32) as usize
@@ -133,6 +136,8 @@ pub(super) struct Application {
     /// query changes, so a repaint for hover, a click or a scroll never re-sorts the whole table.
     hits: Vec<usize>,
     hits_dirty: bool,
+    /// Last CPU sort key per PID, paired with start time so PID reuse starts a fresh ranking.
+    cpu_sort_keys: HashMap<u32, (u64, f64)>,
     /// Lowercased copy of `query`, and the query text it was folded from. Refolded only when the
     /// query text changes, so a sample taken while a search is active copies no string.
     folded_query: String,
@@ -177,6 +182,7 @@ impl Application {
             row_text: (0..ROWS).map(|_| RowText::default()).collect(),
             hits: Vec::new(),
             hits_dirty: true,
+            cpu_sort_keys: HashMap::new(),
             folded_query: String::new(),
             folded_source: String::new(),
             graph_rasters: [
@@ -258,6 +264,20 @@ impl Application {
         let sort = self.sort;
         let descending = self.descending;
         let processes = &self.snapshot.processes;
+        // Rebuilt each pass so exited PIDs drop out; the snapshot is not PID-ordered.
+        let mut cpu_sort_keys = HashMap::with_capacity(processes.len());
+        for process in processes {
+            let cpu = match self.cpu_sort_keys.get(&process.pid) {
+                Some(&(start, cpu))
+                    if start == process.start && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
+                {
+                    cpu
+                }
+                _ => process.cpu,
+            };
+            cpu_sort_keys.insert(process.pid, (process.start, cpu));
+        }
+        self.cpu_sort_keys = cpu_sort_keys;
         let query = self.folded_query.as_str();
         self.hits.clear();
         self.hits.extend(
@@ -274,7 +294,11 @@ impl Application {
             let a = &processes[ai];
             let b = &processes[bi];
             let order = match sort {
-                Sort::Cpu => a.cpu.total_cmp(&b.cpu),
+                Sort::Cpu => self
+                    .cpu_sort_keys
+                    .get(&a.pid)
+                    .map_or(a.cpu, |key| key.1)
+                    .total_cmp(&self.cpu_sort_keys.get(&b.pid).map_or(b.cpu, |key| key.1)),
                 Sort::Memory => a.rss_kib.cmp(&b.rss_kib),
                 Sort::Pid => a.pid.cmp(&b.pid),
                 // Folded in the comparator, so a name sort copies no `String` per process.

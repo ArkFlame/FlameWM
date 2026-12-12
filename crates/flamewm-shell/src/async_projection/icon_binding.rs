@@ -299,8 +299,8 @@ pub(crate) fn schedule_visible(
     schedule_visible_reporting_cache(document, icon_id, loader, target, name, w, h).map(|_| ())
 }
 
-/// `schedule_visible` that also reports whether the node now shows the cached raster for this
-/// key (`true`, a cache hit was painted) or the placeholder path ran (`false`).
+/// `schedule_visible` that also reports whether the node now shows a cached raster for this
+/// key (`true`) or the placeholder path ran (`false`).
 pub(crate) fn schedule_visible_reporting_cache(
     document: &mut impl UiDocumentAccess,
     icon_id: &str,
@@ -311,7 +311,12 @@ pub(crate) fn schedule_visible_reporting_cache(
     h: u32,
 ) -> Result<bool, String> {
     if let Some(hit) = cached_image(name, w, h) {
-        paint_raster(document, icon_id, hit)?;
+        if !loader
+            .as_deref()
+            .is_some_and(|loader| shows_key(target, name, w, h, loader.generation()))
+        {
+            paint_raster(document, icon_id, hit)?;
+        }
         // The node now shows this key: bind it so a late completion for an
         // earlier key cannot overwrite it.
         if let Some(loader) = loader.as_deref_mut() {

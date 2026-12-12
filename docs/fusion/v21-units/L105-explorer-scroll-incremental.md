@@ -1,4 +1,4 @@
-V21-DONE
+V21-OPEN
 # L105-explorer-scroll-incremental
 
 ## Ownership
@@ -11,11 +11,11 @@ On scroll by N rows, rewrite only the slots whose item index changed (the enteri
 
 ## Completion
 
-- Status: landed; incremental row projection is implemented. Verification was forbidden by the task constraints.
+- Status: partial; row-cache remapping and retained-slot skipping are implemented, but the projection still loops over all slots and writes position/visibility for retained rows. Verification was forbidden by the task constraints.
 - Changed paths:
   - `crates/flamewm-explorer/src/app/projection.rs` — retain compatible window identity across scrolls, shift slot caches, and skip retained row-content projection.
   - `docs/fusion/v21-units/L105-explorer-scroll-incremental.md` — record scope, limitations, and future acceptance observations.
-- Blockers: compilation and all checks/tests were forbidden; source-level review only.
+- Blockers: full avoidance of retained-slot DOM writes remains incomplete; compilation and all checks/tests were forbidden.
 - Reference: local `.vendor` search found no applicable Explorer reference; no vendor code or precedent was used.
-- Next worst source-confirmed problems: none established in this bounded scroll projection review; thumb retention across small scrolls and remote-list behavior remain unverified.
-- Future acceptance observations (not tests): positive and negative N-row scrolls rewrite entering slots only and preserve retained slot contents/cache identity; shifts of a full slot window and boundary/empty windows fall back correctly; selection, theme, listing, and layout changes still refresh affected rows. Nothing was compiled or tested.
+- Next worst source-confirmed problems: eliminate the remaining all-slot pass and retained position/visibility writes while preserving glide geometry; thumb retention across small scrolls and remote-list behavior remain unverified.
+- Future acceptance observations (not tests): positive and negative N-row scrolls rewrite entering slots only, remap retained row caches, and do not issue retained-slot content/position/visibility writes; shifts of a full slot window and boundary/empty windows fall back correctly; selection, theme, listing, and layout changes still refresh affected rows. Nothing was compiled or tested.
