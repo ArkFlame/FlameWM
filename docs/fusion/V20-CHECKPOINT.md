@@ -29,3 +29,10 @@
 - Gates (MutationGate/QuotaGate) remain unconstructible: runner only reads/degrades; no live mutation.
 - Open: recovery supervisor that opens the gate, XRes identity query (X11 fails closed), X11 lock cache, game_mode.rs cut-over (needs status transport), WM StatusSlot publish, Prefs update channel, demotion debounce value (5s placeholder), unit file must not ship until worker body exists.
 - PUSH BLOCKER unchanged (pre-push needs cargo fmt + python3). Commits local; bundle on KINGSTON.
+
+## Open blockers (parent, 2026-12-11, post first compile)
+- First compile + dev .deb succeeded (one-time exception). Nothing executed/tested.
+- game_mode.rs cut-over: blocked on policy decision (fullscreen_active vs focused&&Fullscreen), session epoch, status producer + change signal in both WMs.
+- Worker body (--resource-worker) stays exit 69: no production Capabilities probe, no Prefs source, SystemdSweepIo::context returns no live session tokens (stop-release unsafe), idle lock hold makes compositor supervise() return JournalLocked. Unit file must not ship.
+- Sweep ReadUnit/MutationGate deadlock: fix pending (agent a40f0611752fda035).
+- Push blocked: pre-push needs cargo fmt + python3.
