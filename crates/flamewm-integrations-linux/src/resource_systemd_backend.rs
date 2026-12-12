@@ -546,9 +546,13 @@ fn decode(kind: Kind, message: &Message) -> Payload {
 /// Reports whether an error reply says the named unit does not exist. Any other error, including
 /// the bus's `UnknownObject`, is an ordinary failure.
 fn is_missing_unit(message: &Message) -> bool {
-    message
-        .error_name()
-        .is_some_and(|name| name.to_string() == NO_SUCH_UNIT)
+    let Ok(mut reply) = message.duplicate() else {
+        return false;
+    };
+    reply
+        .as_result()
+        .err()
+        .is_some_and(|error| error.name() == Some(NO_SUCH_UNIT))
 }
 
 fn control_group(props: &PropMap) -> Option<String> {

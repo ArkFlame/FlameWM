@@ -227,10 +227,11 @@ fn restore_disabled(origin: Instant) -> Result<Option<SessionMarker>, Refused> {
     let runtime = dirs.runtime_dir().ok_or(Refusal::Io)?;
     let journal = Journal::open(runtime).map_err(|_| Refusal::Io)?;
     // An unreadable journal may hold leases, so only a readable empty one skips the sweep.
-    if journal
-        .read()
-        .is_ok_and(|snapshot| snapshot.records.is_empty())
-    {
+    let readable_empty = journal
+        .try_lock()
+        .and_then(|guard| guard.read())
+        .is_ok_and(|snapshot| snapshot.records.is_empty());
+    if readable_empty {
         return Ok(None);
     }
     let mut sweep_backend =
@@ -1343,6 +1344,19 @@ impl Runner {
         if self.status.store(status.clone()).is_ok() {
             self.last_published = Some(status);
         }
+    }
+
+    /// Delivers the sampler's due deadline. Does nothing before the deadline or without a plan.
+    fn tick(&mut self, now_us: u64) -> Vec<Action> {
+        if self.next_wake_us.is_none_or(|at| now_us < at) {
+            return Vec::new();
+        }
+        let (Some(stamp), Some(coordinator)) = (self.stamp.clone(), self.coordinator.as_mut())
+        else {
+            return Vec::new();
+        };
+        self.next_wake_us = None;
+        coordinator.on_sample(Input::Tick { stamp, now_us })
     }
 
     fn now_us(&self) -> u64 {

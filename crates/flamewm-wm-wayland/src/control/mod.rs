@@ -280,9 +280,7 @@ pub fn install(
     let status_wake = status_publisher.as_ref().and_then(service::status_wake);
     let service = Rc::new(Service::connect(state, status_publisher)?);
     if let Some(source) = status_wake {
-        state
-            .loop_handle
-            .insert_source(source, |(), _, _| Ok(PostAction::Continue))?;
+        state.loop_handle.insert_source(source, |(), _, _| {})?;
     }
     let bus = flamewm_reactor::BorrowedRawFd(service.server.watch().fd);
     // The NetworkManager fd is fixed for the provider's lifetime (owner changes arrive as bus
