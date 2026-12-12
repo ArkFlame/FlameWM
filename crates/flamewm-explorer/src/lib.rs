@@ -299,12 +299,24 @@ impl Tab {
     /// Installs facts the worker filled for rows of this listing. A `(index, row)` lands on its index
     /// when the path still matches; rows that moved since the batch was cut are found by path in one pass.
     pub fn apply_facts(&mut self, facts: Vec<(usize, Entry)>) -> bool {
-        let mut directory_changed = false;
+        self.apply_facts_for_sort(facts, view::ColumnSort::default())
+    }
+    fn apply_facts_for_sort(&mut self, facts: Vec<(usize, Entry)>, sort: view::ColumnSort) -> bool {
+        let mut sort_key_changed = false;
         let mut moved = std::collections::HashMap::new();
+        let changes_sort_key = |row: &Entry, fact: &Entry| {
+            row.directory != fact.directory
+                || match sort.column {
+                    view::Column::Name => false,
+                    view::Column::Size => row.size != fact.size,
+                    view::Column::Modified => row.modified != fact.modified,
+                    view::Column::Type => row.symlink != fact.symlink,
+                }
+        };
         for (index, fact) in facts {
             match self.entries.get_mut(index) {
                 Some(row) if row.path == fact.path => {
-                    directory_changed |= row.directory != fact.directory;
+                    sort_key_changed |= changes_sort_key(row, &fact);
                     *row = fact;
                 }
                 _ => { moved.insert(fact.path.clone(), fact); }
@@ -313,13 +325,13 @@ impl Tab {
         if !moved.is_empty() {
             for row in &mut self.entries {
                 if let Some(fact) = moved.remove(&row.path) {
-                    directory_changed |= row.directory != fact.directory;
+                    sort_key_changed |= changes_sort_key(row, &fact);
                     *row = fact;
                 }
             }
         }
         self.revision+=1;
-        directory_changed
+        sort_key_changed
     }
     pub fn clear_entries(&mut self) { self.entries.clear(); self.revision+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
@@ -899,8 +911,8 @@ impl Explorer {
     /// Installs a worker's fill batch for the current local listing; stale generations are dropped.
     pub fn apply_facts(&mut self, generation:u64, dir:&Path, facts:Vec<(usize,Entry)>, sort:view::ColumnSort) -> bool {
         if generation!=self.generation || self.tab().path()!=dir { return false; }
-        let directory_changed = self.tab_mut().apply_facts(facts);
-        if directory_changed {
+        let sort_key_changed = self.tab_mut().apply_facts_for_sort(facts, sort);
+        if sort_key_changed {
             self.tab_mut().sort_entries(sort);
         }
         true
@@ -1021,9 +1033,10 @@ fn user_dir_from(content:&str,name:&str,fallback:&str,home:&Path) -> PathBuf {
 }
 pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     use std::fs::OpenOptions;
+    use std::os::unix::ffi::OsStrExt;
     let base=config_base(home);
     let dest=base.join("gtk-3.0/bookmarks");
-    let escaped=path.to_string_lossy().bytes().map(|b|if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
+    let escaped=path.as_os_str().as_bytes().iter().copied().map(|b|if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
     let uri=format!("file://{escaped}");
     let current=fs::read_to_string(&dest).unwrap_or_default();
     if current.lines().any(|line|line.split_whitespace().next()==Some(uri.as_str())) {return Ok(());}
@@ -1032,6 +1045,7 @@ pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     writeln!(file,"{uri}")
 }
 fn unescape_uri(raw:&str)->Option<PathBuf>{
+    use std::os::unix::ffi::OsStringExt;
     let raw=raw.strip_prefix("file://")?;
     let mut result=Vec::with_capacity(raw.len());
     let mut bytes=raw.bytes();
@@ -1042,7 +1056,7 @@ fn unescape_uri(raw:&str)->Option<PathBuf>{
             result.push(digit(c)?*16+digit(d)?);
         } else {result.push(b);}
     }
-    String::from_utf8(result).ok().map(PathBuf::from)
+    Some(PathBuf::from(std::ffi::OsString::from_vec(result)))
 }
 fn favorite(name:&str,path:PathBuf,icon:&'static str)->Place {
     Place{name:name.into(),path,removable:false,group:PlaceGroup::Places,icon,device:None}
@@ -1323,8 +1337,10 @@ impl TextField {
     /// Replaces the text and selects the char range `select`; the caret sits at its end.
     pub fn set_selected(&mut self, text: String, select: (usize, usize)) {
         self.set(text);
-        self.selection = Some(select);
-        self.caret = select.1.min(self.len());
+        let len = self.len();
+        let (start, end) = (select.0.min(len), select.1.min(len));
+        self.selection = Some((start.min(end), start.max(end)));
+        self.caret = end;
     }
     /// Ctrl+A: everything selected, caret at the end.
     pub fn select_all(&mut self) {
@@ -1337,11 +1353,13 @@ impl TextField {
     }
     pub fn insert(&mut self, text: &str) {
         self.remove_selection();
+        self.caret = self.caret.min(self.len());
         let at = self.byte_at(self.caret);
         self.text.insert_str(at, text);
         self.caret += text.chars().count();
     }
     pub fn backspace(&mut self) {
+        self.caret = self.caret.min(self.len());
         if self.remove_selection() || self.caret == 0 {
             return;
         }
@@ -1350,6 +1368,7 @@ impl TextField {
         self.caret -= 1;
     }
     pub fn delete(&mut self) {
+        self.caret = self.caret.min(self.len());
         if self.remove_selection() {
             return;
         }

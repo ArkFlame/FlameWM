@@ -88,3 +88,55 @@ Future acceptance observation (not a test): a valid ordered list such as `0-3,8`
 `0-3,2-5`, `0-3,1`, and `3,0` yield unknown capacity. No tests were authored or run, and nothing
 was compiled.
 
+## V21 rerun (quota capacity feedback)
+
+Status: UNVERIFIED — source change landed; validation is forbidden by the source-only brief.
+
+Fresh owned-source scan:
+- `resource_facts.rs:182-204` (`cgroup_capacity`) walked `cpu.max` from the tracked app scope
+  itself up to, but excluding, the cgroup root, so the scope's own limit counted as capacity.
+  `resource_systemd_backend.rs:201-213` writes our quota as `CPUQuotaPerSecUSec` on that same
+  scope, and `resource_sampler.rs:295-306` derives the budget as `min(0.8, 0.2 * capacity)`.
+  One applied 0.10-core cap therefore made capacity 0.10, budget 0.02, maximum admissions 0,
+  and `limit()` released the very lease that admitted it. The cap could only flap, never hold.
+
+Change: `TrackedUnit` (`resource_facts.rs:34-36`) now carries `quota_leased`, populated at
+`resource_runner.rs:666` from the live quota lease map (a lease exists until a confirmed clear),
+and `cgroup_capacity` starts its ancestor walk at the leaf's parent when that lease exists.
+Shared ancestor limits still bound capacity, so a real ancestor shrink still releases leases;
+our own per-unit cap no longer feeds back into the budget that admitted it. Files changed:
+- `crates/flamewm-integrations-linux/src/resource_facts.rs`: new tracked fact, leaf-limit
+  exclusion in capacity derivation.
+- `crates/flamewm-integrations-linux/src/resource_runner.rs`: populate the fact on every
+  tracking sync.
+
+Quota default verification (re-checked in current source; every enable site is off by default):
+- `settings/product.rs:370` defaults `hard_quota_opt_in: false`; `product.rs:24-26` maps the
+  percent to `Some` only under that opt-in; `settings/types.rs:81` derives `quota_opt_in` from
+  the `Option`; `settings/stable.rs:174,181` persist both keys.
+- `flamewm-api/src/resource_worker.rs:111` intersects with `Prefs`;
+  `resource_runner.rs:622-623` intersects with the supervisor's quota gate;
+  `resource_supervisor.rs:207-213` mints that gate only on opt-in and capability;
+  `resource_backend.rs:125-130` refuses without opt-in;
+  `resource_systemd_backend.rs:207-209` refuses `SetQuota` without a gate.
+- Both WM backends construct the runner from `ResourceSchedulerPrefs`
+  (`flamewm-wm-wayland/src/resource_emit.rs:56-75`, `flamewm-wm-x11/src/resource_emit.rs:73-90`);
+  the Wayland startup loader falls back to `ProductSettings::default()`
+  (`resource_emit.rs:172-183`). No default-on path exists.
+
+Blockers: none.
+
+Next worst problems found:
+- `backgroundQuotaPercent` still never reaches the sampler: the sampler requests a fixed
+  10_000 us / 100_000 us (`resource_sampler.rs:622-628`) and only the opt-in boolean is carried
+  (`settings/types.rs:81`). Wiring the percent changes the aggregate budget math that the V20
+  design fixes, so it needs a design decision, not a blind patch.
+- `QuotaGate::is_enabled` (`resource_backend.rs:133`) can never be false because `open` returns
+  `Some` only when opted in; the field is redundant, not unsafe.
+
+Future acceptance observations (not tests): while a quota is applied and held, the next facts
+snapshot must keep capacity at the shared ancestor value and the lease must stay applied across
+several sampler ticks; a real ancestor `cpu.max` shrink must still release the lease. No vendor
+precedent was used: this is FlameWM-owned cgroup accounting. Nothing was compiled or tested in
+this source-only phase.
+
