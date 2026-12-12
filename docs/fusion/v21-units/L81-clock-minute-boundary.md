@@ -1,4 +1,4 @@
-V21-DONE
+V21-OPEN
 # L81-clock-minute-boundary
 
 ## Ownership
@@ -29,3 +29,18 @@ Existing implementation verified by source trace; no production edits needed:
 
 ## Acceptance observations
 - One-shot deadline, wall-clock realignment, text cache, and hidden-clock suppression are present in the traced active callers. Source-only verification; uncompiled and untested.
+
+## Status
+- Partial: the requested behavior was already present in the active source, so no production code was landed. The unit remains open because no useful code was added.
+
+## Files changed
+- `docs/fusion/v21-units/L81-clock-minute-boundary.md` — records the source-traced implementation and the incomplete source-only outcome.
+
+## Blockers
+- Runtime behavior and build/test validation are prohibited by this assignment; no production change was made.
+
+## Next worst problems found
+- No additional clock-specific defect was confirmed in the reviewed timer path. Broader hidden/covered taskbar lifecycle behavior remains unverified.
+
+## Future acceptance observations
+- After explicit authorization, observe minute-only and seconds-formatted clocks through minute/second boundaries, DST or suspend/resume jumps, and taskbar hide/show or covered states. Confirm only changed formatted text is projected and no clock work runs while hidden.

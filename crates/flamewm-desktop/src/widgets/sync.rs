@@ -1,4 +1,53 @@
 use super::*;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
+const PARSED_MARKUP_CACHE_CAPACITY: usize = MAX_WIDGETS;
+
+struct ParsedMarkupEntry {
+    widget_id: String,
+    template: String,
+    width: i32,
+    height: i32,
+    text_size: i64,
+    base: SpanStyle,
+    lines: Vec<Vec<Span>>,
+}
+
+fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
+    static CACHE: OnceLock<Mutex<VecDeque<ParsedMarkupEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(index) = entries.iter().position(|entry| {
+        entry.widget_id == id
+            && entry.template == widget.template
+            && entry.width == widget.rect.width
+            && entry.height == widget.rect.height
+            && entry.text_size == widget.value("textSize")
+            && entry.base == base
+    }) {
+        if let Some(entry) = entries.remove(index) {
+            let lines = entry.lines.clone();
+            entries.push_front(entry);
+            return lines;
+        }
+    }
+
+    // Replacing the widget's entry invalidates template edits and geometry changes.
+    entries.retain(|entry| entry.widget_id != id);
+    let lines = fit_lines(parse_markup(&widget.template, base));
+    entries.push_front(ParsedMarkupEntry {
+        widget_id: id.to_owned(),
+        template: widget.template.clone(),
+        width: widget.rect.width,
+        height: widget.rect.height,
+        text_size: widget.value("textSize"),
+        base,
+        lines: lines.clone(),
+    });
+    entries.truncate(PARSED_MARKUP_CACHE_CAPACITY);
+    lines
+}
 
 /// A node id formatted into a fixed stack buffer. The clock and analog syncs run every second,
 /// and each `format!` id used to allocate a fresh `String`. Widget ids are `widget-N` with
@@ -619,7 +668,7 @@ pub(super) fn sync_custom(
         background: None,
         bold: widget.flag("bold"),
     };
-    let lines = fit_lines(parse_markup(&widget.template, base));
+    let lines = parsed_markup(id, widget, base);
     let inner_width = widget.rect.width as f32 - WIDGET_PADDING * 2.0;
     let configured = widget.value("textSize") as f32;
     // Expand every span once: the width probe below and the draw pass both read the same

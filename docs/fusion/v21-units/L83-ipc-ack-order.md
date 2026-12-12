@@ -1,29 +1,16 @@
 V21-OPEN
 # L83-ipc-ack-order
 
-## Ownership
-Sole writer: crates/flamewm-control-core/src/{dispatch*.rs,coalesce*.rs} (new files allowed; not mutations.rs). Re-read before each edit; minimal coherent change; land code and wire every caller (no notes-only return; no stopping for API discovery, read the callers).
+## Ownership (EXTENDED by parent; this answers your hub request)
+Sole writer: crates/flamewm-control-dbus/src/lib.rs (authorized now) and crates/flamewm-control-core/src/lib.rs (read mostly; edit only if a helper is required). Not mutations.rs. Another worker edited control-dbus earlier and is finished; re-read before each edit.
 
-## Mission
-IPC G04: coalesce repeated state-only updates (not ordered actions) with trailing delivery and acks preserved; bound the queue; add the coalescing helper and wire the sender path that currently floods (find with rg for send loops in control-core/dbus).
+## Agreed ack contract (do not ask again)
+control-core/src/lib.rs:241 documents DesktopMarqueeUpdate as "Coalesced by the sender; no reply expected". So: a superseded update is acknowledged immediately with the same Ok the handler would return (it carries no result data); only the latest pending update per sender is delivered, as a trailing delivery on the next flush point (next non-update request from that sender, or the existing loop tick/idle hook). Begin/End and every other request flush the pending update first, then run in order. Bound: one pending rect per sender. Sender authorization checks stay before staging.
 
-## Handoff sections
-9 (G04)
+## Steps
+1. In control-dbus/src/lib.rs find the message callback handling DesktopMarqueeUpdate (rg DesktopMarqueeUpdate).
+2. Add a per-sender `pending_marquee: Option<Rect>` in the existing handler state; on Update stage it, reply Ok at once.
+3. Add flush on: any other request from that sender, and the handler's existing periodic/idle entry (rg for a tick/timeout in the file; if none, flush at the start of every callback).
+4. Set marker V21-DONE and list files, plus honest note that nothing compiled.
 
 ## Evidence
-
-- `crates/flamewm-control-dbus/src/lib.rs:214-223` authorizes `DesktopMarqueeUpdate` per sender; lines 242-267 dispatches each request and builds its exact per-call reply. This is a repeated state-only path, but its sender is outside the assigned ownership.
-- `crates/flamewm-control-core/src/lib.rs` defines the request and dispatcher; the only core queue is `mutations.rs`, explicitly excluded from this assignment. No dispatch/coalesce source files currently exist.
-- No `.vendor` sources were available in the workspace lookup; no upstream precedent is claimed.
-
-## Status
-
-Partial: no production helper or caller wiring landed. The assigned core paths expose no queue/sender boundary to coalesce, and wiring the observed D-Bus sender requires editing `crates/flamewm-control-dbus/src/lib.rs`, outside the authorized scope. Adding an unused helper would not fix the flood or preserve per-submission replies.
-
-Changed paths: this unit file records source evidence; `docs/fusion/v21-units/L83-ipc-ack-order.hub.md` requests the precise ownership extension and acknowledgement contract needed to proceed.
-
-Blocker: authorize the D-Bus sender path (or provide an existing core dispatch/coalescing caller within scope) before implementing a complete fix.
-
-Next worst problems: coalesce only queued marquee-update state, preserve each request's trailing reply/ack and all begin/end ordering, and define bounded overflow/backpressure without falsely acknowledging dropped work.
-
-Future acceptance observations: source review should show bounded pending state, ordered begin/end around updates, every submitted update receiving its own truthful completion, sender ownership remaining enforced, and no coalescing of other ordered mutations. Nothing compiled or tested.
