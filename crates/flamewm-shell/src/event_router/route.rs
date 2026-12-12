@@ -85,7 +85,9 @@ impl ShellLoop {
                 || action.starts_with(flamewm_shell::tray_host::SLOT_ACTION_PREFIX))
         {
             if !self.surfaces.is_media_open() {
-                self.media_focus = None;
+                if self.media_focus.is_some() {
+                    self.media_focus = None;
+                }
             }
             return Ok(());
         }

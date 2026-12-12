@@ -83,6 +83,9 @@ impl LinuxFactSource {
     /// unit's cpuset or ancestor bandwidth limits cannot be read. With nothing tracked it is `None`.
     #[must_use]
     pub fn capacity_cores(&self) -> Option<f64> {
+        if self.tracked.is_empty() {
+            return None;
+        }
         let mut capacity: Option<f64> = None;
         for item in &self.tracked {
             let cores = cgroup_capacity(&item.unit.cgroup_identity)?;
