@@ -181,22 +181,23 @@ impl Finder {
 
     pub(super) fn paint_items(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let mode = palette::mode(&self.query);
-        let now = now_secs();
+        let now = if mode == Mode::Files { now_secs() } else { 0 };
         let tiles = self.tiles_shown();
+        let files = mode == Mode::Files;
         let key = RowsKey {
             query: self.query.clone(),
-            list_revision: self.list_revision,
-            index_revision: self.view().revision,
-            walking: self.walking,
+            list_revision: if files { self.list_revision } else { 0 },
+            index_revision: if files { self.view().revision } else { 0 },
+            walking: files && self.walking,
             now,
             first: self.first,
             selected: self.selected,
             tiles,
             palette: self.palette,
         };
-        // Command and folder rows are rebuilt from the filesystem and commands on every paint, so
-        // only the file view takes the skip.
-        let cacheable = mode == Mode::Files;
+        // Folder choices depend on live filesystem state; command rows are static and can use the
+        // same per-row cache as file results.
+        let cacheable = !matches!(mode, Mode::Scopes(_));
         let mut row_keys = self.row_keys.clone();
         if !cacheable {
             self.rows_key = None;
