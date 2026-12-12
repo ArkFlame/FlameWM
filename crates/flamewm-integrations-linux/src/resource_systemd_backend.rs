@@ -28,9 +28,6 @@ const UNIT_PATH_PREFIX: &str = "/org/freedesktop/systemd1/unit/";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
 /// Systemd's error for a unit it has not loaded.
 const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
-/// The bus's error for an object path with no registered unit object, which is how an unloaded
-/// unit's `GetAll` is reported when systemd has not created its object.
-const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const CGROUP_CONTROLLERS: &str = "/sys/fs/cgroup/cgroup.controllers";
 const OP_TIMEOUT_MS: u64 = 5_000;
@@ -531,12 +528,12 @@ fn decode(kind: Kind, message: &Message) -> Payload {
     }
 }
 
-/// Reports whether an error reply says the named unit does not exist.
+/// Reports whether an error reply says the named unit does not exist. Any other error, including
+/// the bus's `UnknownObject`, is an ordinary failure.
 fn is_missing_unit(message: &Message) -> bool {
-    message.error_name().is_some_and(|name| {
-        let name = name.to_string();
-        name == NO_SUCH_UNIT || name == UNKNOWN_OBJECT
-    })
+    message
+        .error_name()
+        .is_some_and(|name| name.to_string() == NO_SUCH_UNIT)
 }
 
 fn control_group(props: &PropMap) -> Option<String> {

@@ -134,7 +134,13 @@ impl ControlServer {
 
     pub fn emit_signal(&self, signal: &ControlSignal) -> FlameResult<()> {
         publish_signal(&self.pump, &self.published, signal)?;
-        publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
+        // The signal has already been sent; a failed status publish is logged, not returned.
+        if let Err(error) =
+            publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
+        {
+            eprintln!("flamewm: resource status publish failed: {error}");
+        }
+        Ok(())
     }
 
     /// Re-emits `ResourceStatus` only when the runner stored a new verdict since the last sync. The

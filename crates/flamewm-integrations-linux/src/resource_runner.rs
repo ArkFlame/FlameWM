@@ -5,8 +5,8 @@
 //! without a supervisor recovery proof, so weight mutations stay closed unless supervision minted
 //! authority. Without authority the runner submits nothing. With authority it actuates only scopes
 //! it registered itself, and only after a write-ahead lease record reaches the journal. Reads need
-//! only `ReadAccess`. Each refused read or release becomes a failed acknowledgement, which keeps the
-//! coordinator fail-closed. Any refusal sets the `degraded` flag; nothing panics.
+//! only `ReadAccess`. Each refused read or release becomes a failed acknowledgement, which keeps
+//! the coordinator fail-closed. Any refusal sets the `degraded` flag; nothing panics.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -42,7 +42,8 @@ use crate::resource_systemd_backend::SystemdResourceBackend;
 const DEMOTION_MS: u64 = 5_000;
 /// Longest blocking wait, so that a stop request is observed promptly.
 const WAIT_CAP: Duration = Duration::from_millis(250);
-/// Longest time the handle waits for the thread to finish on drop.
+/// Longest time the handle waits for the thread to finish on drop. Restores may still be settling
+/// after this, which detaches the thread; their leases stay journaled for the next session's sweep.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(500);
 /// Longest time shutdown waits for restores. A restore missed here stays journaled, so the next
 /// session's sweep restores it conditionally.
@@ -55,6 +56,8 @@ const MAX_STEPS: usize = 256;
 const WEIGHT_RANGE: RangeInclusive<u16> = 1..=10_000;
 /// How long a registered scope may stay absent from the latest snapshot before it is forgotten.
 const OWNED_GRACE_MS: u64 = 30_000;
+/// Backoff before a refused lease begin or weight write is attempted again.
+const RETRY_BACKOFF_MS: u64 = 5_000;
 
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
@@ -84,7 +87,8 @@ impl Drop for RunnerHandle {
             return;
         };
         // The runner holds the sender until it exits, so disconnection means it has finished.
-        // On timeout the thread is detached rather than blocking the caller.
+        // On timeout the thread is detached rather than blocking the caller; it keeps settling
+        // restores in the background and anything it misses is restored by the next sweep.
         if !matches!(
             finished.recv_timeout(SHUTDOWN_DEADLINE),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -144,6 +148,7 @@ pub fn spawn(
                 last_published: None,
                 owned: BTreeMap::new(),
                 owned_absent: BTreeMap::new(),
+                retry_after: BTreeMap::new(),
                 targets: BTreeMap::new(),
                 leases: BTreeMap::new(),
                 pending: Vec::new(),
@@ -230,12 +235,17 @@ enum Pending {
     Set { unit: UnitId, weight: u16 },
     /// Restoration of a leased unit's original weight.
     Restore { unit: UnitId },
+    /// Read-back of a scope named by a snapshot. It is adopted only if its control group matches
+    /// `identity`, the same check a lease needs.
+    Adopt { name: String, identity: String },
 }
 
 impl Pending {
-    fn unit(&self) -> &UnitId {
+    /// The policy unit this operation concerns; adoption read-backs concern no policy unit yet.
+    fn unit(&self) -> Option<&UnitId> {
         match self {
-            Self::Read { unit, .. } | Self::Set { unit, .. } | Self::Restore { unit } => unit,
+            Self::Read { unit, .. } | Self::Set { unit, .. } | Self::Restore { unit } => Some(unit),
+            Self::Adopt { .. } => None,
         }
     }
 }
@@ -252,6 +262,8 @@ struct Lease {
     restored: bool,
     /// The encoded journal record for the current `original` and `target`.
     line: String,
+    /// Earliest millisecond at which a refused weight write may be submitted again.
+    retry_after_ms: u64,
 }
 
 /// Runner-thread state: coordinator, backend, journaled leases and the in-flight operations.
@@ -282,6 +294,8 @@ struct Runner<F> {
     /// Milliseconds at which each registered scope went missing from the latest snapshot.
     /// Present only while the scope is absent; a reappearing scope is removed from this map.
     owned_absent: BTreeMap<String, u64>,
+    /// Earliest millisecond at which a unit whose lease begin was refused may be read again.
+    retry_after: BTreeMap<UnitId, u64>,
     /// Desired weight per policy unit from the latest plan. Units absent from it are restored.
     targets: BTreeMap<UnitId, u16>,
     /// Leases this session holds, keyed by policy unit.
@@ -367,9 +381,10 @@ impl<F: FactSource> Runner<F> {
             })
     }
 
-    /// Registers the verified `flamewm-app-*.scope` units from this snapshot so `reconcile` may act on
-    /// them. The launcher created each scope before exec; nothing here moves a PID. Re-registering
-    /// refreshes the recorded control group, so a reused unit name cannot keep a stale identity.
+    /// Queues a read-back for each `flamewm-app-*.scope` in this snapshot that is not yet
+    /// registered with its current control group. `complete` registers the scope only when the
+    /// read-back reports that same control group, so a reused unit name cannot inherit a stale
+    /// identity. The launcher created each scope before exec; nothing here moves a PID.
     fn adopt_app_scopes(&mut self, snapshot: &WindowResourceSnapshot) {
         for app in &snapshot.apps {
             let Some(unit) = app.unit.as_ref() else {
@@ -378,12 +393,30 @@ impl<F: FactSource> Runner<F> {
             if !is_app_scope(&unit.unit) || unit.cgroup_identity.is_empty() {
                 continue;
             }
-            let Some(name) = ScopeName::new(&unit.unit) else {
+            let Some(scope) = ScopeName::new(&unit.unit) else {
                 continue;
             };
-            self.owned.insert(
-                unit.unit.clone(),
-                OwnedUnit::new(name, unit.cgroup_identity.clone()),
+            let registered = self
+                .owned
+                .get(&unit.unit)
+                .is_some_and(|owned| owned.control_group() == unit.cgroup_identity.as_str());
+            let queued = self.pending.iter().any(|(_, pending)| {
+                matches!(pending, Pending::Adopt { name, .. } if *name == unit.unit)
+            });
+            if registered || queued {
+                continue;
+            }
+            submit(
+                self.backend.as_mut(),
+                &mut self.pending,
+                Op::ReadUnit {
+                    access: ReadAccess,
+                    unit: scope,
+                },
+                Pending::Adopt {
+                    name: unit.unit.clone(),
+                    identity: unit.cgroup_identity.clone(),
+                },
             );
         }
     }
@@ -415,10 +448,9 @@ impl<F: FactSource> Runner<F> {
             .filter(|(name, since)| {
                 now_ms.saturating_sub(**since) >= OWNED_GRACE_MS
                     && !self.leases.keys().any(|id| id.unit == **name)
-                    && !self
-                        .pending
-                        .iter()
-                        .any(|(_, pending)| pending.unit().unit == **name)
+                    && !self.pending.iter().any(|(_, pending)| {
+                        pending.unit().is_some_and(|unit| unit.unit == **name)
+                    })
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -575,9 +607,23 @@ impl<F: FactSource> Runner<F> {
                     let applied = matches!(result, Outcome::Applied);
                     if let Some(lease) = self.leases.get_mut(&unit) {
                         lease.confirmed = applied.then_some(weight);
+                        if !applied {
+                            lease.retry_after_ms = now_ms.saturating_add(RETRY_BACKOFF_MS);
+                        }
                     }
                     if !applied {
                         self.degraded.store(true, Ordering::Release);
+                    }
+                }
+                Pending::Adopt { name, identity } => {
+                    let Outcome::UnitProps(props) = result else {
+                        continue;
+                    };
+                    if props.control_group.as_deref() != Some(identity.as_str()) {
+                        continue;
+                    }
+                    if let Some(scope) = ScopeName::new(&name) {
+                        self.owned.insert(name, OwnedUnit::new(scope, identity));
                     }
                 }
                 Pending::Restore { unit } => {
@@ -606,18 +652,26 @@ impl<F: FactSource> Runner<F> {
         token: u64,
         now_ms: u64,
     ) {
-        let identity_matches = props.control_group.as_deref() == Some(unit.cgroup_identity.as_str());
-        if !identity_matches || self.leases.contains_key(&unit) {
+        if self.leases.contains_key(&unit) {
+            return;
+        }
+        let identity_matches =
+            props.control_group.as_deref() == Some(unit.cgroup_identity.as_str());
+        if !identity_matches {
+            self.defer_lease(unit, now_ms);
             return;
         }
         let Some(original) = original_weight(props.cpu_weight) else {
+            self.defer_lease(unit, now_ms);
             return;
         };
         let Some(line) = record_line(&unit, original, target, token, now_ms) else {
             self.degraded.store(true, Ordering::Release);
+            self.defer_lease(unit, now_ms);
             return;
         };
         if swap_record(self.journal.as_ref(), &self.boot_id, None, Some(&line)) {
+            self.retry_after.remove(&unit);
             self.leases.insert(
                 unit,
                 Lease {
@@ -626,11 +680,19 @@ impl<F: FactSource> Runner<F> {
                     confirmed: None,
                     restored: false,
                     line,
+                    retry_after_ms: 0,
                 },
             );
         } else {
             self.degraded.store(true, Ordering::Release);
+            self.defer_lease(unit, now_ms);
         }
+    }
+
+    /// Keeps a unit out of new lease attempts until the retry backoff has elapsed.
+    fn defer_lease(&mut self, unit: UnitId, now_ms: u64) {
+        self.retry_after
+            .insert(unit, now_ms.saturating_add(RETRY_BACKOFF_MS));
     }
 
     /// Moves every unit toward its desired state: leases what it must, writes changed targets to
@@ -650,7 +712,11 @@ impl<F: FactSource> Runner<F> {
             .cloned()
             .collect();
         for id in ids {
-            if self.pending.iter().any(|(_, pending)| pending.unit() == &id) {
+            if self
+                .pending
+                .iter()
+                .any(|(_, pending)| pending.unit() == Some(&id))
+            {
                 continue;
             }
             let target = self.targets.get(&id).copied();
@@ -660,7 +726,12 @@ impl<F: FactSource> Runner<F> {
             match (target, self.leases.get_mut(&id)) {
                 (Some(weight), None) => {
                     // Unknown or shared units have no registered scope, so nothing is submitted.
-                    if owned.is_none() {
+                    // A recently refused lease begin waits out its backoff.
+                    let backing_off = self
+                        .retry_after
+                        .get(&id)
+                        .is_some_and(|due| now_ms < *due);
+                    if owned.is_none() || backing_off {
                         continue;
                     }
                     let Some(scope) = ScopeName::new(&id.unit) else {
@@ -700,7 +771,7 @@ impl<F: FactSource> Runner<F> {
                         lease.target = weight;
                         lease.line = line;
                     }
-                    if lease.confirmed == Some(weight) {
+                    if lease.confirmed == Some(weight) || now_ms < lease.retry_after_ms {
                         continue;
                     }
                     let Some(scope) = owned else {
@@ -723,7 +794,13 @@ impl<F: FactSource> Runner<F> {
                 }
                 (None, Some(lease)) => {
                     let Some(scope) = owned else {
-                        self.degraded.store(true, Ordering::Release);
+                        // The scope this lease was taken on is gone or was replaced, so no weight
+                        // can be restored there. Drop the journaled record, not a failure.
+                        if swap_record(journal, boot_id, Some(&lease.line), None) {
+                            self.leases.remove(&id);
+                        } else {
+                            self.degraded.store(true, Ordering::Release);
+                        }
                         continue;
                     };
                     let op = match lease.original {
@@ -765,8 +842,9 @@ impl<F: FactSource> Runner<F> {
     }
 
     /// Publishes the status when it differs from the last one. Capabilities are Unavailable because
-    /// the runner holds no backend, and no boost or cap group is reported because no app identity is
-    /// proven. The lock is applied by `StatusPublisher::snapshot`, so the stored lock stays false.
+    /// the runner holds no backend, and no boost or cap group is reported because no app identity
+    /// is proven. The lock is applied by `StatusPublisher::snapshot`, so the stored lock stays
+    /// false.
     fn publish_status(&mut self) {
         let Some(stamp) = self.stamp.as_ref() else {
             return;
@@ -849,7 +927,12 @@ fn record_line(
 
 /// Atomically replaces one journal record, keeping every other record. Returns false on any
 /// failure, which callers treat as a refusal to submit.
-fn swap_record(journal: Option<&Journal>, boot_id: &str, old: Option<&str>, new: Option<&str>) -> bool {
+fn swap_record(
+    journal: Option<&Journal>,
+    boot_id: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> bool {
     let Some(journal) = journal else {
         return false;
     };

@@ -71,3 +71,8 @@
 - Launcher scopes (flamewm-applications launch.rs, fail-open systemd-run --scope) + runner adoption of flamewm-app-*.scope; StatusCell wake of both WM loops so ResourceScheduler.StatusChanged is re-emitted on runner publish.
 - FLAG: adaptive_priority defaults to true (platform settings product.rs:368) so launches are wrapped by default once built; decide whether default should be false until physically validated.
 - Gaps: Wayland snapshot unit None (no window->scope map), X11 XRes mapping unverified, owned entries never pruned, adoption trusts snapshot facts.
+
+## Slice 15 (UNBUILT after edit)
+- classify_scope/window_unit/app_excluded shared helper; Wayland+X11 map windows to launcher scopes; Eligible only for verified flamewm-app-*.scope and non-excluded app id.
+- Review fixes: adopt via ReadUnit read-back, retry backoff, vanished-scope lease drop, probe-based launcher fallback, bus-safe status emit, NoSuchUnit-only Gone.
+- Gaps: X11 per-pid cache (wm/mod.rs), X11 start time not pinned, protected-prefix list unchecked against real shell app ids, exclusions read at startup only, calloop Ping Send+Sync unverified, quota path still acks failed.

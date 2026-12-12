@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flamewm_api::resource_mailbox::Mailbox;
-use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, SessionId, UnitId, WindowResourceSnapshot};
+use flamewm_api::resource_policy::{Fact, Rect, SessionId, UnitId, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
+use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -33,12 +34,12 @@ pub struct OutputFacts {
     pub bounds: Option<Rect>,
 }
 
-/// Owned app facts gathered from the cached client state. Identity is unproven until a verified
-/// unit exists, so the WM reports `unit: None` and fails closed on safety, exclusion and boost.
+/// Owned app facts gathered from the cached client state. Identity is unproven until a validated
+/// PID names a launcher scope, so the unit stays `None` otherwise. Safety and exclusion are derived
+/// by the emitter from `app_id`, the window's `WM_CLASS`.
 pub struct AppFacts {
     pub unit: Option<UnitId>,
-    pub safety: MemberSafety,
-    pub excluded: bool,
+    pub app_id: String,
     pub fullscreen_opt_out: bool,
     pub pid: Option<XresPid>,
     pub windows: Vec<WindowView>,
@@ -63,6 +64,8 @@ pub struct ResourceEmitter {
     status: StatusSlot,
     /// Latest lock fact from `emit`; unknown counts as locked.
     locked: Rc<Cell<bool>>,
+    /// User game-mode exclusions, applied per app on every emit.
+    exclusions: Vec<String>,
 }
 
 impl ResourceEmitter {
@@ -94,6 +97,7 @@ impl ResourceEmitter {
             runner,
             status,
             locked: Rc::new(Cell::new(true)),
+            exclusions: prefs.exclusions.0.clone(),
         }
     }
 
@@ -129,13 +133,16 @@ impl ResourceEmitter {
         let apps: Vec<AppView<'_>> = facts
             .apps
             .iter()
-            .map(|app| AppView {
-                unit: app.unit.as_ref(),
-                safety: app.safety,
-                excluded: app.excluded,
-                fullscreen_opt_out: app.fullscreen_opt_out,
-                pid: app.pid,
-                windows: &app.windows,
+            .map(|app| {
+                let excluded = app_excluded(&app.app_id, &self.exclusions);
+                AppView {
+                    unit: app.unit.as_ref(),
+                    safety: classify_scope(app.unit.as_ref(), excluded),
+                    excluded,
+                    fullscreen_opt_out: app.fullscreen_opt_out,
+                    pid: app.pid,
+                    windows: &app.windows,
+                }
             })
             .collect();
         let views = ResourceViews {

@@ -1,7 +1,8 @@
 //! Authoritative resource facts from the WM's cached state. Reads only what the WM already holds:
 //! no X round trip on the emit path. Observations not validated here stay `Fact::Unknown`.
 
-use flamewm_api::resource_policy::{Fact, MemberSafety, Rect as PolicyRect};
+use flamewm_api::resource_policy::{Fact, Rect as PolicyRect};
+use flamewm_integrations_linux::process_identity::window_unit;
 
 use crate::resource_emit::{AppFacts, OutputFacts, WmFacts, fact};
 use crate::resource_snapshot::WindowView;
@@ -40,14 +41,20 @@ impl<C: Connection> Wm<'_, C> {
         clients.sort_unstable_by_key(|state| state.client);
         let apps = clients
             .into_iter()
-            .map(|state| AppFacts {
-                // No verified unit or exclusion source yet: fail closed.
-                unit: None,
-                safety: MemberSafety::Untouchable,
-                excluded: true,
-                fullscreen_opt_out: true,
-                pid: self.xres.pid_for(state.client),
-                windows: vec![window_view(state, active)],
+            .map(|state| {
+                let pid = self.xres.pid_for(state.client);
+                AppFacts {
+                    // Only a validated, nonzero XRes PID may name a launcher scope. The XWayland
+                    // server is never launched into one, so it cannot resolve to a unit.
+                    unit: pid
+                        .filter(|entry| entry.local_owner_validated && entry.pid != 0)
+                        .and_then(|entry| i32::try_from(entry.pid).ok())
+                        .and_then(window_unit),
+                    app_id: state.wm_class.to_string(),
+                    fullscreen_opt_out: true,
+                    pid,
+                    windows: vec![window_view(state, active)],
+                }
             })
             .collect();
         let outputs = (!self.output_work_areas.is_empty()).then(|| {

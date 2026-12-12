@@ -27,6 +27,7 @@ const CPU_CONTROLLER: &str = "cpu";
 const READ_LIMIT: u64 = 64 * 1024;
 
 /// Probes the host and returns what it can actually provide.
+#[must_use]
 pub fn probe() -> Capabilities {
     let uid = rustix::process::getuid().as_raw();
     let group = self_unified_group();

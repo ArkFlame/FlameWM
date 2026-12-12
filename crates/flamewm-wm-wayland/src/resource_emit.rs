@@ -7,15 +7,13 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
-use flamewm_api::resource_policy::{
-    Fact, MemberSafety, Rect, UnitId, WindowKind, WindowResourceSnapshot,
-};
+use flamewm_api::resource_policy::{Fact, Rect, UnitId, WindowKind, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
-use flamewm_integrations_linux::process_identity::launcher_scope;
+use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope, window_unit};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
 use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
@@ -25,6 +23,8 @@ use flamewm_wm_wayland::resource_snapshot::{
 };
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use crate::model::{FullscreenPhase, Mode, Rect as ModelRect, WindowId};
 use crate::state::State;
@@ -35,9 +35,6 @@ const RELEASE_ALL_POSTS: usize = 9;
 /// Wayland clients whose launcher scope is cached at once.
 const CLIENT_SCOPE_CAP: usize = 64;
 
-/// Manager identity recorded on every unit proven from a Wayland client.
-const USER_MANAGER: &str = "systemd-user";
-
 /// Owns the snapshot builder and the mailbox sender for one compositor session.
 pub(crate) struct ResourceEmitter {
     builder: ResourceSnapshotBuilder,
@@ -45,6 +42,8 @@ pub(crate) struct ResourceEmitter {
     session: String,
     runner: RunnerHandle,
     scopes: ClientScopes,
+    /// User game-mode exclusions, applied per window on every emit.
+    exclusions: Vec<String>,
     /// Written by the runner, read by the control server through `status_publisher`.
     status: StatusSlot,
     /// Latest session lock fact from `emit`; the control server treats it as the lock source.
@@ -80,6 +79,7 @@ impl ResourceEmitter {
             session: session_epoch(),
             runner,
             scopes: ClientScopes::default(),
+            exclusions: prefs.exclusions.0.clone(),
             status,
             // Unknown lock state counts as locked until the first emit reports it.
             locked: Rc::new(Cell::new(true)),
@@ -99,25 +99,36 @@ impl ResourceEmitter {
         self.locked.set(state.session_locked);
         let primary = state.output.name();
         let outputs = output_views(state, &primary);
-        let mut groups: Vec<(Option<ClientId>, Vec<WindowView>)> = Vec::new();
-        for (client, view) in window_views(state, outputs.as_deref(), &mut self.scopes) {
-            match groups.iter().position(|(key, _)| *key == client) {
-                Some(index) => groups[index].1.push(view),
-                None => groups.push((client, vec![view])),
+        // A client's group is excluded when any of its windows is, so one protected window
+        // makes the whole app untouchable.
+        let mut groups: Vec<(Option<ClientId>, bool, Vec<WindowView>)> = Vec::new();
+        for (client, excluded, view) in
+            window_views(state, outputs.as_deref(), &mut self.scopes, &self.exclusions)
+        {
+            match groups.iter().position(|(key, _, _)| *key == client) {
+                Some(index) => {
+                    let group = &mut groups[index];
+                    group.1 |= excluded;
+                    group.2.push(view);
+                }
+                None => groups.push((client, excluded, vec![view])),
             }
         }
         if groups.is_empty() {
-            groups.push((None, Vec::new()));
+            groups.push((None, true, Vec::new()));
         }
         let scopes = &self.scopes;
         let apps: Vec<AppView<'_>> = groups
             .iter()
-            .map(|(client, windows)| AppView {
-                unit: client.as_ref().and_then(|id| scopes.get(id)).map(unit_view),
-                safety: MemberSafety::Untouchable,
-                excluded: true,
-                fullscreen_opt_out: true,
-                windows,
+            .map(|(client, excluded, windows)| {
+                let unit = client.as_ref().and_then(|id| scopes.get(id));
+                AppView {
+                    unit: unit.map(unit_view),
+                    safety: classify_scope(unit, *excluded),
+                    excluded: *excluded,
+                    fullscreen_opt_out: true,
+                    windows,
+                }
             })
             .collect();
         let session = SessionView {
@@ -210,13 +221,15 @@ fn output_views<'a>(state: &'a State, primary: &'a str) -> Option<Vec<OutputView
     )
 }
 
-/// Window facts. Mapping and occlusion are unproven, so they stay unknown. The output index is set
-/// only when the inventory has exactly one output, which is then the only possible holder.
+/// Window facts, each with its exclusion decision. Mapping and occlusion are unproven, so they stay
+/// unknown. The output index is set only when the inventory has exactly one output, which is then
+/// the only possible holder.
 fn window_views(
     state: &State,
     outputs: Option<&[OutputView<'_>]>,
     scopes: &mut ClientScopes,
-) -> Vec<(Option<ClientId>, WindowView)> {
+    exclusions: &[String],
+) -> Vec<(Option<ClientId>, bool, WindowView)> {
     let single_output: Option<usize> = outputs.is_some_and(|list| list.len() == 1).then_some(0);
     let current = state.model.current_workspace();
     let focused = state.focused.as_ref();
@@ -229,6 +242,7 @@ fn window_views(
                 scopes.ensure(&client, &state.display);
                 client.id()
             });
+            let excluded = app_excluded(&toplevel_app_id(state, window.id), exclusions);
             let view = WindowView {
                 mapped: Fact::Unknown,
                 workspace_visible: if window.workspace == current && !window.minimized {
@@ -242,7 +256,7 @@ fn window_views(
                 bounds: area(window.rect),
                 output: single_output,
             };
-            (client, view)
+            (client, excluded, view)
         })
         .collect()
 }
@@ -254,6 +268,23 @@ fn window_client(state: &State, id: WindowId) -> Option<Client> {
         return None;
     }
     state.toplevel(id)?.wl_surface().client()
+}
+
+/// The XDG app id of a toplevel; empty when unset or when the window is not a Wayland toplevel.
+fn toplevel_app_id(state: &State, id: WindowId) -> String {
+    let Some(top) = state.toplevel(id) else {
+        return String::new();
+    };
+    with_states(top.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .map(|data| {
+                let data = data.lock().unwrap_or_else(PoisonError::into_inner);
+                data.app_id.clone().unwrap_or_default()
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// Borrowed unit view of a cached identity.
@@ -286,18 +317,12 @@ impl ClientScopes {
                 self.entries.remove(&evicted);
             }
         }
-        let scope = client
-            .get_credentials(display)
-            .ok()
-            .and_then(|credentials| launcher_scope(credentials.pid));
         // Scope names are unique per launch and the exact cgroup path pins the instance, so a
         // re-proof after eviction yields the same identity and any journaled lease still matches.
-        let unit = scope.map(|(name, path)| UnitId {
-            manager: USER_MANAGER.to_owned(),
-            unit: name,
-            cgroup_identity: path,
-            generation: 0,
-        });
+        let unit = client
+            .get_credentials(display)
+            .ok()
+            .and_then(|credentials| window_unit(credentials.pid));
         self.order.push_back(id.clone());
         self.entries.insert(id, unit);
     }

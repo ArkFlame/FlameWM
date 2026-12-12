@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 
-use flamewm_api::resource_policy::MemberSafety;
+use flamewm_api::resource_policy::{MemberSafety, UnitId};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, PidfdFlags, getuid, pidfd_open};
 use rustix::time::Timespec;
@@ -12,6 +12,29 @@ use rustix::time::Timespec;
 const MAX_PROC_BYTES: u64 = 64 * 1024;
 const MAX_LINEAGE_DEPTH: usize = 16;
 const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Manager identity recorded on every unit proven from a window's process.
+pub const USER_MANAGER: &str = "systemd-user";
+
+/// Application-id prefixes that are never control targets: the compositor and its shell helpers,
+/// audio and input daemons, the lock screen, portals and the XWayland server. Matched ASCII
+/// case-insensitively.
+const PROTECTED_APP_PREFIXES: &[&str] = &[
+    "flamewm",
+    "flame-",
+    "xwayland",
+    "xdg-desktop-portal",
+    "org.freedesktop.portal.",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "swaylock",
+    "gtklock",
+    "ibus",
+    "fcitx",
+    "polkit",
+    "gnome-keyring",
+];
 
 /// A process instance, optionally pinned by a kernel process descriptor.
 #[derive(Debug)]
@@ -148,10 +171,18 @@ fn valid_unit(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Classify a unit name conservatively; names alone never establish eligibility.
+/// Eligible only for a proven launcher scope on a window that is not excluded. Anything else,
+/// including an unproven unit, stays `Untouchable`, so policy never promotes it.
 #[must_use]
-pub fn classify_scope(_name: &str) -> MemberSafety {
-    MemberSafety::Untouchable
+pub fn classify_scope(unit: Option<&UnitId>, excluded: bool) -> MemberSafety {
+    match unit {
+        Some(unit)
+            if !excluded && unit.manager == USER_MANAGER && is_app_scope(&unit.unit) =>
+        {
+            MemberSafety::Eligible
+        }
+        _ => MemberSafety::Untouchable,
+    }
 }
 
 /// Read a validated unified user-manager unit without claiming exclusive ownership.
@@ -213,6 +244,35 @@ pub fn launcher_scope(pid: i32) -> Option<(String, String)> {
         CgroupMembership::Unit { name, path } if is_app_scope(&name) => Some((name, path)),
         _ => None,
     }
+}
+
+/// The verified launcher unit of a process, or `None` when its membership is unproven.
+#[must_use]
+pub fn window_unit(pid: i32) -> Option<UnitId> {
+    launcher_scope(pid).map(|(unit, cgroup_identity)| UnitId {
+        manager: USER_MANAGER.to_owned(),
+        unit,
+        cgroup_identity,
+        generation: 0,
+    })
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether an application id is outside resource control: a protected system or shell helper, or
+/// an id the user listed in game-mode exclusions. An empty id is excluded, so it fails closed.
+#[must_use]
+pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
+    app_id.is_empty()
+        || PROTECTED_APP_PREFIXES
+            .iter()
+            .any(|prefix| starts_with_ignore_case(app_id, prefix))
+        || user_exclusions
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(app_id))
 }
 
 /// Walk at most sixteen same-user ancestors for a new association, stopping on uncertainty.

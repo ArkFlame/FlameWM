@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Set by the compositor from the Performance pref `adaptive_priority`. Off means launches are unchanged.
@@ -6,9 +7,25 @@ static APP_SCOPES: AtomicBool = AtomicBool::new(false);
 /// Per-process sequence for scope names; the name is unique for this WM process lifetime.
 static SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Result of the one-time `systemd-run --user --scope` probe, cached for the process lifetime.
+static SCOPE_PROBE: OnceLock<bool> = OnceLock::new();
+
 /// Enables or disables launching applications inside FlameWM-owned transient scopes.
+/// Enabling runs a one-time probe; scopes stay off when the user manager cannot create one.
 pub fn set_app_scopes(enabled: bool) {
-    APP_SCOPES.store(enabled, Ordering::Release);
+    let usable = enabled && *SCOPE_PROBE.get_or_init(probe_scopes);
+    APP_SCOPES.store(usable, Ordering::Release);
+}
+
+/// `systemd-run --user --scope -- /bin/true` exits 0 only when a transient scope can be created.
+fn probe_scopes() -> bool {
+    std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--", "/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Builds `systemd-run --user --scope` around `command`, so the application is exec'd inside a new
@@ -168,7 +185,9 @@ pub(super) fn spawn_with_startup(
         command.env("DESKTOP_STARTUP_ID", id.as_deref().unwrap_or_default());
     }
     let startup_id = if sent { id.clone() } else { None };
-    // Fail open: a scoped spawn that fails (systemd-run missing, bus refused) launches unchanged.
+    // Fallback only when the systemd-run wrapper itself fails to spawn (binary missing); the
+    // application is then launched unscoped. A systemd-run that starts and exits non-zero (scope
+    // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
     let spawned = match scoped_command(command) {
         Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone())
             .or_else(|_| spawn_reaped_with_id(command, startup_id.clone())),

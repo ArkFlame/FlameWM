@@ -83,14 +83,14 @@ pub(super) fn connect_control_session(
     }
 }
 
-/// Wakes the reactor when the runner stores a status change. One byte goes over a nonblocking socket
-/// pair (the audio helper's wake shape); the callback re-emits the verdict on the current link.
+/// Wakes the reactor when the runner stores a status change. One byte goes over a nonblocking
+/// socket pair (the audio helper's wake shape); the callback re-emits the verdict on the current
+/// link.
 pub(super) fn register_status_wake(
     reactor: &Rc<RefCell<Reactor>>,
     slot: &ControlSlot,
     status: &StatusPublisher,
 ) -> Result<RegistrationToken, AnyError> {
-    use std::io::{Read, Write};
     let (reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
     writer.set_nonblocking(true)?;
