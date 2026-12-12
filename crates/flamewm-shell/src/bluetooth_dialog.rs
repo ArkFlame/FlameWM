@@ -44,6 +44,24 @@ pub const MAX_TYPED_CHARS: usize = 16;
 pub enum Shown {
     Prompt { id: u64, kind: PromptKind },
     Notice(PromptKind),
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairingState {
+    Idle,
+    Requesting,
+    ConfirmPasskey(u32),
+    EnterPin,
+    Failed(String),
+    Cancelled,
+}
+
+impl Default for PairingState {
+    fn default() -> Self {
+        Self::Idle
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +72,7 @@ pub struct BluetoothDialog {
     error: Option<&'static str>,
     /// Focused button index (see `BUTTON_IDS`); `None` keeps focus on the typed field.
     focus: Option<usize>,
+    state: PairingState,
 }
 
 impl BluetoothDialog {
@@ -66,6 +85,20 @@ impl BluetoothDialog {
             self.error = None;
             self.focus = None;
         }
+    }
+
+    pub fn set_state(&mut self, state: PairingState) {
+        if self.state != state {
+            self.typed.clear();
+            self.error = None;
+            self.focus = None;
+            self.state = state;
+        }
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &PairingState {
+        &self.state
     }
 
     #[must_use]

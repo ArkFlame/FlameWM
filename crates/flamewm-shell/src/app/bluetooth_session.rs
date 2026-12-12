@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use flamewm_integrations_linux::bluetooth_agent::{Decision, PromptKind};
-use flamewm_shell::bluetooth_dialog::{button_activation, Shown};
+use flamewm_shell::bluetooth_dialog::{button_activation, PairingState, Shown};
 use flamewm_shell::projection;
 use flamewm_ui_x11::{SurfaceRuntime, UiBackendError};
 
@@ -37,16 +37,31 @@ impl ShellLoop {
         };
         let shared = Rc::clone(&self.bluetooth_dialog);
         let mut dialog = shared.borrow_mut();
-        let Some(shown) = shown else {
-            dialog.follow(None);
-            return self
-                .surfaces
-                .close_bluetooth(runtime)
-                .map_err(UiBackendError::Renderer);
+        let shown = match shown {
+            Some(shown) => shown,
+            None if matches!(dialog.state(), PairingState::Requesting
+                | PairingState::ConfirmPasskey(_)
+                | PairingState::EnterPin) => Shown::Cancelled,
+            None => {
+                dialog.follow(None);
+                dialog.set_state(PairingState::Idle);
+                return self.surfaces.close_bluetooth(runtime).map_err(UiBackendError::Renderer);
+            }
         };
+        let state = match &shown {
+            Shown::Prompt { kind: PromptKind::Confirm { passkey, .. }, .. } =>
+                PairingState::ConfirmPasskey(*passkey),
+            Shown::Prompt { kind: PromptKind::PinCode { .. } | PromptKind::Passkey { .. }, .. } =>
+                PairingState::EnterPin,
+            Shown::Prompt { .. } => PairingState::Requesting,
+            Shown::Notice(_) => PairingState::Idle,
+            Shown::Cancelled => PairingState::Cancelled,
+            Shown::Failed(reason) => PairingState::Failed(reason.clone()),
+        };
+        dialog.set_state(state);
         dialog.follow(match &shown {
             Shown::Prompt { id, .. } => Some(*id),
-            Shown::Notice(_) => None,
+            Shown::Notice(_) | Shown::Cancelled | Shown::Failed(_) => None,
         });
         self.surfaces
             .open_bluetooth(runtime)
@@ -99,6 +114,7 @@ impl ShellLoop {
         match action {
             "bluetooth.accept" => self.bluetooth_accept(),
             "bluetooth.reject" => self.bluetooth_reject(),
+            "bluetooth.cancel" => self.bluetooth_reject(),
             _ => {}
         }
         self.sync_bluetooth(runtime)
@@ -115,6 +131,11 @@ impl ShellLoop {
             Some(id) => report(agent.decide(id, Decision::Reject)),
             None => agent.dismiss_notice(),
         }
+        if matches!(self.bluetooth_dialog.borrow().state(), PairingState::Cancelled) {
+            self.bluetooth_dialog
+                .borrow_mut()
+                .set_state(PairingState::Idle);
+        }
     }
 
     /// The oldest prompt gets its accept answer, with the typed value when it takes one. An invalid
@@ -127,6 +148,14 @@ impl ShellLoop {
         let prompt = agent.prompts().next().map(|(id, kind)| (id, kind.clone()));
         let Some((id, kind)) = prompt else {
             agent.dismiss_notice();
+            if matches!(
+                self.bluetooth_dialog.borrow().state(),
+                PairingState::Cancelled | PairingState::Failed(_)
+            ) {
+                self.bluetooth_dialog
+                    .borrow_mut()
+                    .set_state(PairingState::Idle);
+            }
             return;
         };
         let decision = self.bluetooth_dialog.borrow_mut().accept(&kind);
