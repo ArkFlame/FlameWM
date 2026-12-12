@@ -26,6 +26,7 @@ impl ShellLoop {
         if !self.start_open {
             self.start_scroll = 0;
             self.start_selection.reset();
+            self.start_highlight = None;
         }
         self.project_start(runtime)?;
         let _measure = shell_stage!("shell.start.open.measure");
@@ -421,6 +422,9 @@ impl ShellLoop {
             )
         })?;
         self.start_scroll = clamped;
+        // Slot identities are reused after scrolling; never carry a pointer/keyboard
+        // highlight onto the different application now occupying that slot.
+        self.start_selection.reset();
         self.project_start_selection(runtime)
     }
 
@@ -454,7 +458,9 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         // Surface events repeat while the pointer remains in one row. Keep this semantic
         // no-op ahead of the row-count scan, which walks the complete Start model.
-        if self.start_highlight == Some(slot) {
+        if self.start_highlight == Some(slot)
+            && self.start_highlight_in_rail == !self.start_query.trim().is_empty()
+        {
             return Ok(());
         }
         // One count per pointer motion. Every Start row is an application row (selectable),
@@ -489,7 +495,8 @@ impl ShellLoop {
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
-        if self.start_selection.reset() {
+        let had_highlight = self.start_selection.reset();
+        if had_highlight || self.start_highlight.is_some() {
             self.project_start_selection(runtime)?;
         }
         Ok(())
