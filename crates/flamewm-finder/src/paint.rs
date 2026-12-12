@@ -99,10 +99,53 @@ pub(super) struct RowKey {
     query: String,
     list_revision: u64,
     index_revision: u64,
-    now: i64,
+    /// Displayed relative age step, not the wall clock: see `age_step`.
+    age: i64,
     selected: bool,
     tiles: bool,
     palette: Palette,
+}
+
+impl RowKey {
+    /// True when the row already painted for this slot still shows the same content and only the
+    /// selection fill flipped. Such a slot repaints one background instead of its text, icon and
+    /// segments.
+    fn only_selection_differs(&self, next: &Self) -> bool {
+        self.item.is_some()
+            && self.selected != next.selected
+            && self.item == next.item
+            && self.query == next.query
+            && self.list_revision == next.list_revision
+            && self.index_revision == next.index_revision
+            && self.age == next.age
+            && self.tiles == next.tiles
+            && self.palette == next.palette
+    }
+}
+
+/// Step of the relative age text in a row's meta line: it changes exactly when
+/// `format::relative_time_into` would print different words for `modified` at `now`. Keeping the
+/// wall clock out of `RowKey` means a selection move after any pause still repaints only the rows
+/// whose visible text actually changed.
+fn age_step(modified: i64, now: i64) -> i64 {
+    if modified <= 0 {
+        return 0;
+    }
+    let diff = now.saturating_sub(modified).max(0);
+    if diff < 60 {
+        0
+    } else if diff < 3_600 {
+        1 + diff / 60
+    } else if diff < 86_400 {
+        61 + diff / 3_600
+    } else if diff < 86_400 * 30 {
+        85 + diff / 86_400
+    } else if diff < 86_400 * 365 {
+        115 + diff / (86_400 * 30)
+    } else {
+        // A year or older shows the fixed calendar date.
+        1_000
+    }
 }
 
 /// Reusable text buffers for one row list. Created once per paint instead of once per row: the old
@@ -252,33 +295,48 @@ impl Finder {
                 None => self.item_at(position),
             };
             let selected = position == self.selected;
+            // The age step, not the wall clock: a selection move after any pause still compares
+            // equal on every row whose relative age text did not change.
+            let age = match &item {
+                Some(Item::Entry(position)) => self
+                    .ranked_entry(&view, *position)
+                    .map_or(0, |entry| age_step(entry.modified, now)),
+                _ => 0,
+            };
             let row_key = cacheable.then(|| RowKey {
                 item: item.clone(),
                 query: self.query.clone(),
                 list_revision: key.list_revision,
                 index_revision: key.index_revision,
-                now,
+                age,
                 selected,
                 tiles,
                 palette: self.palette,
             });
-            if let Some(row_key) = &row_key {
-                if row_keys[slot].as_ref() == Some(row_key) {
-                    continue;
+            let mut selection_only = false;
+            if let Some(next) = &row_key {
+                match row_keys[slot].as_ref() {
+                    Some(cached) if cached == next => continue,
+                    Some(cached) => selection_only = cached.only_selection_differs(next),
+                    None => {}
                 }
             }
-            let scratch = RowScratch {
-                lower: &mut lower,
-                ranges: &mut ranges,
-                tail: &mut tail,
-                meta: &mut meta,
-                parent: &mut parent,
-                icon_id: &mut icon_id,
-            };
-            if tiles {
-                self.paint_tile(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+            if selection_only {
+                paint_row_fill(doc, slot, selected, tiles)?;
             } else {
-                self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+                let scratch = RowScratch {
+                    lower: &mut lower,
+                    ranges: &mut ranges,
+                    tail: &mut tail,
+                    meta: &mut meta,
+                    parent: &mut parent,
+                    icon_id: &mut icon_id,
+                };
+                if tiles {
+                    self.paint_tile(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+                } else {
+                    self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
+                }
             }
             if let Some(row_key) = row_key {
                 row_keys[slot] = Some(row_key);
@@ -313,10 +371,7 @@ impl Finder {
             return doc.visible(id, false);
         };
         doc.visible(id, true)?;
-        doc.background(
-            id,
-            UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
-        )?;
+        paint_row_fill(doc, slot, selected, false)?;
         // Pieces borrow their text: from the index entry, from a static label, or from the folded
         // tail buffer. No piece owns a String any more.
         let mut pieces = [search::Segment::EMPTY; SEGMENT_SLOTS];
@@ -419,10 +474,7 @@ impl Finder {
             return doc.visible(id, false);
         };
         doc.visible(id, true)?;
-        doc.background(
-            id,
-            UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
-        )?;
+        paint_row_fill(doc, slot, selected, true)?;
         icon_id.clear();
         icon_id.push_str(TILE_ICON_PREFIXES[slot]);
         self.paint_icon(doc, icon_id, TILE_ICON_PREFIXES[slot], Kind::of(entry))?;
@@ -475,7 +527,7 @@ impl Finder {
         Ok(())
     }
 
-    pub(super) fn paint_status(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+    pub(super) fn paint_status(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let view = self.view();
         let text = if self.walking {
             format!("Indexing · {} files", format::count(view.len()))
@@ -484,7 +536,25 @@ impl Finder {
         } else {
             format!("{} files", format::count(view.len()))
         };
-        doc.text("status", text)
+        doc.text("status", text)?;
+        // Only the selected result's already-indexed fields are read: no stat or preview work.
+        let selected = match self.selected_item() {
+            Some(Item::Entry(position)) => self
+                .ranked_entry(&view, position)
+                .map(|entry| (entry.path.clone(), entry.is_dir, entry.size, entry.modified)),
+            _ => None,
+        };
+        drop(view);
+        // The text node keeps its last value, so the buffer is reused instead of allocated.
+        let mut selection = std::mem::take(&mut self.selection_text);
+        selection.clear();
+        if let Some((path, is_dir, size, modified)) = selected {
+            format::path_for_display_into(&path, &self.home, &mut selection);
+            selection.push_str(" · ");
+            meta_into(is_dir, size, modified, now_secs(), &mut selection);
+        }
+        self.selection_text = selection;
+        doc.text_ref("selection", &self.selection_text)
     }
 
     pub(super) fn paint_overlays(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
@@ -673,6 +743,21 @@ impl Finder {
             );
         doc.text("setup-4", cache)
     }
+}
+
+/// Paints the selection fill of one row or tile slot. A selection move changes only this on an
+/// already painted row, so it must not go through the text, icon or segment projectors.
+fn paint_row_fill(
+    doc: &mut impl UiDocumentAccess,
+    slot: usize,
+    selected: bool,
+    tiles: bool,
+) -> Result<(), String> {
+    let id = if tiles { TILE_IDS[slot] } else { ROW_IDS[slot] };
+    doc.background(
+        id,
+        UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
+    )
 }
 
 /// Appends `slot` and optionally `-segment`, so node ids need no per-row `format!`.

@@ -82,22 +82,37 @@ pub fn civil_date(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// Byte length of the `home` prefix of `path` when `path` is `home` itself or inside it.
+fn home_prefix_len(path: &str, home: &str) -> Option<usize> {
+    let home = home.trim_end_matches('/');
+    // Same rule as `path == home || path.starts_with(&format!("{home}/"))`, without building the
+    // joined string for every painted row.
+    (!home.is_empty()
+        && path.starts_with(home)
+        && (path.len() == home.len() || path.as_bytes()[home.len()] == b'/'))
+    .then_some(home.len())
+}
+
 /// Appends the parent folder for display to `out`: the home folder collapses to `~`.
 pub fn parent_for_display_into(path: &str, home: &str, out: &mut String) {
     let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-    let home = home.trim_end_matches('/');
-    // Same rule as `parent == home || parent.starts_with(&format!("{home}/"))`, without building
-    // the joined string for every painted row.
-    if !home.is_empty()
-        && parent.starts_with(home)
-        && (parent.len() == home.len() || parent.as_bytes()[home.len()] == b'/')
-    {
+    if let Some(prefix) = home_prefix_len(parent, home) {
         out.push('~');
-        out.push_str(&parent[home.len()..]);
+        out.push_str(&parent[prefix..]);
     } else if parent.is_empty() {
         out.push('/');
     } else {
         out.push_str(parent);
+    }
+}
+
+/// Appends the whole path for display to `out`: the home folder collapses to `~`.
+pub fn path_for_display_into(path: &str, home: &str, out: &mut String) {
+    if let Some(prefix) = home_prefix_len(path, home) {
+        out.push('~');
+        out.push_str(&path[prefix..]);
+    } else {
+        out.push_str(path);
     }
 }
 

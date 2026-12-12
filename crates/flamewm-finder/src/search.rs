@@ -262,7 +262,7 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         return Ranked {
             hits: Hits {
                 total: indices.len(),
-                indices,
+                indices: indices.into_iter().take(DISPLAY_LIMIT).collect(),
             },
             matches: Vec::new(),
         };
@@ -292,7 +292,13 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         }
     };
     match pool {
-        Some(pool) => pool.iter().copied().for_each(&mut visit),
+        Some(pool) => {
+            let mut seen = std::collections::HashSet::with_capacity(pool.len());
+            pool.iter()
+                .copied()
+                .filter(|pos| seen.insert(*pos))
+                .for_each(&mut visit);
+        }
         None => (0..index.entries.len()).for_each(&mut visit),
     }
     let total = matches.len();
@@ -345,7 +351,18 @@ pub fn highlight_ranges_into(
                 .map(|byte| char::from(byte).to_ascii_lowercase()),
         );
     } else {
-        lower.push_str(&name.to_lowercase());
+        for character in name.chars() {
+            let mut mapped = character.to_lowercase();
+            let Some(mapped_character) = mapped.next() else {
+                lower.clear();
+                return;
+            };
+            if mapped.next().is_some() || mapped_character.len_utf8() != character.len_utf8() {
+                lower.clear();
+                return;
+            }
+            lower.push(mapped_character);
+        }
     }
     if lower.len() != name.len() {
         return;

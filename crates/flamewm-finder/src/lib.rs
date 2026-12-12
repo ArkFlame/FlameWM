@@ -222,6 +222,8 @@ struct Finder {
     rows_key: Option<paint::RowsKey>,
     /// Previous projection key for each visible result slot.
     row_keys: [Option<paint::RowKey>; ROW_SLOTS],
+    /// Footer text for the selected result; a reused buffer filled from indexed entry fields only.
+    selection_text: String,
 }
 
 fn now_secs() -> i64 {
@@ -250,13 +252,18 @@ fn mark_for(entry: &Entry) -> String {
 /// so a repeated row keeps the buffer it already allocated.
 fn meta_line_into(entry: &Entry, now: i64, out: &mut String) {
     out.clear();
-    if entry.is_dir {
+    meta_into(entry.is_dir, entry.size, entry.modified, now, out);
+}
+
+/// Appends the size/age part of a row's meta line to `out` without clearing it.
+fn meta_into(is_dir: bool, size: u64, modified: i64, now: i64, out: &mut String) {
+    if is_dir {
         out.push_str("Folder");
     } else {
-        format::bytes_into(entry.size, out);
+        format::bytes_into(size, out);
     }
     let head = out.len();
-    format::relative_time_into(entry.modified, now, out);
+    format::relative_time_into(modified, now, out);
     if out.len() > head {
         out.insert_str(head, " · ");
     }

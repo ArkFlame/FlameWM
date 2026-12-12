@@ -54,6 +54,7 @@ impl Finder {
             list_revision: 0,
             rows_key: None,
             row_keys: std::array::from_fn(|_| None),
+            selection_text: String::new(),
         };
         app.refresh();
         app

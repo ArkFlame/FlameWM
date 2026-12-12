@@ -21,7 +21,8 @@ button { background:transparent; color:var(--text); cursor:default; border-width
 .empty-text { color:var(--muted); font-size:13px; }
 
 .statusbar { width:100%; height:30px; flex-grow:0; display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding:0 16px; color:var(--subtle); font-size:11px; }
-.status { display:flex; flex-direction:row; align-items:center; gap:7px; }
+.status { display:flex; flex-direction:row; align-items:center; gap:7px; flex-grow:0; }
+.selection { flex-grow:1; width:0; min-width:0; margin:0 16px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .dot { width:6px; height:6px; border-radius:3px; background-color:#30d158; }
 .hints { display:flex; flex-direction:row; align-items:center; gap:14px; }
 .hint { display:flex; flex-direction:row; align-items:center; gap:6px; }
