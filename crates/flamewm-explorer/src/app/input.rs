@@ -520,7 +520,7 @@ impl ExplorerApp {
             },
             WorkerResult::Facts{generation,path,entries}=>{
                 // Lazy metadata for the rows already on screen; the worker sends it after `Scanned`.
-                if self.pending_navigation.is_none() {self.model.apply_facts(generation,&path,entries);}
+                if self.pending_navigation.is_none() {self.model.apply_facts(generation,&path,entries,self.column_sort);}
             },
             WorkerResult::Scanned{generation,path,entries}=>{
                 let matches_pending=self.pending_navigation.as_ref().is_some_and(|(g,tab,candidate)|*g==generation && *tab==self.model.active && candidate.path()==path);

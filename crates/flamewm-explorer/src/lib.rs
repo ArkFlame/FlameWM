@@ -314,20 +314,28 @@ impl Tab {
     pub fn extend_entries(&mut self, items: Vec<Entry>) { self.entries.extend(items); self.revision+=1; }
     /// Installs facts the worker filled for rows of this listing. A `(index, row)` lands on its index
     /// when the path still matches; rows that moved since the batch was cut are found by path in one pass.
-    pub fn apply_facts(&mut self, facts: Vec<(usize, Entry)>) {
+    pub fn apply_facts(&mut self, facts: Vec<(usize, Entry)>) -> bool {
+        let mut directory_changed = false;
         let mut moved = std::collections::HashMap::new();
         for (index, fact) in facts {
             match self.entries.get_mut(index) {
-                Some(row) if row.path == fact.path => *row = fact,
+                Some(row) if row.path == fact.path => {
+                    directory_changed |= row.directory != fact.directory;
+                    *row = fact;
+                }
                 _ => { moved.insert(fact.path.clone(), fact); }
             }
         }
         if !moved.is_empty() {
             for row in &mut self.entries {
-                if let Some(fact) = moved.remove(&row.path) { *row = fact; }
+                if let Some(fact) = moved.remove(&row.path) {
+                    directory_changed |= row.directory != fact.directory;
+                    *row = fact;
+                }
             }
         }
         self.revision+=1;
+        directory_changed
     }
     pub fn clear_entries(&mut self) { self.entries.clear(); self.revision+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
@@ -883,9 +891,12 @@ impl Explorer {
         true
     }
     /// Installs a worker's fill batch for the current local listing; stale generations are dropped.
-    pub fn apply_facts(&mut self, generation:u64, dir:&Path, facts:Vec<(usize,Entry)>) -> bool {
+    pub fn apply_facts(&mut self, generation:u64, dir:&Path, facts:Vec<(usize,Entry)>, sort:view::ColumnSort) -> bool {
         if generation!=self.generation || self.tab().path()!=dir { return false; }
-        self.tab_mut().apply_facts(facts);
+        let directory_changed = self.tab_mut().apply_facts(facts);
+        if directory_changed {
+            self.tab_mut().sort_entries(sort);
+        }
         true
     }
     /// Ends a streamed remote listing; false when the listing is stale.
