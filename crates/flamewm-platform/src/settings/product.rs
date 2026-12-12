@@ -365,7 +365,7 @@ impl Default for ProductSettings {
             window_margin: 2,
             show_content_while_dragging: false,
             fullscreen_scaling: FullscreenScaling::Stretch,
-            adaptive_priority: true,
+            adaptive_priority: false,
             fullscreen_gamemode: false,
             hard_quota_opt_in: false,
             game_mode_profile: GameModeProfile::Balanced,
