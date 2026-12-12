@@ -31,6 +31,8 @@ const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
 pub struct LauncherState {
     query: String,
     selection: ListSelection,
+    /// Pointer target is transient presentation state, independent of keyboard selection.
+    hovered_slot: Option<usize>,
     first: usize,
     /// Cached result count for the current query; navigation reads this, never re-filters.
     count: usize,
@@ -54,6 +56,7 @@ impl LauncherState {
     pub fn open(&mut self, model: &StartModel) {
         self.query.clear();
         self.selection.reset();
+        self.hovered_slot = None;
         self.first = 0;
         self.activation_armed = true;
         self.refresh(model);
@@ -80,6 +83,24 @@ impl LauncherState {
     /// Pointer left the list: drop the highlight.
     pub fn leave(&mut self) -> bool {
         self.selection.reset()
+    }
+
+    /// Sets the transient pointer target for a visible row without changing keyboard selection.
+    /// Returns false for the same target or a slot that does not currently contain a result.
+    pub fn hover_slot(&mut self, slot: usize) -> bool {
+        if slot >= LAUNCHER_ROWS || self.first + slot >= self.count {
+            return false;
+        }
+        if self.hovered_slot == Some(slot) {
+            return false;
+        }
+        self.hovered_slot = Some(slot);
+        true
+    }
+
+    /// Clears the transient pointer target. Keyboard selection is preserved.
+    pub fn clear_hover(&mut self) -> bool {
+        self.hovered_slot.take().is_some()
     }
 
     /// Window of result indices currently shown.
@@ -126,11 +147,15 @@ impl LauncherState {
     }
 
     fn follow_selection(&mut self) {
+        let previous_first = self.first;
         let target = self.selected();
         if target < self.first {
             self.first = target;
         } else if target >= self.first + LAUNCHER_ROWS {
             self.first = target + 1 - LAUNCHER_ROWS;
+        }
+        if self.first != previous_first {
+            self.hovered_slot = None;
         }
     }
 
@@ -183,6 +208,7 @@ impl LauncherState {
 
     fn requery(&mut self, model: &StartModel) {
         self.selection.reset();
+        self.hovered_slot = None;
         self.first = 0;
         self.refresh(model);
     }
@@ -218,11 +244,20 @@ impl LauncherState {
         ((selected - self.first.min(selected)) as i32 * LAUNCHER_ROW_HEIGHT) as f32
     }
 
-    /// Moves only the selection highlight node. Hover uses this, not `project`, so the
-    /// row labels and icons are not rewritten on every selection change.
+    /// Moves only the keyboard-selection highlight node, without rewriting row labels or icons.
     pub fn project_highlight(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         document.visible("launcher-highlight", self.selection.highlighted().is_some())?;
         document.position("launcher-highlight", 0.0, self.highlight_y())
+    }
+
+    /// Projects the pointer-only highlight without mutating keyboard selection.
+    pub fn project_hover(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        document.visible("launcher-hover", self.hovered_slot.is_some())?;
+        document.position(
+            "launcher-hover",
+            0.0,
+            self.hovered_slot.unwrap_or_default() as f32 * LAUNCHER_ROW_HEIGHT as f32,
+        )
     }
 
     /// Writes rows, labels, icons, the selection highlight and the query line.
@@ -246,6 +281,7 @@ impl LauncherState {
         document.visible("launcher-empty", apps.is_empty())?;
         document.visible("launcher-highlight", !apps.is_empty())?;
         self.project_highlight(document)?;
+        self.project_hover(document)?;
         // WAI-ARIA 1.2 listbox of options; the selected option carries aria-selected="true".
         // Precedent: .vendor has no ARIA listbox code, so the choice follows the APG listbox pattern.
         document.attribute("launcher-list", "role", "listbox")?;

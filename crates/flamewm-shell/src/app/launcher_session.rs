@@ -137,33 +137,32 @@ impl ShellLoop {
         Ok(true)
     }
 
-    /// Pointer hover over visible row `slot`: moves the one selection highlight. Only the
-    /// highlight node is rewritten, and only when the hovered row actually changed.
+    /// Pointer hover over visible row `slot`: updates only its transient hover highlight.
     pub(crate) fn route_launcher_hover(
         &mut self,
         runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
-        if !self.surfaces.is_launcher_open() || !self.launcher.select_slot(slot) {
+        if !self.surfaces.is_launcher_open() || !self.launcher.hover_slot(slot) {
             return Ok(());
         }
         let launcher = &self.launcher;
         runtime.with_document(self.surfaces.launcher, |document| {
-            launcher.project_highlight(document)
+            launcher.project_hover(document)
         })
     }
 
-    /// Pointer left the launcher rows: drop the highlight (no-op when nothing is highlighted).
+    /// Pointer left the launcher rows: clear transient hover without clearing keyboard selection.
     pub(crate) fn route_launcher_leave(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
-        if !self.surfaces.is_launcher_open() || !self.launcher.leave() {
+        if !self.surfaces.is_launcher_open() || !self.launcher.clear_hover() {
             return Ok(());
         }
         let launcher = &self.launcher;
         runtime.with_document(self.surfaces.launcher, |document| {
-            launcher.project_highlight(document)
+            launcher.project_hover(document)
         })
     }
 

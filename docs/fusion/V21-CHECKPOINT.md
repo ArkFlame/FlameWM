@@ -5,3 +5,5 @@
 - Pool d9a78f64ee launched with 10 lanes L01-L10.
 
 - UI specimen persisted: docs/fusion/V21-UI-REFERENCE.html (static mock; panels Connections/Volume/Settings/Task Manager/states).
+
+- 2026-12-12 22:00: round 1 landed ~53 lines (workers stopped at hub requests/analysis). Brief rewritten (shared edits allowed, analysis-only = failure). Round 2 units L21-L29 launched on luna (L28/L29 spilled to subq at cap). Start-ghost worker run mxkyj3hm-d0355f separate.

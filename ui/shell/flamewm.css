@@ -102,7 +102,6 @@ input { cursor:text; }
    projected from the row count (capped to the eight slot rows), so a long match list scrolls. */
 .start-search-results { box-sizing:border-box; width:100%; max-height:288px; display:flex; flex-direction:column; overflow-x:hidden; overflow-y:auto; scrollbar-width:none; }
 .start-category { box-sizing:border-box; width:100%; height:36px; padding:0px 8px; display:flex; align-items:center; gap:8px; background:transparent; color:var(--text); border:1px solid transparent; border-radius:6px; cursor:default; font-weight:600; }
-.start-category:hover { background:var(--start-highlight); border:1px solid var(--start-highlight-outline); }
 .start-category div { flex-grow:1; }
 .start-category .chevron { width:16px; display:flex; align-items:center; justify-content:flex-end; color:var(--muted); }
 .start-view-toggle { width:100%; height:32px; padding:0px 9px; display:flex; align-items:center; gap:var(--sp-2); background:transparent; color:var(--muted); border-radius:8px; font-weight:600; }
@@ -313,6 +312,7 @@ input { cursor:text; }
 .launcher-query { font-size:var(--font-lg); white-space:nowrap; overflow:hidden; }
 .launcher-list { position:relative; margin-top:var(--space-sm); display:flex; flex-direction:column; }
 .launcher-highlight { position:absolute; left:0px; top:0px; width:100%; height:40px; background:var(--accent-soft); border-radius:var(--radius-md); }
+.launcher-hover { position:absolute; left:0px; top:0px; width:100%; height:40px; background:var(--hover-fill); border-radius:var(--radius-md); }
 .launcher-row { width:100%; height:40px; padding:0px var(--space-lg); display:flex; align-items:center; gap:var(--space-lg); background:transparent; color:var(--text); border:0px solid transparent; border-radius:var(--radius-md); cursor:default; }
 .launcher-row img { width:20px; height:20px; }
 .launcher-label { flex-grow:1; font-size:var(--font-lg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
