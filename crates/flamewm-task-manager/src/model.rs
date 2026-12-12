@@ -285,6 +285,9 @@ fn parse_stat_bytes(
     if first >= last {
         return None;
     }
+    if parse_uint(text.get(..first)?.trim_ascii())? != u64::from(pid) {
+        return None;
+    }
     // One byte pass over the fields: the sampler parses a `stat` per due task per tick, so
     // collecting a `Vec<&str>` of all fifty-odd fields would allocate for every read.
     let rest = text.get(last + 1..)?;
@@ -468,7 +471,7 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
     text.lines()
         .skip(2)
         .filter_map(|line| {
-            let (name, counters) = line.split_once(':')?;
+            let (name, counters) = line.rsplit_once(':')?;
             if name.trim() == "lo" {
                 return None;
             }
@@ -512,6 +515,7 @@ fn uptime_text(text: &str) -> String {
     text.split_whitespace()
         .next()
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .map_or_else(
             || "Unavailable".into(),
             |secs| {
