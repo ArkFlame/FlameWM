@@ -26,7 +26,9 @@ fn minute_chain_arm(
     if live != 0 {
         return;
     }
-    let id = last + 1;
+    // Zero marks "no live chain"; wrapping keeps a long-lived shell from panicking
+    // after enough clock show/hide cycles.
+    let id = last.wrapping_add(1).max(1);
     MINUTE_CHAIN.with(|chain| chain.set((id, id)));
     minute_chain_schedule(handle, due, id);
 }
@@ -175,8 +177,8 @@ impl ShellLoop {
         // focused-fullscreen window scan decides only while the status is unavailable. An edge
         // forces one clock re-arm and repaint (seconds off while active, back on at exit).
         let game_edge = {
-            let snapshot = self.shell.snapshot();
             let verdict = self.game_mode.fullscreen_verdict(|| {
+                let snapshot = self.shell.snapshot();
                 flamewm_shell::game_mode::focused_fullscreen(snapshot.windows.iter().map(
                     |window| {
                         (
@@ -194,8 +196,8 @@ impl ShellLoop {
         }
         // Auto-location is weather polling: pause it while game mode is active so no lookup
         // worker, zone-file write or clock repaint runs behind a fullscreen game. Its deadline
-        // is filtered from the shared wake below. The first tick after exit runs it once: the
-        // stored last-start deadline is already past, so the lookup catches up immediately.
+        // is filtered from the shared wake below. Exit re-reads that same stored deadline; if
+        // it passed during the game the first tick afterwards catches up with one lookup.
         if !self.game_mode.active() {
             self.tick_auto_location();
         }
@@ -416,6 +418,7 @@ impl ShellLoop {
     /// text changes exactly on the minute (visual-identical alignment).
     pub(crate) fn publish_wake(&self, now: std::time::Instant) {
         let Some(wake) = &self.wake else { return };
+        let windows_now = self.shell.snapshot().windows.len();
         wake.set(earliest_wake([
             self.osd.deadline(),
             self.switcher.deadline(),
@@ -431,7 +434,7 @@ impl ShellLoop {
                 .next_deadline(now)
                 .filter(|_| !self.game_mode.active()),
             // Auto-location shares the weather pause: no wake while game mode is active. The
-            // exit tick re-reads the same stored deadline (already past) and catches up once.
+            // exit tick re-reads the same stored deadline and catches up if it elapsed.
             self.auto_lookup
                 .next_deadline()
                 .filter(|_| !self.game_mode.active()),
@@ -444,11 +447,11 @@ impl ShellLoop {
                     .autohide
                     .as_ref()
                     .is_some_and(flamewm_shell_core::autohide::AutoHide::is_hidden),
-                self.shell.snapshot().windows.len(),
+                windows_now,
                 now,
             ),
             self.dock_bounce
-                .filter(|(_, bounce)| !bounce.arrived(self.shell.snapshot().windows.len()))
+                .filter(|(_, bounce)| !bounce.arrived(windows_now))
                 .filter(|_| {
                     self.dock_stage
                         .autohide
