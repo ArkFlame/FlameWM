@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L73-hover-diff-apply
 
 ## Ownership (the blocker L71 hit is REMOVED)
@@ -19,3 +19,24 @@ Read L59, L69, L71 unit files (Evidence). The P0 taskbar hover cost: per hover c
 P0 acceptance, 5, 9
 
 ## Evidence
+
+`app/mod.rs`: `CachedPaint.spans`; `app/scroll.rs`: `NodeEntry.generation`, precise
+unclipped per-node `PaintSpan` emission (preserving `paint_memo` offsets), and clip-run span invalidation; `app/render.rs`:
+interaction-only changed-span `diff_commands_at` aggregation with full-diff fallback
+when spans are absent or their shape differs; span indices are checked for ordering
+and command-list bounds before slicing. The complete `commands` vector remains the
+source for rendering and damage consumers.
+
+## Status report
+
+Useful code landed: interaction span diff avoids whole-list comparison for
+unclipped spans; clipped runs intentionally fall back because their shared clip
+commands cannot be attributed to individual nodes. Nothing compiled or tested.
+
+Blockers: verification was excluded by handoff. Next worst problem found:
+clipped output currently receives no node spans, so clipped frames retain the
+full-diff cost. Future acceptance: a scoped test must show an unclipped one-node
+interaction diffs only that node's commands and clipped frames remain equivalent
+through the full-diff fallback.
+
+Checks: none, as required by the handoff.
