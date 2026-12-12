@@ -169,7 +169,10 @@ impl PromptQueue {
 
     /// Holds one decision request. The reply is sent only after `decide` or `expire`.
     pub fn enqueue(&mut self, call: &Message, kind: PromptKind, now: Instant) -> u64 {
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
+        while self.pending.contains_key(&self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1);
+        }
         // A decision request supersedes a display notice: the card now needs an answer.
         self.notice = None;
         let pending = Pending {

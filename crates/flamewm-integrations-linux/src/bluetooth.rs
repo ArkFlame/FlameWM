@@ -364,7 +364,10 @@ impl BluetoothState {
 
     fn is_device(&self, path: &str) -> bool {
         path.strip_prefix(self.adapter_path.as_str())
-            .is_some_and(|rest| rest.starts_with("/dev_"))
+            .is_some_and(|rest| {
+                rest.strip_prefix("/dev_")
+                    .is_some_and(|address| address.len() == 17 && !address.contains('/'))
+            })
     }
 
     fn apply_interface(&mut self, path: &str, interface: &str, changed: &Dict) {
@@ -428,6 +431,9 @@ impl BluetoothState {
         let object = object.as_deref();
         let interface = message.interface();
         let member = message.member();
+        if message.msg_type() != MessageType::Signal {
+            return false;
+        }
         match (interface.as_deref(), member.as_deref()) {
             (Some(PROPERTIES_INTERFACE), Some("PropertiesChanged")) => {
                 if let (
