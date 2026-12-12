@@ -1356,26 +1356,98 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
-/// Rects where the desktop capture is sampled, physical: every visible managed window (its
-/// titlebar and frame backdrop use the whole window rect, conservatively) and every unmanaged
-/// surface above the desktop (Dock bar, translucent popup). A desktop commit outside all of
-/// them changes no pixel any consumer shows.
+/// Blur kernel reach in output physical pixels. The capture is stored at 1/`DESKTOP_SCALE` (4) and
+/// blurred by a three-box Gaussian approximation: at the largest radius (`MAX_BLUR_RADIUS_PX` 24 ->
+/// 6 stored, sigma 3) the box radii are 2, 2 and 3, so a stored sample reads 7 texels away.
+/// Each stored texel averages a 4x4 source block, and the crop rounds one texel outward:
+/// `4 * (7 + 1) + 4 = 36`. A lower-scene change within this distance of a sampled rect can change
+/// the sampled pixels.
+pub(super) const DESKTOP_BLUR_MARGIN_PX: i32 = 36;
+
+/// Whether an unmanaged entry samples the desktop capture. Only an above, strutless, mapped
+/// surface (a menu or tooltip tile) does: a Dock blends its own `dock_backdrop` capture, a below
+/// surface is part of the captured scene rather than a reader, and an unmapped one draws nothing.
+fn unmanaged_reads_desktop(below: bool, strut: bool, has_surface: bool) -> bool {
+    unmanaged_role(below, strut, has_surface) == CaptureRole::Consumer
+}
+
+/// A rect the blurred desktop is read at, grown by the blur kernel reach on every side.
+fn sampled_region(rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
+    let margin = DESKTOP_BLUR_MARGIN_PX;
+    Rectangle::new(
+        (rect.loc.x - margin, rect.loc.y - margin).into(),
+        (rect.size.w + 2 * margin, rect.size.h + 2 * margin).into(),
+    )
+}
+
+/// Rects where the desktop capture is sampled, physical, widened by the blur kernel reach.
+///
+/// Only two things read this capture: a decorated window's titlebar (cropped at the bar rect) and
+/// an override-redirect menu/tooltip tile (`surface_backdrop`, cropped at its visible rect). A Dock
+/// is captured into the scene but reads its own `dock_backdrop` capture instead, so listing it here
+/// made its own hover damage invalidate the desktop capture on every commit. A managed window's
+/// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
+/// is listed. A desktop commit outside all these regions changes no pixel any consumer shows.
 fn desktop_consumer_regions(state: &State, regions: &mut Vec<Rectangle<i32, Physical>>) {
     let scale = state.output_scale();
     for id in state.model.visible_top_first_iter() {
-        if let Some(managed) = state.model.get(id) {
-            regions.push(client_backdrop_rect(managed.rect, scale));
+        let Some(managed) = state.model.get(id) else {
+            continue;
+        };
+        if !managed.decorated() {
+            continue;
         }
+        let frame = managed.frame();
+        let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
+        regions.push(sampled_region(client_backdrop_rect(titlebar, scale)));
     }
     for entry in &state.unmanaged {
-        if entry.below || entry.surface.wl_surface().is_none() {
+        if !unmanaged_reads_desktop(
+            entry.below,
+            entry.strut.is_some(),
+            entry.surface.wl_surface().is_some(),
+        ) {
             continue;
         }
         let rect = entry.visible_rect();
-        regions.push(client_backdrop_rect(
+        regions.push(sampled_region(client_backdrop_rect(
             Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
             scale,
-        ));
+        )));
+    }
+}
+
+#[cfg(test)]
+mod consumer_region_tests {
+    use super::{
+        DESKTOP_BLUR_MARGIN_PX, Physical, Rectangle, sampled_region, unmanaged_reads_desktop,
+    };
+
+    #[test]
+    fn only_a_mapped_above_menu_reads_the_desktop_capture() {
+        assert!(unmanaged_reads_desktop(false, false, true));
+        assert!(
+            !unmanaged_reads_desktop(false, true, true),
+            "a Dock blends its own capture"
+        );
+        assert!(
+            !unmanaged_reads_desktop(true, false, true),
+            "a below surface is captured"
+        );
+        assert!(
+            !unmanaged_reads_desktop(false, false, false),
+            "unmapped draws nothing"
+        );
+    }
+
+    #[test]
+    fn a_sampled_rect_grows_by_the_blur_kernel_reach_on_every_side() {
+        let rect = Rectangle::<i32, Physical>::new((100, 200).into(), (50, 20).into());
+        let grown = sampled_region(rect);
+        assert_eq!(grown.loc.x, 100 - DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.loc.y, 200 - DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.size.w, 50 + 2 * DESKTOP_BLUR_MARGIN_PX);
+        assert_eq!(grown.size.h, 20 + 2 * DESKTOP_BLUR_MARGIN_PX);
     }
 }
 
