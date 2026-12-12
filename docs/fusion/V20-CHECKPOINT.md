@@ -34,5 +34,5 @@
 - First compile + dev .deb succeeded (one-time exception). Nothing executed/tested.
 - game_mode.rs cut-over: blocked on policy decision (fullscreen_active vs focused&&Fullscreen), session epoch, status producer + change signal in both WMs.
 - Worker body (--resource-worker) stays exit 69: no production Capabilities probe, no Prefs source, SystemdSweepIo::context returns no live session tokens (stop-release unsafe), idle lock hold makes compositor supervise() return JournalLocked. Unit file must not ship.
-- Sweep ReadUnit/MutationGate deadlock: fix pending (agent a40f0611752fda035).
+- Sweep ReadUnit/MutationGate deadlock: fixed in source (ReadAccess, Reason::NoSuchUnit); UNBUILT after the fix.
 - Push blocked: pre-push needs cargo fmt + python3.

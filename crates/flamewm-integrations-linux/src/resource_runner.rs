@@ -2,7 +2,8 @@
 //!
 //! The runner is the only place where coordinator actions meet the backend. A
 //! `MutationGate` cannot be constructed without a supervisor recovery proof, and
-//! every backend operation requires one, so no operation is submitted here. Each
+//! every mutating backend operation requires one, so no mutation is submitted here. Reads need
+//! only `ReadAccess`, and the runner submits none. Each
 //! refused read becomes a failed sample and each refused release or quota becomes
 //! a failed acknowledgement, which keeps the coordinator fail-closed. Any refusal
 //! sets the `degraded` flag; nothing panics.

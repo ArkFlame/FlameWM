@@ -90,6 +90,11 @@ impl MutationGate {
     }
 }
 
+/// Authority to observe unit properties. Carries no mutation power, so observation runs before
+/// any gate exists, including during the supervisor's sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadAccess;
+
 /// Explicit profile authorization for hard quota operations.
 pub struct QuotaGate {
     enabled: bool,
@@ -126,10 +131,7 @@ pub enum Op<'a> {
     /// Probes resource capabilities.
     Probe { gate: &'a MutationGate },
     /// Reads properties of a unit.
-    ReadUnit {
-        gate: &'a MutationGate,
-        unit: UnitId,
-    },
+    ReadUnit { access: ReadAccess, unit: UnitId },
     /// Creates a scope for the supplied process identifiers.
     CreateOwnedScope {
         gate: &'a MutationGate,
@@ -179,6 +181,8 @@ pub struct UnitProps {
 pub enum Reason {
     /// No resource backend is available.
     Unavailable,
+    /// The named unit is not loaded by the manager, so it no longer exists.
+    NoSuchUnit,
 }
 
 /// Result of a completed resource operation.

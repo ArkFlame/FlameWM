@@ -1,9 +1,9 @@
 //! Systemd-backed [`SweepIo`]: identity-proven observation and conditional restoration.
 //!
-//! Every backend call needs a [`MutationGate`], which only `resource_supervisor` can mint, and it
-//! mints one only after a sweep succeeds. The sweep that gates minting therefore runs without a
-//! gate: every observation is `Ambiguous` and every restore returns `Ok(false)`, so the journal
-//! keeps every lease and nothing is mutated.
+//! Observations use [`ReadAccess`], which carries no mutation power, so the sweep that gates
+//! minting can observe before any [`MutationGate`] exists. Restores need the gate, which only
+//! `resource_supervisor` can mint after a sweep succeeds; without it every restore returns
+//! `Ok(false)` and the journal keeps the lease.
 //!
 //! The backend offers no atomic compare-and-set. Restoration re-proves the incarnation and compares
 //! the applied value immediately before the single `SetWeight` or `ClearWeight` write; a change
@@ -22,7 +22,8 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{CgroupMembership, cgroup_membership, read_identity, same_process};
 use crate::resource_backend::{
-    MutationGate, Op, OwnedUnit, Outcome, ResourceBackend, Ticket, UnitId, UnitProps,
+    MutationGate, Op, OwnedUnit, Outcome, ReadAccess, Reason, ResourceBackend, Ticket, UnitId,
+    UnitProps,
 };
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
@@ -93,47 +94,56 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
 
     /// Re-proves that `unit` is the exact incarnation recorded by the lease, and reads its weight.
     ///
-    /// Requires the gate and the boot identity read by `context`. Every uncertainty yields `None`.
-    fn verify(&mut self, unit: &LeasedUnit) -> Option<Incarnation> {
-        let gate = self.gate?;
+    /// Requires the boot identity read by `context`. A missing unit is `Gone`; every other
+    /// uncertainty is `Ambiguous`.
+    fn verify(&mut self, unit: &LeasedUnit) -> Result<Incarnation, Observation> {
         if self.boot_id.is_empty() {
-            return None;
+            return Err(Observation::Ambiguous);
         }
-        let name = UnitId::new(&unit.unit)?;
+        let name = UnitId::new(&unit.unit).ok_or(Observation::Ambiguous)?;
         let ticket = self
             .backend
-            .submit(Op::ReadUnit { gate, unit: name })
-            .ok()?;
-        let Outcome::UnitProps(UnitProps {
-            control_group,
-            cpu_weight,
-            ..
-        }) = self.await_ticket(ticket)?
-        else {
-            return None;
-        };
-        let control_group = control_group.filter(|group| *group == unit.cgroup_identity)?;
-        let cpu_weight = cpu_weight?;
-        let directory = cgroup_directory(&control_group)?;
-        let procs = read_bounded(&directory.join("cgroup.procs"), PROCS_MAX_BYTES).ok()?;
-        let expected = CgroupMembership::Unit {
-            name: unit.unit.clone(),
-            path: control_group.clone(),
-        };
-        let mut members = 0_usize;
-        for line in procs.lines() {
-            let pid: i32 = line.trim().parse().ok()?;
-            let identity = read_identity(pid).ok()?;
-            if cgroup_membership(&identity) != expected || !same_process(&identity) {
-                return None;
-            }
-            members += 1;
+            .submit(Op::ReadUnit {
+                access: ReadAccess,
+                unit: name,
+            })
+            .map_err(|_| Observation::Ambiguous)?;
+        match self.await_ticket(ticket) {
+            Some(Outcome::UnitProps(props)) => prove(unit, props).ok_or(Observation::Ambiguous),
+            Some(Outcome::Failed(Reason::NoSuchUnit)) => Err(Observation::Gone),
+            _ => Err(Observation::Ambiguous),
         }
-        (members > 0).then_some(Incarnation {
-            control_group,
-            cpu_weight,
-        })
     }
+}
+
+/// Checks that the observed unit and its member processes match the lease's recorded identity.
+fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
+    let UnitProps {
+        control_group,
+        cpu_weight,
+        ..
+    } = props;
+    let control_group = control_group.filter(|group| *group == unit.cgroup_identity)?;
+    let cpu_weight = cpu_weight?;
+    let directory = cgroup_directory(&control_group)?;
+    let procs = read_bounded(&directory.join("cgroup.procs"), PROCS_MAX_BYTES).ok()?;
+    let expected = CgroupMembership::Unit {
+        name: unit.unit.clone(),
+        path: control_group.clone(),
+    };
+    let mut members = 0_usize;
+    for line in procs.lines() {
+        let pid: i32 = line.trim().parse().ok()?;
+        let identity = read_identity(pid).ok()?;
+        if cgroup_membership(&identity) != expected || !same_process(&identity) {
+            return None;
+        }
+        members += 1;
+    }
+    (members > 0).then_some(Incarnation {
+        control_group,
+        cpu_weight,
+    })
 }
 
 impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
@@ -148,11 +158,11 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
             return Observation::Ambiguous;
         }
         match self.verify(unit) {
-            Some(incarnation) => Observation::Present(vec![(
+            Ok(incarnation) => Observation::Present(vec![(
                 Property::CpuWeight,
                 Value::U64(incarnation.cpu_weight),
             )]),
-            None => Observation::Ambiguous,
+            Err(observation) => observation,
         }
     }
 
@@ -172,7 +182,7 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
             },
             Value::Inherited => return Ok(false),
         };
-        let Some(current) = self.verify(&lease.unit) else {
+        let Ok(current) = self.verify(&lease.unit) else {
             return Ok(false);
         };
         if Value::U64(current.cpu_weight) != lease.applied {

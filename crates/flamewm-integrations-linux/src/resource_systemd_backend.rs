@@ -26,6 +26,11 @@ const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
 const UNIT_PATH_PREFIX: &str = "/org/freedesktop/systemd1/unit/";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
+/// Systemd's error for a unit it has not loaded.
+const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
+/// The bus's error for an object path with no registered unit object, which is how an unloaded
+/// unit's `GetAll` is reported when systemd has not created its object.
+const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const CGROUP_CONTROLLERS: &str = "/sys/fs/cgroup/cgroup.controllers";
 const OP_TIMEOUT_MS: u64 = 5_000;
@@ -88,6 +93,8 @@ impl Stage {
 /// Owned reply payload decoded from the wire.
 enum Payload {
     Empty,
+    /// The read named a unit the manager does not hold.
+    Missing,
     Version(Option<String>),
     Job(Option<String>),
     Unit(UnitRead),
@@ -267,6 +274,7 @@ impl SystemdResourceBackend {
             let ok = message.msg_type() != MessageType::Error;
             let payload = match expect.iter().find(|(s, _)| *s == serial) {
                 Some((_, kind)) if ok => decode(*kind, message),
+                Some((_, Kind::Unit)) if is_missing_unit(message) => Payload::Missing,
                 _ => Payload::Empty,
             };
             events.push(Event::Reply {
@@ -317,6 +325,9 @@ impl SystemdResourceBackend {
                 self.finish(ticket, Outcome::UnitProps(read.into_props(unit)));
             }
             (Stage::Mutate, true, _) => self.finish(ticket, Outcome::Applied),
+            (Stage::Read { .. }, false, Payload::Missing) => {
+                self.finish(ticket, Outcome::Failed(Reason::NoSuchUnit));
+            }
             (Stage::Read { unit, created: true }, true, Payload::Unit(read)) => {
                 let outcome = match read.control_group {
                     Some(group) if !group.is_empty() => {
@@ -514,6 +525,14 @@ fn decode(kind: Kind, message: &Message) -> Payload {
         }),
         Kind::Empty => Payload::Empty,
     }
+}
+
+/// Reports whether an error reply says the named unit does not exist.
+fn is_missing_unit(message: &Message) -> bool {
+    message.error_name().is_some_and(|name| {
+        let name = name.to_string();
+        name == NO_SUCH_UNIT || name == UNKNOWN_OBJECT
+    })
 }
 
 fn control_group(props: &PropMap) -> Option<String> {
