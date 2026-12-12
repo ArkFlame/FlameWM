@@ -293,10 +293,10 @@ impl App {
                     }
                 }
             }
-            // A pane that left the tree, or belongs to a tab that is not on screen, has no rows to keep:
-            // its baked runs, palette clone and scratch buffers are dead weight until that tab is shown
-            // again, where a fresh cache rebuilds the same rows from the unchanged screen.
-            cache.retain(|id, _| tab.root.contains(*id));
+            // A pane in another tab keeps its baked rows: switching back reuses them instead of
+            // rebuilding every row from an unchanged screen. Entries of panes that really left are
+            // released by the close paths (`close_tab`, `remove_pane`), so this map stays bounded
+            // by the open panes.
         }
         self.pane_runs = cache;
         // The composed rows are updated in place, so the old allocations serve the new frame. A row whose inputs are

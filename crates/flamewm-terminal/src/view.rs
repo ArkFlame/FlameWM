@@ -424,11 +424,12 @@ impl RunCache {
                 screen.alt_active(),
             ));
         }
-        self.rebuilt = stale.iter().filter(|slot| **slot).count();
+        let mut rebuilt = 0;
         // One decoded-line buffer for the whole update: a scrollback view no longer allocates a `Line` per rebuilt
         // row on top of the runs it produces.
         let mut decoded = std::mem::take(&mut self.decoded);
         for row in (0..rows).filter(|&row| stale[row]) {
+            rebuilt += 1;
             let index = top + row;
             // A live row is handed over borrowed; only a scrollback line is decoded, into the reused buffer.
             let line: &[Cell] = if let Some(line) = screen.live_line(index) {
@@ -442,6 +443,7 @@ impl RunCache {
             };
             self.rows[row] = Row::from(runs_for_line(line, screen, palette, options, index, row));
         }
+        self.rebuilt = rebuilt;
         self.decoded = decoded;
         self.stale = stale;
         self.cursor = cursor;
