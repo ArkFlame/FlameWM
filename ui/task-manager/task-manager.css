@@ -40,7 +40,7 @@ button { background:transparent; color:var(--text); cursor:default; border-width
 .down { background:var(--c-4fd18b); }
 .up { background:var(--c-f4a259); }
 
-.table-head { width:100%; height:46px; flex-grow:0; display:flex; flex-direction:row; align-items:flex-end; padding:0 16px 6px 16px; }
+.table-head { width:100%; height:46px; flex-grow:0; flex-shrink:0; display:flex; flex-direction:row; align-items:flex-end; padding:0 16px 6px 16px; }
 .head { height:36px; flex-grow:0; display:flex; flex-direction:column; justify-content:flex-end; padding:0 10px; white-space:nowrap; overflow:hidden; border-radius:4px; }
 button.head:hover { background:var(--hover-fill); }
 button.head:active { background:var(--pressed-fill); }
