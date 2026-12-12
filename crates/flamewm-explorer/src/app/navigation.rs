@@ -36,11 +36,21 @@ impl ExplorerApp {
         // Re-committing the same query while its walk is still running would cancel it and start the same
         // tree walk again; keep the live job and its streamed results instead.
         if self.search_running && self.search_text==query && self.model.tab().path()==root.as_path() {return;}
+        let same_root=self.search.as_ref().is_some_and(|search|search.has_root(&root));
+        let keep_hits=same_root && self.search_rows.as_ref().is_some_and(|rows|
+            crate::search::extends_query(&query,&self.search_text)
+                && rows.iter().all(|entry|entry.path.starts_with(&root))
+        );
+        if keep_hits {
+            if let Some(rows)=self.search_rows.as_mut() {
+                rows.retain(|entry|crate::search::name_matches(&entry.name,&query));
+            }
+        }
         let hidden=self.model.hidden;
         let query_text=query.clone();
         let started=self.search.as_mut().map(|search|search.start(root,query,hidden));
         match started {
-            Some(Ok(id))=>{self.search_id=id;self.search_text=query_text;self.search_running=true;self.search_rows=Some(Vec::new());self.model.status="Searching…".into();},
+            Some(Ok(id))=>{self.search_id=id;self.search_text=query_text;self.search_running=true;if !keep_hits {self.search_rows=Some(Vec::new());}self.model.status="Searching…".into();},
             Some(Err(error))=>self.model.status=format!("Search unavailable: {error}"),
             None=>self.model.status="Search worker unavailable".into(),
         }
@@ -51,12 +61,16 @@ impl ExplorerApp {
         let events=search.poll();
         for event in events {
             match event {
-                SearchEvent::Batch{hits,..}=>{
+                SearchEvent::Batch{id,hits} if id==self.search_id=>{
                     let rows=self.search_rows.get_or_insert_with(Vec::new);
-                    rows.extend(hits.into_iter().map(|hit|Entry::new(hit.path,hit.name,hit.directory,false,hit.size,hit.modified)));
+                    for hit in hits {
+                        if !rows.iter().any(|entry|entry.path==hit.path) {
+                            rows.push(Entry::new(hit.path,hit.name,hit.directory,false,hit.size,hit.modified));
+                        }
+                    }
                     self.model.status=format!("Searching… {} found",rows.len());
                 },
-                SearchEvent::Done{truncated,cancelled,..}=>{
+                SearchEvent::Done{id,truncated,cancelled} if id==self.search_id=>{
                     self.search_running=false;
                     if cancelled {continue;}
                     let query=self.search_text.as_str();
@@ -64,6 +78,7 @@ impl ExplorerApp {
                     let count=self.search_rows.as_ref().map_or(0,Vec::len);
                     self.model.status=if crate::search::hit_cap_reached(count) {crate::search::cap_notice()} else {format!("{count} result(s){}",if truncated {" (truncated)"} else {""})};
                 },
+                SearchEvent::Batch{..}|SearchEvent::Done{..}=>{},
             }
         }
     }

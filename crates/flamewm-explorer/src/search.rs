@@ -68,6 +68,12 @@ fn ci_starts_with(text: &str, prefix: &str) -> bool {
     }
 }
 
+/// Whether `query` extends the prior query under the same case-insensitive matching rules.
+#[must_use]
+pub(crate) fn extends_query(query: &str, previous: &str) -> bool {
+    ci_starts_with(query.trim(), previous.trim())
+}
+
 /// ASCII-only substring test that skips starts whose first byte cannot match, instead of folding every
 /// same-width window. A deep walk visits up to `MAX_VISITS` names, so the per-name cost is the dominant
 /// non-filesystem share of a search; this compares one byte per candidate start and the needle only on a
@@ -338,6 +344,7 @@ pub struct SearchWorker {
     jobs: Sender<SearchJob>,
     events: Receiver<SearchEvent>,
     current: Option<Arc<ScanGate>>,
+    root: Option<PathBuf>,
     /// Whether the walk should park (window covered). Applied to the running job and to every job
     /// started while it is set, so a search started under a cover waits until the window is uncovered.
     paused: bool,
@@ -398,6 +405,7 @@ impl SearchWorker {
             jobs: jobs_tx,
             events: events_rx,
             current: None,
+            root: None,
             paused: false,
             wake_pending,
             next_id: 0,
@@ -423,6 +431,7 @@ impl SearchWorker {
         self.cancel();
         let cancel = Arc::new(ScanGate::new(self.paused));
         self.current = Some(Arc::clone(&cancel));
+        self.root = Some(root.clone());
         let id = self.next_id;
         self.jobs
             .send(SearchJob {
@@ -434,6 +443,12 @@ impl SearchWorker {
             })
             .map(|()| id)
             .map_err(|_| "Search worker unavailable".to_owned())
+    }
+
+    /// Whether the last started job used this exact search root.
+    #[must_use]
+    pub fn has_root(&self, root: &Path) -> bool {
+        self.root.as_deref() == Some(root)
     }
 
     /// Cancels the running search and marks it stale so its events are ignored.
