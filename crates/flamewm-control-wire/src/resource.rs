@@ -35,11 +35,20 @@ pub(crate) fn resource_status_dict(status: &ResourceStatus) -> WireDict {
         ),
         (
             "capGroups",
-            WireValue::Array(status.cap_groups().iter().map(resource_cap_group_value).collect()),
+            WireValue::Array(
+                status
+                    .cap_groups()
+                    .iter()
+                    .map(resource_cap_group_value)
+                    .collect(),
+            ),
         ),
     ]);
     if let Some(boost) = status.boost_app() {
-        out.insert("boost".to_owned(), WireValue::Dict(resource_boost_dict(boost)));
+        out.insert(
+            "boost".to_owned(),
+            WireValue::Dict(resource_boost_dict(boost)),
+        );
     }
     out
 }
@@ -55,10 +64,7 @@ pub(crate) fn resource_status_snapshot(dict: &WireDict) -> Result<ResourceStatus
         .iter()
         .map(resource_cap_group_snapshot)
         .collect::<Result<Vec<_>, _>>()?;
-    let boost_app = dict
-        .get("boost")
-        .map(resource_boost_snapshot)
-        .transpose()?;
+    let boost_app = dict.get("boost").map(resource_boost_snapshot).transpose()?;
     Ok(ResourceStatus::new(
         dict_u64(dict, "generation")?,
         CapabilitiesSummary {

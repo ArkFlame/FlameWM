@@ -23,7 +23,7 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{CgroupMembership, cgroup_membership, read_identity, same_process};
 use crate::resource_backend::{
-    Op, OwnedUnit, Outcome, QUOTA_UNSET, ReadAccess, Reason, ResourceBackend, RestoreGate, Ticket,
+    Op, Outcome, OwnedUnit, QUOTA_UNSET, ReadAccess, Reason, ResourceBackend, RestoreGate, Ticket,
     UnitId, UnitProps,
 };
 
@@ -284,7 +284,10 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<String> {
     if u64::try_from(text.len()).is_ok_and(|len| len <= limit) {
         Ok(text)
     } else {
-        Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds bound"))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bound",
+        ))
     }
 }
 
@@ -294,7 +297,10 @@ pub(crate) fn current_boot_id() -> String {
         .ok()
         .map(|raw| raw.trim_end_matches('\n').to_owned())
         .filter(|id| {
-            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
         .unwrap_or_default()
 }

@@ -33,7 +33,7 @@ use flamewm_platform::resource_lease::{AppliedLease, Property, Value, encode_lea
 
 use crate::process_identity::is_app_scope;
 use crate::resource_backend::{
-    Completion, NoopResourceBackend, Op, OwnedUnit, Outcome, QUOTA_UNSET, ReadAccess, Reason,
+    Completion, NoopResourceBackend, Op, Outcome, OwnedUnit, QUOTA_UNSET, ReadAccess, Reason,
     ResourceBackend, Ticket, UnitId as ScopeName, UnitProps,
 };
 use crate::resource_capabilities;
@@ -461,9 +461,9 @@ impl Runner {
                 .owned
                 .get(&unit.unit)
                 .is_some_and(|owned| owned.control_group() == unit.cgroup_identity.as_str());
-            let queued = self.pending.iter().any(|(_, pending)| {
-                matches!(pending, Pending::Adopt { name, .. } if *name == unit.unit)
-            });
+            let queued = self.pending.iter().any(
+                |(_, pending)| matches!(pending, Pending::Adopt { name, .. } if *name == unit.unit),
+            );
             if registered || queued {
                 continue;
             }
@@ -503,19 +503,19 @@ impl Runner {
     /// Forgets registered scopes absent for the grace period that hold no lease and no in-flight
     /// operation. A scope with a weight or quota lease stays until that lease is restored.
     fn prune_owned(&mut self, now_ms: u64) {
-        let stale: Vec<String> = self
-            .owned_absent
-            .iter()
-            .filter(|(name, since)| {
-                now_ms.saturating_sub(**since) >= OWNED_GRACE_MS
-                    && !self.leases.keys().any(|id| id.unit == **name)
-                    && !self.quotas.keys().any(|id| id.unit == **name)
-                    && !self.pending.iter().any(|(_, pending)| {
-                        pending.unit().is_some_and(|unit| unit.unit == **name)
-                    })
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
+        let stale: Vec<String> =
+            self.owned_absent
+                .iter()
+                .filter(|(name, since)| {
+                    now_ms.saturating_sub(**since) >= OWNED_GRACE_MS
+                        && !self.leases.keys().any(|id| id.unit == **name)
+                        && !self.quotas.keys().any(|id| id.unit == **name)
+                        && !self.pending.iter().any(|(_, pending)| {
+                            pending.unit().is_some_and(|unit| unit.unit == **name)
+                        })
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
         for name in stale {
             self.owned.remove(&name);
             self.owned_absent.remove(&name);
@@ -994,9 +994,10 @@ impl Runner {
         let Some(entry) = self.quotas.get(unit) else {
             return Vec::new();
         };
-        let cleared = entry.line.as_deref().is_none_or(|line| {
-            swap_record(self.journal.as_ref(), &self.boot_id, Some(line), None)
-        });
+        let cleared = entry
+            .line
+            .as_deref()
+            .is_none_or(|line| swap_record(self.journal.as_ref(), &self.boot_id, Some(line), None));
         if !cleared {
             self.degraded.store(true, Ordering::Release);
             if let Some(entry) = self.quotas.get_mut(unit) {
@@ -1103,10 +1104,7 @@ impl Runner {
                 (Some(weight), None) => {
                     // Unknown or shared units have no registered scope, so nothing is submitted.
                     // A recently refused lease begin waits out its backoff.
-                    let backing_off = self
-                        .retry_after
-                        .get(&id)
-                        .is_some_and(|due| now_ms < *due);
+                    let backing_off = self.retry_after.get(&id).is_some_and(|due| now_ms < *due);
                     if owned.is_none() || backing_off {
                         continue;
                     }

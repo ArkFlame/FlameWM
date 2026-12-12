@@ -108,7 +108,11 @@ impl XresIdentity {
         let Some(worker) = ensure_worker(&mut self.link) else {
             return;
         };
-        if worker.requests.try_send(Request { window, generation }).is_ok() {
+        if worker
+            .requests
+            .try_send(Request { window, generation })
+            .is_ok()
+        {
             self.next_generation = next;
             self.entries.insert(
                 window,
@@ -256,9 +260,7 @@ struct ProcIdentity {
 
 /// The WM's own uid: the owner of `/proc/self` is its effective uid.
 fn wm_uid() -> Option<u32> {
-    std::fs::metadata("/proc/self")
-        .ok()
-        .map(|meta| meta.uid())
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
 fn process_identity(pid: u32) -> Option<ProcIdentity> {
@@ -274,12 +276,7 @@ fn process_identity(pid: u32) -> Option<ProcIdentity> {
 /// identity sampled before and after it: a reused PID, a changed owner or a changed start time
 /// fails the bracket. Returns the validated start time. A window that dies between the two reads
 /// is handled by `forget`.
-fn validated_owner(
-    conn: &RustConnection,
-    window: Window,
-    pid: u32,
-    own_uid: u32,
-) -> Option<u64> {
+fn validated_owner(conn: &RustConnection, window: Window, pid: u32, own_uid: u32) -> Option<u64> {
     let before = process_identity(pid)?;
     if before.uid != own_uid {
         return None;
@@ -334,9 +331,9 @@ fn run_worker(requests: &Receiver<Request>, replies: &Sender<Reply>) {
         .filter(|conn| supports_client_ids(conn));
     let own_uid = wm_uid();
     for request in requests {
-        let lookup = conn
-            .as_ref()
-            .map_or(Lookup::Failed, |conn| lookup_pid(conn, request.window, own_uid));
+        let lookup = conn.as_ref().map_or(Lookup::Failed, |conn| {
+            lookup_pid(conn, request.window, own_uid)
+        });
         let reply = Reply {
             window: request.window,
             generation: request.generation,

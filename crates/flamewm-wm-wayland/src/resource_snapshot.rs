@@ -118,9 +118,9 @@ impl ResourceSnapshotBuilder {
         outputs: Option<&[OutputView<'_>]>,
         apps: &[AppView<'_>],
     ) -> Result<WindowResourceSnapshot, SnapshotError> {
-        let window_count = apps
-            .iter()
-            .fold(0_usize, |count, app| count.saturating_add(app.windows.len()));
+        let window_count = apps.iter().fold(0_usize, |count, app| {
+            count.saturating_add(app.windows.len())
+        });
         if apps.len() > MAX_SNAPSHOT_ITEMS
             || window_count > MAX_SNAPSHOT_ITEMS
             || outputs.is_some_and(|views| views.len() > MAX_SNAPSHOT_ITEMS)
@@ -256,9 +256,9 @@ fn same_outputs(a: Option<&[Output]>, b: Option<&[Output]>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => {
             x.len() == y.len()
-                && x.iter().zip(y).all(|(p, q)| {
-                    p.id == q.id && p.powered == q.powered && p.bounds == q.bounds
-                })
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| p.id == q.id && p.powered == q.powered && p.bounds == q.bounds)
         }
         (None, None) => true,
         _ => false,

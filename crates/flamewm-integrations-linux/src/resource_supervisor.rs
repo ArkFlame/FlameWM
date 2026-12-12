@@ -333,9 +333,7 @@ fn probe_systemd_version(
     origin: Instant,
 ) -> Result<String, Refusal> {
     let ticket = backend
-        .submit(Op::Probe {
-            access: ReadAccess,
-        })
+        .submit(Op::Probe { access: ReadAccess })
         .map_err(|_| Refusal::ManagerCapability)?;
     loop {
         let now_ms = elapsed_ms(origin);
@@ -409,17 +407,15 @@ fn single_field<'a>(text: &'a str, key: &str) -> Result<&'a str, Refusal> {
 /// active, local, user-class, display-type fields, plus its session leader being this process or
 /// one of its ancestors. Environment variables are never consulted.
 fn authenticate_session(uid: u32, pid: i32) -> Result<u32, Refusal> {
-    let audit = read_file(Path::new(AUDIT_SESSION_PATH), 16, uid)
-        .map_err(|_| Refusal::SessionIdentity)?;
-    let session: u32 = audit
-        .trim()
-        .parse()
-        .map_err(|_| Refusal::SessionIdentity)?;
+    let audit =
+        read_file(Path::new(AUDIT_SESSION_PATH), 16, uid).map_err(|_| Refusal::SessionIdentity)?;
+    let session: u32 = audit.trim().parse().map_err(|_| Refusal::SessionIdentity)?;
     if session == AUDIT_SESSION_UNSET {
         return Err(Refusal::SessionIdentity);
     }
     let path = Path::new(LOGIND_SESSIONS).join(session.to_string());
-    let record = read_file(&path, SMALL_FILE_MAX_BYTES, uid).map_err(|_| Refusal::SessionIdentity)?;
+    let record =
+        read_file(&path, SMALL_FILE_MAX_BYTES, uid).map_err(|_| Refusal::SessionIdentity)?;
 
     let owner: u32 = single_field(&record, "UID")?
         .parse()
@@ -439,7 +435,9 @@ fn authenticate_session(uid: u32, pid: i32) -> Result<u32, Refusal> {
         .map_err(|_| Refusal::SessionIdentity)?;
     let identity = read_identity(pid).map_err(|_| Refusal::SessionIdentity)?;
     let owned = leader == identity.pid
-        || lineage(&identity).iter().any(|ancestor| ancestor.pid == leader);
+        || lineage(&identity)
+            .iter()
+            .any(|ancestor| ancestor.pid == leader);
     if !owned {
         return Err(Refusal::SessionIdentity);
     }
@@ -473,9 +471,7 @@ fn is_worker_unit_path(relative: &str) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            name.starts_with(WORKER_UNIT_PREFIX)
-                && name.ends_with(UNIT_SUFFIX)
-                && name.len() <= 255
+            name.starts_with(WORKER_UNIT_PREFIX) && name.ends_with(UNIT_SUFFIX) && name.len() <= 255
         })
 }
 
@@ -489,9 +485,7 @@ fn isolated_worker_group(uid: u32, pid: i32) -> Result<HotGroupProof, Refusal> {
         .map_err(|_| Refusal::IsolatedGroup)?;
     let lines: Vec<&str> = cgroup.lines().collect();
     let relative = match lines.as_slice() {
-        [only] => only
-            .strip_prefix("0::")
-            .ok_or(Refusal::IsolatedGroup)?,
+        [only] => only.strip_prefix("0::").ok_or(Refusal::IsolatedGroup)?,
         _ => return Err(Refusal::IsolatedGroup),
     };
     if !is_worker_unit_path(relative) {

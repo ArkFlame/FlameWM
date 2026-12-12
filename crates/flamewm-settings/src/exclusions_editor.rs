@@ -87,7 +87,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let (text, error) = if let Some(draft) = &self.exclusions_draft {
             (format!("{}|", draft.buffer), draft.error.clone())
         } else {
-            (self.text_setting("gameModeExclusions").unwrap_or_default(), None)
+            (
+                self.text_setting("gameModeExclusions").unwrap_or_default(),
+                None,
+            )
         };
         document.text("game-mode-exclusions", text)?;
         optional_text(

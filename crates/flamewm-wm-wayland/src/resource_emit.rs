@@ -102,9 +102,12 @@ impl ResourceEmitter {
         // A client's group is excluded when any of its windows is, so one protected window
         // makes the whole app untouchable.
         let mut groups: Vec<(Option<ClientId>, bool, Vec<WindowView>)> = Vec::new();
-        for (client, excluded, view) in
-            window_views(state, outputs.as_deref(), &mut self.scopes, &self.exclusions)
-        {
+        for (client, excluded, view) in window_views(
+            state,
+            outputs.as_deref(),
+            &mut self.scopes,
+            &self.exclusions,
+        ) {
             match groups.iter().position(|(key, _, _)| *key == client) {
                 Some(index) => {
                     let group = &mut groups[index];

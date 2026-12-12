@@ -200,9 +200,7 @@ fn valid_unit(name: &str) -> bool {
 #[must_use]
 pub fn classify_scope(unit: Option<&UnitId>, excluded: bool) -> MemberSafety {
     match unit {
-        Some(unit)
-            if !excluded && unit.manager == USER_MANAGER && is_app_scope(&unit.unit) =>
-        {
+        Some(unit) if !excluded && unit.manager == USER_MANAGER && is_app_scope(&unit.unit) => {
             MemberSafety::Eligible
         }
         _ => MemberSafety::Untouchable,

@@ -118,7 +118,15 @@ pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 19] = [
     (
         "performance",
         "Performance",
-        &["cpu", "priority", "quota", "game mode", "scheduler", "fullscreen", "resources"],
+        &[
+            "cpu",
+            "priority",
+            "quota",
+            "game mode",
+            "scheduler",
+            "fullscreen",
+            "resources",
+        ],
     ),
     ("about", "About", &["version", "info", "system", "hardware"]),
 ];

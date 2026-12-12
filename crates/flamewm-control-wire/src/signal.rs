@@ -410,9 +410,7 @@ pub(crate) fn switcher_entry(value: &WireValue) -> Result<SwitcherEntry, Control
     })
 }
 
-fn switcher_thumb(
-    value: &WireValue,
-) -> Result<flamewm_api::switcher::SwitcherThumb, ControlError> {
+fn switcher_thumb(value: &WireValue) -> Result<flamewm_api::switcher::SwitcherThumb, ControlError> {
     let dict = required_dict(value, "switcher thumb")?;
     // A payload without `generation` (the legacy shape) is untracked: pixels are required.
     let generation = match dict.get("generation") {

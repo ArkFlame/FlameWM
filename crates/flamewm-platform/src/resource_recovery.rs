@@ -90,7 +90,9 @@ pub fn plan_sweep(
                 Observation::Gone => SweepDecision::Drop(lease),
                 Observation::Ambiguous => SweepDecision::Retain(lease),
                 Observation::Present(values) => {
-                    let mut values = values.iter().filter(|(property, _)| *property == lease.property);
+                    let mut values = values
+                        .iter()
+                        .filter(|(property, _)| *property == lease.property);
                     let Some((_, value)) = values.next() else {
                         return SweepDecision::Retain(lease);
                     };
@@ -98,7 +100,9 @@ pub fn plan_sweep(
                         return SweepDecision::Retain(lease);
                     }
                     match resource_lease::decide_restore(&lease, value) {
-                        RestoreDecision::Restore(_) => SweepDecision::Restore(RestoreStep { lease }),
+                        RestoreDecision::Restore(_) => {
+                            SweepDecision::Restore(RestoreStep { lease })
+                        }
                         RestoreDecision::AlreadyOriginal => SweepDecision::Drop(lease),
                         RestoreDecision::Yield(_) => SweepDecision::Yield(lease),
                     }
@@ -165,15 +169,23 @@ pub fn run_sweep(
             if lease.session_token == session_token && !units.contains(&lease.unit) {
                 units.push(lease.unit.clone());
             }
-            table.insert(lease)
+            table
+                .insert(lease)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid lease table"))?;
         }
         let (boot_id, live_tokens) = io.context();
         let stamped_boot = journal_boot.clone().unwrap_or_default();
-        let observed: Vec<_> = units.into_iter().map(|unit| {
-            let state = io.observe(&unit, &boot_id);
-            UnitObservation { unit, boot_id: stamped_boot.clone(), state }
-        }).collect();
+        let observed: Vec<_> = units
+            .into_iter()
+            .map(|unit| {
+                let state = io.observe(&unit, &boot_id);
+                UnitObservation {
+                    unit,
+                    boot_id: stamped_boot.clone(),
+                    state,
+                }
+            })
+            .collect();
         let plan = plan_sweep(
             &table,
             &observed,

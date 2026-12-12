@@ -2,8 +2,8 @@
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{
-    App, Fact, MAX_SNAPSHOT_ITEMS, MemberSafety, Output, OutputId, Rect, SessionId, UnitId,
-    Window, WindowKind, WindowResourceSnapshot,
+    App, Fact, MAX_SNAPSHOT_ITEMS, MemberSafety, Output, OutputId, Rect, SessionId, UnitId, Window,
+    WindowKind, WindowResourceSnapshot,
 };
 
 /// Maximum number of XRes client-PID entries whose identity may be trusted in one snapshot.

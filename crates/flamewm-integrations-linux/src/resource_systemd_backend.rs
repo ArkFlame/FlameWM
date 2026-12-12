@@ -13,7 +13,7 @@ use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisp
 
 use crate::mpris::retry_delay;
 use crate::resource_backend::{
-    BackendError, Capabilities, Completion, MAX_IN_FLIGHT, Op, OwnedUnit, Outcome, Reason,
+    BackendError, Capabilities, Completion, MAX_IN_FLIGHT, Op, Outcome, OwnedUnit, Reason,
     ResourceBackend, Ticket, UnitId, UnitProps, Unsupported,
 };
 use crate::resource_systemd::{
@@ -179,7 +179,13 @@ impl SystemdResourceBackend {
             Op::ReadUnit { unit, .. } => {
                 validate_scope_name(unit.as_str()).map_err(|_| FAILED)?;
                 let message = get_all(&unit).map_err(|_| FAILED)?;
-                (message, Stage::Read { unit, created: false })
+                (
+                    message,
+                    Stage::Read {
+                        unit,
+                        created: false,
+                    },
+                )
             }
             Op::CreateOwnedScope { name, pids, .. } => {
                 let message =
@@ -330,14 +336,28 @@ impl SystemdResourceBackend {
             (Stage::Probe, true, Payload::Version(version)) => {
                 self.finish(ticket, Outcome::Capabilities(capabilities(version)));
             }
-            (Stage::Read { unit, created: false }, true, Payload::Unit(read)) => {
+            (
+                Stage::Read {
+                    unit,
+                    created: false,
+                },
+                true,
+                Payload::Unit(read),
+            ) => {
                 self.finish(ticket, Outcome::UnitProps(read.into_props(unit)));
             }
             (Stage::Mutate, true, _) => self.finish(ticket, Outcome::Applied),
             (Stage::Read { .. }, false, Payload::Missing) => {
                 self.finish(ticket, Outcome::Failed(Reason::NoSuchUnit));
             }
-            (Stage::Read { unit, created: true }, true, Payload::Unit(read)) => {
+            (
+                Stage::Read {
+                    unit,
+                    created: true,
+                },
+                true,
+                Payload::Unit(read),
+            ) => {
                 let outcome = match read.control_group {
                     Some(group) if !group.is_empty() => {
                         Outcome::Created(OwnedUnit::new(unit, group))
@@ -365,9 +385,9 @@ impl SystemdResourceBackend {
     }
 
     fn on_job(&mut self, job: JobRemoved) {
-        let Some(index) = self.in_flight.iter().position(|entry| {
-            matches!(&entry.stage, Stage::AwaitJob { job: path, .. } if *path == job.job)
-        }) else {
+        let Some(index) = self.in_flight.iter().position(
+            |entry| matches!(&entry.stage, Stage::AwaitJob { job: path, .. } if *path == job.job),
+        ) else {
             // Signals can beat the StartTransientUnit reply; keep them only while a start is pending.
             let start_pending = self
                 .in_flight
@@ -520,12 +540,7 @@ fn decode(kind: Kind, message: &Message) -> Payload {
                 .ok()
                 .and_then(|value| value.0.as_str().map(str::to_owned)),
         ),
-        Kind::Job => Payload::Job(
-            message
-                .read1::<Path>()
-                .ok()
-                .map(|path| path.to_string()),
-        ),
+        Kind::Job => Payload::Job(message.read1::<Path>().ok().map(|path| path.to_string())),
         Kind::Unit => message.read1::<PropMap>().map_or(Payload::Empty, |props| {
             Payload::Unit(UnitRead {
                 cpu: parse_cpu_props(&props),

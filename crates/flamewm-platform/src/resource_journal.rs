@@ -332,7 +332,11 @@ impl LockGuard<'_> {
         let boot_id = match lines.next() {
             Some(LEGACY_HEADER) => None,
             Some(HEADER) => {
-                match lines.clone().next().and_then(|line| line.strip_prefix(BOOT_PREFIX)) {
+                match lines
+                    .clone()
+                    .next()
+                    .and_then(|line| line.strip_prefix(BOOT_PREFIX))
+                {
                     Some(boot_id) => {
                         if !valid_boot_id(boot_id) {
                             return Err(io::Error::new(

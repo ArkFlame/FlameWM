@@ -336,14 +336,14 @@ impl Dispatcher {
         let response = match request {
             ControlRequest::Ping => ControlResponse::Pong,
             ControlRequest::GetVersion => ControlResponse::Version(current_version()),
-            ControlRequest::ResourceSchedulerStatus => ControlResponse::ResourceSchedulerStatus(
-                resource_status.ok_or_else(|| {
+            ControlRequest::ResourceSchedulerStatus => {
+                ControlResponse::ResourceSchedulerStatus(resource_status.ok_or_else(|| {
                     ControlError::from(FlameError::new(
                         ErrorCode::Unavailable,
                         "resource status unavailable",
                     ))
-                })?,
-            ),
+                })?)
+            }
             ControlRequest::GetCapabilities => {
                 ControlResponse::Capabilities(host.capabilities().items().to_vec())
             }

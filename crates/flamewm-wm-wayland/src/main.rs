@@ -421,14 +421,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // Adaptive resource feed: no emitter, and no snapshot work, while the preference is off. It is
     // created before the control service so the service can read its status source.
     let mut resource = resource_emit::ResourceEmitter::start(&resource_emit::startup_prefs());
-    let status_publisher = resource.as_ref().map(resource_emit::ResourceEmitter::status_publisher);
+    let status_publisher = resource
+        .as_ref()
+        .map(resource_emit::ResourceEmitter::status_publisher);
     // Control service: a failed bus connection (or a panic in the bus setup) leaves the compositor
     // usable without the shell API.
     // Non-fatal and classified: the compositor keeps windows, keys and the socket; only the shell
     // control API (D-Bus) is missing until the session restarts.
-    if let Some(Err(error)) = guard_startup("control", || {
-        control::install(&mut state, status_publisher)
-    }) {
+    if let Some(Err(error)) =
+        guard_startup("control", || control::install(&mut state, status_publisher))
+    {
         eprintln!(
             "FLAMEWM-WAYLAND-DEGRADED stage=control cause={error} blast_radius=shell control API unavailable; windows, keys and the socket keep working"
         );
