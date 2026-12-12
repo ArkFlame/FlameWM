@@ -129,7 +129,7 @@ pub struct Ticket(pub u32);
 /// A gated resource operation.
 pub enum Op<'a> {
     /// Probes resource capabilities.
-    Probe { gate: &'a MutationGate },
+    Probe { access: ReadAccess },
     /// Reads properties of a unit.
     ReadUnit { access: ReadAccess, unit: UnitId },
     /// Creates a scope for the supplied process identifiers.

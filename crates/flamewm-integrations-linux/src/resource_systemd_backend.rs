@@ -337,7 +337,7 @@ impl SystemdResourceBackend {
                 };
                 self.finish(ticket, outcome);
             }
-            _ =>self.finish(ticket, FAILED),
+            _ => self.finish(ticket, FAILED),
         }
     }
 

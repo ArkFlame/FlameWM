@@ -12,6 +12,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flamewm_api::resource_policy::UnitId;
 use flamewm_api::resource_worker::Prefs;
@@ -21,7 +23,9 @@ use flamewm_platform::resource_recovery::{Observation, SweepIo, SweepReport, run
 use rustix::fs::{Mode, OFlags};
 
 use crate::process_identity::{lineage, read_identity};
-use crate::resource_backend::{Capabilities, MutationGate, QuotaGate};
+use crate::resource_backend::{
+    Capabilities, MutationGate, Op, Outcome, QuotaGate, ReadAccess, ResourceBackend,
+};
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const AUDIT_SESSION_PATH: &str = "/proc/self/sessionid";
@@ -38,6 +42,9 @@ const WORKER_UNIT_PREFIX: &str = "flamewm-";
 const UNIT_SUFFIX: &str = ".service";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Matches the backend's per-operation deadline, so a silent manager refuses within one window.
+const PROBE_TIMEOUT_MS: u64 = 5_000;
+const PROBE_PAUSE: Duration = Duration::from_millis(10);
 
 /// Why mutation authority was refused. Every refusal leaves the gates unissued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,8 +141,10 @@ impl Authority {
 /// Mints mutation authority, or refuses without issuing any gate.
 ///
 /// The journal lock is held from the sweep through the final journal check, so no other
-/// FlameWM writer can interleave. The sweep runs through an auditing wrapper that refuses any
-/// ambiguous observation, boot mismatch, conflict or restore failure.
+/// FlameWM writer can interleave. The manager version is probed through `backend` with read-only
+/// access before the capability check, so no mutation gate is needed to learn it. The sweep runs
+/// through an auditing wrapper that refuses any ambiguous observation, boot mismatch, conflict or
+/// restore failure.
 ///
 /// # Errors
 /// Returns the first condition that is not positively verified. Every refusal after the session
@@ -144,6 +153,7 @@ pub fn supervise(
     journal: &Journal,
     capabilities: &Capabilities,
     prefs: Prefs,
+    backend: &mut impl ResourceBackend,
     io: &mut impl SweepIo,
     now_ms: u64,
 ) -> Result<Authority, Refused> {
@@ -154,7 +164,9 @@ pub fn supervise(
     let pid = i32::try_from(std::process::id()).map_err(|_| Refusal::SessionIdentity)?;
     let guard = journal.try_lock().map_err(|_| Refusal::JournalLocked)?;
     let boot_id = read_boot_id(uid)?;
-    verify_capabilities(capabilities)?;
+    let mut probed = capabilities.clone();
+    probed.systemd_version = Some(probe_systemd_version(backend)?);
+    verify_capabilities(&probed)?;
     let session = authenticate_session(uid, pid)?;
     let token = session_token(&boot_id, session, uid);
 
@@ -282,6 +294,39 @@ fn read_boot_id(uid: u32) -> Result<String, Refusal> {
         Ok(boot_id.to_owned())
     } else {
         Err(Refusal::BootIdentity)
+    }
+}
+
+/// Submits a read-only version probe and waits for its completion, refusing on any failure.
+///
+/// The backend's own deadline fails a silent manager, and `PROBE_TIMEOUT_MS` bounds the wait
+/// independently so a backend that never expires operations still cannot stall supervision.
+fn probe_systemd_version(backend: &mut impl ResourceBackend) -> Result<String, Refusal> {
+    let started = Instant::now();
+    let ticket = backend
+        .submit(Op::Probe {
+            access: ReadAccess,
+        })
+        .map_err(|_| Refusal::ManagerCapability)?;
+    loop {
+        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let completed = backend
+            .poll(now_ms)
+            .into_iter()
+            .find(|completion| completion.ticket == ticket);
+        if let Some(completion) = completed {
+            return match completion.result {
+                Outcome::Capabilities(probed) => probed
+                    .systemd_version
+                    .filter(|version| !version.is_empty())
+                    .ok_or(Refusal::ManagerCapability),
+                _ => Err(Refusal::ManagerCapability),
+            };
+        }
+        if now_ms >= PROBE_TIMEOUT_MS {
+            return Err(Refusal::ManagerCapability);
+        }
+        thread::sleep(PROBE_PAUSE);
     }
 }
 
