@@ -37,6 +37,9 @@ pub const DEFAULT_ADAPTER: &str = "hci0";
 const MATCH_PROPERTIES: &str = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez'";
 const MATCH_OBJECTS: &str =
     "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'";
+/// Owner changes of the `BlueZ` service: a restart drops the object tree and agent registration.
+pub(crate) const MATCH_BLUEZ_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
+const MATCH_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
 
 /// Validates an adapter name (`hciN`) so it cannot inject path segments.
 /// Address of a device object path (`.../dev_AA_BB_CC_DD_EE_FF`), or empty when absent.
@@ -219,6 +222,25 @@ pub fn add_match_message(rule: &str) -> FlameResult<Message> {
     Ok(message)
 }
 
+/// Interprets a `NameOwnerChanged` for `BlueZ`: `Some(true)` when it lost the bus name,
+/// `Some(false)` when it (re)appeared, `None` for any other message. Pure.
+pub(crate) fn bluez_owner_change(message: &Message) -> Option<bool> {
+    if message.path().as_deref() != Some(DBUS_PATH)
+        || message.interface().as_deref() != Some(DBUS_SERVICE)
+        || message.member().as_deref() != Some("NameOwnerChanged")
+    {
+        return None;
+    }
+    match message.get_items().as_slice() {
+        [
+            MessageItem::Str(name),
+            MessageItem::Str(_),
+            MessageItem::Str(new),
+        ] if name.as_str() == BLUEZ_SERVICE => Some(new.is_empty()),
+        _ => None,
+    }
+}
+
 /// `GetAll("org.bluez.Device1")` on a device object, sent on the agent's connection. Pure.
 pub(crate) fn device_props_message(path: &str) -> FlameResult<Message> {
     let mut message = Message::new_method_call(BLUEZ_SERVICE, path, PROPERTIES_INTERFACE, "GetAll")
@@ -284,6 +306,7 @@ struct BluetoothState {
     revision: u64,
     /// Last built snapshot and its revision. Rebuilt lazily when `revision` moves.
     cache: RefCell<Option<(u64, Arc<BluetoothSnapshot>)>>,
+    owner_changed: bool,
 }
 
 /// Unwraps a `v` value. Non-variant items are returned unchanged.
@@ -324,6 +347,7 @@ impl BluetoothState {
             pending: None,
             revision: 0,
             cache: RefCell::new(None),
+            owner_changed: false,
         }
     }
 
@@ -385,10 +409,11 @@ impl BluetoothState {
                         self.bump();
                     }
                 } else if interface == ADAPTER_INTERFACE && path == self.adapter_path {
-                    let before = (self.available, self.powered);
+                    let changed = self.available || self.powered || !self.devices.is_empty();
                     self.available = false;
                     self.powered = false;
-                    if before != (false, false) {
+                    self.devices.clear();
+                    if changed {
                         self.bump();
                     }
                 }
@@ -432,6 +457,24 @@ impl BluetoothState {
                 }
                 _ => false,
             },
+            (Some(DBUS_SERVICE), Some("NameOwnerChanged"))
+                if matches!(
+                    items.as_slice(),
+                    [
+                        MessageItem::Str(name),
+                        MessageItem::Str(_),
+                        MessageItem::Str(_)
+                    ] if name == BLUEZ_SERVICE
+                ) =>
+            {
+                self.pending = None;
+                self.available = false;
+                self.powered = false;
+                self.devices.clear();
+                self.owner_changed = true;
+                self.bump();
+                true
+            }
             _ => false,
         }
     }
@@ -610,6 +653,7 @@ impl BluetoothDeviceControl {
         };
         pump.send(add_match_message(MATCH_PROPERTIES)?)?;
         pump.send(add_match_message(MATCH_OBJECTS)?)?;
+        pump.send(add_match_message(MATCH_OWNER)?)?;
         let serial = pump.send(managed_objects_message()?)?;
         self.state.borrow_mut().pending = Some(serial);
         Ok(())
@@ -646,7 +690,7 @@ impl BluetoothDeviceControl {
         let Some(pump) = self.pump.as_ref() else {
             return Ok(0);
         };
-        pump.on_ready(|message| {
+        let count = pump.on_ready(|message| {
             if let Some(line) = reply_log_line(message) {
                 eprintln!("flamewm-integrations-linux: {line}");
             }
@@ -662,7 +706,15 @@ impl BluetoothDeviceControl {
             } else {
                 MessageDisposition::Unhandled
             }
-        })
+        })?;
+        let resubscribe = {
+            let mut state = self.state.borrow_mut();
+            std::mem::take(&mut state.owner_changed)
+        };
+        if resubscribe {
+            self.subscribe()?;
+        }
+        Ok(count)
     }
 
     /// Sends one operation and returns its serial. The reply is consumed by `on_ready`.
