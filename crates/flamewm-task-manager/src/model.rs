@@ -135,6 +135,12 @@ pub fn hot_pids_into(hot: &mut Vec<u32>, ranked: &mut Vec<(f64, u32)>, processes
 const STATIC_REFRESH_TICKS: u64 = 5;
 /// Discover new processes every five samples; known processes are still sampled each tick.
 const DISCOVERY_TICKS: u64 = 5;
+/// Permission-denied entries back off from one sample up to 32 samples at the normal cadence.
+const MAX_PERMISSION_BACKOFF_TICKS: u64 = 32;
+
+fn permission_backoff_ticks(failures: u8) -> u64 {
+    1_u64 << u32::from(failures.saturating_sub(1).min(5))
+}
 
 fn discovery_due(tick: u64) -> bool {
     tick == 1 || (tick - 1).is_multiple_of(DISCOVERY_TICKS)
@@ -153,6 +159,10 @@ struct Cached {
     last: Option<Process>,
     /// Global CPU total ticks at this process's last `stat` read.
     read_total: u64,
+    /// Retry deadline for a procfs `stat` denied by permissions; zero means not backed off.
+    retry_at: u64,
+    /// Consecutive `stat` permission failures, capped by the bounded retry schedule.
+    permission_failures: u8,
     /// mtime of `/proc/<pid>/stat` at the last static refresh. Procfs stamps the inode when the
     /// task is created, so this and `start` identify a pid without a second content read.
     stat_mtime: Option<(u64, u64)>,
@@ -626,6 +636,12 @@ impl Sampler {
         cpu_count: f64,
         hot: bool,
     ) -> Option<Process> {
+        if let Some(cached) = self.tasks.get_mut(&pid)
+            && cached.retry_at > tick
+        {
+            cached.seen = tick;
+            return None;
+        }
         if !hot
             && !slow_due(pid, tick)
             && let Some(cached) = self.tasks.get_mut(&pid)
@@ -636,11 +652,25 @@ impl Sampler {
             cached.seen = tick;
             return Some(last);
         }
-        let mut stat = fs::File::open(proc_path(&mut self.path, pid, "stat")).ok()?;
+        let mut stat = match fs::File::open(proc_path(&mut self.path, pid, "stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let cached = self.tasks.entry(pid).or_default();
+                cached.permission_failures = cached.permission_failures.saturating_add(1);
+                let delay = permission_backoff_ticks(cached.permission_failures)
+                    .min(MAX_PERMISSION_BACKOFF_TICKS);
+                cached.retry_at = tick.saturating_add(delay);
+                cached.seen = tick;
+                return None;
+            }
+            Err(_) => return None,
+        };
         let bytes = read_proc(&mut self.scratch, &mut stat, usize::MAX)?;
         // One probe for the whole due path: the name reuse, the CPU counters and the static
         // fields all live in this entry, so a rotating read costs one map lookup instead of three.
         let cached = self.tasks.entry(pid).or_default();
+        cached.permission_failures = 0;
+        cached.retry_at = 0;
         // A live pid's `comm` rarely changes: reuse the cached name so the per-tick `stat` read
         // does not rebuild two heap strings for every due task.
         let mut task = parse_stat_with_name(pid, bytes, self.page_bytes, Some(&cached.name))?;
