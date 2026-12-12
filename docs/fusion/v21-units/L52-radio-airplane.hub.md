@@ -70,3 +70,11 @@ rule.
 
 No tests authored or run; no compilation performed. Parent must apply this contract across the
 listed owners and arrange later authorized verification.
+
+## Airplane next slice
+
+The typed `SystemAction::SetBluetoothPowered { powered }` action now provides the per-adapter
+Bluetooth request primitive. Remaining work is a distinct typed airplane-intent action and snapshot
+operation state, coordinating observed Wi-Fi/Bluetooth changes and restoring only radios this
+feature changed after compare-before-restore against observed values. Adapter availability and
+service-generation changes must fence stale state; airplane-off must preserve external changes.
