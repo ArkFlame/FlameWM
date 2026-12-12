@@ -389,9 +389,11 @@ impl ShellLoop {
         // land the deadline microseconds before the displayed boundary, so the tick paints the
         // previous value and stays stale until the following minute/second. A hidden clock still
         // re-arms to `None`: no epoch read, wakeup or panel repaint.
-        // Game mode drops the seconds cadence: the minute boundary is the only wake.
-        let with_seconds = display.show_seconds && !self.game_mode.active();
-        self.clock_next_at = shown.then(|| {
+        // Game mode has no visible shell clock updates; entering and leaving it forces a
+        // settings-key rearm, so exit immediately projects the current time.
+        let clock_active = shown && !self.game_mode.active();
+        let with_seconds = display.show_seconds;
+        self.clock_next_at = clock_active.then(|| {
             use flamewm_reactor::{SystemWallClock, WallClockSource};
             let now_ms = SystemWallClock.now_epoch_ms();
             Instant::now() + clock_boundary_delay(now_ms, with_seconds)
