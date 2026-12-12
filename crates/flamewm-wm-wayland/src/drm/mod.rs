@@ -1347,9 +1347,13 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
             .as_ref()
             .is_some_and(|top| surface_opaque(state, top.id)),
         fullscreen: top.is_some(),
-        covers_output: top.as_ref().is_some_and(|top| {
-            top.window.rect.w == output_rect.w && top.window.rect.h == output_rect.h
-        }),
+        // Exact rect equality, not size-only: a same-size window offset from the output leaves a
+        // strip uncovered, so the primary plane cannot map 1:1 onto the CRTC. Same rule the
+        // borderless cover (`scanout_overlay_veto::scanout_candidate`) and the hidden-layer test
+        // (`scanout_hidden_layer::hidden_by_fullscreen`) already use.
+        covers_output: top
+            .as_ref()
+            .is_some_and(|top| top.window.rect == output_rect),
         same_transform: output.current_transform() == Transform::Normal,
         no_scaling: output.current_scale().fractional_scale() == 1.0,
         // Every item above the candidate in this output's own paint order vetoes scanout:
