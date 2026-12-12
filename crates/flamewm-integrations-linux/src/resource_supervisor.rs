@@ -126,6 +126,8 @@ struct Seal;
 /// Mutation authority minted by [`supervise`].
 pub struct Authority {
     gate: MutationGate,
+    /// Restore-only authority for clearing this session's leases. It cannot create a cap.
+    restore: RestoreGate,
     quota: Option<QuotaGate>,
     /// Owning session token written into every lease record this session creates.
     session_token: u64,
@@ -144,6 +146,12 @@ impl Authority {
     #[must_use]
     pub fn session_token(&self) -> u64 {
         self.session_token
+    }
+
+    /// The restore-only gate. Restoring a quota with it needs no [`QuotaGate`].
+    #[must_use]
+    pub fn restore(&self) -> &RestoreGate {
+        &self.restore
     }
 
     /// The quota gate, present only with a profile opt-in and an isolated worker cgroup.
@@ -215,6 +223,7 @@ pub fn supervise<I: SweepIo>(
     }
 
     let gate = MutationGate::open(RecoveryProof { _seal: Seal });
+    let restore = RestoreGate::open(RestoreProof { _seal: Seal });
     // Quota failure degrades only quotas: weights remain available under the recovery proof.
     let quota = if prefs.quota_opt_in && quota_capable(&probed) {
         isolated_worker_group(uid, pid)
@@ -225,6 +234,7 @@ pub fn supervise<I: SweepIo>(
     };
     Ok(Authority {
         gate,
+        restore,
         quota,
         session_token: token,
         _session: session,

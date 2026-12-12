@@ -1198,9 +1198,10 @@ impl Runner {
         self.reconcile_quotas(now_ms)
     }
 
-    /// Clears every releasing quota lease once its backoff has elapsed and no operation for its
-    /// unit is in flight. A lease whose scope is gone has nothing left to clear, so its record is
-    /// dropped as with weights. Returns the sampler acknowledgements that result.
+    /// Clears every releasing or abandoned quota lease once its backoff has elapsed and no operation
+    /// for its unit is in flight. Clears use the restore-only gate, so they run with or without a
+    /// quota gate; only quota sets require one. A lease whose scope is gone has nothing left to
+    /// clear, so its record is dropped as with weights. Returns the sampler acknowledgements.
     fn reconcile_quotas(&mut self, now_ms: u64) -> Vec<Action> {
         let due: Vec<UnitId> = self
             .quotas
@@ -1224,14 +1225,10 @@ impl Runner {
             let Some(authority) = self.authority.as_ref() else {
                 continue;
             };
-            let Some(quota_gate) = authority.quota() else {
-                self.degraded.store(true, Ordering::Release);
-                continue;
-            };
-            let op = Op::ClearQuota {
-                gate: authority.gate(),
-                quota_gate,
+            let op = Op::RestoreQuota {
+                gate: authority.restore(),
                 unit: scope,
+                per_second_usec: None,
             };
             submit(
                 self.backend.as_mut(),
@@ -1246,6 +1243,16 @@ impl Runner {
     /// Restores every lease and waits, bounded, for the restorations to complete.
     fn settle_restores(&mut self) {
         self.targets.clear();
+        // Shutdown must not start new caps: a requested or applied quota is moved to releasing, so
+        // a read or write still in flight completes into a clear rather than a new cap.
+        for entry in self
+            .quotas
+            .values_mut()
+            .filter(|entry| matches!(entry.phase, QuotaPhase::Requested | QuotaPhase::Applied))
+        {
+            entry.phase = QuotaPhase::Releasing;
+            entry.retry_after_ms = 0;
+        }
         let deadline = self
             .now_us()
             .saturating_add(u64::try_from(RESTORE_DEADLINE.as_micros()).unwrap_or(u64::MAX));

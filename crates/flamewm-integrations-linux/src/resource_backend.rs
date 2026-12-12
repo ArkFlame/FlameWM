@@ -172,12 +172,6 @@ pub enum Op<'a> {
         unit: &'a OwnedUnit,
         per_second_usec: u64,
     },
-    /// Clears the quota of an owned scope.
-    ClearQuota {
-        gate: &'a MutationGate,
-        quota_gate: &'a QuotaGate,
-        unit: &'a OwnedUnit,
-    },
     /// Restores a leased scope's CPU weight: `Some` sets it, `None` clears it.
     RestoreWeight {
         gate: &'a RestoreGate,
