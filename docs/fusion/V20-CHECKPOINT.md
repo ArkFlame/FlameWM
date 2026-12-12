@@ -42,3 +42,8 @@
 - ResourceSchedulerPrefs::runner_prefs wired in both emitters.
 - Live session markers (session-<token>.live flock) in Journal; SystemdSweepIo::context uses them. Residual: marker not held across a supervise refusal.
 - Worker body still exit 69: needs owner decision on lock-hold vs compositor supervise(), and a systemd_version-bearing capability probe call.
+
+## Slice 10 (UNBUILT after edit)
+- supervise() now called on the runner thread; Ok(Authority) -> systemd backend; Err(Refused) -> Noop, degraded, marker kept.
+- Residuals: SystemdSweepIo gets no gate so restores return Ok(false) (leftover leases keep session degraded until restore wiring); now_ms basis (wall vs monotonic) unverified; second D-Bus connection; shutdown release is a no-op without leases.
+- Open: game_mode.rs cut-over (policy decision), push (pre-push needs fmt+python3).

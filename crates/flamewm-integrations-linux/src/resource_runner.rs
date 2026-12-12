@@ -1,11 +1,11 @@
 //! Off-thread owner that drives the resource coordinator against a backend.
 //!
-//! The runner is the only place where coordinator actions meet the backend. A
-//! `MutationGate` cannot be constructed without a supervisor recovery proof, and
-//! every mutating backend operation requires one, so no mutation is submitted here. Reads need
-//! only `ReadAccess`, and the runner submits none. Each
-//! refused read becomes a failed sample and each refused release or quota becomes
-//! a failed acknowledgement, which keeps the coordinator fail-closed. Any refusal
+//! The runner is the only place where coordinator actions meet the backend. Supervision runs on
+//! the runner thread, never on the compositor thread. A `MutationGate` cannot be constructed
+//! without a supervisor recovery proof, and every mutating backend operation requires one, so
+//! mutations stay closed unless supervision minted authority. Reads need only `ReadAccess`, and
+//! the runner submits none. Each refused read becomes a failed sample and each refused release or
+//! quota becomes a failed acknowledgement, which keeps the coordinator fail-closed. Any refusal
 //! sets the `degraded` flag; nothing panics.
 
 use std::collections::VecDeque;
@@ -13,8 +13,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flamewm_api::paths::XdgDirs;
 use flamewm_api::resource_mailbox::{FactSource, Receiver};
 use flamewm_api::resource_policy::WindowResourceSnapshot;
 use flamewm_api::resource_sampler::{Context, Decision, Input, PsiState, Stamp};
@@ -22,9 +23,13 @@ use flamewm_api::resource_status::{
     Availability, CapabilitiesSummary, ResourceStatus, RestoreHealth, StatusSlot,
 };
 use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
+use flamewm_platform::resource_journal::Journal;
 
-use crate::resource_backend::ResourceBackend;
-use crate::resource_supervisor::Authority;
+use crate::resource_backend::{NoopResourceBackend, ResourceBackend};
+use crate::resource_capabilities;
+use crate::resource_supervisor::{Authority, Refusal, Refused, supervise};
+use crate::resource_sweep_io::SystemdSweepIo;
+use crate::resource_systemd_backend::SystemdResourceBackend;
 
 /// Demotion debounce handed to each per-session policy. No value is specified by the
 /// design documents yet; this is a placeholder to be confirmed before enabling control.
@@ -74,7 +79,8 @@ impl Drop for RunnerHandle {
     }
 }
 
-/// Starts the runner thread that serializes snapshots, facts and backend completions.
+/// Starts the runner thread. Supervision and backend setup run on that thread, so the caller
+/// never blocks on the bus or the journal. Disabled prefs keep the runner inert.
 ///
 /// # Errors
 ///
@@ -83,50 +89,38 @@ pub fn spawn(
     prefs: Prefs,
     receiver: Receiver<WindowResourceSnapshot, ()>,
     facts: impl FactSource + Send + 'static,
-    backend: impl ResourceBackend + Send + 'static,
     status: StatusSlot,
-) -> io::Result<RunnerHandle> {
-    spawn_with_authority(prefs, receiver, facts, backend, status, None)
-}
-
-/// Starts the runner thread, optionally with authority minted by the resource supervisor.
-///
-/// Authority only lifts the recovery-readiness and quota-opt-in intersections. Without it the
-/// runner behaves exactly as [`spawn`] does, so every mutation stays closed.
-///
-/// # Errors
-///
-/// Returns the operating system error when the thread cannot be created.
-pub fn spawn_with_authority(
-    prefs: Prefs,
-    receiver: Receiver<WindowResourceSnapshot, ()>,
-    facts: impl FactSource + Send + 'static,
-    backend: impl ResourceBackend + Send + 'static,
-    status: StatusSlot,
-    authority: Option<Authority>,
 ) -> io::Result<RunnerHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let degraded = Arc::new(AtomicBool::new(false));
     let (finished_tx, finished_rx) = mpsc::channel();
-    let runner = Runner {
-        backend,
-        facts,
-        prefs,
-        authority,
-        started: Instant::now(),
-        coordinator: None,
-        stamp: None,
-        next_wake_us: None,
-        degraded: Arc::clone(&degraded),
-        status,
-        conflict: false,
-        fullscreen_active: false,
-        last_published: None,
-    };
     let thread_stop = Arc::clone(&stop);
+    let thread_degraded = Arc::clone(&degraded);
     let thread = thread::Builder::new()
         .name("flamewm-resource-runner".to_owned())
-        .spawn(move || runner.run(receiver, thread_stop, finished_tx))?;
+        .spawn(move || {
+            let supervision = supervise_runner(prefs);
+            if supervision.refused.is_some() {
+                thread_degraded.store(true, Ordering::Release);
+            }
+            let runner = Runner {
+                backend: supervision.backend,
+                facts,
+                prefs,
+                authority: supervision.authority,
+                _refused: supervision.refused,
+                started: Instant::now(),
+                coordinator: None,
+                stamp: None,
+                next_wake_us: None,
+                degraded: thread_degraded,
+                status,
+                conflict: false,
+                fullscreen_active: false,
+                last_published: None,
+            };
+            runner.run(receiver, thread_stop, finished_tx);
+        })?;
     Ok(RunnerHandle {
         stop,
         degraded,
@@ -135,11 +129,83 @@ pub fn spawn_with_authority(
     })
 }
 
-struct Runner<B, F> {
-    backend: B,
+/// What the runner thread holds after the supervision attempt.
+struct Supervision {
+    /// The backend for runner operations: systemd when authority was minted, otherwise inert.
+    backend: Box<dyn ResourceBackend>,
+    authority: Option<Authority>,
+    /// Kept alive until the runner stops, so a session marker keeps guarding this session.
+    refused: Option<Refused>,
+}
+
+/// Runs supervision on the runner thread. A refusal leaves the runner degraded and read-only.
+fn supervise_runner(prefs: Prefs) -> Supervision {
+    if !prefs.enabled {
+        return Supervision {
+            backend: Box::new(NoopResourceBackend::default()),
+            authority: None,
+            refused: None,
+        };
+    }
+    try_supervise(prefs).unwrap_or_else(|refused| Supervision {
+        backend: Box::new(NoopResourceBackend::default()),
+        authority: None,
+        refused: Some(refused),
+    })
+}
+
+/// Connects the systemd backends and mints authority. Setup failures are refusals as well.
+fn try_supervise(prefs: Prefs) -> Result<Supervision, Refused> {
+    let dirs = XdgDirs::from_env();
+    let runtime = dirs.runtime_dir().ok_or(Refusal::Io)?;
+    let journal = Journal::open(runtime).map_err(|_| Refusal::Io)?;
+    // The probe backend is the one `supervise` drives; the sweep needs its own because
+    // `SystemdSweepIo` holds its backend mutably for the whole sweep.
+    let mut probe = SystemdResourceBackend::connect().map_err(|_| Refusal::ManagerCapability)?;
+    let mut sweep_backend =
+        SystemdResourceBackend::connect().map_err(|_| Refusal::ManagerCapability)?;
+    let capabilities = resource_capabilities::probe();
+    let outcome = {
+        let mut io = SystemdSweepIo::new(&mut sweep_backend, None, &journal);
+        supervise(
+            &journal,
+            &capabilities,
+            prefs,
+            &mut probe,
+            &mut io,
+            epoch_ms(),
+        )
+    };
+    Ok(match outcome {
+        Ok(authority) => Supervision {
+            backend: Box::new(probe),
+            authority: Some(authority),
+            refused: None,
+        },
+        Err(refused) => Supervision {
+            backend: Box::new(NoopResourceBackend::default()),
+            authority: None,
+            refused: Some(refused),
+        },
+    })
+}
+
+/// Wall-clock milliseconds since the Unix epoch, saturating at the bounds.
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+struct Runner<F> {
+    backend: Box<dyn ResourceBackend>,
     facts: F,
     prefs: Prefs,
     authority: Option<Authority>,
+    /// Liveness guard for a refused session; never read, only held.
+    _refused: Option<Refused>,
     started: Instant,
     coordinator: Option<Coordinator>,
     stamp: Option<Stamp>,
@@ -153,7 +219,7 @@ struct Runner<B, F> {
     last_published: Option<ResourceStatus>,
 }
 
-impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
+impl<F: FactSource> Runner<F> {
     fn run(
         mut self,
         receiver: Receiver<WindowResourceSnapshot, ()>,
@@ -187,6 +253,17 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
                 break;
             }
         }
+        // Stop releases every lease through the coordinator's shutdown plan, so the release
+        // happens before the authority and refusal guards drop with `self`.
+        let queue = self
+            .coordinator
+            .as_mut()
+            .map_or_else(VecDeque::new, |coordinator| {
+                VecDeque::from(coordinator.on_shutdown())
+            });
+        let now_us = self.now_us();
+        self.drain(queue, now_us);
+        self.publish_status();
     }
 
     fn on_snapshot(&mut self, snapshot: WindowResourceSnapshot, now_us: u64) -> Vec<Action> {
