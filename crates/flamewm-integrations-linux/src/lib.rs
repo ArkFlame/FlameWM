@@ -49,6 +49,7 @@ pub mod pulse;
 pub mod realtime;
 pub mod removable_mounts;
 pub mod resource_backend;
+pub mod resource_capabilities;
 pub mod resource_conflicts;
 pub mod resource_facts;
 pub mod resource_runner;

@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_api::resource_policy::UnitId as LeasedUnit;
+use flamewm_platform::resource_journal::Journal;
 use flamewm_platform::resource_lease::{Property, RestoreStep, Value};
 use flamewm_platform::resource_recovery::{Observation, SweepIo};
 use rustix::fs::{Mode, OFlags};
@@ -43,6 +44,7 @@ const WEIGHT_RANGE: std::ops::RangeInclusive<u16> = 1..=10_000;
 pub struct SystemdSweepIo<'a, B> {
     backend: &'a mut B,
     gate: Option<&'a MutationGate>,
+    journal: &'a Journal,
     boot_id: String,
     started: Instant,
 }
@@ -55,11 +57,14 @@ struct Incarnation {
 
 impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
     /// Creates a sweep backend. Pass `None` until the supervisor has minted a gate.
+    ///
+    /// `journal` supplies the session liveness markers that `context` probes.
     #[must_use]
-    pub fn new(backend: &'a mut B, gate: Option<&'a MutationGate>) -> Self {
+    pub fn new(backend: &'a mut B, gate: Option<&'a MutationGate>, journal: &'a Journal) -> Self {
         Self {
             backend,
             gate,
+            journal,
             boot_id: String::new(),
             started: Instant::now(),
         }
@@ -148,9 +153,18 @@ fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
 
 impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
     fn context(&mut self) -> (String, Vec<u64>) {
-        // No live session tokens are verified here; see the module-level residual-risk note.
-        self.boot_id = current_boot_id();
-        (self.boot_id.clone(), Vec::new())
+        match self.journal.live_session_tokens() {
+            Ok(live) => {
+                self.boot_id = current_boot_id();
+                (self.boot_id.clone(), live)
+            }
+            // Fail closed: with no marker listing, nothing is provably dead. An empty boot
+            // identity makes the sweep retain every lease and the audit wrapper refuse.
+            Err(_) => {
+                self.boot_id.clear();
+                (String::new(), Vec::new())
+            }
+        }
     }
 
     fn observe(&mut self, unit: &LeasedUnit, boot_id: &str) -> Observation {

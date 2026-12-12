@@ -11,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusPublisher, StatusSlot};
-use flamewm_api::resource_worker::Prefs;
 use flamewm_integrations_linux::resource_backend::NoopResourceBackend;
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
@@ -48,10 +47,7 @@ impl ResourceEmitter {
         }
         let mailbox = Mailbox::new();
         let status: StatusSlot = Arc::new(Mutex::new(None));
-        let runner_prefs = Prefs {
-            enabled: true,
-            quota_opt_in: prefs.background_quota_percent.is_some(),
-        };
+        let runner_prefs = prefs.runner_prefs();
         let runner = match resource_runner::spawn(
             runner_prefs,
             mailbox.receiver(),

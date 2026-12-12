@@ -71,6 +71,18 @@ pub struct ResourceSchedulerPrefs {
     pub background_quota_percent: Option<u8>,
 }
 
+impl ResourceSchedulerPrefs {
+    /// Runner preferences derived from these settings. The runner is only started when adaptive
+    /// priority is on, so `enabled` mirrors that gate; quota control needs an explicit opt-in.
+    #[must_use]
+    pub fn runner_prefs(&self) -> flamewm_api::resource_worker::Prefs {
+        flamewm_api::resource_worker::Prefs {
+            enabled: self.adaptive_priority,
+            quota_opt_in: self.background_quota_percent.is_some(),
+        }
+    }
+}
+
 /// Lock-screen idle action after the Ribbons screensaver (`screensaverMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverMode {

@@ -15,7 +15,7 @@ use std::path::{Component, Path};
 
 use flamewm_api::resource_policy::UnitId;
 use flamewm_api::resource_worker::Prefs;
-use flamewm_platform::resource_journal::Journal;
+use flamewm_platform::resource_journal::{Journal, SessionMarker};
 use flamewm_platform::resource_lease::RestoreStep;
 use flamewm_platform::resource_recovery::{Observation, SweepIo, run_sweep};
 use rustix::fs::{Mode, OFlags};
@@ -80,6 +80,8 @@ struct Seal;
 pub struct Authority {
     gate: MutationGate,
     quota: Option<QuotaGate>,
+    /// Keeps this session's liveness marker locked for the authority's lifetime.
+    _session: SessionMarker,
 }
 
 impl Authority {
@@ -129,6 +131,10 @@ pub fn supervise(
         ambiguous: 0,
     };
     let report = run_sweep(&guard, &mut audited, now_ms, token);
+    // Taken after the sweep: held earlier, this session's own marker would make its leftover
+    // leases look live and block their recovery. Held under the journal lock, so no other sweep
+    // can probe the marker in between.
+    let session = journal.hold_session(token).map_err(|_| Refusal::Io)?;
     if report.journal_error.is_some()
         || report.conflicts != 0
         || report.restore_failures != 0
@@ -152,7 +158,11 @@ pub fn supervise(
     } else {
         None
     };
-    Ok(Authority { gate, quota })
+    Ok(Authority {
+        gate,
+        quota,
+        _session: session,
+    })
 }
 
 /// Records the sweep's observations and forwards every call to the real implementation.

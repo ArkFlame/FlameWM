@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -18,6 +19,9 @@ const MAX_BYTES: usize = HEADER.len()
     + MAX_BOOT_ID_BYTES
     + 1
     + MAX_LEASES * (MAX_LEASE_LINE_BYTES + 1);
+/// Per-session liveness markers share the journal directory: `session-<token>.live`.
+const SESSION_PREFIX: &str = "session-";
+const SESSION_SUFFIX: &str = ".live";
 const SNAPSHOT: &str = "leases.v1";
 const TEMP: &str = "leases.v1.tmp";
 
@@ -130,23 +134,105 @@ impl Journal {
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::from_raw_mode(0o600),
         )?;
-        let stat = fs::fstat(&file)?;
-        if stat.st_uid != rustix::process::getuid().as_raw()
-            || stat.st_mode & 0o170000 != 0o100000
-            || stat.st_mode & 0o7777 != 0o600
-            || stat.st_nlink != 1
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "insecure journal lock",
-            ));
-        }
+        check_private_file(&file)?;
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive)?;
         Ok(LockGuard {
             _file: file,
             journal: self,
         })
     }
+
+    /// Creates the session's liveness marker and takes its exclusive lock without waiting.
+    ///
+    /// The lock is held until the returned guard is dropped, so the marker reads as live to
+    /// every other sweep for as long as this session runs.
+    ///
+    /// # Errors
+    /// Returns an error if the marker is insecure, already held, or cannot be created.
+    pub fn hold_session(&self, token: u64) -> io::Result<SessionMarker> {
+        let name = session_marker_name(token);
+        let file = fs::openat(
+            &self.dir,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::from_raw_mode(0o600),
+        )?;
+        check_private_file(&file)?;
+        fs::flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(SessionMarker { _file: file })
+    }
+
+    /// Lists the session tokens whose marker is held or cannot be proven free.
+    ///
+    /// A token is reported unless its marker lock is acquired and released here. An insecure,
+    /// unopenable or unlockable marker counts as live, so the caller retains that session's leases.
+    ///
+    /// # Errors
+    /// Returns an error if the journal directory cannot be enumerated.
+    pub fn live_session_tokens(&self) -> io::Result<Vec<u64>> {
+        let mut live = Vec::new();
+        for entry in fs::Dir::read_from(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(token) = name.to_str().ok().and_then(parse_session_marker) else {
+                continue;
+            };
+            if !marker_free(&self.dir, name) {
+                live.push(token);
+            }
+        }
+        Ok(live)
+    }
+}
+
+/// Holds a session's liveness lock until dropped.
+pub struct SessionMarker {
+    _file: OwnedFd,
+}
+
+/// The marker file name for a session token: `session-<16 hex digits>.live`.
+fn session_marker_name(token: u64) -> String {
+    format!("{SESSION_PREFIX}{token:016x}{SESSION_SUFFIX}")
+}
+
+fn parse_session_marker(name: &str) -> Option<u64> {
+    let hex = name
+        .strip_prefix(SESSION_PREFIX)?
+        .strip_suffix(SESSION_SUFFIX)?;
+    if hex.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Reports whether a marker is free, meaning its lock can be taken and released without waiting.
+fn marker_free(dir: &OwnedFd, name: &CStr) -> bool {
+    let Ok(file) = fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    check_private_file(&file).is_ok()
+        && fs::flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+}
+
+/// Accepts only a single-link, 0600, regular file owned by this user.
+fn check_private_file(file: &OwnedFd) -> io::Result<()> {
+    let stat = fs::fstat(file)?;
+    if stat.st_uid != rustix::process::getuid().as_raw()
+        || stat.st_mode & 0o170000 != 0o100000
+        || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "insecure journal file",
+        ));
+    }
+    Ok(())
 }
 
 impl LockGuard<'_> {

@@ -36,3 +36,9 @@
 - Worker body (--resource-worker) stays exit 69: no production Capabilities probe, no Prefs source, SystemdSweepIo::context returns no live session tokens (stop-release unsafe), idle lock hold makes compositor supervise() return JournalLocked. Unit file must not ship.
 - Sweep ReadUnit/MutationGate deadlock: fixed in source (ReadAccess, Reason::NoSuchUnit); UNBUILT after the fix.
 - Push blocked: pre-push needs cargo fmt + python3.
+
+## Slice 9 (UNBUILT after edit)
+- resource_capabilities::probe (systemd_version left to D-Bus probe; no PSI field).
+- ResourceSchedulerPrefs::runner_prefs wired in both emitters.
+- Live session markers (session-<token>.live flock) in Journal; SystemdSweepIo::context uses them. Residual: marker not held across a supervise refusal.
+- Worker body still exit 69: needs owner decision on lock-hold vs compositor supervise(), and a systemd_version-bearing capability probe call.
