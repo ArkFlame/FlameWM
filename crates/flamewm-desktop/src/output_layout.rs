@@ -3,6 +3,7 @@
 
 use super::*;
 use flamewm_api::panels::{PanelEdge, PanelsSnapshot};
+use std::borrow::Cow;
 
 /// Root geometry comes from the actual X root through the X11 runtime owner.
 /// The root-sized surface paints wallpaper under panels; per-output grids subtract panel geometry.
@@ -229,6 +230,20 @@ impl ProjectedCellsCache {
             live.next()
                 .is_some_and(|item| *output == item.output && *cell == item.cell)
         }) && live.next().is_none()
+    }
+
+    /// Projected cells from the cache while it still matches live state, else a fresh
+    /// projection. Read-only callers (rubber freeze, drag anchors) reuse the per-sync layout
+    /// instead of recomputing it.
+    pub(super) fn cells_current(state: &DesktopState) -> Cow<'_, [(OutputId, Cell)]> {
+        state
+            .projected_cache
+            .as_ref()
+            .filter(|cache| cache.matches(state))
+            .map_or_else(
+                || Cow::Owned(projected_cells(state)),
+                |cache| Cow::Borrowed(cache.cells.as_slice()),
+            )
     }
 }
 

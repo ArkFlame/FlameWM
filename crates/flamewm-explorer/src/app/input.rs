@@ -267,8 +267,16 @@ impl ExplorerApp {
                     let double_click=self.model.tab().selected_paths.len()==1
                         && self.last_click.as_ref().is_some_and(|(prev,t)|
                             prev==&path && t.elapsed()<Duration::from_millis(500));
+                    let slow_second_click=self.model.tab().selected_paths.len()==1
+                        && self.model.tab().selected_paths.contains(&path)
+                        && self.last_click.as_ref().is_some_and(|(prev,t)|
+                            prev==&path && (Duration::from_millis(500)..Duration::from_millis(1500)).contains(&t.elapsed()));
                     self.model.tab_mut().select_one(path.clone());
                     if double_click {self.last_click=None;self.open(&path);}
+                    else if slow_second_click {
+                        self.last_click=None;
+                        self.action_menu("rename");
+                    }
                     else {self.context=None;self.last_click=Some((path,Instant::now()));}
                 }
             }

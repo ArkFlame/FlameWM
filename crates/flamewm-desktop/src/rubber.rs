@@ -118,13 +118,19 @@ fn freeze(entries: Vec<(&'static str, String, Rect)>) -> Vec<RubberItem> {
 
 /// Projects every item once; the rubber gesture then tests against these frozen rects.
 pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
-    let cells = projected_cells(state);
-    let mut entries = Vec::with_capacity(cells.len());
+    // Reuse the layout the last slot sync already computed when it still matches; a marquee
+    // start then costs no second projection.
+    let cells = ProjectedCellsCache::cells_current(state);
+    let mut entries = Vec::with_capacity(cells.len().min(SLOT_COUNT));
     // Items are laid out output by output; resolve the grid once per run instead of once
     // per item.
     let mut last_output: Option<OutputId> = None;
     let mut last_grid = state.grid;
-    for (index, (item, (output, cell))) in state.model.items().zip(&cells).enumerate() {
+    // Only the first `SLOT_COUNT` items own a document slot; a larger desktop directory keeps
+    // the rest in the model, and the slot id table is indexed by that bounded budget.
+    for (index, (item, (output, cell))) in
+        state.model.items().zip(cells.iter()).take(SLOT_COUNT).enumerate()
+    {
         let grid = if last_output.as_ref() == Some(output) {
             last_grid
         } else {
@@ -345,7 +351,11 @@ pub(super) fn sync_selection_visuals(
             // written and the snapshot is patched in place, so nothing is rescanned or re-cloned.
             let changes =
                 selection_changes(&projected.selected, state.selection.selected(), |id| {
-                    state.model.items().position(|item| item.id.as_str() == id)
+                    state
+                        .model
+                        .items()
+                        .position(|item| item.id.as_str() == id)
+                        .filter(|index| *index < SLOT_COUNT)
                 });
             for (position, id, selected) in changes {
                 if let Some(index) = position {
@@ -392,7 +402,8 @@ fn repaint_outlines(
     // First pass has no snapshot: clear the fill and rewrite every outline so the template's
     // initial state is not trusted.
     let first_pass = previous.is_none();
-    for (index, item) in state.model.items().enumerate() {
+    // Only the first `SLOT_COUNT` items own a document slot; extras stay model-only.
+    for (index, item) in state.model.items().take(SLOT_COUNT).enumerate() {
         let selected = state.selection.selected().contains(&item.id);
         let was_selected = previous
             .as_ref()

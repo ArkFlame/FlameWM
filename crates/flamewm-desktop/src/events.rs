@@ -402,7 +402,9 @@ pub(crate) fn handle_item(
                 y: action.y,
                 at: Instant::now(),
             });
-            let projected = projected_cells(state);
+            // Drag anchors only need each selected item's projected cell: reuse the per-sync
+            // layout when it still matches instead of projecting the whole model again.
+            let projected = ProjectedCellsCache::cells_current(state);
             let originals = state
                 .model
                 .items()
