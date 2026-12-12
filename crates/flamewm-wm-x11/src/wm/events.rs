@@ -662,6 +662,8 @@ impl<C: Connection> Wm<'_, C> {
             // ignored by the hook; the source's typed read stays authoritative.
             if atom == self.atoms.session_locked {
                 let locked_now = self.read_typed_root_cardinal(window, atom) == Some(1);
+                // Cached for resource facts so snapshot emits never round-trip to the server.
+                self.session_locked = Some(locked_now);
                 self.switcher_thumbs.on_root_lock_property(
                     window,
                     atom,

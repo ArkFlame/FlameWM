@@ -1,7 +1,9 @@
 //! Closed-by-default resource backend contract.
 //!
-//! The supervisor slice must provide recovery proof construction before any
-//! resource mutation can be enabled. This placeholder never contacts D-Bus.
+//! Mutation authority exists only as values minted by `resource_supervisor`, whose
+//! proof types have private constructors. This module never contacts D-Bus.
+
+use crate::resource_supervisor::{HotGroupProof, RecoveryProof};
 
 /// Why a resource operation is unavailable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,33 +75,40 @@ impl OwnedUnit {
     }
 }
 
-/// Proof of supervised recovery, supplied by the future supervisor slice.
-pub enum RecoveryProof {}
-
 /// Authority to perform a recoverable resource mutation.
+///
+/// Only `resource_supervisor` can hold a `RecoveryProof`, so only it can open this gate.
 pub struct MutationGate {
     _proof: RecoveryProof,
 }
 
 impl MutationGate {
-    /// Opens the gate only with a supervisor-issued recovery proof.
+    /// Opens the gate with a supervisor-minted recovery proof.
+    #[must_use]
     pub fn open(proof: RecoveryProof) -> Self {
         Self { _proof: proof }
     }
 }
 
-/// Explicit profile authorization for quota operations.
+/// Explicit profile authorization for hard quota operations.
 pub struct QuotaGate {
     enabled: bool,
+    _proof: HotGroupProof,
 }
 
 impl QuotaGate {
-    /// Records whether the active profile explicitly enables quotas.
-    pub fn new(enabled: bool) -> Self {
-        Self { enabled }
+    /// Opens the quota gate only when the profile explicitly opted in.
+    ///
+    /// Returns `None` without the opt-in, so an isolated-group proof alone never enables quotas.
+    #[must_use]
+    pub fn open(proof: HotGroupProof, quota_opt_in: bool) -> Option<Self> {
+        quota_opt_in.then_some(Self {
+            enabled: true,
+            _proof: proof,
+        })
     }
 
-    /// Reports whether quotas were explicitly enabled.
+    /// Reports whether quotas were explicitly enabled when the gate was opened.
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }

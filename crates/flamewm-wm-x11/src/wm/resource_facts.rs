@@ -46,6 +46,7 @@ impl<C: Connection> Wm<'_, C> {
                 safety: MemberSafety::Untouchable,
                 excluded: true,
                 fullscreen_opt_out: true,
+                pid: self.xres.pid_for(state.client),
                 windows: vec![window_view(state, active)],
             })
             .collect();
@@ -63,8 +64,8 @@ impl<C: Connection> Wm<'_, C> {
         WmFacts {
             enabled: true,
             seat_active: Fact::Unknown,
-            // Session lock is a root property read (round trip); no cached flag exists yet.
-            locked: Fact::Unknown,
+            // Cached from the root PropertyNotify; `Unknown` until the first observation.
+            locked: fact(self.session_locked),
             outputs,
             apps,
         }

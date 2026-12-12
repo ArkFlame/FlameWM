@@ -369,6 +369,8 @@ impl<'a, C: Connection> Wm<'a, C> {
             deferred_icon_jobs: HashMap::new(),
             icon_requests: HashMap::new(),
             next_client_lifetime: 1,
+            session_locked: None,
+            xres: crate::xres_identity::XresIdentity::default(),
             clients: HashMap::new(),
             managed_order: Vec::new(),
             frame_to_client: HashMap::new(),

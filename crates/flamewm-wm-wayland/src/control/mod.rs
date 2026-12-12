@@ -37,6 +37,7 @@ use flamewm_api::{
     DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, Rect, Size, TransactionId,
     WindowRef, WorkspaceRef,
 };
+use flamewm_api::resource_status::StatusPublisher;
 use flamewm_control_dbus::{ControlServer, ControlSignal};
 use flamewm_control_wire::SwitcherEntry;
 use flamewm_integrations_linux::NetworkManagerSlot;
@@ -272,8 +273,11 @@ mod settings_path_fault_tests {
 /// Installs the service: connects and turns it on every bus read wake. Outbound bytes that libdbus
 /// could not flush are driven by a write-readiness source armed in `after_dispatch`, so an idle
 /// compositor has no bus timer at all.
-pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
-    let service = Rc::new(Service::connect(state)?);
+pub fn install(
+    state: &mut State,
+    status_publisher: Option<StatusPublisher>,
+) -> Result<(), Box<dyn Error>> {
+    let service = Rc::new(Service::connect(state, status_publisher)?);
     let bus = flamewm_reactor::BorrowedRawFd(service.server.watch().fd);
     // The NetworkManager fd is fixed for the provider's lifetime (owner changes arrive as bus
     // messages on it), so one level-triggered source is enough.

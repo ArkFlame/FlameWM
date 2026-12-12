@@ -3,6 +3,7 @@
 use super::settings::{output_scale_to_apply, saved_shell_scales};
 use super::*;
 use flamewm_api::clipboard::ClipboardRequest;
+use flamewm_api::resource_status::StatusPublisher;
 use std::time::{Duration, Instant};
 
 /// Upper bound on `on_ready` passes per bus turn. Each pass already visits at most
@@ -34,8 +35,15 @@ fn drain_bus_passes(
 
 impl Service {
     /// Connects to the session bus, owns `com.arkflame.FlameWM1` and starts the platform host.
-    pub fn connect(state: &State) -> Result<Self, Box<dyn Error>> {
+    pub fn connect(
+        state: &State,
+        status_publisher: Option<StatusPublisher>,
+    ) -> Result<Self, Box<dyn Error>> {
         let server = ControlServer::connect_session().map_err(|error| format!("{error}"))?;
+        let server = match status_publisher {
+            Some(publisher) => server.with_resource_status(publisher),
+            None => server,
+        };
         let mirror = Rc::new(RefCell::new(build_mirror(state, 1)));
         let commands = Rc::new(RefCell::new(Vec::new()));
         let catalog = match flamewm_applications::ApplicationCatalog::discover() {

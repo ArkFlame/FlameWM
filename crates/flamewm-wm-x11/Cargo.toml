@@ -29,7 +29,7 @@ flamewm-skin = { path = "../flamewm-skin" }
 flamewm-ui-core = { path = "../flamewm-ui-core" }
 flamewm-x11-desktop = { path = "../flamewm-x11-desktop" }
 # randr: output/scale/blue-light probes; render: server-side scaled switcher thumbnails; shape: input-shape masks for frames and snap previews.
-x11rb = { workspace = true, features = ["screensaver", "damage", "composite", "randr", "render", "shape", "sync"] }
+x11rb = { workspace = true, features = ["screensaver", "damage", "composite", "randr", "render", "shape", "sync", "res"] }
 
 [lints]
 workspace = true

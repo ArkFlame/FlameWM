@@ -452,6 +452,9 @@ pub(crate) struct Wm<'a, C: Connection> {
     deferred_icon_jobs: HashMap<Window, (u64, flamewm_integrations_linux::icon_service::IconJob)>,
     icon_requests: HashMap<flamewm_integrations_linux::icons::IconKey, Vec<(Window, u64)>>,
     next_client_lifetime: u64,
+    /// Last session-lock flag observed on the root property; `None` until the first PropertyNotify.
+    session_locked: Option<bool>,
+    xres: crate::xres_identity::XresIdentity,
     clients: HashMap<Window, ManagedClient>,
     managed_order: Vec<Window>,
     frame_to_client: HashMap<Window, Window>,

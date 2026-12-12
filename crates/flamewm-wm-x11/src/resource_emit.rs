@@ -1,7 +1,12 @@
 //! X11 resource snapshot emitter: owns the snapshot builder and the mailbox sender.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, SessionId, UnitId, WindowResourceSnapshot};
+use flamewm_api::resource_status::{StatusPublisher, StatusSlot};
 use flamewm_api::resource_worker::Prefs;
 use flamewm_integrations_linux::resource_backend::NoopResourceBackend;
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
@@ -10,7 +15,7 @@ use flamewm_integrations_linux::resource_runner::{self, RunnerHandle};
 use flamewm_platform::settings::ResourceSchedulerPrefs;
 
 use crate::resource_snapshot::{
-    AppView, OutputView, ResourceSnapshotBuilder, ResourceViews, SnapshotError, WindowView,
+    AppView, OutputView, ResourceSnapshotBuilder, ResourceViews, SnapshotError, WindowView, XresPid,
 };
 
 /// Maps an observation to a policy fact; an absent observation stays `Fact::Unknown`.
@@ -37,6 +42,7 @@ pub struct AppFacts {
     pub safety: MemberSafety,
     pub excluded: bool,
     pub fullscreen_opt_out: bool,
+    pub pid: Option<XresPid>,
     pub windows: Vec<WindowView>,
 }
 
@@ -55,12 +61,17 @@ pub struct ResourceEmitter {
     sender: Mailbox<WindowResourceSnapshot, ()>,
     /// `None` when adaptive priority is off or the runner could not start: nothing is built or posted.
     runner: Option<RunnerHandle>,
+    /// Written by the runner, read by the control server through `status_publisher`.
+    status: StatusSlot,
+    /// Latest lock fact from `emit`; unknown counts as locked.
+    locked: Rc<Cell<bool>>,
 }
 
 impl ResourceEmitter {
     #[must_use]
     pub fn new(session: SessionId, prefs: &ResourceSchedulerPrefs) -> Self {
         let sender = Mailbox::new();
+        let status: StatusSlot = Arc::new(Mutex::new(None));
         let runner = if prefs.adaptive_priority {
             let runner_prefs = Prefs {
                 enabled: true,
@@ -71,6 +82,7 @@ impl ResourceEmitter {
                 sender.receiver(),
                 LinuxFactSource::new(ResourceConflicts::default()),
                 NoopResourceBackend::default(),
+                Arc::clone(&status),
             ) {
                 Ok(runner) => Some(runner),
                 Err(error) => {
@@ -85,12 +97,27 @@ impl ResourceEmitter {
             builder: ResourceSnapshotBuilder::new(session),
             sender,
             runner,
+            status,
+            locked: Rc::new(Cell::new(true)),
         }
+    }
+
+    /// Status publisher for the control server. `None` when no runner owns the stream, so the
+    /// `ResourceScheduler.Status` call reports unavailable instead of a fabricated status.
+    #[must_use]
+    pub fn status_publisher(&self) -> Option<StatusPublisher> {
+        self.runner.as_ref()?;
+        let locked = Rc::clone(&self.locked);
+        Some(StatusPublisher::new(
+            Arc::clone(&self.status),
+            Rc::new(move || locked.get()),
+        ))
     }
 
     /// Posts the snapshot when the authoritative content changed since the last emit. Returns
     /// `Ok(false)` without building anything when no runner owns the stream.
     pub fn emit(&mut self, facts: &WmFacts) -> Result<bool, SnapshotError> {
+        self.locked.set(!matches!(facts.locked, Fact::No));
         if self.runner.is_none() {
             return Ok(false);
         }
@@ -112,7 +139,7 @@ impl ResourceEmitter {
                 safety: app.safety,
                 excluded: app.excluded,
                 fullscreen_opt_out: app.fullscreen_opt_out,
-                pid: None,
+                pid: app.pid,
                 windows: &app.windows,
             })
             .collect();

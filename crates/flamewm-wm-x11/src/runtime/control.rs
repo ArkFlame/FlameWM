@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_api::resource_status::StatusPublisher;
 
 /// Shared session-bus control link. `None` while the bus is unreachable or after it dropped.
 pub(super) type ControlSlot = Rc<RefCell<Option<Rc<ControlServer>>>>;
@@ -39,6 +40,8 @@ pub(super) struct ControlLink {
     pub(super) slot: ControlSlot,
     pub(super) registration: Option<ControlRegistration>,
     pub(super) retry: BusRetry,
+    /// Resource status source attached to every (re)connected server; `None` when the scheduler is off.
+    pub(super) status: Option<StatusPublisher>,
 }
 
 pub(super) struct ControlRegistration {
@@ -48,11 +51,18 @@ pub(super) struct ControlRegistration {
 }
 
 /// One connect attempt. A failure is logged and scheduled, never fatal.
-pub(super) fn connect_control_session(retry: &mut BusRetry) -> Option<Rc<ControlServer>> {
+pub(super) fn connect_control_session(
+    retry: &mut BusRetry,
+    status: Option<&StatusPublisher>,
+) -> Option<Rc<ControlServer>> {
     let now = Instant::now();
     match ControlServer::connect_session() {
         Ok(server) => {
             retry.reset(now);
+            let server = match status {
+                Some(publisher) => server.with_resource_status(publisher.clone()),
+                None => server,
+            };
             Some(Rc::new(server))
         }
         Err(error) => {
@@ -162,7 +172,7 @@ pub(super) fn refresh_control(
         if !link.retry.due(Instant::now()) {
             return Ok(());
         }
-        server = connect_control_session(&mut link.retry);
+        server = connect_control_session(&mut link.retry, link.status.as_ref());
         if server.is_some() {
             eprintln!("flamewm: control D-Bus connected");
         }

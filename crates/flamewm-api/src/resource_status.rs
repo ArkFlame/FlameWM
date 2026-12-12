@@ -1,5 +1,6 @@
 //! Redacted projection of resource scheduler status.
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::resource_policy::PriorityClass;
@@ -119,14 +120,15 @@ pub enum StatusError {
 
 /// Reply-time view of one WM slot. `locked` is the WM's current lock fact; unknown must map to
 /// `true` before it reaches this type.
+#[derive(Clone)]
 pub struct StatusPublisher {
     slot: StatusSlot,
-    locked: Box<dyn Fn() -> bool>,
+    locked: Rc<dyn Fn() -> bool>,
 }
 
 impl StatusPublisher {
     #[must_use]
-    pub fn new(slot: StatusSlot, locked: Box<dyn Fn() -> bool>) -> Self {
+    pub fn new(slot: StatusSlot, locked: Rc<dyn Fn() -> bool>) -> Self {
         Self { slot, locked }
     }
 

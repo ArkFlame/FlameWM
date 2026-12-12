@@ -3,10 +3,14 @@
 //! Facts without an authoritative source are passed as `Unknown` or `None`, never as a negative
 //! fact. Membership is not established, so every window sits in one untouchable app without a unit.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, MemberSafety, Rect, WindowKind, WindowResourceSnapshot};
+use flamewm_api::resource_status::{StatusPublisher, StatusSlot};
 use flamewm_api::resource_worker::Prefs;
 use flamewm_integrations_linux::resource_backend::NoopResourceBackend;
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
@@ -29,6 +33,10 @@ pub(crate) struct ResourceEmitter {
     mailbox: Mailbox<WindowResourceSnapshot, ()>,
     session: String,
     runner: RunnerHandle,
+    /// Written by the runner, read by the control server through `status_publisher`.
+    status: StatusSlot,
+    /// Latest session lock fact from `emit`; the control server treats it as the lock source.
+    locked: Rc<Cell<bool>>,
 }
 
 impl ResourceEmitter {
@@ -39,6 +47,7 @@ impl ResourceEmitter {
             return None;
         }
         let mailbox = Mailbox::new();
+        let status: StatusSlot = Arc::new(Mutex::new(None));
         let runner_prefs = Prefs {
             enabled: true,
             quota_opt_in: prefs.background_quota_percent.is_some(),
@@ -48,6 +57,7 @@ impl ResourceEmitter {
             mailbox.receiver(),
             LinuxFactSource::new(ResourceConflicts::default()),
             NoopResourceBackend::default(),
+            Arc::clone(&status),
         ) {
             Ok(runner) => runner,
             Err(error) => {
@@ -60,12 +70,23 @@ impl ResourceEmitter {
             mailbox,
             session: session_epoch(),
             runner,
+            status,
+            // Unknown lock state counts as locked until the first emit reports it.
+            locked: Rc::new(Cell::new(true)),
         })
+    }
+
+    /// Status publisher for the control server. Present only while the emitter exists, so the
+    /// scheduler being off reports `Status` as unavailable.
+    pub(crate) fn status_publisher(&self) -> StatusPublisher {
+        let locked = Rc::clone(&self.locked);
+        StatusPublisher::new(Arc::clone(&self.status), Rc::new(move || locked.get()))
     }
 
     /// Builds the snapshot of the current state and posts it as the latest value. A build failure
     /// posts release-all, so no lease can stay on facts that cannot be expressed.
     pub(crate) fn emit(&mut self, state: &State) {
+        self.locked.set(state.session_locked);
         let primary = state.output.name();
         let outputs = output_views(state, &primary);
         let windows = window_views(state, outputs.as_deref());

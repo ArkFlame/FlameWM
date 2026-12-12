@@ -25,6 +25,7 @@ pub mod startup_failure;
 pub mod startup_safety;
 mod window_config;
 mod wm;
+mod xres_identity;
 mod zoom;
 mod zoom_transform;
 

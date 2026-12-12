@@ -17,9 +17,13 @@ use std::time::{Duration, Instant};
 use flamewm_api::resource_mailbox::{FactSource, Receiver};
 use flamewm_api::resource_policy::WindowResourceSnapshot;
 use flamewm_api::resource_sampler::{Context, Decision, Input, PsiState, Stamp};
+use flamewm_api::resource_status::{
+    Availability, CapabilitiesSummary, ResourceStatus, RestoreHealth, StatusSlot,
+};
 use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
 
 use crate::resource_backend::ResourceBackend;
+use crate::resource_supervisor::Authority;
 
 /// Demotion debounce handed to each per-session policy. No value is specified by the
 /// design documents yet; this is a placeholder to be confirmed before enabling control.
@@ -79,6 +83,26 @@ pub fn spawn(
     receiver: Receiver<WindowResourceSnapshot, ()>,
     facts: impl FactSource + Send + 'static,
     backend: impl ResourceBackend + Send + 'static,
+    status: StatusSlot,
+) -> io::Result<RunnerHandle> {
+    spawn_with_authority(prefs, receiver, facts, backend, status, None)
+}
+
+/// Starts the runner thread, optionally with authority minted by the resource supervisor.
+///
+/// Authority only lifts the recovery-readiness and quota-opt-in intersections. Without it the
+/// runner behaves exactly as [`spawn`] does, so every mutation stays closed.
+///
+/// # Errors
+///
+/// Returns the operating system error when the thread cannot be created.
+pub fn spawn_with_authority(
+    prefs: Prefs,
+    receiver: Receiver<WindowResourceSnapshot, ()>,
+    facts: impl FactSource + Send + 'static,
+    backend: impl ResourceBackend + Send + 'static,
+    status: StatusSlot,
+    authority: Option<Authority>,
 ) -> io::Result<RunnerHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let degraded = Arc::new(AtomicBool::new(false));
@@ -87,11 +111,16 @@ pub fn spawn(
         backend,
         facts,
         prefs,
+        authority,
         started: Instant::now(),
         coordinator: None,
         stamp: None,
         next_wake_us: None,
         degraded: Arc::clone(&degraded),
+        status,
+        conflict: false,
+        fullscreen_active: false,
+        last_published: None,
     };
     let thread_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
@@ -109,11 +138,18 @@ struct Runner<B, F> {
     backend: B,
     facts: F,
     prefs: Prefs,
+    authority: Option<Authority>,
     started: Instant,
     coordinator: Option<Coordinator>,
     stamp: Option<Stamp>,
     next_wake_us: Option<u64>,
     degraded: Arc<AtomicBool>,
+    status: StatusSlot,
+    /// Set by a forced release, cleared by the next snapshot that re-establishes the plan.
+    conflict: bool,
+    /// Immediate fullscreen projection from the latest policy plan.
+    fullscreen_active: bool,
+    last_published: Option<ResourceStatus>,
 }
 
 impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
@@ -134,6 +170,7 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             // urgent lane, requests a release of everything. The flag is then cleared so the
             // next snapshot can re-establish the plan.
             if wake.release_all || !wake.urgent.is_empty() {
+                self.conflict = true;
                 if let Some(coordinator) = self.coordinator.as_mut() {
                     queue.extend(coordinator.on_conflict(true));
                     let _ = coordinator.on_conflict(false);
@@ -144,6 +181,7 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             }
             queue.extend(self.tick(now_us));
             self.drain(queue, now_us);
+            self.publish_status();
             if wake.closed {
                 break;
             }
@@ -167,6 +205,7 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             session: snapshot.session.clone(),
             generation: snapshot.generation,
         });
+        self.conflict = false;
         self.coordinator
             .as_mut()
             .map_or_else(Vec::new, |coordinator| {
@@ -184,9 +223,13 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             }
             let next = match action {
                 // Nothing is owned, so there is nothing to restore.
-                Action::ReleaseAll => Vec::new(),
+                Action::ReleaseAll => {
+                    self.fullscreen_active = false;
+                    Vec::new()
+                }
                 // Weight changes need an owned scope, which needs a gate: refused.
-                Action::ApplyPolicy(_) => {
+                Action::ApplyPolicy(plan) => {
+                    self.fullscreen_active = plan.fullscreen_active;
                     self.degraded.store(true, Ordering::Release);
                     Vec::new()
                 }
@@ -202,13 +245,16 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             return Vec::new();
         };
         // Capacity is unknown to the runner, so the sampler stays gated off (fail-closed).
-        // Fullscreen and quota opt-in are intersected again by the coordinator.
+        // Fullscreen and quota opt-in are intersected again by the coordinator. Readiness and
+        // quota need both the supervisor's authority and the facts source to agree.
+        let authority = self.authority.as_ref();
         let context = Context {
             stamp,
             now_us,
             active: true,
-            quota_opt_in: self.prefs.quota_opt_in,
-            recovery_ready: self.facts.recovery_ready(),
+            quota_opt_in: self.prefs.quota_opt_in
+                && authority.is_some_and(|granted| granted.quota().is_some()),
+            recovery_ready: self.facts.recovery_ready() && authority.is_some(),
             capacity_cores: None,
             units: self.facts.unit_facts(now_us / 1000),
             psi: PsiState::Unavailable,
@@ -273,6 +319,41 @@ impl<B: ResourceBackend, F: FactSource> Runner<B, F> {
             .map_or_else(Vec::new, |coordinator| {
                 coordinator.on_sample(Input::Tick { stamp, now_us })
             })
+    }
+
+    /// Publishes the status when it differs from the last one. Capabilities are Unavailable because
+    /// the runner holds no backend, and no boost or cap group is reported because no app identity is
+    /// proven. The lock is applied by `StatusPublisher::snapshot`, so the stored lock stays false.
+    fn publish_status(&mut self) {
+        let Some(stamp) = self.stamp.as_ref() else {
+            return;
+        };
+        let restore_health = if self.degraded.load(Ordering::Acquire) {
+            RestoreHealth::Failed
+        } else {
+            RestoreHealth::Healthy
+        };
+        let status = ResourceStatus::new(
+            stamp.generation,
+            CapabilitiesSummary {
+                weights: Availability::Unavailable,
+                quotas: Availability::Unavailable,
+                recovery: Availability::Unavailable,
+            },
+            self.conflict,
+            restore_health,
+            false,
+            self.fullscreen_active,
+            None,
+            Vec::new(),
+        );
+        if self.last_published.as_ref() == Some(&status) {
+            return;
+        }
+        if let Ok(mut slot) = self.status.lock() {
+            *slot = Some(status.clone());
+            self.last_published = Some(status);
+        }
     }
 
     fn now_us(&self) -> u64 {

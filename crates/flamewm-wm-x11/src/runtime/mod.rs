@@ -158,8 +158,20 @@ fn run_session(
     );
     // The session bus is optional at start: windows and keys do not depend on it. A missing bus
     // is retried lazily with capped backoff from the hook (see `refresh_control`).
+    // One resource stream per WM process; the pid is the session epoch for the consumer.
+    let resource_prefs = persisted_settings()
+        .unwrap_or_default()
+        .resource_scheduler_prefs();
+    let resource_emitter = Rc::new(RefCell::new(ResourceEmitter::new(
+        SessionId(format!("x11-{}", std::process::id())),
+        &resource_prefs,
+    )));
+    let resource_status = resource_emitter.borrow().status_publisher();
     let mut control_retry = BusRetry::new();
-    let control: ControlSlot = Rc::new(RefCell::new(connect_control_session(&mut control_retry)));
+    let control: ControlSlot = Rc::new(RefCell::new(connect_control_session(
+        &mut control_retry,
+        resource_status.as_ref(),
+    )));
     let reactor =
         Rc::new(RefCell::new(Reactor::new().map_err(|error| {
             crate::startup_failure::startup_stage("reactor", error)
@@ -290,6 +302,7 @@ fn run_session(
         slot: Rc::clone(&control),
         registration: control_registration,
         retry: control_retry,
+        status: resource_status,
     };
     // Profiler report timer on the reactor; interval from
     // `FLAMEWM_PROFILE_INTERVAL` (floored at 10s, default 60s), never
@@ -417,14 +430,6 @@ fn run_session(
     let control_error_for_hook = Rc::clone(&control_error);
     let settings_observer_for_hook = Rc::clone(&settings_observer);
     let idle_lock_for_hook = Rc::new(RefCell::new(idle::IdleLock::new()));
-    // One resource stream per WM process; the pid is the session epoch for the consumer.
-    let resource_prefs = persisted_settings()
-        .unwrap_or_default()
-        .resource_scheduler_prefs();
-    let resource_emitter = Rc::new(RefCell::new(ResourceEmitter::new(
-        SessionId(format!("x11-{}", std::process::id())),
-        &resource_prefs,
-    )));
     let resource_emitter_for_hook = Rc::clone(&resource_emitter);
 
     let result = run_with_hook(
