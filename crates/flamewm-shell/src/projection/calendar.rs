@@ -81,7 +81,7 @@ pub fn project_calendar(
                 document.text_ref(&marker, &day_text)?;
                 let current = cell.month_kind == flamewm_shell_core::CalendarMonth::Current;
                 document.foreground(&marker, if current { CURRENT_FG } else { ADJACENT_FG })?;
-                let is_today = cell.today && cell.year == grid.year && cell.month == grid.month;
+                let is_today = (cell.year, cell.month, cell.day) == today;
                 paint_today(document, &marker, is_today)?;
                 document.background_clear(&cell_id)?;
             }
