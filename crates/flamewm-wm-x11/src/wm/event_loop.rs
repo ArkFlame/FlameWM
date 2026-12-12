@@ -131,6 +131,9 @@ where
         wm.window_config.borrow_mut().flush_due(turn_now);
         // INTERNAL: dev-only live outline tuning; remove or keep behind the env gate.
         wm.poll_outline_tune()?;
+        // XRes answers are accepted here so the hook's resource emit sees them this turn. The emit
+        // diffs its content on every hook call, so no separate dirty bit exists to set.
+        wm.xres.drain();
         let wait = hook(&mut wm, &conn, screen_num, changes)?;
         let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
         wm.commit_super_tap();
@@ -145,6 +148,7 @@ where
         let wait = hot_corner::hot_corner_wait(wm.shake_locate.deadline(), now, wait);
         let wait = drag_edge_wait(wm.edge_drag, wm.mouse_workspace_cooldowns, now, wait);
         let wait = wm.window_config.borrow().cap_wait(now, wait);
+        let wait = wm.xres.cap_wait(wait);
         emit_resize_summary();
         emit_move_summary();
         // Flush once per reactor turn.

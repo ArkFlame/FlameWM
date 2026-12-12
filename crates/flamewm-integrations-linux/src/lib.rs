@@ -52,6 +52,7 @@ pub mod resource_conflicts;
 pub mod resource_facts;
 pub mod resource_runner;
 pub mod resource_supervisor;
+pub mod resource_sweep_io;
 pub mod resource_systemd;
 pub mod resource_systemd_backend;
 pub mod sender_pin;

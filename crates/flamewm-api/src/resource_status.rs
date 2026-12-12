@@ -133,6 +133,10 @@ impl StatusPublisher {
     }
 
     /// Publishes a bounded copy. Oversize or non-finite input is rejected, not clipped.
+    ///
+    /// # Errors
+    ///
+    /// `Oversize` when the status exceeds the design bounds; `Unavailable` when the slot is poisoned.
     pub fn publish(&self, status: ResourceStatus) -> Result<(), StatusError> {
         if !is_bounded(&status) {
             return Err(StatusError::Oversize);
@@ -144,6 +148,10 @@ impl StatusPublisher {
 
     /// Redacted at read time: rebuilds through `ResourceStatus::new` with the current lock.
     /// A missing or poisoned slot is an error, never a fabricated status.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when no status was published or the slot is poisoned.
     pub fn snapshot(&self) -> Result<ResourceStatus, StatusError> {
         let status = {
             let guard = self.slot.lock().map_err(|_| StatusError::Unavailable)?;

@@ -107,6 +107,11 @@ impl ResourceSnapshotBuilder {
     }
 
     /// Builds a complete snapshot; the generation advances only when facts change.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentity` for an empty or oversize session/output name, `TooManyItems` past the
+    /// snapshot bound, and `GenerationExhausted` when the generation counter is spent.
     pub fn build(
         &mut self,
         session: SessionView<'_>,
@@ -215,7 +220,7 @@ fn window_facts(view: &WindowView, outputs: &[OutputView<'_>]) -> Window {
         .and_then(|index| outputs.get(index))
         .and_then(|output| output.bounds);
     let kind = match (view.fullscreen, view.bounds, area) {
-        (WindowKind::Fullscreen, Some(bounds), Some(area)) if covers(bounds, area) => {
+        (WindowKind::Fullscreen, Some(bounds), Some(area)) if bounds.covers(area) => {
             WindowKind::Fullscreen
         }
         (WindowKind::Fullscreen, Some(_), Some(_)) => WindowKind::Other,
@@ -234,20 +239,6 @@ fn window_facts(view: &WindowView, outputs: &[OutputView<'_>]) -> Window {
         kind,
         bounds: view.bounds,
     }
-}
-
-/// Whether `outer` contains all of the non-empty rectangle `inner`.
-fn covers(outer: Rect, inner: Rect) -> bool {
-    outer.width > 0
-        && outer.height > 0
-        && inner.width > 0
-        && inner.height > 0
-        && i64::from(outer.x) <= i64::from(inner.x)
-        && i64::from(outer.y) <= i64::from(inner.y)
-        && i64::from(outer.x) + i64::from(outer.width)
-            >= i64::from(inner.x) + i64::from(inner.width)
-        && i64::from(outer.y) + i64::from(outer.height)
-            >= i64::from(inner.y) + i64::from(inner.height)
 }
 
 /// Compares every field except the generation.

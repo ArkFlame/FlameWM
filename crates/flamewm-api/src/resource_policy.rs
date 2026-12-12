@@ -64,7 +64,9 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn covers(self, other: Self) -> bool {
+    /// Whether `self` contains every point of the non-empty rectangle `other`.
+    #[must_use]
+    pub fn covers(self, other: Self) -> bool {
         self.width > 0
             && self.height > 0
             && other.width > 0

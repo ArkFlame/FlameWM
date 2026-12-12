@@ -80,7 +80,7 @@ fn resource_boost_dict(boost: &BoostApp) -> WireDict {
         ("displayName", WireValue::String(boost.display_name.clone())),
         (
             "class",
-            WireValue::String(resource_priority_class_name(&boost.class).to_owned()),
+            WireValue::String(resource_priority_class_name(boost.class).to_owned()),
         ),
         (
             "reason",
@@ -184,7 +184,7 @@ fn parse_resource_restore_health(value: &str) -> Result<RestoreHealth, ControlEr
     }
 }
 
-const fn resource_priority_class_name(value: &PriorityClass) -> &'static str {
+const fn resource_priority_class_name(value: PriorityClass) -> &'static str {
     match value {
         PriorityClass::Background => "background",
         PriorityClass::Visible => "visible",

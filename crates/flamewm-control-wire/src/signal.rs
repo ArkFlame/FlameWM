@@ -201,6 +201,11 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
     }
 }
 
+/// Decodes a wire signal into its typed form.
+///
+/// # Errors
+///
+/// Returns `InvalidArgument` when the signal name or its payload is unknown or malformed.
 pub fn decode_signal(signal: &WireSignal) -> Result<ControlSignal, ControlError> {
     decode_signal_call(&WireCall {
         interface: signal.interface.clone(),
@@ -215,6 +220,10 @@ pub fn decode_signal(signal: &WireSignal) -> Result<ControlSignal, ControlError>
 /// The transport builds the wire payload from an incoming bus message and then hands it over, so
 /// moving the arguments into the decoder avoids deep-cloning a whole snapshot (every window,
 /// settings key and string) before it is decoded.
+///
+/// # Errors
+///
+/// Returns `InvalidArgument` when the signal name or its payload is unknown or malformed.
 pub fn decode_signal_owned(
     interface: String,
     member: String,
@@ -380,7 +389,9 @@ pub(crate) fn switcher_entry(value: &WireValue) -> Result<SwitcherEntry, Control
     })
 }
 
-fn switcher_thumb(value: &WireValue) -> Result<flamewm_api::switcher::SwitcherThumb, ControlError> {
+fn switcher_thumb(
+    value: &WireValue,
+) -> Result<flamewm_api::switcher::SwitcherThumb, ControlError> {
     let dict = required_dict(value, "switcher thumb")?;
     // A payload without `generation` (the legacy shape) is untracked: pixels are required.
     let generation = match dict.get("generation") {

@@ -1,5 +1,10 @@
 use super::*;
 
+/// Encodes a typed response as the reply body for `call`.
+///
+/// # Errors
+///
+/// Returns `InternalFailure` when the response variant does not belong to the call.
 pub fn encode_reply(
     call: &WireCall,
     response: &ControlResponse,
@@ -81,6 +86,10 @@ pub fn encode_reply(
 }
 
 /// Decode the reply for the exact request call. This is the client-side inverse of `encode_reply`.
+///
+/// # Errors
+///
+/// Returns `NotFound` for an unknown call and `InvalidArgument` for a malformed reply body.
 pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlResponse, ControlError> {
     match (call.interface.as_str(), call.member.as_str()) {
         (IFACE_ROOT, "Ping") => {

@@ -28,6 +28,7 @@ use flamewm_api::ports::{
     MainLoopPort, SessionPort, ShortcutPort, TimerCallback, TimerHandle, TrayPort, WindowPort,
     WorkAreaPort, WorkspacePort,
 };
+use flamewm_api::resource_status::StatusPublisher;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::system::{AudioSnapshot, ServiceAvailability, SystemAction, SystemSnapshot};
@@ -37,7 +38,6 @@ use flamewm_api::{
     DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, Rect, Size, TransactionId,
     WindowRef, WorkspaceRef,
 };
-use flamewm_api::resource_status::StatusPublisher;
 use flamewm_control_dbus::{ControlServer, ControlSignal};
 use flamewm_control_wire::SwitcherEntry;
 use flamewm_integrations_linux::NetworkManagerSlot;

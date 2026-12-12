@@ -266,6 +266,10 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.map_window(window)?;
             return Ok(());
         }
+        // One root read seeds the lock cache; PropertyNotify keeps it current after that.
+        if self.session_locked.is_none() {
+            self.session_locked = Some(self.session_is_locked());
+        }
         if kind == WindowKind::Popup {
             return Ok(());
         }
@@ -615,6 +619,7 @@ impl<C: Connection> Wm<'_, C> {
             self.frame_to_client.insert(xid, window);
         }
         self.clients.insert(window, client);
+        self.xres.request(window);
         if rule.as_ref().and_then(|rule| rule.floating) == Some(false) {
             self.toggle_maximize(window)?;
         }
@@ -757,6 +762,7 @@ impl<C: Connection> Wm<'_, C> {
         let Some(client) = self.clients.remove(&window) else {
             return Ok(());
         };
+        self.xres.forget(window);
         self.deferred_icon_jobs.remove(&window);
         self.frame_extents_published.remove(&window);
         self.net_wm_state_cache.borrow_mut().remove(&window);

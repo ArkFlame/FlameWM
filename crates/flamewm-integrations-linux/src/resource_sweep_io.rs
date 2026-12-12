@@ -1,0 +1,244 @@
+//! Systemd-backed [`SweepIo`]: identity-proven observation and conditional restoration.
+//!
+//! Every backend call needs a [`MutationGate`], which only `resource_supervisor` can mint, and it
+//! mints one only after a sweep succeeds. The sweep that gates minting therefore runs without a
+//! gate: every observation is `Ambiguous` and every restore returns `Ok(false)`, so the journal
+//! keeps every lease and nothing is mutated.
+//!
+//! The backend offers no atomic compare-and-set. Restoration re-proves the incarnation and compares
+//! the applied value immediately before the single `SetWeight` or `ClearWeight` write; a change
+//! landing between that read and the write is not detected.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use flamewm_api::resource_policy::UnitId as LeasedUnit;
+use flamewm_platform::resource_lease::{Property, RestoreStep, Value};
+use flamewm_platform::resource_recovery::{Observation, SweepIo};
+use rustix::fs::{Mode, OFlags};
+
+use crate::process_identity::{CgroupMembership, cgroup_membership, read_identity, same_process};
+use crate::resource_backend::{
+    MutationGate, Op, OwnedUnit, Outcome, ResourceBackend, Ticket, UnitId, UnitProps,
+};
+
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const BOOT_ID_MAX_BYTES: u64 = 64;
+const PROCS_MAX_BYTES: u64 = 16 * 1024;
+/// Longer than the backend's own five-second operation timeout, so the backend expires first.
+const OP_WAIT: Duration = Duration::from_secs(6);
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Systemd's accepted `CPUWeight` range.
+const WEIGHT_RANGE: std::ops::RangeInclusive<u16> = 1..=10_000;
+
+/// Blocking [`SweepIo`] over the systemd user manager.
+///
+/// The backend must be used by this sweep alone while it runs: waiting on one ticket discards
+/// completions for any other ticket.
+pub struct SystemdSweepIo<'a, B> {
+    backend: &'a mut B,
+    gate: Option<&'a MutationGate>,
+    boot_id: String,
+    started: Instant,
+}
+
+/// A re-proven leased incarnation and the values read from it.
+struct Incarnation {
+    control_group: String,
+    cpu_weight: u64,
+}
+
+impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
+    /// Creates a sweep backend. Pass `None` until the supervisor has minted a gate.
+    #[must_use]
+    pub fn new(backend: &'a mut B, gate: Option<&'a MutationGate>) -> Self {
+        Self {
+            backend,
+            gate,
+            boot_id: String::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Polls the backend until the ticket completes or `OP_WAIT` elapses.
+    fn await_ticket(&mut self, ticket: Ticket) -> Option<Outcome> {
+        let deadline = self
+            .now_ms()
+            .saturating_add(u64::try_from(OP_WAIT.as_millis()).unwrap_or(u64::MAX));
+        loop {
+            let now = self.now_ms();
+            let found = self
+                .backend
+                .poll(now)
+                .into_iter()
+                .find(|completion| completion.ticket == ticket)
+                .map(|completion| completion.result);
+            if found.is_some() {
+                return found;
+            }
+            if now >= deadline {
+                return None;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Re-proves that `unit` is the exact incarnation recorded by the lease, and reads its weight.
+    ///
+    /// Requires the gate and the boot identity read by `context`. Every uncertainty yields `None`.
+    fn verify(&mut self, unit: &LeasedUnit) -> Option<Incarnation> {
+        let gate = self.gate?;
+        if self.boot_id.is_empty() {
+            return None;
+        }
+        let name = UnitId::new(&unit.unit)?;
+        let ticket = self
+            .backend
+            .submit(Op::ReadUnit { gate, unit: name })
+            .ok()?;
+        let Outcome::UnitProps(UnitProps {
+            control_group,
+            cpu_weight,
+            ..
+        }) = self.await_ticket(ticket)?
+        else {
+            return None;
+        };
+        let control_group = control_group.filter(|group| *group == unit.cgroup_identity)?;
+        let cpu_weight = cpu_weight?;
+        let directory = cgroup_directory(&control_group)?;
+        let procs = read_bounded(&directory.join("cgroup.procs"), PROCS_MAX_BYTES).ok()?;
+        let expected = CgroupMembership::Unit {
+            name: unit.unit.clone(),
+            path: control_group.clone(),
+        };
+        let mut members = 0_usize;
+        for line in procs.lines() {
+            let pid: i32 = line.trim().parse().ok()?;
+            let identity = read_identity(pid).ok()?;
+            if cgroup_membership(&identity) != expected || !same_process(&identity) {
+                return None;
+            }
+            members += 1;
+        }
+        (members > 0).then_some(Incarnation {
+            control_group,
+            cpu_weight,
+        })
+    }
+}
+
+impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
+    fn context(&mut self) -> (String, Vec<u64>) {
+        // No live session tokens are verified here; see the module-level residual-risk note.
+        self.boot_id = current_boot_id();
+        (self.boot_id.clone(), Vec::new())
+    }
+
+    fn observe(&mut self, unit: &LeasedUnit, boot_id: &str) -> Observation {
+        if boot_id != self.boot_id {
+            return Observation::Ambiguous;
+        }
+        match self.verify(unit) {
+            Some(incarnation) => Observation::Present(vec![(
+                Property::CpuWeight,
+                Value::U64(incarnation.cpu_weight),
+            )]),
+            None => Observation::Ambiguous,
+        }
+    }
+
+    fn restore(&mut self, step: &RestoreStep) -> io::Result<bool> {
+        let lease = &step.lease;
+        let Some(gate) = self.gate else {
+            return Ok(false);
+        };
+        if lease.property != Property::CpuWeight {
+            return Ok(false);
+        }
+        let target: Option<u16> = match &lease.original {
+            Value::Unset => None,
+            Value::U64(weight) => match u16::try_from(*weight) {
+                Ok(weight) if WEIGHT_RANGE.contains(&weight) => Some(weight),
+                _ => return Ok(false),
+            },
+            Value::Inherited => return Ok(false),
+        };
+        let Some(current) = self.verify(&lease.unit) else {
+            return Ok(false);
+        };
+        if Value::U64(current.cpu_weight) != lease.applied {
+            return Ok(false);
+        }
+        let name = UnitId::new(&lease.unit.unit)
+            .ok_or_else(|| io::Error::other("leased unit name rejected"))?;
+        let owned = OwnedUnit::new(name, current.control_group);
+        let op = match target {
+            Some(weight) => Op::SetWeight {
+                gate,
+                unit: &owned,
+                weight,
+            },
+            None => Op::ClearWeight { gate, unit: &owned },
+        };
+        let ticket = self
+            .backend
+            .submit(op)
+            .map_err(|_| io::Error::other("resource backend busy"))?;
+        match self.await_ticket(ticket) {
+            Some(Outcome::Applied) => Ok(true),
+            Some(_) => Err(io::Error::other("conditional restore rejected")),
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "resource operation timed out",
+            )),
+        }
+    }
+}
+
+/// Reads a regular file without following symlinks, failing when it exceeds `limit` bytes.
+fn read_bounded(path: &Path, limit: u64) -> io::Result<String> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut text = String::new();
+    File::from(fd)
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).is_ok_and(|len| len <= limit) {
+        Ok(text)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds bound"))
+    }
+}
+
+/// Returns the kernel boot identity, or an empty string when it cannot be validated.
+fn current_boot_id() -> String {
+    read_bounded(Path::new(BOOT_ID_PATH), BOOT_ID_MAX_BYTES)
+        .ok()
+        .map(|raw| raw.trim_end_matches('\n').to_owned())
+        .filter(|id| {
+            !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        .unwrap_or_default()
+}
+
+/// Maps an absolute unified-hierarchy path to its directory, rejecting any non-normal component.
+fn cgroup_directory(group: &str) -> Option<PathBuf> {
+    let relative = Path::new(group);
+    let valid = relative.is_absolute()
+        && relative
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)));
+    valid.then(|| Path::new(CGROUP_ROOT).join(group.trim_start_matches('/')))
+}

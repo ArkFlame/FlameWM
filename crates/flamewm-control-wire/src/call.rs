@@ -1,6 +1,11 @@
 use super::*;
 use flamewm_api::Rect;
 
+/// Decodes a D-Bus call into its typed request.
+///
+/// # Errors
+///
+/// Returns `NotFound` for an unknown interface/member and `InvalidArgument` for bad arguments.
 pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
     match (call.interface.as_str(), call.member.as_str()) {
         (IFACE_ROOT, "Ping") => nullary(call, ControlRequest::Ping),
@@ -284,6 +289,12 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
 }
 
 /// Encode typed client request arguments for the D-Bus adapter.
+///
+/// # Errors
+///
+/// Never fails today. The `Result` keeps the encoder signature symmetric with `decode_call` and
+/// leaves room for a request that cannot be represented on the bus.
+#[allow(clippy::unnecessary_wraps)]
 pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
     let call = match request {
         ControlRequest::Ping => nullary_call(IFACE_ROOT, "Ping"),

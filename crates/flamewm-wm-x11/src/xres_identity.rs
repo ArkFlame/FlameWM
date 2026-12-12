@@ -3,8 +3,10 @@
 //! and are accepted only while their generation still matches a live entry. Every doubt is `None`.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::os::unix::fs::MetadataExt as _;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::Window;
@@ -16,6 +18,9 @@ use crate::resource_snapshot::{XRES_CACHE_CAP, XresPid};
 const REQUIRED_VERSION: (u16, u16) = (1, 2);
 /// Client version announced during negotiation.
 const CLIENT_VERSION: (u8, u8) = (1, 2);
+/// A queued lookup that has not answered within this span is failed, so a hung worker cannot keep
+/// the reactor waking at 1 ms forever.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Lookup state of one client window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +31,8 @@ enum Lookup {
     Failed,
     /// The server reports no local PID for this client.
     Remote,
-    /// Local PID reported by XRes. Owner validation is still separate and pending.
-    Valid(u32),
+    /// Local PID reported by XRes. `validated` is set only when the owner check passed.
+    Valid { pid: u32, validated: bool },
 }
 
 struct Request {
@@ -44,6 +49,9 @@ struct Reply {
 struct Entry {
     generation: u64,
     lookup: Lookup,
+    /// A request for this entry still occupies the worker queue (its reply has not arrived).
+    in_flight: bool,
+    queued_at: Instant,
 }
 
 /// Handle to the running worker; its channel pair is the connection epoch.
@@ -94,25 +102,61 @@ impl XresIdentity {
                 Entry {
                     generation,
                     lookup: Lookup::Pending,
+                    in_flight: true,
+                    queued_at: Instant::now(),
                 },
             );
         }
     }
 
     /// Accepts completed lookups on the WM thread. Returns true when a cached answer changed, so
-    /// the caller dirties the resource snapshot.
+    /// the caller dirties the resource snapshot. A dead worker fails every in-flight lookup and
+    /// disables the link; a queued lookup past `LOOKUP_TIMEOUT` is failed while its reply may
+    /// still arrive later (the generation check accepts or ignores it).
     pub(crate) fn drain(&mut self) -> bool {
         let Link::Running(worker) = &self.link else {
             return false;
         };
         let mut changed = false;
-        while let Ok(reply) = worker.replies.try_recv() {
-            match self.entries.get_mut(&reply.window) {
-                Some(entry) if entry.generation == reply.generation => {
-                    entry.lookup = reply.lookup;
-                    changed = true;
+        let mut dead = false;
+        loop {
+            match worker.replies.try_recv() {
+                Ok(reply) => match self.entries.get_mut(&reply.window) {
+                    Some(entry) if entry.generation == reply.generation => {
+                        entry.lookup = reply.lookup;
+                        entry.in_flight = false;
+                        changed = true;
+                    }
+                    _ => self.stale = self.stale.saturating_sub(1),
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    dead = true;
+                    break;
                 }
-                _ => self.stale = self.stale.saturating_sub(1),
+            }
+        }
+        if dead {
+            self.link = Link::Disabled;
+            self.stale = 0;
+            for entry in self.entries.values_mut() {
+                if entry.in_flight {
+                    entry.in_flight = false;
+                    if entry.lookup != Lookup::Failed {
+                        entry.lookup = Lookup::Failed;
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
+        let now = Instant::now();
+        for entry in self.entries.values_mut() {
+            if entry.lookup == Lookup::Pending
+                && now.saturating_duration_since(entry.queued_at) >= LOOKUP_TIMEOUT
+            {
+                entry.lookup = Lookup::Failed;
+                changed = true;
             }
         }
         changed
@@ -121,25 +165,84 @@ impl XresIdentity {
     /// Ends a window's lifetime. A reply still in flight for it is ignored on arrival.
     pub(crate) fn forget(&mut self, window: Window) {
         if let Some(entry) = self.entries.remove(&window)
-            && entry.lookup == Lookup::Pending
+            && entry.in_flight
         {
             self.stale += 1;
         }
     }
 
+    /// Caps the reactor wait at 1 ms while any lookup is queued, so its reply is drained promptly.
+    /// Replies arrive on a channel, not the X fd, so nothing else wakes the reactor for them.
+    pub(crate) fn cap_wait(&self, wait: Option<Duration>) -> Option<Duration> {
+        if !self
+            .entries
+            .values()
+            .any(|entry| entry.lookup == Lookup::Pending)
+        {
+            return wait;
+        }
+        let delay = Duration::from_millis(1);
+        Some(wait.map_or(delay, |current| current.min(delay)))
+    }
+
     /// The XRes PID when a lookup proved one. Pending, failed, remote and unknown windows read as
-    /// `None`. `local_owner_validated` stays false: UID, session and start-time checks are not
-    /// implemented yet, so the consumer grants no unit from this PID.
+    /// `None`. `local_owner_validated` is true only when the same-uid and start-time bracket held.
     #[must_use]
     pub(crate) fn pid_for(&self, window: Window) -> Option<XresPid> {
         match self.entries.get(&window)?.lookup {
-            Lookup::Valid(pid) => Some(XresPid {
+            Lookup::Valid { pid, validated } => Some(XresPid {
                 pid,
-                local_owner_validated: false,
+                local_owner_validated: validated,
             }),
             Lookup::Pending | Lookup::Failed | Lookup::Remote => None,
         }
     }
+}
+
+/// Owner uid and start time of a live process, read from `/proc/<pid>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcIdentity {
+    uid: u32,
+    start_time: u64,
+}
+
+/// The WM's own uid: the owner of `/proc/self` is its effective uid.
+fn wm_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self")
+        .ok()
+        .map(|meta| meta.uid())
+}
+
+fn process_identity(pid: u32) -> Option<ProcIdentity> {
+    let meta = std::fs::metadata(format!("/proc/{pid}")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` is parenthesised and may hold spaces; field 3 (state) starts after the last ')',
+    // so start time (field 22) is the 20th token there.
+    let start_time = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?;
+    Some(ProcIdentity {
+        uid: meta.uid(),
+        start_time,
+    })
+}
+
+/// Validates a PID as a same-uid local owner. The XRes answer is queried again and the process
+/// identity sampled before and after it: a reused PID, a changed owner or a changed start time
+/// fails the bracket. A window that dies between the two reads is handled by `forget`.
+fn validated_owner(conn: &RustConnection, window: Window, pid: u32, own_uid: u32) -> bool {
+    let Some(before) = process_identity(pid) else {
+        return false;
+    };
+    if before.uid != own_uid {
+        return false;
+    }
+    matches!(query_pid(conn, window), Lookup::Valid { pid: again, .. } if again == pid)
+        && process_identity(pid) == Some(before)
 }
 
 fn ensure_worker(link: &mut Link) -> Option<&mut Worker> {
@@ -185,10 +288,11 @@ fn run_worker(requests: &Receiver<Request>, replies: &Sender<Reply>) {
         .ok()
         .map(|(conn, _)| conn)
         .filter(|conn| supports_client_ids(conn));
+    let own_uid = wm_uid();
     for request in requests {
         let lookup = conn
             .as_ref()
-            .map_or(Lookup::Failed, |conn| lookup_pid(conn, request.window));
+            .map_or(Lookup::Failed, |conn| lookup_pid(conn, request.window, own_uid));
         let reply = Reply {
             window: request.window,
             generation: request.generation,
@@ -210,7 +314,17 @@ fn supports_client_ids(conn: &RustConnection) -> bool {
     (reply.server_major, reply.server_minor) >= REQUIRED_VERSION
 }
 
-fn lookup_pid(conn: &RustConnection, window: Window) -> Lookup {
+/// One XRes answer for a window, then the owner check when this process's uid is known.
+fn lookup_pid(conn: &RustConnection, window: Window, own_uid: Option<u32>) -> Lookup {
+    let first = query_pid(conn, window);
+    let Lookup::Valid { pid, .. } = first else {
+        return first;
+    };
+    let validated = own_uid.is_some_and(|uid| validated_owner(conn, window, pid, uid));
+    Lookup::Valid { pid, validated }
+}
+
+fn query_pid(conn: &RustConnection, window: Window) -> Lookup {
     let specs = [ClientIdSpec {
         client: window,
         mask: ClientIdMask::LOCAL_CLIENT_PID,
@@ -233,7 +347,10 @@ fn lookup_pid(conn: &RustConnection, window: Window) -> Lookup {
     match found {
         None => Lookup::Remote,
         Some(entry) => match entry.value.as_slice() {
-            &[pid] if pid != 0 => Lookup::Valid(pid),
+            &[pid] if pid != 0 => Lookup::Valid {
+                pid,
+                validated: false,
+            },
             _ => Lookup::Failed,
         },
     }

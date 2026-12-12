@@ -40,7 +40,7 @@ pub struct WindowView {
 }
 
 /// A local-owner PID entry from the bounded XRes cache.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XresPid {
     /// Client PID reported by XRes; zero is never trusted.
     pub pid: u32,
@@ -121,6 +121,8 @@ struct AppKey {
     safety: MemberSafety,
     excluded: bool,
     fullscreen_opt_out: bool,
+    /// Raw XRes entry, so a PID or validation change re-emits even when the unit is unchanged.
+    pid: Option<XresPid>,
     windows: Vec<WindowKey>,
 }
 
@@ -217,6 +219,7 @@ fn app_key(view: &AppView<'_>, cache_bounded: bool) -> AppKey {
         safety: view.safety,
         excluded: view.excluded,
         fullscreen_opt_out: view.fullscreen_opt_out,
+        pid: view.pid,
         windows: view.windows.iter().map(window_key).collect(),
     }
 }
