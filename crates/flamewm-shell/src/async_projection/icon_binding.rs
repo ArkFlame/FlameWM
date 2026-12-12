@@ -332,10 +332,15 @@ pub(crate) fn schedule_visible_reporting_cache(
     // A row that kept the same key since the previous projection already shows this key's
     // placeholder and its one worker request is still in flight: repainting would allocate
     // the same transparent buffer again and dirty the surface for no visible change.
+    // A view epoch change does not invalidate an icon request: its identity is
+    // target + key + loader generation. Re-record the live binding before
+    // returning so a completion for an unchanged row remains applicable.
     if let Some(loader) = loader.as_deref_mut() {
+        let generation = loader.generation();
         if loader.is_pending(target, name, w, h)
-            && shows_key(target, name, w, h, loader.generation())
+            && shows_key(target, name, w, h, generation)
         {
+            record_binding(target, name, w, h, generation);
             return Ok(false);
         }
     }

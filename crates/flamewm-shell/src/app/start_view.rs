@@ -56,7 +56,11 @@ impl ShellLoop {
         // C07: project stage only. The caller owns the operation total, so
         // nested totals never double-own one operation.
         let _project = shell_stage!("shell.start.open.project");
-        // This projection re-requests every visible icon under the current theme.
+        // Only an explicit icon invalidation advances the view epoch. Search narrowing must
+        // preserve pending completions for rows whose slot/key/generation are unchanged.
+        if self.start_icons_stale {
+            async_projection::bump_start_view_epoch();
+        }
         self.start_icons_stale = false;
         let category = self.start_category;
         let session = self.shell.snapshot().session;

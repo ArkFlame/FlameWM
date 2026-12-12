@@ -383,7 +383,6 @@ pub fn project_start_flyout(
     scroll_rows: usize,
     status_row: bool,
 ) -> Result<(), String> {
-    bump_start_view_epoch();
     // Search results are projected into the rail surface; the flyout keeps only category
     // entries (and the flat All Programs list), so it never becomes a second search column.
     let searching = !query.trim().is_empty();
