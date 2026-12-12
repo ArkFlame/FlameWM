@@ -23,8 +23,9 @@ const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
 const ROW_HEIGHT: u32 = 30;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
-const LIST_TOP: u32 = 50 + 196 + 46 + 1 + 4;
-const FIXED_HEIGHT: u32 = LIST_TOP + 30;
+const BODY_BORDER: u32 = 1;
+const LIST_TOP: u32 = BODY_BORDER + 50 + 196 + 46 + 1 + 4;
+const FIXED_HEIGHT: u32 = LIST_TOP + 30 + BODY_BORDER;
 const MENU_WIDTH: f32 = 215.0;
 const MENU_HEIGHT: f32 = 290.0;
 const NICE_LEVELS: [(i32, &str); 5] = [
@@ -195,6 +196,13 @@ impl Application {
         }
     }
     pub(super) fn accept(&mut self, snapshot: model::Snapshot) {
+        self.ensure_hits();
+        let selected_position = self.selected.and_then(|identity| {
+            self.hits.iter().position(|&index| {
+                let process = &self.snapshot.processes[index];
+                (process.pid, process.start) == identity
+            })
+        });
         let memory = if snapshot.mem_total == 0 {
             0.0
         } else {
@@ -210,6 +218,25 @@ impl Application {
         self.graphs_dirty[2] |= download | upload;
         self.snapshot = snapshot;
         self.hits_dirty = true;
+        if let Some(identity) = self.selected {
+            let still_exists = self
+                .snapshot
+                .processes
+                .iter()
+                .any(|process| (process.pid, process.start) == identity);
+            if !still_exists {
+                self.ensure_hits();
+                self.selected = selected_position
+                    .and_then(|position| {
+                        self.hits
+                            .get(position.min(self.hits.len().saturating_sub(1)))
+                    })
+                    .map(|&index| {
+                        let process = &self.snapshot.processes[index];
+                        (process.pid, process.start)
+                    });
+            }
+        }
         self.metrics_dirty = true;
     }
     /// Matching processes in display order, rebuilt only after the snapshot, sort or query changed.
