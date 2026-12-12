@@ -116,7 +116,7 @@ fn freeze(entries: Vec<(&'static str, String, Rect)>) -> Vec<RubberItem> {
         .collect()
 }
 
-/// Projects every item once; the rubber gesture then tests against these frozen rects.
+/// Projects every visible item once; the rubber gesture then tests against these frozen rects.
 pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
     // Reuse the layout the last slot sync already computed when it still matches; a marquee
     // start then costs no second projection.

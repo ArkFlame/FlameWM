@@ -166,3 +166,25 @@ acceptance observations (not tests): absent opt-in stays unable to open quota au
 percentage semantics must agree across settings, preference, admission budget and applied lease;
 existing clear/recovery behavior must remain intact. Nothing was compiled or tested.
 
+## V21 rerun (L167 fresh scan)
+
+Status: UNVERIFIED — no production edit was justified; source-only constraints prohibit
+verification and test authoring.
+
+Fresh ownership trace:
+- The quota chain remains opt-in gated: `resource_supervisor.rs:207-213` mints authority only
+  for opt-in plus capability; `resource_backend.rs:120-135` cannot open it absent opt-in;
+  `resource_runner.rs:622-623` forwards only the supervisor-gated preference.
+- `QuotaGate.enabled` remains redundant (`resource_backend.rs:133`): successful construction
+  always sets it true, while disabled construction returns `None`. Removal is cosmetic and
+  unnecessary for the quota-default mission.
+- `backgroundQuotaPercent` remains dropped before the sampler, as documented above. Correct
+  percentage semantics require an API/design decision outside the permitted paths; no speculative
+  adjustment is safe.
+
+Changed files: this unit only. Blocker: sampler percentage contract is outside owned code.
+Next worst issue: settle that contract and assign API/caller integration; then consider the
+redundant gate field only if useful. Future acceptance observations: default and absent preference
+must never create authority; explicit opt-in must still pass capability checks; percentage values,
+admission budget and applied lease must share defined semantics. No code was compiled or tested.
+
