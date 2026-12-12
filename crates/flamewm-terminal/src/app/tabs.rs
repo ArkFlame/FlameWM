@@ -3,6 +3,7 @@
 use super::layout::PaneNode;
 use super::{App, Tab, View};
 use crate::pty::Launch;
+use crate::screen::char_width;
 use crate::view::Row;
 use crate::view::Run;
 use crate::view::text_run;
@@ -12,6 +13,16 @@ const TAB_TITLE_CHARS: usize = 24;
 
 /// Cursor drawn after the text of a tab being renamed.
 const RENAME_CURSOR: &str = "\u{258f}";
+
+fn display_cells(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+fn bar_text_run(col: usize, text: &str, fg: u32, bg: Option<u32>, bold: bool) -> Run {
+    let mut run = text_run(col, text, fg, bg, bold);
+    run.cells = display_cells(text);
+    run
+}
 
 /// Inline tab rename in progress: the tab index and the text typed so far.
 pub struct Rename {
@@ -128,6 +139,17 @@ impl App {
 
     pub fn close_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if self
+                .rename
+                .as_ref()
+                .is_some_and(|rename| rename.tab == index)
+            {
+                self.rename = None;
+            } else if let Some(rename) = &mut self.rename {
+                if rename.tab > index {
+                    rename.tab -= 1;
+                }
+            }
             let mut tab = self.tabs.remove(index);
             for pane in tab.root.leaves_mut() {
                 pane.session.pty.kill();
@@ -224,8 +246,9 @@ impl App {
         match shape {
             BarShape::Back => {
                 let label = " ← Back ";
-                runs.push(text_run(0, label, fg, accent_bg, true));
-                hits.push((0, label.chars().count(), Hit::Settings));
+                let width = display_cells(label);
+                runs.push(bar_text_run(0, label, fg, accent_bg, true));
+                hits.push((0, width, Hit::Settings));
             }
             BarShape::Strip => {
                 for index in 0..self.tabs.len() {
@@ -237,23 +260,24 @@ impl App {
                         _ => self.tab_title(index),
                     };
                     let label = format!(" {title} ");
-                    let width = label.chars().count() + 2;
+                    let label_width = display_cells(&label);
+                    let width = label_width + 2;
                     let bg = if active { accent_bg } else { None };
                     let colour = if active { fg } else { muted };
-                    runs.push(text_run(col, &label, colour, bg, active));
-                    hits.push((col, col + label.chars().count(), Hit::Tab(index)));
-                    runs.push(text_run(
-                        col + label.chars().count(),
+                    runs.push(bar_text_run(col, &label, colour, bg, active));
+                    hits.push((col, col + label_width, Hit::Tab(index)));
+                    runs.push(bar_text_run(
+                        col + label_width,
                         "× ",
                         colour,
                         bg,
                         false,
                     ));
-                    hits.push((col + label.chars().count(), col + width, Hit::Close(index)));
+                    hits.push((col + label_width, col + width, Hit::Close(index)));
                     col += width;
                     titles.push(title);
                 }
-                runs.push(text_run(col, " + ", fg, None, true));
+                runs.push(bar_text_run(col, " + ", fg, None, true));
                 hits.push((col, col + 3, Hit::NewTab));
             }
             BarShape::Hidden | BarShape::Unbuilt => {}

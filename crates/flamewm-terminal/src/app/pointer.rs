@@ -387,10 +387,17 @@ impl App {
     /// pointer is used, so scrolling a pane never needs a click first. Returns true only when this pane's scrollback
     /// or scroll animation changed; bytes sent to the child repaint through its PTY output instead.
     fn wheel(&mut self, up: bool, event: &UiActionEvent) -> bool {
+        if !matches!(self.view, View::Terminal) {
+            return false;
+        }
         let pointer_col = (event.x / self.cell_w).floor().max(0.0) as usize;
-        let pointer_row = ((event.y / self.cell_h).floor().max(0.0) as usize)
-            .saturating_sub(self.strip_rows())
-            .saturating_sub(self.banner_rows());
+        let window_row = (event.y / self.cell_h).floor().max(0.0) as usize;
+        let strip = self.strip_rows();
+        let banner = self.banner_rows();
+        if window_row < strip.saturating_add(banner) {
+            return false;
+        }
+        let pointer_row = window_row - strip - banner;
         let target = self.pane_at(pointer_row, pointer_col).or_else(|| {
             self.focused_id()
                 .and_then(|id| self.pane_rect(id).map(|rect| (id, rect)))
