@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const MAX_ENTRIES: usize = 250_000;
 pub const MAX_DEPTH: usize = 12;
 pub const WALK_BUDGET: Duration = Duration::from_secs(20);
+const WALK_YIELD_BUDGET: Duration = Duration::from_millis(2);
 /// Number of most recently modified files kept for the empty-query view.
 pub const RECENT_LIMIT: usize = 50;
 
@@ -398,6 +399,7 @@ pub(super) fn walk_entries(
         roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut entries = Vec::new();
     let mut truncated = false;
+    let mut yield_at = Instant::now() + WALK_YIELD_BUDGET;
     'walk: while let Some((dir, depth)) = queue.pop_front() {
         if Instant::now() >= deadline {
             truncated = true;
@@ -412,9 +414,19 @@ pub(super) fn walk_entries(
             continue;
         };
         for item in read.flatten() {
-            if Instant::now() >= deadline || entries.len() >= max_entries {
+            let now = Instant::now();
+            if now >= deadline || entries.len() >= max_entries {
                 truncated = true;
                 break 'walk;
+            }
+            if now >= yield_at {
+                std::thread::yield_now();
+                let resumed = Instant::now();
+                if resumed >= deadline {
+                    truncated = true;
+                    break 'walk;
+                }
+                yield_at = resumed + WALK_YIELD_BUDGET;
             }
             let name = item.file_name();
             let Some(name) = name.to_str() else {
