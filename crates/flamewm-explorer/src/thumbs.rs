@@ -34,6 +34,8 @@ pub const MAX_SOURCE_PIXELS: u64 = 25_000_000;
 pub const CACHE_CAPACITY: usize = 256;
 /// Pixel bytes kept across all cached thumbnails (LRU evicts past this, so large edges can never grow the cache).
 pub const CACHE_BYTES: usize = 256 * 1024;
+/// Maximum queued requests; visible row slots are the only producer, so overflow is a safety bound.
+pub const QUEUE_CAPACITY: usize = 64;
 /// Failed decodes kept in their own bounded map, keyed by path plus mtime and size. Failures cost no
 /// pixel bytes and are kept apart from `CACHE_CAPACITY`, so a folder larger than the thumbnail cache
 /// never evicts a broken file and re-decodes it on every scroll back.
@@ -506,12 +508,20 @@ pub struct ThumbQueue {
 }
 
 impl ThumbQueue {
-    pub fn push(&self, key: ThumbKey) {
-        self.jobs
+    /// Enqueues a unique request unless the bounded queue is full.
+    /// `false` lets the UI avoid marking a request pending when it cannot be serviced.
+    pub fn push(&self, key: ThumbKey) -> bool {
+        let mut jobs = self
+            .jobs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if jobs.contains(&key) || jobs.len() >= QUEUE_CAPACITY {
+            return false;
+        }
+        jobs.push_back(key);
+        drop(jobs);
         self.ready.notify_one();
+        true
     }
 
     /// Blocks until a job is queued, then takes the oldest one and marks it in flight.

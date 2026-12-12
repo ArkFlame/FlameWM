@@ -951,7 +951,9 @@ impl ExplorerApp {
             Lookup::Failed=>None,
             Lookup::Missing=>{
                 if in_view && !self.hidden.is_hidden() && cache.begin(key)
-                    && let Some(queue)=&self.thumb_queue {queue.push(key.clone());}
+                    && let Some(queue)=&self.thumb_queue
+                    // A full queue must not strand the pending mark: drop it so the row asks again.
+                    && !queue.push(key.clone()) {cache.discard(key);}
                 None
             }
         }
