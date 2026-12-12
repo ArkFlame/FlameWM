@@ -1,3 +1,11 @@
+## 0.2.48 — V20 adaptive resource scheduler (source slices 9-18)
+
+Compiled and gated only at release build time; runtime behaviour UNVERIFIED on hardware.
+
+- Native resource scheduler: classes, generation-keyed updates, launcher `systemd-run --user --scope` wrapper (`adaptive_priority`, default off), CPUWeight leases with write-ahead journal, crash recovery sweep (also while disabled), opt-in CPUQuota (default off) cleared through a restore-only gate.
+- Game mode reads the scheduler verdict via `ResourceScheduler.StatusChanged`, falling back to the window scan.
+- Known open: exclusions are read at startup only; systemd quota version threshold unverified; no end-to-end priority change observed.
+
 ## 0.2.35 — security, lock-session and robustness milestone
 
 Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo or git run in this writer pass.
