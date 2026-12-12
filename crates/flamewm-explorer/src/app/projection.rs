@@ -384,8 +384,12 @@ impl ExplorerApp {
         let origin=self.origin(rows);
         let tab=self.model.tab();
         let ids=IdTables::get();
+        let written=ROW_WRITTEN.with(|cell|*cell.borrow());
         for (slot,was) in before.iter().enumerate().take(ROW_SLOTS.min(rows+2)) {
             let index=flamewm_explorer::row_slot_index(origin,slot);
+            // Only repaint a row if this DOM slot still contains the item whose selection
+            // state was sampled. A recycled slot must wait for the next full row projection.
+            if written[slot]!=Some(index) {continue;}
             let Some(entry)=self.entry_at(index) else {continue};
             let selected=tab.selected_paths.contains(&entry.path);
             if selected==*was {continue;}
