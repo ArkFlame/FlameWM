@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L56-scout-daily-apps
 
 ## Ownership
@@ -13,16 +13,17 @@ SCAN->EDIT: choose one source-confirmed everyday cost per cycle, implement fully
 ## Evidence
 
 - Route: `flamewm-source-first`, `flamewm-semantic-modularization`,
-  `no-adhoc-scripts`, and `lean-code`; handoff §§3–12 and architecture read.
-- Source scan: `crates/flamewm-settings/src/app_impl_1.rs` routes page-only
-  changes to `sync_page`, which visits all 19 nav page rows and visibility
-  nodes. The canonical full projection in `app_impl_2.rs` already caches
-  `nav-rows` by its inputs, but `sync_page` unconditionally removes that key
-  and rewrites all rows even for page changes where row inputs are identical.
-- Fix: retain the full-projection key across page changes, and invalidate it
-  only when the selected page, filter state, or accent changes. (Navigation
-  search edits already use the full projection.) This allows keyed projection
-  to skip stable rows while still recalculating selected/accent styling.
+  `flamewm-rust-systems`, `flamewm-reference-mining`, `no-adhoc-scripts`, and
+  `lean-code`; handoff §§3–12 and architecture read.
+- Source scan: `app_impl_1.rs::handle_action` routes page-only changes to
+  `sync_page`; `app_impl_2.rs::sync_nodes` uses `keyed_section` for the full
+  `nav-rows` projection. Before this change, `sync_page` rewrote selected-row
+  foreground styling for each page-only action.
+- Fix: page-only styling now uses a separate `keyed_section` key derived from
+  selected page, filter/query, and accent. The existing `keyed_section`
+  implementation records a key only after the projection closure succeeds,
+  so failed row writes are retried. Visibility and selection position remain
+  synchronized on page changes.
 - Vendor review: `.vendor/cosmic-epoch/cosmic-settings-daemon/` is a local
   COSMIC source tree; search found no comparable sidebar projection mechanism.
   Its repository revision could not be verified from the permitted source-only
@@ -33,13 +34,13 @@ SCAN->EDIT: choose one source-confirmed everyday cost per cycle, implement fully
 
 ## Completion
 
-- Status: partial; useful production optimization landed.
+- Status: landed; useful production optimization, statically reviewed.
 - Changed paths:
-  - `crates/flamewm-settings/src/app_impl_1.rs` — avoid invalidating the
-    settings sidebar projection cache on every page-only switch.
+  - `crates/flamewm-settings/src/app_impl_1.rs` — skip unchanged keyed nav-row
+    styling during page-only switches.
   - `docs/fusion/v21-units/L6x-settings-nav-cache.md` — next source-scout brief.
-- Blockers: no compilation or tests allowed; parent must independently review
-  cache-key correctness and integration.
+- Blockers: no compilation or tests allowed; cache behavior has not been
+  exercised at runtime.
 - Next worst source-confirmed problem: `sync_page_visibility` still loops over
   every page visibility node per switch; measure only in an authorized future
   phase before expanding optimization.
