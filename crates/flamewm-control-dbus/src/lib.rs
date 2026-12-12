@@ -80,6 +80,7 @@ impl ControlServer {
         let marquee_owner = &self.marquee_owner;
         let pending_marquee = &self.pending_marquee;
         let published = &self.published;
+        let pending_snapshots = RefCell::new(Vec::new());
         let resource_status = self.resource_status.as_ref();
         let handled = pump.on_ready(|message| {
             // Any owner change (a subscriber joined, left or was replaced) clears the payload cache,
@@ -117,7 +118,20 @@ impl ControlServer {
                     pump.send(reply)?;
                 }
                 for signal in signals {
-                    publish_signal(pump, published, &signal)?;
+                    if is_snapshot_signal(&signal) {
+                        let mut pending = pending_snapshots.borrow_mut();
+                        let signal_kind = std::mem::discriminant(&signal);
+                        if let Some(previous) = pending
+                            .iter_mut()
+                            .find(|previous| std::mem::discriminant(*previous) == signal_kind)
+                        {
+                            *previous = signal;
+                        } else {
+                            pending.push(signal);
+                        }
+                    } else {
+                        publish_signal(pump, published, &signal)?;
+                    }
                 }
                 Ok(())
             })
@@ -131,6 +145,9 @@ impl ControlServer {
             }
             MessageDisposition::Handled
         })?;
+        for signal in pending_snapshots.into_inner() {
+            publish_signal(pump, published, &signal)?;
+        }
         // Trailing delivery: only the newest staged marquee rect per sender reaches the host once
         // this drain ends, so a burst of updates costs one dispatch and the band never lags a drag.
         let staged: Vec<Rect> = pending_marquee
@@ -508,6 +525,20 @@ fn name_owner_lost(message: &Message) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Snapshot payload signals are state; the final value of each kind is sufficient for one drain.
+fn is_snapshot_signal(signal: &ControlSignal) -> bool {
+    matches!(
+        signal,
+        ControlSignal::WindowsSnapshotChanged { .. }
+            | ControlSignal::SettingsSnapshotChanged { .. }
+            | ControlSignal::WorkspacesSnapshotChanged { .. }
+            | ControlSignal::DisplaysSnapshotChanged { .. }
+            | ControlSignal::PanelsSnapshotChanged { .. }
+            | ControlSignal::SystemSnapshotChanged { .. }
+            | ControlSignal::WeatherFeedChanged { .. }
+    )
 }
 
 /// Payloads already written on this bus connection, per signal family.
