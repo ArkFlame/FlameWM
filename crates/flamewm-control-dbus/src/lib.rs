@@ -289,7 +289,7 @@ fn release_lost_capture_owner<E: EnginePorts>(
     let Some(lease) = capture_owner.borrow().owner_lease(name) else {
         return;
     };
-    match dispatcher.dispatch(host, ControlRequest::EndHotkeyCapture { lease }) {
+    match dispatcher.dispatch(host, ControlRequest::EndHotkeyCapture { lease }, None) {
         Err(error) if error.code != ErrorCode::NotFound => eprintln!(
             "flamewm: hotkey capture restore after owner {name} left failed: {}",
             error.message

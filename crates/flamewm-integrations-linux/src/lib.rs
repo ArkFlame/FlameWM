@@ -44,6 +44,7 @@ pub mod power;
 pub mod power_profiles;
 pub mod power_sysfs;
 pub mod process_identity;
+#[cfg(feature = "pulse-audio")]
 pub mod pulse;
 pub mod realtime;
 pub mod removable_mounts;
