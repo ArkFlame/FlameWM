@@ -613,6 +613,14 @@ impl ShellLoop {
                 expected_revision: snapshot.system.revision,
             });
         }
+        if action == "bluetooth.power.toggle" {
+            return Some(ControlRequest::SystemAction {
+                action: flamewm_api::system::SystemAction::SetBluetoothPowered {
+                    powered: !snapshot.system.bluetooth.powered,
+                },
+                expected_revision: snapshot.system.revision,
+            });
+        }
         if action == "network.scan" {
             return self.shell.network_system_action_for_path("", true, false);
         }

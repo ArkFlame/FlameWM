@@ -251,6 +251,10 @@
       <arg name="enabled" type="b" direction="in"/>
       <arg name="expectedRevision" type="t" direction="in"/>
     </method>
+    <method name="SetBluetoothPowered">
+      <arg name="powered" type="b" direction="in"/>
+      <arg name="expectedRevision" type="t" direction="in"/>
+    </method>
     <method name="ConnectKnown">
       <arg name="accessPointPath" type="s" direction="in"/>
       <arg name="expectedRevision" type="t" direction="in"/>

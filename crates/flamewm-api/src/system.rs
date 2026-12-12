@@ -439,6 +439,7 @@ pub struct SystemSnapshot {
 #[derive(Clone, PartialEq, Eq)]
 pub enum SystemAction {
     SetWifiEnabled(bool),
+    SetBluetoothPowered { powered: bool },
     ConnectKnown {
         access_point_path: String,
     },
@@ -525,6 +526,10 @@ impl core::fmt::Debug for SystemAction {
             Self::SetWifiEnabled(enabled) => {
                 f.debug_tuple("SetWifiEnabled").field(enabled).finish()
             }
+            Self::SetBluetoothPowered { powered } => f
+                .debug_struct("SetBluetoothPowered")
+                .field("powered", powered)
+                .finish(),
             Self::ConnectKnown { access_point_path } => f
                 .debug_struct("ConnectKnown")
                 .field("access_point_path", access_point_path)

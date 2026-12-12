@@ -209,6 +209,14 @@ pub(crate) fn helper_control_request(
             expected_revision: system.revision,
         });
     }
+    if action == "bluetooth.power.toggle" {
+        return Some(ControlRequest::SystemAction {
+            action: flamewm_api::system::SystemAction::SetBluetoothPowered {
+                powered: !system.bluetooth.powered,
+            },
+            expected_revision: system.revision,
+        });
+    }
     if action == "network.scan" {
         return crate::taskbar::status::network::system_action_for_path(system, "", true, false);
     }

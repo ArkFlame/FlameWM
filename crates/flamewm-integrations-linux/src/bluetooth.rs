@@ -748,6 +748,24 @@ impl BluetoothDeviceControl {
         self.request(action.op, DEFAULT_ADAPTER, &action.address)
             .map(|_| ())
     }
+
+    /// Requests the default adapter's power state; observed `Powered` remains signal-authoritative.
+    pub fn set_powered(&self, powered: bool) -> FlameResult<()> {
+        let state = self.state.borrow();
+        if !state.available || self.rfkill_blocked || state.powered == powered {
+            return Ok(());
+        }
+        let Some(pump) = self.pump.as_ref() else {
+            return Err(FlameError::unavailable("system bus unavailable"));
+        };
+        let mut message = method_call(&state.adapter_path, PROPERTIES_INTERFACE, SET)?;
+        message.append_items(&[
+            MessageItem::Str(ADAPTER_INTERFACE.to_owned()),
+            MessageItem::Str("Powered".to_owned()),
+            MessageItem::Variant(Box::new(MessageItem::Bool(powered))),
+        ]);
+        pump.send(message).map(|_| ())
+    }
 }
 
 #[cfg(test)]

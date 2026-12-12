@@ -348,6 +348,9 @@ impl LinuxIntegrationRuntime {
             }
             SystemAction::SetPowerProfile(profile) => self.power_profiles.set_active(profile),
             SystemAction::BluetoothDevice(action) => self.bluetooth.perform_action(&action),
+            SystemAction::SetBluetoothPowered { powered } => {
+                self.bluetooth.set_powered(powered)
+            }
             SystemAction::BatteryMenuClosed => {
                 self.power.set_battery_menu_open(false);
                 Ok(())

@@ -63,6 +63,17 @@ pub(crate) fn system_action_request(
                 required_u64(&call.args[1], "expectedRevision")?,
             )
         }
+        "SetBluetoothPowered" => {
+            expect_arity(call, 2)?;
+            (
+                SystemAction::SetBluetoothPowered {
+                    powered: call.args[0]
+                        .as_bool()
+                        .ok_or_else(|| invalid("powered must be bool"))?,
+                },
+                required_u64(&call.args[1], "expectedRevision")?,
+            )
+        }
         "ConnectKnown" => {
             expect_arity(call, 2)?;
             (
@@ -247,6 +258,10 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
         SystemAction::SetWifiEnabled(enabled) => {
             ("SetWifiEnabled", vec![WireValue::Bool(*enabled)])
         }
+        SystemAction::SetBluetoothPowered { powered } => (
+            "SetBluetoothPowered",
+            vec![WireValue::Bool(*powered)],
+        ),
         SystemAction::ConnectKnown { access_point_path } => (
             "ConnectKnown",
             vec![WireValue::String(access_point_path.clone())],
