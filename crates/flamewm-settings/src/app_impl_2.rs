@@ -992,6 +992,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Fold the query once per projection and reuse the process-wide folded labels: the row loop
         // used to lowercase every page title and keyword again for every row.
         let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
+        let nav_groups = field_match_groups(&self.nav_query);
         // Inputs of the row loop: the selected page, the filter query and the accent. Row visibility is
         // a pure function of the query and the static page table, so an unchanged key skips every row.
         // `sync_page` writes these rows from the same inputs, and a changed key re-projects them.
@@ -1004,14 +1005,38 @@ impl<T: ControlTransport> SettingsApplication<T> {
             accent_text.hash(&mut hasher);
             hasher.finish()
         };
+        let prior_focus = document.focused_action().map(str::to_owned);
         self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
             for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
                 let id = format!("nav-{slug}");
-                document.visible(
-                    &id,
-                    nav_needle.as_deref().is_none_or(|needle| {
-                        nav_page_matches_at(index, needle) || field_page_matches(slug, needle)
-                    }),
+                let visible = nav_needle.as_deref().is_none_or(|needle| {
+                    nav_page_matches_at(index, needle) || field_page_matches(slug, needle)
+                });
+                document.visible(&id, visible)?;
+                let group = format!("nav-group-{slug}");
+                let count_node = format!("nav-group-count-{slug}");
+                let count = nav_groups
+                    .iter()
+                    .find(|(group_slug, _, _)| *group_slug == slug)
+                    .map(|(_, _, count)| *count)
+                    .unwrap_or_else(|| {
+                        if nav_needle
+                            .as_deref()
+                            .is_some_and(|needle| nav_page_matches_at(index, needle))
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    });
+                document.visible(&group, filtering && visible)?;
+                document.text(
+                    &count_node,
+                    if count == 0 {
+                        String::new()
+                    } else {
+                        count.to_string()
+                    },
                 )?;
                 if let Some(ink) = nav_ink {
                     if slug == selected_slug && !filtering {
@@ -1023,6 +1048,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             Ok(())
         })?;
+        if filtering
+            && prior_focus.as_deref().is_some_and(|focus| {
+                focus.starts_with("settings.page.") || focus == "settings.search.focus"
+            })
+        {
+            let target =
+                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query));
+            let node = target.map(|slug| format!("nav-{slug}"));
+            document.set_focus_node(node.as_deref())?;
+        }
         document.visible("nav-selection", !filtering)?;
         document.visible(
             "nav-empty",

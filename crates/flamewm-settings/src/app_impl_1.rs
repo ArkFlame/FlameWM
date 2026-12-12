@@ -1156,6 +1156,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         let selected = NAV_PAGES[index].0;
         let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
+        let nav_groups = field_match_groups(&self.nav_query);
         let row_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1169,17 +1170,41 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .hash(&mut hasher);
             hasher.finish()
         };
+        let prior_focus = document.focused_action().map(str::to_owned);
         // Keep the shared section complete: keyed_section records the key only after this closure
         // has projected both row visibility and selected-row ink.
         self.keyed_section("nav-rows", Some(row_key), document, |document| {
             let ink = accent.map(flamewm_ui_x11::on_accent_color);
             for (row_index, (slug, _, _)) in NAV_PAGES.into_iter().enumerate() {
                 let id = format!("nav-{slug}");
-                document.visible(
-                    &id,
-                    nav_needle.as_deref().is_none_or(|needle| {
-                        nav_page_matches_at(row_index, needle) || field_page_matches(slug, needle)
-                    }),
+                let visible = nav_needle.as_deref().is_none_or(|needle| {
+                    nav_page_matches_at(row_index, needle) || field_page_matches(slug, needle)
+                });
+                document.visible(&id, visible)?;
+                let group = format!("nav-group-{slug}");
+                let count_node = format!("nav-group-count-{slug}");
+                let count = nav_groups
+                    .iter()
+                    .find(|(group_slug, _, _)| *group_slug == slug)
+                    .map(|(_, _, count)| *count)
+                    .unwrap_or_else(|| {
+                        if nav_needle
+                            .as_deref()
+                            .is_some_and(|needle| nav_page_matches_at(row_index, needle))
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    });
+                document.visible(&group, filtering && visible)?;
+                document.text(
+                    &count_node,
+                    if count == 0 {
+                        String::new()
+                    } else {
+                        count.to_string()
+                    },
                 )?;
                 if let Some(ink) = ink {
                     if slug == selected && !filtering {
@@ -1191,6 +1216,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             Ok(())
         })?;
+        if filtering
+            && prior_focus.as_deref().is_some_and(|focus| {
+                focus.starts_with("settings.page.") || focus == "settings.search.focus"
+            })
+        {
+            let target =
+                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query));
+            let node = target.map(|slug| format!("nav-{slug}"));
+            document.set_focus_node(node.as_deref())?;
+        }
         self.sync_page_visibility(document)?;
         if self.client.ui().page == SettingsPage::Fonts {
             self.sync_font_picker(document)?;

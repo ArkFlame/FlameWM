@@ -308,6 +308,27 @@ pub(crate) fn field_first_match(query: &str) -> Option<&'static str> {
         .map(|(slug, _)| *slug)
 }
 
+/// Matching page groups in navigation order, with one compact result count per page.
+pub(crate) fn field_match_groups(query: &str) -> Vec<(&'static str, &'static str, usize)> {
+    let needle = query.to_ascii_lowercase();
+    FIELD_SEARCH
+        .iter()
+        .filter(|(slug, _)| field_page_matches(slug, &needle))
+        .map(|(slug, terms)| {
+            let title = crate::nav::NAV_PAGES
+                .iter()
+                .find(|(page, _, _)| page == slug)
+                .map_or(*slug, |(_, title, _)| *title);
+            let count = terms
+                .iter()
+                .filter(|term| needle.split_whitespace().all(|word| term.contains(word)))
+                .count()
+                .max(1);
+            (*slug, title, count)
+        })
+        .collect()
+}
+
 /// Applies typed text to a search query. Printable characters append, backspace deletes, Escape clears the
 /// query and leaves the field, and Enter leaves the field with the query kept. Returns true when Enter was typed,
 /// so the caller can act on the query; the rest of this text is then not applied.

@@ -110,6 +110,13 @@ impl<D: UiDocumentAccess + ?Sized> UiDocumentAccess for NodeFailures<'_, D> {
         self.inner.focused_action()
     }
 
+    fn set_focus_node(&mut self, id: Option<&str>) -> Result<(), String> {
+        if let Err(error) = self.inner.set_focus_node(id) {
+            self.failures.push(error);
+        }
+        Ok(())
+    }
+
     fn image_rgba8_shared(
         &mut self,
         id: &str,

@@ -21,13 +21,14 @@ Settings grouped search: results show section headers (group by page) with a com
 * `crates/flamewm-settings/src/app_impl_2.rs`: project group visibility/count and first-match focus in `sync_nodes`.
 * `crates/flamewm-settings/src/app_impl_1.rs`: keep page-switch `nav-rows` projection and focus behavior consistent.
 * `crates/flamewm-settings/src/nodes.rs`: forward focus requests through failure-recording document access.
+* `docs/fusion/v21-units/L88-settings-search-groups.hub.md`: record the shared integration request applied by the parent.
 
 ## Status / blockers
 * Landed useful source implementation; `V21-DONE`.
 * No source-only blockers remain. No tests/build/checks run, as explicitly forbidden. Nothing compiled or tested.
 
 ## Next worst source-confirmed problems
-* Count semantics are based on matching indexed setting labels; future observed UI behavior should confirm that count aligns with what users understand as a result.
+* Search metadata is a static `FIELD_SEARCH` index; keep it aligned with setting labels and keywords as pages evolve.
 
 ## Future acceptance observations (not tests)
 * Matching searches display one header per matching page-group with compact counts.
