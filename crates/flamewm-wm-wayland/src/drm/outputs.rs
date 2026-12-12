@@ -451,6 +451,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         sync_pointer_layout(d, state);
         // A wl_output removed mid-lock takes its lock surface and cover entry with it.
         state.forget_lock_output(&gone.output.name());
+        crate::dmabuf::disconnect_output_name(&gone.output.name());
         // A real unplug forgets the output's power state; a re-plug starts on again.
         state.output_power.disconnect(&gone.output.name());
         if let Some(global) = gone.global {

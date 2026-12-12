@@ -616,6 +616,24 @@ impl FeedbackState {
         self.output_names.insert(name.to_owned(), output.id);
     }
 
+    fn disconnect_output_name(&mut self, name: &str) {
+        let Some(id) = self.output_names.remove(name) else {
+            return;
+        };
+        self.output_names.retain(|_, output_id| *output_id != id);
+        if self.hint_output.is_some_and(|output| output.id == id) {
+            self.clear_hint();
+        }
+        self.pending_scanouts
+            .entries
+            .retain(|output, _| output.id != id);
+        self.holds.retain(|output, _| output.id != id);
+        self.output_slots.remove(&id);
+        if self.primary_output.is_some_and(|output| output.id == id) {
+            self.primary_output = None;
+        }
+    }
+
     fn set_default(&mut self, feedback: DmabufFeedback) {
         let snapshot = Arc::new(feedback);
         self.default_snapshot = Some(snapshot.clone());
@@ -910,6 +928,12 @@ pub fn current_feedback_snapshot_for(output_name: Option<&str>) -> Option<Arc<Dm
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn bind_output_name(output_name: &str, output: ScanoutOutput) {
     with_feedback_state_mut(|state| state.bind_output_name(output_name, output));
+}
+
+/// Drops the name binding and all cached feedback state for a disconnected output.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn disconnect_output_name(output_name: &str) {
+    with_feedback_state_mut(|state| state.disconnect_output_name(output_name));
 }
 
 fn store_feedback_snapshot(feedback: DmabufFeedback) {
