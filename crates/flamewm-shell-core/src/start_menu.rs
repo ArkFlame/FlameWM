@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flamewm_api::applications::DesktopApplication;
@@ -210,15 +211,50 @@ impl StartEntry {
         }
     }
 
-    fn matches(&self, needle: &str) -> bool {
-        needle.is_empty()
-            || self.name.contains(needle)
-            || self.id.contains(needle)
-            || self.generic_name.contains(needle)
-            || self.comment.contains(needle)
-            || self.keywords.iter().any(|keyword| keyword.contains(needle))
-            || self.categories.iter().any(|value| value.contains(needle))
+    fn score(&self, needle: &str) -> Option<(u8, usize)> {
+        if needle.is_empty() {
+            return Some((0, 0));
+        }
+        let mut best = None;
+        for field in std::iter::once(&self.name)
+            .chain(self.keywords.iter())
+            .chain(std::iter::once(&self.generic_name))
+            .chain(std::iter::once(&self.comment))
+            .chain(std::iter::once(&self.id))
+            .chain(self.categories.iter())
+        {
+            let score = if field.starts_with(needle) {
+                Some((0, 0))
+            } else if field
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word.starts_with(needle))
+            {
+                Some((1, 0))
+            } else if field.contains(needle) {
+                Some((2, 0))
+            } else {
+                fuzzy_score(field, needle).map(|gaps| (3, gaps))
+            };
+            if let Some(score) = score {
+                best = Some(best.map_or(score, |current: (u8, usize)| current.min(score)));
+            }
+        }
+        best
     }
+}
+
+fn fuzzy_score(field: &str, needle: &str) -> Option<usize> {
+    let mut chars = field.char_indices();
+    let mut previous_end = None;
+    let mut gaps = 0;
+    for wanted in needle.chars() {
+        let (index, found) = chars.find(|(_, ch)| *ch == wanted)?;
+        if let Some(end) = previous_end {
+            gaps += index - end;
+        }
+        previous_end = Some(index + found.len_utf8());
+    }
+    Some(gaps)
 }
 
 /// Indices into `entries`, sorted by (name, id) with stable ties.
@@ -294,19 +330,15 @@ impl<'a> StartModel {
     ) {
         normalize_into(&mut buffers.needle, query);
         buffers.results.clear();
-        let needle = &buffers.needle;
         buffers.results.extend(
-            self.sorted
-                .iter()
-                .copied()
-                .filter(|&index| self.admits(category, index))
-                .filter(|&index| self.entries[index].matches(needle))
+            self.ranked_indices(category, &buffers.needle)
+                .into_iter()
                 .map(|index| &self.applications[index]),
         );
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StartModel {
     applications: Vec<DesktopApplication>,
     entries: Vec<StartEntry>,
@@ -314,6 +346,7 @@ pub struct StartModel {
     sorted: Vec<usize>,
     /// Desktop application ids in the Favorites category, in the persisted order.
     favorites: Vec<String>,
+    search_cache: RefCell<Option<(String, StartCategory, Vec<usize>)>>,
     query: String,
     /// Fresh on every application-set or favorites change so callers can key caches on it.
     generation: u64,
@@ -322,6 +355,21 @@ pub struct StartModel {
     /// Input: whether Start opens in All Programs (applied by `set_show_all_by_default`).
     pub show_all_by_default: bool,
 }
+
+impl PartialEq for StartModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.applications == other.applications
+            && self.entries == other.entries
+            && self.sorted == other.sorted
+            && self.favorites == other.favorites
+            && self.query == other.query
+            && self.generation == other.generation
+            && self.view == other.view
+            && self.show_all_by_default == other.show_all_by_default
+    }
+}
+
+impl Eq for StartModel {}
 
 impl Clone for StartModel {
     fn clone(&self) -> Self {
@@ -332,6 +380,7 @@ impl Clone for StartModel {
             entries: self.entries.clone(),
             sorted: self.sorted.clone(),
             favorites: self.favorites.clone(),
+            search_cache: RefCell::new(None),
             query: self.query.clone(),
             generation: fresh_generation(),
             view: self.view,
@@ -348,6 +397,7 @@ impl StartModel {
             entries: Vec::new(),
             sorted: Vec::new(),
             favorites: Vec::new(),
+            search_cache: RefCell::new(None),
             query: String::new(),
             generation: fresh_generation(),
             view: StartView::Categories,
@@ -386,6 +436,7 @@ impl StartModel {
         }
         self.favorites = kept;
         self.sync_favorite_flags();
+        self.search_cache.get_mut().take();
         self.generation = fresh_generation();
     }
 
@@ -446,12 +497,51 @@ impl StartModel {
     pub fn filter_view(&self, category: StartCategory, query: &str) -> Vec<&DesktopApplication> {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.sorted
-            .iter()
-            .filter(|&&index| self.admits(category, index))
-            .filter(|&&index| self.entries[index].matches(&needle))
-            .map(|&index| &self.applications[index])
+        self.ranked_indices(category, &needle)
+            .into_iter()
+            .map(|index| &self.applications[index])
             .collect()
+    }
+
+    fn ranked_indices(&self, category: StartCategory, needle: &str) -> Vec<usize> {
+        self.ensure_ranked(category, needle);
+        self.search_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, _, indices)| indices.clone())
+            .unwrap_or_default()
+    }
+
+    fn ensure_ranked(&self, category: StartCategory, needle: &str) {
+        let cache = self.search_cache.borrow();
+        if let Some((cached_needle, cached_category, _indices)) = cache.as_ref() {
+            if cached_needle == needle && *cached_category == category {
+                return;
+            }
+        }
+        let narrowed = cache.as_ref().and_then(|(cached_needle, cached_category, indices)| {
+            (cached_category == &category
+                && needle.len() > cached_needle.len()
+                && needle.starts_with(cached_needle.as_str()))
+            .then_some(indices.as_slice())
+        });
+        let candidates = narrowed.unwrap_or(self.sorted.as_slice());
+        let mut ranked: Vec<(usize, (u8, usize))> = candidates
+            .iter()
+            .copied()
+            .filter(|&index| self.admits(category, index))
+            .filter_map(|index| self.entries[index].score(needle).map(|score| (index, score)))
+            .collect();
+        ranked.sort_by(|(left, left_score), (right, right_score)| {
+            left_score
+                .cmp(right_score)
+                .then_with(|| self.entries[*left].name.cmp(&self.entries[*right].name))
+                .then_with(|| self.entries[*left].id.cmp(&self.entries[*right].id))
+                .then_with(|| left.cmp(right))
+        });
+        let indices = ranked.into_iter().map(|(index, _)| index).collect();
+        drop(cache);
+        *self.search_cache.borrow_mut() = Some((needle.to_owned(), category, indices));
     }
 
     /// Number of rows [`filter_view`] would list, without collecting the view. Pointer
@@ -460,11 +550,11 @@ impl StartModel {
     pub fn filtered_count(&self, category: StartCategory, query: &str) -> usize {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.sorted
-            .iter()
-            .filter(|&&index| self.admits(category, index))
-            .filter(|&&index| self.entries[index].matches(&needle))
-            .count()
+        self.ensure_ranked(category, &needle);
+        self.search_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(_, _, indices)| indices.len())
     }
 
     /// Row `n` of [`filter_view`], stopping at the match instead of collecting every
@@ -478,12 +568,14 @@ impl StartModel {
     ) -> Option<&DesktopApplication> {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.sorted
-            .iter()
-            .filter(|&&index| self.admits(category, index))
-            .filter(|&&index| self.entries[index].matches(&needle))
-            .nth(n)
-            .map(|&index| &self.applications[index])
+        self.ensure_ranked(category, &needle);
+        let index = self
+            .search_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, _, indices)| indices.get(n))
+            .copied()?;
+        Some(&self.applications[index])
     }
 
     /// Borrowed generation view: category plus ad-hoc query, windowed.
@@ -513,6 +605,7 @@ impl StartModel {
     }
 
     fn rebuild(&mut self) {
+        self.search_cache.get_mut().take();
         self.entries = self.applications.iter().map(StartEntry::build).collect();
         self.sync_favorite_flags();
         self.sorted = sorted_indices(&self.entries);
@@ -531,16 +624,12 @@ impl StartModel {
         &self.sorted
     }
 
-    /// Indices into `applications()` for a category plus ad-hoc query, in alpha order.
+    /// Indices into `applications()` for a category plus ad-hoc query, in search-rank order.
     #[must_use]
     pub fn filter_indices(&self, category: StartCategory, query: &str) -> Vec<usize> {
-        let needle = query.trim().to_lowercase();
-        self.sorted
-            .iter()
-            .copied()
-            .filter(|&index| self.admits(category, index))
-            .filter(|&index| self.entries[index].matches(&needle))
-            .collect()
+        let mut needle = String::new();
+        normalize_into(&mut needle, query);
+        self.ranked_indices(category, &needle)
     }
 
     /// Slice path used by the free-function shims. Normalizes each entry once
@@ -552,11 +641,21 @@ impl StartModel {
     ) -> Vec<&'a DesktopApplication> {
         let needle = query.trim().to_lowercase();
         let entries: Vec<StartEntry> = applications.iter().map(StartEntry::build).collect();
-        sorted_indices(&entries)
+        let mut ranked: Vec<(usize, (u8, usize))> = sorted_indices(&entries)
             .into_iter()
             .filter(|&index| category.accepts(entries[index].category, false))
-            .filter(|&index| entries[index].matches(&needle))
-            .map(|index| &applications[index])
+            .filter_map(|index| entries[index].score(&needle).map(|score| (index, score)))
+            .collect();
+        ranked.sort_by(|(left, left_score), (right, right_score)| {
+            left_score
+                .cmp(right_score)
+                .then_with(|| entries[*left].name.cmp(&entries[*right].name))
+                .then_with(|| entries[*left].id.cmp(&entries[*right].id))
+                .then_with(|| left.cmp(right))
+        });
+        ranked
+            .into_iter()
+            .map(|(index, _)| &applications[index])
             .collect()
     }
 }

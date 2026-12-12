@@ -9,16 +9,16 @@ Start menu search: ranking is by plain substring? Implement prefix > word-start 
 
 ## Evidence
 
-- `crates/flamewm-shell-core/src/start_menu.rs`: `filter_indices` now ranks application-name and keyword matches as prefix, word-start, substring, then ordered-subsequence fuzzy; score ties use name, id, then original index.
-- `crates/flamewm-shell/src/launcher.rs::ordered_indices` sends non-empty launcher search through `filter_indices`. Start-menu search projection instead calls `query_view` / `filter_view`; it remains alphabetic and is not yet wired to ranking.
+- `crates/flamewm-shell-core/src/start_menu.rs`: `filter_view`, `filtered_count`, `filtered_nth`, `filter_view_into`, `filter_indices`, and the free slice search now use the shared per-entry ranking. Start projection reaches these through `query_view` / `filter_view` and `filtered_nth`; alphabetical category and all-program listings remain unchanged.
+- `StartModel::ranked_indices` memoizes normalized query + category + ordered indices. Repeated visible-row lookups reuse the ranking; category is part of the key, and app replacement / favorites changes invalidate the cache.
 - Recent-launch ids are available to the launcher as a parameter, but there is no recency field/API in `StartModel` or the start-menu projection flow. No synthetic recency was added.
 - No usable local `.vendor` precedent was present. The source comment points to `.vendor/vela-main/settings/qml/Main.qml`, but that path was absent.
 
 ## Completion capsule
 
-- Status: partial; production ranking landed for launcher search only.
-- Files changed: `crates/flamewm-shell-core/src/start_menu.rs` — added per-entry scoring and deterministic ranked `filter_indices`; this is wired to launcher search.
-- Blockers: start-menu query APIs still use their prior alphabetic matching path; last-query/result memoization is not implemented; recent-use ranking has no authoritative source in the model/projection API.
-- Next worst problems: unify start-menu query projection and launcher search on one ranked index path; add an owned cache invalidated by application-set changes; pass real recent-use authority into ranked results.
+- Status: partial; query ranking and memoization are wired throughout StartModel query APIs.
+- Files changed: `crates/flamewm-shell-core/src/start_menu.rs` — added shared ranking and last normalized query/category result memo, invalidated by application/favorites changes; this unit document records evidence and the recency blocker.
+- Blockers: no authoritative recent-use source is present in the StartModel/start projection APIs, so recency tie-breaking was not fabricated.
+- Next worst problems: pass an owned recent-use ordering into StartModel query ranking once an authoritative source/API is available.
 - Future acceptance observations: prefix results precede word-start, substring and fuzzy results across names/keywords; subsequence matching preserves character order; ties remain deterministic; unchanged queries do not recompute; replacing applications invalidates cached results; recent-use ties only change order when genuine recency data is supplied.
 - Verification: nothing compiled or tested, per task constraints.
