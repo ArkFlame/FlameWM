@@ -79,7 +79,14 @@ impl App {
             self.scroll.cancel();
             return;
         };
-        if offset != applied || target > max {
+        if offset != applied {
+            self.scroll.cancel();
+            return;
+        }
+        if offset > max || target > max {
+            if let Some(pane) = self.pane_mut(id) {
+                pane.view_offset = max;
+            }
             self.scroll.cancel();
             return;
         }

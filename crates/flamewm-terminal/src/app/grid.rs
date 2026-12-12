@@ -93,12 +93,12 @@ fn place_runs(line: &[Run], rect: Rect) -> impl Iterator<Item = Run> + '_ {
     line.iter()
         .filter(move |run| run.col < rect.cols)
         .map(move |run| {
-            let mut run = if run.col + run.cells > rect.cols {
+            let mut run = if run.col.saturating_add(run.cells) > rect.cols {
                 clip(run, 0, rect.cols - run.col)
             } else {
                 run.clone()
             };
-            run.col += rect.x0;
+            run.col = run.col.saturating_add(rect.x0);
             run
         })
 }
@@ -124,7 +124,9 @@ fn compose_row(inputs: &[(Row, Rect)]) -> Row {
     // hand out the shared allocation instead of cloning each run's text into a new one.
     if let [(line, rect)] = inputs
         && rect.x0 == 0
-        && line.iter().all(|run| run.col + run.cells <= rect.cols)
+        && line
+            .iter()
+            .all(|run| run.col.saturating_add(run.cells) <= rect.cols)
     {
         return line.clone();
     }
@@ -137,10 +139,13 @@ fn compose_row(inputs: &[(Row, Rect)]) -> Row {
 /// Replaces cells `[col, col + width)` of a row with `menu`, keeping the runs on either side. Borrows the row, so the
 /// caller's runs are copied only into the result, not into a throwaway clone first.
 pub(super) fn overlay(row: &[Run], col: usize, width: usize, menu: Run) -> Vec<Run> {
-    let end = col + width;
+    if width == 0 {
+        return row.to_vec();
+    }
+    let end = col.saturating_add(width);
     let (mut out, mut right) = (Vec::new(), Vec::new());
     for run in row {
-        let run_end = run.col + run.cells;
+        let run_end = run.col.saturating_add(run.cells);
         if run.col < col {
             out.push(clip(run, 0, col.min(run_end) - run.col));
         }
@@ -162,7 +167,7 @@ fn clip(run: &Run, from: usize, to: usize) -> Run {
         ..arm
     });
     Run {
-        col: run.col + from,
+        col: run.col.saturating_add(from),
         cells: to - from,
         text,
         fg: run.fg,
