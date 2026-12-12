@@ -1,4 +1,4 @@
-use super::{NAV_BRAND_HEIGHT_PX, NAV_ROW_PITCH_PX, NAV_SEARCH_BLOCK_PX, nav_top};
+use super::{NAV_BRAND_HEIGHT_PX, NAV_PAGES, NAV_ROW_PITCH_PX, NAV_SEARCH_BLOCK_PX, nav_top};
 
 const CSS: &str = include_str!("../../../ui/settings.css");
 const HTML: &str = include_str!("../../../ui/settings.html");
@@ -22,7 +22,9 @@ fn px_in_rule(selector: &str, property: &str) -> f32 {
 #[test]
 fn indicator_top_matches_css_row_layout_for_every_page() {
     let rows = HTML.matches("data-action=\x22settings.page.").count();
-    assert_eq!(rows, 18, "sidebar page rows in settings.html");
+    // Every `NAV_PAGES` entry has exactly one sidebar row; the count moved past 18 when a page
+    // was added, and this stale constant is what failed first instead of the layout check.
+    assert_eq!(rows, NAV_PAGES.len(), "sidebar page rows in settings.html");
     assert_eq!(
         px_in_rule(".settings-brand {", "height"),
         NAV_BRAND_HEIGHT_PX

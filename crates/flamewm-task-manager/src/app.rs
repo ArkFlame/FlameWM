@@ -472,7 +472,18 @@ impl Application {
             let _ = write!(value, "{}  ×", self.query);
         }
         doc.text_ref("search", &value)?;
-        doc.text_ref("status", &self.message)?;
+        // Truthful empty and pending states: before the first sample there is nothing to list,
+        // and a filter with no hit must say so instead of keeping a stale action message.
+        let status = if self.hits.is_empty() {
+            if self.query.is_empty() {
+                "Waiting for the first process sample…"
+            } else {
+                "No processes match the search"
+            }
+        } else {
+            self.message.as_str()
+        };
+        doc.text_ref("status", status)?;
         for (sort, id, label) in [
             (Sort::Name, "head-name-label", "Name"),
             (Sort::Pid, "head-pid-label", "PID"),
