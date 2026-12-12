@@ -494,6 +494,12 @@ impl ShellLoop {
                     }
                     return Ok(());
                 }
+                if key == "Tab" || key == "ISO_Left_Tab" {
+                    let backwards = key == "ISO_Left_Tab"
+                        || modifiers.split('+').any(|modifier| modifier == "Shift");
+                    self.move_start_selection(runtime, if backwards { -1 } else { 1 })?;
+                    return Ok(());
+                }
                 if let Some(delta) = flamewm_shell::launcher::navigation_delta(modifiers, key) {
                     self.move_start_selection(runtime, delta)?;
                     return Ok(());
