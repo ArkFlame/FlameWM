@@ -136,11 +136,25 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // No selected output: the pill must not claim a scale the slider cannot change.
         let Some(value) = value else {
             document.text("display-scale-value", "\u{200b}".to_owned())?;
+            document.attribute("display-scale-track", "aria-disabled", "true")?;
+            document.attribute(
+                "display-scale-track",
+                "aria-valuetext",
+                "No display selected",
+            )?;
             document.size("display-scale-fill", 0.0, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
             return document.position("display-scale-thumb", 0.0, 8.5);
         };
         document.text("display-scale-value", format!("{value}%"))?;
-        let ratio = f32::from(value.saturating_sub(100)) / 100.0;
+        document.attribute("display-scale-track", "aria-disabled", "false")?;
+        document.attribute("display-scale-track", "aria-valuenow", &value.to_string())?;
+        document.attribute(
+            "display-scale-track",
+            "aria-valuetext",
+            &format!("{value}%"),
+        )?;
+        let ratio = f32::from(value.clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX) - DISPLAY_SCALE_MIN)
+            / f32::from(DISPLAY_SCALE_MAX - DISPLAY_SCALE_MIN);
         let thumb = ratio * GLASS_SLIDER_TRAVEL as f32;
         document.size(
             "display-scale-fill",
