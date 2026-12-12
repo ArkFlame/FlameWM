@@ -1,31 +1,40 @@
-V21-OPEN
+V21-DONE
 # L84r2-finder-per-row-keys
 
 ## Ownership
-Sole writer (EXTENDED, answers your hub request): crates/flamewm-finder/src/{lib.rs,paint.rs,state.rs,input.rs} (not search.rs). You may add the per-slot key field to Finder in lib.rs and initialize it; no other worker touches these files. Re-read before each edit.
+
+Sole writer: `crates/flamewm-finder/src/{lib.rs,paint.rs,state.rs,input.rs}` (not `search.rs`).
 
 ## Mission
-From L80: row projection is keyed by the whole visible window, so a selection move re-projects all eight visible rows. Give each visible slot its own key (result id + highlight ranges + selected flag), keep the previous per-slot keys, and project only slots whose key changed; selection move then touches exactly the old and new selected slots. Read how crates/flamewm-explorer/src/app/projection.rs reuses row slots for the pattern. Land code, wire the caller, set marker V21-DONE, list files, state nothing compiled.
+
+Give each visible Finder slot a key based on the result identity and its paint inputs, then project only slots whose key changed. Selection-only movement should touch only old and new selected rows when both are visible.
 
 ## Evidence
 
+- Current source: `paint.rs` used one `RowsKey` containing `selected`, `first`, and global revisions, so any selection change ran every visible row projector. `Item` identities in `lib.rs` are stable indices/values; highlighted segments depend on query terms and entry/application names.
+- Ownership/lifecycle: `Finder` owns retained document state in `lib.rs`, initializes in `state.rs`, and projects from `paint_items`. Per-slot keys commit only after that slot's projection succeeds and are cleared for command/folder views.
+- Explorer comparison: `crates/flamewm-explorer/src/app/projection.rs:785-849` maps visible-window entries to fixed slots and projects each slot from its current row contents. This is an adaptation to Finder's retained document and query highlighting, not a matching equality cache.
+- Reference: `.vendor/plasma-desktop/applets/kickoff/AbstractKickoffItemDelegate.qml` (SPDX GPL-2.0-or-later; vendored snapshot revision unknown). It uses model/index-backed delegates and keeps selection separate from drag/action-menu state. This supports separating row identity and selection; no code was copied.
+
 ## Status
 
-Partial; useful per-slot code cannot be wired until the shared `Finder` state hub exists. No Rust source changed.
+Landed per-visible-slot projection keys. A changed whole-window key enters the paint path, but unchanged slots are skipped. A selection move changes only the former and new selected slot keys when both are visible.
 
 ## Files
 
-- `docs/fusion/v21-units/L84-finder-per-row-keys.hub.md` — exact narrow request for the required shared field and initialization.
-- `docs/fusion/v21-units/L84-finder-per-row-keys.md` — status and blocker.
+- `crates/flamewm-finder/src/lib.rs` — stores per-slot cache with retained list key.
+- `crates/flamewm-finder/src/state.rs` — initializes per-slot keys empty.
+- `crates/flamewm-finder/src/paint.rs` — compares per-slot item/query/revision/time/selection/view/theme and projects changed slots; invalidates outside file mode.
+- `docs/fusion/v21-units/L84r2-finder-per-row-keys.md` — records evidence, outcome, limits, and future acceptance.
 
-## Blocker
+## Blockers
 
-`Finder` is defined in `crates/flamewm-finder/src/lib.rs`, and its retained row cache is stored there (`rows_key`). Per-slot previous keys must survive separate calls to `paint_items`; no assigned source file provides viable persistent storage without a disconnected helper. The hub request above is required before implementation can continue.
+None within assigned source-only scope. No tests authored or run; no source compiled.
 
-## Next
+## Next worst problems found
 
-After the hub adds the field and initialization, define slot keys from item identity, highlight ranges and selected state in the render owner, compare each visible slot with its prior key, project only changed slots, and invalidate/reset keys for non-file views. Selection-only movement should change only the former and new selected slot keys.
+Per-row query identity is currently the whole query rather than the resulting highlight ranges. Distinct queries producing identical row output can therefore cause unnecessary row projection. Narrow this only if a clean representation avoids adding disproportionate state or allocations.
 
-## Future acceptance
+## Future acceptance observations (not tests)
 
-Statically verify key identity covers changed item contents/highlight ranges, per-slot invalidation and non-file transitions, and that selection-only changes update exactly two slots when both are visible. Later authorized validation should exercise result replacement, scrolling, query highlighting and selection movement. Nothing compiled; no tests run.
+Statically verify key equality covers result identity/content revision, query-derived highlighting, selection, tile/list mode, theme and relative metadata time. Verify errors do not leave failed projections marked committed, non-file transitions invalidate keys, and selection-only movement affects only old/new visible slots. Later authorized validation should observe result replacement, scrolling, query highlighting, selection movement and document-projection failure. Nothing was compiled or tested.

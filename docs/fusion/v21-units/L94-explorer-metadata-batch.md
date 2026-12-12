@@ -8,3 +8,17 @@ Sole writer: crates/flamewm-explorer/src/app/metadata*.rs (create if absent) and
 Explorer directory listing does stat per entry on the UI thread path? Find with rg 'metadata(' in crates/flamewm-explorer/src; move stat/mime to the existing worker or batch it (readdir DirEntry::metadata already cached on Linux), show names first and fill size/mtime when ready without re-sorting while the user scrolls.
 
 ## Evidence
+
+- Current source already streams names from `fs::read_dir` in `crates/flamewm-explorer/src/lib.rs::list_directory_streamed_cancellable` using `file_type()` only, marks facts pending, and does not stat each row during enumeration.
+- `crates/flamewm-explorer/src/workers.rs::scan_worker` sends initial listing batches before invoking `fill_entry_facts_cancellable`; lazy metadata is filled on the scan worker, prioritizes the visible row window, sends `Facts` in batches, and cancels when a newer scan arrives.
+- `crates/flamewm-explorer/src/app/input.rs` applies facts only through generation/path-checked model methods. `crates/flamewm-explorer/src/app/navigation.rs::navigate` explicitly leaves path validation to the scan worker. No directory-listing metadata syscall was found on the UI path.
+- No vendor precedent was consulted: the assigned behavior is already present in current production source, so no new mechanism was invented.
+
+## Completion
+
+- Status: partial (no production change; the assigned optimization is already implemented in current source).
+- Files changed:
+  - `docs/fusion/v21-units/L94-explorer-metadata-batch.md` — records source evidence, blocker, and future acceptance observations.
+- Blockers: no source-confirmed metadata-on-UI-thread defect remains to fix within this unit. Avoided speculative changes to the existing listing/fact pipeline.
+- Next worst problems found: fact filling uses one filesystem metadata lookup per row by design; symlink rows may also resolve target directory status. No evidence established that batching those syscalls would improve correctness or cost without delaying visible names.
+- Future acceptance observations (not tests): initial names remain visible before metadata completion; metadata work and cancellation remain on the scan worker; late facts for stale generations or paths are discarded; row order does not churn for size/mtime updates while scrolling.

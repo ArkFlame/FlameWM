@@ -53,6 +53,7 @@ impl Finder {
             quick_key: None,
             list_revision: 0,
             rows_key: None,
+            row_keys: std::array::from_fn(|_| None),
         };
         app.refresh();
         app

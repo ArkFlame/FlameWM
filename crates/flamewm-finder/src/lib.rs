@@ -220,6 +220,8 @@ struct Finder {
     list_revision: u64,
     /// What the result rows last painted; an identical key skips the row repaint (see `paint`).
     rows_key: Option<paint::RowsKey>,
+    /// Previous projection key for each visible result slot.
+    row_keys: [Option<paint::RowKey>; ROW_SLOTS],
 }
 
 fn now_secs() -> i64 {

@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L88-settings-search-groups
 
 ## Ownership
@@ -11,19 +11,25 @@ Settings grouped search: results show section headers (group by page) with a com
 * Active owner: `crates/flamewm-settings/src/search_field.rs`; search data lives in `FIELD_SEARCH`, and keyed projection is `SettingsApp::keyed_section` in `app_impl_2.rs`.
 * `app_impl_1.rs:1159-1193` hashes projection inputs and calls `keyed_section` for `nav-rows`.
 * `.vendor/**` has no applicable reference corpus in this checkout; no upstream path, revision, or license is available.
-* Search row projection and shared `keyed_section` live in `app_impl_2.rs`, outside source ownership; first-match selection lives in `app_impl_2.rs`/`app_impl_1.rs`. Shared implementation request is in the unit hub.
+* The `nav-rows` keyed projection owns row visibility in `app_impl_2.rs` and `app_impl_1.rs`; both now project group headings and counts using the same query key and move focus only from search or a page row to the first matching page.
+* The shared integration was initially recorded in `L88-settings-search-groups.hub.md` and then applied by the parent; no external precedent was copied.
 
 ## Changed
 * `crates/flamewm-settings/src/search_field.rs`: project matching pages with titles and compact counts.
 * `ui/settings.html`: add per-page group heading/count nodes.
+* `ui/settings.css`: style compact grouped-search headings.
+* `crates/flamewm-settings/src/app_impl_2.rs`: project group visibility/count and first-match focus in `sync_nodes`.
+* `crates/flamewm-settings/src/app_impl_1.rs`: keep page-switch `nav-rows` projection and focus behavior consistent.
+* `crates/flamewm-settings/src/nodes.rs`: forward focus requests through failure-recording document access.
 
 ## Status / blockers
-* Partial pending hub integration: group nodes exist but require keyed runtime projection and first-match focus wiring.
-* No tests/build/checks run, as explicitly forbidden. Nothing compiled or tested.
+* Landed useful source implementation; `V21-DONE`.
+* No source-only blockers remain. No tests/build/checks run, as explicitly forbidden. Nothing compiled or tested.
 
 ## Next worst source-confirmed problems
-* Apply the shared Rust integration specified in `L88-settings-search-groups.hub.md`.
+* Count semantics are based on matching indexed setting labels; future observed UI behavior should confirm that count aligns with what users understand as a result.
 
 ## Future acceptance observations (not tests)
 * Matching searches display one header per matching page-group with compact counts.
 * Keyboard focus lands on the first matching result when search results update.
+* Unrelated focused controls retain focus, and empty/no-match searches clear all group headers without leaving stale counts.

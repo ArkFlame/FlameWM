@@ -92,6 +92,19 @@ pub(super) struct RowsKey {
     pub(super) palette: Palette,
 }
 
+/// Inputs that determine one visible file row, independently of its neighboring slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RowKey {
+    item: Option<Item>,
+    query: String,
+    list_revision: u64,
+    index_revision: u64,
+    now: i64,
+    selected: bool,
+    tiles: bool,
+    palette: Palette,
+}
+
 /// Reusable text buffers for one row list. Created once per paint instead of once per row: the old
 /// path allocated an id, a separate `String` per name piece, a parent and a joined meta line for
 /// each of the eight visible rows on every keystroke and repaint.
@@ -184,8 +197,10 @@ impl Finder {
         // Command and folder rows are rebuilt from the filesystem and commands on every paint, so
         // only the file view takes the skip.
         let cacheable = mode == Mode::Files;
+        let mut row_keys = self.row_keys.clone();
         if !cacheable {
             self.rows_key = None;
+            row_keys.fill(None);
         } else if self.rows_key.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -236,6 +251,21 @@ impl Finder {
                 None => self.item_at(position),
             };
             let selected = position == self.selected;
+            let row_key = cacheable.then(|| RowKey {
+                item: item.clone(),
+                query: self.query.clone(),
+                list_revision: key.list_revision,
+                index_revision: key.index_revision,
+                now,
+                selected,
+                tiles,
+                palette: self.palette,
+            });
+            if let Some(row_key) = &row_key {
+                if row_keys[slot].as_ref() == Some(row_key) {
+                    continue;
+                }
+            }
             let scratch = RowScratch {
                 lower: &mut lower,
                 ranges: &mut ranges,
@@ -249,8 +279,12 @@ impl Finder {
             } else {
                 self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
             }
+            if let Some(row_key) = row_key {
+                row_keys[slot] = Some(row_key);
+            }
         }
         drop(view);
+        self.row_keys = row_keys;
         self.rows_key = cacheable.then_some(key);
         Ok(())
     }
