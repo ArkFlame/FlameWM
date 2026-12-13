@@ -1,6 +1,7 @@
 //! Live index updates. Every indexed folder, up to [`MAX_WATCHES`], gets one inotify watch. The
-//! worker blocks in `read`, so no timer runs and an idle finder costs no wakeups. The events of
-//! one read form one batch: they are applied to the shared index under a single write lock, and
+//! worker blocks in `read`, so no timer runs and an idle finder costs no wakeups (the sole
+//! exception is a deferred overflow rebuild; see [`Watcher::overflow_deadline`]). The events of one
+//! read form one batch: they are applied to the shared index under a single write lock, and
 //! `on_change` runs once for the batch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,7 +26,9 @@ pub const MAX_EVENTS_PER_STEP: usize = 4096;
 /// kernel queue again on the step right after a rebuild finishes; rebuilding on
 /// every such step would rescan the whole index per burst segment. Repeat
 /// overflows inside the window are coalesced into one rebuild on the first step
-/// after the window, instead of one full walk each.
+/// after the window, instead of one full walk each. `run` sleeps to that deadline
+/// and `step` checks the pending rebuild before reading, so it resolves without
+/// a new filesystem event.
 const OVERFLOW_REBUILD_COALESCE: Duration = Duration::from_secs(5);
 
 fn watch_flags() -> WatchFlags {
@@ -257,6 +260,43 @@ impl Watcher {
         changed
     }
 
+    /// Whether a deferred overflow rebuild is due (pending, window elapsed).
+    fn overflow_ready(&self) -> bool {
+        self.overflow_pending
+            && self
+                .last_overflow_rebuild
+                .is_none_or(|at| at.elapsed() >= OVERFLOW_REBUILD_COALESCE)
+    }
+
+    /// When the deferred rebuild falls due, if pending. `run` sleeps to it
+    /// instead of blocking in `read`. (Pending with no predecessor is due at
+    /// once and never reaches `run`: that step rebuilds in the same call.)
+    fn overflow_deadline(&self) -> Option<Instant> {
+        if !self.overflow_pending {
+            return None;
+        }
+        self.last_overflow_rebuild
+            .map(|at| at + OVERFLOW_REBUILD_COALESCE)
+    }
+
+    /// Rebuilds from a fresh walk; buffered events for removed watches are then ignored (`collect` drops unknown descriptors).
+    fn rebuild(&mut self, fd: &OwnedFd, shared: &Shared, roots: &[PathBuf]) -> bool {
+        self.overflow_pending = false;
+        self.last_overflow_rebuild = Some(Instant::now());
+        self.unwatch(fd, |_| true);
+        let docs = shared.read().doc_paths.clone();
+        let mut fresh = index::walk(
+            roots,
+            index::MAX_ENTRIES,
+            index::MAX_DEPTH,
+            index::WALK_BUDGET,
+        );
+        fresh.set_docs(docs);
+        self.watch_all(fd, roots, &fresh.entries);
+        *shared.write() = fresh;
+        true
+    }
+
     /// Reads one batch of events, applies it, and reports whether the index changed.
     fn step<Fd: AsFd>(
         &mut self,
@@ -265,6 +305,10 @@ impl Watcher {
         shared: &Shared,
         roots: &[PathBuf],
     ) -> io::Result<bool> {
+        // A due deferred rebuild runs before any read: it never waits for the next event.
+        if self.overflow_ready() {
+            return Ok(self.rebuild(fd, shared, roots));
+        }
         let mut batch = Batch::default();
         self.collect(&mut batch, next_event(reader)?);
         for _ in 1..MAX_EVENTS_PER_STEP {
@@ -279,27 +323,11 @@ impl Watcher {
         // across steps, a repeat overflow inside the coalesce window only marks
         // the rebuild pending. The pending rebuild runs on the first step after
         // the window, once the burst has had a chance to subside.
-        let window_elapsed = self
-            .last_overflow_rebuild
-            .is_none_or(|at| at.elapsed() >= OVERFLOW_REBUILD_COALESCE);
-        if self.overflow_pending && !window_elapsed {
+        if self.overflow_pending && !self.overflow_ready() {
             return Ok(false);
         }
         if self.overflow_pending {
-            self.overflow_pending = false;
-            self.last_overflow_rebuild = Some(Instant::now());
-            self.unwatch(fd, |_| true);
-            let docs = shared.read().doc_paths.clone();
-            let mut fresh = index::walk(
-                roots,
-                index::MAX_ENTRIES,
-                index::MAX_DEPTH,
-                index::WALK_BUDGET,
-            );
-            fresh.set_docs(docs);
-            self.watch_all(fd, roots, &fresh.entries);
-            *shared.write() = fresh;
-            return Ok(true);
+            return Ok(self.rebuild(fd, shared, roots));
         }
         Ok(self.commit(fd, shared, roots, batch))
     }
@@ -350,6 +378,15 @@ impl Session {
         let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
         let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
         loop {
+            // Sleep to a pending rebuild's deadline so it falls due even if no
+            // further event unblocks `read` (meanwhile events stay kernel-buffered).
+            // With nothing pending, block in `read` as before: no idle wakeups.
+            if let Some(deadline) = self.watcher.overflow_deadline() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::sleep(remaining);
+                }
+            }
             if self.watcher.step(&self.fd, &mut reader, &shared, &roots)? {
                 on_change();
             }
