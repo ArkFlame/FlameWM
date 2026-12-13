@@ -150,18 +150,11 @@ impl ControlServer {
         }
         // Trailing delivery: only the newest staged marquee rect per sender reaches the host once
         // this drain ends, so a burst of updates costs one dispatch and the band never lags a drag.
-        let staged: Vec<(String, Rect)> = pending_marquee
-            .borrow_mut()
-            .drain()
-            .collect();
+        let staged: Vec<(String, Rect)> = pending_marquee.borrow_mut().drain().collect();
         for (sender, rect) in staged {
             // A different client can begin a new marquee later in this same bus drain. Do not
             // apply an update that was authorized under the previous owner after that takeover.
-            if marquee_owner
-                .borrow()
-                .authorize_update(&sender)
-                .is_err()
-            {
+            if marquee_owner.borrow().authorize_update(&sender).is_err() {
                 continue;
             }
             dispatcher
@@ -318,9 +311,7 @@ fn handle_call<E: EnginePorts>(
         .map_err(to_flame_error)?;
     let published_changed = matches!(response, ControlResponse::Changed(true));
     if let ControlResponse::CaptureLease(lease) = &response {
-        capture_owner
-            .borrow_mut()
-            .record_begin(sender_key, *lease);
+        capture_owner.borrow_mut().record_begin(sender_key, *lease);
     }
     if let Some(sender) = marquee_begin_sender {
         marquee_owner.borrow_mut().record_begin(sender);

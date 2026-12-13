@@ -570,11 +570,10 @@ impl TrayHost {
         // middle/secondary release has no press of its own, so a stale primary press (its
         // release lost) must not suppress it, and a press on another slot must not retarget
         // this release onto that slot's replacement.
-        if let Some(pressed) = pressed
-            && pressed.button == button
-            && (pressed.slot != slot || &pressed.key != key)
-        {
-            return true;
+        if let Some(pressed) = pressed {
+            if pressed.button == button && (pressed.slot != slot || &pressed.key != key) {
+                return true;
+            }
         }
         let key = key.clone();
         let menu_path = props.menu_path.clone();
@@ -586,9 +585,11 @@ impl TrayHost {
         // An item with a dbusmenu object shows its entries in the panel popup; its own
         // ContextMenu call is the fallback when the layout is unavailable.
         if let (PointerButton::Secondary, Some(path)) = (button, menu_path) {
-            if self.menu_request.as_ref().is_some_and(|request| {
-                request.key == key && request.menu_path == path
-            }) {
+            if self
+                .menu_request
+                .as_ref()
+                .is_some_and(|request| request.key == key && request.menu_path == path)
+            {
                 // A second click on the same item while GetLayout is pending must not replace
                 // the request whose reply the existing deadline is already tracking.
                 return true;
