@@ -86,6 +86,9 @@ pub fn retryable_system_action(
             mute.generation == snapshot.audio.generation
                 && mute.server_generation == snapshot.audio.server_generation
         }
+        SystemAction::SetBrightness(brightness) => {
+            brightness.generation == snapshot.brightness.generation
+        }
         SystemAction::ConnectWifi { generation, .. }
         | SystemAction::SubmitNetworkSecret { generation, .. }
         | SystemAction::CancelNetworkSecret { generation, .. } => {
@@ -200,7 +203,13 @@ impl ControlMutationQueue {
             return Err(busy("mutation queue is shut down"));
         }
         let id = inner.next_id;
-        inner.next_id = inner.next_id.saturating_add(1).max(1);
+        let Some(next_id) = id.checked_add(1) else {
+            // Saturation would hand out `u64::MAX` forever, so two live
+            // requests could share one id and a result could complete the
+            // wrong pending entry. Refuse instead of reusing an id.
+            return Err(busy("mutation id space exhausted"));
+        };
+        inner.next_id = next_id;
         if let Some(last) = inner.pending.back_mut() {
             if last.lane == lane
                 && matches!(
@@ -321,7 +330,12 @@ impl ControlMutationQueue {
                     "mutation queue wake reader reached EOF",
                 ));
             }
-            Ok(_) => unreachable!("one-byte wake probe cannot read more than one byte"),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mutation queue wake probe read more than one byte",
+                ));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
             Err(error) => return Err(error),
         };
