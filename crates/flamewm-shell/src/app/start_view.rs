@@ -65,8 +65,14 @@ impl ShellLoop {
         let category = self.start_category;
         let session = self.shell.snapshot().session;
         self.ensure_loader();
-        // Keep the stored offset in range (favorites removal can shrink the list).
-        self.start_scroll = self.start_scroll_rows();
+        // Keep the stored offset in range (favorites removal can shrink the list). A clamp
+        // moves the window origin, so every slot index now names a different row: the
+        // transient highlight must not follow its slot onto another application.
+        let clamped_scroll = self.start_scroll_rows();
+        if clamped_scroll != self.start_scroll {
+            self.start_scroll = clamped_scroll;
+            self.start_selection.reset();
+        }
         let scroll_rows = self.start_scroll;
         // Borrowed, not cloned: the query used to be cloned into a fresh String on every
         // projection. Disjoint fields keep the borrow legal next to the loader.
@@ -296,12 +302,15 @@ impl ShellLoop {
         }
         let session = self.shell.snapshot().session;
         let visible = projection::start_visible_categories(&self.start_model, &session);
-        if !visible.contains(&self.start_category) {
-            let Some(first) = visible.into_iter().next() else {
-                return Ok(());
-            };
-            self.start_category = first;
+        if visible.contains(&self.start_category) {
+            // Already open on this category: Right must not discard the browsing position
+            // (scroll offset and highlighted row) that the user reached inside the flyout.
+            return Ok(());
         }
+        let Some(first) = visible.into_iter().next() else {
+            return Ok(());
+        };
+        self.start_category = first;
         self.start_scroll = 0;
         self.start_selection.reset();
         self.project_start(runtime)
@@ -605,6 +614,15 @@ impl ShellLoop {
         let Some(projection::ProgramRow::App(application)) = row else {
             return Ok(());
         };
+        // One launch per Start session: a repeated activation (key repeat, Return plus a
+        // second route, click while pending) must not enqueue a duplicate and overwrite the
+        // pending invocation, whose outcome would then be dropped. A context left over from
+        // a closed or replaced popup session does not block the current one.
+        if self.active_start_launch.as_ref().is_some_and(|context| {
+            start_launch_session_matches(context, self.start_open, self.popup_session.active())
+        }) {
+            return Ok(());
+        }
         let app_id = application.id.clone();
         let app_name = application.name.clone();
         self.start_error = None;
