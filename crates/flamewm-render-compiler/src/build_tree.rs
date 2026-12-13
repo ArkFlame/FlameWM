@@ -51,7 +51,13 @@ fn check_dest_collision(target: &Path, want_dir: bool, source: &Path) {
 /// lexical here; creation later fails with `ELOOP` and panics with
 /// context, so no recursion follows. `Path::starts_with` in the caller
 /// compares whole components, so `/a/bc` is not inside `/a/b`; `.` and
-/// `/` canonicalize directly in the ancestor loop.
+/// `/` canonicalize directly in the ancestor loop. A fully missing
+/// relative path reaches the fallback and is absolutized against the
+/// current directory before the tail is applied, so it compares
+/// against an absolute source on the same terms; if the current
+/// directory is unavailable the fallback panics instead of degrading
+/// to a relative spelling that `starts_with` could never match
+/// against an absolute counterpart (a silent missed overlap).
 fn canonical_any(path: &Path) -> PathBuf {
     use std::path::Component;
 
@@ -83,7 +89,12 @@ fn canonical_any(path: &Path) -> PathBuf {
     let mut resolved = if path.is_absolute() {
         PathBuf::from("/")
     } else {
-        std::env::current_dir().unwrap_or_default()
+        std::env::current_dir().unwrap_or_else(|error| {
+            panic!(
+                "stage_tree: resolve relative path {} against current directory: {error}",
+                path.display()
+            )
+        })
     };
     apply(&mut resolved, path);
     resolved
