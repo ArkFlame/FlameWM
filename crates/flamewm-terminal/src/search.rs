@@ -141,12 +141,15 @@ impl Search {
     pub fn refresh(&mut self, screen: &Screen) {
         let generation = screen.generation();
         let total = screen.total_lines();
-        let hit = self.cache.as_ref().is_some_and(|(gen, lines, query, case)| {
-            *gen == generation
-                && *lines == total
-                && query == &self.query
-                && *case == self.match_case
-        });
+        let hit = self
+            .cache
+            .as_ref()
+            .is_some_and(|(cached_gen, lines, query, case)| {
+                *cached_gen == generation
+                    && *lines == total
+                    && query == &self.query
+                    && *case == self.match_case
+            });
         if !hit {
             self.matches = find(screen, &self.query, self.match_case);
             self.cache = Some((generation, total, self.query.clone(), self.match_case));
