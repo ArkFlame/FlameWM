@@ -87,6 +87,9 @@ pub struct LayoutSpec {
     pub horizontal: Alignment,
     pub vertical: Alignment,
     pub visible: bool,
+    /// Caller-measured content extent. This crate holds no measure cache, so
+    /// callers must re-measure (e.g. on text, font, or scale change) before
+    /// re-solving; a stale extent is solved as given.
     pub content: Size,
 }
 
@@ -213,24 +216,11 @@ pub fn solve_grid(
     let cell_width =
         (inner_width.saturating_sub((columns - 1).saturating_mul(options.gap)) / columns).max(0);
 
-    let mut positions = vec![None; grid.items.len()];
+    // First pass only counts rows, so the items-sized placement buffer is
+    // never allocated; the second pass replays the same pure placement.
     let mut row_use = vec![0_i32];
-    for (index, item) in grid.items.iter().enumerate() {
-        if !item.spec.visible {
-            continue;
-        }
-        let span = item.span.max(1).min(columns);
-        let mut row = row_use.len() - 1;
-        // span <= columns, so `columns - span` is exact; a saturating sum would accept a full row.
-        while row_use[row] > columns - span {
-            row += 1;
-            if row == row_use.len() {
-                row_use.push(0);
-            }
-        }
-        let column = row_use[row];
-        row_use[row] += span;
-        positions[index] = Some((i32::try_from(row).unwrap_or(i32::MAX), column));
+    for item in &grid.items {
+        next_placement(item, columns, &mut row_use);
     }
     let rows = i32::try_from(row_use.len()).unwrap_or(i32::MAX);
     let cell_height = if rows == 0 {
@@ -239,53 +229,74 @@ pub fn solve_grid(
         (inner_height.saturating_sub((rows - 1).saturating_mul(options.gap)) / rows).max(0)
     };
 
-    grid.items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let Some((row, column)) = positions[index] else {
-                return LayoutResult {
-                    id: item.id.clone(),
-                    rect: Rect::default(),
-                    visible: false,
-                };
-            };
-            let span = item.span.max(1).min(columns - column);
-            let cell_x = bounds
-                .x
-                .saturating_add(options.padding.left)
-                .saturating_add(column.saturating_mul(cell_width.saturating_add(options.gap)));
-            let cell_y = bounds
-                .y
-                .saturating_add(options.padding.top)
-                .saturating_add(row.saturating_mul(cell_height.saturating_add(options.gap)));
-            let cell_extent = cell_width
-                .saturating_mul(span)
-                .saturating_add(options.gap.saturating_mul(span - 1));
-            let horizontal = resolve_alignment(options.horizontal, item.spec.horizontal);
-            let vertical = resolve_alignment(options.vertical, item.spec.vertical);
-            let width = if horizontal == Alignment::Stretch {
-                cell_extent
-            } else {
-                clamp_measure(basis(item, true), item.spec.width)
-            };
-            let height = if vertical == Alignment::Stretch {
-                cell_height
-            } else {
-                clamp_measure(basis(item, false), item.spec.height)
-            };
-            LayoutResult {
+    let mut row_use = vec![0_i32];
+    let mut result = Vec::with_capacity(grid.items.len());
+    for item in &grid.items {
+        let Some((row, column)) = next_placement(item, columns, &mut row_use) else {
+            result.push(LayoutResult {
                 id: item.id.clone(),
-                rect: Rect::new(
-                    cell_x.saturating_add(aligned_offset(cell_extent, width, horizontal)),
-                    cell_y.saturating_add(aligned_offset(cell_height, height, vertical)),
-                    width,
-                    height,
-                ),
-                visible: true,
-            }
-        })
-        .collect()
+                rect: Rect::default(),
+                visible: false,
+            });
+            continue;
+        };
+        let span = item.span.max(1).min(columns - column);
+        let cell_x = bounds
+            .x
+            .saturating_add(options.padding.left)
+            .saturating_add(column.saturating_mul(cell_width.saturating_add(options.gap)));
+        let cell_y = bounds
+            .y
+            .saturating_add(options.padding.top)
+            .saturating_add(row.saturating_mul(cell_height.saturating_add(options.gap)));
+        let cell_extent = cell_width
+            .saturating_mul(span)
+            .saturating_add(options.gap.saturating_mul(span - 1));
+        let horizontal = resolve_alignment(options.horizontal, item.spec.horizontal);
+        let vertical = resolve_alignment(options.vertical, item.spec.vertical);
+        let width = if horizontal == Alignment::Stretch {
+            cell_extent
+        } else {
+            clamp_measure(basis(item, true), item.spec.width)
+        };
+        let height = if vertical == Alignment::Stretch {
+            cell_height
+        } else {
+            clamp_measure(basis(item, false), item.spec.height)
+        };
+        result.push(LayoutResult {
+            id: item.id.clone(),
+            rect: Rect::new(
+                cell_x.saturating_add(aligned_offset(cell_extent, width, horizontal)),
+                cell_y.saturating_add(aligned_offset(cell_height, height, vertical)),
+                width,
+                height,
+            ),
+            visible: true,
+        });
+    }
+    result
+}
+
+/// Advances `row_use` by one item and returns its `(row, column)`, or
+/// `None` for a hidden item. Pure in the item sequence, so replaying it
+/// from a fresh `row_use` reproduces the same placements.
+fn next_placement(item: &LayoutItem, columns: i32, row_use: &mut Vec<i32>) -> Option<(i32, i32)> {
+    if !item.spec.visible {
+        return None;
+    }
+    let span = item.span.max(1).min(columns);
+    let mut row = row_use.len() - 1;
+    // span <= columns, so `columns - span` is exact; a saturating sum would accept a full row.
+    while row_use[row] > columns - span {
+        row += 1;
+        if row == row_use.len() {
+            row_use.push(0);
+        }
+    }
+    let column = row_use[row];
+    row_use[row] += span;
+    Some((i32::try_from(row).unwrap_or(i32::MAX), column))
 }
 
 fn solve_linear(
