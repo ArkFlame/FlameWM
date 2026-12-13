@@ -139,7 +139,7 @@ impl ControlServer {
             if let Err(error) = result
                 && !message.get_no_reply()
                 && let Ok(name) = ErrorName::new(error_name(&error))
-                && let Ok(text) = CString::new(error.to_string())
+                && let text = error_reply_text(&error)
             {
                 let _ = pump.send(message.error(&name, &text));
             }
@@ -1085,6 +1085,13 @@ fn to_flame_error(error: ControlError) -> FlameError {
 }
 fn error_name(error: &FlameError) -> &'static str {
     flamewm_control_core::error_name(error.code)
+}
+/// Reply text cannot contain NUL: `CString::new` would fail and the
+/// let-chain in `drain` would silently drop the error reply, leaving the
+/// caller to time out. Replace NULs so the reply (and its code prefix)
+/// always reaches the wire.
+fn error_reply_text(error: &FlameError) -> CString {
+    CString::new(error.to_string().replace('\0', "?")).unwrap_or_default()
 }
 
 fn control_error(code: ErrorCode, message: impl Into<String>) -> ControlError {
