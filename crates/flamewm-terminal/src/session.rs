@@ -138,6 +138,8 @@ impl Session {
 
     /// Resizes the grid and tells the child the new size (TIOCSWINSZ sends SIGWINCH to the foreground group).
     pub fn resize(&mut self, cols: usize, rows: usize, pixel: (u16, u16)) {
+        let cols = cols.clamp(1, u16::MAX as usize);
+        let rows = rows.clamp(1, u16::MAX as usize);
         self.screen.resize(cols, rows);
         let _ = self.pty.resize(PtySize {
             cols: cols as u16,
