@@ -1385,8 +1385,12 @@ impl State {
     }
 
     /// Marks the layer maps as needing one `arrange` before the next work-area read.
+    /// Layer layout changes also move pixels, so this funnels into a paint request:
+    /// without it, an output retirement could rearrange layers on the next
+    /// work-area read while the cached scene still served the old arrangement.
     pub(crate) fn mark_layer_layout_dirty(&self) {
         self.layer_layout_dirty.set(true);
+        self.request_paint();
     }
 
     /// Arranges every layer map once after a layer change. `arrange` walks each layer surface tree
