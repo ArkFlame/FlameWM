@@ -2,19 +2,6 @@ use super::calendar::ACTIVE_TAB_FILL;
 use super::*;
 use crate::taskbar::status::audio::{AUDIO_THUMB_SIZE, AUDIO_TRACK_HEIGHT, AUDIO_TRACK_WIDTH};
 
-pub fn project_audio(
-    document: &mut impl UiDocumentAccess,
-    snapshot: &ShellSnapshot,
-) -> Result<(), String> {
-    project_audio_full(
-        document,
-        snapshot,
-        flamewm_shell_core::status::AudioTab::Devices,
-        flamewm_shell_core::status::AudioSettings::default(),
-        0,
-    )
-}
-
 thread_local! {
     /// Digest of the audio model this thread projected last. The quick-control
     /// host keeps one audio popup document for the process lifetime, so a repeat
