@@ -78,3 +78,10 @@ mimeapps stamp cache · 8c632d8 settings caller gate · d7954e4 media status ·
 bbcb492 network status filter-once · f10768a tray press guard.
 Evidence-correct: icons cache, dock gate, weather/usage hosts, app catalog.
 Running: Ember 95,97 · Luna 96.
+Hover swarm (user-directed): 74e7538 dispatch gating · b2f2823 transition fold ·
+720c063+1b848e6 pager retained · 025d029 region overlap guard · 582853b strip
+cap bound+fallback · 443e281 task-cells signature · b6d3b04 interaction cost
+bypass · 4e15a0e paint_full docs · 7ee687d dock capture docs.
+Verified already-correct: panels redraw, capture consumers, present latch,
+scroll memo bounds, startup callback, XWayland association, damage notify.
+Running: Ember 132,134 · Luna 133.
