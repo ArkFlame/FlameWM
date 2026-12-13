@@ -471,14 +471,18 @@ pub(crate) struct PaintSpan {
 
 pub(crate) type Span = PaintSpan;
 
-/// Every input the emission of one visible node reads: its resolved style, layout box and content
-/// extent, text, text family and shadow gate, progress fill, node backdrop, and its own scroll
-/// state. The style, progress, family, and shadow gate live outside `Style`, so a paint-only
+/// Every input the emission of one visible node reads: its kind, resolved style, layout box and
+/// content extent, text, text family and shadow gate, progress fill, node backdrop, and its own
+/// scroll state. The kind selects the emission branch (background, text, or image), so a node
+/// whose kind changed under an equal style must miss — in particular becoming an image must not
+/// replay the previous kind's commands past the never-memoise-images guard below. The style,
+/// progress, family, and shadow gate live outside `Style`, so a paint-only
 /// revision bump that leaves the style equal must still miss here. Hidden nodes (including
 /// ancestors) emit nothing and are not memoised, and ancestor clips are applied per run outside
 /// the memo. Image nodes are never memoised because their emission reads asset pixels and
 /// revisions.
 struct NodeKey {
+    kind: NodeKind,
     rect: Rect,
     content: Rect,
     text: String,
@@ -505,6 +509,7 @@ impl NodeKey {
         index: u32,
     ) -> Self {
         Self {
+            kind: document.document.nodes[index as usize].kind,
             rect: node_rect(layout, index),
             content: layout.content_extent(index),
             text: document.text_for(index).to_owned(),
@@ -523,7 +528,8 @@ impl NodeKey {
         _interaction: Interaction,
         index: u32,
     ) -> bool {
-        self.blur == document.node_backdrop_blur(index)
+        self.kind == document.document.nodes[index as usize].kind
+            && self.blur == document.node_backdrop_blur(index)
             && self.scroll == document.scroll_offset(index)
             && self.rect == node_rect(layout, index)
             && self.content == layout.content_extent(index)
