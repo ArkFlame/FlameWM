@@ -172,6 +172,12 @@ pub(crate) fn group_for_path(
     home: Option<&Path>,
     xdg_data_home: Option<&Path>,
 ) -> FontGroup {
+    // A relative `HOME` is unset, like an empty one at the scan read: it has
+    // no cwd-independent meaning. Kept, `canonical_any` below would absolutize
+    // the user roots against the current directory and group `fc-list` faces
+    // under it as user fonts; dropped, they fall through to System (or an
+    // absolute `XDG_DATA_HOME/fonts` root).
+    let home = home.filter(|home| home.is_absolute());
     if let Some(home) = home
         && path.starts_with(home.join(".fonts"))
     {
@@ -280,8 +286,8 @@ pub(crate) fn family_from_file_name(file_name: &str) -> Option<String> {
 /// source/destination overlap, while here the key only dedups scan roots,
 /// so a missed dedup costs a skipped-by-visited-set rescan at worst. The
 /// font roots are absolute by construction (literal seeds, `XDG_DATA_HOME`
-/// filtered to absolute paths), except when `HOME` itself is relative;
-/// such a root can reach the fallback. When the current directory is also
+/// and `HOME` filtered to absolute paths); a relative scanned path can
+/// still reach the fallback. When the current directory is also
 /// unavailable, `..` components are kept verbatim in the key instead of
 /// popping an empty base, which would collapse distinct roots such as
 /// `../.fonts` and `.fonts` onto one key (a false dedup). Never panics.
@@ -339,6 +345,9 @@ fn canonical_any(path: &Path) -> PathBuf {
 
 /// Font directories fontconfig would use by default, resolved from the given environment values.
 pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Vec<PathBuf> {
+    // A relative `HOME` is unset (see `group_for_path`): seeding from it
+    // would scan `.fonts`/`.local/share/fonts` under the current directory.
+    let home = home.filter(|home| home.is_absolute());
     let mut directories: Vec<PathBuf> = SYSTEM_FONT_DIRECTORIES.iter().map(PathBuf::from).collect();
     // An unset, empty or relative `XDG_DATA_HOME` is ignored (the spec
     // requires an absolute path), so the `~/.local/share` fallback applies.
