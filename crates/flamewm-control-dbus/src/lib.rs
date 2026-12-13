@@ -1105,9 +1105,21 @@ fn control_error_from_dbus(error: dbus::Error) -> ControlError {
     const DBUS_TIMEOUT_NAME: &str = "org.freedesktop.DBus.Error.Timeout";
     let name = error.name().map(str::to_owned);
     let message = error.to_string();
+    // `dbus::Error`'s Display prefixes the error name (`name: Code: message`),
+    // so strip it before the token lookup; otherwise the token is the full
+    // name and colliding codes (Timeout/IoFailure/EngineRejected) fall
+    // through to the name-only decode below.
+    let text = name
+        .as_deref()
+        .and_then(|name| {
+            message
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(": "))
+        })
+        .unwrap_or(&message);
     let code = match name.as_deref() {
         Some(DBUS_TIMEOUT_NAME) => ErrorCode::Timeout,
-        Some(name) => code_from_error_text(name, &message)
+        Some(name) => code_from_error_text(name, text)
             .or_else(|| error_code_for_name(name))
             .unwrap_or(ErrorCode::Unavailable),
         None => ErrorCode::Unavailable,
