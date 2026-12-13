@@ -10,7 +10,9 @@ impl ShellLoop {
         let Some(tray) = self.tray.clone() else {
             return;
         };
-        let opened = tray.borrow_mut().take_menu_ready();
+        let opened = tray
+            .borrow_mut()
+            .take_menu_ready_gated(self.game_mode.active());
         if let Some(menu) = opened {
             // A second right-click on the item whose popup is already open toggles it
             // closed instead of re-projecting the same rows over the stale hover state
@@ -33,7 +35,7 @@ impl ShellLoop {
             }
         }
         // Game mode gates the repaint: the change stays pending (one coalesced projection) and
-        // lands on the first tick after exit. Menu opens above are not gated.
+        // lands on the first tick after exit. Menu opens above are gated too (dropped, not deferred).
         let due = {
             let host = tray.borrow();
             crate::tray_host::tray_projection_due(host.is_dirty(), self.game_mode.active())

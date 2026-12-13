@@ -167,6 +167,15 @@ pub const fn tray_projection_due(dirty: bool, game_mode_active: bool) -> bool {
     dirty && !game_mode_active
 }
 
+/// Pure menu-open policy: a pending tray menu never opens while game mode is active. Unlike a
+/// tray projection, which stays pending and coalesces until exit, a menu request is not
+/// deferred: its pointer and layout were captured before the game took focus and are stale by
+/// exit, so the gated path drops the request instead of queueing a stale popup.
+#[must_use]
+pub const fn tray_menu_due(game_mode_active: bool) -> bool {
+    !game_mode_active
+}
+
 /// A right-click waiting for its item's `GetLayout` reply.
 struct MenuRequest {
     key: ItemKey,
@@ -448,6 +457,31 @@ impl TrayHost {
                 .as_ref()
                 .map(|request| request.requested_at),
         )
+    }
+
+    /// Game-mode-gated variant of [`Self::next_deadline`]: while game mode is active no expiry
+    /// wake is armed, so a silent item cannot fall back to its own `ContextMenu` over the game.
+    /// The pending request is dropped by [`Self::take_menu_ready_gated`], not deferred.
+    #[must_use]
+    pub fn next_deadline_gated(&self, game_mode_active: bool) -> Option<Instant> {
+        tray_menu_due(game_mode_active)
+            .then(|| self.next_deadline())
+            .flatten()
+    }
+
+    /// Game-mode-gated variant of [`Self::take_menu_ready`]: during game mode a pending
+    /// request -- whether its layout reply just arrived or its wait just expired -- is
+    /// cancelled and discarded, mirroring the vanished-entry path, instead of opening a
+    /// popup (or invoking the item's `ContextMenu` at the stale pre-game pointer) over the
+    /// fullscreen game. The user can right-click again after game mode exits.
+    pub fn take_menu_ready_gated(&mut self, game_mode_active: bool) -> Option<TrayMenuOpen> {
+        if tray_menu_due(game_mode_active) {
+            return self.take_menu_ready();
+        }
+        if let Some(request) = self.menu_request.take() {
+            self.watcher.cancel_layout(&request.key);
+        }
+        None
     }
 
     /// Takes the layout of a pending right-click. A malformed or empty layout, a failed
