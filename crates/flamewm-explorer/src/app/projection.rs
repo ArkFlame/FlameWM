@@ -272,6 +272,15 @@ fn breadcrumbs_cached(path:&Path)->Rc<Vec<(String,PathBuf)>> {
     })
 }
 
+// Leading-crumb fold for the address bar, keyed by path and window width. Measuring a candidate
+// fold lays the document out, and both key parts change only on navigation or resize.
+thread_local! {
+    static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,usize)>>=const { RefCell::new(None) };
+}
+/// Right inset of the address field's content box: 9px padding plus the 1px border
+/// (`ui/explorer/explorer.css` `.field`).
+const ADDRESS_CONTENT_INSET:f32=10.0;
+
 /// Row text depends only on the entry itself, so it is formatted when the entry at a slot changes
 /// instead of on every frame. `day` keeps the relative "Today"/"Yesterday" label correct at midnight.
 struct LabelKey {
@@ -497,20 +506,12 @@ impl ExplorerApp {
             _=>{let address=cached_address(tab.path()); doc.text_ref("address-text",address.as_str())?;}
         }
         let crumbs:Option<Rc<Vec<(String,PathBuf)>>>=if self.edit.is_none() {Some(breadcrumbs_cached(tab.path()))} else {None};
-        for (slot,id) in ids.crumbs.iter().enumerate().take(BREADCRUMB_SLOTS) {
-            let crumb=crumbs.as_ref().and_then(|crumbs|crumbs.get(slot));
-            doc.visible(id,crumb.is_some())?;
-            if let Some((label,path))=crumb {
-                doc.text_ref(id,label)?;
-                // A breadcrumb under an internal drag shows the drop-target fill, like a sidebar place.
-                let drop_here=self.drop_folder.as_deref()==Some(path.as_path());
-                doc.background(id,if drop_here {self.theme.selected()} else {self.theme.clear()})?;
+        match crumbs.as_deref() {
+            Some(crumbs) if !crumbs.is_empty()=>{
+                let fold=self.crumb_fold(&mut *doc,crumbs,tab.path(),&ids)?;
+                self.project_crumbs(&mut *doc,crumbs,fold,&ids)?;
             }
-        }
-        // A non-clickable "/" between segments. The root segment already is "/", so no separator follows it.
-        for (slot,id) in ids.crumb_seps.iter().enumerate().take(BREADCRUMB_SLOTS) {
-            let shown=crumb_separator_shown(crumbs.as_ref().map(|crumbs|crumbs.as_slice()),slot);
-            doc.visible(id,shown)?;
+            _=>self.project_crumbs(&mut *doc,&[],0,&ids)?,
         }
         doc.visible("address-text",crumbs.as_ref().is_none_or(|crumbs|crumbs.is_empty()))?;
         doc.background("address-text",if matches!(self.edit,Some(EditMode::Path)) && self.field.has_selection() {self.theme.selection_fill()} else {self.theme.clear()})?;
@@ -727,6 +728,79 @@ impl ExplorerApp {
             doc.position("context-popup",left.min(self.window.0-210.0).max(0.0),y.min(self.window.1-height).max(0.0))?;
         }
         CHROME_KEY.with(|key|key.set(Some(chrome)));
+        Ok(())
+    }
+
+    /// Leading crumbs folded into the "…" slot: 0 shows every crumb; `fold > 0` hides slots
+    /// `0..fold-1`, shows "…" in slot `fold-1` and shows the rest. Slot `fold-1` keeps its own
+    /// action, so the chevron navigates to the deepest folded ancestor and repeated clicks walk
+    /// up the path. The last crumb is never folded. Cached by path and window width: measuring a
+    /// candidate fold lays the document out, and those are the inputs that change on navigation
+    /// or resize. A font-setting change keeps the cached fold until the next navigation or
+    /// resize, so the bar can over- or under-fold for that one path until then.
+    fn crumb_fold(
+        &self,doc:&mut impl UiDocumentAccess,crumbs:&[(String,PathBuf)],
+        path:&Path,ids:&IdTables,
+    )->Result<usize,String>{
+        let width=self.window.0.to_bits();
+        let cached=CRUMB_FOLD.with(|cell|{
+            cell.borrow().as_ref()
+                .filter(|(cached,key,_)|cached.as_path()==path && *key==width)
+                .map(|(_,_,fold)|*fold)
+        });
+        if let Some(fold)=cached {return Ok(fold);}
+        // Keep the address visibility used for this measurement in step with the width checked
+        // below; the projection writes the same values again later.
+        doc.visible("address",self.window.0>=480.0)?;
+        doc.visible("address-text",false)?;
+        // `breadcrumbs` already drops ancestors above the six slots: fold at least one slot so
+        // the chevron that reaches them is present even when the deepest six crumbs fit.
+        let max_fold=crumbs.len().saturating_sub(1);
+        let mut fold=usize::from(path.components().count()>crumbs.len()).min(max_fold);
+        self.project_crumbs(&mut *doc,crumbs,fold,ids)?;
+        while fold<max_fold && !self.crumb_last_fits(&*doc,crumbs.len()-1,ids) {
+            fold+=1;
+            self.project_crumbs(&mut *doc,crumbs,fold,ids)?;
+        }
+        CRUMB_FOLD.with(|cell|*cell.borrow_mut()=Some((path.to_path_buf(),width,fold)));
+        Ok(fold)
+    }
+
+    /// Whether the last crumb's right edge stays inside the address field's content box. A
+    /// missing box means the address bar is not laid out at this width, which folds nothing.
+    fn crumb_last_fits(&self,doc:&impl UiDocumentAccess,slot:usize,ids:&IdTables)->bool {
+        let viewport=(self.window.0,self.window.1);
+        let Some((ax,_,aw,_))=doc.layout_box("address",viewport) else {return true};
+        let Some((cx,_,cw,_))=doc.layout_box(&ids.crumbs[slot],viewport) else {return true};
+        cx+cw<=ax+aw-ADDRESS_CONTENT_INSET
+    }
+
+    /// Writes one breadcrumb view: labels, visibility and separator visibility for `fold`.
+    fn project_crumbs(
+        &self,doc:&mut impl UiDocumentAccess,crumbs:&[(String,PathBuf)],fold:usize,ids:&IdTables,
+    )->Result<(),String>{
+        for (slot,id) in ids.crumbs.iter().enumerate().take(BREADCRUMB_SLOTS) {
+            let crumb=crumbs.get(slot);
+            let shown=crumb.is_some() && (fold==0 || slot>=fold || slot+1==fold);
+            doc.visible(id,shown)?;
+            if shown && let Some((label,path))=crumb {
+                // The chevron replaces the deepest folded label but keeps that slot's action.
+                doc.text_ref(id,if fold>0 && slot+1==fold {"…"} else {label.as_str()})?;
+                // A breadcrumb under an internal drag shows the drop-target fill, like a sidebar place.
+                let drop_here=self.drop_folder.as_deref()==Some(path.as_path());
+                doc.background(id,if drop_here {self.theme.selected()} else {self.theme.clear()})?;
+            }
+        }
+        // A non-clickable "/" between segments. The root segment already is "/", so no separator
+        // follows it; the chevron is not root, so one separator follows it.
+        for (slot,id) in ids.crumb_seps.iter().enumerate().take(BREADCRUMB_SLOTS) {
+            let shown=if fold==0 || slot>fold {
+                crumb_separator_shown(Some(crumbs),slot)
+            } else {
+                slot==fold && crumbs.get(slot).is_some()
+            };
+            doc.visible(id,shown)?;
+        }
         Ok(())
     }
 
