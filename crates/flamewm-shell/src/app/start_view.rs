@@ -81,6 +81,7 @@ impl ShellLoop {
             self.start_scroll = 0;
             self.start_selection.reset();
             self.start_session_highlight = None;
+            self.start_session_painted = None;
             // `start_highlight` is deliberately kept: the selection pass below clears the slot
             // it painted through its delta. Forgetting it here would strand that fill on a slot
             // the fresh projection has already rebound to another application.
@@ -303,6 +304,7 @@ impl ShellLoop {
         // Keyboard navigation over app rows owns the one highlight: any session-row
         // identity left by an earlier pointer hover steps aside.
         self.start_session_highlight = None;
+        self.start_session_painted = None;
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
         // list serves both the edge test and the header map.
@@ -606,6 +608,7 @@ impl ShellLoop {
         if self.start_session_highlight != Some(row) {
             self.reset_start_selection(runtime)?;
             self.start_session_highlight = Some(row);
+            self.project_start_selection(runtime)?;
         }
         Ok(())
     }
@@ -713,6 +716,18 @@ impl ShellLoop {
                 highlighted_kind,
             )
         })?;
+        // Session rows share the one-highlight rule: paint only the delta from the
+        // last painted session row, on the flyout surface the rows live in.
+        let session_painted = self.start_session_painted.map(|row| row.index());
+        let session_current = self.start_session_highlight.map(|row| row.index());
+        runtime.with_document(self.surfaces.start_flyout, |document| {
+            async_projection::project_start_session_delta(
+                document,
+                session_painted,
+                session_current,
+            )
+        })?;
+        self.start_session_painted = self.start_session_highlight;
         // One selection visual at a time: the open category's rail fill steps aside while an app
         // row owns the highlight (keyboard or pointer) and returns once the highlight clears.
         let category = self.start_category;
