@@ -63,6 +63,11 @@ impl HelperSurfaces {
             QuickControlKind::Weather => (WEATHER_ARTIFACT, WEATHER_POPUP_TITLE),
         };
         let handle = create_surface(runtime, bytes, title)?;
+        if kind == QuickControlKind::Audio {
+            // A fresh document must not inherit the previous document's
+            // projection digest (see the `LAST_AUDIO_PROJECTION` audit note).
+            crate::projection::reset_audio_projection_cache();
+        }
         self.handles[Self::slot(kind)] = Some(handle);
         Ok(handle)
     }

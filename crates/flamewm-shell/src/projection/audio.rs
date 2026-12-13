@@ -14,9 +14,10 @@ thread_local! {
     /// these caches by the access pointer would be unsound. Correctness rests
     /// on the surface owner instead: `HelperSurfaces::ensure` decodes the audio
     /// document once, close only unmaps it, and it is destroyed only at
-    /// shutdown (`quick_controls/host/surfaces.rs`). No in-process recreation
-    /// or `replace_document` path exists for this surface. If one is added, it
-    /// must call [`reset_audio_projection_cache`] before re-projecting.
+    /// shutdown (`quick_controls/host/surfaces.rs`). No `replace_document`
+    /// path exists for this surface, and `ensure` calls
+    /// [`reset_audio_projection_cache`] on every actual (re)creation, so a
+    /// decode after a drained shutdown cannot inherit a stale digest.
     static LAST_AUDIO_PROJECTION: std::cell::RefCell<Option<u64>> =
         const { std::cell::RefCell::new(None) };
     /// Last focus ring painted by [`project_audio_focus`]: (focus, rows,
@@ -55,12 +56,10 @@ fn audio_projection_digest(
 }
 
 /// Clears this thread's audio projection caches, forcing the next projection
-/// onto any document to write in full. Tests call it for each freshly decoded
-/// document (see `AudioRecorder::new`); a future production path that recreates
-/// or replaces the audio document in-process must call it at the recreation
-/// site (see the `LAST_AUDIO_PROJECTION` audit note).
-#[allow(dead_code)]
-fn reset_audio_projection_cache() {
+/// onto any document to write in full. `HelperSurfaces::ensure` calls it when
+/// it actually creates the audio surface; tests call it for each freshly
+/// decoded document (see `AudioRecorder::new`).
+pub fn reset_audio_projection_cache() {
     LAST_AUDIO_PROJECTION.with(|last| *last.borrow_mut() = None);
     LAST_AUDIO_FOCUS.with(|last| *last.borrow_mut() = None);
 }
