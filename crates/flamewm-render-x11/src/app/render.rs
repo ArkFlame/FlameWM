@@ -462,6 +462,18 @@ impl X11App {
             } else {
                 plan_region_paint(plan_input)
             };
+            // An identical interaction-only command stream has nothing to repaint, but only when
+            // the backbuffer is still a valid base: a latched full redraw, a viewport change, a
+            // backdrop swap or an invalid base keeps whatever `plan_region_paint` decided.
+            if interaction_regions.as_ref().is_some_and(Vec::is_empty)
+                && plan_input.viewport_unchanged
+                && !plan_input.backdrops
+                && plan_input.surface_backdrop_unchanged
+                && !plan_input.full_latched
+                && plan_input.base_valid
+            {
+                plan = RedrawPlan::Skip;
+            }
             if let RedrawPlan::Region(region) = plan {
                 if let Some(regions) = interaction_regions {
                     strips = regions;

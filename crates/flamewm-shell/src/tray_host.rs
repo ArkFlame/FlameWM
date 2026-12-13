@@ -578,6 +578,18 @@ impl TrayHost {
         // An item with a dbusmenu object shows its entries in the panel popup; its own
         // ContextMenu call is the fallback when the layout is unavailable.
         if let (PointerButton::Secondary, Some(path)) = (button, menu_path) {
+            if self.menu_request.as_ref().is_some_and(|request| {
+                request.key == key && request.menu_path == path
+            }) {
+                // A second click on the same item while GetLayout is pending must not replace
+                // the request whose reply the existing deadline is already tracking.
+                return true;
+            }
+            if let Some(request) = self.menu_request.take() {
+                // Only one layout request is tracked. Cancel its watcher state before routing a
+                // new item, or a late reply could be mistaken for the replacement request.
+                self.watcher.cancel_layout(&request.key);
+            }
             match self.watcher.request_layout(&key, &path) {
                 Ok(()) => {
                     self.menu_request = Some(MenuRequest {

@@ -1740,7 +1740,7 @@ pub(crate) fn diff_command_regions_at(
             }
         }
     }
-    Some(regions)
+    Some(disjoint_union(regions))
 }
 
 /// [`diff_region_at`] for an unscaled frame.
