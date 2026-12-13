@@ -295,6 +295,32 @@ impl Watcher {
         );
         fresh.set_docs(docs);
         self.watch_all(fd, roots, &fresh.entries);
+        // A deferred rebuild can land on the state the already-committed batch
+        // reached (no lost event actually diverged). Installing the fresh walk
+        // would then republish identical content: a second revision bump and
+        // `on_change` for no observable change, which `commit` avoids by
+        // reporting no-ops. Paths are unique in both indexes, so equality of
+        // the path-sorted entries (plus `truncated`; `doc_paths` was just
+        // copied from the current index) is content equality, whatever the
+        // walk order. Entries and watches need no such guard: `upsert` is
+        // keyed by path, the rebuild replaces the whole index, and watches
+        // were cleared above before `watch_all` re-added them by descriptor.
+        let unchanged = {
+            let current = shared.read();
+            current.truncated == fresh.truncated
+                && current.doc_paths == fresh.doc_paths
+                && current.entries.len() == fresh.entries.len()
+                && {
+                    let mut old: Vec<&Entry> = current.entries.iter().collect();
+                    let mut new: Vec<&Entry> = fresh.entries.iter().collect();
+                    old.sort_by(|a, b| a.path.cmp(&b.path));
+                    new.sort_by(|a, b| a.path.cmp(&b.path));
+                    old == new
+                }
+        };
+        if unchanged {
+            return false;
+        }
         *shared.write() = fresh;
         true
     }
