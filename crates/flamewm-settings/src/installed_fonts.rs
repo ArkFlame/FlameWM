@@ -185,7 +185,18 @@ pub(crate) fn family_from_file_name(file_name: &str) -> Option<String> {
 /// path, or an unreadable root) the path is absolutized against the current
 /// directory — `/` for absolute paths — and the tail applied lexically, so
 /// `./`/`../` spellings of a missing relative root still dedup together.
-/// `PathBuf::pop` on the root is a no-op, giving the `..` clamp. Never panics.
+/// `PathBuf::pop` on the root is a no-op, giving the `..` clamp.
+///
+/// Intentional divergence from `build_tree`, which panics when a relative
+/// path cannot be absolutized: there a degraded key would silently miss a
+/// source/destination overlap, while here the key only dedups scan roots,
+/// so a missed dedup costs a skipped-by-visited-set rescan at worst. The
+/// font roots are absolute by construction (literal seeds, `XDG_DATA_HOME`
+/// filtered to absolute paths), except when `HOME` itself is relative;
+/// such a root can reach the fallback. When the current directory is also
+/// unavailable, `..` components are kept verbatim in the key instead of
+/// popping an empty base, which would collapse distinct roots such as
+/// `../.fonts` and `.fonts` onto one key (a false dedup). Never panics.
 fn canonical_any(path: &Path) -> PathBuf {
     use std::path::Component;
 
@@ -217,7 +228,22 @@ fn canonical_any(path: &Path) -> PathBuf {
     let mut resolved = if path.is_absolute() {
         PathBuf::from("/")
     } else {
-        std::env::current_dir().unwrap_or_default()
+        match std::env::current_dir() {
+            Ok(current_dir) => current_dir,
+            Err(_) => {
+                let mut key = PathBuf::new();
+                for component in path.components() {
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => key.push(".."),
+                        Component::Normal(name) => key.push(name),
+                        Component::RootDir => key.push("/"),
+                        Component::Prefix(prefix) => key.push(prefix.as_os_str()),
+                    }
+                }
+                return key;
+            }
+        }
     };
     apply(&mut resolved, path);
     resolved
@@ -527,7 +553,8 @@ pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
 /// The picker rows for `fonts` filtered by `query` (case-insensitive substring). Groups keep the fixed order
 /// System, `~/.fonts`, `~/.local/share/fonts`; a group with no matches is left out.
 pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow> {
-    let needle = query.trim().to_lowercase();
+    let needle = query.trim();
+    let folded_needle = (!needle.is_ascii()).then(|| needle.to_lowercase());
     // Bucket in one pass: the per-group scan lowercased every family once per group, so each
     // keystroke allocated three folded copies of every font name.
     let mut grouped: Vec<(FontGroup, Vec<&str>)> = FontGroup::ALL
@@ -548,7 +575,9 @@ pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow
                 .windows(needle.len())
                 .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
         } else {
-            font.family.to_lowercase().contains(&needle)
+            font.family
+                .to_lowercase()
+                .contains(folded_needle.as_deref().unwrap_or(needle))
         };
         if matches {
             members.push(font.family.as_str());
