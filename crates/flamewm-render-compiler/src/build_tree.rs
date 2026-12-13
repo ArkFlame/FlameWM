@@ -39,26 +39,54 @@ fn check_dest_collision(target: &Path, want_dir: bool, source: &Path) {
 /// Canonicalize `path`, resolving a not-yet-created tail against the
 /// nearest existing ancestor (whose canonical form resolves symlinks
 /// and `.`/`..`), so overlap is caught before `dest` is created.
+///
+/// The tail is applied lexically: `.` is dropped and `..` pops one
+/// component (never above the root). This matters when `..` follows a
+/// not-yet-created component (`/a/nope/../src`): the kernel rejects
+/// that prefix, so no ancestor at or past `..` canonicalizes, and the
+/// old parent/`file_name` walk stopped at the trailing `..`
+/// (`file_name` is `None` there), returning the raw path. Overlap was
+/// then missed and `create_dir_all` created the real destination
+/// inside the source. `..` after a symlink-loop component is likewise
+/// lexical here; creation later fails with `ELOOP` and panics with
+/// context, so no recursion follows. `Path::starts_with` in the caller
+/// compares whole components, so `/a/bc` is not inside `/a/b`; `.` and
+/// `/` canonicalize directly in the ancestor loop.
 fn canonical_any(path: &Path) -> PathBuf {
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path;
-    loop {
-        if let Ok(canonical) = current.canonicalize() {
+    use std::path::Component;
+
+    fn apply(resolved: &mut PathBuf, tail: &Path) {
+        for component in tail.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(name) => resolved.push(name),
+                Component::RootDir => *resolved = PathBuf::from("/"),
+                Component::Prefix(prefix) => {
+                    *resolved = PathBuf::from(prefix.as_os_str());
+                }
+            }
+        }
+    }
+
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
             let mut resolved = canonical;
-            for component in rest.iter().rev() {
-                resolved.push(component);
+            if let Ok(tail) = path.strip_prefix(ancestor) {
+                apply(&mut resolved, tail);
             }
             return resolved;
         }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                current = parent;
-            }
-            _ => break,
-        }
     }
-    std::env::current_dir().unwrap_or_default().join(path)
+    let mut resolved = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    apply(&mut resolved, path);
+    resolved
 }
 
 /// Panic if `source` and `dest` overlap in either direction. A dest
