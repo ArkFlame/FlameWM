@@ -17,6 +17,29 @@ pub(crate) enum SessionRow {
 }
 
 impl SessionRow {
+    /// All session rows in projection order.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Lock,
+        Self::Logout,
+        Self::Suspend,
+        Self::Hibernate,
+        Self::Reboot,
+        Self::Shutdown,
+    ];
+
+    /// Whether the session advertises this row (mirrors the flyout projection's
+    /// per-row `visible` flags in `project_start_power`).
+    fn available(self, session: flamewm_api::session::SessionCapabilities) -> bool {
+        match self {
+            Self::Lock => session.lock,
+            Self::Logout => session.logout,
+            Self::Suspend => session.suspend,
+            Self::Hibernate => session.hibernate,
+            Self::Reboot => session.reboot,
+            Self::Shutdown => session.shutdown,
+        }
+    }
+
     /// The row named by a session-row action id (`start-session-lock`, and so on), in
     /// the order the rail projection emits them.
     pub(crate) fn for_action(action: &str) -> Option<Self> {
@@ -291,8 +314,28 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// Moves the keyboard selection through the visible Start rows (clamped, no wrap).
-    /// At the top/bottom visible row, keyboard movement scrolls the list one row instead.
+    /// Session rows the keyboard may land on: the same rows the flyout projects
+    /// (Power category only, never while searching or in All Programs), filtered
+    /// to the actions the session advertises, in projection order.
+    pub(crate) fn visible_start_session_rows(&self) -> Vec<SessionRow> {
+        if self.start_category != StartCategory::Power
+            || !self.start_query.trim().is_empty()
+            || self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
+        {
+            return Vec::new();
+        }
+        let session = self.shell.snapshot().session;
+        SessionRow::ALL
+            .into_iter()
+            .filter(|row| row.available(session))
+            .collect()
+    }
+
+    /// Moves the keyboard selection through the visible Start rows (clamped, no wrap
+    /// within the app rows). At the top/bottom visible row, keyboard movement scrolls
+    /// the list one row instead; when the list cannot scroll further, movement past
+    /// the last app row enters the visible session rows in order, and movement past
+    /// the last session row wraps back to the app rows.
     pub(crate) fn move_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -301,10 +344,24 @@ impl ShellLoop {
         if delta == 0 {
             return Ok(());
         }
-        // Keyboard navigation over app rows owns the one highlight: any session-row
-        // identity left by an earlier pointer hover steps aside.
-        self.start_session_highlight = None;
-        self.start_session_painted = None;
+        let step = delta.signum();
+        let sessions = self.visible_start_session_rows();
+        // A session row already owns the highlight (pointer hover, or an earlier
+        // keyboard step): step within the session rows. Leaving either end wraps
+        // back to the app rows below; the painted identity is kept so the next
+        // selection pass clears the old session row's tint.
+        if let Some(row) = self.start_session_highlight {
+            let next = sessions
+                .iter()
+                .position(|candidate| *candidate == row)
+                .map(|pos| pos as isize + step)
+                .filter(|next| *next >= 0 && (*next as usize) < sessions.len());
+            if let Some(next) = next {
+                self.start_session_highlight = Some(sessions[next as usize]);
+                return self.project_start_selection(runtime);
+            }
+            self.start_session_highlight = None;
+        }
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
         // list serves both the edge test and the header map.
@@ -316,9 +373,29 @@ impl ShellLoop {
             } else {
                 cursor == 0
             };
-            if at_edge && self.scroll_start_list(runtime, delta.signum())? {
+            if at_edge && self.scroll_start_list(runtime, step)? {
                 return Ok(());
             }
+        }
+        // Past the last app row (forward), or with no app rows at all (the Power
+        // flyout lists only session rows): the session rows take the highlight.
+        // Backward entry from no selection lands on the last session row, mirroring
+        // the wrap at the far end.
+        let past_last_app = match self.start_selection.highlighted() {
+            Some(cursor) => {
+                delta > 0 && selectable.iter().skip(cursor + 1).all(|row| !*row)
+            }
+            None => !selectable.iter().any(|row| *row),
+        };
+        if past_last_app && !sessions.is_empty() {
+            let row = if delta > 0 {
+                sessions[0]
+            } else {
+                sessions[sessions.len() - 1]
+            };
+            self.start_selection.reset();
+            self.start_session_highlight = Some(row);
+            return self.project_start_selection(runtime);
         }
         let mut changed = false;
         for _ in 0..count {
