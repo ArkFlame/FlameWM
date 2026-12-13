@@ -182,7 +182,15 @@ pub fn project_network_full(
     document.visible("network-connected-row", connected.is_some())?;
     document.visible("network-connected", connected.is_some())?;
     if let Some(popover) = popover {
-        let sentence = connection_sentence(&snapshot.system);
+        // The dedicated connected row above already names the connection; repeating
+        // "Connected to X" in the subtitle would render the same state twice. The
+        // sentence stays for every state without that row (and when the search
+        // filter hides the row, this subtitle is the only place naming it).
+        let sentence = if connected.is_some() {
+            Cow::Borrowed("")
+        } else {
+            connection_sentence(&snapshot.system)
+        };
         document.text_ref("wifi-connected-name", &sentence)?;
         // The label stays static; the query lives inside the input box so the
         // layout never shifts while typing.
@@ -313,7 +321,15 @@ pub fn project_network_full(
             }
         }
     } else {
-        let sentence = connection_sentence(&snapshot.system);
+        // The dedicated connected row above already names the connection; repeating
+        // "Connected to X" in the subtitle would render the same state twice. The
+        // sentence stays for every state without that row (and when the search
+        // filter hides the row, this subtitle is the only place naming it).
+        let sentence = if connected.is_some() {
+            Cow::Borrowed("")
+        } else {
+            connection_sentence(&snapshot.system)
+        };
         document.text_ref("wifi-connected-name", &sentence)?;
         for index in 0..crate::taskbar::status::network::NETWORK_SLOT_COUNT {
             slot_id.clear();
@@ -335,10 +351,12 @@ pub fn project_network_full(
             document.visible(&format!("network-saved-row-{}", index + 1), false)?;
         }
     }
-    // `NetworkView::visible` is the availability matrix: hidden only when Unavailable.
+    // `NetworkView::visible` is the availability matrix: hidden only when Unavailable,
+    // or when the dedicated connected row already renders the connection (above).
     document.visible(
         "wifi-connected-name",
-        network.availability != flamewm_api::system::ServiceAvailability::Unavailable,
+        network.availability != flamewm_api::system::ServiceAvailability::Unavailable
+            && connected.is_none(),
     )?;
     Ok(())
 }

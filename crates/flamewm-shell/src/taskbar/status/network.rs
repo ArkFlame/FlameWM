@@ -16,6 +16,9 @@ pub const NETWORK_SLOT_COUNT: usize = 8;
 pub struct NetworkRowView {
     pub slot: usize,
     pub path: String,
+    /// `NetworkManager` interface owning the scan (`NetworkSnapshot::interface`); empty when
+    /// unknown. Identity only — selection stays keyed by AP `path`, never by this or the SSID.
+    pub interface: String,
     pub label: String,
     pub strength_percent: u8,
     pub secured: bool,
@@ -118,6 +121,7 @@ pub fn project_visible_rows(
         .map(|(slot, access_point)| NetworkRowView {
             slot,
             path: access_point.path.clone(),
+            interface: network.interface.clone(),
             label: row_label(access_point).to_owned(),
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
@@ -199,6 +203,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
         Some(access_point) => NetworkRowView {
             slot: 0,
             path: access_point.path.clone(),
+            interface: network.interface.clone(),
             label: label_for(&access_point.ssid),
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
@@ -209,6 +214,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
         None => NetworkRowView {
             slot: 0,
             path: network.active_access_point_path.clone(),
+            interface: network.interface.clone(),
             label: label_for(&network.label),
             strength_percent: network.strength_percent.min(100),
             secured: false,
@@ -250,6 +256,7 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
         .map(|(slot, access_point)| NetworkRowView {
             slot,
             path: access_point.path.clone(),
+            interface: network.interface.clone(),
             label: if access_point.ssid.is_empty() {
                 "Hidden network".to_owned()
             } else {

@@ -100,6 +100,9 @@ pub struct NetworkSnapshot {
     /// Object path of the access point the wireless device is connected to (empty when none).
     /// Additive: defaults to empty; compare against `NetworkAccessPointSnapshot::path`.
     pub active_access_point_path: String,
+    /// `NetworkManager` `Device.Interface` name of the wireless device owning the scan
+    /// (for example `wlan0`); empty when unknown. Additive: defaults to empty.
+    pub interface: String,
     pub access_points: Vec<NetworkAccessPointSnapshot>,
     pub pending_secret: Option<NetworkSecretRequestSnapshot>,
     /// `VPN` and `WireGuard` profiles, sorted by id. Additive: defaults to empty.
@@ -140,6 +143,7 @@ impl Default for NetworkSnapshot {
             networking_enabled: false,
             active_path: String::new(),
             active_access_point_path: String::new(),
+            interface: String::new(),
             access_points: Vec::new(),
             pending_secret: None,
             vpn_profiles: Vec::new(),
@@ -426,6 +430,9 @@ pub struct AudioMuteAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub path: String,
+    /// Adapter name owning this device object (the `hciN` segment of `path`, for example
+    /// `hci0`); empty when unknown. Additive: defaults to empty.
+    pub adapter: String,
     pub address: String,
     /// `Alias`, falling back to `Name`; empty when `BlueZ` sent neither.
     pub name: String,
@@ -438,6 +445,9 @@ pub struct BluetoothDevice {
 /// when no adapter object exists, in which case the UI hides Bluetooth controls.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BluetoothSnapshot {
+    /// Adapter object path as last reported by `BlueZ` (for example `/org/bluez/hci0`);
+    /// empty when no adapter object exists. Additive: defaults to empty.
+    pub adapter_path: String,
     pub available: bool,
     pub powered: bool,
     /// The adapter radio is disabled by an rfkill soft or hard block.
