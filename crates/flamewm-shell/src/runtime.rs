@@ -73,6 +73,11 @@ pub struct ShellSnapshot {
     pub system: Rc<SystemSnapshot>,
 }
 
+/// Zero generation/revision counters in the empty snapshot are safe
+/// defaults, not first-snapshot cache keys: counters are stamped into
+/// interaction tokens, while topology, quick-controls and placement
+/// caches compare full content (or start empty) when counters match, so
+/// a first live snapshot with counter zero is never skipped.
 impl Default for ShellSnapshot {
     fn default() -> Self {
         Self {
