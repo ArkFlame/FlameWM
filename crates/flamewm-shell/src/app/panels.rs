@@ -437,7 +437,7 @@ impl ShellLoop {
             }
         }
         // Sync BEFORE next open/projection; refusal keeps old context.
-        let handles_before = self.surfaces.panel_handles();
+        let panels_before = self.surfaces.panel_outputs();
         match self.surfaces.sync_panel_context(runtime, snapshot) {
             Ok(true) => (),
             Ok(false) => {
@@ -491,12 +491,16 @@ impl ShellLoop {
         // displayed time is unchanged. Only a panel created by the context
         // sync above starts from the template with default clock text, so
         // only then must the cached value not suppress the next tick.
-        if self
-            .surfaces
-            .panel_handles()
+        // Compare (output, handle) pairs, not handles alone: a handle
+        // recycled for a different output would pass a handle-only
+        // `contains` check even though the new panel starts from the
+        // template. A pure geometry update keeps every pair, so the tick
+        // cadence optimization above is preserved.
+        let panels_after = self.surfaces.panel_outputs();
+        let created = panels_after
             .iter()
-            .any(|handle| !handles_before.contains(handle))
-        {
+            .any(|pair| !panels_before.contains(pair));
+        if created {
             self.clock_text_cache.clear();
         }
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
