@@ -45,7 +45,8 @@ fn task_icon_name(
     // of this app instead of evicting them, so alternating icon names hit the
     // cache instead of re-resolving and re-allocating on every projection.
     // `sync_applications` clears the cache whenever the application list
-    // changes, which bounds stale entries.
+    // changes, and the content sync prunes ids no live task uses, which
+    // bounds stale entries.
     resolved.push(ResolvedTaskIcon {
         app_id: state.app_id.clone(),
         icon_in: state.icon_name.clone(),
@@ -404,6 +405,17 @@ impl TaskContent {
         }
         if entries_changed {
             self.entries.clone_from(&snapshot.panels.tasks);
+            // Bound `resolved` by live task app ids: a closed window's entry
+            // would otherwise survive until the installed application list
+            // changes, so open/close churn with distinct WM_CLASS-derived
+            // ids grows the cache without bound.
+            let live: std::collections::HashSet<&str> = snapshot
+                .panels
+                .tasks
+                .iter()
+                .map(|entry| entry.app_id.as_str())
+                .collect();
+            resolved.retain(|entry| live.contains(entry.app_id.as_str()));
         }
         if windows_changed {
             self.windows.clone_from(&snapshot.windows);
