@@ -471,6 +471,8 @@ pub(super) fn parse_property_dict(
 
 pub(super) struct DeviceProperties {
     pub(super) is_wifi: bool,
+    /// `Interface` (e.g. `wlan0`); empty when NM did not report it.
+    pub(super) interface: String,
     pub(super) active_connection: String,
     /// `NMDeviceState`; scans are only legal from `DISCONNECTED` (30) or later.
     pub(super) state: u32,
@@ -480,6 +482,7 @@ pub(super) struct DeviceProperties {
 /// this interface; see [`parse_wireless_active_access_point`].
 pub(super) fn parse_device_properties(item: Option<&MessageItem>) -> FlameResult<DeviceProperties> {
     let mut is_wifi = false;
+    let mut interface = String::new();
     let mut active_connection = String::new();
     let mut state = 0;
     for (key, value) in dict_entries(item, "NetworkManager device properties")? {
@@ -487,6 +490,7 @@ pub(super) fn parse_device_properties(item: Option<&MessageItem>) -> FlameResult
         let value = unwrap_variant(value);
         match key.as_str() {
             "DeviceType" => is_wifi = item_u32(&value, &key)? == 2,
+            "Interface" => interface = item_string(&value, &key)?,
             "ActiveConnection" => active_connection = item_object_path(&value, &key)?,
             "State" => state = item_u32(&value, &key)?,
             _ => {}
@@ -494,6 +498,7 @@ pub(super) fn parse_device_properties(item: Option<&MessageItem>) -> FlameResult
     }
     Ok(DeviceProperties {
         is_wifi,
+        interface,
         active_connection,
         state,
     })
@@ -1051,6 +1056,7 @@ impl NetworkManagerProvider {
                     self.wifi_devices.insert(
                         device.clone(),
                         WifiDevice {
+                            interface: properties.interface,
                             active_connection: properties.active_connection,
                             active_access_point,
                             last_scan,

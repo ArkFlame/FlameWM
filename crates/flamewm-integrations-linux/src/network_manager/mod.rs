@@ -234,6 +234,7 @@ struct ProfileRefresh {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WifiDevice {
+    interface: String,
     active_connection: String,
     active_access_point: String,
     last_scan: Option<i64>,
@@ -557,14 +558,17 @@ impl NetworkManagerProvider {
     /// `ActiveConnection` matches the primary connection. Keyed by path, never SSID.
     fn refresh_active_access_point(&mut self) {
         let active_connection = self.status.active_path.as_str();
-        self.status.snapshot.active_access_point_path = if active_connection.is_empty() {
-            String::new()
+        let active_wifi = if active_connection.is_empty() {
+            None
         } else {
             self.wifi_devices
                 .values()
                 .find(|wifi| wifi.active_connection == active_connection)
-                .map_or_else(String::new, |wifi| wifi.active_access_point.clone())
         };
+        self.status.snapshot.active_access_point_path = active_wifi
+            .map_or_else(String::new, |wifi| wifi.active_access_point.clone());
+        self.status.snapshot.interface = active_wifi
+            .map_or_else(String::new, |wifi| wifi.interface.clone());
         // The header depends on the connected AP, so it must follow every change to the active
         // path. Recomputing it only when access points publish left "Not connected" stuck when the
         // primary connection arrived after the last AP reply.
