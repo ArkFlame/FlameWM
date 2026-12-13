@@ -199,8 +199,12 @@ impl ShellLoop {
         }
     }
 
-    /// F10: read the current context generation on every Start/Quick
-    /// open so the open provably uses the post-sync context.
+    /// F10: log-only note of the current context generation on popup
+    /// opens. This read mutates and synchronizes nothing, and the
+    /// throttled debug emission may be dropped entirely; callers must
+    /// not rely on it for ordering or freshness. Correctness comes
+    /// from `refuse_popup_on_inconsistent_geometry` and the fresh
+    /// placement reads in each open path.
     pub(crate) fn note_popup_generation(&self, what: &'static str) {
         let (generation, revision) = self.surfaces.placement_generation();
         flamewm_debug::emit(

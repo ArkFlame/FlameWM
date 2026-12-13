@@ -453,9 +453,10 @@ impl ShellSurfaces {
         self.selected().placement.work_area
     }
 
-    /// F10: current context generation read by every Start/Quick open
-    /// path in main.rs before projection. Proves the open uses the
-    /// post-sync context, never a stale cached rect.
+    /// F10: current context generation. A pure read: it synchronizes
+    /// nothing and proves no freshness by itself. Freshness is
+    /// established by `panel_geometry_drifted` comparing this against
+    /// an incoming snapshot and resyncing before the next open.
     #[must_use]
     pub fn placement_generation(&self) -> (u64, u64) {
         (
