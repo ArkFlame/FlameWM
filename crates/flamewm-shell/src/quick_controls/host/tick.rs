@@ -212,6 +212,14 @@ pub(crate) fn apply_system_snapshot(
             snapshot.network_forget_confirmation = None;
         }
         snapshot.bluetooth_forget_confirmation = None;
+        // A held audio drag value belongs to the previous device mix; drop it
+        // rather than writing it into whatever device the new snapshot names.
+        if snapshot.system.audio != system.audio {
+            snapshot.audio_drag_pending = None;
+        }
+        if system.bluetooth.discovering {
+            snapshot.bluetooth_discovery_requested = false;
+        }
         snapshot.system = std::rc::Rc::new(system);
         return true;
     }
@@ -222,6 +230,12 @@ pub(crate) fn apply_system_snapshot(
         snapshot.network_forget_confirmation = None;
     }
     snapshot.bluetooth_forget_confirmation = None;
+    if snapshot.system.audio != system.audio {
+        snapshot.audio_drag_pending = None;
+    }
+    if system.bluetooth.discovering {
+        snapshot.bluetooth_discovery_requested = false;
+    }
     snapshot.system = std::rc::Rc::new(system);
     true
 }

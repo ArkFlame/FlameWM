@@ -49,6 +49,9 @@ pub struct QuickControlSnapshot {
     pub network_forget_confirmation: Option<(String, u64)>,
     /// Paired device address and system revision awaiting the second Forget activation.
     pub bluetooth_forget_confirmation: Option<(String, u64)>,
+    /// A Bluetooth discovery start was enqueued this visibility episode and no
+    /// snapshot has confirmed it yet; suppresses duplicate starts while in flight.
+    pub bluetooth_discovery_requested: bool,
     /// Access point whose ">" details row is expanded (AP path identity).
     pub network_details_path: Option<String>,
     /// Presentation settings for the shared menu background and popup backdrop.
@@ -94,6 +97,7 @@ impl QuickControlSnapshot {
             network_action_error: None,
             network_forget_confirmation: None,
             bluetooth_forget_confirmation: None,
+            bluetooth_discovery_requested: false,
             network_details_path: None,
             settings: SettingsSnapshot::new(0),
         }

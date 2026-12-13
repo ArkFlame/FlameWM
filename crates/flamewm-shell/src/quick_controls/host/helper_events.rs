@@ -21,22 +21,31 @@ fn toggle_audio_raise(
 }
 
 /// Bluetooth discovery for a visible-tab episode: start once the Bluetooth tab is
-/// showing (skipped while the snapshot already reports discovering), stop when the
-/// episode ends. The backend dedups a repeated start or stop, so a stale snapshot
-/// cannot double-start a session; no pending state is invented here beyond the
-/// confirmed `discovering` flag.
+/// showing (skipped while the snapshot already reports discovering or a start is
+/// already in flight via `bluetooth_discovery_requested`), stop when the episode
+/// ends. The backend dedups a repeated start or stop as a second line of defence;
+/// the requested flag is cleared when a snapshot confirms discovery.
 fn set_bluetooth_discovery(
-    snapshot: &QuickControlSnapshot,
+    snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
     discovering: bool,
 ) {
-    if discovering
-        && (!snapshot.system.bluetooth.available
+    if discovering {
+        if !snapshot.system.bluetooth.available
             || !snapshot.system.bluetooth.powered
             || snapshot.system.bluetooth.blocked
-            || snapshot.system.bluetooth.discovering)
-    {
-        return;
+            || snapshot.system.bluetooth.discovering
+            || snapshot.bluetooth_discovery_requested
+        {
+            return;
+        }
+        snapshot.bluetooth_discovery_requested = true;
+    } else {
+        // Nothing to stop: not discovering per snapshot and no start in flight.
+        if !snapshot.system.bluetooth.discovering && !snapshot.bluetooth_discovery_requested {
+            return;
+        }
+        snapshot.bluetooth_discovery_requested = false;
     }
     let request = ControlRequest::SystemAction {
         action: flamewm_api::system::SystemAction::SetBluetoothDiscovering { discovering },
@@ -47,7 +56,7 @@ fn set_bluetooth_discovery(
 
 /// Ends a Bluetooth-tab visibility episode with a discovery stop.
 fn stop_bluetooth_discovery(
-    snapshot: &QuickControlSnapshot,
+    snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
 ) {
     if snapshot.network_tab == NetworkTab::Bluetooth {
