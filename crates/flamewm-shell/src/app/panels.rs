@@ -270,8 +270,18 @@ impl ShellLoop {
                 flamewm_shell::runtime::ProjectionKind::Partial,
             )
             .increment();
-            for handle in &redraw_handles {
-                let _ = runtime.redraw(*handle);
+            // `project_panel_for_changed` is a no-op when the scope is
+            // `none` (no windows/workspaces/system/panels domain), so a
+            // redraw would repaint unchanged panel surfaces. Current
+            // callers pass a non-empty scope; this gate keeps a future
+            // empty-scope caller from forcing a redraw-all. The pager
+            // publish below and caller trailing updates are unaffected.
+            let scope_none = async_projection::PanelScope::for_changed(changed)
+                == async_projection::PanelScope::none();
+            if !scope_none {
+                for handle in &redraw_handles {
+                    let _ = runtime.redraw(*handle);
+                }
             }
             // Pager cell rects move only with panel geometry and the workspace
             // set. A system/clock/tray-only tick still projects the tray (and
