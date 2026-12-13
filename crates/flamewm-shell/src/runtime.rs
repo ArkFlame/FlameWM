@@ -427,16 +427,39 @@ fn panel_context_for_panel(
 
 /// Source-of-truth match by output ID, including coordinates, mode, scale and
 /// panel edge. The native surface may need a move even if both snapshot
-/// generation counters are unchanged.
+/// generation counters are unchanged, so the counters cannot gate this.
+///
+/// Call frequency: `panel_topology_drifted` (runtime/panels.rs) reaches this
+/// per panel record from `panel_geometry_drifted`, which `refresh_dynamic`
+/// (app/panels.rs) evaluates on every tick even when no domain is dirty —
+/// only after the generation/revision short-circuit there passes. Cheap
+/// placement scalars are therefore compared first, mirroring
+/// `popup_context_unchanged` below, so ordinary move/rotate/mode/edge drift
+/// rejects without walking `OutputSnapshot` strings and the `modes` vector.
+/// The full derived equality remains the fallback (and still runs when the
+/// scalars match, e.g. steady state) to catch any identity or mode-list
+/// change behind otherwise-equal scalars. Each scalar clause is a necessary
+/// condition of the full equality, so the result is unchanged.
 fn panel_context_is_current(placement: &PanelPlacementContext, snapshot: &ShellSnapshot) -> bool {
-    snapshot
-        .panels
-        .panels
-        .iter()
-        .any(|panel| panel.output == placement.output.id && panel == &placement.panel)
-        && snapshot.displays.outputs.iter().any(|output| {
-            output.connected && output.id == placement.output.id && output == &placement.output
-        })
+    let (out, panel) = (&placement.output, &placement.panel);
+    snapshot.panels.panels.iter().any(|candidate| {
+        candidate.output == out.id
+            && candidate.edge == panel.edge
+            && candidate.logical_size == panel.logical_size
+            && candidate.visible == panel.visible
+            && candidate.geometry == panel.geometry
+            && candidate.window == panel.window
+            && candidate == panel
+    }) && snapshot.displays.outputs.iter().any(|output| {
+        output.connected
+            && output.id == out.id
+            && output.primary == out.primary
+            && output.geometry == out.geometry
+            && output.current_mode == out.current_mode
+            && output.shell_scale_percent == out.shell_scale_percent
+            && output.rotation == out.rotation
+            && output == out
+    })
 }
 
 /// A popup may stay open across topology revisions when its own output and
