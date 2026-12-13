@@ -81,18 +81,20 @@ pub fn parse_cpu_ticks(line: &str) -> Option<CpuTicks> {
     if fields.next()? != "cpu" {
         return None;
     }
-    let values = fields
-        .take(8)
-        .map(str::parse::<u64>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if values.len() < 4 {
+    let mut total = 0_u64;
+    let mut count = 0;
+    let mut idle = 0_u64;
+    for field in fields.take(8) {
+        let value = field.parse::<u64>().ok()?;
+        if count == 3 || count == 4 {
+            idle = idle.saturating_add(value);
+        }
+        total = total.saturating_add(value);
+        count += 1;
+    }
+    if count < 4 {
         return None;
     }
-    let total = values
-        .iter()
-        .fold(0_u64, |sum, value| sum.saturating_add(*value));
-    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
     Some(CpuTicks {
         busy: total.saturating_sub(idle),
         total,
