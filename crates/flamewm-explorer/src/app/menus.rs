@@ -254,6 +254,18 @@ impl ExplorerApp {
                     self.publish_system_clipboard(paths,cmd=="cut");
                 }
             },
+            "copy_path"=>{
+                if !paths.is_empty() {
+                    let text=paths.iter().map(|path|path.to_string_lossy()).collect::<Vec<_>>().join("\n");
+                    self.model.status=format!("Copied {} path(s)",paths.len());
+                    aux_pool().submit(move||match Clipboard::connect() {
+                        Ok(clipboard)=>if let Err(error)=clipboard.set_text(&text) {
+                            eprintln!("flamewm-explorer: path clipboard unavailable: {error}");
+                        },
+                        Err(error)=>eprintln!("flamewm-explorer: system clipboard unavailable: {error}"),
+                    });
+                }
+            },
             "paste"=>self.request_paste(),
             "duplicate"=>self.start_duplicate(paths),
             "newfolder"=>{

@@ -49,6 +49,10 @@ impl Finder {
         }
         match command {
             Command::Escape => match self.overlay {
+                Overlay::None if !self.query.is_empty() => {
+                    self.navigating = false;
+                    self.set_query(String::new());
+                }
                 Overlay::None => self.quit(),
                 _ => self.overlay = Overlay::None,
             },

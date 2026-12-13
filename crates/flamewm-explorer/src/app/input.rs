@@ -476,6 +476,7 @@ impl ExplorerApp {
             "h" if ctrl=>self.toggle_hidden(),
             "a" if ctrl=>self.model.tab_mut().select_all_filtered(),
             "space"|" " if ctrl=>if let Some(path)=self.selected() {self.model.tab_mut().toggle_selection(path)},
+            "c" if ctrl&&shift=>self.action_menu("copy_path"),
             "c" if ctrl=>self.action_menu("copy"),
             "x" if ctrl=>self.action_menu("cut"),
             "v" if ctrl=>self.action_menu("paste"),

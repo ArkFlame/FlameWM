@@ -1250,6 +1250,7 @@ impl Application {
                     }
                 }
                 "f9" => self.ask(ConfirmAction::Terminate),
+                "delete" => self.ask(ConfirmAction::Terminate),
                 _ => (),
             }
         }
