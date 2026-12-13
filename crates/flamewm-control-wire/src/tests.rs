@@ -527,6 +527,7 @@ fn system_fixture() -> SystemSnapshot {
                 id: "Office VPN".to_owned(),
                 active: true,
             }],
+            wifi_profiles: Vec::new(),
         },
         media: MediaSnapshot {
             availability: ServiceAvailability::Available,

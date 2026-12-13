@@ -23,6 +23,7 @@ use dbus::arg::messageitem::MessageItem;
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
 use flamewm_api::system::{NetworkKind, NetworkSecurity, NetworkSnapshot, SystemAction};
+use flamewm_api::system::WifiProfileSnapshot;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 use flamewm_integrations_core::network::{
@@ -135,11 +136,16 @@ enum PendingRequest {
     },
     Profiles {
         generation: u64,
+        refresh_id: u64,
     },
     ProfileSettings {
         generation: u64,
+        refresh_id: u64,
         profile: String,
     },
+    ForgetProfile { generation: u64, profile: String },
+    ReadAutoconnect { generation: u64, profile: String, enabled: bool },
+    UpdateAutoconnect { generation: u64, profile: String },
     RegisterSecretAgent,
     Scan {
         generation: u64,
@@ -215,6 +221,15 @@ enum Incoming {
         new_state: u32,
         reason: u32,
     },
+    ProfileRemoved { path: String },
+}
+
+struct ProfileRefresh {
+    generation: u64,
+    id: u64,
+    remaining: usize,
+    wireless: BTreeMap<String, WirelessProfile>,
+    metadata: BTreeMap<String, (String, bool)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,6 +255,9 @@ pub struct NetworkManagerProvider {
     access_points: BTreeMap<String, AccessPointProperties>,
     /// Saved wireless profiles by settings path: raw SSID bytes plus security identity.
     wireless_profiles: BTreeMap<String, WirelessProfile>,
+    wifi_profile_metadata: BTreeMap<String, (String, bool)>,
+    profile_refresh: Option<ProfileRefresh>,
+    next_profile_refresh: u64,
     /// Requested `WirelessEnabled` target while its property write is unconfirmed.
     wifi_pending: Option<bool>,
     secret_prompt: Option<SecretPrompt>,
@@ -282,6 +300,9 @@ impl NetworkManagerProvider {
             scan_requested: BTreeMap::new(),
             access_points: BTreeMap::new(),
             wireless_profiles: BTreeMap::new(),
+            wifi_profile_metadata: BTreeMap::new(),
+            profile_refresh: None,
+            next_profile_refresh: 0,
             wifi_pending: None,
             secret_prompt: None,
             secret_context: None,
@@ -322,6 +343,9 @@ impl NetworkManagerProvider {
         self.add_match(
             "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Device',member='StateChanged'",
         )?;
+        self.add_match(
+            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Settings.Connection',member='Removed'",
+        )?;
         self.queue_service_owner_request()?;
         self.state = NetworkManagerProviderState::Started;
         self.reconcile_pending = true;
@@ -342,6 +366,8 @@ impl NetworkManagerProvider {
         self.scan_requested.clear();
         self.access_points.clear();
         self.wireless_profiles.clear();
+        self.wifi_profile_metadata.clear();
+        self.profile_refresh = None;
         self.wifi_pending = None;
         self.secret_prompt = None;
         self.secret_context = None;
@@ -426,6 +452,19 @@ impl NetworkManagerProvider {
                 .then_with(|| left.uuid.cmp(&right.uuid))
         });
         self.status.snapshot.vpn_profiles = profiles;
+        self.publish_status();
+    }
+
+    pub(super) fn publish_wifi_profiles(&mut self) {
+        self.status.snapshot.wifi_profiles = self.wifi_profile_metadata.iter()
+            .map(|(path, (id, autoconnect))| WifiProfileSnapshot {
+                path: path.clone(), id: id.clone(), autoconnect: *autoconnect,
+                active: self.wifi_devices.values().any(|device| {
+                    device.active_connection == path
+                }),
+            })
+            .collect();
+        self.status.snapshot.wifi_profiles.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
         self.publish_status();
     }
 

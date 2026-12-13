@@ -295,6 +295,13 @@ pub(super) fn parse_message(message: &Message) -> Option<Result<Incoming, FlameE
         let items = message.get_items();
         return Some(parse_device_state_changed(items, path.unwrap_or_default()));
     }
+    if interface.as_deref() == Some(SETTINGS_CONNECTION_INTERFACE)
+        && member.as_deref() == Some("Removed")
+    {
+        return Some(Ok(Incoming::ProfileRemoved {
+            path: path.unwrap_or_default(),
+        }));
+    }
     None
 }
 
@@ -592,6 +599,31 @@ pub(super) fn parse_profile_identity(
     Ok(ssid.map(|ssid| WirelessProfile { ssid, security }))
 }
 
+pub(super) fn parse_wifi_profile_metadata(
+    item: Option<&MessageItem>,
+) -> FlameResult<Option<(String, bool)>> {
+    let Some(MessageItem::Dict(sections)) = item else { return Ok(None) };
+    let mut wireless = false;
+    let mut id = None;
+    let mut autoconnect = false;
+    for (section, value) in sections.clone().into_vec() {
+        let section = item_string(&section, "NetworkManager profile section")?;
+        let MessageItem::Dict(properties) = unwrap_variant(value) else { continue };
+        match section.as_str() {
+            "802-11-wireless" => wireless = true,
+            "connection" => for (key, value) in properties.into_vec() {
+                match item_string(&key, "NetworkManager connection property")?.as_str() {
+                    "id" => id = Some(item_string(&unwrap_variant(value), "NetworkManager profile id")?),
+                    "autoconnect" => autoconnect = item_bool(&unwrap_variant(value), "NetworkManager autoconnect")?,
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    Ok(if wireless { id.map(|id| (id, autoconnect)) } else { None })
+}
+
 impl NetworkManagerProvider {
     pub(super) fn apply(&mut self, incoming: Incoming) -> FlameResult<()> {
         match incoming {
@@ -616,6 +648,8 @@ impl NetworkManagerProvider {
                     self.scan_requested.clear();
                     self.access_points.clear();
                     self.wireless_profiles.clear();
+                    self.wifi_profile_metadata.clear();
+                    self.profile_refresh = None;
                     self.wifi_pending = None;
                     self.secret_prompt = None;
                     self.attempts.clear();
@@ -703,6 +737,20 @@ impl NetworkManagerProvider {
                 let effect = self.attempts.on_device_state(&path, new_state, reason);
                 self.apply_attempt_effect(effect)
             }
+            Incoming::ProfileRemoved { path } => {
+                if !self.controller.is_available()
+                    || !path.starts_with("/org/freedesktop/NetworkManager/Settings/")
+                {
+                    return Ok(());
+                }
+                self.wifi_profile_metadata.remove(&path);
+                self.wireless_profiles.remove(&path);
+                self.vpn_profiles.remove(&path);
+                self.publish_wifi_profiles();
+                self.publish_vpn();
+                self.publish_access_points();
+                self.queue_profiles(self.controller.generation())
+            }
         }
     }
 
@@ -741,7 +789,10 @@ impl NetworkManagerProvider {
                     eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
                     return Ok(());
                 }
-                PendingRequest::Action | PendingRequest::RegisterSecretAgent => return Ok(()),
+                PendingRequest::Action | PendingRequest::RegisterSecretAgent
+                | PendingRequest::ForgetProfile { .. }
+                | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
+                PendingRequest::ReadAutoconnect { .. } => return Ok(()),
                 PendingRequest::SetWifiEnabled { generation, .. } => {
                     if generation == self.controller.generation() {
                         self.settle_wifi_pending();
@@ -763,8 +814,11 @@ impl NetworkManagerProvider {
                 | PendingRequest::WirelessProperties { generation, .. }
                 | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
-                | PendingRequest::Profiles { generation }
-                | PendingRequest::ProfileSettings { generation, .. } => {
+                | PendingRequest::Profiles { generation, .. }
+                | PendingRequest::ProfileSettings { generation, .. }
+                | PendingRequest::ForgetProfile { generation, .. }
+                | PendingRequest::ReadAutoconnect { generation, .. }
+                | PendingRequest::UpdateAutoconnect { generation, .. } => {
                     if generation == self.controller.generation() {
                         self.mark_degraded();
                     }
@@ -831,6 +885,28 @@ impl NetworkManagerProvider {
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent => Ok(()),
+            PendingRequest::ForgetProfile { generation, profile: _ } => {
+                if generation == self.controller.generation() {
+                    self.queue_profiles(generation)?;
+                }
+                Ok(())
+            }
+            PendingRequest::ReadAutoconnect { generation, profile, enabled } => {
+                if generation != self.controller.generation()
+                    || !self.wifi_profile_metadata.contains_key(&profile)
+                {
+                    return Ok(());
+                }
+                let settings = items.first().cloned().ok_or_else(|| FlameError::invalid("NetworkManager profile settings reply is invalid"))?;
+                let updated = super::actions::profile_autoconnect_settings(settings, enabled)?;
+                self.queue(super::actions::update_connection_message(&profile, updated)?, PendingRequest::UpdateAutoconnect { generation, profile })
+            }
+            PendingRequest::UpdateAutoconnect { generation, profile: _ } => {
+                if generation == self.controller.generation() {
+                    self.queue_profiles(generation)?;
+                }
+                Ok(())
+            }
             PendingRequest::SetWifiEnabled { target, generation } => {
                 // The property signal normally settles the pending target. A confirmed value
                 // that already equals it settles here, so a missed signal cannot leave the UI
@@ -1044,7 +1120,7 @@ impl NetworkManagerProvider {
                 }
                 Ok(())
             }
-            PendingRequest::Profiles { generation } => {
+            PendingRequest::Profiles { generation, refresh_id } => {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
@@ -1052,23 +1128,31 @@ impl NetworkManagerProvider {
                 // A profile deleted since the last listing drops out of the VPN rows and the
                 // saved-network matching set.
                 let before = self.vpn_profiles.len();
-                let before_wireless = self.wireless_profiles.len();
                 self.vpn_profiles.retain(|path, _| listed.contains(path));
-                self.wireless_profiles
-                    .retain(|path, _| listed.contains(path));
+                self.profile_refresh = Some(ProfileRefresh {
+                    generation,
+                    id: refresh_id,
+                    remaining: listed.len(),
+                    wireless: BTreeMap::new(),
+                    metadata: BTreeMap::new(),
+                });
                 if self.vpn_profiles.len() != before {
                     self.publish_vpn();
                 }
-                if self.wireless_profiles.len() != before_wireless {
+                if listed.is_empty() {
+                    self.wireless_profiles.clear();
+                    self.wifi_profile_metadata.clear();
+                    self.publish_wifi_profiles();
                     self.publish_access_points();
                 }
                 for profile in listed {
-                    self.queue_profile_settings(generation, profile)?;
+                    self.queue_profile_settings(generation, refresh_id, profile)?;
                 }
                 Ok(())
             }
             PendingRequest::ProfileSettings {
                 generation,
+                refresh_id,
                 profile,
             } => {
                 if generation != self.controller.generation() {
@@ -1078,8 +1162,26 @@ impl NetworkManagerProvider {
                     self.vpn_profiles.insert(profile.clone(), vpn_profile);
                     self.publish_vpn();
                 }
-                if let Some(profile_identity) = parse_profile_identity(items.first())? {
-                    self.wireless_profiles.insert(profile, profile_identity);
+                let identity = parse_profile_identity(items.first())?;
+                let metadata = parse_wifi_profile_metadata(items.first())?;
+                let completed = if let Some(refresh) = self.profile_refresh.as_mut().filter(|refresh| {
+                    refresh.generation == generation && refresh.id == refresh_id
+                }) {
+                    if let Some(identity) = identity {
+                        refresh.wireless.insert(profile.clone(), identity);
+                    }
+                    if let Some(metadata) = metadata {
+                        refresh.metadata.insert(profile, metadata);
+                    }
+                    refresh.remaining = refresh.remaining.saturating_sub(1);
+                    refresh.remaining == 0
+                } else {
+                    false
+                };
+                if completed && let Some(refresh) = self.profile_refresh.take() {
+                    self.wireless_profiles = refresh.wireless;
+                    self.wifi_profile_metadata = refresh.metadata;
+                    self.publish_wifi_profiles();
                     self.publish_access_points();
                 }
                 Ok(())

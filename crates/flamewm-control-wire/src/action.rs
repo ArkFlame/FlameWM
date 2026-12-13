@@ -216,6 +216,29 @@ pub(crate) fn system_action_request(
                 required_u64(&call.args[2], "expectedRevision")?,
             )
         }
+        "ForgetWifiProfile" => {
+            expect_arity(call, 3)?;
+            (
+                SystemAction::ForgetWifiProfile {
+                    profile_path: required_string(&call.args[0], "profilePath")?.to_owned(),
+                    generation: required_u64(&call.args[1], "generation")?,
+                },
+                required_u64(&call.args[2], "expectedRevision")?,
+            )
+        }
+        "SetWifiProfileAutoconnect" => {
+            expect_arity(call, 4)?;
+            (
+                SystemAction::SetWifiProfileAutoconnect {
+                    profile_path: required_string(&call.args[0], "profilePath")?.to_owned(),
+                    autoconnect: call.args[1]
+                        .as_bool()
+                        .ok_or_else(|| invalid("autoconnect must be bool"))?,
+                    generation: required_u64(&call.args[2], "generation")?,
+                },
+                required_u64(&call.args[3], "expectedRevision")?,
+            )
+        }
         "SetBrightness" => {
             expect_arity(call, 3)?;
             let percent = u8::try_from(required_u32(&call.args[0], "percent")?)
@@ -374,6 +397,18 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
                 ],
             )
         }
+        SystemAction::ForgetWifiProfile { profile_path, generation } => (
+            "ForgetWifiProfile",
+            vec![WireValue::String(profile_path.clone()), WireValue::U64(*generation)],
+        ),
+        SystemAction::SetWifiProfileAutoconnect { profile_path, autoconnect, generation } => (
+            "SetWifiProfileAutoconnect",
+            vec![
+                WireValue::String(profile_path.clone()),
+                WireValue::Bool(*autoconnect),
+                WireValue::U64(*generation),
+            ],
+        ),
         SystemAction::SetBrightness(action) => (
             "SetBrightness",
             vec![

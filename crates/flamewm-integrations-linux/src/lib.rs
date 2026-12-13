@@ -341,7 +341,9 @@ impl LinuxIntegrationRuntime {
             | SystemAction::CancelNetworkSecret { .. }
             | SystemAction::Disconnect
             | SystemAction::Scan
-            | SystemAction::VpnConnection(_) => {
+            | SystemAction::VpnConnection(_)
+            | SystemAction::ForgetWifiProfile { .. }
+            | SystemAction::SetWifiProfileAutoconnect { .. } => {
                 self.network_manager.perform_action(action, network)
             }
             SystemAction::Play { .. }

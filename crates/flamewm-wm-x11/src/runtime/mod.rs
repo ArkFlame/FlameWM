@@ -521,6 +521,8 @@ fn run_session(
                         | SystemAction::SetPowerProfile(_)
                         | SystemAction::BluetoothDevice(_)
                         | SystemAction::VpnConnection(_)
+                        | SystemAction::ForgetWifiProfile { .. }
+                        | SystemAction::SetWifiProfileAutoconnect { .. }
                         | SystemAction::BatteryMenuOpened
                         | SystemAction::BatteryMenuClosed => {
                             match integrations.borrow_mut().as_mut() {

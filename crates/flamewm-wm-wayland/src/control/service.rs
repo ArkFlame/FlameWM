@@ -165,7 +165,9 @@ impl Service {
             | SystemAction::CancelNetworkSecret { .. }
             | SystemAction::Disconnect
             | SystemAction::Scan
-            | SystemAction::VpnConnection(_) => {
+            | SystemAction::VpnConnection(_)
+            | SystemAction::ForgetWifiProfile { .. }
+            | SystemAction::SetWifiProfileAutoconnect { .. } => {
                 network_action(&network_for_actions, action, &snapshot)
             }
             SystemAction::BluetoothDevice(action) => {

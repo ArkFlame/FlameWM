@@ -91,7 +91,9 @@ pub fn retryable_system_action(
         }
         SystemAction::ConnectWifi { generation, .. }
         | SystemAction::SubmitNetworkSecret { generation, .. }
-        | SystemAction::CancelNetworkSecret { generation, .. } => {
+        | SystemAction::CancelNetworkSecret { generation, .. }
+        | SystemAction::ForgetWifiProfile { generation, .. }
+        | SystemAction::SetWifiProfileAutoconnect { generation, .. } => {
             *generation == snapshot.network.generation
         }
         _ => true,

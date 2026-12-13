@@ -17,6 +17,25 @@ pub(crate) fn vpn_profile_snapshot(value: &WireValue) -> Result<VpnProfileSnapsh
     })
 }
 
+pub(crate) fn wifi_profile_wire_value(profile: &WifiProfileSnapshot) -> WireValue {
+    let mut item = WireDict::new();
+    item.insert("path".to_owned(), WireValue::String(profile.path.clone()));
+    item.insert("id".to_owned(), WireValue::String(profile.id.clone()));
+    item.insert("autoconnect".to_owned(), WireValue::Bool(profile.autoconnect));
+    item.insert("active".to_owned(), WireValue::Bool(profile.active));
+    WireValue::Dict(item)
+}
+
+pub(crate) fn wifi_profile_snapshot(value: &WireValue) -> Result<WifiProfileSnapshot, ControlError> {
+    let dict = required_dict(value, "wifiProfile")?;
+    Ok(WifiProfileSnapshot {
+        path: dict_string(dict, "path")?.to_owned(),
+        id: dict_string(dict, "id")?.to_owned(),
+        autoconnect: dict_bool(dict, "autoconnect")?,
+        active: dict_bool(dict, "active")?,
+    })
+}
+
 pub(crate) fn access_point_wire_value(point: &NetworkAccessPointSnapshot) -> WireValue {
     let mut item = WireDict::new();
     item.insert("path".to_owned(), WireValue::String(point.path.clone()));
@@ -244,6 +263,14 @@ pub(crate) fn system_snapshot(dict: &WireDict) -> Result<SystemSnapshot, Control
                 Some(value) => required_array(value, "vpnProfiles")?
                     .iter()
                     .map(vpn_profile_snapshot)
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            },
+            // Optional for older peers: absent means no saved Wi-Fi profiles.
+            wifi_profiles: match dict.get("wifiProfiles") {
+                Some(value) => required_array(value, "wifiProfiles")?
+                    .iter()
+                    .map(wifi_profile_snapshot)
                     .collect::<Result<Vec<_>, _>>()?,
                 None => Vec::new(),
             },

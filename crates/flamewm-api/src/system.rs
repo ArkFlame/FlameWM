@@ -104,6 +104,17 @@ pub struct NetworkSnapshot {
     pub pending_secret: Option<NetworkSecretRequestSnapshot>,
     /// `VPN` and `WireGuard` profiles, sorted by id. Additive: defaults to empty.
     pub vpn_profiles: Vec<VpnProfileSnapshot>,
+    /// Saved wireless profiles, sorted by id then settings object path. Additive: defaults to empty.
+    pub wifi_profiles: Vec<WifiProfileSnapshot>,
+}
+
+/// One saved wireless connection. `path` is its stable NetworkManager settings identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifiProfileSnapshot {
+    pub path: String,
+    pub id: String,
+    pub autoconnect: bool,
+    pub active: bool,
 }
 
 /// One `VPN` or `WireGuard` profile. `uuid` is the canonical 36-character form; `active` is true when
@@ -132,6 +143,7 @@ impl Default for NetworkSnapshot {
             access_points: Vec::new(),
             pending_secret: None,
             vpn_profiles: Vec::new(),
+            wifi_profiles: Vec::new(),
         }
     }
 }
@@ -480,6 +492,15 @@ pub enum SystemAction {
     SetPowerProfile(PowerProfile),
     BluetoothDevice(BluetoothDeviceAction),
     VpnConnection(VpnConnectionAction),
+    ForgetWifiProfile {
+        profile_path: String,
+        generation: u64,
+    },
+    SetWifiProfileAutoconnect {
+        profile_path: String,
+        autoconnect: bool,
+        generation: u64,
+    },
     BatteryMenuOpened,
     BatteryMenuClosed,
 }

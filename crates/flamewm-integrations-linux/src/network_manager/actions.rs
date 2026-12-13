@@ -195,6 +195,19 @@ impl NetworkManagerProvider {
                     self.queue(message, PendingRequest::VpnActiveList { uuid })
                 }
             },
+            SystemAction::ForgetWifiProfile { profile_path, generation } => {
+                self.check_wifi_profile_action(generation, &profile_path)?;
+                self.queue(profile_call(&profile_path, DELETE)?, PendingRequest::ForgetProfile {
+                    generation, profile: profile_path,
+                })
+            }
+            SystemAction::SetWifiProfileAutoconnect { profile_path, autoconnect, generation } => {
+                self.check_wifi_profile_action(generation, &profile_path)?;
+                self.queue(profile_call(&profile_path, GET_SETTINGS)?, PendingRequest::ReadAutoconnect {
+                    generation, profile: profile_path, enabled: autoconnect,
+                })?;
+                Ok(())
+            }
             SystemAction::Scan => {
                 if !self.status.snapshot.wifi_hardware_enabled {
                     return Err(FlameError::unavailable(
@@ -266,6 +279,15 @@ impl NetworkManagerProvider {
 }
 
 impl NetworkManagerProvider {
+    fn check_wifi_profile_action(&self, generation: u64, path: &str) -> FlameResult<()> {
+        if generation != self.controller.generation() {
+            return Err(FlameError::stale("stale NetworkManager service generation"));
+        }
+        if !self.wifi_profile_metadata.contains_key(path) {
+            return Err(FlameError::new(ErrorCode::NotFound, "saved Wi-Fi profile was not found"));
+        }
+        Ok(())
+    }
     pub(super) fn add_match(&mut self, rule: &str) -> FlameResult<()> {
         let message = method_call(DBUS_SERVICE, DBUS_ROOT, DBUS_INTERFACE, ADD_MATCH)?
             .append1(rule.to_owned());
@@ -357,18 +379,21 @@ impl NetworkManagerProvider {
     }
 
     pub(super) fn queue_profiles(&mut self, generation: u64) -> FlameResult<()> {
+        self.next_profile_refresh = self.next_profile_refresh.saturating_add(1);
+        let refresh_id = self.next_profile_refresh;
         let message = method_call(
             NETWORK_MANAGER_SERVICE,
             "/org/freedesktop/NetworkManager/Settings",
             "org.freedesktop.NetworkManager.Settings",
             LIST_CONNECTIONS,
         )?;
-        self.queue(message, PendingRequest::Profiles { generation })
+        self.queue(message, PendingRequest::Profiles { generation, refresh_id })
     }
 
     pub(super) fn queue_profile_settings(
         &mut self,
         generation: u64,
+        refresh_id: u64,
         profile: String,
     ) -> FlameResult<()> {
         let message = profile_call(&profile, "GetSettings")?;
@@ -376,6 +401,7 @@ impl NetworkManagerProvider {
             message,
             PendingRequest::ProfileSettings {
                 generation,
+                refresh_id,
                 profile,
             },
         )
@@ -834,6 +860,44 @@ pub(super) fn saved_profile_update_settings(
     }
     MessageItem::new_dict(updated)
         .map_err(|_| FlameError::invalid("NetworkManager saved profile settings are invalid"))
+}
+
+pub(super) fn profile_autoconnect_settings(
+    settings: MessageItem,
+    enabled: bool,
+) -> FlameResult<MessageItem> {
+    let MessageItem::Dict(sections) = settings else {
+        return Err(FlameError::invalid("NetworkManager profile settings are not a dictionary"));
+    };
+    let mut found = false;
+    let mut updated = Vec::new();
+    for (section, value) in sections.into_vec() {
+        if item_string(&section, "NetworkManager profile section")? == "connection" {
+            let MessageItem::Dict(properties) = unwrap_variant(value) else {
+                return Err(FlameError::invalid("NetworkManager connection settings are invalid"));
+            };
+            let mut entries = Vec::new();
+            for (key, value) in properties.into_vec() {
+                if item_string(&key, "NetworkManager connection property")? == "autoconnect" {
+                    found = true;
+                    entries.push((key, MessageItem::Variant(Box::new(MessageItem::Bool(enabled)))));
+                } else {
+                    entries.push((key, MessageItem::Variant(Box::new(unwrap_variant(value)))));
+                }
+            }
+            if !found {
+                entries.push((MessageItem::Str("autoconnect".to_owned()), MessageItem::Variant(Box::new(MessageItem::Bool(enabled)))));
+                found = true;
+            }
+            updated.push((section, MessageItem::new_dict(entries).map_err(|_| FlameError::invalid("NetworkManager connection settings are invalid"))?));
+        } else {
+            updated.push((section, MessageItem::Variant(Box::new(unwrap_variant(value)))));
+        }
+    }
+    if !found {
+        return Err(FlameError::invalid("NetworkManager profile has no connection settings"));
+    }
+    MessageItem::new_dict(updated).map_err(|_| FlameError::invalid("NetworkManager profile settings are invalid"))
 }
 
 pub(super) fn wireless_security_with_secret(
