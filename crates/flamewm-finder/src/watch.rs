@@ -246,24 +246,29 @@ impl Watcher {
                 continue;
             }
             let stale = self.dirs.get(&wd) == Some(&path);
+            // Retire the old watch before adding the replacement: if the old
+            // watch was already auto-removed (a deleted dir) and the kernel
+            // reuses `wd` for the new inode, `retire` has counted the pending
+            // `IGNORED` (EINVAL still queues one), so `collect` absorbs it
+            // instead of deleting the new mapping. Retiring after the add
+            // missed that case (`new_wd == wd` skipped the retire).
+            if stale {
+                self.retire(fd, wd);
+                self.dirs.remove(&wd);
+                self.ids.remove(&wd);
+            }
             match inotify::add_watch(fd.as_fd(), &path, watch_flags()) {
                 Ok(new_wd) => {
-                    if stale && new_wd != wd {
-                        self.retire(fd, wd);
-                        self.dirs.remove(&wd);
-                        self.ids.remove(&wd);
+                    // A wd already attributed to another folder is an alias
+                    // watch on this inode; keep its stable attribution.
+                    if !self.dirs.contains_key(&new_wd) {
+                        self.dirs.insert(new_wd, path);
+                        self.ids.insert(new_wd, id);
                     }
-                    self.dirs.insert(new_wd, path);
-                    self.ids.insert(new_wd, id);
                 }
                 Err(error) => {
                     if error.raw_os_error() == Some(28) {
                         self.schedule_rebuild();
-                    }
-                    if stale {
-                        self.retire(fd, wd);
-                        self.dirs.remove(&wd);
-                        self.ids.remove(&wd);
                     }
                 }
             }
