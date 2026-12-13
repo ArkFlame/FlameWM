@@ -1194,6 +1194,7 @@ impl Application {
                     Sort::Pid => Sort::Name,
                     Sort::Name => Sort::Cpu,
                 }),
+                "r" => self.choose_sort(self.sort),
                 "up" | "down" | "page_up" | "page_down" | "prior" | "next" | "home" | "end" => {
                     self.ensure_hits();
                     let len = self.hits.len();

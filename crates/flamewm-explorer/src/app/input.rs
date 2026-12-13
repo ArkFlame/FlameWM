@@ -468,6 +468,7 @@ impl ExplorerApp {
             "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
             "l" if ctrl=>self.begin_path_edit(),
+            "n" if ctrl&&shift=>self.action_menu("newfolder"),
             "f6"=>self.begin_path_edit(),
             "f" if ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
             "t" if ctrl=>{if self.model.tabs.len()<5{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.new_tab();self.scan();}},
