@@ -26,6 +26,7 @@ PUSH 19-24: succeeded through `73d0db4`. NOTE: b9405f6 referenced missing
 idle_ever_fired field (compile break + wake never runs); fixed 6398d5d with
 set/clear lifecycle.
 PUSH 25-27: succeeded through `576ed85`.
+PUSH 28-29: succeeded through `842dd1f` (sigma folds, power lifecycle).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
