@@ -89,6 +89,7 @@ PUSH 184-189: succeeded through `ad83080` (teardown fg HUP/KILL guards).
 PUSH 190-192: succeeded through `a979cc2` (writer stop, tty identity, kill reverify).
 PUSH 190: succeeded through `b9a8e57` (writer stop, leads_group snapshot).
 PUSH 191-193: succeeded through `6b77e3f` (fg HUP/KILL, live-member verify).
+PUSH 194-195: succeeded through `ab7e0e2` (fg scan parse, ancestor pid0 guard).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 164-187: succeeded through `8133573` (picker, fonts, tty identity, teardown).
 PUSH 164-184: succeeded through `a35214d` (picker, fonts, tty identity, teardown).
