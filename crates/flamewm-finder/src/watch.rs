@@ -347,8 +347,17 @@ impl Watcher {
             // descriptor still attributed to another live alias.
             if let Some(id) = self.ids.get(&event.wd).copied() {
                 let path = self.dirs.get(&event.wd);
-                if path.is_some_and(|path| file_id(path) == Some(id)) {
-                    return;
+                if let Some(path) = path {
+                    match file_id(path) {
+                        Some(current) if current == id => return,
+                        None => {
+                            if let Some(text) = path.to_str() {
+                                batch.record(text.to_owned(), true, true);
+                            }
+                            return;
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             self.dirs.remove(&event.wd);
