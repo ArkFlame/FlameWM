@@ -82,12 +82,28 @@ impl Batch {
     }
 }
 
-fn beneath(path: &Path, roots: &HashSet<&Path>, include_self: bool) -> bool {
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !path.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn beneath(path: &Path, roots: &HashSet<PathBuf>, include_self: bool) -> bool {
     !roots.is_empty()
         && path
             .ancestors()
             .skip(usize::from(!include_self))
-            .any(|ancestor| roots.contains(ancestor))
+            .any(|ancestor| roots.contains(&normalize(ancestor)))
 }
 
 fn file_id(path: &Path) -> Option<(u64, u64)> {
@@ -411,11 +427,11 @@ impl Watcher {
     }
 
     fn commit(&mut self, fd: &OwnedFd, shared: &Shared, roots: &[PathBuf], batch: Batch) -> bool {
-        let trees: HashSet<&Path> = batch
+        let trees: HashSet<PathBuf> = batch
             .paths
             .iter()
             .filter(|(_, change)| change.tree)
-            .map(|(path, _)| Path::new(path))
+            .map(|(path, _)| normalize(Path::new(path)))
             .collect();
         if !trees.is_empty() {
             self.unwatch(fd, |path| beneath(path, &trees, true));
