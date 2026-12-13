@@ -264,7 +264,10 @@ fn primary_family(families: &str) -> String {
             other => name.push(other),
         }
         if name.len() > MAX_FAMILY_BYTES {
-            break;
+            // Overflow is not a usable name: trimming a truncated buffer
+            // could otherwise shrink it under the limit (whitespace
+            // padding) and let a wrong, cut-off family reach the picker.
+            return String::new();
         }
     }
     name.trim().to_owned()
