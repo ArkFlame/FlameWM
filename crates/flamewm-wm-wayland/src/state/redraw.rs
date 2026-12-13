@@ -348,14 +348,25 @@ impl State {
             | InvalidationTarget::Cursor
             | InvalidationTarget::Scene => None,
         };
-        let rect = window.and_then(|id| self.model.get(id)).map(|managed| {
-            (
-                managed.rect.x,
-                managed.rect.y,
-                managed.rect.w,
-                managed.rect.h,
-            )
-        });
+        let rect = window
+            .and_then(|id| self.model.get(id))
+            .map(|managed| managed.rect)
+            .or_else(|| {
+                let surface = match target {
+                    InvalidationTarget::Surface(surface) => Some(surface),
+                    _ => None,
+                }?;
+                let mut matches = self.unmanaged.iter().filter(|entry| {
+                    entry
+                        .surface
+                        .wl_surface()
+                        .as_ref()
+                        .is_some_and(|wl| wl.id() == *surface)
+                });
+                let rect = matches.next()?.visible_rect();
+                matches.next().is_none().then_some(rect)
+            })
+            .map(|rect| (rect.x, rect.y, rect.w, rect.h));
         scoped_pixel_damage(true, kind, rect, self.output_scale())
     }
 
