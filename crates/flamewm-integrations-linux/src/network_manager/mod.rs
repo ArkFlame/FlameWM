@@ -594,6 +594,9 @@ impl NetworkManagerProvider {
                     }
                 }
                 PendingRequest::RegisterSecretAgent { generation } => {
+                    // Same guard as the error reply arm: clear the mark
+                    // only when it still names this request's generation,
+                    // so a late expiry cannot erase a newer mark.
                     if self.secret_agent_registration == Some(generation) {
                         self.secret_agent_registration = None;
                     }
