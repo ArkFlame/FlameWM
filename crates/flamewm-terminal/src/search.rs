@@ -107,19 +107,51 @@ pub fn find(screen: &Screen, query: &str, match_case: bool) -> Vec<Match> {
 }
 
 /// Find bar state of one pane. `current` indexes `matches` and is kept in range by `step`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Search {
     pub query: String,
     pub matches: Vec<Match>,
     pub current: usize,
     /// Exact-case matching when set; the find bar starts case-insensitive.
     pub match_case: bool,
+    /// Last scan key: (screen generation, total lines, query, match_case). A generation change covers
+    /// new output, scrollback eviction and resize, so an unchanged key means `matches` still hold.
+    cache: Option<(u64, usize, String, bool)>,
 }
+
+/// Equality covers the visible find state only; the scan cache is an implementation detail.
+impl PartialEq for Search {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query
+            && self.matches == other.matches
+            && self.current == other.current
+            && self.match_case == other.match_case
+    }
+}
+
+impl Eq for Search {}
 
 impl Search {
     #[must_use]
     pub fn current_match(&self) -> Option<Match> {
         self.matches.get(self.current).copied()
+    }
+
+    /// Rescans `screen` only when its content, line count or the query changed since the last scan.
+    pub fn refresh(&mut self, screen: &Screen) {
+        let generation = screen.generation();
+        let total = screen.total_lines();
+        let hit = self.cache.as_ref().is_some_and(|(gen, lines, query, case)| {
+            *gen == generation
+                && *lines == total
+                && query == &self.query
+                && *case == self.match_case
+        });
+        if !hit {
+            self.matches = find(screen, &self.query, self.match_case);
+            self.cache = Some((generation, total, self.query.clone(), self.match_case));
+        }
+        self.current = self.current.min(self.matches.len().saturating_sub(1));
     }
 }
 
