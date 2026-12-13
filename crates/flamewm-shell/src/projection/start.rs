@@ -130,11 +130,16 @@ pub fn start_category_visible(
     }
 }
 
-/// Identity of one catalog projection. `StartModel::generation()` is globally unique and fresh
-/// on every application-set or favorites replacement, so recycled storage addresses cannot
-/// reuse an old rail. Session flags are the only other visibility input and are part of the key.
-/// No settings revision reaches this projection: favorites arrive through `set_favorites`,
-/// which allocates a fresh generation, so favorites/session changes are exhaustively covered.
+/// Identity of one catalog projection. Audit (E50): `StartModel::generation()` is drawn,
+/// never from a per-instance counter that could reset across replacements, from the
+/// process-global `NEXT_MODEL_GENERATION` (`AtomicU64` starting at 1, advanced by
+/// `fetch_add`) in `flamewm-shell-core/src/start_menu.rs`. `StartModel::new`, its `Clone`
+/// impl, `rebuild` (application-set replacement) and `set_favorites` each allocate a fresh
+/// value there, so a freed model whose address is recycled by a new allocation cannot reuse
+/// the old `ptr + generation` pair (absent a 2^64 counter wrap). Session flags are the only
+/// other visibility input and are part of the key. No settings revision reaches this
+/// projection: favorites arrive through `set_favorites`, which allocates a fresh
+/// generation, so favorites/session changes are exhaustively covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CategoryCacheKey {
     model: *const StartModel,
