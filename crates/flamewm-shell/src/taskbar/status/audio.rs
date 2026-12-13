@@ -207,15 +207,29 @@ pub fn paged_rows_for_page(snapshot: &AudioSnapshot, page: usize) -> Vec<(usize,
     }
     let pages = ceil_div(total, AUDIO_SLOT_COUNT);
     let clamped = page.min(pages.saturating_sub(1));
-    snapshot
-        .endpoints()
-        .iter()
-        .map(RowSource::from_endpoint)
-        .chain(snapshot.streams().iter().map(RowSource::from_stream))
-        .skip(clamped * AUDIO_SLOT_COUNT)
-        .take(AUDIO_SLOT_COUNT)
-        .enumerate()
-        .collect()
+    // Slice the page out before constructing rows: skipping a mapped
+    // iterator would still build (and discard) each skipped RowSource.
+    let endpoints = snapshot.endpoints();
+    let streams = snapshot.streams();
+    let start = clamped * AUDIO_SLOT_COUNT;
+    let end = (start + AUDIO_SLOT_COUNT).min(total);
+    let mut rows = Vec::with_capacity(end - start);
+    if start < endpoints.len() {
+        rows.extend(
+            endpoints[start..end.min(endpoints.len())]
+                .iter()
+                .map(RowSource::from_endpoint),
+        );
+    }
+    if end > endpoints.len() {
+        let stream_start = start.saturating_sub(endpoints.len());
+        rows.extend(
+            streams[stream_start..end - endpoints.len()]
+                .iter()
+                .map(RowSource::from_stream),
+        );
+    }
+    rows.into_iter().enumerate().collect()
 }
 
 /// Stable row identity for audio slot `slot` on the active page.
