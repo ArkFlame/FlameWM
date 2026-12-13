@@ -268,6 +268,17 @@ impl Screen {
         }
     }
 
+    /// Removes saved primary-screen lines while retaining their reusable buffers.
+    pub fn clear_scrollback(&mut self) {
+        if self.scrollback.is_empty() {
+            return;
+        }
+        while let Some(line) = self.scrollback.pop_front() {
+            self.history_free.reclaim(line);
+        }
+        self.mark_all();
+    }
+
     /// How many lines a capped scrollback has dropped from its front. Absolute line indices move down by the
     /// increase, even though `total_lines` stays the same.
     #[must_use]

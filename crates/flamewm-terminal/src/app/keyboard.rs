@@ -45,7 +45,10 @@ impl App {
         let mods = Mods::from_names(event.modifiers.iter());
         let shortcut = keys::shortcut(&event.key, mods);
         if let Some(shortcut) = shortcut
-            && shortcut != Shortcut::SelectAll
+            && !matches!(
+                shortcut,
+                Shortcut::SelectAll | Shortcut::ClearScrollback
+            )
         {
             self.shortcut(shortcut);
             return;
@@ -60,6 +63,10 @@ impl App {
         if let View::Settings(settings) = &mut self.view {
             let command = settings.handle_key(event, &self.themes);
             self.settings_command(command);
+            return;
+        }
+        if shortcut == Some(Shortcut::ClearScrollback) {
+            self.shortcut(Shortcut::ClearScrollback);
             return;
         }
         if shortcut == Some(Shortcut::SelectAll) {
@@ -225,8 +232,24 @@ impl App {
             Shortcut::FontSmaller => self.change_font_size(-1),
             Shortcut::FontReset => self.reset_font_size(),
             Shortcut::Find => self.open_find(),
+            Shortcut::ClearScrollback => self.clear_scrollback(),
             Shortcut::MoveDivider { axis, step } => self.move_divider(axis, step),
         }
+    }
+
+    fn clear_scrollback(&mut self) {
+        if let Some(pane) = self.focused_pane_mut() {
+            pane.session.screen.clear_scrollback();
+            pane.view_offset = 0;
+            pane.selection = None;
+            pane.selection_text.clear();
+            if let Some(search) = pane.search.as_mut() {
+                search.matches =
+                    crate::search::find(&pane.session.screen, &search.query, search.match_case);
+                search.current = 0;
+            }
+        }
+        self.scroll.cancel();
     }
 
     fn open_find(&mut self) {

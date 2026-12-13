@@ -39,6 +39,7 @@ pub enum Command {
     First,
     Last,
     Backspace,
+    DeleteWord,
     Insert(String),
 }
 
@@ -78,6 +79,7 @@ pub fn command(
         "home" => return Some(Command::First),
         "end" => return Some(Command::Last),
         "backspace" => return Some(Command::Backspace),
+        "w" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::DeleteWord),
         "space" if navigating && !mods.ctrl && !mods.alt => return Some(Command::Preview),
         "i" if mods.ctrl => return Some(Command::Details),
         "g" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::ToggleView),

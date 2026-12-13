@@ -44,6 +44,7 @@ pub enum Shortcut {
     FontSmaller,
     FontReset,
     Find,
+    ClearScrollback,
     /// Moves the focused split's divider one cell along `axis`; `step` is -1 or +1.
     MoveDivider {
         axis: Axis,
@@ -83,6 +84,7 @@ pub fn shortcut(key: &str, mods: Mods) -> Option<Shortcut> {
         (true, true, "v") => Some(Shortcut::Paste),
         (true, true, "t") => Some(Shortcut::NewTab),
         (true, true, "f") => Some(Shortcut::Find),
+        (true, true, "k") => Some(Shortcut::ClearScrollback),
         (true, true, "w") => Some(Shortcut::CloseTab),
         (true, false, "tab") => Some(Shortcut::NextTab),
         (true, true, "tab" | "iso_left_tab") => Some(Shortcut::PreviousTab),

@@ -467,6 +467,7 @@ impl ExplorerApp {
             "return"|"enter"=>if let Some(path)=self.selected(){self.open(&path)},
             "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
+            "up" if alt=>self.history_navigation(flamewm_explorer::Tab::up),
             "l" if ctrl=>self.begin_path_edit(),
             "n" if ctrl&&shift=>self.action_menu("newfolder"),
             "f6"=>self.begin_path_edit(),

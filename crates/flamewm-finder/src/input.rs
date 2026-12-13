@@ -109,6 +109,17 @@ impl Finder {
                 query.pop();
                 self.set_query(query);
             }
+            Command::DeleteWord => {
+                self.navigating = false;
+                let mut query = self.query.clone();
+                while query.chars().next_back().is_some_and(char::is_whitespace) {
+                    query.pop();
+                }
+                while query.chars().next_back().is_some_and(|ch| !ch.is_whitespace()) {
+                    query.pop();
+                }
+                self.set_query(query);
+            }
             Command::Insert(text) => {
                 self.navigating = false;
                 let mut query = self.query.clone();
