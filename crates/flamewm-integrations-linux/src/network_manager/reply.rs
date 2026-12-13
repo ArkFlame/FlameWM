@@ -666,18 +666,9 @@ impl NetworkManagerProvider {
                 if new_owner.is_empty() {
                     self.cancel_secret_context()?;
                     self.controller.service_vanished();
+                    self.teardown_daemon_state();
                     self.status = NetworkStatus::default();
-                    self.wifi_devices.clear();
-                    self.scan_requested.clear();
-                    self.access_points.clear();
-                    self.wireless_profiles.clear();
-                    self.wifi_profile_metadata.clear();
-                    self.profile_refresh = None;
-                    self.wifi_pending = None;
-                    self.secret_prompt = None;
-                    self.attempts.clear();
                     self.reconcile_pending = false;
-                    self.ap_props_epoch = None;
                 } else if old_owner != new_owner {
                     // A direct replacement (old and new owners both set) means the previous
                     // daemon instance is gone without a vanish signal. Its in-flight replies,
@@ -688,21 +679,8 @@ impl NetworkManagerProvider {
                     if self.secret_prompt.is_some() {
                         self.controller.cancel_secret_from_agent();
                     }
-                    self.pending.clear();
-                    self.wifi_devices.clear();
-                    self.access_points.clear();
-                    self.wireless_profiles.clear();
-                    self.wifi_profile_metadata.clear();
-                    self.vpn_profiles.clear();
-                    self.vpn_active.clear();
-                    self.profile_refresh = None;
-                    self.secret_prompt = None;
-                    self.attempts.clear();
-                    self.last_injected = None;
+                    self.teardown_daemon_state();
                     self.controller.service_appeared();
-                    self.ap_props_epoch = None;
-                    self.scan_requested.clear();
-                    self.wifi_pending = None;
                     self.status = NetworkStatus {
                         snapshot: NetworkSnapshot {
                             availability: flamewm_api::system::ServiceAvailability::Available,

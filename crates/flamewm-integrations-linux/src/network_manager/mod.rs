@@ -372,22 +372,37 @@ impl NetworkManagerProvider {
         self.state = NetworkManagerProviderState::Disconnected;
         self.reconcile_pending = false;
         let _ = self.cancel_secret_context();
-        self.pending.clear();
+        self.teardown_daemon_state();
+        self.secret_context = None;
         self.controller.service_vanished();
         self.status = NetworkStatus::default();
+        self.refresh_snapshot_cache();
+    }
+
+    /// Drops every piece of state tied to the current NetworkManager daemon
+    /// instance: in-flight replies, devices, cached profiles (wireless and
+    /// VPN), the secret prompt, connect attempts and the last injected
+    /// status. Clearing `pending` here means a late reply from the old
+    /// instance finds no request in `apply_reply` and is discarded;
+    /// handlers that also carry a generation re-check it against the
+    /// generation bumped by `service_vanished`/`service_appeared`.
+    /// Callers keep their distinct lifecycle handling (secret-context
+    /// cancellation, availability, status and reconcile flags) around this.
+    fn teardown_daemon_state(&mut self) {
+        self.pending.clear();
         self.wifi_devices.clear();
         self.scan_requested.clear();
         self.access_points.clear();
         self.wireless_profiles.clear();
         self.wifi_profile_metadata.clear();
+        self.vpn_profiles.clear();
+        self.vpn_active.clear();
         self.profile_refresh = None;
         self.wifi_pending = None;
         self.secret_prompt = None;
-        self.secret_context = None;
         self.attempts.clear();
         self.last_injected = None;
         self.ap_props_epoch = None;
-        self.refresh_snapshot_cache();
     }
 
     #[must_use]
