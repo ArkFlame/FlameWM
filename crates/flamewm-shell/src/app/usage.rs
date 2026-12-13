@@ -18,8 +18,12 @@ pub(super) const USAGE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// judged against the clock, not the file, so an unchanged file is still re-read at this period.
 pub(super) const USAGE_PROBE_BACKSTOP: Duration = Duration::from_secs(600);
 
-/// One credential file's `stat`: its mtime and byte length. Either one changing means the file was
-/// rewritten, so a cheap stat stands in for reading the contents.
+/// One credential file's `stat`: its change time and byte length. Either one changing means the
+/// file was rewritten, so a cheap stat stands in for reading the contents. The time is the Unix
+/// ctime, not the mtime: ctime cannot be set back, so a rewrite that preserves the mtime and
+/// length (for example `rsync -t` or an editor restoring timestamps) still invalidates the cache
+/// instead of serving the old visibility until the backstop. A `touch` or chmod also bumps ctime,
+/// which costs one extra probe of at most two small files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FileStamp {
     mtime: SystemTime,
@@ -27,7 +31,7 @@ pub(super) struct FileStamp {
 }
 
 /// What the widget probe depends on: the enabled providers, each credential file's stat (`None`
-/// when missing or without an mtime) and whether `COMMAND_CODE_API_KEY` yields a usable token.
+/// when missing or without a stamp time) and whether `COMMAND_CODE_API_KEY` yields a token.
 /// Equal keys mean the probe would read the same credentials. The env var is keyed as presence,
 /// the only part the probe reads, so the key never holds the secret itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,8 +91,24 @@ pub(super) fn credential_files(
         .collect()
 }
 
-/// Stats each file once; the mtime and length are the only things read on a cache check, never the
-/// contents. Runs on the probe worker: one `metadata` call per credential file (at most two).
+/// The stamp time of one stat: the Unix ctime where available, else the mtime. `None` only when
+/// neither is available, which keeps a present file distinct from a missing one on Unix (the
+/// ctime always exists there, unlike an mtime a filesystem declined to report).
+fn stamp_time(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (secs, nsecs) = (meta.ctime(), meta.ctime_nsec());
+        if secs >= 0 && (0..1_000_000_000).contains(&nsecs) {
+            return Some(SystemTime::UNIX_EPOCH + Duration::new(secs as u64, nsecs as u32));
+        }
+    }
+    meta.modified().ok()
+}
+
+/// Stats each file once; the change time and length are the only things read on a cache check,
+/// never the contents. Runs on the probe worker: one `metadata` call per credential file (at
+/// most two).
 fn probe_key(
     providers: &[UsageProvider],
     files: Vec<PathBuf>,
@@ -98,7 +118,7 @@ fn probe_key(
         .into_iter()
         .map(|path| {
             let stamp = std::fs::metadata(&path).ok().and_then(|meta| {
-                meta.modified().ok().map(|mtime| FileStamp {
+                stamp_time(&meta).map(|mtime| FileStamp {
                     mtime,
                     len: meta.len(),
                 })
