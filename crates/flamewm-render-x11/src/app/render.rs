@@ -602,10 +602,18 @@ impl X11App {
         if let RedrawPlan::Region(region) = plan {
             // Real base freshness, real command count and the frame role feed the §8.6 cost model;
             // it keeps precise rings, merges them, or sends the frame to the full painter.
-            let paint_plan = if interaction_only && !strips.is_empty() {
-                // `plan_region_paint` proved the complete command diff safe. Submit the old/new
-                // interaction bounds as separate clips rather than merging distant button damage.
-                DamagePaintPlan::Regions(strips)
+            let paint_plan = if interaction_only {
+                // `plan_region_paint` (or the gated span path above) proved this frame safe for
+                // region paint: viewport/backdrops unchanged, not full-latched, base valid and
+                // the diff local. Re-running the cost model here only second-guesses that proof,
+                // and with empty strips it can still send the frame to Full on size or draw cost.
+                // Submit the exact strips when measured, else the planner's own bounded damage
+                // region, which is exactly the changed bounds the diff proved.
+                DamagePaintPlan::Regions(if strips.is_empty() {
+                    vec![region]
+                } else {
+                    strips
+                })
             } else if tile_exact {
                 plan_exact_strip_paint(
                     region,
