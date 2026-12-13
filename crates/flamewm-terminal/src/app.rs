@@ -459,6 +459,16 @@ impl App {
                 let shown = self.shows_pane(id);
                 if let Some(pane) = self.pane_mut(id) {
                     pane.session.feed(&bytes);
+                    if let Some(search) = pane.search.as_mut() {
+                        search.matches = crate::search::find(
+                            &pane.session.screen,
+                            &search.query,
+                            search.match_case,
+                        );
+                        search.current = search
+                            .current
+                            .min(search.matches.len().saturating_sub(1));
+                    }
                     pane.session.consumed(bytes.len());
                     // Hand the buffer back so the reader's next batch reuses it instead of allocating again.
                     pane.session.recycle(bytes);
