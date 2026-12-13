@@ -1172,6 +1172,13 @@ impl Application {
         } else {
             match name.as_str() {
                 "f3" | "/" => self.search_active = true,
+                "f" if key
+                    .modifiers
+                    .iter()
+                    .any(|modifier| modifier.eq_ignore_ascii_case("ctrl")) =>
+                {
+                    self.search_active = true;
+                }
                 "escape" => {
                     self.query.clear();
                     self.hits_dirty = true;
