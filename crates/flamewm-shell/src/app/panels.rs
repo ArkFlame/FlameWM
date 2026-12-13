@@ -503,15 +503,45 @@ impl ShellLoop {
         if created {
             self.clock_text_cache.clear();
         }
+        // The geometry scope below drops each panel's retained status-tray
+        // state, but this pass has `scope.tray == false` (`changed.system`
+        // is unset), so it writes no tray node. Leaving the key dropped
+        // would force the next system tick to rewrite every status-tray
+        // node even when the tray state is unchanged. Capture the key for
+        // pair-preserved panels and restore it after the pass: their
+        // documents survive a resync (reconciliation updates placement in
+        // place), and a scale/items/usage change is still caught because
+        // `TrayState` carries `scale_bits` and those values, so a restored
+        // key only suppresses writes when the next state truly matches.
+        let retained_tray: Vec<_> = panels_before
+            .iter()
+            .map(|(handle, _)| {
+                (
+                    *handle,
+                    self.task_icon_caches
+                        .get(handle)
+                        .and_then(|cache| cache.tray),
+                )
+            })
+            .collect();
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
+        for (handle, output) in &panels_after {
+            if panels_before.contains(&(handle.clone(), output.clone())) {
+                if let Some((_, Some(state))) = retained_tray.iter().find(|(h, _)| h == handle) {
+                    self.task_icon_caches.entry(*handle).or_default().tray = Some(*state);
+                }
+            }
+        }
         // Only a panel created above starts from the template with default
         // tray slots. A pure geometry update keeps every (output, handle)
         // pair and its document, so the tray host's applied-state records
         // stay valid and an unchanged tray paints nothing; forgetting them
         // unconditionally would rewrite every slot. A scale change needs
         // no forget either: `project_panel` resets a record whose scale
-        // differs. The geometry scope above already dropped the panel's
-        // retained tray-state key, which is separate from these records.
+        // differs. The status-tray retained key the geometry scope dropped
+        // was restored above for pair-preserved panels; it is separate from
+        // these SNI records, whose equality suppresses writes exactly as
+        // the status-tray equality does for its own nodes.
         if created {
             if let Some(tray) = self.tray.as_ref() {
                 tray.borrow().forget_panel_documents();
