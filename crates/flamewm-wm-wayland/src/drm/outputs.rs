@@ -334,9 +334,10 @@ impl State {
         let Some(after) = self.idle_off_after else {
             return;
         };
+        let delay = after.saturating_sub(self.idle_last_input.elapsed());
         self.idle_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(after), |_, _, state: &mut State| {
+            .insert_source(Timer::from_duration(delay), |_, _, state: &mut State| {
                 crate::idle_notify::fire_idle_timer(state)
             })
             .ok();
