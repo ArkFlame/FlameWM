@@ -167,9 +167,12 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     }
 
     let mut styles = crate::hash::FastMap::default();
-    // Each node is at least 128 wire bytes (fixed header, strings, styles);
-    // 128 stays below the true minimum for every accepted format version.
-    let mut nodes = Vec::with_capacity(reader.bounded_capacity(node_count, 128));
+    // Each node consumes at least 164 wire bytes in every accepted version:
+    // 27 fixed (tag, three optionals, three empty-string lengths, image),
+    // 135 for the unconditional style body, and one presence byte each for
+    // the hover/active styles. Version-gated fields only add more. This is
+    // a capacity hint only; the loop and count limits use `node_count`.
+    let mut nodes = Vec::with_capacity(reader.bounded_capacity(node_count, 164));
     for _ in 0..node_count {
         let kind = reader.tag()?;
         let parent = reader.opt_u32()?;
