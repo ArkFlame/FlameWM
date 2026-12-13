@@ -27,6 +27,11 @@ const FC_LIST_LIMIT: Duration = Duration::from_secs(3);
 const FONT_EXTENSIONS: [&str; 5] = ["ttf", "otf", "ttc", "otc", "pfb"];
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_FILES: usize = 20_000;
+/// Ceiling for `fc-list` stdout: far above any real face list, so a runaway
+/// or compromised child cannot grow the reader without bound within the
+/// deadline. Over the ceiling the folder-scan fallback (already capped at
+/// [`MAX_SCAN_FILES`]) takes over.
+const MAX_FC_LIST_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Where a family is listed in the picker. The order here is the order of the groups on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -273,16 +278,35 @@ fn run_fc_list(limit: Duration) -> Option<String> {
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        let mut overflow = false;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    // Keep draining past the ceiling (discarding) so the
+                    // child can exit promptly; only retention is bounded.
+                    if !overflow && bytes.len() as u64 + read as u64 <= MAX_FC_LIST_BYTES {
+                        bytes.extend_from_slice(&chunk[..read]);
+                    } else {
+                        overflow = true;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        if overflow {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
     });
     let deadline = Instant::now() + limit;
     // Exponential backoff from 5 ms to 50 ms between polls; the deadline and kill path are unchanged.
     let mut pause = Duration::from_millis(5);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.join().ok(),
+            Ok(Some(status)) if status.success() => return reader.join().ok().flatten(),
             Ok(Some(_)) | Err(_) => return None,
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(pause);
