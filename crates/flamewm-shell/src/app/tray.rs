@@ -12,10 +12,24 @@ impl ShellLoop {
         };
         let opened = tray.borrow_mut().take_menu_ready();
         if let Some(menu) = opened {
-            self.shell
-                .open_tray_menu(menu.key, menu.menu_path, menu.rows, menu.pointer);
-            if let Err(error) = self.apply_controls(runtime) {
-                eprintln!("flamewm-shell: tray menu open failed: {error:?}");
+            // A second right-click on the item whose popup is already open toggles it
+            // closed instead of re-projecting the same rows over the stale hover state
+            // left by the first open; a different item replaces the open popup below.
+            let same_open = matches!(
+                self.context_menu.as_ref().map(|state| &state.kind),
+                Some(flamewm_shell::ContextMenuKind::TrayItem { key, menu_path, .. })
+                    if *key == menu.key && *menu_path == menu.menu_path
+            );
+            if same_open {
+                if let Err(error) = self.close_transients(runtime) {
+                    eprintln!("flamewm-shell: tray menu close failed: {error:?}");
+                }
+            } else {
+                self.shell
+                    .open_tray_menu(menu.key, menu.menu_path, menu.rows, menu.pointer);
+                if let Err(error) = self.apply_controls(runtime) {
+                    eprintln!("flamewm-shell: tray menu open failed: {error:?}");
+                }
             }
         }
         // Game mode gates the repaint: the change stays pending (one coalesced projection) and
