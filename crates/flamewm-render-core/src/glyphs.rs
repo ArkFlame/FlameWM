@@ -571,16 +571,39 @@ fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::Path
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyId(Arc<str>);
 
+/// Bound on cached `FamilyId::resolve` answers (positive and negative). The
+/// cache clears wholesale when full: family sets are tiny (a handful of
+/// previewed families), so eviction simplicity beats LRU bookkeeping here.
+const FAMILY_RESOLVE_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static FAMILY_RESOLVE_CACHE: std::cell::RefCell<HashMap<String, Option<Arc<str>>>> =
+        const { std::cell::RefCell::new(HashMap::new()) };
+}
+
 impl FamilyId {
     /// `Some` only when fontconfig resolves `family` to that same family, never to a substitute.
+    /// Repeated resolves of the same trimmed name hit a bounded thread-local
+    /// cache instead of re-running `fc-match` per element.
     #[must_use]
     pub fn resolve(family: &str) -> Option<Self> {
         let family = family.trim();
         if family.is_empty() {
             return None;
         }
-        preferred_font_file(family)?;
-        Some(Self(Arc::from(family)))
+        let cached = FAMILY_RESOLVE_CACHE.with(|cache| cache.borrow().get(family).cloned());
+        if let Some(cached) = cached {
+            return cached.map(Self);
+        }
+        let resolved = preferred_font_file(family).map(|_| Arc::from(family));
+        FAMILY_RESOLVE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= FAMILY_RESOLVE_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(family.to_owned(), resolved.clone());
+        });
+        resolved.map(Self)
     }
 
     /// The validated family name, as passed to the X11 font opener.
