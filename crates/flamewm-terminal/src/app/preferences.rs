@@ -59,6 +59,17 @@ impl App {
         }
     }
 
+    /// Restores the terminal's default font size while preserving its current family.
+    pub(super) fn reset_font_size(&mut self) {
+        let size = TerminalConfig::default().font_size;
+        if size != self.config.font_size {
+            self.config.font_size = size;
+            self.refresh_metrics();
+            let (width, height) = self.window;
+            self.set_window(width, height);
+        }
+    }
+
     /// Applies one settings command: config and theme writes persist to disk.
     pub fn settings_command(&mut self, command: Command) {
         match command {
