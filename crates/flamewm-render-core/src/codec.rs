@@ -96,7 +96,7 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         FORMAT_VERSION_RGB8_LEGACY => 3,
         other => {
             return Err(format!(
-                "unsupported FlameWM Render format version {other}; expected {FORMAT_VERSION} (legacy {FORMAT_VERSION_RGBA8_LEGACY} and {FORMAT_VERSION_RGB8_LEGACY} accepted)"
+                "unsupported FlameWM Render format version {other}; expected {FORMAT_VERSION} (legacy versions {FORMAT_VERSION_RGB8_LEGACY}..={FORMAT_VERSION_POINTER_EVENTS_LEGACY} accepted)"
             ));
         }
     };
