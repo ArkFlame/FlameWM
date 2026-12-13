@@ -46,3 +46,7 @@ Push blocker: one `git push origin main` attempt hit pre-push guard/format
 failures in unrelated files (tray_host.rs parse, system.rs/control-dbus fmt
 diffs); not retried, no bypass. Local commits retained.
 Running at checkpoint: Ember V23-01,03,06,08,15 · Luna V23-11,12,13,14,16.
+Later: b8c79fd V23-08 TM reveal-no-alloc. V23-13 widgets-core no-code
+(already-correct in desktop owner) -> V23-19 desktop/widgets. V23-14
+resource_runner no-code (ctx read failure) -> V23-20 narrowed retry.
+V23-18 Ember TM >40-row template+cap (parent grant ui/task-manager).
