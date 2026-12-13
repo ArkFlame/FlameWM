@@ -333,7 +333,7 @@ impl PtyProcess {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(mut child) = taken {
-                    let _ = hangup_then_reap(&mut child);
+                    let _ = hangup_then_reap_with_master(&mut child, _keep_master.as_ref());
                 }
             });
         if spawned.is_err() {
@@ -365,6 +365,13 @@ impl Drop for PtyProcess {
 /// Hangs `child` up, waits up to `HANGUP_GRACE` for it to exit, then kills and reaps it. Sends no
 /// signal to a child that already exited; the final `wait` reaps it either way.
 fn hangup_then_reap(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+    hangup_then_reap_with_master(child, None)
+}
+
+fn hangup_then_reap_with_master(
+    child: &mut Child,
+    master: Option<&File>,
+) -> io::Result<std::process::ExitStatus> {
     if let Ok(None) = child.try_wait() {
         let pid = rustix::process::Pid::from_child(&*child);
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
@@ -377,11 +384,32 @@ fn hangup_then_reap(child: &mut Child) -> io::Result<std::process::ExitStatus> {
         // stopped job) must still be gone before the master closes. The session
         // leader's process group goes first: job-control shells put background
         // jobs in groups under the leader, and killing only the leader would
-        // orphan them with the slave still open. Leader pid == pgid after
-        // setsid; when that group is already gone this errors and the direct
-        // kill below still applies.
+        // orphan them with the slave still open.
         if !exited {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            // Foreground job first: job-control shells put the foreground
+            // pipeline in its own group (not the leader's), so the leader
+            // group kill below would miss it.
+            if let Some(master) = master {
+                if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
+                    if fg.as_raw_nonzero() != pid.as_raw_nonzero() {
+                        let _ =
+                            rustix::process::kill_process_group(fg, rustix::process::Signal::KILL);
+                    }
+                }
+            }
+            // Signal the group only when this child leads it (pgid == pid after
+            // `setsid -c`). The direct-spawn fallback when `setsid` is missing
+            // leaves the child in this terminal's group, so its pid is not a
+            // pgid at all: killpg(pid) would usually miss harmlessly (ESRCH),
+            // but a pid reused from a dead leader whose group survives it
+            // would make the group of unrelated processes the target instead.
+            // A failed getpgid (the child exited after the wait) also skips
+            // the group kill; the direct kill below is then a harmless error.
+            let leads_group = rustix::process::getpgid(Some(pid))
+                .is_ok_and(|pgid| pgid.as_raw_nonzero() == pid.as_raw_nonzero());
+            if leads_group {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
             let _ = child.kill();
         }
     }
