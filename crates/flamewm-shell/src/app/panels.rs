@@ -461,6 +461,14 @@ impl ShellLoop {
             Ok(true) => (),
             Ok(false) => {
                 eprintln!("flamewm-shell: panel context sync refused (missing output/panel)");
+                let live: Vec<_> = self
+                    .surfaces
+                    .panel_outputs()
+                    .iter()
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                self.task_icon_caches
+                    .retain(|handle, _| live.contains(handle));
                 return false;
             }
             Err(error) => {
@@ -468,6 +476,18 @@ impl ShellLoop {
                     "panel surface sync failed",
                     format_args!("flamewm-shell: panel surface sync failed: {error}"),
                 );
+                // A destroy earlier in the removal loop already dropped its
+                // record before a later destroy failed, so prune the caches
+                // of those panels now instead of waiting for a successful
+                // projection pass that may not run while sync keeps failing.
+                let live: Vec<_> = self
+                    .surfaces
+                    .panel_outputs()
+                    .iter()
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                self.task_icon_caches
+                    .retain(|handle, _| live.contains(handle));
                 return false;
             }
         }
