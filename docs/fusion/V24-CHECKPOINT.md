@@ -100,6 +100,8 @@ PUSH 232-240: succeeded through `2ee2ce0` (BT device invalidated/defaults/one-bu
 PUSH 241-248: succeeded through `dd7b26f` (power generation guard + refresh-flag retention, tray deadline wake candidate, clock cache pair gates, calendar retry/DST, past-deadline clamps).
 PUSH 249-256: succeeded through `f885661` (midnight bounded scan + callback date compare, publish_wake clamp audit, tray restore guards, finder lexical normalization).
 PUSH 257-263: succeeded through `fc6da89` (zone offset sampling + settle cap, single-now tick, usage ctime/sentinel stamps, BT snapshot filter, grow_region i64).
+PUSH 264-271: succeeded through `8baa94d` (BT invisible bump suppression + shared predicate, usage stale-drop respawn, tick resample pair, publish_wake clamp audit).
+DEFERRED FIXTURES (tests untouched per source-only): NM tests.rs SecretContext literal needs sent_at field; power test_provider pending_get_all_since/subsequent generation fields; shell-core clock delay tests fine. E316 usage doc edit was lost to a concurrent-file race (doc-only, superseded by E319/E326/E328 logic).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
