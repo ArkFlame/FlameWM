@@ -98,6 +98,7 @@ PUSH 219-225: succeeded through `46e1d28` (PTY backlog cap, NodeKind memo key, c
 PUSH 226-231: succeeded through `e4c2316` (power estimate freshness, BT invalidated Powered, bus wake EOF retire, tray scope skip, publish_wake min-merge, damage i64 math).
 PUSH 232-240: succeeded through `2ee2ce0` (BT device invalidated/defaults/one-bump, weak ReactorHandle, NM secret expiry, clock cache scope gates, PTY cell clamp, finder IGNORED stat-race).
 PUSH 241-248: succeeded through `dd7b26f` (power generation guard + refresh-flag retention, tray deadline wake candidate, clock cache pair gates, calendar retry/DST, past-deadline clamps).
+PUSH 249-256: succeeded through `f885661` (midnight bounded scan + callback date compare, publish_wake clamp audit, tray restore guards, finder lexical normalization).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
