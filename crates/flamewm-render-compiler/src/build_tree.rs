@@ -3,10 +3,28 @@ use std::path::Path;
 
 pub fn stage_tree(source: &Path, dest: &Path) {
     fs::create_dir_all(dest).expect("create staged asset dir");
+    stage_entries(source, dest);
+}
+
+fn stage_entries(source: &Path, dest: &Path) {
+    let mut entries = Vec::new();
     for entry in fs::read_dir(source).expect("read staged asset dir") {
-        let entry = entry.expect("read staged asset entry");
+        entries.push(entry.expect("read staged asset entry"));
+    }
+    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for entry in entries {
         let path = entry.path();
-        if path.is_file() {
+        // `file_type` does not follow symlinks, so a symlink to a
+        // directory is neither recursed into nor staged as a file.
+        if entry
+            .file_type()
+            .expect("read staged asset entry type")
+            .is_dir()
+        {
+            let target = dest.join(entry.file_name());
+            fs::create_dir_all(&target).expect("create staged asset subdir");
+            stage_entries(&path, &target);
+        } else if path.is_file() {
             fs::copy(&path, dest.join(entry.file_name())).expect("stage asset file");
         }
     }
