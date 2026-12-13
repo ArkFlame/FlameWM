@@ -406,6 +406,9 @@ pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
             }
         }
     }
+    // A failed transition restores its prior registry state. Re-arm here so a failed
+    // wake/off does not leave an otherwise-idle output waiting for unrelated input.
+    state.arm_idle_timer();
 }
 
 /// Reports one connector that was left out, as `stage=outputs status=skip detail=<connector> <why>`.
