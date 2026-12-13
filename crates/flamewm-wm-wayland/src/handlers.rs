@@ -851,9 +851,13 @@ fn classify_commit(
     }
     if resized {
         // The mirror reports model window frames, not texture size: this is a scene repaint
-        // only and must not set `mirror_dirty` (control::after_dispatch gate).
+        // only and must not set `mirror_dirty` (control::after_dispatch gate). It is still
+        // `Geometry`, not `SurfaceLocalPixels`: a scoped pixel paint derives its rect from the
+        // current window rect alone, so pixels the old buffer occupied outside it (after a
+        // shrink, or a growth past the halo) would never be repainted. `Geometry` keeps the
+        // scene scope while taking the full-damage fallback in `scoped_pixel_damage`.
         return (
-            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Geometry,
             InvalidationReason::GeometryChange,
         );
     }
