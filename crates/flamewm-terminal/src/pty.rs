@@ -507,14 +507,23 @@ fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -
         return false;
     };
     entries.flatten().any(|entry| {
-        let Some(raw) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
+        // Strict canonical pid: digits only (rejects `self`/`net`/`+123`),
+        // parsed as the `Pid` raw type so an out-of-range name fails
+        // closed instead of wrapping through a truncating cast, and
+        // `0` (not a live pid) never reaches `Pid::from_raw`.
+        let Some(name) = entry.file_name().to_str() else {
             return false;
         };
-        stat_group_fields(rustix::process::Pid::from_raw(raw as _))
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(raw) = name.parse::<i32>() else {
+            return false;
+        };
+        if raw == 0 {
+            return false;
+        }
+        stat_group_fields(rustix::process::Pid::from_raw(raw))
             .is_some_and(|(_, pgrp, session)| pgrp == fg_raw && session == leader_raw)
     })
 }
