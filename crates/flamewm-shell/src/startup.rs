@@ -441,7 +441,16 @@ pub(super) fn execute() -> Result<(), String> {
     let profile_due = Arc::new(AtomicBool::new(false));
     let profile_flag = Arc::clone(&profile_due);
 
-    let dispatcher = flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64).ok();
+    let dispatcher = match flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64) {
+        Ok(dispatcher) => Some(dispatcher),
+        Err(error) => {
+            eprintln!(
+                "flamewm-shell: mutation dispatcher unavailable; control actions will be dropped: {}",
+                error.message
+            );
+            None
+        }
+    };
     let mut reactor = {
         let scope = flamewm_profiler::ProfilePoint::new("shell.startup.reactor_enter");
         let _s = scope.start();
