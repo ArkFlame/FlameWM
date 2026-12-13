@@ -83,7 +83,8 @@ PUSH 170-173: succeeded through `f80c880` (rescan retention, relative HOME).
 PUSH 174-179: succeeded through `975125a` (trash guards, proc cwd identity).
 PUSH 174-177: succeeded through `02ae1f9` (trash guards, proc cwd ppid).
 PUSH 174-175: succeeded through `5a7842a` (synthetic-home trash/bookmark guards).
-PUSH 170-171: succeeded through `5df0a92` (rescan retention, relative HOME).
+PUSH 170-173: succeeded through `f80c880` (rescan retention, relative HOME).
+PUSH 174-183: succeeded through `4834171` (tty identity, usable_dir accessat).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 164-167: succeeded through `1a23e66` (picker paging, canonical alias).
 PUSH 159: succeeded through `46c4224` (canonical root dedup).
