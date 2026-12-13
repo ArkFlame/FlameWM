@@ -466,6 +466,9 @@ impl App {
                     // Hand the buffer back so the reader's next batch reuses it instead of allocating again.
                     pane.session.recycle(bytes);
                 }
+                // No pane: the session is already dropped, so its queued-bytes
+                // counter dies with it when the reader thread exits on the
+                // closed master; there is no live counter left to decrement.
                 self.update_banner();
                 // Background output can only change the tab strip, and only through the title it shows. The check
                 // runs for every batch so the recorded title always matches the screen.
