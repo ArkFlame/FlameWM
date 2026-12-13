@@ -37,7 +37,25 @@ fn ms_until_next_local_midnight(now: chrono::DateTime<chrono::Local>) -> u64 {
         let Some(naive) = next_day.and_hms_opt(hour, 0, 0) else {
             continue;
         };
-        if let Some(boundary) = naive.and_local_timezone(chrono::Local).earliest() {
+        // `signed_duration_since` is elapsed time, so 23h/25h DST days are
+        // exact. A fall-back at midnight makes midnight ambiguous: once the
+        // first occurrence has passed (the clock then shows the previous
+        // evening again), the effective boundary is the second occurrence,
+        // not the past first one clamped to a 1ms busy re-arm.
+        let boundary = match naive.and_local_timezone(chrono::Local) {
+            chrono::LocalResult::Ambiguous(first, second) => {
+                if first > now {
+                    Some(first)
+                } else if second > now {
+                    Some(second)
+                } else {
+                    None
+                }
+            }
+            chrono::LocalResult::Single(boundary) if boundary > now => Some(boundary),
+            chrono::LocalResult::Single(_) | chrono::LocalResult::None => None,
+        };
+        if let Some(boundary) = boundary {
             let delta_ms = boundary.signed_duration_since(now).num_milliseconds();
             return u64::try_from(delta_ms).unwrap_or(0);
         }
