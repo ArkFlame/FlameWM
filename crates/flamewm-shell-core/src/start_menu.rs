@@ -330,11 +330,14 @@ impl<'a> StartModel {
     ) {
         normalize_into(&mut buffers.needle, query);
         buffers.results.clear();
-        buffers.results.extend(
-            self.ranked_indices(category, &buffers.needle)
-                .into_iter()
-                .map(|index| &self.applications[index]),
-        );
+        // Borrow the cached indices in place: cloning them here would allocate
+        // a fresh Vec<usize> per keystroke and defeat the reused buffers above.
+        let needle = &buffers.needle;
+        self.with_ranked(category, needle, |indices| {
+            buffers
+                .results
+                .extend(indices.iter().map(|&index| &self.applications[index]));
+        });
     }
 }
 
@@ -497,19 +500,32 @@ impl StartModel {
     pub fn filter_view(&self, category: StartCategory, query: &str) -> Vec<&DesktopApplication> {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.ranked_indices(category, &needle)
-            .into_iter()
-            .map(|index| &self.applications[index])
-            .collect()
+        self.with_ranked(category, &needle, |indices| {
+            indices
+                .iter()
+                .map(|&index| &self.applications[index])
+                .collect()
+        })
+    }
+
+    /// Runs `visit` over the cached ranked indices for `needle` without cloning
+    /// them, so an unchanged query costs no index-vector allocation per call.
+    fn with_ranked<R>(
+        &self,
+        category: StartCategory,
+        needle: &str,
+        visit: impl FnOnce(&[usize]) -> R,
+    ) -> R {
+        self.ensure_ranked(category, needle);
+        let cache = self.search_cache.borrow();
+        let indices = cache
+            .as_ref()
+            .map_or(&[][..], |(_, _, indices)| indices.as_slice());
+        visit(indices)
     }
 
     fn ranked_indices(&self, category: StartCategory, needle: &str) -> Vec<usize> {
-        self.ensure_ranked(category, needle);
-        self.search_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, _, indices)| indices.clone())
-            .unwrap_or_default()
+        self.with_ranked(category, needle, <[usize]>::to_vec)
     }
 
     fn ensure_ranked(&self, category: StartCategory, needle: &str) {
@@ -587,11 +603,23 @@ impl StartModel {
         first: usize,
         count: usize,
     ) -> Vec<&DesktopApplication> {
-        self.filter_view(category, query)
-            .into_iter()
-            .skip(first)
-            .take(count)
-            .collect()
+        // Window straight into the cached indices: building the full ranked
+        // list (as `filter_view` does) allocates one row reference per match
+        // per frame just to keep `count` of them.
+        let mut needle = String::new();
+        normalize_into(&mut needle, query);
+        self.with_ranked(category, &needle, |indices| {
+            let end = first.saturating_add(count).min(indices.len());
+            let window = if first < end {
+                &indices[first..end]
+            } else {
+                &[][..]
+            };
+            window
+                .iter()
+                .map(|&index| &self.applications[index])
+                .collect()
+        })
     }
 
     #[must_use]
