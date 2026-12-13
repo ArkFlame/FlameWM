@@ -26,9 +26,13 @@ pub(crate) fn clear_clock_display_cache() {
 
 /// Wall/monotonic divergence that counts as a clock jump rather than drift. Reactor timers run
 /// on the monotonic clock, which excludes suspend, so a resume or an NTP step leaves a pending
-/// clock deadline stale by the jump size. Over one clock cadence the drift between the two
-/// clocks stays far below this.
-const CLOCK_JUMP_THRESHOLD_MS: u64 = 2_000;
+/// clock deadline stale by the jump size. A resume is therefore forced on purpose: the
+/// monotonic deadline is stale by the suspend remainder, not by a false positive. Between
+/// samples the clocks diverge only by NTP slew (at most ~500 ppm of the sample gap) plus
+/// millisecond sampling skew, so 250 ms stays clear of drift for sample gaps up to minutes,
+/// while a long gap that does cross it costs one harmless forced rearm. A step below the
+/// threshold is missed, but then the stale text lasts at most that long past the boundary.
+const CLOCK_JUMP_THRESHOLD_MS: u64 = 250;
 
 /// Samples `(now, now_epoch_ms)` for the next tick and reports whether the wall clock moved
 /// independently of the monotonic clock since the previous sample. A suspend/resume or a wall
