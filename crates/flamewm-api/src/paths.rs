@@ -4,10 +4,17 @@ use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// `$HOME` as a path, when set (empty values included, matching the historical callers).
+/// `$HOME` as a path, when set to a non-empty absolute value.
+///
+/// Empty or relative values are treated as unset: joining them would seed
+/// `.config`/`.local/share`/… under the current directory, and `is_dir`
+/// probes would resolve against the working directory. This matches the
+/// settings font scan, which filters the same way. No passwd fallback.
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 /// Find a file with this name in the current process's `PATH`.
@@ -65,6 +72,7 @@ impl XdgDirs {
         cache: Option<&OsStr>,
         runtime: Option<&OsStr>,
     ) -> Self {
+        let home = home.filter(|home| home.is_absolute());
         let resolve = |value: Option<&OsStr>, relative: Option<&str>| {
             value
                 .filter(|value| !value.is_empty())
