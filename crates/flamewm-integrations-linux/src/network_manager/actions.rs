@@ -329,7 +329,12 @@ impl NetworkManagerProvider {
             return Ok(());
         }
         let message = secret_agent_registration_message()?;
-        self.queue(message, PendingRequest::RegisterSecretAgent)?;
+        self.queue(
+            message,
+            PendingRequest::RegisterSecretAgent {
+                generation: self.generation(),
+            },
+        )?;
         self.secret_agent_registration = Some(self.generation());
         Ok(())
     }

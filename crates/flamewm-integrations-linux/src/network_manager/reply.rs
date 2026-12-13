@@ -847,11 +847,15 @@ impl NetworkManagerProvider {
                     eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
                     return Ok(());
                 }
-                PendingRequest::RegisterSecretAgent => {
-                    // Registration did not take effect; clear the
-                    // per-generation mark so the next appearance retries
-                    // instead of being suppressed as a duplicate.
-                    self.secret_agent_registration = None;
+                PendingRequest::RegisterSecretAgent { generation } => {
+                    // Registration did not take effect; clear the mark only
+                    // when it still names this request's generation, so a
+                    // late error cannot erase a newer generation's mark and
+                    // provoke a duplicate registration. The next appearance
+                    // of this generation retries instead of being suppressed.
+                    if self.secret_agent_registration == Some(generation) {
+                        self.secret_agent_registration = None;
+                    }
                     return Ok(());
                 }
                 PendingRequest::Action
@@ -949,7 +953,7 @@ impl NetworkManagerProvider {
             PendingRequest::AddMatch
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
-            | PendingRequest::RegisterSecretAgent => Ok(()),
+            | PendingRequest::RegisterSecretAgent { .. } => Ok(()),
             PendingRequest::ForgetProfile {
                 generation,
                 profile: _,

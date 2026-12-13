@@ -159,7 +159,9 @@ enum PendingRequest {
         generation: u64,
         profile: String,
     },
-    RegisterSecretAgent,
+    RegisterSecretAgent {
+        generation: u64,
+    },
     Scan {
         generation: u64,
     },
