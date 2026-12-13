@@ -51,9 +51,8 @@ impl BatteryGlyph {
 }
 
 /// Tray visibility: the `taskbarShowBattery` setting, service available, and a
-/// battery present. With `only_when_relevant` the Unknown and Full states are also
-/// hidden (`UPower` unknown, or a battery that is already charged). Without it a
-/// present battery shows in every state.
+/// battery present. With `only_when_relevant`, Unknown and Full are hidden, but
+/// Empty remains visible as a critical battery state. Without it every state shows.
 /// Charging shows the charging glyph; the rest show the normal glyph.
 #[must_use]
 pub fn tray_visible(power: &PowerSnapshot, enabled: bool, only_when_relevant: bool) -> bool {
