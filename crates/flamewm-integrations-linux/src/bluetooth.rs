@@ -399,6 +399,11 @@ impl BluetoothState {
             && self.powered == other.powered
             && self.adapter_path == other.adapter_path
             && self.devices == other.devices
+            // `snapshot()` publishes the selected adapter's discovering flag;
+            // leaving it out here served a stale cached snapshot after a swap
+            // that only changed discovery state.
+            && self.discovering.get(&self.adapter_path)
+                == other.discovering.get(&other.adapter_path)
     }
 
     fn is_device(&self, path: &str) -> bool {
