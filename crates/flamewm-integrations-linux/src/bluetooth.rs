@@ -492,7 +492,13 @@ impl BluetoothState {
                     let changed = self.available
                         || self.powered
                         || self.discovering.remove(path).is_some()
-                        || !self.devices.is_empty();
+                        || self.devices.values().any(|entry| {
+                            entry.alias.is_some()
+                                || entry.name.is_some()
+                                || entry.paired
+                                || entry.trusted
+                                || entry.connected
+                        });
                     self.available = false;
                     self.powered = false;
                     self.devices.clear();
