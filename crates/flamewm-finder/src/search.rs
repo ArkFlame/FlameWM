@@ -221,6 +221,50 @@ pub struct Ranked {
     pub matches: Vec<usize>,
 }
 
+fn term_extends(term: &str, next_term: &str) -> bool {
+    next_term.starts_with(term)
+        // One- and two-character terms do not use fuzzy matching. Extending one to fuzzy
+        // length can add filename matches absent from the old pool.
+        && (term.chars().count() >= FUZZY_MIN_CHARS || next_term.chars().count() < FUZZY_MIN_CHARS)
+}
+
+/// True when each term of `prev` has a distinct prefix extension in `next`. Matching is
+/// order-insensitive (terms are an AND over a sum, so their order cannot affect the match
+/// set) and bipartite, because a greedy pass could give a term the only extension a later
+/// term needs. Terms are typed words, so the small augmenting-path search is cheap.
+fn terms_narrow(prev: &[String], next: &[String]) -> bool {
+    fn augment(
+        term: usize,
+        prev: &[String],
+        next: &[String],
+        seen: &mut [bool],
+        matched_to: &mut [usize],
+    ) -> bool {
+        for (candidate, next_term) in next.iter().enumerate() {
+            if seen[candidate] || !term_extends(&prev[term], next_term) {
+                continue;
+            }
+            seen[candidate] = true;
+            if matched_to[candidate] == usize::MAX
+                || augment(matched_to[candidate], prev, next, seen, matched_to)
+            {
+                matched_to[candidate] = term;
+                return true;
+            }
+        }
+        false
+    }
+
+    if prev.len() > next.len() {
+        return false;
+    }
+    let mut matched_to = vec![usize::MAX; next.len()];
+    (0..prev.len()).all(|term| {
+        let mut seen = vec![false; next.len()];
+        augment(term, prev, next, &mut seen, &mut matched_to)
+    })
+}
+
 /// True when every file matching `next` must also match `prev`, so `prev`'s match set is a valid
 /// candidate pool for `next`. Holds when the filters are identical and every term of `prev` is
 /// still a term of `next` (AND semantics). An empty `prev` is never a pool: its view is not a match set.
@@ -231,14 +275,7 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
         && prev.types.iter().all(|t| next.types.contains(t))
         && next.types.iter().all(|t| prev.types.contains(t))
         && prev.scope == next.scope
-        && prev.terms.len() <= next.terms.len()
-        && prev.terms.iter().zip(&next.terms).all(|(term, next_term)| {
-            next_term.starts_with(term)
-                // One- and two-character terms do not use fuzzy matching. Extending one to fuzzy
-                // length can add filename matches absent from the old pool.
-                && (term.chars().count() >= FUZZY_MIN_CHARS
-                    || next_term.chars().count() < FUZZY_MIN_CHARS)
-        })
+        && terms_narrow(&prev.terms, &next.terms)
 }
 
 /// Ranks the index for `query`. An empty query returns the recent-files view.
