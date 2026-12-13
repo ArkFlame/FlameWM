@@ -1180,8 +1180,12 @@ impl Application {
                     self.search_active = true;
                 }
                 "escape" => {
-                    self.query.clear();
-                    self.hits_dirty = true;
+                    if self.query.is_empty() {
+                        self.selected = None;
+                    } else {
+                        self.query.clear();
+                        self.hits_dirty = true;
+                    }
                     self.context = false;
                 }
                 "f6" => self.choose_sort(match self.sort {
