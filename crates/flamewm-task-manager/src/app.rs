@@ -341,7 +341,9 @@ impl Application {
                 Sort::Name => folded_cmp(&a.name, &b.name),
             };
             let order = if descending { order.reverse() } else { order };
-            order.then_with(|| a.pid.cmp(&b.pid))
+            order
+                .then_with(|| a.pid.cmp(&b.pid))
+                .then_with(|| a.start.cmp(&b.start))
         };
         if !self
             .hits

@@ -1161,11 +1161,7 @@ pub fn copy_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
     let name = from.file_name().unwrap_or_default().to_string_lossy();
     let target = directory.join(name.as_ref());
     if fs::symlink_metadata(&target).is_err() { return target; }
-    for index in 2..=10_000 {
-        let target = directory.join(format!("{name} ({index})"));
-        if fs::symlink_metadata(&target).is_err() { return target; }
-    }
-    directory.join(format!("{name} (overflow)"))
+    duplicate_destination(from, directory)
 }
 /// Duplicate target: `name (copy).ext`, then `name (copy 2).ext`, never the source name itself.
 #[must_use] pub fn duplicate_destination(from: &Path, directory: &Path) -> PathBuf {
