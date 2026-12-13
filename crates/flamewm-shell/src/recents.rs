@@ -13,7 +13,7 @@ pub const RECENT_LIMIT: usize = 8;
 /// store (and [`Recents::save`] would otherwise write) without limit.
 /// Over-long identifiers are dropped whole, never truncated to a prefix,
 /// so two distinct long identifiers cannot collide into one stored id.
-const MAX_RECENT_ID_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_RECENT_ID_BYTES: usize = 4 * 1024;
 
 /// Maximum bytes read by [`Recents::load`]. Escaping at most doubles an
 /// identifier's length (1-byte `\` -> 2 bytes; 3-byte U+FFFD -> 6-byte

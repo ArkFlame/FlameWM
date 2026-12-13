@@ -372,7 +372,11 @@ impl LauncherState {
     /// next projection reads the cache instead of filtering the whole catalog again.
     pub fn note_launch(&mut self, model: &StartModel, id: &DesktopAppId) {
         self.recent.retain(|recent| recent != id);
-        self.recent.insert(0, id.clone());
+        // Mirror `Recents::push`: drop over-long ids whole so the in-memory
+        // list (and its order-cache clones) never holds what the store drops.
+        if id.as_str().len() <= crate::recents::MAX_RECENT_ID_BYTES {
+            self.recent.insert(0, id.clone());
+        }
         self.recent.truncate(RECENT_LIMIT);
         self.persist_recents();
         let indices = ordered_indices(model, &self.query, &self.recent);
