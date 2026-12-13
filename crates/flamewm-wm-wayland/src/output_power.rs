@@ -197,12 +197,17 @@ impl PowerRegistry {
         std::mem::take(&mut self.pending)
     }
 
-    /// Adds an output on connect. An existing entry is kept as it is, so a re-register never
-    /// wakes an output that a client turned off.
+    /// Adds an output on connect. An existing entry keeps its power state (so a re-register
+    /// never wakes an output that a client turned off) but refreshes its capability.
     pub fn register(&mut self, output: &str, capability: Capability) {
-        self.outputs
-            .entry(output.to_owned())
-            .or_insert_with(|| OutputPower::new(capability));
+        match self.outputs.entry(output.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().capability = capability;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(OutputPower::new(capability));
+            }
+        }
     }
 
     /// Forgets an output on real disconnect. This is the only path that drops power state.
