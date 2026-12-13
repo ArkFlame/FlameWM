@@ -85,6 +85,7 @@ PUSH 174-177: succeeded through `02ae1f9` (trash guards, proc cwd ppid).
 PUSH 174-175: succeeded through `5a7842a` (synthetic-home trash/bookmark guards).
 PUSH 170-173: succeeded through `f80c880` (rescan retention, relative HOME).
 PUSH 174-183: succeeded through `4834171` (tty identity, usable_dir accessat).
+PUSH 184-189: succeeded through `ad83080` (teardown fg HUP/KILL guards).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 164-187: succeeded through `8133573` (picker, fonts, tty identity, teardown).
 PUSH 164-184: succeeded through `a35214d` (picker, fonts, tty identity, teardown).
