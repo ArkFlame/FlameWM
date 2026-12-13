@@ -445,16 +445,16 @@ impl ShellLoop {
         // a handle recycled for a different output during sync must never
         // inherit the old panel's key, and a post-sync cache read could
         // already reflect that recycled handle's fresh cache.
+        // Only a retained tray key can be restored below; capturing the
+        // `None` entries too would clone every pair's output id for rows
+        // the restore loop skips, so keep just the `Some` captures.
         let retained_tray: Vec<_> = panels_before
             .iter()
-            .map(|(handle, output)| {
-                (
-                    handle.clone(),
-                    output.clone(),
-                    self.task_icon_caches
-                        .get(handle)
-                        .and_then(|cache| cache.tray),
-                )
+            .filter_map(|(handle, output)| {
+                self.task_icon_caches
+                    .get(handle)
+                    .and_then(|cache| cache.tray)
+                    .map(|state| (handle.clone(), output.clone(), state))
             })
             .collect();
         match self.surfaces.sync_panel_context(runtime, snapshot) {
@@ -601,7 +601,7 @@ impl ShellLoop {
         // painted when its icon state was never projected; with no entry,
         // the next tray pass rewrites them.
         for (handle, output) in &panels_after {
-            if let Some((_, _, Some(state))) = retained_tray
+            if let Some((_, _, state)) = retained_tray
                 .iter()
                 .find(|(h, o, _)| h == handle && o == output)
             {
