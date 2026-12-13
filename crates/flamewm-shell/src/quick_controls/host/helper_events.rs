@@ -72,7 +72,7 @@ fn set_bluetooth_discovery(
 }
 
 /// Ends a Bluetooth-tab visibility episode with a discovery stop.
-fn stop_bluetooth_discovery(
+pub(crate) fn stop_bluetooth_discovery(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
 ) {

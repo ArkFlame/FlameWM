@@ -7,6 +7,14 @@ fn flush_audio_drag(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
     audio_drag_flush(&mut guard.snapshot, guard.dispatcher.as_ref());
 }
 
+/// Stops Bluetooth discovery before the popup state that started it ends, so a
+/// tick-initiated close cannot leave a discovery session running headless.
+fn stop_bt_discovery(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
+    let mut guard = state.borrow_mut();
+    let guard = &mut *guard;
+    stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
+}
+
 /// Tick: drain queued parent commands; OPEN closes the current helper
 /// popup then projects/fits/shows/grabs; CLOSE closes; SHUTDOWN stops.
 pub(crate) fn tick_host(
@@ -30,10 +38,12 @@ pub(crate) fn tick_host(
                 // Leave the open surface for the owning shutdown transaction
                 // below so close/ungrab/unmap/flush failures are observable.
                 flush_audio_drag(state);
+                stop_bt_discovery(state);
                 state.borrow_mut().shutdown = true;
             }
             Command::Close => {
                 flush_audio_drag(state);
+                stop_bt_discovery(state);
                 let mut guard = state.borrow_mut();
                 guard.surfaces.close(runtime);
                 guard.active_sequence = None;
@@ -42,6 +52,7 @@ pub(crate) fn tick_host(
                 let matches = close_matches_active(state.borrow().active_sequence, sequence);
                 if matches {
                     flush_audio_drag(state);
+                    stop_bt_discovery(state);
                     let mut guard = state.borrow_mut();
                     guard.surfaces.close(runtime);
                     guard.active_sequence = None;
@@ -79,6 +90,7 @@ pub(crate) fn tick_host(
                 }
                 // One helper popup at a time: close the current one first,
                 // timing the real close turn for the slow-open line.
+                stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
                 let close_elapsed = close_start.elapsed();
