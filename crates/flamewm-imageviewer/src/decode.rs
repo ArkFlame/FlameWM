@@ -1,6 +1,7 @@
 //! Off-thread decode and crop. One worker thread per viewer window blocks on its queue, so an idle
 //! viewer does no work. Loads run first, the latest viewport request runs next (older ones are
-//! dropped), and neighbour prefetches run last. Decoded images stay in a small cache.
+//! dropped), and neighbour prefetches run last. Decoded images stay in a small cache keyed by
+//! path plus the file's mtime and length, so a file replaced on disk is re-decoded.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -9,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
 use flamewm_image_core::{ImageSourceFormat, RgbaImage, decode_bytes, decode_bytes_at};
@@ -356,11 +358,25 @@ fn crop_with_runs(
 /// Decodes one file, polling `cancelled` at each stage. Injected so tests can hold a decode open.
 pub type Decode = fn(&Path, &dyn Fn() -> bool) -> Result<RgbaImage, String>;
 
+/// Identity of a file version: modification time and length. A cache entry whose stamp no
+/// longer matches the file on disk is stale and must be re-decoded.
+type FileStamp = (SystemTime, u64);
+
+/// Stamp of `path` as it is now, or `None` when the file cannot be stat'ed (tests inject
+/// decoders for paths that do not exist; such entries simply cannot be revalidated).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// Decoded images and the prefetch queue, shared by the view worker and its prefetch thread.
 #[derive(Default)]
 struct Shared {
     /// Most recently used last.
     cache: Vec<(PathBuf, Arc<RgbaImage>)>,
+    /// Stamp of each cached path at decode time, longest-lived last with `cache`. Bounded
+    /// together with `cache`: every eviction or retention below removes stamps in step.
+    stamps: Vec<(PathBuf, FileStamp)>,
     active: Option<PathBuf>,
     /// Bumped whenever the active image changes; an in-flight prefetch started under an older
     /// epoch is cancelled unless it now belongs to the active image.
@@ -380,7 +396,32 @@ fn lock(state: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 impl Shared {
-    fn touch(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
+    fn stored_stamp(&self, path: &Path) -> Option<FileStamp> {
+        self.stamps
+            .iter()
+            .find(|(stamped, _)| stamped == path)
+            .map(|(_, stamp)| *stamp)
+    }
+
+    /// Whether a cached entry for `path` may be served: always when either stamp is unknown,
+    /// otherwise only when the file has not changed since the decode.
+    fn fresh(&self, path: &Path, stamp: Option<FileStamp>) -> bool {
+        match (self.stored_stamp(path), stamp) {
+            (Some(stored), Some(now)) => stored == now,
+            _ => true,
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.cache.retain(|(cached, _)| cached != path);
+        self.stamps.retain(|(stamped, _)| stamped != path);
+    }
+
+    fn touch(&mut self, path: &Path, stamp: Option<FileStamp>) -> Option<Arc<RgbaImage>> {
+        if !self.fresh(path, stamp) {
+            self.remove(path);
+            return None;
+        }
         let index = self.cache.iter().position(|(cached, _)| cached == path)?;
         let entry = self.cache.remove(index);
         let image = Arc::clone(&entry.1);
@@ -388,8 +429,12 @@ impl Shared {
         Some(image)
     }
 
-    fn insert(&mut self, path: &Path, image: Arc<RgbaImage>) {
+    fn insert(&mut self, path: &Path, stamp: Option<FileStamp>, image: Arc<RgbaImage>) {
         if self.cache.iter().any(|(cached, _)| cached == path) {
+            if let Some(stamp) = stamp {
+                self.stamps.retain(|(stamped, _)| stamped != path);
+                self.stamps.push((path.to_path_buf(), stamp));
+            }
             return;
         }
         while self.cache.len() >= CACHE_SLOTS {
@@ -399,20 +444,24 @@ impl Shared {
                 .position(|(cached, _)| self.active.as_deref() != Some(cached.as_path()));
             match victim {
                 Some(index) => {
-                    self.cache.remove(index);
+                    let (evicted, _) = self.cache.remove(index);
+                    self.stamps.retain(|(stamped, _)| *stamped != evicted);
                 }
                 None => break,
             }
         }
         self.cache.push((path.to_path_buf(), image));
+        if let Some(stamp) = stamp {
+            self.stamps.push((path.to_path_buf(), stamp));
+        }
     }
 }
 
 pub struct Worker {
     shared: SharedState,
     decode: Decode,
-    /// The source scaled to a zoom below 100%, keyed by path and display size.
-    reduced: Option<(PathBuf, (u32, u32), Arc<RgbaImage>)>,
+    /// The source scaled to a zoom below 100%, keyed by path, file stamp and display size.
+    reduced: Option<(PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>)>,
     /// Reused crop run scratch: bounded by viewport width, cleared per View job so pan/zoom/resize
     /// frames do not reallocate the column-run list.
     runs: Vec<(usize, usize)>,
@@ -447,6 +496,7 @@ impl Worker {
         if state.active.as_deref() != Some(path) {
             // A large decoded image must not stay resident after the user navigates on.
             state.cache.retain(|(cached, _)| cached == path);
+            state.stamps.retain(|(stamped, _)| stamped == path);
             state.epoch += 1;
             self.reduced = None;
         }
@@ -464,22 +514,26 @@ impl Worker {
     }
 
     fn image(&mut self, path: &Path) -> Result<Arc<RgbaImage>, String> {
+        // Captured before any decode: a file replaced while decoding gets the old stamp, so
+        // the next lookup sees the mismatch and re-decodes instead of serving stale pixels.
+        let stamp = file_stamp(path);
         let (state, ready) = &*self.shared;
         let mut state = lock(state);
         // The prefetch thread is decoding this image: wait for it instead of decoding it twice.
         while state.decoding.as_deref() == Some(path) {
             state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        if let Some(image) = state.touch(path) {
+        if let Some(image) = state.touch(path, stamp) {
             return Ok(image);
         }
         drop(state);
         let image = Arc::new((self.decode)(path, &|| false)?);
-        lock(&self.shared.0).insert(path, Arc::clone(&image));
+        lock(&self.shared.0).insert(path, stamp, Arc::clone(&image));
         Ok(image)
     }
 
     fn view(&mut self, path: &Path, display: (u32, u32), rect: Rect) -> Result<Vec<u8>, String> {
+        let stamp = file_stamp(path);
         let source = self.image(path)?;
         if display.0 >= source.width && display.1 >= source.height {
             return Ok(crop_with_runs(&source, display, rect, &mut self.runs));
@@ -488,13 +542,13 @@ impl Worker {
         // too: a resize that moves the placed box without changing the display size, or a repeat of
         // the same view, copies the cached raster instead of running the area filter over the source
         // again. The copy is display-sized, which is at most the stage.
-        let fresh = matches!(&self.reduced, Some((p, size, _)) if p == path && *size == display);
+        let fresh = matches!(&self.reduced, Some((p, stamped, size, _)) if p == path && *stamped == stamp && *size == display);
         if !fresh {
             let scaled = scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
                 .ok_or("requested size overflows")?;
-            self.reduced = Some((path.to_path_buf(), display, Arc::new(scaled)));
+            self.reduced = Some((path.to_path_buf(), stamp, display, Arc::new(scaled)));
         }
-        let reduced = self.reduced.as_ref().map(|(_, _, image)| Arc::clone(image));
+        let reduced = self.reduced.as_ref().map(|(_, _, _, image)| Arc::clone(image));
         let reduced = reduced.ok_or("reduced image missing")?;
         let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
         if full {
@@ -536,9 +590,12 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
             }
             guard = ready.wait(guard).unwrap_or_else(PoisonError::into_inner);
         };
-        if guard.cache.iter().any(|(cached, _)| *cached == path) {
+        // Stamp before decoding, as in `Worker::image`, so a mid-decode replace stays stale.
+        let stamp = file_stamp(&path);
+        if guard.cache.iter().any(|(cached, _)| *cached == path) && guard.fresh(&path, stamp) {
             continue;
         }
+        guard.remove(&path);
         guard.decoding = Some(path.clone());
         let epoch = guard.epoch;
         drop(guard);
@@ -547,7 +604,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
         let mut guard = lock(state);
         guard.decoding = None;
         if let Ok(image) = decoded {
-            guard.insert(&path, Arc::new(image));
+            guard.insert(&path, stamp, Arc::new(image));
         }
         ready.notify_all();
     }
