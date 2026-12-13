@@ -302,12 +302,23 @@ impl ShellLoop {
         // clocks, and corrects the text: one extra tick, never a stuck minute.
         // Bracketing the instant with a second local read and resampling only
         // when the bracket crossed a millisecond removes that stale tick in the
-        // ordinary (microsecond-gap) case; a repeated preemption between the
-        // final pair keeps the bounded one-extra-tick behaviour above.
+        // ordinary (microsecond-gap) case. The resampled pair is itself
+        // bracketed once more (bounded loop, no retry): a preemption between
+        // the resample's local and instant reads would otherwise leave that
+        // pair unverified and straddled the same way. Only a third preemption,
+        // between the second bracket's resample reads, keeps the bounded
+        // one-extra-tick behaviour above; the 1 ms delay floor still
+        // guarantees the following tick resamples and corrects, so the final
+        // pair can delay the text by one tick but can never stick it. Every
+        // consumer below (zone check, clock projection, both rearms) reuses
+        // this final pair, so they all act on the same sample.
         let mut local_now = Local::now();
         let mut now_instant = Instant::now();
-        let bracket = Local::now();
-        if bracket.timestamp_millis() != local_now.timestamp_millis() {
+        for _ in 0..2 {
+            let bracket = Local::now();
+            if bracket.timestamp_millis() == local_now.timestamp_millis() {
+                break;
+            }
             local_now = bracket;
             now_instant = Instant::now();
         }
