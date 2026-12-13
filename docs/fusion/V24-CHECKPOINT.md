@@ -38,6 +38,7 @@ PUSH 46-47: succeeded through `e6b3cff` (trim equivalence, finder trim reuse).
 PUSH 48-51: succeeded through `9e83139` (match-rule pinning, finder keys).
 PUSH 52-55: succeeded through `32f1efa` (finder narrows, NM path pins).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
+Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
