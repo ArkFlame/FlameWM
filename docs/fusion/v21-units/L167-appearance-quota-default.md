@@ -250,3 +250,18 @@ Future acceptance observations (not tests): unreadable cgroup directory entries 
 must disqualify a scope; an accessible child cgroup must disqualify it; a readable childless scope
 with exactly one member remains eligible. Nothing was compiled or tested.
 
+## V21 final L167 pass
+
+Status: partial — the quota-default verification and fail-closed source repair are landed; this pass found no additional safe production change within the owned paths.
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records the final source-only review and unresolved integration boundary.
+
+Fresh source review: the opt-in chain remains closed by default (`resource_supervisor.rs:207-213`, `resource_backend.rs:120-129`, `resource_runner.rs:622-623`). `isolated_member` propagates both directory-entry and file-type errors (`resource_facts.rs:163-169`), and quota capacity excludes the leased leaf's own cap while retaining ancestor limits (`resource_facts.rs:181-202`). `QuotaGate.enabled` (`resource_backend.rs:115-135`) remains redundant state, but removing it would be cosmetic. `backgroundQuotaPercent` is persisted but does not reach the fixed sampler policy; changing this safely requires an API/design decision beyond the owned integration paths. No useful production change was justified without that decision. No applicable vendor precedent exists for this FlameWM-owned accounting mechanism.
+
+Blockers: quota percentage semantics/API ownership must be decided before wiring the persisted percentage to admission and applied quota.
+
+Next worst problem found: resolve that percentage contract across settings, sampler/API, and integration owners; do not alter the fixed policy speculatively.
+
+Future acceptance observations (not tests): default/absent preference cannot create quota authority; explicit opt-in still requires capability and isolated-scope proof; a defined percentage must agree across persisted setting, admission budget, and applied lease; unreadable scope enumeration remains ineligible. Nothing was compiled or tested.
+

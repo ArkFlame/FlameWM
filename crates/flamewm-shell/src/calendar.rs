@@ -122,7 +122,8 @@ impl CalendarState {
 /// First year shown by the Years grid: 12-year pages aligned on multiples of 12.
 #[must_use]
 pub fn year_page_start(year: i32) -> i32 {
-    year.div_euclid(12) * 12
+    (i64::from(year).div_euclid(12) * 12).clamp(i64::from(i32::MIN), i64::from(i32::MAX - 11))
+        as i32
 }
 
 #[cfg(test)]
