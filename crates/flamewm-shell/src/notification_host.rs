@@ -305,6 +305,10 @@ mod notification_startup_tests {
 }
 
 impl NotificationHost {
+    pub(super) const fn dnd_enabled(&self) -> bool {
+        self.provider.history().dnd()
+    }
+
     pub(super) fn connect(
         runtime: &mut SurfaceRuntime,
         snapshot: &ShellSnapshot,

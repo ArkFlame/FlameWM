@@ -732,6 +732,7 @@ pub(super) fn execute() -> Result<(), String> {
     // one-shot wake at the layout deadline. A separate slot keeps it from clobbering shared_wake.
     let tray_wake = reactor.owned_wake_deadline();
     let tray_wake_host = tray_host.clone();
+    let mut notification_dnd_projected = None;
     let run_result = run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
@@ -796,6 +797,29 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                     if let Err(error) = host.tick(runtime, Some(&shared_wake)) {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");
+                    }
+                    let dnd = host.dnd_enabled();
+                    if notification_dnd_projected != Some(dnd) {
+                        let tooltip = if dnd {
+                            "Notifications — Do Not Disturb on"
+                        } else {
+                            "Notifications — Do Not Disturb off"
+                        };
+                        let panels = tick_state.borrow().surfaces.panel_handles();
+                        let mut projected = true;
+                        for panel in panels {
+                            if let Err(error) = runtime.with_document(panel, |document| {
+                                document.attribute("tray-notifications", "title", tooltip)
+                            }) {
+                                eprintln!(
+                                    "flamewm-shell: notification tooltip projection failed: {error:?}"
+                                );
+                                projected = false;
+                            }
+                        }
+                        if projected {
+                            notification_dnd_projected = Some(dnd);
+                        }
                     }
                 }
                 let badge_result = observer.as_ref().map(|observer| {
