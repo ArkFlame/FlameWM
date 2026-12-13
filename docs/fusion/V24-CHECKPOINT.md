@@ -71,6 +71,7 @@ PUSH 141-147: succeeded through `aeabf93` (dock sync, derived keys, override pru
 PUSH 141-144: succeeded through `77098c9` (dock sync, derived keys, setters).
 PUSH 145-150: succeeded through `1e5926e` (clock/usage keys, family cache).
 PUSH 151-154: succeeded through `cab2160` (charset cache, named-font eviction).
+PUSH 155-158: succeeded through `00e3b12` (fc-list bound, XDG roots).
 PUSH 155-156: succeeded through `2b08e2d` (fc-list bound, fallback visited-set).
 PUSH 151-153: succeeded through `f91c94c` (charset cache, font scan docs).
 PUSH 145-149: succeeded through `e294fc9` (clock/usage keys, family cache/prune).
