@@ -538,7 +538,19 @@ pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow
         let Some((_, members)) = grouped.iter_mut().find(|(group, _)| *group == font.group) else {
             continue;
         };
-        if needle.is_empty() || font.family.to_lowercase().contains(&needle) {
+        // ASCII names and needles compare bytewise (no allocation); the
+        // Unicode path keeps whole-string folding for both sides.
+        let matches = if needle.is_empty() {
+            true
+        } else if needle.is_ascii() && font.family.is_ascii() {
+            let haystack = font.family.as_bytes();
+            haystack
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+        } else {
+            font.family.to_lowercase().contains(&needle)
+        };
+        if matches {
             members.push(font.family.as_str());
         }
     }
