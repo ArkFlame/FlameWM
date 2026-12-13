@@ -11,10 +11,9 @@ fn main() {
         println!("cargo:warning=flamewm-shell: CARGO_MANIFEST_DIR unavailable; using current dir");
         env::current_dir().unwrap_or_default()
     };
-    let root = manifest
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
+    let root = manifest.parent().and_then(Path::parent).unwrap_or_else(|| {
+        panic!("flamewm-shell build: workspace root: manifest dir {manifest:?} has no parent")
+    });
     let css = root.join("ui/shell/flamewm.css");
     let menu_css = root.join("ui/shared/menu.css");
     let sources = [
@@ -85,7 +84,9 @@ fn main() {
     rerun_tree(&shell_assets.join("web/breeze"));
     rerun_tree(&shell_assets.join("branding"));
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let out_dir = PathBuf::from(
+        env::var_os("OUT_DIR").expect("flamewm-shell build: OUT_DIR set by cargo for this crate"),
+    );
     let staged_ui = out_dir.join("shell");
     let staged_assets = staged_ui.join("assets");
     fs::create_dir_all(&staged_assets)
