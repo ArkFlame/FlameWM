@@ -329,7 +329,13 @@ impl ShellLoop {
             // wait for the next deadline. The offset comparison makes the
             // bracket resample across the transition instead. At the loop cap
             // (preemption in both resamples) the midnight audit's bounded
-            // one-stale-tick behaviour applies unchanged.
+            // one-stale-tick behaviour applies unchanged. E348 audit: both
+            // offsets come from `Local::now()` samples (`FixedOffset` at
+            // second granularity, which is the granularity `zone_offset_changed`
+            // tracks), so a transition straddling the first pair resamples
+            // even in the same millisecond bucket; the resampled `local_now`
+            // is the pair `zone_offset_changed` consumes below, so the forced
+            // clock fires with the new offset on this tick.
             if bracket.timestamp_millis() == local_now.timestamp_millis()
                 && bracket.offset().local_minus_utc() == local_now.offset().local_minus_utc()
             {
