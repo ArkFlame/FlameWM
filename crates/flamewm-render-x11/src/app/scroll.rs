@@ -6,7 +6,8 @@
 
 use super::*;
 use flamewm_render_core::{
-    Color, InteractionState as Interaction, NodeKind, Overflow, ScrollState, Style,
+    Color, InteractionState as Interaction, NodeKind, Overflow, ProgressFill, ScrollState, Style,
+    glyphs::FamilyId,
 };
 
 pub(crate) fn is_scroll_container(
@@ -471,13 +472,19 @@ pub(crate) struct PaintSpan {
 pub(crate) type Span = PaintSpan;
 
 /// Every input the emission of one visible node reads: its resolved style, layout box and content
-/// extent, text, node backdrop, and its own scroll state. Hidden nodes (including ancestors) emit
-/// nothing and are not memoised. Image nodes are never memoised because their emission reads asset
-/// pixels and revisions.
+/// extent, text, text family and shadow gate, progress fill, node backdrop, and its own scroll
+/// state. The style, progress, family, and shadow gate live outside `Style`, so a paint-only
+/// revision bump that leaves the style equal must still miss here. Hidden nodes (including
+/// ancestors) emit nothing and are not memoised, and ancestor clips are applied per run outside
+/// the memo. Image nodes are never memoised because their emission reads asset pixels and
+/// revisions.
 struct NodeKey {
     rect: Rect,
     content: Rect,
     text: String,
+    family: Option<FamilyId>,
+    text_shadow: bool,
+    progress: Option<ProgressFill>,
     blur: Option<u8>,
     scroll: ScrollState,
 }
@@ -501,6 +508,9 @@ impl NodeKey {
             rect: node_rect(layout, index),
             content: layout.content_extent(index),
             text: document.text_for(index).to_owned(),
+            family: document.text_family_for(index).cloned(),
+            text_shadow: document.ui_text_shadow(),
+            progress: document.progress_fill(index),
             blur: document.node_backdrop_blur(index),
             scroll: document.scroll_offset(index),
         }
@@ -518,6 +528,9 @@ impl NodeKey {
             && self.rect == node_rect(layout, index)
             && self.content == layout.content_extent(index)
             && self.text == document.text_for(index)
+            && self.family == document.text_family_for(index).cloned()
+            && self.text_shadow == document.ui_text_shadow()
+            && self.progress == document.progress_fill(index)
     }
 
     fn style_matches(
