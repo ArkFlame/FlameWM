@@ -68,6 +68,18 @@ impl ExplorerApp {
         (x.clamp(SIDEBAR_WIDTH,self.window.0.max(SIDEBAR_WIDTH)),y.clamp(top,bottom))
     }
 
+    fn open_entry_context(&mut self,path:PathBuf,x:f32,y:f32) {
+        if !self.model.tab().selected_paths.contains(&path) {
+            self.model.tab_mut().select_one(path);
+        }
+        self.last_click=None;
+        self.context_on_entry=true;
+        self.context_place=None;
+        self.context=Some((x,y));
+        self.menu_overflow=false;
+        self.context_scroll=0;
+    }
+
     /// Whether a rubber Motion to `(x,y)` changes the window rows the band covers (`rubber_rows`). Only such a
     /// move can flip a row's selection, so only it needs the painted-slot scan. A corner that stays inside the
     /// same rows leaves `band_update` with the same desired rows, so the overlay alone is repainted.
@@ -252,13 +264,7 @@ impl ExplorerApp {
         if e.phase==UiActionPhase::Press && e.button==3 && e.inside {
             if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
                 if let Some(entry)=self.row_entry(slot).cloned() {
-                    if !self.model.tab().selected_paths.contains(&entry.path) {
-                        self.model.tab_mut().select_one(entry.path);
-                    }
-                    self.last_click=None;
-                    self.context_on_entry=true;
-                    self.context_place=None;
-                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
+                    self.open_entry_context(entry.path,e.x,e.y);
                 }
                 return;
             }
@@ -482,6 +488,15 @@ impl ExplorerApp {
                 "return"|"enter"|"space"|" "=>if let Some(index)=dialog_focus_slot(&slots,self.dialog_focus) {self.dialog_action(DIALOG_SLOTS[index]);},
                 _=>{},
             }
+            return;
+        }
+        if name=="menu" || name=="keysym(0xff67)" || (name=="f10"&&shift) {
+            let Some(path)=self.selected() else {return};
+            let Some(slot)=(1..=self.visible_rows()).find(|&slot|
+                self.row_entry(slot).is_some_and(|entry|entry.path==path)) else {return};
+            let x=SIDEBAR_WIDTH+8.0;
+            let y=list_top(self.model.tabs.len()>1)+(slot as f32-0.5)*ROW_HEIGHT;
+            self.open_entry_context(path,x,y);
             return;
         }
         if let Some(text)=key.text.as_deref().filter(|t|!ctrl && !alt && t.chars().count()==1 && !t.chars().any(char::is_control)) {

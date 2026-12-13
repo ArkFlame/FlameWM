@@ -447,10 +447,13 @@ pub enum KeyAction {
     InvokeDefault { group: usize, item: usize },
 }
 
-/// Maps a `__flamewm.ui.key` payload to a centre action. Tab and Shift+Tab walk the rows; Delete
-/// dismisses the focused row, Ctrl+Shift+Delete clears all, and Enter invokes its `default` action.
+/// Maps a `__flamewm.ui.key` payload to a centre action. Up/Down and Tab/Shift+Tab move row focus;
+/// Delete dismisses the focused row, Ctrl+Shift+Delete clears all, and Enter invokes `default`.
 #[must_use]
 pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Option<KeyAction> {
+    if let Some(next) = crate::focus_keys::list_focus_after(payload, focus, item_count(view)) {
+        return Some(KeyAction::Focus(next));
+    }
     if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, item_count(view)) {
         return Some(KeyAction::Focus(next));
     }

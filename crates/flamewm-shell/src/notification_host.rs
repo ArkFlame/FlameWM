@@ -863,7 +863,7 @@ impl NotificationHost {
         }
     }
 
-    /// Keyboard on the open centre: Tab walks rows, Delete dismisses the focused row,
+    /// Keyboard on the open centre: Up/Down and Tab walk rows, Delete dismisses the focused row,
     /// Ctrl+Shift+Delete clears all, and Enter invokes its default action.
     /// Returns whether the key was used.
     fn center_key(&mut self, payload: &str, runtime: &mut SurfaceRuntime) -> bool {

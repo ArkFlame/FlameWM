@@ -1181,6 +1181,22 @@ impl Application {
             }
         } else {
             match name.as_str() {
+                "menu" | "context_menu" | "apps"
+                    if self.selected.is_some() =>
+                {
+                    self.open_selected_context_menu(doc)?;
+                    return self.paint(doc);
+                }
+                "f10"
+                    if self.selected.is_some()
+                        && key
+                            .modifiers
+                            .iter()
+                            .any(|modifier| modifier.eq_ignore_ascii_case("shift")) =>
+                {
+                    self.open_selected_context_menu(doc)?;
+                    return self.paint(doc);
+                }
                 "f5" => {
                     let _ = self.actions.try_send(WorkerMsg::RefreshNow);
                     self.message = "Refreshing process data".into();
@@ -1277,6 +1293,33 @@ impl Application {
             }
         }
         self.paint(doc)
+    }
+    fn open_selected_context_menu(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        self.ensure_hits();
+        let Some(identity) = self.selected.filter(|_| self.selected_process().is_some()) else {
+            self.context = false;
+            return Ok(());
+        };
+        self.reveal_key(identity);
+        let Some(position) = self.hits.iter().position(|&index| {
+            let process = &self.snapshot.processes[index];
+            (process.pid, process.start) == identity
+        }) else {
+            self.context = false;
+            return Ok(());
+        };
+        self.context = true;
+        self.confirm = None;
+        let (width, height) = self.window;
+        let y = LIST_TOP as f32 + position.saturating_sub(self.first) as f32 * ROW_HEIGHT as f32;
+        doc.position(
+            "context",
+            5.0_f32.min(width - MENU_WIDTH).max(5.0),
+            y.min(height - MENU_HEIGHT).max(5.0),
+        )
     }
 }
 /// Writes one row-cell element id into the reused buffer: no `format!` per cell per paint.
