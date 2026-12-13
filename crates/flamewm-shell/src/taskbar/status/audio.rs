@@ -284,26 +284,6 @@ pub fn tab_row_count(snapshot: &AudioSnapshot, tab: flamewm_shell_core::status::
     }
 }
 
-/// Tab rows in popup order. Devices: default output, other outputs, then
-/// inputs (endpoints only). Applications: playback/recording streams.
-#[must_use]
-pub fn tab_rows(
-    snapshot: &AudioSnapshot,
-    tab: flamewm_shell_core::status::AudioTab,
-) -> Vec<RowSource> {
-    use flamewm_shell_core::status::AudioTab;
-    match tab {
-        AudioTab::Applications => snapshot
-            .streams()
-            .iter()
-            .map(RowSource::from_stream)
-            .collect(),
-        AudioTab::Devices => ordered_endpoints(snapshot)
-            .map(RowSource::from_endpoint)
-            .collect(),
-    }
-}
-
 /// Visible popup rows for `tab` at `scroll_offset` (px). Projection and host
 /// routing both call this so `audio.slot.N.*` always names the projected row.
 #[must_use]
@@ -342,7 +322,7 @@ pub fn visible_rows(
             .take(shown)
             .map(RowSource::from_stream)
             .collect(),
-        // Same ordering as `tab_rows`: default output, other outputs, then inputs.
+        // Popup order: default output, other outputs, then inputs.
         AudioTab::Devices => ordered_endpoints(snapshot)
             .skip(first)
             .take(shown)
