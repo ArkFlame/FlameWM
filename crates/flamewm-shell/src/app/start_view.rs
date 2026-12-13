@@ -2,6 +2,60 @@
 
 use super::*;
 
+/// One Start session row (lock, logout, suspend, hibernate, reboot, shutdown). Session
+/// rows are plain named buttons in the rail document, not app slots: they have no slot
+/// index in `start_selection`, so their hover and keyboard identity rides in
+/// `ShellLoop::start_session_highlight` for the projection paint to consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRow {
+    Lock,
+    Logout,
+    Suspend,
+    Hibernate,
+    Reboot,
+    Shutdown,
+}
+
+impl SessionRow {
+    /// The row named by a session-row action id (`start-session-lock`, and so on), in
+    /// the order the rail projection emits them.
+    pub(crate) fn for_action(action: &str) -> Option<Self> {
+        Some(match action {
+            "start-session-lock" => Self::Lock,
+            "start-session-logout" => Self::Logout,
+            "start-session-suspend" => Self::Suspend,
+            "start-session-hibernate" => Self::Hibernate,
+            "start-session-reboot" => Self::Reboot,
+            "start-session-shutdown" => Self::Shutdown,
+            _ => return None,
+        })
+    }
+
+    /// Stable position in the session-row order, for consumers that key on an index.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Lock => 0,
+            Self::Logout => 1,
+            Self::Suspend => 2,
+            Self::Hibernate => 3,
+            Self::Reboot => 4,
+            Self::Shutdown => 5,
+        }
+    }
+
+    /// The action id this row goes out under (release, and the generic dispatch).
+    pub(crate) fn action_id(self) -> &'static str {
+        match self {
+            Self::Lock => "start-session-lock",
+            Self::Logout => "start-session-logout",
+            Self::Suspend => "start-session-suspend",
+            Self::Hibernate => "start-session-hibernate",
+            Self::Reboot => "start-session-reboot",
+            Self::Shutdown => "start-session-shutdown",
+        }
+    }
+}
+
 impl ShellLoop {
     /// Returns the list to the view `startInAllPrograms` (or the legacy default) selects.
     pub(crate) fn reset_start_view(&mut self) {
@@ -26,6 +80,7 @@ impl ShellLoop {
         if !self.start_open {
             self.start_scroll = 0;
             self.start_selection.reset();
+            self.start_session_highlight = None;
             // `start_highlight` is deliberately kept: the selection pass below clears the slot
             // it painted through its delta. Forgetting it here would strand that fill on a slot
             // the fresh projection has already rebound to another application.
@@ -245,6 +300,9 @@ impl ShellLoop {
         if delta == 0 {
             return Ok(());
         }
+        // Keyboard navigation over app rows owns the one highlight: any session-row
+        // identity left by an earlier pointer hover steps aside.
+        self.start_session_highlight = None;
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
         // list serves both the edge test and the header map.
@@ -513,17 +571,73 @@ impl ShellLoop {
         if !selectable {
             return self.reset_start_selection(runtime);
         }
+        // The pointer is over an app row: a session row no longer owns the highlight.
+        self.start_session_highlight = None;
         if self.start_selection.hover(slot, count) {
             self.project_start_selection(runtime)?;
         }
         Ok(())
     }
 
+    /// The session row currently holding hover or keyboard identity, if any. The
+    /// projection paint (V23-25b) reads this; until it does, the row's own `:hover`
+    /// styling carries the pointer state.
+    pub(crate) fn start_session_row(&self) -> Option<SessionRow> {
+        self.start_session_highlight
+    }
+
+    /// Sets the session-row identity without touching the app-slot selection. Returns
+    /// whether it changed, so callers repaint only on a real change. Pointer hover
+    /// goes through `hover_start_session_row`; keyboard ownership calls this directly.
+    pub(crate) fn set_start_session_row(&mut self, row: Option<SessionRow>) -> bool {
+        let changed = self.start_session_highlight != row;
+        self.start_session_highlight = row;
+        changed
+    }
+
+    /// Pointer over session row `row`: it takes the one highlight, so the app-slot
+    /// selection resets (and repaints) first. A repeat hover over the same row is a
+    /// no-op, ahead of any repaint.
+    pub(crate) fn hover_start_session_row(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        row: SessionRow,
+    ) -> Result<(), UiBackendError> {
+        if self.start_session_highlight != Some(row) {
+            self.reset_start_selection(runtime)?;
+            self.start_session_highlight = Some(row);
+        }
+        Ok(())
+    }
+
+    /// Router entry for session-row hover, by action id. `true` when `action` names a
+    /// session row (hover inside takes its identity; hover outside clears it); `false`
+    /// leaves the event to the calls that follow.
+    pub(crate) fn hover_start_session_action(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        action: &str,
+        inside: bool,
+    ) -> Result<bool, UiBackendError> {
+        let Some(row) = SessionRow::for_action(action) else {
+            return Ok(false);
+        };
+        if inside {
+            self.hover_start_session_row(runtime, row)?;
+        } else {
+            self.reset_start_selection(runtime)?;
+        }
+        Ok(true)
+    }
+
     /// Clears the Start selection (pointer left the list or the list content changed).
+    /// Session-row identity clears with it: category switches and row leaves both land
+    /// here, and a session row from the previous category must not survive either.
     pub(crate) fn reset_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
+        self.start_session_highlight = None;
         let had_highlight = self.start_selection.reset();
         if had_highlight || self.start_highlight.is_some() {
             self.project_start_selection(runtime)?;

@@ -606,6 +606,16 @@ impl ShellLoop {
             return Ok(());
         }
 
+        // Session rows are named buttons, not app slots: hover records the row's
+        // identity in the start view state (the paint that consumes it is V23-25b).
+        // Leave clears it through the same reset a category switch uses. Every other
+        // phase falls through to the generic dispatch below, which owns the release.
+        if event.action.phase == ActionPhase::Hover
+            && self.hover_start_session_action(runtime, action, event.action.inside)?
+        {
+            return Ok(());
+        }
+
         if action == "task.overflow" {
             if event.action.phase == ActionPhase::Release && event.action.inside {
                 if let Some(pointer) = self.surfaces.root_pointer_for_output(
