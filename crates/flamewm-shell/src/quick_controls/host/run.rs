@@ -68,9 +68,7 @@ fn arm_calendar_midnight(
     let delay = Duration::from_millis(ms_until_next_local_midnight(chrono::Local::now()).max(1));
     let timer_state = std::rc::Rc::clone(state);
     let timer_handle = handle.clone();
-    // A failed registration only loses today's wake: the day stays recorded so it is not
-    // retried on every tick, and a close or the next date clears it for one fresh attempt.
-    let _ = handle.register_timer(delay, move || {
+    let registered = handle.register_timer(delay, move || {
         {
             let mut host = timer_state.borrow_mut();
             if host.calendar_midnight != generation
@@ -85,6 +83,17 @@ fn arm_calendar_midnight(
         }
         arm_calendar_midnight(&timer_state, &timer_handle);
     });
+    if let Err(error) = registered {
+        // Registration dropped the timer, so no midnight wake exists. Clear the recorded
+        // day (bumping the generation fences nothing, as no callback survived) so the next
+        // tick retries instead of leaving the open calendar stale until it is reopened.
+        eprintln!("flamewm-quick-control: calendar midnight registration failed: {error}");
+        let mut host = state.borrow_mut();
+        if host.calendar_midnight == generation {
+            host.calendar_day = None;
+            host.calendar_midnight = host.calendar_midnight.wrapping_add(1);
+        }
+    }
 }
 
 /// Run the quick-control host loop.
