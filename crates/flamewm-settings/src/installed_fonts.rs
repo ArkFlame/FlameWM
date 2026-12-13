@@ -32,6 +32,15 @@ const MAX_SCAN_FILES: usize = 20_000;
 /// deadline. Over the ceiling the folder-scan fallback (already capped at
 /// [`MAX_SCAN_FILES`]) takes over.
 const MAX_FC_LIST_BYTES: u64 = 8 * 1024 * 1024;
+/// Ceiling for faces kept from `fc-list` output, aligned with
+/// [`MAX_SCAN_FILES`] for the folder-scan fallback. The byte ceiling alone
+/// still admits millions of minimal `file<TAB>family` lines within 8 MiB,
+/// each costing a `group_for_path` canonicalization, so the parsed count is
+/// bounded independently of the caller-supplied text length.
+const MAX_FC_LIST_FACES: usize = MAX_SCAN_FILES;
+/// Ceiling for one family name; real family names are far shorter. A single
+/// 8 MiB line must not become an 8 MiB picker entry duplicated by dedupe.
+const MAX_FAMILY_BYTES: usize = 1024;
 
 /// Where a family is listed in the picker. The order here is the order of the groups on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -222,11 +231,14 @@ pub(crate) fn parse_fc_list(
 ) -> Vec<InstalledFont> {
     let mut fonts = Vec::new();
     for line in output.lines() {
+        if fonts.len() >= MAX_FC_LIST_FACES {
+            break;
+        }
         let Some((file, families)) = line.split_once('\t') else {
             continue;
         };
         let name = primary_family(families);
-        if name.is_empty() {
+        if name.is_empty() || name.len() > MAX_FAMILY_BYTES {
             continue;
         }
         let group = group_for_path(Path::new(file), home, xdg_data_home);
@@ -250,6 +262,9 @@ fn primary_family(families: &str) -> String {
             }
             ',' => break,
             other => name.push(other),
+        }
+        if name.len() > MAX_FAMILY_BYTES {
+            break;
         }
     }
     name.trim().to_owned()
