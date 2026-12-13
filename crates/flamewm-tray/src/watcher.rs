@@ -147,6 +147,11 @@ struct WatcherState {
     icons: IconCache,
 }
 
+/// The pump and its state are one lifetime: `pending` is keyed by serials assigned by that
+/// pump, so replacing the pump under a retained state would let a fresh serial (restarting
+/// from the first value on a new connection) collide with a stale pending entry. There is
+/// deliberately no reset or reconnect path here; reconnecting means dropping this watcher
+/// and calling [`TrayWatcher::connect`], which starts both the pump and the state empty.
 pub struct TrayWatcher {
     pump: BusPump,
     state: WatcherState,
