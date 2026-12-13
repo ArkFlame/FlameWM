@@ -92,6 +92,7 @@ PUSH 191-197: succeeded through `1b60b9e` (fg kills, shared stat parser).
 PUSH 191-193: succeeded through `6b77e3f` (fg HUP/KILL, live-member verify).
 PUSH 194-200: succeeded through `f3ff04e` (stat parsers, teardown locks).
 PUSH 201-211: succeeded through `62f6d89` (ancestor guards, delay caps, wake drain).
+PUSH 212: succeeded through `af37d8a` (bus-retry fallback wake pipe).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
