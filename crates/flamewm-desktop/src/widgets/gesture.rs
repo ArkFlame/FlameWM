@@ -173,7 +173,11 @@ pub(super) fn drag_to(
         let metrics = widget_metrics(state);
         match gesture.mode {
             GestureMode::Move => {
-                state.widgets.store.drop_on_grid(id, rect.origin(), metrics);
+                if !state.widgets.store.drop_on_grid(id, rect.origin(), metrics)
+                    && let Some(current) = state.widgets.store.get(id).and_then(|w| w.grid)
+                {
+                    state.widgets.store.place_on_grid(id, current, metrics);
+                }
             }
             GestureMode::Resize(edges) => {
                 if let Some((kind, current)) = state
