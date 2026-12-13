@@ -1314,12 +1314,27 @@ fn register_bus_retry_wake(
             // level-triggered, so a closed write end stays readable on every loop turn.
             if saw_data || !eof {
                 let attempt = wake_writer.next_attempt.get();
-                arm_or_spawn_bus_retry_fallback(
-                    &wake_reactor,
-                    Rc::clone(&wake_state),
-                    &wake_writer,
-                    attempt,
-                );
+                if eof {
+                    // Returning Remove below drops this source (and its read end) right after
+                    // the callback, so a fallback thread spawned here would later write into a
+                    // closed pipe and die silently. Arm only the independent timer instead.
+                    if let Err(error) = arm_bus_retry_attempt(
+                        &wake_reactor,
+                        Rc::clone(&wake_state),
+                        attempt,
+                        false,
+                        &wake_writer,
+                    ) {
+                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+                    }
+                } else {
+                    arm_or_spawn_bus_retry_fallback(
+                        &wake_reactor,
+                        Rc::clone(&wake_state),
+                        &wake_writer,
+                        attempt,
+                    );
+                }
             }
             if eof {
                 flamewm_reactor::FdAction::Remove
