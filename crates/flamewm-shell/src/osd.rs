@@ -135,12 +135,24 @@ pub fn device_size(scale: f32) -> (u32, u32) {
 #[must_use]
 pub fn placement(output: Rect, scale: f32) -> Rect {
     let (width, height) = device_size(scale);
-    let width = width as i32;
-    let height = height as i32;
-    let x = output.x + (output.width - width).div_euclid(2);
-    let y = output.y + (output.height - height).div_euclid(2);
-    let max_x = (output.x + output.width - width).max(output.x);
-    let max_y = (output.y + output.height - height).max(output.y);
+    let width = i32::try_from(width).unwrap_or(i32::MAX);
+    let height = i32::try_from(height).unwrap_or(i32::MAX);
+    let x = output
+        .x
+        .saturating_add(output.width.saturating_sub(width).div_euclid(2));
+    let y = output
+        .y
+        .saturating_add(output.height.saturating_sub(height).div_euclid(2));
+    let max_x = output
+        .x
+        .saturating_add(output.width)
+        .saturating_sub(width)
+        .max(output.x);
+    let max_y = output
+        .y
+        .saturating_add(output.height)
+        .saturating_sub(height)
+        .max(output.y);
     Rect::new(
         x.clamp(output.x, max_x),
         y.clamp(output.y, max_y),
