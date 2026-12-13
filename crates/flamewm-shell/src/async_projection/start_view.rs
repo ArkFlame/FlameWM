@@ -738,17 +738,23 @@ const START_SESSION_ROWS: [&str; 6] = [
     "start-session-shutdown",
 ];
 
-/// Paints the highlighted session row with the keyboard fill plus ring and clears
-/// (transparent fill, no ring) every other session row. `highlighted` is
-/// `SessionRow::index()` of the row in `ShellLoop::start_session_row()`, or `None`
-/// when no session row holds the highlight. Visibility is untouched: it stays with
-/// `project_start_power`.
+/// Paints the highlighted session row from its ownership kind (hover wash, or
+/// keyboard fill plus ring via `paint_start_row`) and clears (transparent fill,
+/// no ring) every other session row. `highlighted` carries `SessionRow::index()`
+/// in the variant, or is `None` when no session row holds the highlight.
+/// Visibility is untouched: it stays with `project_start_power`.
 pub fn project_start_session_highlight(
     document: &mut impl UiDocumentAccess,
-    highlighted: Option<usize>,
+    highlighted: Option<StartHighlight>,
 ) -> Result<(), String> {
+    let highlighted_index = match highlighted {
+        Some(StartHighlight::Keyboard(index) | StartHighlight::Hover(index)) => Some(index),
+        None => None,
+    };
     for (index, node_id) in START_SESSION_ROWS.iter().enumerate() {
-        let row = (Some(index) == highlighted).then(|| StartHighlight::Keyboard(index));
+        let row = (Some(index) == highlighted_index)
+            .then_some(highlighted)
+            .flatten();
         paint_start_row(document, node_id, row)?;
     }
     Ok(())
@@ -756,25 +762,31 @@ pub fn project_start_session_highlight(
 
 /// Repaints only the session rows whose highlight changed, mirroring
 /// `project_start_highlight_delta`: the previous row is cleared and the next one
-/// painted with fill plus ring. The next row is repainted even when its index is
-/// unchanged, so a re-projection cannot strand the old style. `previous` is the
-/// index last painted by the caller; `None`/`None` writes nothing.
+/// painted from its kind. The next row is repainted even when its index is
+/// unchanged, so a hover/keyboard kind swap on the same row cannot strand the
+/// old style. `previous` is the highlight last painted by the caller;
+/// `None`/`None` writes nothing.
 pub fn project_start_session_delta(
     document: &mut impl UiDocumentAccess,
-    previous: Option<usize>,
-    next: Option<usize>,
+    previous: Option<StartHighlight>,
+    next: Option<StartHighlight>,
 ) -> Result<(), String> {
+    let index_of = |highlight: Option<StartHighlight>| match highlight {
+        Some(StartHighlight::Keyboard(index) | StartHighlight::Hover(index)) => Some(index),
+        None => None,
+    };
+    let (previous_index, next_index) = (index_of(previous), index_of(next));
     if previous.is_none() && next.is_none() {
         return Ok(());
     }
-    if let Some(previous) = previous.filter(|index| Some(*index) != next) {
+    if let Some(previous) = previous_index.filter(|index| Some(*index) != next_index) {
         if let Some(node_id) = START_SESSION_ROWS.get(previous) {
             paint_start_row(document, node_id, None)?;
         }
     }
-    if let Some(index) = next {
+    if let Some(index) = next_index {
         if let Some(node_id) = START_SESSION_ROWS.get(index) {
-            paint_start_row(document, node_id, Some(StartHighlight::Keyboard(index)))?;
+            paint_start_row(document, node_id, next)?;
         }
     }
     Ok(())

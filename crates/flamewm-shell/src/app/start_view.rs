@@ -6,6 +6,8 @@ use super::*;
 /// rows are plain named buttons in the rail document, not app slots: they have no slot
 /// index in `start_selection`, so their hover and keyboard identity rides in
 /// `ShellLoop::start_session_highlight` for the projection paint to consume.
+/// The kind rides with the row: pointer hover paints the wash, keyboard
+/// ownership paints fill plus ring, mirroring the app-slot `Highlight`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionRow {
     Lock,
@@ -75,6 +77,47 @@ impl SessionRow {
             Self::Hibernate => "start-session-hibernate",
             Self::Reboot => "start-session-reboot",
             Self::Shutdown => "start-session-shutdown",
+        }
+    }
+}
+
+/// Who owns a session row's highlight: the pointer (hover wash) or the
+/// keyboard (fill plus ring). Mirrors the app-slot `Highlight` kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionHighlightKind {
+    Hover,
+    Keyboard,
+}
+
+/// A session row plus its ownership kind; the one-highlight state for the
+/// session rows, parallel to `start_selection` for the app slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionHighlight {
+    pub(crate) row: SessionRow,
+    pub(crate) kind: SessionHighlightKind,
+}
+
+impl SessionHighlight {
+    pub(crate) fn hover(row: SessionRow) -> Self {
+        Self {
+            row,
+            kind: SessionHighlightKind::Hover,
+        }
+    }
+
+    pub(crate) fn keyboard(row: SessionRow) -> Self {
+        Self {
+            row,
+            kind: SessionHighlightKind::Keyboard,
+        }
+    }
+
+    /// Projection highlight carrying the kind, keyed by `SessionRow::index()`.
+    pub(crate) fn highlight(self) -> flamewm_shell_core::selection::Highlight {
+        use flamewm_shell_core::selection::Highlight;
+        match self.kind {
+            SessionHighlightKind::Hover => Highlight::Hover(self.row.index()),
+            SessionHighlightKind::Keyboard => Highlight::Keyboard(self.row.index()),
         }
     }
 }
@@ -350,14 +393,17 @@ impl ShellLoop {
         // keyboard step): step within the session rows. Leaving either end wraps
         // back to the app rows below; the painted identity is kept so the next
         // selection pass clears the old session row's tint.
-        if let Some(row) = self.start_session_highlight {
+        if let Some(highlight) = self.start_session_highlight {
             let next = sessions
                 .iter()
-                .position(|candidate| *candidate == row)
+                .position(|candidate| *candidate == highlight.row)
                 .map(|pos| pos as isize + step)
                 .filter(|next| *next >= 0 && (*next as usize) < sessions.len());
             if let Some(next) = next {
-                self.start_session_highlight = Some(sessions[next as usize]);
+                // Keyboard movement takes ownership: a hovered row swaps its
+                // wash for the keyboard fill plus ring on the same row.
+                let row = sessions[next as usize];
+                self.start_session_highlight = Some(SessionHighlight::keyboard(row));
                 return self.project_start_selection(runtime);
             }
             self.start_session_highlight = None;
@@ -392,7 +438,7 @@ impl ShellLoop {
                 sessions[sessions.len() - 1]
             };
             self.start_selection.reset();
-            self.start_session_highlight = Some(row);
+            self.start_session_highlight = Some(SessionHighlight::keyboard(row));
             return self.project_start_selection(runtime);
         }
         let mut changed = false;
@@ -656,19 +702,24 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// The session row currently holding hover or keyboard identity, if any. The
-    /// projection paint (V23-25b) reads this; until it does, the row's own `:hover`
-    /// styling carries the pointer state.
+    /// The session row currently holding hover or keyboard identity, if any.
+    /// Activation keys read the row; the projection paint reads the kind too.
     pub(crate) fn start_session_row(&self) -> Option<SessionRow> {
-        self.start_session_highlight
+        self.start_session_highlight.map(|highlight| highlight.row)
     }
 
     /// Sets the session-row identity without touching the app-slot selection. Returns
     /// whether it changed, so callers repaint only on a real change. Pointer hover
-    /// goes through `hover_start_session_row`; keyboard ownership calls this directly.
+    /// goes through `hover_start_session_row`; keyboard ownership calls this directly,
+    /// so a newly claimed row is `Keyboard` while re-setting the current row keeps
+    /// its kind (a repeat hover over the keyboard row must not downgrade it).
     pub(crate) fn set_start_session_row(&mut self, row: Option<SessionRow>) -> bool {
-        let changed = self.start_session_highlight != row;
-        self.start_session_highlight = row;
+        let next = row.map(|row| match self.start_session_highlight {
+            Some(current) if current.row == row => current,
+            _ => SessionHighlight::keyboard(row),
+        });
+        let changed = self.start_session_highlight != next;
+        self.start_session_highlight = next;
         changed
     }
 
@@ -680,9 +731,11 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         row: SessionRow,
     ) -> Result<(), UiBackendError> {
-        if self.start_session_highlight != Some(row) {
+        // A row already holding the highlight (hover, or keyboard ownership the
+        // pointer has not taken back) is a no-op, ahead of any repaint.
+        if self.start_session_row() != Some(row) {
             self.reset_start_selection(runtime)?;
-            self.start_session_highlight = Some(row);
+            self.start_session_highlight = Some(SessionHighlight::hover(row));
             self.project_start_selection(runtime)?;
         }
         Ok(())
@@ -790,9 +843,10 @@ impl ShellLoop {
             )
         })?;
         // Session rows share the one-highlight rule: paint only the delta from the
-        // last painted session row, on the flyout surface the rows live in.
-        let session_painted = self.start_session_painted.map(|row| row.index());
-        let session_current = self.start_session_highlight.map(|row| row.index());
+        // last painted session row, on the flyout surface the rows live in. The
+        // kind rides along, so a hover/keyboard swap on the same row repaints it.
+        let session_painted = self.start_session_painted.map(|row| row.highlight());
+        let session_current = self.start_session_highlight.map(|row| row.highlight());
         runtime.with_document(self.surfaces.start_flyout, |document| {
             async_projection::project_start_session_delta(
                 document,
