@@ -1078,15 +1078,27 @@ impl NetworkManagerProvider {
                 }
                 let properties = parse_device_properties(items.first())?;
                 if properties.is_wifi {
-                    let (last_scan, active_access_point) = self
+                    let (last_scan, active_access_point, existing_interface) = self
                         .wifi_devices
                         .get(&device)
-                        .map(|wifi| (wifi.last_scan, wifi.active_access_point.clone()))
+                        .map(|wifi| {
+                            (
+                                wifi.last_scan,
+                                wifi.active_access_point.clone(),
+                                wifi.interface.clone(),
+                            )
+                        })
                         .unwrap_or_default();
                     self.wifi_devices.insert(
                         device.clone(),
                         WifiDevice {
-                            interface: properties.interface,
+                            // A GetAll reply that omits Interface must not erase
+                            // the name a signal already taught us.
+                            interface: if properties.interface.is_empty() {
+                                existing_interface
+                            } else {
+                                properties.interface
+                            },
                             active_connection: properties.active_connection,
                             active_access_point,
                             last_scan,
