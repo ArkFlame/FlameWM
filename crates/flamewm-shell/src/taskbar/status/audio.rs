@@ -368,6 +368,14 @@ fn default_row_of_kind(snapshot: &AudioSnapshot, kind: AudioEndpointKind) -> Opt
 
 /// The default endpoint of `kind` as the raw model reading, without building the row's
 /// owned id/label strings. Per-turn readers (the volume OSD) use this.
+///
+/// This single short-circuiting `find` is the direct lookup, not a redundant
+/// scan: `AudioSnapshot` carries no default endpoint id or index (only the
+/// sink's `sink_name` string, with no source counterpart), and endpoint ids
+/// are provider ids, not slice indices. The producer sets `is_default` on
+/// the endpoint(s) matching those names, so flag-plus-kind is the only
+/// index-free key available. `ordered_endpoints`' three ranked passes are
+/// not involved here; endpoint counts are hardware sinks/sources.
 fn default_endpoint_of_kind(
     snapshot: &AudioSnapshot,
     kind: AudioEndpointKind,
