@@ -96,6 +96,7 @@ PUSH 212: succeeded through `af37d8a` (bus-retry fallback wake pipe).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
+PUSH 211-213: succeeded through `4026b20` (bus retry fallback, fast restart).
 PUSH 206-207: succeeded through `15e8727` (ancestor walk doc, heap trim docs).
 PUSH 201-203: succeeded through `ea4a3a6` (ancestor pid1, sample errors).
 PUSH 194-198: succeeded through `6e1cdef` (fg scan parse, strict stat triple).
