@@ -278,12 +278,6 @@ impl ShellLoop {
                     else {
                         continue;
                     };
-                    self.start_category = category;
-                    // A rail hover always leaves the flat list: the flyout shows the category.
-                    self.start_model.view = flamewm_shell_core::start_menu::StartView::Categories;
-                    self.start_open = true;
-                    self.start_selection.reset();
-                    self.start_scroll = 0;
                     // F10: read current context generation; refuse when
                     // edge/geometry is inconsistent.
                     self.note_popup_generation("start");
@@ -307,6 +301,12 @@ impl ShellLoop {
                     ) else {
                         continue;
                     };
+                    self.start_category = category;
+                    // A rail hover always leaves the flat list: the flyout shows the category.
+                    self.start_model.view = flamewm_shell_core::start_menu::StartView::Categories;
+                    self.start_open = true;
+                    self.start_selection.reset();
+                    self.start_scroll = 0;
                     // C07: SelectStartCategory owns the start total.
                     let started = Instant::now();
                     let _total = shell_stage!("shell.start.open.total");
@@ -460,7 +460,13 @@ impl ShellLoop {
                         .map_err(UiBackendError::Renderer);
                     let _present = shell_stage!("shell.context.open.present");
                     shell_slow_note("context", started);
-                    opened?;
+                    if let Err(error) = opened {
+                        self.overflow_row = None;
+                        let restore_trigger = self.set_overflow_expanded(runtime, false);
+                        self.context_menu = None;
+                        restore_trigger?;
+                        return Err(error);
+                    }
                     self.popup_session.commit(&transition);
                 }
                 ShellControl::CloseContextMenu => {
@@ -576,7 +582,10 @@ impl ShellLoop {
             .strip_prefix("audio.")
             .and_then(|value| value.rsplit_once('.'))
         {
-            let (_, slot) = kind_slot.rsplit_once('.')?;
+            let (kind, slot) = kind_slot.rsplit_once('.')?;
+            if kind != "slot" {
+                return None;
+            }
             let slot = slot.parse::<usize>().ok()?.checked_sub(1)?;
             flamewm_shell::taskbar::status::audio::popover_view(&snapshot.system)
                 .and_then(|popover| popover.visible_rows.get(slot).cloned())

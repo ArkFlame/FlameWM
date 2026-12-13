@@ -18,8 +18,8 @@ Defect hunt in terminal dirty-row paint. Read the whole file first. Find THREE c
 
 ### Findings and changes
 
-1. `view.rs:287–292, 383–385`: changing only cursor shape invalidated the full cache key and rebuilt every row. A multi-row grid with a visible cursor and a shape change unnecessarily rebuilt the full grid. Cursor shape is tracked separately and only the cursor row is marked stale.
-2. `ui.rs:223–228`: `Pool { rows: 1, runs: 0 }` with a nonempty row reached `fit` and underflowed at `slots - 1`. Projection now returns an error for a nonempty row pool with no run slots.
+1. `view.rs:288–295, 385–388`: changing only cursor shape invalidated the full cache key and rebuilt every row. A 24-row grid with a visible cursor at row 12 switching from Block to Underline unnecessarily rebuilt all 24 rows. Cursor shape is tracked separately and only the cursor row is marked stale.
+2. `ui.rs:223–228`: `Pool { rows: 1, runs: 0 }` with a nonempty row reached `fit` and underflowed at `slots - 1`. Projection now rejects a row pool with no run slots before it can reach `fit`.
 3. `ui.rs:223–225`: dimensions such as `Pool { rows: usize::MAX, runs: 2 }` overflowed `rows * runs` before slot allocation. Projection now detects overflow and returns an error.
 
 ### Delivery

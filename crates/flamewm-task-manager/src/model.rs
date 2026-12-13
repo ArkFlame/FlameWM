@@ -186,11 +186,13 @@ fn cpu_ticks(line: &str) -> Option<Cpu> {
     if count < 4 {
         return None;
     }
-    let total = values[..count].iter().sum();
-    let idle = values[3] + values.get(4).copied().unwrap_or(0);
+    let total = values[..count]
+        .iter()
+        .try_fold(0_u64, |sum, value| sum.checked_add(*value))?;
+    let idle = values[3].checked_add(values.get(4).copied().unwrap_or(0))?;
     Some(Cpu {
         total,
-        busy: total - idle,
+        busy: total.checked_sub(idle)?,
     })
 }
 /// Whole-file procfs read into the sampler's reused text buffer: `/proc/stat`, `meminfo` and
@@ -568,7 +570,7 @@ impl Sampler {
         if self.page_bytes == 0 {
             self.page_bytes = page_size_bytes();
         }
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         // The pid list stays sorted across samples: entries that vanished from the cache last
         // sample are dropped here, and a discovery scan binary-inserts the new pids. That keeps
@@ -605,7 +607,7 @@ impl Sampler {
                 continue;
             };
             result.threads += u64::from(task.threads);
-            if task.state == 'R' {
+            if matches!(task.state, 'R' | 'r') {
                 result.running += 1;
             }
             result.processes.push(task);
