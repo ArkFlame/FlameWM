@@ -438,6 +438,23 @@ impl ShellLoop {
         }
         // Sync BEFORE next open/projection; refusal keeps old context.
         let panels_before = self.surfaces.panel_outputs();
+        // Capture retained tray state keyed by the full (handle, output)
+        // pair BEFORE the context sync below can destroy/recreate panels:
+        // a handle recycled for a different output during sync must never
+        // inherit the old panel's key, and a post-sync cache read could
+        // already reflect that recycled handle's fresh cache.
+        let retained_tray: Vec<_> = panels_before
+            .iter()
+            .map(|(handle, output)| {
+                (
+                    handle.clone(),
+                    output.clone(),
+                    self.task_icon_caches
+                        .get(handle)
+                        .and_then(|cache| cache.tray),
+                )
+            })
+            .collect();
         match self.surfaces.sync_panel_context(runtime, snapshot) {
             Ok(true) => (),
             Ok(false) => {
@@ -513,23 +530,17 @@ impl ShellLoop {
         // place), and a scale/items/usage change is still caught because
         // `TrayState` carries `scale_bits` and those values, so a restored
         // key only suppresses writes when the next state truly matches.
-        let retained_tray: Vec<_> = panels_before
-            .iter()
-            .map(|(handle, _)| {
-                (
-                    *handle,
-                    self.task_icon_caches
-                        .get(handle)
-                        .and_then(|cache| cache.tray),
-                )
-            })
-            .collect();
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
+        // Restore by the full (handle, output) pair captured before sync:
+        // only a pair-preserved panel matches, so a recreated panel whose
+        // handle was recycled onto a different output keeps the fresh
+        // (dropped-by-geometry) cache the template start requires.
         for (handle, output) in &panels_after {
-            if panels_before.contains(&(handle.clone(), output.clone())) {
-                if let Some((_, Some(state))) = retained_tray.iter().find(|(h, _)| h == handle) {
-                    self.task_icon_caches.entry(*handle).or_default().tray = Some(*state);
-                }
+            if let Some((_, _, Some(state))) = retained_tray
+                .iter()
+                .find(|(h, o, _)| h == handle && o == output)
+            {
+                self.task_icon_caches.entry(*handle).or_default().tray = Some(*state);
             }
         }
         // Only a panel created above starts from the template with default
