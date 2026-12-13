@@ -80,6 +80,10 @@ pub(crate) fn tick_host(
                 flush_audio_drag(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
+                let keep_bluetooth_discovery = request.kind == QuickControlKind::Network
+                    && guard.surfaces.open == Some(QuickControlKind::Network)
+                    && guard.snapshot.network_tab == NetworkTab::Bluetooth
+                    && request.initial_tab != Some(super::super::protocol::NetworkTab::Wifi);
                 if request.kind == QuickControlKind::Network {
                     if let Some(tab) = request.initial_tab {
                         guard.snapshot.network_tab = match tab {
@@ -90,7 +94,9 @@ pub(crate) fn tick_host(
                 }
                 // One helper popup at a time: close the current one first,
                 // timing the real close turn for the slow-open line.
-                stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
+                if !keep_bluetooth_discovery {
+                    stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
+                }
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
                 let close_elapsed = close_start.elapsed();
