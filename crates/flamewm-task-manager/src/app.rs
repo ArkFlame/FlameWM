@@ -1022,8 +1022,26 @@ impl Application {
             "Process action queue is full or unavailable".into()
         };
     }
+    /// Resolves a physical slot to its process identity against the projection as it is at
+    /// dispatch time. A fresh sample (or a query/sort edit) marks `hits` dirty without
+    /// rebuilding the painted `rows` cache, and table painting is skipped while the window is
+    /// hidden, so reading the cache could select the process that used to occupy the slot
+    /// rather than the one the current ordering puts there.
+    fn slot_identity(&mut self, slot: usize) -> Option<(u32, u64)> {
+        self.ensure_hits();
+        self.clamp_first();
+        let index = *self.hits.get(self.first.checked_add(slot)?)?;
+        let process = &self.snapshot.processes[index];
+        Some((process.pid, process.start))
+    }
+    /// Slot currently showing `identity`, if it is among the painted slots. Used to re-aim
+    /// hover highlights after a re-sort or scroll moved the process to another slot.
+    fn slot_of(&self, identity: (u32, u64)) -> Option<usize> {
+        let slot = self.row_position(identity)?.checked_sub(self.first)?;
+        (slot < self.rows.len()).then_some(slot)
+    }
     fn choose(&mut self, row: usize) {
-        if let Some(identity) = self.rows.get(row).copied() {
+        if let Some(identity) = self.slot_identity(row) {
             self.selected = Some(identity);
         }
     }
@@ -1085,7 +1103,7 @@ impl Application {
                 .action
                 .strip_prefix("tm.row.")
                 .and_then(|slot| slot.parse::<usize>().ok())
-                .and_then(|slot| self.rows.get(slot).copied());
+                .and_then(|slot| self.slot_identity(slot));
             if next != self.hovered {
                 let previous = std::mem::replace(&mut self.hovered, next);
                 let accent = accent_color(&self.theme);
@@ -1094,7 +1112,7 @@ impl Application {
                 // pointer event was produced, and the highlight belongs to the process.
                 let mut id = String::with_capacity(16);
                 for identity in [previous, next].into_iter().flatten() {
-                    let Some(slot) = self.rows.iter().position(|&row| row == identity) else {
+                    let Some(slot) = self.slot_of(identity) else {
                         continue;
                     };
                     id.clear();
@@ -1158,7 +1176,11 @@ impl Application {
                     {
                         self.context = false;
                         if NICE_LEVELS.iter().any(|(level, _)| *level == nice) {
-                            if let Some((pid, start)) = self.selected {
+                            // Resolve the stored selection against the current snapshot, as the
+                            // F7/F8 path does, so a recycled PID is never addressed by its
+                            // previous start time alone.
+                            if let Some(process) = self.selected_process() {
+                                let (pid, start) = (process.pid, process.start);
                                 self.enqueue(ProcessRequest::Nice { pid, start, nice });
                             }
                         } else {
