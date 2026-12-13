@@ -68,6 +68,8 @@ pub struct TaskIconCache {
     pub(super) geometry: Option<PanelGeometryKey>,
     /// Last applied status tray state for this document; `None` forces the next tray pass to write.
     pub(super) tray: Option<TrayState>,
+    /// Last applied pager cells for this document; `None` forces the next pager pass to write.
+    pub(super) pager: Option<super::panel::PagerCellsKey>,
 }
 
 impl TaskIconCache {
