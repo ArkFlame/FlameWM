@@ -11,6 +11,8 @@ pub const RECENT_LIMIT: usize = 8;
 /// identifiers are filename-like and far shorter; this generous bound only
 /// rejects pathological strings that [`Recents::push`] would otherwise
 /// store (and [`Recents::save`] would otherwise write) without limit.
+/// Over-long identifiers are dropped whole, never truncated to a prefix,
+/// so two distinct long identifiers cannot collide into one stored id.
 const MAX_RECENT_ID_BYTES: usize = 4 * 1024;
 
 /// Maximum bytes read by [`Recents::load`]. Escaping at most doubles an
@@ -64,20 +66,27 @@ impl Recents {
         {
             return Self::default();
         }
-        let truncated = bytes.len() as u64 > MAX_RECENTS_BYTES;
-        if truncated {
+        if bytes.len() as u64 > MAX_RECENTS_BYTES {
             bytes.truncate(MAX_RECENTS_BYTES as usize);
+            // Drop the final line cut off by the cap at the byte level,
+            // before decoding: cutting at the last newline (ASCII) can
+            // neither split a character in a retained line nor leave a
+            // partial prefix that could decode to a shorter valid id,
+            // and popping after filtering would instead discard the last
+            // surviving valid entry when the partial line was already
+            // filtered out for containing U+FFFD.
+            match bytes.iter().rposition(|byte| *byte == b'\n') {
+                Some(last_newline) => bytes.truncate(last_newline + 1),
+                None => bytes.clear(),
+            }
         }
         let contents = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<String> = contents
+        let lines: Vec<String> = contents
             .lines()
             .filter(|id| !id.is_empty() && !id.contains('\u{fffd}'))
             .map(unescape_id)
             .filter(|id| !id.is_empty())
             .collect();
-        if truncated && !contents.ends_with('\n') {
-            lines.pop();
-        }
         let mut recents = Self::default();
         for id in lines.into_iter().rev() {
             recents.push(&id);
