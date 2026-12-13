@@ -154,8 +154,12 @@ pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64
         return Err(format!("invalid {} slider value '{text}'", slider.key));
     }
     let span = (i128::from(slider.maximum) - i128::from(slider.minimum)) as f64;
-    let raw = slider.minimum as f64 + percent.clamp(0.0, 100.0) / 100.0 * span;
-    Ok((raw.round() as i64).clamp(slider.minimum, slider.maximum))
+    // Round the offset, then add it in i128. Adding to `minimum as f64` first loses the low bit
+    // above 2^53, so 100% fell short of `maximum` for a narrow range at a large magnitude
+    // (minimum 2^53, maximum 2^53 + 1, text "100" returned the minimum).
+    let offset = (percent.clamp(0.0, 100.0) / 100.0 * span).round();
+    let raw = i128::from(slider.minimum) + offset as i128;
+    Ok(raw.clamp(i128::from(slider.minimum), i128::from(slider.maximum)) as i64)
 }
 pub(crate) const DISPLAY_SCALE_SLIDER: &str = "slider.display-scale";
 
