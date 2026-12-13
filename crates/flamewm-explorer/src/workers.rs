@@ -486,7 +486,12 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                     cancel.clone(),
                     snapshot_sink(&result, &wake),
                 );
-                let totals = jobs::count_sources(&sources, &cancel);
+                reporter.announce(JobState::Counting);
+                let totals = if cancel.is_cancelled() {
+                    Default::default()
+                } else {
+                    jobs::count_sources(&sources, &cancel)
+                };
                 reporter.set_totals(totals.bytes, totals.items);
                 let mut report = run_transfer(&mut reporter, &cancel, |reporter| {
                     jobs::transfer_batch_with(
@@ -515,7 +520,12 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                     cancel.clone(),
                     snapshot_sink(&result, &wake),
                 );
-                let totals = jobs::count_sources(&sources, &cancel);
+                reporter.announce(JobState::Counting);
+                let totals = if cancel.is_cancelled() {
+                    Default::default()
+                } else {
+                    jobs::count_sources(&sources, &cancel)
+                };
                 reporter.set_totals(totals.bytes, totals.items);
                 let mut report = run_transfer(&mut reporter, &cancel, |reporter| {
                     jobs::transfer_drop_batch_with(
