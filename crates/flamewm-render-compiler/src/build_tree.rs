@@ -16,6 +16,9 @@ fn stage_entries(source: &Path, dest: &Path) {
         let path = entry.path();
         // `file_type` does not follow symlinks, so a symlink to a
         // directory is neither recursed into nor staged as a file.
+        // A symlink to a regular file reaches the `is_file` branch
+        // below (`Path::is_file` follows links) and `fs::copy`
+        // stages the target's content, not the link itself.
         if entry
             .file_type()
             .expect("read staged asset entry type")
