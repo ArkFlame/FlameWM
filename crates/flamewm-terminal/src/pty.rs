@@ -391,7 +391,12 @@ fn hangup_then_reap_with_master(
             // group kill below would miss it.
             if let Some(master) = master {
                 if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
-                    if fg.as_raw_nonzero() != pid.as_raw_nonzero() {
+                    // Never signal our own group: without `setsid` the shell
+                    // shares it, and killpg would hit FlameWM itself.
+                    let own_group = rustix::process::getpgrp().map(|pgid| pgid.as_raw_nonzero());
+                    if fg.as_raw_nonzero() != pid.as_raw_nonzero()
+                        && own_group != Ok(fg.as_raw_nonzero())
+                    {
                         let _ =
                             rustix::process::kill_process_group(fg, rustix::process::Signal::KILL);
                     }
