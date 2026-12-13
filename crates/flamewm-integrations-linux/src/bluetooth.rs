@@ -36,7 +36,7 @@ pub const DEFAULT_ADAPTER: &str = "hci0";
 /// Match rules for the list. Sender filtering is done by the bus, not by this module.
 const MATCH_PROPERTIES: &str = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez'";
 const MATCH_OBJECTS: &str =
-    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'";
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',path='/'";
 /// Owner changes of the `BlueZ` service: a restart drops the object tree and agent registration.
 pub(crate) const MATCH_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
 
