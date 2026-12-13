@@ -1256,8 +1256,15 @@ fn arm_bus_retry(
 
 /// Write end of the persistent bus-retry wake pipe. The read end is registered once at startup
 /// and never removed, so a fallback thread can always wake the reactor even when no timer or
-/// signal source survives.
-type BusRetryWakeWriter = Rc<RefCell<std::os::unix::net::UnixStream>>;
+/// signal source survives. `next_attempt` carries the fallback link's successor across that
+/// wake: the fallback thread itself only writes one byte, so the attempt it slept out must be
+/// recorded before it sleeps for the pipe callback to resume the backoff schedule instead of
+/// restarting it at the base delay on every cycle. Only the reactor thread sets or reads it
+/// (`spawn_bus_retry_fallback` runs before the thread is spawned), so a plain `Cell` suffices.
+struct BusRetryWakeWriter {
+    stream: RefCell<std::os::unix::net::UnixStream>,
+    next_attempt: Cell<u32>,
+}
 
 /// Registers the fallback wake source. Its callback is the only re-arm trigger left after a
 /// one-shot registration failure terminates the timer chain: no signal source exists while the
@@ -1265,7 +1272,7 @@ type BusRetryWakeWriter = Rc<RefCell<std::os::unix::net::UnixStream>>;
 fn register_bus_retry_wake(
     reactor: &mut flamewm_reactor::Reactor,
     state: &Rc<RefCell<ShellLoop>>,
-) -> Result<BusRetryWakeWriter, String> {
+) -> Result<Rc<BusRetryWakeWriter>, String> {
     let (mut ready, done) = std::os::unix::net::UnixStream::pair()
         .map_err(|error| format!("create bus retry wake: {error}"))?;
     let ready_fd = {
@@ -1275,7 +1282,10 @@ fn register_bus_retry_wake(
     ready
         .set_nonblocking(true)
         .map_err(|error| format!("bus retry wake nonblocking: {error}"))?;
-    let writer = Rc::new(RefCell::new(done));
+    let writer = Rc::new(BusRetryWakeWriter {
+        stream: RefCell::new(done),
+        next_attempt: Cell::new(0),
+    });
     let wake_state = Rc::clone(state);
     let wake_reactor = reactor.handle();
     let wake_writer = Rc::clone(&writer);
@@ -1290,7 +1300,13 @@ fn register_bus_retry_wake(
                     Err(_) => break,
                 }
             }
-            arm_or_spawn_bus_retry_fallback(&wake_reactor, Rc::clone(&wake_state), &wake_writer, 0);
+            let attempt = wake_writer.next_attempt.get();
+            arm_or_spawn_bus_retry_fallback(
+                &wake_reactor,
+                Rc::clone(&wake_state),
+                &wake_writer,
+                attempt,
+            );
             flamewm_reactor::FdAction::Continue
         })
         .map(|_| writer)
@@ -1314,15 +1330,21 @@ fn arm_or_spawn_bus_retry_fallback(
 
 /// Sleeps out this link's backoff off-reactor, then writes the persistent wake pipe once. The
 /// wake callback re-arms the one-shot chain (or spawns the next fallback), so at most one
-/// fallback thread exists per dead chain and none survives a successful re-arm.
+/// fallback thread exists per dead chain and none survives a successful re-arm. Before the
+/// thread sleeps, the successor attempt is recorded in the wake writer so the callback resumes
+/// at it; when timer registration keeps failing, successive fallback sleeps keep doubling
+/// toward the cap instead of repeating the base delay every cycle.
 fn spawn_bus_retry_fallback(wake_writer: &BusRetryWakeWriter, attempt: u32) {
-    let mut writer = match wake_writer.borrow().try_clone() {
+    let mut writer = match wake_writer.stream.borrow().try_clone() {
         Ok(writer) => writer,
         Err(error) => {
             eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
             return;
         }
     };
+    wake_writer
+        .next_attempt
+        .set(bus_retry_next_attempt(attempt, false));
     if let Err(error) = std::thread::Builder::new()
         .name("flamewm-shell-bus-retry".into())
         .spawn(move || {
