@@ -556,6 +556,27 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
 /// File of an installed monospace face that has `c`, asked from fontconfig as a charset pattern. The answer is the
 /// closest face fontconfig can find; the caller still checks that the face really maps `c`.
 fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
+    type FallbackQuery = (char, Option<String>);
+    thread_local! {
+        static FALLBACK_FONT_FILE_CACHE: RefCell<HashMap<FallbackQuery, Option<std::path::PathBuf>>> =
+            const { RefCell::new(HashMap::new()) };
+    }
+    let key = (c, language.map(str::to_owned));
+    if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let file = fallback_font_file_uncached(c, language);
+    FALLBACK_FONT_FILE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= FAMILY_RESOLVE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, file.clone());
+    });
+    file
+}
+
+fn fallback_font_file_uncached(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
     use std::fmt::Write as _;
     let mut pattern = format!("monospace:charset={:x}", c as u32);
     if let Some(language) = language {
