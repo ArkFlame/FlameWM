@@ -31,7 +31,7 @@ pub(super) struct FileStamp {
 }
 
 /// What the widget probe depends on: the enabled providers, each credential file's stat (`None`
-/// when missing or without a stamp time) and whether `COMMAND_CODE_API_KEY` yields a token.
+/// only when missing) and whether `COMMAND_CODE_API_KEY` yields a token.
 /// Equal keys mean the probe would read the same credentials. The env var is keyed as presence,
 /// the only part the probe reads, so the key never holds the secret itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,8 +92,8 @@ pub(super) fn credential_files(
 }
 
 /// The stamp time of one stat: the Unix ctime where available, else the mtime. `None` only when
-/// neither is available, which keeps a present file distinct from a missing one on Unix (the
-/// ctime always exists there, unlike an mtime a filesystem declined to report).
+/// neither is available; `probe_key` substitutes a pre-epoch sentinel then, so a present file
+/// stays distinct from a missing one (`None`) and from a genuine ctime of 0 (`UNIX_EPOCH`).
 fn stamp_time(meta: &std::fs::Metadata) -> Option<SystemTime> {
     #[cfg(unix)]
     {
@@ -117,11 +117,13 @@ fn probe_key(
     let files = files
         .into_iter()
         .map(|path| {
-            let stamp = std::fs::metadata(&path).ok().and_then(|meta| {
-                stamp_time(&meta).map(|mtime| FileStamp {
-                    mtime,
-                    len: meta.len(),
-                })
+            let stamp = std::fs::metadata(&path).ok().map(|meta| FileStamp {
+                mtime: stamp_time(&meta).unwrap_or_else(|| {
+                    SystemTime::UNIX_EPOCH
+                        .checked_sub(Duration::from_nanos(1))
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                }),
+                len: meta.len(),
             });
             (path, stamp)
         })
@@ -364,6 +366,11 @@ impl ShellLoop {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Worker panic or thread-spawn failure: `spawn_worker` owns a wake guard
+                    // dropped on both paths, so this tick was woken and the sender is gone.
+                    // Clearing inflight is enough: the spawn-time `usage_probed_at` stamp
+                    // arms the next deadline in `usage_probe_wake`, so the retry waits one
+                    // probe period instead of spinning or freezing on the last visibility.
                     self.usage_probe_inflight = None;
                 }
             }
