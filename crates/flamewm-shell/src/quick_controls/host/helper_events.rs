@@ -439,7 +439,7 @@ pub fn route_helper_event(
                 return true;
             }
             "network.disconnect" => {
-                clear_network_secret(snapshot);
+                cancel_network_secret(snapshot, dispatcher);
                 if let Some(request) = helper_control_request(action, snapshot) {
                     crate::control_actions::enqueue_action(dispatcher, request);
                 }
