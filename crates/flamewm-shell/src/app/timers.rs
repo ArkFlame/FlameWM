@@ -498,7 +498,7 @@ impl ShellLoop {
         let shared_deadline = wake.get().map(|at| at.max(now));
         wake.set(earliest_wake([
             shared_deadline,
-            self.osd.deadline(),
+            self.osd.deadline().map(|at| at.max(now)),
             self.switcher.deadline(),
             self.zone_settle_at,
             // A held progress change owns the deadline only while it is pending.
