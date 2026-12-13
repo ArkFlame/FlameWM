@@ -79,6 +79,8 @@ pub fn shortcut(key: &str, mods: Mods) -> Option<Shortcut> {
         };
     }
     match (mods.ctrl, mods.shift, name.as_str()) {
+        (false, true, "insert") => Some(Shortcut::Paste),
+        (true, false, "insert") => Some(Shortcut::Copy),
         (true, true, "a") => Some(Shortcut::SelectAll),
         (true, true, "c") => Some(Shortcut::Copy),
         (true, true, "v") => Some(Shortcut::Paste),

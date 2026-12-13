@@ -89,6 +89,9 @@ pub fn command(
         "page_down" | "next" => return Some(Command::PageDown),
         "home" => return Some(Command::First),
         "end" => return Some(Command::Last),
+        "backspace" if mods.ctrl && !mods.shift && !mods.alt => {
+            return Some(Command::DeleteWord);
+        }
         "backspace" => return Some(Command::Backspace),
         "p" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::Up),
         "n" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::Down),

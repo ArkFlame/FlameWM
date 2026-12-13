@@ -479,6 +479,7 @@ impl ExplorerApp {
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
             "up" if alt=>self.history_navigation(flamewm_explorer::Tab::up),
             "l" if ctrl=>self.begin_path_edit(),
+            "d" if alt=>self.begin_path_edit(),
             "n" if ctrl&&shift=>self.action_menu("newfolder"),
             "f6"=>self.begin_path_edit(),
             "f3"|"f" if name=="f3"||ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
