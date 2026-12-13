@@ -26,9 +26,10 @@ pub const MAX_EVENTS_PER_STEP: usize = 4096;
 /// kernel queue again on the step right after a rebuild finishes; rebuilding on
 /// every such step would rescan the whole index per burst segment. Repeat
 /// overflows inside the window are coalesced into one rebuild on the first step
-/// after the window, instead of one full walk each. `run` sleeps to that deadline
-/// and `step` checks the pending rebuild before reading, so it resolves without
-/// a new filesystem event.
+/// after the window, instead of one full walk each. `run` polls the descriptor
+/// until that deadline (or an event, whichever comes first) and `step` checks the
+/// pending rebuild before reading, so it resolves without a new filesystem event
+/// while events arriving in the window are still applied promptly.
 const OVERFLOW_REBUILD_COALESCE: Duration = Duration::from_secs(5);
 
 fn watch_flags() -> WatchFlags {
@@ -268,9 +269,10 @@ impl Watcher {
                 .is_none_or(|at| at.elapsed() >= OVERFLOW_REBUILD_COALESCE)
     }
 
-    /// When the deferred rebuild falls due, if pending. `run` sleeps to it
-    /// instead of blocking in `read`. (Pending with no predecessor is due at
-    /// once and never reaches `run`: that step rebuilds in the same call.)
+    /// When the deferred rebuild falls due, if pending. `run` polls the
+    /// descriptor until it instead of blocking in `read`. (Pending with no
+    /// predecessor is due at once and never reaches `run`: that step rebuilds
+    /// in the same call.)
     fn overflow_deadline(&self) -> Option<Instant> {
         if !self.overflow_pending {
             return None;
@@ -378,13 +380,22 @@ impl Session {
         let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
         let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
         loop {
-            // Sleep to a pending rebuild's deadline so it falls due even if no
-            // further event unblocks `read` (meanwhile events stay kernel-buffered).
+            // Wait to a pending rebuild's deadline so it falls due even if no
+            // further event unblocks `read`, but poll the descriptor instead of
+            // sleeping: an event arriving during the window wakes the poll at
+            // once and `step` applies it promptly, not only at the deadline.
             // With nothing pending, block in `read` as before: no idle wakeups.
+            // A passed deadline skips the poll entirely, so a due rebuild runs
+            // in `step` on this pass and cannot spin.
             if let Some(deadline) = self.watcher.overflow_deadline() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    std::thread::sleep(remaining);
+                if !remaining.is_zero()
+                    && !flamewm_reactor::pidfd::wait_readable(self.fd.as_fd(), remaining)?
+                    && Instant::now() < deadline
+                {
+                    // The poll timed out marginally early: wait out the rest
+                    // rather than blocking in `read` past the deadline.
+                    continue;
                 }
             }
             if self.watcher.step(&self.fd, &mut reader, &shared, &roots)? {
