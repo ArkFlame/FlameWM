@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::{DesktopAppId, FlameResult};
@@ -13,6 +14,21 @@ use super::{ApplicationCatalog, spawn_with_startup, xdg_application_dirs};
 
 pub const FLAMEWM_EXPLORER_ID: &str = "flamewm-explorer.desktop";
 const DIRECTORY_MIME: &str = "inode/directory";
+const MIMEAPPS_CACHE_LIMIT: usize = 64;
+
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+thread_local! {
+    // Calls on one thread share parsed configuration without synchronization; other threads
+    // maintain independent bounded caches and validate filesystem stamps on every call.
+    static MIMEAPPS_CACHE: std::cell::RefCell<Vec<(PathBuf, Option<FileStamp>, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Resolved owner for a folder open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +114,8 @@ pub fn decide_directory_handler(
 }
 
 fn installed_desktop_entry(id: &str) -> bool {
+    // Leave existence probing uncached: a directory stamp does not reliably signal nested
+    // entry creation/removal on every supported filesystem.
     xdg_application_dirs()
         .iter()
         .any(|dir| dir.join("applications").join(id).is_file())
@@ -106,8 +124,30 @@ fn installed_desktop_entry(id: &str) -> bool {
 fn read_mimeapps() -> Vec<Option<String>> {
     mimeapps_search_paths()
         .iter()
-        .map(|path| std::fs::read_to_string(path).ok())
+        .map(read_mimeapps_file)
         .collect()
+}
+
+fn read_mimeapps_file(path: &Path) -> Option<String> {
+    let stamp = file_stamp(path);
+    MIMEAPPS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(index) = cache.iter().position(|(cached, _, _)| cached == path) {
+            if cache[index].1 == stamp {
+                let entry = cache.remove(index);
+                let value = entry.2.clone();
+                cache.push(entry);
+                return value;
+            }
+            cache.remove(index);
+        }
+        let value = std::fs::read_to_string(path).ok();
+        cache.push((path.to_path_buf(), stamp, value.clone()));
+        if cache.len() > MIMEAPPS_CACHE_LIMIT {
+            cache.remove(0);
+        }
+        value
+    })
 }
 
 /// Locate the `flamewm-explorer` binary next to the running desktop, then on PATH.
