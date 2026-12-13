@@ -145,12 +145,16 @@ fn candidate_name(name: &str, index: u32) -> String {
 }
 
 /// First name that `exists` reports free, keeping the extension: `a.pdf`, `a (1).pdf`, ...
+/// Probes at most [`MAX_NAME_ATTEMPTS`] names in total, the same bound the move path uses, so a
+/// folder saturated with same-named entries cannot turn this into an unbounded probe loop
+/// (one `exists` call, typically a `stat`, per candidate). When every probed name is taken the
+/// original name is returned unchanged, as before.
 #[must_use]
 pub fn unique_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
     if !exists(name) {
         return name.to_owned();
     }
-    for index in 1..u32::MAX {
+    for index in 1..MAX_NAME_ATTEMPTS {
         let candidate = candidate_name(name, index);
         if !exists(&candidate) {
             return candidate;
