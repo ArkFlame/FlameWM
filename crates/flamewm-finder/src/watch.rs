@@ -88,7 +88,11 @@ fn normalize(path: &Path) -> PathBuf {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !normalized.pop() && !path.is_absolute() && normalized.as_os_str().is_empty() {
+                if !normalized.pop()
+                    && !path.is_absolute()
+                    && (normalized.as_os_str().is_empty()
+                        || normalized.file_name().is_some_and(|name| name == ".."))
+                {
                     normalized.push(component.as_os_str());
                 }
             }
