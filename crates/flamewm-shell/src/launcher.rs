@@ -34,14 +34,24 @@ const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
 /// newer one. Here one worker saves snapshots in generation order and coalesces a
 /// burst to the latest pending snapshot, so a stale save can never overwrite newer
 /// state and saves never run concurrently.
+///
+/// Lifecycle: the worker is spawned lazily once per process by `recents_saver`
+/// (a `OnceLock` static), never per `LauncherState`, so recreating launcher
+/// state cannot leak threads. It is detached and lives until process exit; a
+/// hard exit (`process::exit`, signals) can still cut a save short, but normal
+/// teardown drops the `LauncherState` owned by the app, and its `Drop` impl
+/// drains the saver (see `flush_pending`) so a pending or in-flight save is
+/// not lost on ordinary exit.
 struct RecentsSaver {
     inner: Mutex<RecentsSaverInner>,
     ready: Condvar,
+    saved: Condvar,
 }
 
 #[derive(Default)]
 struct RecentsSaverInner {
     generation: u64,
+    completed: u64,
     pending: Option<(u64, PathBuf, crate::recents::Recents)>,
 }
 
@@ -61,9 +71,23 @@ impl RecentsSaver {
         self.ready.notify_one();
     }
 
+    /// Blocks until every snapshot enqueued so far has been saved (or its save
+    /// attempt finished). [`LauncherState`]'s `Drop` impl calls this so process
+    /// teardown cannot abandon a queued or in-flight save.
+    fn flush_pending(&self) {
+        let mut inner = self.lock_inner();
+        let target = inner.generation;
+        while inner.completed < target {
+            inner = self
+                .saved
+                .wait(inner)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
     fn run(&self) {
         loop {
-            let (_generation, path, stored) = {
+            let (generation, path, stored) = {
                 let mut inner = self.lock_inner();
                 loop {
                     if let Some(job) = inner.pending.take() {
@@ -75,24 +99,47 @@ impl RecentsSaver {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            if let Err(error) = stored.save(path) {
-                eprintln!("flamewm-shell: launcher recents save failed: {error}");
+            // A panicking save must not kill the worker: `flush_pending`
+            // waits on `completed`, so a dead worker would hang teardown.
+            let attempt =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stored.save(path)));
+            match attempt {
+                Ok(Err(error)) => {
+                    eprintln!("flamewm-shell: launcher recents save failed: {error}");
+                }
+                Ok(Ok(())) => {}
+                Err(_) => {
+                    eprintln!("flamewm-shell: launcher recents save panicked");
+                }
             }
+            let mut inner = self.lock_inner();
+            inner.completed = inner.completed.max(generation);
+            self.saved.notify_all();
         }
     }
 }
 
+static RECENTS_SAVER: OnceLock<Arc<RecentsSaver>> = OnceLock::new();
+
 fn recents_saver() -> &'static Arc<RecentsSaver> {
-    static SAVER: OnceLock<Arc<RecentsSaver>> = OnceLock::new();
-    SAVER.get_or_init(|| {
+    RECENTS_SAVER.get_or_init(|| {
         let saver = Arc::new(RecentsSaver {
             inner: Mutex::new(RecentsSaverInner::default()),
             ready: Condvar::default(),
+            saved: Condvar::default(),
         });
         let worker = Arc::clone(&saver);
         std::thread::spawn(move || worker.run());
         saver
     })
+}
+
+/// Drains the saver if it was ever started, without spawning the worker just
+/// to flush nothing (e.g. a state that never persisted).
+fn flush_recents_saver() {
+    if let Some(saver) = RECENTS_SAVER.get() {
+        saver.flush_pending();
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -111,6 +158,18 @@ pub struct LauncherState {
     order: Option<OrderCache>,
     /// True from open until the first launch claims it; guards against duplicate activations.
     activation_armed: bool,
+}
+
+/// The app owns one `LauncherState` for its lifetime, so this runs once on
+/// ordinary teardown: wait for the saver worker to finish the latest queued
+/// snapshot instead of letting process exit abandon it. States that never
+/// loaded recents (tests) flush nothing and never spawn the worker.
+impl Drop for LauncherState {
+    fn drop(&mut self) {
+        if self.recents_path.is_some() {
+            flush_recents_saver();
+        }
+    }
 }
 
 /// Application indices in result order for one query, valid for one model generation
