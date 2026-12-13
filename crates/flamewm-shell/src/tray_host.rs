@@ -175,6 +175,14 @@ struct MenuRequest {
     requested_at: Instant,
 }
 
+/// The item a panel slot held on an inside press. A release carries the pressed node's slot
+/// action, but the registry may have changed between the two events, so the slot can now hold a
+/// different item. The release acts only when the slot still holds this key.
+struct PressedSlot {
+    slot: usize,
+    key: ItemKey,
+}
+
 /// Converts one `ARGB32` (network order) pixmap to straight RGBA8 for the UI document.
 /// The identity comes from the cache key, computed once at decode time, so repeated
 /// projections do not re-hash the whole buffer and identical icons share one source.
@@ -328,6 +336,8 @@ pub struct TrayHost {
     page: usize,
     dirty: bool,
     menu_request: Option<MenuRequest>,
+    /// Item captured by the last inside tray press, cleared by the next tray release.
+    pressed: Option<PressedSlot>,
     /// Converted RGBA image per panel slot, indexed by slot. Evicted when the slot empties or its
     /// icon bytes leave the watcher cache, so it holds at most one image per slot.
     slot_images: RefCell<[SlotImage; SLOT_COUNT]>,
@@ -351,6 +361,7 @@ impl TrayHost {
                     page: 0,
                     dirty: true,
                     menu_request: None,
+                    pressed: None,
                     slot_images: RefCell::new(std::array::from_fn(|_| None)),
                     paints: RefCell::new(HashMap::new()),
                 })
@@ -494,14 +505,37 @@ impl TrayHost {
         }
     }
 
-    /// Routes a tray button release. Returns `true` when the event belongs to the tray and
-    /// must not reach the panel router. Only inside releases act, so the press is ignored.
+    /// Routes a tray button press or release. Returns `true` when the event belongs to the tray
+    /// and must not reach the panel router. Only inside releases act; an inside press remembers
+    /// which item the slot held, so a registry change cannot retarget the release.
     pub fn handle_event(&mut self, event: &SurfaceEvent, runtime: &mut SurfaceRuntime) -> bool {
         let action = event.action.action.as_str();
-        if !action.starts_with(SLOT_ACTION_PREFIX)
-            || event.action.phase != ActionPhase::Release
-            || !event.action.inside
-        {
+        if !action.starts_with(SLOT_ACTION_PREFIX) {
+            return false;
+        }
+        if event.action.phase == ActionPhase::Press {
+            let pressed = if event.action.inside {
+                action
+                    .strip_prefix(SLOT_ACTION_PREFIX)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|slot| *slot < SLOT_COUNT)
+                    .and_then(|slot| {
+                        self.item_for_slot(slot).map(|(key, _)| PressedSlot {
+                            slot,
+                            key: key.clone(),
+                        })
+                    })
+            } else {
+                None
+            };
+            self.pressed = pressed;
+            return false;
+        }
+        if event.action.phase != ActionPhase::Release {
+            return false;
+        }
+        let pressed = self.pressed.take();
+        if !event.action.inside {
             return false;
         }
         if action == OVERFLOW_ACTION {
@@ -525,6 +559,15 @@ impl TrayHost {
         let Some((key, props)) = self.item_for_slot(slot) else {
             return true;
         };
+        // The registry can change while the button is held: an item may exit or reorder, so the
+        // slot now holds a different item than the one pressed. Consume the release without
+        // acting on the replacement.
+        if let Some(pressed) = pressed
+            && pressed.slot == slot
+            && &pressed.key != key
+        {
+            return true;
+        }
         let key = key.clone();
         let menu_path = props.menu_path.clone();
         let Ok(origin) = runtime.surface_device_rect(event.surface) else {
