@@ -97,6 +97,10 @@ impl UsageHost {
             self.last_started = None;
             self.retry_at = None;
             self.failures = 0;
+            // Drop any fetch started for the previous provider set (mirrors
+            // `WeatherHost::apply_settings`): its result would otherwise be applied in
+            // `tick` against the new selection, overwriting snapshots and re-arming backoff.
+            self.inflight = None;
         }
     }
 
