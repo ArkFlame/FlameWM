@@ -80,6 +80,7 @@ PUSH 167-178: succeeded through `e07de4a` (font roots, proc cwd guard).
 PUSH 167-169: succeeded through `861aa33` (canonical roots, empty HOME).
 PUSH 170-174: succeeded through `4a5af29` (rescan retention, synthetic home).
 PUSH 170-173: succeeded through `f80c880` (rescan retention, relative HOME).
+PUSH 174-179: succeeded through `975125a` (trash guards, proc cwd identity).
 PUSH 174-177: succeeded through `02ae1f9` (trash guards, proc cwd ppid).
 PUSH 174-175: succeeded through `5a7842a` (synthetic-home trash/bookmark guards).
 PUSH 170-171: succeeded through `5df0a92` (rescan retention, relative HOME).
