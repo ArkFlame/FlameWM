@@ -66,3 +66,9 @@ probe slot (worker test removed) · b07ec9a archiver 1M-entry refusal.
 Evidence-correct no-code: settings search/core, GameMode pending+coordinator,
 notifications, clipboard, screenshot, widgets, wayland cadence, clock gating
 (V23-35 flawed edit reverted clean). Running: Ember 36,45,47 · Luna 46,48.
+Later landings: ac0b4e9 x11 effects dedup · 1936149 downloads bound · b192dbf
+imageviewer stamps · d0f8cd8+51e0062+75ef927+ac2152b session-row state/paint/
+wiring · 8763f0f control-dbus sender borrow · 4620bea CSS hover removal ·
+354f68e VirtualList range · e097531 selection reconcile · b99b11f grid
+streaming · e37c1bd session keyboard · ecc2fa1 start-core cache borrows.
+Running: Ember 76,77 · Luna 78.
