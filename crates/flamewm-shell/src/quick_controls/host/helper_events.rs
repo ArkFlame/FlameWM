@@ -52,7 +52,6 @@ fn set_bluetooth_discovery(
             || !snapshot.system.bluetooth.powered
             || snapshot.system.bluetooth.blocked
             || snapshot.system.bluetooth.discovering
-            || snapshot.bluetooth_discovery_requested
         {
             return;
         }
