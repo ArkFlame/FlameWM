@@ -16,7 +16,8 @@ use std::time::Duration;
 
 /// Longest a UI decision waits for one probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-/// Helpers abandoned on a hung mount that have not returned yet. Past this, probes fail at once.
+/// Helpers running or abandoned on a hung mount. A slot is reserved before the helper spawns, so at
+/// most this many helpers exist at once; past this, probes fail at once.
 pub const MAX_STUCK: usize = 8;
 
 static STUCK: AtomicUsize = AtomicUsize::new(0);
@@ -25,13 +26,25 @@ const PENDING: u8 = 0;
 const FINISHED: u8 = 1;
 const ABANDONED: u8 = 2;
 
+/// Releases one reserved helper slot when the helper thread ends, panic included.
+struct ReleaseSlot;
+
+impl Drop for ReleaseSlot {
+    fn drop(&mut self) {
+        STUCK.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Runs `op` on a helper thread and waits at most `limit` for its result. `None` on timeout, or when
-/// the helper cannot start or too many helpers are already stuck.
+/// the helper cannot start or too many helpers already exist. The slot is reserved before spawning
+/// (never counted afterwards by the waiter), so concurrent probes cannot overshoot `MAX_STUCK`, and
+/// the helper's drop guard frees the slot even when the waiter timed out or `op` panicked.
 pub fn run_bounded<T: Send + 'static>(
     limit: Duration,
     op: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    if STUCK.load(Ordering::Acquire) >= MAX_STUCK {
+    if STUCK.fetch_add(1, Ordering::AcqRel) >= MAX_STUCK {
+        STUCK.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
     let (tx, rx) = mpsc::channel();
@@ -40,14 +53,13 @@ pub fn run_bounded<T: Send + 'static>(
     let spawned = std::thread::Builder::new()
         .name("explorer-probe".into())
         .spawn(move || {
+            let _slot = ReleaseSlot;
             // The value is sent before the state flips, so a waiter that sees FINISHED can take it.
             let _ = tx.send(op());
-            if helper_state.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-                // The waiter gave up and counted this helper as stuck; it is no longer stuck.
-                STUCK.fetch_sub(1, Ordering::AcqRel);
-            }
+            helper_state.swap(FINISHED, Ordering::AcqRel);
         });
     if spawned.is_err() {
+        STUCK.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
     match rx.recv_timeout(limit) {
@@ -57,7 +69,6 @@ pub fn run_bounded<T: Send + 'static>(
                 // The helper finished just before the deadline: its value is already queued.
                 rx.try_recv().ok()
             } else {
-                STUCK.fetch_add(1, Ordering::AcqRel);
                 None
             }
         }
