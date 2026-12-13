@@ -310,10 +310,13 @@ impl Screen {
         history: History,
     ) {
         scrollback.push_back(history);
-        if scrollback.len() > limit {
-            if let Some(evicted) = scrollback.pop_front() {
-                free.reclaim(evicted);
-            }
+        // Enforce the whole bound here, not one line per push: the ring must satisfy the configured limit
+        // after every append even if it was already over it, counting each evicted line as a drop.
+        while scrollback.len() > limit {
+            let Some(evicted) = scrollback.pop_front() else {
+                break;
+            };
+            free.reclaim(evicted);
             *drops = drops.saturating_add(1);
         }
     }
