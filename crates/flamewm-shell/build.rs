@@ -137,11 +137,12 @@ fn compile_to(source: &Path, shared_menu_css: &Path, output: &Path) {
     let temporary = output.with_extension("rwr.tmp");
     fs::write(&temporary, bytes)
         .unwrap_or_else(|error| panic!("failed to write {}: {error}", temporary.display()));
-    fs::rename(&temporary, output).unwrap_or_else(|error| {
+    if let Err(error) = fs::rename(&temporary, output) {
+        let _ = fs::remove_file(&temporary);
         panic!(
             "failed to publish {} as {}: {error}",
             temporary.display(),
             output.display()
-        )
-    });
+        );
+    }
 }
