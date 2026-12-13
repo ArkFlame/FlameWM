@@ -30,35 +30,47 @@ fn apply_control_signal(state: &std::rc::Rc<std::cell::RefCell<HostState>>, sign
 /// a zone whose DST gap swallows midnight starts its day at the first valid local hour.
 fn ms_until_next_local_midnight(now: chrono::DateTime<chrono::Local>) -> u64 {
     const FALLBACK_MS: u64 = 60 * 60 * 1000;
-    let Some(next_day) = now.date_naive().succ_opt() else {
-        return FALLBACK_MS;
-    };
-    for hour in 0..=3 {
-        let Some(naive) = next_day.and_hms_opt(hour, 0, 0) else {
-            continue;
+    // At most three candidate days, each scanned by hour: a date that
+    // tzdata skips entirely (every hour `LocalResult::None`) advances to
+    // the following day instead of exhausting on that date, and the
+    // fixed bounds guarantee termination even if `LocalResult::None`
+    // repeats. Exhaustion still returns the sane 1h fallback below, so
+    // this function never returns 0 and never busy re-arms.
+    let mut day = now.date_naive();
+    for _ in 0..3 {
+        let Some(next_day) = day.succ_opt() else {
+            return FALLBACK_MS;
         };
-        // `signed_duration_since` is elapsed time, so 23h/25h DST days are
-        // exact. A fall-back at midnight makes midnight ambiguous: once the
-        // first occurrence has passed (the clock then shows the previous
-        // evening again), the effective boundary is the second occurrence,
-        // not the past first one clamped to a 1ms busy re-arm.
-        let boundary = match naive.and_local_timezone(chrono::Local) {
-            chrono::LocalResult::Ambiguous(first, second) => {
-                if first > now {
-                    Some(first)
-                } else if second > now {
-                    Some(second)
-                } else {
-                    None
+        for hour in 0..24u32 {
+            let Some(naive) = next_day.and_hms_opt(hour, 0, 0) else {
+                continue;
+            };
+            // `signed_duration_since` is elapsed time, so 23h/25h DST days are
+            // exact. A fall-back at midnight makes midnight ambiguous: once the
+            // first occurrence has passed (the clock then shows the previous
+            // evening again), the effective boundary is the second occurrence,
+            // not the past first one clamped to a 1ms busy re-arm.
+            let boundary = match naive.and_local_timezone(chrono::Local) {
+                chrono::LocalResult::Ambiguous(first, second) => {
+                    if first > now {
+                        Some(first)
+                    } else if second > now {
+                        Some(second)
+                    } else {
+                        None
+                    }
                 }
+                chrono::LocalResult::Single(boundary) if boundary > now => Some(boundary),
+                chrono::LocalResult::Single(_) | chrono::LocalResult::None => None,
+            };
+            if let Some(boundary) = boundary {
+                let delta_ms = boundary.signed_duration_since(now).num_milliseconds();
+                // `max(1)`: a boundary under 1ms ahead truncates to 0ms
+                // above; never hand the caller a zero delay.
+                return u64::try_from(delta_ms).unwrap_or(0).max(1);
             }
-            chrono::LocalResult::Single(boundary) if boundary > now => Some(boundary),
-            chrono::LocalResult::Single(_) | chrono::LocalResult::None => None,
-        };
-        if let Some(boundary) = boundary {
-            let delta_ms = boundary.signed_duration_since(now).num_milliseconds();
-            return u64::try_from(delta_ms).unwrap_or(0);
         }
+        day = next_day;
     }
     FALLBACK_MS
 }
