@@ -19,6 +19,11 @@ fn main() {
         .and_then(Path::parent)
         .expect("workspace root");
     let ui = root.join("ui/lock");
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest.join("build.rs").display()
+    );
+    println!("cargo:rerun-if-changed={}", ui.display());
     println!("cargo:rerun-if-changed={}", ui.join("lock.html").display());
     println!("cargo:rerun-if-changed={}", ui.join("lock.css").display());
     println!(
@@ -27,6 +32,8 @@ fn main() {
     );
     let web = root.join("assets/web");
     let lock_icon_src = web.join("breeze/lock");
+    println!("cargo:rerun-if-changed={}", lock_icon_src.display());
+    println!("cargo:rerun-if-changed={}", web.join("lock").display());
     for icon in LOCK_ICONS {
         println!(
             "cargo:rerun-if-changed={}",
