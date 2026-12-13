@@ -601,6 +601,14 @@ impl ShellLoop {
             // `popover_view` instead paged endpoints+streams together in
             // provider order, so a slot could name a different endpoint
             // than the one displayed (e.g. a microphone above the sink).
+            // Offset 0 is correct on this shell-main path: `ShellLoop`
+            // carries no audio scroll state and paints no audio surface
+            // (only `start_scroll` exists beside `audio_tab`). The sole
+            // audio popup is the quick-controls host document, whose
+            // snapshot owns `audio_scroll_offset`; the host resolves its
+            // own slots against that offset and forwards concrete row-id
+            // system actions, so a scrolled slot never re-resolves here.
+            // This branch mirrors the offset-0 `project_audio` window.
             flamewm_shell::taskbar::status::audio::visible_rows(
                 &snapshot.system.audio,
                 self.audio_tab,
