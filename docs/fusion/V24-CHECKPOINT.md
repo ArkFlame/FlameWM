@@ -79,6 +79,7 @@ PUSH 165-166: succeeded through `a2b3297` (picker paging, font grouping).
 PUSH 167-169: succeeded through `861aa33` (canonical roots, empty HOME).
 PUSH 170-174: succeeded through `4a5af29` (rescan retention, synthetic home).
 PUSH 170-173: succeeded through `f80c880` (rescan retention, relative HOME).
+PUSH 174-175: succeeded through `5a7842a` (synthetic-home trash/bookmark guards).
 PUSH 170-171: succeeded through `5df0a92` (rescan retention, relative HOME).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 164-167: succeeded through `1a23e66` (picker paging, canonical alias).
