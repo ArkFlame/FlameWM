@@ -272,24 +272,46 @@ impl ShellLoop {
                     .and_then(|cache| cache.cells.as_ref())
                     .is_some_and(|key| key.matches(snapshot, &self.task_progress, pressed_slot))
             });
+        // Tray-only ticks (system scope: `scope.tray` alone) still ran the
+        // scoped tray pass inside the document walk below even when every
+        // panel's retained tray state already matched, and then redrew all
+        // handles. Pre-check the same retained equality here: when every
+        // walked panel's tray key matches, skip the walk and, with
+        // `any_changed` staying false, the redraw entirely. A records-free
+        // or unmatched panel forces the walk exactly as before.
+        let tray_only = scope.tray && !scope.task_slots && !scope.pager && !scope.geometry;
+        let skip_tray = tray_only
+            && !changed.applications
+            && !self.settings_full_reprojection
+            && !redraw_handles.is_empty()
+            && async_projection::tray_scope_unchanged(snapshot, &panel_outputs, items, |handle| {
+                icon_caches
+                    .get(handle)
+                    .and_then(|cache| cache.tray.as_ref())
+            });
         // Owned key, built only on the change path; committed per document
         // only after the projection below succeeds.
         let committed_key = (!skip_task_cells && scope.task_slots).then(|| {
             async_projection::TaskCellsKey::capture(snapshot, &self.task_progress, pressed_slot)
         });
-        let projected: Result<(), String> = if skip_task_cells {
+        let mut any_changed = false;
+        let projected: Result<(), String> = if skip_task_cells || skip_tray {
             Ok(())
         } else {
             projection::for_each_panel_record(snapshot, panel_outputs, |handle, view| {
                 runtime.with_document(handle, |document| {
-                    async_projection::project_panel_for_changed(
+                    let changed_flag = async_projection::project_panel_for_changed_reporting(
                         document,
                         view.with_items(items)
                             .with_task_progress(&self.task_progress),
                         loader.as_mut(),
                         icon_caches.entry(handle).or_default(),
                         changed,
-                    )
+                    );
+                    if matches!(changed_flag, Ok(true)) {
+                        any_changed = true;
+                    }
+                    changed_flag.map(|_| ())
                 })
             })
         };
@@ -324,8 +346,11 @@ impl ShellLoop {
             // callers pass a non-empty scope; this gate keeps a future
             // empty-scope caller from forcing a redraw-all. The pager
             // publish below and caller trailing updates are unaffected.
+            // A tray-only pass that wrote nothing (`any_changed` false,
+            // including the pre-checked walk skip above) likewise repaints
+            // nothing; a tray change still redraws every handle as before.
             let scope_none = scope == async_projection::PanelScope::none();
-            if !scope_none {
+            if !scope_none && (!tray_only || any_changed) {
                 for handle in &redraw_handles {
                     let _ = runtime.redraw(*handle);
                 }

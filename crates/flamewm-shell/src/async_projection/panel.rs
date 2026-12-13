@@ -78,11 +78,67 @@ pub fn project_panel_for_changed(
     icon_cache: &mut TaskIconCache,
     changed: crate::runtime::ChangedDomains,
 ) -> Result<(), String> {
+    project_panel_for_changed_reporting(document, view, loader, icon_cache, changed).map(|_| ())
+}
+
+/// [`project_panel_for_changed`] plus whether the pass wrote anything. Only
+/// the tray sub-pass can report `false` (its retained key matched); any
+/// task-slot, pager or geometry domain stays conservatively `true`, so the
+/// full-scope clock path redraws exactly as before.
+pub fn project_panel_for_changed_reporting(
+    document: &mut impl UiDocumentAccess,
+    view: PanelView<'_>,
+    loader: Option<&mut IconLoader>,
+    icon_cache: &mut TaskIconCache,
+    changed: crate::runtime::ChangedDomains,
+) -> Result<bool, String> {
     let scope = PanelScope::for_changed(changed);
     if scope == PanelScope::none() {
-        return Ok(());
+        return Ok(false);
     }
-    project_panel_scoped(document, view, loader, icon_cache, scope)
+    project_panel_scoped_reporting(document, view, loader, icon_cache, scope)
+}
+
+/// Whether every panel record's retained tray state already equals the state
+/// this snapshot would write, mirroring the record lookup of
+/// `projection::for_each_panel_record` (records with no connected output or
+/// panel are skipped by that walk too). `retained` maps a record key to its
+/// document's retained tray state, if any. This lets a tray-only tick skip
+/// the document walk entirely; a missing or unequal state forces the walk.
+pub(crate) fn tray_scope_unchanged<K>(
+    snapshot: &ShellSnapshot,
+    records: &[(K, flamewm_api::OutputId)],
+    items: TaskbarItems,
+    retained: impl Fn(&K) -> Option<&crate::projection::TrayState>,
+) -> bool {
+    records.iter().all(|(key, output_id)| {
+        let Some(output) = snapshot
+            .displays
+            .outputs
+            .iter()
+            .find(|output| output.id == *output_id && output.connected)
+        else {
+            return true;
+        };
+        let Some(panel) = snapshot
+            .panels
+            .panels
+            .iter()
+            .find(|panel| panel.output == *output_id)
+        else {
+            return true;
+        };
+        let view = PanelView {
+            snapshot,
+            output: Some(output),
+            panel: Some(panel),
+            items,
+            task_progress: &[],
+        };
+        let usage_fits = crate::projection::panel_usage_fits(&view);
+        let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
+        retained(key) == Some(&state)
+    })
 }
 
 /// `WorkspacesChanged` also refreshes tasks via `PanelScope`; this projection
@@ -165,14 +221,26 @@ pub(crate) fn project_status_tray_async(
     usage_fits: bool,
     retained: &mut Option<crate::projection::TrayState>,
 ) -> Result<(), String> {
+    project_status_tray_async_reporting(document, snapshot, items, usage_fits, retained).map(|_| ())
+}
+
+/// [`project_status_tray_async`] plus whether the retained state changed and
+/// the nodes were written. An equal retained state writes nothing (`false`).
+pub(crate) fn project_status_tray_async_reporting(
+    document: &mut impl UiDocumentAccess,
+    snapshot: &ShellSnapshot,
+    items: TaskbarItems,
+    usage_fits: bool,
+    retained: &mut Option<crate::projection::TrayState>,
+) -> Result<bool, String> {
     let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
     if retained.as_ref() == Some(&state) {
-        return Ok(());
+        return Ok(false);
     }
     *retained = None;
     crate::projection::apply_tray_state(document, &state)?;
     *retained = Some(state);
-    Ok(())
+    Ok(true)
 }
 
 /// `PanelsChanged` -> geometry/layout ownership counts only (slot/pager
@@ -280,6 +348,19 @@ pub(super) fn project_panel_scoped(
     icon_cache: &mut TaskIconCache,
     scope: PanelScope,
 ) -> Result<(), String> {
+    project_panel_scoped_reporting(document, view, loader, icon_cache, scope).map(|_| ())
+}
+
+/// [`project_panel_scoped`] plus whether the pass wrote anything. The tray
+/// sub-pass is the only one that can prove a no-op (retained-key equality);
+/// any other scoped domain reports `true` so existing redraws are preserved.
+pub(super) fn project_panel_scoped_reporting(
+    document: &mut impl UiDocumentAccess,
+    view: PanelView<'_>,
+    loader: Option<&mut IconLoader>,
+    icon_cache: &mut TaskIconCache,
+    scope: PanelScope,
+) -> Result<bool, String> {
     // The full scope is the cold-start / snapshot-replace path: it always rewrites, so every
     // retained key (geometry, tray) is dropped first.
     if scope == PanelScope::full() {
@@ -311,9 +392,10 @@ pub(super) fn project_panel_scoped(
             ),
         )?;
     }
+    let mut tray_changed = false;
     if scope.tray {
         let usage_fits = crate::projection::panel_usage_fits(&view);
-        project_status_tray_async(
+        tray_changed = project_status_tray_async_reporting(
             document,
             view.snapshot,
             view.items,
@@ -324,7 +406,7 @@ pub(super) fn project_panel_scoped(
     if scope.task_slots && scope.pager && scope.tray && scope.geometry {
         crate::projection::project_clock(document)?;
     }
-    Ok(())
+    Ok(scope.task_slots || scope.pager || scope.geometry || tray_changed)
 }
 
 #[cfg(test)]

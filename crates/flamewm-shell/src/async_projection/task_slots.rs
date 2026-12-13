@@ -67,7 +67,7 @@ pub struct TaskIconCache {
     /// Last applied panel geometry pass for this document; `None` forces the next pass to write.
     pub(super) geometry: Option<PanelGeometryKey>,
     /// Last applied status tray state for this document; `None` forces the next tray pass to write.
-    pub(super) tray: Option<TrayState>,
+    pub(crate) tray: Option<TrayState>,
     /// Last applied pager cells for this document; `None` forces the next pager pass to write.
     pub(super) pager: Option<super::panel::PagerCellsKey>,
     /// Task-cell inputs this document last received; `None` forces the next task pass to write.
