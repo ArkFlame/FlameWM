@@ -184,6 +184,18 @@ fn stable_solid(
 ) -> SolidColorRenderElement {
     SOLID_SLOTS.with(|cache| {
         let mut cache = cache.borrow_mut();
+        if cache.seq == u64::MAX {
+            let slots = &mut cache.slots;
+            let mut ordered: Vec<_> = slots
+                .iter()
+                .map(|(key, slot)| (*key, slot.last_used))
+                .collect();
+            ordered.sort_unstable_by_key(|(_, stamp)| *stamp);
+            for (stamp, (key, _)) in ordered.into_iter().enumerate() {
+                slots.get_mut(&key).expect("slot remains present").last_used = stamp as u64;
+            }
+            cache.seq = slots.len() as u64;
+        }
         cache.seq += 1;
         let seq = cache.seq;
         let slots = &mut cache.slots;
