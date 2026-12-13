@@ -148,6 +148,7 @@ pub(super) fn sync_clock(
     widget: &Widget,
     time: WallTime,
     accent: Rgb,
+    previous_time: Option<WallTime>,
 ) -> Result<(), String> {
     // One-cell cards keep only the time, fitted to the card width.
     let compact = widget.rect.width < COMPACT_CARD_WIDTH;
@@ -162,8 +163,11 @@ pub(super) fn sync_clock(
     );
     // The date nodes stay hidden when `showDate` is off; formatting their text on every
     // seconds tick would allocate a string for content nobody can see.
-    let date_text =
-        show_date.then(|| format_date(time, widget.flag("showWeekday"), widget.flag("showYear")));
+    let date_changed = previous_time.is_none_or(|before| {
+        (before.year, before.month, before.day) != (time.year, time.month, time.day)
+    });
+    let date_text = (show_date && date_changed)
+        .then(|| format_date(time, widget.flag("showWeekday"), widget.flag("showYear")));
     let time_color = color(widget.color("textColor"), 255);
     let date_color = color(widget.color_or_accent("accentColor", accent), 255);
     let weight = if widget.flag("bold") { 700 } else { 400 };

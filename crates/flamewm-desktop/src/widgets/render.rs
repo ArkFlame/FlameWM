@@ -437,7 +437,7 @@ fn sync_card_content(
                 &mut caches.faces[slot],
             )?;
         }
-        WidgetKind::Clock => sync_clock(document, id, widget, time, accent)?,
+        WidgetKind::Clock => sync_clock(document, id, widget, time, accent, None)?,
         WidgetKind::Cpu | WidgetKind::Memory | WidgetKind::Ring => {
             sync_gauge(
                 document,
@@ -539,7 +539,7 @@ fn sync_wall_time_slots(
                 {
                     continue;
                 }
-                sync_clock(document, id, widget, time, accent)?;
+                sync_clock(document, id, widget, time, accent, previous_time)?;
             }
             WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
             WidgetKind::Custom => {

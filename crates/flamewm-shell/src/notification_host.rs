@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(super) const NOTIFICATION_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification.rwr"));
@@ -1183,18 +1184,24 @@ impl NotificationHost {
         if let Some(notification) = next {
             runtime
                 .with_document(self.surface, |document| {
-                    document.text("notification-app", display_text(&notification.app_name, 80))?;
-                    document.text(
-                        "notification-summary",
-                        display_text(&notification.summary, 120),
+                    document.text_ref(
+                        "notification-app",
+                        &display_text(&notification.app_name, 80),
                     )?;
-                    document.text("notification-body", display_text(&notification.body, 500))?;
+                    document.text_ref(
+                        "notification-summary",
+                        &display_text(&notification.summary, 120),
+                    )?;
+                    document.text_ref(
+                        "notification-body",
+                        &display_text(&notification.body, 500),
+                    )?;
                     document.visible("notification-actions", !notification.actions.is_empty())?;
                     for (index, id) in TOAST_ACTION_IDS.into_iter().enumerate() {
                         match notification.actions.get(index) {
                             Some(action) => {
                                 document.visible(id, true)?;
-                                document.text(id, display_text(&action.label, 24))?;
+                                document.text_ref(id, &display_text(&action.label, 24))?;
                             }
                             None => document.visible(id, false)?,
                         }
@@ -1243,11 +1250,10 @@ impl NotificationHost {
     }
 }
 
-pub(super) fn display_text(value: &str, max_chars: usize) -> String {
-    // Find the cut on the byte index of the first dropped char: the old shape
-    // collected every kept char into a String even when nothing was dropped.
+pub(super) fn display_text(value: &str, max_chars: usize) -> Cow<'_, str> {
+    // Borrow unchanged text; only an actually clipped label needs a new string.
     match value.char_indices().nth(max_chars) {
-        None => value.to_owned(),
-        Some((end, _)) => format!("{}…", &value[..end]),
+        None => Cow::Borrowed(value),
+        Some((end, _)) => Cow::Owned(format!("{}…", &value[..end])),
     }
 }
