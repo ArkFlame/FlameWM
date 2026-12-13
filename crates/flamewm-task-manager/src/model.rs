@@ -163,6 +163,9 @@ struct Cached {
     retry_at: u64,
     /// Consecutive `stat` permission failures, capped by the bounded retry schedule.
     permission_failures: u8,
+    /// A detail read that was due was deferred because the row was off-screen; the next sample
+    /// that needs the row performs it instead of waiting for the hot set or the hard deadline.
+    detail_pending: bool,
     /// mtime of `/proc/<pid>/stat` at the last static refresh. Procfs stamps the inode when the
     /// task is created, so this and `start` identify a pid without a second content read.
     stat_mtime: Option<(u64, u64)>,
@@ -534,6 +537,23 @@ fn uptime_text(text: &str) -> String {
 }
 impl Sampler {
     pub fn collect(&mut self) -> Snapshot {
+        self.collect_gated(&|| false, &|_| true)
+    }
+
+    /// Sample with visibility and viewport gates. `hidden` is checked before any `/proc` read
+    /// and again per pid, so a hide landing mid-walk abandons the rest of the table instead of
+    /// finishing a walk the caller will discard; an abandoned sample returns the default
+    /// snapshot. `detail_needed(pid)` is false for off-screen rows: their due `status`/`cmdline`
+    /// probes are deferred (`Cached::detail_pending`) instead of read for rows nobody sees,
+    /// while the `stat` read that feeds CPU/RSS still runs on the rotating schedule.
+    pub fn collect_gated(
+        &mut self,
+        hidden: &dyn Fn() -> bool,
+        detail_needed: &dyn Fn(u32) -> bool,
+    ) -> Snapshot {
+        if hidden() {
+            return Snapshot::default();
+        }
         if self.user_cache.is_none() {
             self.user_cache = Some(user_names());
         }
@@ -598,12 +618,17 @@ impl Sampler {
         // for the whole walk: no hash probe per process per sample.
         let mut hot_at = 0_usize;
         for index in 0..self.pids.len() {
+            if hidden() {
+                return Snapshot::default();
+            }
             let pid = self.pids[index];
             while hot_at < self.hot.len() && self.hot[hot_at] < pid {
                 hot_at += 1;
             }
             let hot = self.hot.get(hot_at) == Some(&pid);
-            let Some(task) = self.sample_task(pid, tick, now.total, cpu_count, hot) else {
+            let Some(task) =
+                self.sample_task(pid, tick, now.total, cpu_count, hot, detail_needed(pid))
+            else {
                 continue;
             };
             result.threads += u64::from(task.threads);
@@ -641,6 +666,7 @@ impl Sampler {
         total: u64,
         cpu_count: f64,
         hot: bool,
+        detail_needed: bool,
     ) -> Option<Process> {
         if let Some(cached) = self.tasks.get_mut(&pid)
             && cached.retry_at > tick
@@ -705,8 +731,10 @@ impl Sampler {
         drop(stat);
         let identity_changed = !known || cached.stat_mtime != mtime;
         let stale = identity_changed || hard_due || cached.name != task.name;
-        if detail_due(known, hot, stale) {
-            if identity_changed || hard_due {
+        let pending = cached.detail_pending;
+        let due = detail_needed && (detail_due(known, hot, stale) || pending);
+        if due {
+            if identity_changed || hard_due || pending {
                 let status = read_proc_prefix(
                     &mut self.scratch,
                     proc_path(&mut self.path, pid, "status"),
@@ -755,6 +783,17 @@ impl Sampler {
                 }
             }
             cached.refreshed = tick;
+            cached.detail_pending = false;
+        } else if !detail_needed && detail_due(known, hot, stale) {
+            // Off-screen row: defer the `status`/`cmdline` probes, keep placeholder detail
+            // until a sample that shows the row performs them (see `detail_pending`).
+            cached.detail_pending = true;
+            if cached.command.is_empty() {
+                cached.command = Arc::from(format!("[{}]", task.name));
+            }
+            if cached.user.is_empty() {
+                cached.user = Arc::from("?");
+            }
         }
         if cached.name != task.name {
             cached.name.clone_from(&task.name);

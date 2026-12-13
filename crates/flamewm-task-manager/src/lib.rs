@@ -181,7 +181,10 @@ pub fn run() -> Result<(), String> {
                 if worker_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
-                let snapshot = sampler.collect();
+                // Gated collect: a hide landing mid-walk abandons the rest of the
+                // /proc pass instead of completing a sample that will be dropped.
+                let snapshot =
+                    sampler.collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|_| true);
                 // The hide can also land *during* the walk, after the flag check above. A sample
                 // completed once the window is obscured must not write the wake socket: that is
                 // the one residual reactor tick a hidden window could still cause. Drop it; the
