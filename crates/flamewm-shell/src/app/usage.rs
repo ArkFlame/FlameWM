@@ -219,6 +219,22 @@ pub(super) fn usage_probe_deadline(
     probed_at?.checked_add(period)
 }
 
+/// Taskbar usage item state seen on the previous tick; `None` until the first tick.
+static LAST_USAGE_ITEM_ON: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Whether a settings revision must force a credentials re-probe. The probe reads only the enabled
+/// providers (never the refresh interval), so an interval-only change must not re-probe; turning
+/// the taskbar item on still forces one, as its first tick may precede the probe period.
+#[must_use]
+pub(super) fn usage_probe_forced(
+    previous: &[UsageProvider],
+    next: &[UsageProvider],
+    previous_item_on: Option<bool>,
+    item_on: bool,
+) -> bool {
+    previous != next || (previous_item_on == Some(false) && item_on)
+}
+
 /// True when the open card is due a reprojection: never projected, or one reproject interval since
 /// the last stamp. This is the same instant `timers.rs` arms as the deadline
 /// (`stamp + USAGE_REPROJECT_INTERVAL`), so a due card never has a deadline in the past.
@@ -235,24 +251,41 @@ impl ShellLoop {
         // provider Vec on every pointer-motion wake is wasted work.
         let settings_key = (self.settings_revision, self.settings_cache.is_some());
         let settings_changed = self.usage_settings_key != Some(settings_key);
-        if settings_changed {
+        let item_on_now =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+        let previous_item_on = {
+            let mut slot = LAST_USAGE_ITEM_ON
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let previous = *slot;
+            *slot = Some(item_on_now);
+            previous
+        };
+        let probe_forced = if settings_changed {
             let (providers, interval) = crate::entry::settings_projection::usage::usage_settings(
                 self.settings_cache.as_ref(),
             );
+            let forced = usage_probe_forced(
+                &self.usage.enabled,
+                &providers,
+                previous_item_on,
+                item_on_now,
+            );
             self.usage.configure(providers, interval);
             self.usage_settings_key = Some(settings_key);
-        }
+            forced
+        } else {
+            false
+        };
         let now = Instant::now();
-        self.probe_usage_widget(runtime, now, settings_changed);
+        self.probe_usage_widget(runtime, now, probe_forced);
         // Clone the wake writer only when a fetch actually starts, not on every tick:
         // the usage card is usually closed and most ticks start no worker.
         let wake = &self.result_wake;
         // Credentials are read only by a fetch, and a fetch starts only while the popup is open and
         // the taskbar usage item is on. A hidden item keeps the network and credential reads off.
-        let item_on =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
         self.usage
-            .set_needed(self.surfaces.is_usage_open() && item_on);
+            .set_needed(self.surfaces.is_usage_open() && item_on_now);
         let changed = self.usage.tick(now, |providers| {
             flamewm_shell::usage_host::spawn_usage_fetch(providers, wake.waker())
         });
@@ -296,16 +329,12 @@ impl ShellLoop {
         usage_probe_deadline(self.usage_probed_at, visible, period)
     }
 
-    /// Credentials probe for the tray widget: local file reads only, run on a settings change and
-    /// every `usage_probe_period`. A changed result reprojects the panel tray at once. While the
-    /// taskbar usage item is off there is no probe at all; turning it on is a settings change, so
-    /// the first tick after it probes at once and the deadline re-arms from that probe.
-    fn probe_usage_widget(
-        &mut self,
-        runtime: &mut SurfaceRuntime,
-        now: Instant,
-        settings_changed: bool,
-    ) {
+    /// Credentials probe for the tray widget: local file reads only, run when forced (a provider
+    /// or taskbar-item change; an interval-only change is not) and every `usage_probe_period`. A
+    /// changed result reprojects the panel tray at once. While the taskbar usage item is off
+    /// there is no probe at all; turning it on forces one, so the first tick after it probes at
+    /// once and the deadline re-arms from that probe.
+    fn probe_usage_widget(&mut self, runtime: &mut SurfaceRuntime, now: Instant, forced: bool) {
         // Apply a finished probe first. The worker sends its result before the wake, so it is queued.
         if let Some(rx) = self.usage_probe_inflight.as_ref() {
             match rx.try_recv() {
@@ -319,17 +348,17 @@ impl ShellLoop {
                 }
             }
         }
-        // One probe at a time. `usage_probed_at` is set when a probe spawns. A settings change that
+        // One probe at a time. `usage_probed_at` is set when a probe spawns. A forced change that
         // lands while a probe runs clears it, so the first call after that result probes again with
         // the new settings.
         if self.usage_probe_inflight.is_some() {
-            if settings_changed {
+            if forced {
                 self.usage_probed_at = None;
             }
             return;
         }
         // Hidden item: nothing to show, so no credential read. Visibility is re-probed when the item
-        // is turned on (a settings change), so the cached result never serves a stale on-screen state.
+        // is turned on (forced), so the cached result never serves a stale on-screen state.
         let item_on =
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
         if !item_on {
@@ -339,7 +368,7 @@ impl ShellLoop {
         let due = self
             .usage_probed_at
             .is_none_or(|at| now.duration_since(at) >= period);
-        if !(due || settings_changed) {
+        if !(due || forced) {
             return;
         }
         self.usage_probed_at = Some(now);
@@ -350,7 +379,7 @@ impl ShellLoop {
         self.usage_probe_inflight = Some(flamewm_shell::weather_host::spawn_worker(
             "flamewm-usage-probe",
             waker,
-            move || probe_widget_visible_cached(&providers, now, settings_changed),
+            move || probe_widget_visible_cached(&providers, now, forced),
         ));
     }
 
