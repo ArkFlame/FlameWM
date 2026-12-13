@@ -89,13 +89,13 @@ pub fn parse_cpu_ticks(line: &str) -> Option<CpuTicks> {
     let mut idle = 0_u64;
     for field in fields.take(8) {
         let value = field.parse::<u64>().ok()?;
+        total = total.checked_add(value)?;
         if count == 3 || count == 4 {
-            idle = idle.saturating_add(value);
+            idle = idle.checked_add(value)?;
         }
-        total = total.saturating_add(value);
         count += 1;
     }
-    if count < 4 {
+    if count < 8 {
         return None;
     }
     Some(CpuTicks {
