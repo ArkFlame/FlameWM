@@ -433,6 +433,8 @@ pub struct BluetoothDevice {
 pub struct BluetoothSnapshot {
     pub available: bool,
     pub powered: bool,
+    /// The adapter radio is disabled by an rfkill soft or hard block.
+    pub blocked: bool,
     pub devices: Vec<BluetoothDevice>,
 }
 

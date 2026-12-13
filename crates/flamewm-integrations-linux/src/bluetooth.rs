@@ -359,6 +359,7 @@ impl BluetoothState {
     fn same_view(&self, other: &Self) -> bool {
         self.available == other.available
             && self.powered == other.powered
+            && self.adapter_path == other.adapter_path
             && self.devices == other.devices
     }
 
@@ -490,14 +491,33 @@ impl BluetoothState {
         }
     }
 
-    /// Builds the state from a `GetManagedObjects` body (`a{oa{sa{sv}}}`). Other objects are
-    /// ignored; devices are kept only when they sit under `adapter_path`.
+    /// Selects the powered adapter first, then the first adapter path. Device rows are scoped
+    /// to that adapter because the public snapshot currently exposes one adapter.
     fn from_managed_objects(adapter_path: &str, body: &[MessageItem]) -> FlameResult<Self> {
         let malformed = || FlameError::invalid("bluez managed objects body");
         let [MessageItem::Dict(objects)] = body else {
             return Err(malformed());
         };
-        let mut state = Self::new(adapter_path.to_owned());
+        let mut adapters = Vec::new();
+        for (path, interfaces) in objects.iter() {
+            let (MessageItem::ObjectPath(path), Some(interfaces)) = (path, dict_slice(interfaces))
+            else {
+                return Err(malformed());
+            };
+            for (interface, props) in interfaces {
+                if let (MessageItem::Str(interface), Some(props)) = (interface, dict_slice(props)) {
+                    if interface == ADAPTER_INTERFACE {
+                        let powered = named_values(props).iter().any(|(key, value)| {
+                            *key == "Powered" && matches!(value, MessageItem::Bool(true))
+                        });
+                        adapters.push((path.as_str(), powered));
+                    }
+                }
+            }
+        }
+        adapters.sort_by_key(|(path, powered)| (!*powered, *path));
+        let selected = adapters.first().map_or(adapter_path, |(path, _)| path);
+        let mut state = Self::new(selected.to_owned());
         for (path, interfaces) in objects.iter() {
             let (MessageItem::ObjectPath(path), Some(interfaces)) = (path, dict_slice(interfaces))
             else {
@@ -522,6 +542,7 @@ impl BluetoothState {
             // Replace content field by field so the revision and cache survive the swap.
             let next = Self::from_managed_objects(&self.adapter_path, &message.get_items())?;
             if !self.same_view(&next) {
+                self.adapter_path = next.adapter_path;
                 self.available = next.available;
                 self.powered = next.powered;
                 self.devices = next.devices;
@@ -548,6 +569,7 @@ impl BluetoothState {
         BluetoothSnapshot {
             available: self.available,
             powered: self.powered,
+            blocked: false,
             devices: self
                 .devices
                 .iter()
@@ -699,6 +721,7 @@ impl BluetoothDeviceControl {
         if self.rfkill_blocked {
             snapshot.available = false;
         }
+        snapshot.blocked = self.rfkill_blocked;
         snapshot
     }
 
@@ -751,7 +774,16 @@ impl BluetoothDeviceControl {
         &self,
         action: &flamewm_api::system::BluetoothDeviceAction,
     ) -> FlameResult<()> {
-        self.request(action.op, DEFAULT_ADAPTER, &action.address)
+        let state = self.state.borrow();
+        let adapter = state
+            .devices
+            .keys()
+            .find(|path| address_from_path(path).eq_ignore_ascii_case(&action.address))
+            .and_then(|path| path.strip_prefix("/org/bluez/")?.split('/').next())
+            .unwrap_or_else(|| state.adapter_path.rsplit('/').next().unwrap_or(DEFAULT_ADAPTER))
+            .to_owned();
+        drop(state);
+        self.request(action.op, &adapter, &action.address)
             .map(|_| ())
     }
 

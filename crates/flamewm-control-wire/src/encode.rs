@@ -358,6 +358,10 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         "bluetoothPowered".to_owned(),
         WireValue::Bool(snapshot.bluetooth.powered),
     );
+    out.insert(
+        "bluetoothBlocked".to_owned(),
+        WireValue::Bool(snapshot.bluetooth.blocked),
+    );
     let device_records: Vec<String> = snapshot
         .bluetooth
         .devices

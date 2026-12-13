@@ -228,6 +228,10 @@ pub(crate) fn bluetooth_snapshot(
     Ok(flamewm_api::system::BluetoothSnapshot {
         available: dict_bool(dict, "bluetoothAvailable")?,
         powered: dict_bool(dict, "bluetoothPowered")?,
+        blocked: match dict.get("bluetoothBlocked") {
+            Some(value) => required_bool(value, "bluetoothBlocked")?,
+            None => false,
+        },
         devices,
     })
 }

@@ -1534,6 +1534,7 @@ fn bluetooth_snapshot_round_trips_and_absent_keys_decode_to_default() {
     let bluetooth = BluetoothSnapshot {
         available: true,
         powered: true,
+        blocked: false,
         devices: vec![BluetoothDevice {
             path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01".to_owned(),
             address: "AA:BB:CC:DD:EE:01".to_owned(),

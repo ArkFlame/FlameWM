@@ -980,9 +980,9 @@ fn bluetooth_device_names<'a>(
 /// exists. Connected devices lead, then paired devices.
 #[must_use]
 pub fn bluetooth_row_status(bluetooth: &flamewm_api::system::BluetoothSnapshot) -> Option<String> {
-    // One pure mapping for tray and popup. The integration already folds no-BlueZ, no-adapter
-    // and rfkill-blocked into `available`, so every absent input hides the row and arms no
-    // timer; the present/powered copy below is byte-for-byte unchanged.
+    if bluetooth.blocked {
+        return Some("Blocked by radio switch".to_owned());
+    }
     let presence = flamewm_integrations_linux::bluetooth::classify_bluetooth(
         bluetooth.available,
         bluetooth.available,
@@ -1298,6 +1298,7 @@ mod bluetooth_row_tests {
         BluetoothSnapshot {
             available: true,
             powered,
+            blocked: false,
             devices,
         }
     }
