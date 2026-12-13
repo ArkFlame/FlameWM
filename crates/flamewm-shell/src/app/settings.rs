@@ -16,9 +16,11 @@ fn snapshot_needs_apply(current: Option<&SettingsSnapshot>, incoming: &SettingsS
 }
 
 /// True when `incoming` is byte-for-byte the snapshot already applied. A rejected settings
-/// write is answered by re-delivering the unchanged snapshot, so this is not a no-op: a
-/// slider may still show its optimistic (unaccepted) value, and only a reprojection from
-/// the authoritative cache overwrites it. A stale, different snapshot is not a duplicate.
+/// write is answered by re-delivering the unchanged snapshot, so the first such duplicate
+/// is not a no-op: a slider may still show its optimistic (unaccepted) value, and only a
+/// reprojection from the authoritative cache overwrites it. Later identical rebroadcasts
+/// are no-ops until a differing snapshot is applied. A stale, different snapshot is not
+/// a duplicate.
 fn snapshot_is_duplicate(current: Option<&SettingsSnapshot>, incoming: &SettingsSnapshot) -> bool {
     current == Some(incoming)
 }
@@ -36,7 +38,13 @@ impl ShellLoop {
             // Exact duplicate (a rejected write's re-delivered snapshot, or an ack echo):
             // values did not change, but optimistic display state may have. Reproject
             // fully from the cache so the accepted value wins; stale revisions just return.
-            if snapshot_is_duplicate(self.settings_cache.as_ref(), snapshot) {
+            // Only the first duplicate since the last applied (differing) snapshot
+            // reprojects: frequent verbatim rebroadcasts must not each trigger a full
+            // reprojection. A rejected-write ack echo still gets its single reproject.
+            if snapshot_is_duplicate(self.settings_cache.as_ref(), snapshot)
+                && !self.settings_duplicate_reprojected
+            {
+                self.settings_duplicate_reprojected = true;
                 self.settings_projection_pending = true;
                 self.settings_full_reprojection = true;
                 self.request_tick();
@@ -96,6 +104,8 @@ impl ShellLoop {
             )));
         self.leave_empty_favorites_category();
         self.settings_cache = Some(snapshot.clone());
+        // A differing snapshot re-arms the one-shot duplicate reprojection.
+        self.settings_duplicate_reprojected = false;
         self.settings_projection_pending = true;
         self.settings_full_reprojection = true;
         self.set_auto_time_zone(desired_zone);
