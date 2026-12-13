@@ -269,6 +269,7 @@ impl NetworkManagerProvider {
                 let controller = &mut self.controller;
                 let pump = &mut self.pump;
                 let pending = &mut self.pending;
+                let pending_sent_at = &mut self.pending_sent_at;
                 let generation = controller.generation();
                 queue_scan_requests(controller, &devices, |device| {
                     let message = method_call(
@@ -280,6 +281,7 @@ impl NetworkManagerProvider {
                     .append1(empty_dict());
                     let serial = pump.send(message)?;
                     pending.insert(serial, PendingRequest::Scan { generation });
+                    pending_sent_at.insert(serial, now);
                     Ok(())
                 })?;
                 for device in &devices {
@@ -841,6 +843,7 @@ impl NetworkManagerProvider {
     pub(super) fn queue(&mut self, message: Message, request: PendingRequest) -> FlameResult<()> {
         let serial = self.pump.send(message)?;
         self.pending.insert(serial, request);
+        self.pending_sent_at.insert(serial, Instant::now());
         Ok(())
     }
 

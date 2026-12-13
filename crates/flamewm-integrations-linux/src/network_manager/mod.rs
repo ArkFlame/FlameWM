@@ -38,6 +38,8 @@ pub const DBUS_ROOT: &str = "/org/freedesktop/DBus";
 pub const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
+/// A reply lost in transit must not leave its pending entry wedged forever.
+const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
@@ -265,6 +267,8 @@ pub struct NetworkManagerProvider {
     controller: NetworkController,
     status: NetworkStatus,
     pending: BTreeMap<u32, PendingRequest>,
+    /// Send time per pending serial; entries older than `PENDING_TIMEOUT` are swept in `on_ready`.
+    pending_sent_at: BTreeMap<u32, Instant>,
     state: NetworkManagerProviderState,
     reconcile_pending: bool,
     wifi_devices: BTreeMap<String, WifiDevice>,
@@ -318,6 +322,7 @@ impl NetworkManagerProvider {
             controller: NetworkController::default(),
             status: NetworkStatus::default(),
             pending: BTreeMap::new(),
+            pending_sent_at: BTreeMap::new(),
             state: NetworkManagerProviderState::Disconnected,
             reconcile_pending: false,
             wifi_devices: BTreeMap::new(),
@@ -402,6 +407,7 @@ impl NetworkManagerProvider {
     /// cancellation, availability, status and reconcile flags) around this.
     fn teardown_daemon_state(&mut self) {
         self.pending.clear();
+        self.pending_sent_at.clear();
         self.wifi_devices.clear();
         self.scan_requested.clear();
         self.access_points.clear();
@@ -537,8 +543,31 @@ impl NetworkManagerProvider {
             .inject_status(self.status.clone(), generation);
     }
 
+    /// Drops pending entries whose reply never arrived within `PENDING_TIMEOUT`.
+    /// A late reply for a swept serial finds no entry in `apply_reply` and is
+    /// discarded, so no stale generation can apply afterwards.
+    fn sweep_expired_pending(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<u32> = self
+            .pending_sent_at
+            .iter()
+            .filter(|(serial, sent)| {
+                self.pending.contains_key(serial)
+                    && now.saturating_duration_since(**sent) >= PENDING_TIMEOUT
+            })
+            .map(|(serial, _)| *serial)
+            .collect();
+        for serial in expired {
+            self.pending.remove(&serial);
+            self.pending_sent_at.remove(&serial);
+        }
+        self.pending_sent_at
+            .retain(|serial, _| self.pending.contains_key(serial));
+    }
+
     /// Drain one reactor turn and apply only native owner/property events and their replies.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
+        self.sweep_expired_pending();
         let incoming = RefCell::new(Vec::new());
         let parse_error = RefCell::new(None);
         let owner = &mut self.secret_agent_owner;

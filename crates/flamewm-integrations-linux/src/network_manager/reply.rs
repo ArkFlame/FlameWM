@@ -821,6 +821,7 @@ impl NetworkManagerProvider {
         let Some(request) = self.pending.remove(&serial) else {
             return Ok(());
         };
+        self.pending_sent_at.remove(&serial);
         if is_error {
             match request {
                 // Only a NameOwnerChanged-to-empty signal means NetworkManager is absent.
