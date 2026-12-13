@@ -1,6 +1,6 @@
 //! Pane geometry: split rectangles, the pane tree of a tab, and split, close and focus over the active tab.
 
-use super::{App, Pane, home_dir};
+use super::{App, Pane, home_dir, usable_dir};
 use crate::pty::Launch;
 use std::path::PathBuf;
 
@@ -447,7 +447,7 @@ impl App {
     fn split_cwd(&self) -> Option<PathBuf> {
         self.focused_pane()
             .and_then(|pane| pane.session.working_directory())
-            .filter(|dir| dir.is_dir())
+            .filter(|dir| usable_dir(dir))
             .or_else(home_dir)
     }
 

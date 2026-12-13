@@ -546,7 +546,12 @@ impl App {
     }
 }
 
+/// Whether `dir` is a directory this process can read and enter, so a shell spawned there can start in it.
+fn usable_dir(dir: &std::path::Path) -> bool {
+    dir.is_dir() && std::fs::read_dir(dir).is_ok() && dir.join(".").metadata().is_ok()
+}
+
 /// The user's home directory, when it exists.
 fn home_dir() -> Option<PathBuf> {
-    flamewm_api::paths::home_dir().filter(|dir| dir.is_dir())
+    flamewm_api::paths::home_dir().filter(|dir| usable_dir(dir))
 }
