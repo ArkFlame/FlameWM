@@ -67,7 +67,13 @@ fn set_bluetooth_discovery(
         action: flamewm_api::system::SystemAction::SetBluetoothDiscovering { discovering },
         expected_revision: snapshot.system.revision,
     };
-    crate::control_actions::enqueue_action(dispatcher, request);
+    // The requested flag must only reflect a request the queue accepted:
+    // a full/closed queue drops it (counted in enqueue_action), and a stale
+    // true flag would then suppress the stop path's retry logic.
+    if crate::control_actions::enqueue_action(dispatcher, request).is_none() {
+        // Start not queued -> not requested; stop not queued -> still requested.
+        snapshot.bluetooth_discovery_requested = !discovering;
+    }
 }
 
 /// Ends a Bluetooth-tab visibility episode with a discovery stop.
