@@ -96,7 +96,9 @@ fn normalize(path: &Path) -> PathBuf {
                     normalized.push(component.as_os_str());
                 }
             }
-            _ => normalized.push(component.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::Prefix(_) => normalized.push(component.as_os_str()),
+            std::path::Component::Normal(_) => normalized.push(component.as_os_str()),
         }
     }
     normalized
