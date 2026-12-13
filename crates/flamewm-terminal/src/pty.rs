@@ -549,8 +549,9 @@ fn sample_until_exit(child: &mut Child, grace: Duration) -> bool {
         match child.try_wait() {
             Ok(Some(_)) => return true,
             Ok(None) => std::thread::sleep(HANGUP_POLL),
-            // An unreapable child is best left to the final `wait`.
-            Err(_) => return true,
+            // An error is not evidence of exit; keep the child alive through
+            // the grace period so the caller kills it before the final wait.
+            Err(_) => std::thread::sleep(HANGUP_POLL),
         }
     }
     false
