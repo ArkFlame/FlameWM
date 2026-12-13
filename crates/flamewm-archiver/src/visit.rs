@@ -68,6 +68,12 @@ where
     }
 }
 
+/// Largest listing `list` collects. The archiver window holds the whole listing to page and
+/// select from it, so the collection must stop at the cap instead of growing without bound;
+/// extraction enforces the same limit on the archives it accepts (`extract::MAX_ENTRIES`).
+/// The 7z path is bounded by its byte cap in `sevenz::list` instead.
+const MAX_LISTED_ENTRIES: usize = 1_000_000;
+
 /// Entries of `archive` in archive order, without data.
 pub fn list(archive: &Path) -> Result<Vec<Entry>> {
     if Format::detect(archive)? == Format::SevenZ {
@@ -75,6 +81,11 @@ pub fn list(archive: &Path) -> Result<Vec<Entry>> {
     }
     let mut entries = Vec::new();
     visit(archive, |entry, _| {
+        if entries.len() >= MAX_LISTED_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_LISTED_ENTRIES} entries"
+            )));
+        }
         entries.push(entry);
         Ok(())
     })?;
