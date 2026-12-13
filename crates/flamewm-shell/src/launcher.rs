@@ -80,9 +80,11 @@ impl LauncherState {
         self.selection.highlighted().unwrap_or(0)
     }
 
-    /// Pointer left the list: drop the highlight.
+    /// Pointer left the list: drop the keyboard highlight and the transient hover target.
     pub fn leave(&mut self) -> bool {
-        self.selection.reset()
+        let selection = self.selection.reset();
+        let hover = self.hovered_slot.take().is_some();
+        selection || hover
     }
 
     /// Sets the transient pointer target for a visible row without changing keyboard selection.
@@ -226,24 +228,33 @@ impl LauncherState {
         // Same application set and query: the cached order already is the result list, so a
         // reopen reuses it instead of rescanning every indexed entry and allocating a fresh
         // index vector. Keeping the epoch also keeps in-flight launcher icon requests valid.
-        if self.order.as_ref().is_some_and(|cache| {
+        let cached = self.order.take();
+        if cached.as_ref().is_some_and(|cache| {
             cache.generation == model.generation() && cache.query == self.query
         }) {
-            if let Some(cache) = &self.order {
+            if let Some(cache) = &cached {
                 self.count = cache.indices.len();
             }
+            self.order = cached;
             return;
         }
         let indices = ordered_indices(model, &self.query, &self.recent);
+        // A query edit that keeps the same rows in the same order is not a new result list:
+        // bumping the epoch would drop in-flight icon results for rows that did not move and
+        // re-request every visible icon. Only a changed row set invalidates the bindings.
+        let rows_changed = cached.as_ref().is_none_or(|cache| {
+            cache.generation != model.generation() || cache.indices != indices
+        });
         self.count = indices.len();
         self.order = Some(OrderCache {
             generation: model.generation(),
             query: self.query.clone(),
             indices,
         });
-        // A text change invalidates every icon binding made for the old result list. The
-        // launcher owns its own epoch, so typing here never stales the Start submenu's icons.
-        crate::async_projection::bump_launcher_view_epoch();
+        // The launcher owns its own epoch, so typing here never stales the Start submenu's icons.
+        if rows_changed {
+            crate::async_projection::bump_launcher_view_epoch();
+        }
     }
 
     /// Row offset of the single selection highlight inside the visible window.
@@ -296,7 +307,7 @@ impl LauncherState {
         // The node ids are fixed per slot; reuse three buffers instead of building three
         // `String`s per row on every projection (typing projects once per keystroke).
         let (mut row_id, mut label_id, mut icon_id) = (String::new(), String::new(), String::new());
-        let selected_index = self.selected();
+        let selected_index = self.selection.highlighted();
         for slot in 0..LAUNCHER_ROWS {
             let row = slot + 1;
             row_id.clear();
@@ -306,7 +317,7 @@ impl LauncherState {
             icon_id.clear();
             let _ = write!(icon_id, "launcher-row-{row}-icon");
             let index = window.start + slot;
-            let selected = index < window.end && index == selected_index;
+            let selected = index < window.end && Some(index) == selected_index;
             document.attribute(&row_id, "role", "option")?;
             document.attribute(
                 &row_id,
