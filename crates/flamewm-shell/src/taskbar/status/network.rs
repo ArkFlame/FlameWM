@@ -299,7 +299,11 @@ pub fn system_action_for_path(
     let action = if scan {
         SystemAction::Scan
     } else if disconnect {
-        if snapshot.network.active_path.is_empty() {
+        // The popup disconnect action targets NetworkManager's active connection, not a
+        // particular Wi-Fi AP. Never let this Wi-Fi surface deactivate a wired connection.
+        if snapshot.network.kind != flamewm_api::system::NetworkKind::Wireless
+            || snapshot.network.active_path.is_empty()
+        {
             return None;
         }
         SystemAction::Disconnect
@@ -312,6 +316,11 @@ pub fn system_action_for_path(
             .access_points
             .iter()
             .find(|point| point.path == path)?;
+        // A stale row activation can arrive after this AP became the active one.
+        // Connecting it again is redundant and may restart an otherwise healthy link.
+        if is_connected_path(&snapshot.network, &access_point.path) {
+            return None;
+        }
         if access_point.known {
             SystemAction::ConnectKnown {
                 access_point_path: access_point.path.clone(),

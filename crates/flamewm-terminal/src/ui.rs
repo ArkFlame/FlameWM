@@ -220,12 +220,17 @@ impl UiCache {
         frame: &[Row],
         dirty_rows: &[usize],
     ) -> Result<(), String> {
+        let Some(slots) = pool.rows.checked_mul(pool.runs) else {
+            return Err("terminal run pool dimensions overflow".into());
+        };
+        if pool.rows > 0 && pool.runs == 0 {
+            return Err("terminal run pool has rows but no run slots".into());
+        }
         if self.rows.len() != pool.rows {
             self.rows = vec![None; pool.rows];
             self.full_projection = true;
         }
         // A new pool means new nodes, whose written attributes are unknown.
-        let slots = pool.rows * pool.runs;
         if self.slots.len() != slots {
             self.slots = vec![SlotState::default(); slots];
             self.full_projection = true;

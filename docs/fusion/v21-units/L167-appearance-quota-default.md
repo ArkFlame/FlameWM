@@ -301,3 +301,44 @@ Future acceptance observations (not tests): absent/default preference cannot min
 explicit opt-in remains subject to capability and isolated-scope proof; percentage, admission budget,
 and applied lease use one defined contract. Nothing was compiled or tested.
 
+## V21 final L167 source-only rerun
+
+Status: partial — default-off behavior is confirmed; no additional useful production change was
+justified within the owned integration paths. Source-only policy prohibits builds, tests, and runtime
+validation.
+
+Route evidence: consulted `AGENTS.md`, `scripts/version`, `.opencode/HARNESS.md`,
+`.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, `.agents/JOBS.md`,
+`docs/ARCHITECTURE.md`, and `docs/fusion/V21-HANDOFF.md` sections 3–12. Loaded
+`lean-code`, `no-adhoc-scripts`, `flamewm-source-first`, and `flamewm-rust-systems`.
+
+Fresh source trace:
+- `resource_supervisor.rs:207-213` grants a quota gate only when the preference opts in and
+  capability checks pass. `resource_backend.rs:120-130` returns no gate for a false opt-in.
+- `resource_runner.rs:614-625` intersects the preference with granted quota authority before
+  setting the sampler context; `resource_systemd_backend.rs:201-213` requires that gate to apply a
+  quota. The persisted default remains false at
+  `crates/flamewm-platform/src/settings/product.rs:370`; the persistence mapping remains at
+  `crates/flamewm-platform/src/settings/stable.rs:171-181`.
+- The previously recorded bounded cpuset parsing, fail-closed isolated-scope enumeration,
+  leased-leaf capacity exclusion, and lease release on session replacement remain present in
+  `resource_facts.rs:155-224` and `resource_runner.rs:457-466,1287-1306`.
+- `QuotaGate.enabled` is still redundant because construction sets it true and otherwise returns
+  `None` (`resource_backend.rs:115-135`); this is cosmetic, not a default-on path.
+- `backgroundQuotaPercent` is still disconnected from the fixed sampler policy. Its semantics
+  require an API/design decision outside the owned integration paths. No speculative change made.
+- A bounded `.vendor` search found no applicable quota-policy precedent; no vendor source was used.
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records this current-source confirmation.
+
+Blockers: define and assign the percentage contract across settings, sampler/API, and integration
+owners before wiring persisted percentages into quota admission or applied caps.
+
+Next worst problem found: settle that cross-crate percentage contract. The redundant gate field is
+lower priority and cosmetic.
+
+Future acceptance observations (not tests): absent/default preference cannot mint quota authority;
+explicit opt-in still requires capability and isolated-scope proof; percentage, admission budget,
+and applied lease must follow one defined contract. Nothing was compiled or tested.
+
