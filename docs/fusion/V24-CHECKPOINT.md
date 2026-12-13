@@ -6,7 +6,11 @@ Rules: ABSOLUTE SOURCE ONLY. All commits UNBUILT/UNTESTED.
 
 ## Push blockers fixed (source)
 1b438a3: tray_host.rs let-chain rewritten nested-if (shell crate edition 2021);
-rustfmt system.rs + control-dbus lib.rs (2024). Guard attempt NOT repeated yet.
+rustfmt system.rs + control-dbus lib.rs (2024).
+PUSH RESULT: succeeded — `bac1497a3..0400ad5fc main -> main` (exit 0, real
+output). Guard fixes along the way: 4ce1b8bb4 full-range rustfmt, 0400ad5fc
+ARCHITECTURE_EXCEPTIONS entry for settings set_focus_node false positive.
+Local HEAD after push: 0400ad5fc + later V24 commits.
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
