@@ -60,12 +60,14 @@ impl LauncherState {
     /// Opening clears the query and selection; launch history survives across opens.
     pub fn open(&mut self, model: &StartModel) {
         self.load_recents();
-        self.query.clear();
         self.selection.reset();
         self.hovered_slot = None;
         self.first = 0;
         self.activation_armed = true;
-        self.refresh(model);
+        self.assign_query(model, |query| {
+            query.clear();
+            true
+        });
     }
 
     /// Claims the single launch this open may perform. Returns false after the first claim, so a
@@ -122,21 +124,18 @@ impl LauncherState {
 
     /// Appends typed text. Returns false (no re-filter) for empty input.
     pub fn type_text(&mut self, model: &StartModel, text: &str) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        self.query.push_str(text);
-        self.requery(model);
-        true
+        self.assign_query(model, |query| {
+            if text.is_empty() {
+                return false;
+            }
+            query.push_str(text);
+            true
+        })
     }
 
     /// Removes the last query character. Returns false when the query is already empty.
     pub fn backspace(&mut self, model: &StartModel) -> bool {
-        if self.query.pop().is_none() {
-            return false;
-        }
-        self.requery(model);
-        true
+        self.assign_query(model, |query| query.pop().is_some())
     }
 
     /// Moves the selection by `delta` rows, clamped to the result range; the window follows it.
@@ -264,6 +263,22 @@ impl LauncherState {
             }
             _ => Cow::Owned(ordered_indices(model, &self.query, &self.recent)),
         }
+    }
+
+    /// The sole launcher-query mutation path: every edit goes through here so
+    /// `requery` rebuilds (or revalidates) the [`OrderCache`], whose key is
+    /// (model generation, query, recents snapshot). The model is only borrowed
+    /// here, so its own `set_query` cannot be used; `filter_indices` instead
+    /// takes this raw query as an ad-hoc needle, normalizes it once, and keys
+    /// its internal cache by (generation, normalized needle, category) — so
+    /// bypassing the model's stored query neither stales that cache nor
+    /// normalizes twice. Returns false without requerying when `edit` declines.
+    fn assign_query(&mut self, model: &StartModel, edit: impl FnOnce(&mut String) -> bool) -> bool {
+        if !edit(&mut self.query) {
+            return false;
+        }
+        self.requery(model);
+        true
     }
 
     fn requery(&mut self, model: &StartModel) {
