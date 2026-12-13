@@ -231,8 +231,14 @@ struct OrderCache {
 impl OrderCache {
     /// Key match on (generation, query, recents). Queries differing only in
     /// leading/trailing whitespace share one order: `ordered_indices` branches
-    /// on the trimmed query and `filter_indices` trims its needle, so such
-    /// queries (including two whitespace-only ones) always rank identically.
+    /// on the trimmed query and `filter_indices` trims its needle before
+    /// case-folding, so such queries (including two whitespace-only ones)
+    /// always rank identically. This is sound in the cache-hit direction:
+    /// equal trimmed queries give equal folded needles, and the same
+    /// `str::trim` (Unicode whitespace, including tabs and newlines at the
+    /// edges) serves both paths. Internal whitespace is preserved by
+    /// `trim` on both sides — never collapsed — so queries differing there
+    /// (space vs. tab, single vs. repeated) miss the cache and re-filter.
     fn matches(&self, generation: u64, query: &str, recent: &[DesktopAppId]) -> bool {
         self.generation == generation && self.recent == recent && self.query.trim() == query.trim()
     }
