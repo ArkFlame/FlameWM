@@ -215,6 +215,17 @@ impl SystemService {
             SystemAction::SetMute(action) => {
                 self.validate_audio_generation(action.generation, action.server_generation)?;
             }
+            SystemAction::SetDefaultOutput(action) => {
+                self.validate_audio_generation(action.generation, action.server_generation)?;
+                if !self.snapshot.audio.endpoints.iter().any(|endpoint| {
+                    endpoint.id == action.endpoint_id && endpoint.kind == AudioEndpointKind::Sink
+                }) {
+                    return Err(FlameError::new(
+                        ErrorCode::InvalidArgument,
+                        "audio output endpoint is unavailable",
+                    ));
+                }
+            }
             SystemAction::SetPowerProfile(profile) => {
                 if !self.snapshot.power_profiles.tile_visible()
                     || !self.snapshot.power_profiles.profiles.contains(profile)
@@ -797,7 +808,7 @@ mod tests {
     }
 }
 
-/// Volume and mute writes carry their own `PulseAudio` generation fences, so the
+/// Audio writes carry their own `PulseAudio` generation fences, so the
 /// snapshot-wide revision is not required for them. Battery-menu visibility toggles
 /// are idempotent and must not be rejected because power or CPU samples moved the revision.
 #[must_use]
@@ -810,6 +821,7 @@ fn bypasses_revision_fence(action: &SystemAction) -> bool {
         action,
         SystemAction::SetVolume(_)
             | SystemAction::SetMute(_)
+            | SystemAction::SetDefaultOutput(_)
             | SystemAction::SetBrightness(_)
             | SystemAction::SetPowerProfile(_)
             | SystemAction::BluetoothDevice(_)

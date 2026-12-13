@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use flamewm_api::system::{
-    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
-    AudioTarget, AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
+    AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction,
+    AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction, MAX_VOLUME_PERCENT,
+    ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::pulse::{PulseController, PulseIntent};
@@ -334,6 +335,39 @@ impl PulseAdapter {
                     );
                 }
             }
+            Ok(())
+        })
+    }
+
+    pub fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
+        let snapshot = self.snapshot();
+        let endpoint = snapshot
+            .endpoints
+            .iter()
+            .find(|endpoint| {
+                endpoint.id == action.endpoint_id && endpoint.kind == AudioEndpointKind::Sink
+            })
+            .ok_or_else(|| {
+                FlameError::new(
+                    ErrorCode::InvalidArgument,
+                    "audio output endpoint is unavailable",
+                )
+            })?;
+        if snapshot.generation != action.generation
+            || snapshot.server_generation != action.server_generation
+        {
+            return Err(FlameError::new(ErrorCode::InvalidArgument, "stale audio output selection"));
+        }
+        let name = endpoint.name.clone();
+        self.with_ready_context(|context| {
+            let mut introspector = context.introspect();
+            let hub = self.hub.clone();
+            let _operation = introspector.set_default_sink(&name, move |succeeded| {
+                if !succeeded {
+                    eprintln!("flamewm-integrations-linux: PulseAudio default output write rejected");
+                }
+                mark_full(&hub);
+            });
             Ok(())
         })
     }

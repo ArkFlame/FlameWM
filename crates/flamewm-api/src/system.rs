@@ -400,6 +400,13 @@ pub enum AudioTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDefaultOutputAction {
+    pub endpoint_id: u32,
+    pub generation: u64,
+    pub server_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioVolumeAction {
     pub target: AudioTarget,
     pub percent: u8,
@@ -490,6 +497,7 @@ pub enum SystemAction {
     },
     SetVolume(AudioVolumeAction),
     SetMute(AudioMuteAction),
+    SetDefaultOutput(AudioDefaultOutputAction),
     SetBrightness(BrightnessAction),
     SetPowerProfile(PowerProfile),
     BluetoothDevice(BluetoothDeviceAction),

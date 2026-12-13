@@ -131,6 +131,12 @@ pub fn project_audio_full(
             label.push_str(" · Default");
         }
         document.text_ref(&slot_id, &label)?;
+        slot_id.truncate(base);
+        slot_id.push_str("-default");
+        document.visible(
+            &slot_id,
+            devices && !is_stream && row.id.starts_with("endpoint:sink:") && !row.selected,
+        )?;
         value.clear();
         let _ = write!(value, "{}%", row.volume_percent);
         slot_id.truncate(base);

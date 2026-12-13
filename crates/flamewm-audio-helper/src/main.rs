@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::FlameResult;
 use flamewm_api::system::{
-    AudioMuteAction, AudioSnapshot, AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
+    AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot, AudioVolumeAction,
+    MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
 use flamewm_integrations_linux::pulse::PulseAdapter;
@@ -50,6 +51,10 @@ impl Backend for AudioBackend {
 
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()> {
         self.adapter.set_mute(action)
+    }
+
+    fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
+        self.adapter.set_default_output(action)
     }
 
     fn wait_until_ready(&self, limit: Duration) -> bool {

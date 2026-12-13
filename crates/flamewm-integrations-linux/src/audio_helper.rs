@@ -15,7 +15,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use flamewm_api::system::{AudioMuteAction, AudioSnapshot, AudioVolumeAction, ServiceAvailability};
+use flamewm_api::system::{
+    AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot, AudioVolumeAction,
+    ServiceAvailability,
+};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 use crate::audio_protocol::{AudioRequest, SnapshotDecoder, encode_request};
@@ -137,6 +140,10 @@ impl AudioHelper {
 
     pub fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()> {
         self.send(&AudioRequest::Mute(action))
+    }
+
+    pub fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
+        self.send(&AudioRequest::DefaultOutput(action))
     }
 
     /// Queue one request for the writer thread. Never blocks on the helper; fails only when the

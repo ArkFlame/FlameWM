@@ -1,4 +1,4 @@
-use flamewm_api::system::MAX_VOLUME_PERCENT;
+use flamewm_api::system::{AudioDefaultOutputAction, MAX_VOLUME_PERCENT};
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
     AudioVolumeAction, ServiceAvailability, SystemAction, SystemSnapshot,
@@ -464,6 +464,30 @@ fn volume_action(
     };
     Some(ControlRequest::SystemAction {
         action,
+        expected_revision: snapshot.revision,
+    })
+}
+
+#[must_use]
+pub fn default_output_request(snapshot: &SystemSnapshot, row_id: &str) -> Option<ControlRequest> {
+    if !audio_available(snapshot) {
+        return None;
+    }
+    let id = row_id.strip_prefix("endpoint:sink:")?.parse::<u32>().ok()?;
+    let endpoint = snapshot
+        .audio
+        .endpoints()
+        .iter()
+        .find(|endpoint| endpoint.id == id && endpoint.kind == AudioEndpointKind::Sink)?;
+    if endpoint.is_default {
+        return None;
+    }
+    Some(ControlRequest::SystemAction {
+        action: SystemAction::SetDefaultOutput(AudioDefaultOutputAction {
+            endpoint_id: id,
+            generation: snapshot.audio.generation,
+            server_generation: snapshot.audio.server_generation,
+        }),
         expected_revision: snapshot.revision,
     })
 }

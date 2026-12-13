@@ -4,6 +4,7 @@
 //! - `get`
 //! - `volume <target> <percent> <generation> <server_generation>`
 //! - `mute <target> <0|1> <generation> <server_generation>`
+//! - `default-output <endpoint-id> <generation> <server_generation>`
 //!
 //! `<target>` is `sink:<id>`, `source:<id>` or `stream:<id>`.
 //!
@@ -17,8 +18,8 @@
 //! Optional stream fields are `-` for `None` and `=<text>` for `Some`.
 
 use flamewm_api::system::{
-    AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
-    AudioTarget, AudioVolumeAction, ServiceAvailability,
+    AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction,
+    AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction, ServiceAvailability,
 };
 use std::fmt::Write as _;
 
@@ -30,6 +31,7 @@ pub enum AudioRequest {
     Get,
     Volume(AudioVolumeAction),
     Mute(AudioMuteAction),
+    DefaultOutput(AudioDefaultOutputAction),
 }
 
 fn protocol_error(message: impl Into<String>) -> FlameError {
@@ -55,6 +57,10 @@ pub fn encode_request(request: &AudioRequest) -> String {
             action.generation,
             action.server_generation
         ),
+        AudioRequest::DefaultOutput(action) => format!(
+            "default-output {} {} {}",
+            action.endpoint_id, action.generation, action.server_generation
+        ),
     }
 }
 
@@ -75,6 +81,13 @@ pub fn parse_request(line: &str) -> FlameResult<AudioRequest> {
             Ok(AudioRequest::Mute(AudioMuteAction {
                 target: parse_target(target)?,
                 muted: parse_bool(muted)?,
+                generation: parse_number(generation, "generation")?,
+                server_generation: parse_number(server_generation, "server generation")?,
+            }))
+        }
+        ["default-output", endpoint_id, generation, server_generation] => {
+            Ok(AudioRequest::DefaultOutput(AudioDefaultOutputAction {
+                endpoint_id: parse_number(endpoint_id, "endpoint id")?,
                 generation: parse_number(generation, "generation")?,
                 server_generation: parse_number(server_generation, "server generation")?,
             }))

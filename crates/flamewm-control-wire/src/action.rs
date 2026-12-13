@@ -1,7 +1,7 @@
 use super::*;
 use flamewm_api::system::{
-    BluetoothDeviceAction, BluetoothDeviceOp, VpnConnectionAction, VpnConnectionOp,
-    VpnConnectionUuid,
+    AudioDefaultOutputAction, BluetoothDeviceAction, BluetoothDeviceOp, VpnConnectionAction,
+    VpnConnectionOp, VpnConnectionUuid,
 };
 
 pub(crate) fn workspace_index_request(
@@ -173,6 +173,17 @@ pub(crate) fn system_action_request(
                     server_generation: required_u64(&call.args[5], "serverGeneration")?,
                 }),
                 required_u64(&call.args[6], "expectedRevision")?,
+            )
+        }
+        "SetDefaultOutput" => {
+            expect_arity(call, 4)?;
+            (
+                SystemAction::SetDefaultOutput(AudioDefaultOutputAction {
+                    endpoint_id: required_u32(&call.args[0], "endpointId")?,
+                    generation: required_u64(&call.args[1], "generation")?,
+                    server_generation: required_u64(&call.args[2], "serverGeneration")?,
+                }),
+                required_u64(&call.args[3], "expectedRevision")?,
             )
         }
         "SetPowerProfile" => {
@@ -364,6 +375,14 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
                 action.generation,
                 action.server_generation,
             ),
+        ),
+        SystemAction::SetDefaultOutput(action) => (
+            "SetDefaultOutput",
+            vec![
+                WireValue::U32(action.endpoint_id),
+                WireValue::U64(action.generation),
+                WireValue::U64(action.server_generation),
+            ],
         ),
         SystemAction::SetPowerProfile(profile) => (
             "SetPowerProfile",

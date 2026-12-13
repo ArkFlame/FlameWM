@@ -352,6 +352,9 @@ pub(crate) fn helper_control_request(
         None
     }?;
     let command = action.rsplit('.').next()?;
+    if command == "default" {
+        return crate::taskbar::status::audio::default_output_request(system, &row.id);
+    }
     if command == "boost" {
         return crate::taskbar::status::audio::boost_request(system, &row);
     }

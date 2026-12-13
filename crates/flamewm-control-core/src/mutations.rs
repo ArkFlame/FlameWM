@@ -86,6 +86,10 @@ pub fn retryable_system_action(
             mute.generation == snapshot.audio.generation
                 && mute.server_generation == snapshot.audio.server_generation
         }
+        SystemAction::SetDefaultOutput(output) => {
+            output.generation == snapshot.audio.generation
+                && output.server_generation == snapshot.audio.server_generation
+        }
         SystemAction::SetBrightness(brightness) => {
             brightness.generation == snapshot.brightness.generation
         }
