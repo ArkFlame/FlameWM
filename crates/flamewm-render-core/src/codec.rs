@@ -171,7 +171,12 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     // 27 fixed (tag, three optionals, three empty-string lengths, image),
     // 135 for the unconditional style body, and one presence byte each for
     // the hover/active styles. Version-gated fields only add more. This is
-    // a capacity hint only; the loop and count limits use `node_count`.
+    // Fail fast when the declared count cannot fit in the remaining input,
+    // instead of relying on per-item `take` checks inside the loop.
+    let remaining = reader.bytes.len().saturating_sub(reader.cursor);
+    if node_count > remaining / 164 {
+        return Err("compiled document is truncated".to_string());
+    }
     let mut nodes = Vec::with_capacity(reader.bounded_capacity(node_count, 164));
     for _ in 0..node_count {
         let kind = reader.tag()?;
