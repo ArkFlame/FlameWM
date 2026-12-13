@@ -44,6 +44,7 @@ PUSH 68-78: succeeded through `90116eb` (battery visibility/time, watch wd/ENOSP
 PUSH 68-73: succeeded through `327c24c` (battery visibility, watch wd retire).
 PUSH 74-81: succeeded through `df44518` (time passthrough, retire errnos, cache skip).
 PUSH 74-76: succeeded through `f00ec06` (time passthrough/gating, retire errnos).
+PUSH 77-84: succeeded through `f36d389` (watch, build tree recursion, publish).
 PUSH 68-69: succeeded through `aae1c99` (battery visibility doc, watch stat/bind).
 PUSH 70: succeeded through `4c3f54f` (UPower pending-state mapping).
 PUSH 64-65: succeeded through `2db04c2` (watch sort, finder/power audits).
