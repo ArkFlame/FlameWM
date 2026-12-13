@@ -77,6 +77,7 @@ PUSH 159-160: succeeded through `7cedd34` (root dedup, canonical-any).
 PUSH 161-164: succeeded through `ed8ea65` (canonical parity, picker needle).
 PUSH 165-166: succeeded through `a2b3297` (picker paging, font grouping).
 PUSH 167-169: succeeded through `861aa33` (canonical roots, empty HOME).
+PUSH 170-171: succeeded through `5df0a92` (rescan retention, relative HOME).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 164-167: succeeded through `1a23e66` (picker paging, canonical alias).
 PUSH 159: succeeded through `46c4224` (canonical root dedup).
