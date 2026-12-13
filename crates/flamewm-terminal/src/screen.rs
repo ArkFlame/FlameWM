@@ -606,7 +606,9 @@ impl Screen {
     }
 
     fn put_char(&mut self, c: char) {
-        let width = char_width(c);
+        // A wide glyph needs two cells, but a one-column grid has only one: clamp the width so the write stays
+        // inside the line and the glyph is stored as a single cell without a WIDE/SPACER pair.
+        let width = char_width(c).min(self.cols);
         if width == 0 {
             return;
         }
@@ -992,18 +994,23 @@ impl Perform for Screen {
                 self.col = 0;
                 self.wrap_next = false;
             }
-            (None, [], b'G' | b'`') => self.col = (n1(0) - 1).min(self.cols - 1),
+            (None, [], b'G' | b'`') => {
+                self.col = (n1(0) - 1).min(self.cols - 1);
+                self.wrap_next = false;
+            }
             (None, [], b'd') => self.set_cursor(n1(0) - 1, col),
             (None, [], b'H' | b'f') => self.set_cursor(n1(0) - 1, n1(1) - 1),
             (None, [], b'I') => {
                 for _ in 0..n1(0) {
                     self.col = self.next_tab(self.col);
                 }
+                self.wrap_next = false;
             }
             (None, [], b'Z') => {
                 for _ in 0..n1(0) {
                     self.col = (0..self.col).rev().find(|c| self.tabs[*c]).unwrap_or(0);
                 }
+                self.wrap_next = false;
             }
             (None, [], b'J') => match p(0) {
                 0 => {
@@ -1041,22 +1048,23 @@ impl Perform for Screen {
             (None, [], b'L') => self.scroll_from(row, n1(0), true),
             (None, [], b'M') => self.scroll_from(row, n1(0), false),
             (None, [], b'P') => {
+                // Delete `count` cells at the cursor in one drain and pad the tail: the repeated `remove` shifted
+                // the rest of the line once per deleted cell, so a full-width delete cost cols squared moves.
                 let blank = self.blank();
                 let cols = self.cols;
+                let count = n1(0).min(cols - col);
                 let line = self.row_mut(row);
-                for _ in 0..n1(0).min(cols - col) {
-                    line.remove(col);
-                    line.push(blank);
-                }
+                line.drain(col..col + count);
+                line.resize(cols, blank);
             }
             (None, [], b'@') => {
+                // Insert `count` blanks at the cursor with one move: shift the kept tail right, then fill the gap.
                 let blank = self.blank();
                 let cols = self.cols;
+                let count = n1(0).min(cols - col);
                 let line = self.row_mut(row);
-                for _ in 0..n1(0).min(cols - col) {
-                    line.insert(col, blank);
-                    line.truncate(cols);
-                }
+                line.copy_within(col..cols - count, col + count);
+                line[col..col + count].fill(blank);
             }
             (None, [], b'S') => self.scroll_up(n1(0)),
             (None, [], b'T') => self.scroll_down(n1(0)),
@@ -1123,11 +1131,15 @@ impl Perform for Screen {
                 let title = self.title.take();
                 let replies = std::mem::take(&mut self.replies);
                 let generation = self.generation;
+                let drops = self.scrollback_drops;
                 *self = Self::new(cols, rows, limit);
                 self.replies = replies;
                 self.title = title;
-                // The fresh screen starts at zero; keep the counter running so no earlier key can match again.
+                // The fresh screen starts at zero; keep the counters running so no earlier key can match again.
                 self.generation = generation.wrapping_add(1);
+                // Clearing scrollback renumbers every absolute line, exactly like a capped drop (ED 3 counts
+                // one too), so the drop count keeps growing instead of jumping back to zero.
+                self.scrollback_drops = drops.saturating_add(1);
             }
             ([], b'=') => self.app_keypad = true,
             ([], b'>') => self.app_keypad = false,
