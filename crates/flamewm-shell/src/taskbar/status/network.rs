@@ -66,10 +66,14 @@ pub struct NetworkPopoverView {
 }
 
 fn row_label(access_point: &NetworkAccessPointSnapshot) -> &str {
-    if access_point.ssid.is_empty() {
+    label_or_hidden(&access_point.ssid)
+}
+
+fn label_or_hidden(label: &str) -> &str {
+    if label.is_empty() {
         "Hidden network"
     } else {
-        access_point.ssid.as_str()
+        label
     }
 }
 
@@ -230,34 +234,21 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
     if network.active_access_point_path.is_empty() {
         return None;
     }
-    let label_for = |ssid: &str| {
-        if ssid.is_empty() {
-            "Hidden network".to_owned()
-        } else {
-            ssid.to_owned()
-        }
-    };
     let row = match network
         .access_points
         .iter()
-        .find(|access_point| is_connected_path(network, &access_point.path))
+        .find(|access_point| access_point.path == network.active_access_point_path)
     {
-        Some(access_point) => NetworkRowView {
-            slot: 0,
-            path: access_point.path.clone(),
-            interface: access_point.interface.clone(),
-            label: label_for(&access_point.ssid),
-            strength_percent: access_point.strength_percent.min(100),
-            secured: access_point.secured,
-            security: access_point.security,
-            known: access_point.known,
-            connected: true,
-        },
+        Some(access_point) => {
+            let mut row = visible_row(0, network, access_point);
+            row.connected = true;
+            row
+        }
         None => NetworkRowView {
             slot: 0,
             path: network.active_access_point_path.clone(),
             interface: network.interface.clone(),
-            label: label_for(&network.label),
+            label: label_or_hidden(&network.label).to_owned(),
             strength_percent: network.strength_percent.min(100),
             secured: false,
             security: NetworkSecurity::Unknown,
