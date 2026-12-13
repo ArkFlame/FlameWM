@@ -15,6 +15,8 @@ thread_local! {
     /// Last `(monotonic instant, wall epoch ms)` tick sample. See `wall_clock_jumped`.
     static CLOCK_WALL_SAMPLE: std::cell::Cell<Option<(Instant, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// Last sampled local UTC offset in seconds. See `zone_offset_changed`.
+    static CLOCK_ZONE_OFFSET: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Drops the revision-keyed clock presentation. A same-revision non-derived settings
@@ -46,6 +48,23 @@ fn wall_clock_jumped(now: Instant, now_epoch_ms: u64) -> bool {
         let monotonic_ms =
             u64::try_from(now.duration_since(last_now).as_millis()).unwrap_or(u64::MAX);
         now_epoch_ms.abs_diff(last_epoch_ms).abs_diff(monotonic_ms) > CLOCK_JUMP_THRESHOLD_MS
+    })
+}
+
+/// Samples the local UTC offset and reports whether it differs from the previous tick's
+/// sample. A system time-zone change (`timedatectl`, an `/etc/localtime` swap, a tzdata
+/// update) moves the offset without moving the wall epoch, so `wall_clock_jumped` cannot
+/// see it, and `time_zone_changed` only tracks zones this shell applied itself through
+/// `set_auto_time_zone`. An abbreviation-only change (same offset) is intentionally not
+/// sampled: no clock or date pattern formats `%Z`, so it cannot alter any displayed
+/// string, and the new zone's next offset change (for example its DST transition) is
+/// caught here. The first sample never reports a change, matching `wall_clock_jumped`.
+fn zone_offset_changed() -> bool {
+    use chrono::Offset as _;
+    let offset = Local::now().offset().local_minus_utc();
+    CLOCK_ZONE_OFFSET.with(|sample| {
+        let previous = sample.replace(Some(offset));
+        previous.is_some_and(|last| last != offset)
     })
 }
 
@@ -256,6 +275,13 @@ impl ShellLoop {
         if settled {
             self.zone_settle_at = None;
         }
+        // An externally changed system zone forces this tick and re-arms the settle
+        // re-read; repeated changes overwrite the deadline, mirroring
+        // `set_auto_time_zone`. `publish_wake` already carries `zone_settle_at`.
+        let zone_changed = zone_offset_changed();
+        if zone_changed {
+            self.zone_settle_at = Some(now_instant + ZONE_SETTLE);
+        }
         let clock_key = (self.settings_revision, self.settings_cache.is_some());
         let clock_settings_changed = self.clock_settings_key != Some(clock_key);
         if clock_settings_changed {
@@ -270,6 +296,7 @@ impl ShellLoop {
         let clock_forced = wall_jumped
             | std::mem::take(&mut self.time_zone_changed)
             | settled
+            | zone_changed
             | clock_settings_changed;
         // A hidden clock has no visible text: a bare minute flag must not drive a rearm scan.
         // Forced content/settings changes still realign so becoming visible is exact.
