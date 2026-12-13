@@ -619,10 +619,17 @@ impl ShellLoop {
 /// the reactor wall-clock timer uses — so the shared wake deadline and the panel text compute
 /// one boundary; taking the epoch read as an argument makes the next-deadline rule testable.
 fn clock_boundary_delay(now_epoch_ms: u64, with_seconds: bool) -> std::time::Duration {
+    // Epoch milliseconds, not local fields: a DST spring-forward skipped local
+    // minute simply never displays, and a fall-back repeated minute occurs
+    // twice at distinct epoch seconds. The core rule already returns
+    // 1..=interval ms; the floor keeps `rearm_clock`'s
+    // `Instant::now() + delay` strictly future even if that rule changes, so
+    // a rearm can never arm a past deadline and busy-refire on the next tick.
     std::time::Duration::from_millis(flamewm_shell_core::clock::wall_clock_delay_ms(
         now_epoch_ms,
         with_seconds,
     ))
+    .max(std::time::Duration::from_millis(1))
 }
 
 /// Animation gate for a pending launch hop. `tick_dock_bounce` writes no icon position while the
