@@ -375,6 +375,16 @@ fn hangup_then_reap_with_master(
     if let Ok(None) = child.try_wait() {
         let pid = rustix::process::Pid::from_child(&*child);
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
+        // A shell may handle HUP without exiting while its foreground pipeline
+        // keeps the slave open. Hang up that distinct foreground group too.
+        if let Some(master) = master {
+            if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
+                let own_group = rustix::process::getpgrp().as_raw_nonzero();
+                if fg.as_raw_nonzero() != pid.as_raw_nonzero() && own_group != fg.as_raw_nonzero() {
+                    let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::HUP);
+                }
+            }
+        }
         // Block on the child's pidfd with the grace as the poll timeout: one syscall wait
         // instead of a wake every `HANGUP_POLL`, and none at all once it exits. Kernels before
         // `pidfd_open` (Linux 5.3) fall back to sampling.
