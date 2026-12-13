@@ -43,6 +43,47 @@ pub fn state_changed(old: Option<ChromeState>, next: ChromeState) -> bool {
     old != Some(next)
 }
 
+/// Controls whose hover/pressed look differs between two states, when that is
+/// the *only* difference. `None` (unchanged, or any other input moved) means
+/// the next paint must be a full scene paint, never a partial one.
+fn control_only_affected(old: ChromeState, new: ChromeState) -> Option<Vec<FrameControl>> {
+    if old == new {
+        return None;
+    }
+    let (mut bare_old, mut bare_new) = (old, new);
+    bare_old.hover = None;
+    bare_old.pressed = None;
+    bare_new.hover = None;
+    bare_new.pressed = None;
+    if bare_old != bare_new {
+        return None;
+    }
+    let affected: Vec<FrameControl> = [
+        FrameControl::Minimize,
+        FrameControl::MaximizeRestore,
+        FrameControl::Close,
+    ]
+    .into_iter()
+    .filter(|control| {
+        (old.hover == Some(*control) || old.pressed == Some(*control))
+            != (new.hover == Some(*control) || new.pressed == Some(*control))
+    })
+    .collect();
+    (!affected.is_empty()).then_some(affected)
+}
+
+/// What the last successful paint put on the frame, for the hover-only fast
+/// path: a partial repaint is only sound when every other input (identity,
+/// fill key, ring inputs) still matches what is already on screen.
+#[derive(Clone)]
+struct PaintedChrome {
+    identity: Option<ChromeIdentity>,
+    state: ChromeState,
+    fill: FillKey,
+    paint_ring: bool,
+    edges: Option<crate::frame::chrome::ClientEdges>,
+}
+
 /// Every input the titlebar base fill reads. Equal keys give identical bytes, so a hover, focus
 /// or title repaint on an unmoved frame reuses the fill instead of re-blurring the wallpaper crop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +111,7 @@ pub struct ChromeRuntime {
     dirty: bool,
     /// Last titlebar base fill (before control backplates) and the key it was made for.
     fill: Option<(FillKey, Vec<u8>)>,
+    painted: Option<PaintedChrome>,
 }
 
 impl ChromeRuntime {
@@ -84,6 +126,7 @@ impl ChromeRuntime {
     pub fn invalidate(&mut self) {
         self.dirty = true;
         self.fill = None;
+        self.painted = None;
     }
 
     /// Rebuild (when dirty) and return the cached scene for these inputs.
@@ -159,7 +202,174 @@ impl ChromeRuntime {
         let Some((_, fill)) = self.fill.as_ref() else {
             return Ok(());
         };
-        render(
+        // Hover/pressed-only change since the last successful paint: repaint
+        // just the affected control cells (exact cell rects) instead of
+        // recommitting the whole scene. Every other input must still match
+        // what is on screen; an Expose repaint arrives with no such delta
+        // (or after a full paint reset the marker), so it stays a full paint.
+        let partial_cells: Option<Vec<(FrameControl, i32, u16)>> = (|| {
+            let painted = self.painted.as_ref()?;
+            let state = self.state?;
+            let affected = control_only_affected(painted.state, state)?;
+            if painted.identity != self.identity
+                || painted.fill != key
+                || painted.paint_ring != paint_ring
+                || painted.edges.as_ref() != client_edges
+            {
+                return None;
+            }
+            let h = i32::from(scene.titlebar_height);
+            if h <= 0 {
+                return None;
+            }
+            let thickness = crate::frame::layout::resize_thickness_for_titlebar(h);
+            let layout = crate::frame::layout::layout_frame_children(
+                i32::try_from(scene.frame_w).unwrap_or(i32::MAX),
+                h + thickness,
+                h,
+                crate::frame::layout::controls_width_for_titlebar(h),
+                thickness,
+            );
+            let mut cells = Vec::with_capacity(affected.len());
+            for control in affected {
+                let index = match control {
+                    FrameControl::Minimize => 0,
+                    FrameControl::MaximizeRestore => 1,
+                    FrameControl::Close => 2,
+                    _ => return None,
+                };
+                let rect = layout.controls[index];
+                let width = u16::try_from(rect.w).ok()?;
+                if rect.w <= 0
+                    || rect.x < 0
+                    || rect.x + rect.w > i32::try_from(scene.frame_w).ok()?
+                    || fill.len() != scene.frame_w as usize * scene.titlebar_height as usize * 4
+                {
+                    return None;
+                }
+                cells.push((control, rect.x, width));
+            }
+            Some(cells)
+        })();
+        if let Some(cells) = partial_cells {
+            let result = (|| -> Result<(), String> {
+                use flamewm_render_core::Rect;
+                renderer.retarget(frame_xid, scene.frame_w, scene.frame_h)?;
+                let plates = crate::chrome::control_backplates_for(
+                    scene.frame_w,
+                    scene.titlebar_height,
+                    scene.radius,
+                    scene.hover,
+                    scene.pressed,
+                    &scene.tokens,
+                );
+                let glyphs =
+                    crate::chrome::control_blits_for_height(
+                        scene.frame_w,
+                        scene.titlebar_height,
+                        scene.maximized,
+                        scene.fullscreen,
+                        scene.hover,
+                        scene.pressed,
+                        &scene.tokens,
+                    );
+                for (control, cell_x, cell_w) in &cells {
+                    // Clear the cell to the cached base fill, then the new
+                    // backplate: this removes the old hover/pressed plate
+                    // (and, for circle buttons, the old glyph disk under it).
+                    let stride = scene.frame_w as usize * 4;
+                    let mut pixels = vec![0_u8; *cell_w as usize * scene.titlebar_height as usize * 4];
+                    for row in 0..scene.titlebar_height as usize {
+                        let src = row * stride + *cell_x as usize * 4;
+                        let dst = row * *cell_w as usize * 4;
+                        pixels[dst..dst + *cell_w as usize * 4]
+                            .copy_from_slice(&fill[src..src + *cell_w as usize * 4]);
+                    }
+                    let shifted: Vec<crate::chrome::ControlBackplate> = plates
+                        .iter()
+                        .cloned()
+                        .map(|mut plate| {
+                            plate.x -= *cell_x;
+                            plate
+                        })
+                        .collect();
+                    crate::chrome::composite_control_backplates(
+                        &mut pixels,
+                        u32::from(*cell_w),
+                        scene.titlebar_height,
+                        &shifted,
+                    );
+                    renderer.blit_rgba(
+                        &pixels,
+                        u32::from(*cell_w),
+                        u32::from(scene.titlebar_height),
+                        Rect {
+                            x: *cell_x as f32,
+                            y: 0.0,
+                            width: f32::from(*cell_w),
+                            height: f32::from(scene.titlebar_height),
+                        },
+                    )?;
+                    if let Some(glyph) = glyphs.iter().find(|gl| gl.control == *control) {
+                        renderer.blit_rgba(
+                            &glyph.raster.pixels,
+                            glyph.raster.width,
+                            glyph.raster.height,
+                            Rect {
+                                x: glyph.dest_x,
+                                y: glyph.dest_y,
+                                width: glyph.dest_w,
+                                height: glyph.dest_h,
+                            },
+                        )?;
+                    }
+                }
+                // The ring strips over an affected cell were overwritten by
+                // the cell clear; repaint exactly the intersecting strips.
+                if paint_ring {
+                    for (x, y, w, h, pixels) in
+                        crate::frame::chrome::outline_blits(scene, origin, root, client_edges)
+                    {
+                        let strip_x = i32::try_from(x).unwrap_or(i32::MAX);
+                        let strip_w = i32::try_from(w).unwrap_or(i32::MAX);
+                        let hit = cells.iter().any(|(_, cell_x, cell_w)| {
+                            strip_x < *cell_x + i32::from(*cell_w) && strip_x + strip_w > *cell_x
+                        });
+                        if hit
+                            && i32::try_from(y).unwrap_or(i32::MAX)
+                                < i32::from(scene.titlebar_height)
+                        {
+                            renderer.blit_rgba(
+                                &pixels,
+                                w,
+                                h,
+                                Rect {
+                                    x: x as f32,
+                                    y: y as f32,
+                                    width: w as f32,
+                                    height: h as f32,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                renderer.flush();
+                Ok(())
+            })();
+            if result.is_ok()
+                && let Some(state) = self.state
+            {
+                self.painted = Some(PaintedChrome {
+                    identity: self.identity.clone(),
+                    state,
+                    fill: key,
+                    paint_ring,
+                    edges: client_edges.cloned(),
+                });
+            }
+            return result;
+        }
+        let result = render(
             renderer,
             frame_xid,
             scene,
@@ -168,7 +378,19 @@ impl ChromeRuntime {
             paint_ring,
             client_edges,
             fill,
-        )
+        );
+        if result.is_ok()
+            && let Some(state) = self.state
+        {
+            self.painted = Some(PaintedChrome {
+                identity: self.identity.clone(),
+                state,
+                fill: key,
+                paint_ring,
+                edges: client_edges.cloned(),
+            });
+        }
+        result
     }
 }
 
