@@ -24,8 +24,8 @@ pub fn tab_focus_after(payload: &str, focus: Option<usize>, stops: usize) -> Opt
     })
 }
 
-/// Focus after a typed Up or Down over a vertical list of `count` rows. Clamped at the ends, as a
-/// WAI-ARIA listbox does (no wrap). `None` for other keys or an empty list. Precedent: APG listbox.
+/// Focus after a typed navigation key over a vertical list of `count` rows. Up/Down clamp at the
+/// ends; Home/End select the first/last row. `None` for other keys or an empty list.
 #[must_use]
 pub fn list_focus_after(payload: &str, focus: Option<usize>, count: usize) -> Option<usize> {
     if count == 0 {
@@ -37,6 +37,8 @@ pub fn list_focus_after(payload: &str, focus: Option<usize>, count: usize) -> Op
         ("Up", Some(index)) => index.saturating_sub(1),
         ("Down", Some(index)) => (index + 1).min(last),
         ("Up" | "Down", None) => 0,
+        ("Home", _) => 0,
+        ("End", _) => last,
         _ => return None,
     })
 }
