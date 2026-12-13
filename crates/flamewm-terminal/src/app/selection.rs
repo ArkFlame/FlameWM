@@ -55,6 +55,29 @@ fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
 }
 
 impl App {
+    /// Selects the focused pane's currently visible rows, respecting its scrollback viewport.
+    pub(super) fn select_all_visible(&mut self) {
+        let Some(id) = self.focused_id() else {
+            return;
+        };
+        let Some(pane) = self.pane(id) else {
+            return;
+        };
+        let screen = &pane.session.screen;
+        let rows = screen.rows();
+        let cols = self.pane_rect(id).map_or(0, |rect| rect.cols);
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let start = screen
+            .total_lines()
+            .saturating_sub(rows + pane.view_offset.min(screen.scrollback_len()));
+        self.select_span(
+            id,
+            Span::normalised((start, 0), (start + rows - 1, cols - 1)),
+        );
+    }
+
     /// Text of a pane's selection, also kept on the pane for the in-process paste fallback. Returns whether the pane
     /// has a selection to copy.
     fn copy_selection_in(&mut self, id: u64) -> bool {

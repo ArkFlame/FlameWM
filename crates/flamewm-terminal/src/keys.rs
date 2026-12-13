@@ -32,6 +32,7 @@ impl Mods {
 /// Shortcuts the terminal handles itself before any byte reaches the child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
+    SelectAll,
     Copy,
     Paste,
     NewTab,
@@ -77,6 +78,7 @@ pub fn shortcut(key: &str, mods: Mods) -> Option<Shortcut> {
         };
     }
     match (mods.ctrl, mods.shift, name.as_str()) {
+        (true, true, "a") => Some(Shortcut::SelectAll),
         (true, true, "c") => Some(Shortcut::Copy),
         (true, true, "v") => Some(Shortcut::Paste),
         (true, true, "t") => Some(Shortcut::NewTab),

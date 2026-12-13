@@ -43,7 +43,10 @@ impl App {
             return;
         }
         let mods = Mods::from_names(event.modifiers.iter());
-        if let Some(shortcut) = keys::shortcut(&event.key, mods) {
+        let shortcut = keys::shortcut(&event.key, mods);
+        if let Some(shortcut) = shortcut
+            && shortcut != Shortcut::SelectAll
+        {
             self.shortcut(shortcut);
             return;
         }
@@ -57,6 +60,10 @@ impl App {
         if let View::Settings(settings) = &mut self.view {
             let command = settings.handle_key(event, &self.themes);
             self.settings_command(command);
+            return;
+        }
+        if shortcut == Some(Shortcut::SelectAll) {
+            self.shortcut(Shortcut::SelectAll);
             return;
         }
         let key = event.key.to_ascii_lowercase();
@@ -204,6 +211,7 @@ impl App {
 
     fn shortcut(&mut self, shortcut: Shortcut) {
         match shortcut {
+            Shortcut::SelectAll => self.select_all_visible(),
             Shortcut::Copy => self.copy_to_clipboard(),
             Shortcut::Paste => self.paste(),
             Shortcut::NewTab => {
