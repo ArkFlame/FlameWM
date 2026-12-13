@@ -97,16 +97,15 @@ pub const EXTERNAL_IMAGE_CACHE_MAX_ENTRIES: usize = 128;
 pub const EXTERNAL_IMAGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// MRU touch for the image LRU queue: hit moves `key` to the back
-/// (newest); miss appends. Pure and unit-testable without X.
+/// (newest); miss appends. The queue mirrors the cache keys exactly, so
+/// eviction stays in `enforce_image_limits`; trimming here would orphan
+/// cache entries that the LRU can never evict again. Pure and
+/// unit-testable without X.
 fn image_lru_touch(lru: &mut VecDeque<ExternalImageKey>, key: ExternalImageKey) {
     if let Some(pos) = lru.iter().position(|entry| *entry == key) {
         lru.remove(pos);
     }
     lru.push_back(key);
-    // Hard bound: the queue mirrors at most the entry cap.
-    while lru.len() > EXTERNAL_IMAGE_CACHE_MAX_ENTRIES {
-        lru.pop_front();
-    }
 }
 
 fn external_content_hash(rgba8: &[u8]) -> u64 {
@@ -344,7 +343,11 @@ impl ExternalDrawableTarget {
         }
         // Cached core-X11 pixmaps have the source drawable's depth. A new target
         // may use another visual/depth, so never reuse them across retargets.
-        self.invalidate_image_cache();
+        // XRender sources are always ARGB32 and drawable-independent, so keep
+        // them across frames to preserve the persistent icon/glyph cache.
+        if self.xrender.is_none() {
+            self.invalidate_image_cache();
+        }
         if let Some(xft) = self.xft.as_mut() {
             unsafe { xft.set_drawable(drawable) };
         }
@@ -575,10 +578,13 @@ impl ExternalDrawableTarget {
                 }
             }
         }
-        let pixmap = match cached_hit {
+        // `transient` is set when the fresh pixmap exceeds the whole byte cap:
+        // caching it would make `enforce_image_limits` evict it (and the rest
+        // of the cache) just to fail the blit. Paint it once, then free it.
+        let (pixmap, transient) = match cached_hit {
             Some(cached) => {
                 image_lru_touch(&mut self.image_lru, key);
-                cached.pixmap
+                (cached.pixmap, None)
             }
             None => {
                 let (root_w, root_h) = crate::app::display_extent(view_display, view_screen);
@@ -636,49 +642,58 @@ impl ExternalDrawableTarget {
                     unsafe { self.allocator.free_pixmap(view_display, fresh, bytes) };
                     return Err(error);
                 }
-                self.image_cache.insert(
-                    key,
-                    ExternalCachedImage {
-                        pixmap: fresh,
-                        bytes,
-                        opaque,
-                    },
-                );
-                image_lru_touch(&mut self.image_lru, key);
-                self.enforce_image_limits(view_display);
-                // The fresh pixmap may itself have been evicted under memory
-                // pressure if the single entry exceeds the byte cap; in that
-                // case re-resolve what (if anything) survived.
-                match self.image_cache.get(&key).copied() {
-                    Some(cached) => cached.pixmap,
-                    None => {
-                        return Err(
-                            "external image cache entry exceeds byte cap; evicted".to_string()
-                        );
+                if bytes > EXTERNAL_IMAGE_CACHE_MAX_BYTES {
+                    (fresh, Some(bytes))
+                } else {
+                    self.image_cache.insert(
+                        key,
+                        ExternalCachedImage {
+                            pixmap: fresh,
+                            bytes,
+                            opaque,
+                        },
+                    );
+                    image_lru_touch(&mut self.image_lru, key);
+                    self.enforce_image_limits(view_display);
+                    // The fresh pixmap may itself have been evicted under memory
+                    // pressure; re-resolve what (if anything) survived.
+                    match self.image_cache.get(&key).copied() {
+                        Some(cached) => (cached.pixmap, None),
+                        None => {
+                            return Err(
+                                "external image cache entry exceeds byte cap; evicted"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
         };
         let (dx, dy) = (dest.x.round() as i32, dest.y.round() as i32);
-        if let Some(xrender) = self.xrender.as_mut() {
-            return unsafe { xrender.blit_argb32_over(pixmap, dx, dy, w, h) };
-        }
-        // Preflight above proved this image opaque; core X11 copy is now safe.
-        unsafe {
-            XCopyArea(
-                view_display,
-                pixmap,
-                self.drawable,
-                view_gc,
-                0,
-                0,
-                w,
-                h,
-                dx,
-                dy,
-            )
+        let result = if let Some(xrender) = self.xrender.as_mut() {
+            unsafe { xrender.blit_argb32_over(pixmap, dx, dy, w, h) }
+        } else {
+            // Preflight above proved this image opaque; core X11 copy is now safe.
+            unsafe {
+                XCopyArea(
+                    view_display,
+                    pixmap,
+                    self.drawable,
+                    view_gc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    dx,
+                    dy,
+                )
+            };
+            Ok(())
         };
-        Ok(())
+        if let Some(bytes) = transient {
+            unsafe { self.allocator.free_pixmap(view_display, pixmap, bytes) };
+        }
+        result
     }
 
     /// Rounded-corner bounding mask on the target drawable.
