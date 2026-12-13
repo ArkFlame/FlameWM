@@ -184,7 +184,11 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
     // requires an absolute path), so the `~/.local/share` fallback applies.
     // Selecting one user root here also keeps it present exactly once when
     // `XDG_DATA_HOME` equals `~/.local/share`; the contains check covers an
-    // `XDG_DATA_HOME` that aliases a system seed such as `/usr/share`.
+    // `XDG_DATA_HOME` that aliases a system seed such as `/usr/share`. The
+    // canonical pass below also drops a seed aliased through a symlinked
+    // prefix (e.g. `/home` -> `/var/home`) or a redundant `.` component:
+    // lexical `contains` misses those, while `scan_font_directories` would
+    // only skip the duplicate subtree via its own canonical visited set.
     let user_fonts = match xdg_data_home.filter(|path| path.is_absolute()) {
         Some(data_home) => Some(data_home.join("fonts")),
         None => home.map(|home| home.join(".local/share/fonts")),
@@ -200,6 +204,18 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
             directories.push(dot_fonts);
         }
     }
+    // Keep the first spelling of each root; a later root whose canonical
+    // path was already seen is the same directory under an alias.
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(directories.len());
+    directories.retain(|directory| {
+        let key = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.clone());
+        !seen.contains(&key) && {
+            seen.push(key);
+            true
+        }
+    });
     directories
 }
 
