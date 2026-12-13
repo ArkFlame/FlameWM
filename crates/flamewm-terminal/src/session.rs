@@ -46,6 +46,37 @@ pub struct Session {
     queued: Arc<AtomicUsize>,
 }
 
+/// Whether `/proc/<pid>/stat` (`pid (comm) state ppid pgrp session ...`) still
+/// describes our PTY child: either it is our direct child, or it is the
+/// session leader `setsid` made it (the `setsid` launcher can fork when it is
+/// already a process-group leader, which would reparent the shell away from
+/// us while keeping it a session leader with `session == pid`).
+///
+/// The comm in parentheses may contain `)` or a newline, while the fields after it contain
+/// no parenthesis, so the last `)` is the delimiter. Requiring it matters: `rsplit(')')`
+/// yields the whole line when it is absent, which could align the pid token as the state.
+/// A truncated line or an overflowing field yields `false`, failing closed.
+fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = rest.split_whitespace();
+    let Some(_state) = fields.next() else {
+        return false;
+    };
+    let Some(ppid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
+        return false;
+    };
+    if ppid == own_pid {
+        return true;
+    }
+    let _pgrp = fields.next();
+    fields
+        .next()
+        .and_then(|field| field.parse::<u32>().ok())
+        .is_some_and(|session| session == pid)
+}
+
 impl Session {
     /// Starts `launch` on a new PTY and a reader thread that reports to `events` and pokes `wake`.
     pub fn start(
@@ -156,10 +187,7 @@ impl Session {
         // A dead child's pid can be reused by an unrelated process before the
         // pane closes; only trust /proc when the process is still our child.
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields = stat.rsplit(')').next()?.split_whitespace();
-        let mut fields = fields;
-        let _state = fields.next()?;
-        if fields.next().parse::<u32>().ok()? != std::process::id() {
+        if !stat_is_pty_child(&stat, pid, std::process::id()) {
             return None;
         }
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
