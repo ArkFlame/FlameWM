@@ -121,6 +121,9 @@ struct Watcher {
     /// descriptor are dropped and its `IGNORED` must not drop the new mapping.
     retired: HashMap<i32, usize>,
     warned: bool,
+    watch_warned: bool,
+    /// During `rebuild`, a spent limit must not re-arm that same rebuild.
+    in_rebuild: bool,
     /// An overflow whose rebuild was deferred by the coalesce window.
     overflow_pending: bool,
     last_overflow_rebuild: Option<Instant>,
@@ -146,6 +149,7 @@ impl Watcher {
                 self.warned = true;
                 eprintln!("flamewm-finder: watch budget of {MAX_WATCHES} folders reached");
             }
+            self.schedule_rebuild();
             return false;
         }
         match inotify::add_watch(fd.as_fd(), dir, watch_flags()) {
@@ -161,7 +165,34 @@ impl Watcher {
                 }
                 true
             }
+            Err(error) if error.raw_os_error() == Some(28) => {
+                // ENOSPC (`max_user_watches`): resync instead of silently
+                // freezing this subtree until an unrelated rebuild.
+                if !self.watch_warned {
+                    self.watch_warned = true;
+                    eprintln!("flamewm-finder: kernel inotify watch limit reached");
+                }
+                self.schedule_rebuild();
+                false
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // EACCES: the walk cannot read it either; restored permission
+                // arrives via the parent watch's ATTRIB and retries there.
+                if !self.watch_warned {
+                    self.watch_warned = true;
+                    eprintln!("flamewm-finder: cannot watch unreadable folder {dir:?}");
+                }
+                false
+            }
             Err(_) => false,
+        }
+    }
+
+    /// Schedules a coalesced rebuild (the overflow path) unless one is
+    /// already running and has just synced the index.
+    fn schedule_rebuild(&mut self) {
+        if !self.in_rebuild {
+            self.overflow_pending = true;
         }
     }
 
@@ -200,24 +231,23 @@ impl Watcher {
             .map(|(&wd, path)| (wd, path.clone()))
             .collect();
         for (wd, path) in kept {
-            let id = file_id(&path);
-            if id.is_none() {
-                // Stat failed (e.g. permissions revoked): that is not proof
-                // the inode changed. The kernel watch stays live and queues
-                // events regardless of userspace stat permission, so keep
-                // it; dropping it would lose those events and, while the
-                // stat keeps failing, `add_watch` below cannot re-add it.
-                // A truly deleted dir reports IGNORED/DELETE_SELF, which
-                // `collect` removes; a replacement is caught by the next
-                // successful stat mismatching the stored id.
+            // Stat failed (e.g. permissions revoked): that is not proof
+            // the inode changed. The kernel watch stays live and queues
+            // events regardless of userspace stat permission, so keep
+            // it; dropping it would lose those events and, while the
+            // stat keeps failing, `add_watch` below cannot re-add it.
+            // A truly deleted dir reports IGNORED/DELETE_SELF, which
+            // `collect` removes; a replacement is caught by the next
+            // successful stat mismatching the stored id.
+            let Some(id) = file_id(&path) else {
                 continue;
-            }
-            if id.is_some() && id == self.ids.get(&wd).copied() {
+            };
+            if Some(id) == self.ids.get(&wd).copied() {
                 continue;
             }
             let stale = self.dirs.get(&wd) == Some(&path);
-            match id.zip(inotify::add_watch(fd.as_fd(), &path, watch_flags()).ok()) {
-                Some((id, new_wd)) => {
+            match inotify::add_watch(fd.as_fd(), &path, watch_flags()) {
+                Ok(new_wd) => {
                     if stale && new_wd != wd {
                         self.retire(fd, wd);
                         self.dirs.remove(&wd);
@@ -226,12 +256,16 @@ impl Watcher {
                     self.dirs.insert(new_wd, path);
                     self.ids.insert(new_wd, id);
                 }
-                _ if stale => {
-                    self.retire(fd, wd);
-                    self.dirs.remove(&wd);
-                    self.ids.remove(&wd);
+                Err(error) => {
+                    if error.raw_os_error() == Some(28) {
+                        self.schedule_rebuild();
+                    }
+                    if stale {
+                        self.retire(fd, wd);
+                        self.dirs.remove(&wd);
+                        self.ids.remove(&wd);
+                    }
                 }
-                _ => {}
             }
         }
         let mut watched: HashSet<PathBuf> = self.dirs.values().cloned().collect();
@@ -457,7 +491,9 @@ impl Watcher {
             index::WALK_BUDGET,
         );
         fresh.set_docs(docs);
+        self.in_rebuild = true;
         self.watch_all(fd, roots, &fresh.entries);
+        self.in_rebuild = false;
         // A deferred rebuild can land on the state the already-committed batch
         // reached (no lost event actually diverged). Installing the fresh walk
         // would then republish identical content: a second revision bump and
