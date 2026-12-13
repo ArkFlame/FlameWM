@@ -59,6 +59,12 @@ impl Finder {
             Command::Help => self.toggle(Overlay::Help),
             Command::Open if self.sheet_open() => self.run_verb(self.verb),
             Command::Open => self.activate_selected(),
+            Command::QuickOpen(position) if position < self.item_count() => {
+                self.navigating = true;
+                self.select(position);
+                self.activate_selected();
+            }
+            Command::QuickOpen(_) => {}
             Command::Reveal => self.open_selected(true),
             Command::Preview => self.toggle(Overlay::Preview),
             Command::Details => self.toggle(Overlay::Details),

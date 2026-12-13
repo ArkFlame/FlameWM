@@ -14,6 +14,8 @@ pub enum Command {
     Escape,
     /// Open the selected file with its default application.
     Open,
+    /// Activate the Nth result (Alt+1 through Alt+9).
+    QuickOpen(usize),
     /// Show the selected file's folder.
     Reveal,
     /// Toggle the quick-look preview of the selected file.
@@ -54,6 +56,14 @@ pub fn command(
     navigating: bool,
 ) -> Option<Command> {
     let key = key.to_lowercase();
+    if mods.alt && !mods.ctrl && !mods.shift {
+        let digit = key.strip_prefix("kp_").unwrap_or(&key);
+        if let [digit] = digit.as_bytes() {
+            if (b'1'..=b'9').contains(digit) {
+                return Some(Command::QuickOpen(usize::from(digit - b'1')));
+            }
+        }
+    }
     match key.as_str() {
         "escape" | "esc" => return Some(Command::Escape),
         "return" | "enter" | "kp_enter" => {
