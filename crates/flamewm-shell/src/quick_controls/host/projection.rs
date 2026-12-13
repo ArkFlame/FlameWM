@@ -71,6 +71,46 @@ pub(crate) fn project_snapshot(
                         "network-tab-bluetooth-selected",
                         snapshot.network_tab == NetworkTab::Bluetooth,
                     )?;
+                    // APG tab semantics the visual indicator alone cannot convey: the
+                    // selected tab carries aria-selected and the roving tabindex, and
+                    // each pane is labelled by its tab (UI reference, tablist lines).
+                    let wifi_selected = snapshot.network_tab == NetworkTab::Wifi;
+                    document.attribute("network-tab-wifi", "role", "tab")?;
+                    document.attribute(
+                        "network-tab-wifi",
+                        "aria-selected",
+                        if wifi_selected { "true" } else { "false" },
+                    )?;
+                    document.attribute("network-tab-wifi", "aria-controls", "network-wifi-content")?;
+                    document.attribute(
+                        "network-tab-wifi",
+                        "tabindex",
+                        if wifi_selected { "0" } else { "-1" },
+                    )?;
+                    document.attribute("network-tab-bluetooth", "role", "tab")?;
+                    document.attribute(
+                        "network-tab-bluetooth",
+                        "aria-selected",
+                        if wifi_selected { "false" } else { "true" },
+                    )?;
+                    document.attribute(
+                        "network-tab-bluetooth",
+                        "aria-controls",
+                        "network-bluetooth-content",
+                    )?;
+                    document.attribute(
+                        "network-tab-bluetooth",
+                        "tabindex",
+                        if wifi_selected { "-1" } else { "0" },
+                    )?;
+                    document.attribute("network-wifi-content", "role", "tabpanel")?;
+                    document.attribute("network-wifi-content", "aria-labelledby", "network-tab-wifi")?;
+                    document.attribute("network-bluetooth-content", "role", "tabpanel")?;
+                    document.attribute(
+                        "network-bluetooth-content",
+                        "aria-labelledby",
+                        "network-tab-bluetooth",
+                    )?;
                     crate::projection::project_network_full(
                         document,
                         &shell,
@@ -79,8 +119,11 @@ pub(crate) fn project_snapshot(
                     )?;
                     // The header scan action is a Wi-Fi scan; the Bluetooth tab has no
                     // discovery action to offer, so it must not stay visible there.
+                    // The password prompt is Wi-Fi-only too: it sits outside the Wi-Fi
+                    // pane in the template, so hide it with the pane it belongs to.
                     if snapshot.network_tab == NetworkTab::Bluetooth {
                         document.visible("network-scan", false)?;
+                        document.visible("network-secret", false)?;
                     }
                     crate::projection::project_network_details(
                         document,
@@ -186,8 +229,10 @@ pub(crate) fn select_network_tab(snapshot: &mut QuickControlSnapshot, action: &s
     let changed = snapshot.network_tab != tab;
     snapshot.network_tab = tab;
     snapshot.network_focus = None;
-    // The filter field lives in the Wi-Fi pane: leaving that pane must end its
-    // focus, or keystrokes keep editing an invisible field on the Bluetooth tab.
+    // The filter field and the password prompt live in the Wi-Fi pane: leaving
+    // that pane must end their focus, or keystrokes keep editing an invisible
+    // field on the Bluetooth tab.
     snapshot.network_filter_focused = false;
+    snapshot.network_secret_focused = false;
     changed
 }
