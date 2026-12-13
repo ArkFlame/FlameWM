@@ -91,6 +91,7 @@ PUSH 190: succeeded through `b9a8e57` (writer stop, leads_group snapshot).
 PUSH 191-197: succeeded through `1b60b9e` (fg kills, shared stat parser).
 PUSH 191-193: succeeded through `6b77e3f` (fg HUP/KILL, live-member verify).
 PUSH 194-200: succeeded through `f3ff04e` (stat parsers, teardown locks).
+PUSH 201-203: succeeded through `ea4a3a6` (ancestor pid1, sample errors).
 PUSH 194-198: succeeded through `6e1cdef` (fg scan parse, strict stat triple).
 PUSH 194-196: succeeded through `3aff7b9` (spawn-failure reap, shared stat parser).
 PUSH 194-195: succeeded through `ab7e0e2` (fg scan parse, ancestor pid0 guard).
