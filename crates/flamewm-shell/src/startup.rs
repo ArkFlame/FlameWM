@@ -1216,6 +1216,16 @@ fn bus_retry_link_delay(attempt: u32, fast: bool) -> Duration {
     }
 }
 
+/// Attempt after a failed link: a fast probe restarts the normal schedule at its base (0), every
+/// other link saturates at `u32::MAX` instead of wrapping, and `bus_retry_delay` caps the delay.
+fn bus_retry_next_attempt(attempt: u32, fast: bool) -> u32 {
+    if fast {
+        0
+    } else {
+        attempt.saturating_add(1)
+    }
+}
+
 #[cfg(test)]
 mod bus_retry_link_tests {
     use super::{bus_retry_link_delay, BUS_RETRY_FAST_DELAY};
@@ -1342,12 +1352,13 @@ fn arm_bus_retry_attempt(
             // Only the cheap subscribe and worker spawn happen here; both blocking bootstrap
             // calls run on a worker and land through the wake FD. A failed spawn re-arms the
             // chain; a failed load re-arms it from the wake callback.
-            if attach_control_bus_async(&retry_state, &retry_reactor, attempt, &retry_wake).is_err()
+            if attach_control_bus_async(&retry_state, &retry_reactor, attempt, fast, &retry_wake)
+                .is_err()
             {
                 // Inserting a fresh one-shot from inside this callback is supported; the source
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
-                let next = if fast { 0 } else { attempt.saturating_add(1) };
+                let next = bus_retry_next_attempt(attempt, fast);
                 arm_or_spawn_bus_retry_fallback(
                     &retry_reactor,
                     Rc::clone(&retry_state),
@@ -1376,6 +1387,7 @@ fn attach_control_bus_async(
     state: &Rc<RefCell<ShellLoop>>,
     reactor: &flamewm_reactor::ReactorHandle,
     attempt: u32,
+    fast: bool,
     wake_writer: &BusRetryWakeWriter,
 ) -> Result<(), String> {
     let signal_client = ControlSignalClient::connect(BusKind::Session)
@@ -1441,7 +1453,7 @@ fn attach_control_bus_async(
                                 &wake_reactor,
                                 Rc::clone(&wake_state),
                                 &wake_retry,
-                                attempt.saturating_add(1),
+                                bus_retry_next_attempt(attempt, fast),
                             );
                         }
                     }
@@ -1454,7 +1466,7 @@ fn attach_control_bus_async(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         &wake_retry,
-                        attempt.saturating_add(1),
+                        bus_retry_next_attempt(attempt, fast),
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1471,7 +1483,7 @@ fn attach_control_bus_async(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         &wake_retry,
-                        attempt.saturating_add(1),
+                        bus_retry_next_attempt(attempt, fast),
                     );
                 }
             }
