@@ -77,65 +77,7 @@ pub struct StatusViews {
 impl StatusViews {
     #[must_use]
     pub fn from_snapshot(system: &SystemSnapshot) -> Self {
-        let network_enabled = system.network.availability == ServiceAvailability::Available;
-        let network_icon = match system.network.kind {
-            NetworkKind::Wired => IconRole::NetworkWired,
-            NetworkKind::Wireless => wifi_icon(system.network.strength_percent),
-            NetworkKind::Disconnected | NetworkKind::Connecting | NetworkKind::Unavailable => {
-                IconRole::NetworkOffline
-            }
-        };
-        let audio_enabled = system.audio.availability == ServiceAvailability::Available;
-        // A missing backend has no mute state: its fallback snapshot must not read as muted.
-        let audio_muted =
-            system.audio.availability != ServiceAvailability::Unavailable && system.audio.muted;
-        let audio_icon = if audio_muted {
-            IconRole::AudioMuted
-        } else {
-            match system.audio.volume_percent {
-                0..=32 => IconRole::AudioLow,
-                33..=66 => IconRole::AudioMedium,
-                _ => IconRole::AudioHigh,
-            }
-        };
-        let media_enabled = system.media.availability == ServiceAvailability::Available
-            && system.media.playback != PlaybackState::Unavailable;
-        Self {
-            network: NetworkView {
-                visible: system.network.availability != ServiceAvailability::Unavailable,
-                enabled: network_enabled,
-                icon: network_icon,
-                label: system.network.label.clone(),
-                strength_percent: system.network.strength_percent.min(100),
-                wifi_enabled: system.network.wifi_enabled,
-                networking_enabled: system.network.networking_enabled,
-            },
-            audio: AudioView {
-                visible: system.audio.availability != ServiceAvailability::Unavailable,
-                enabled: audio_enabled,
-                icon: audio_icon,
-                label: system.audio.sink_name.clone(),
-                volume_percent: system.audio.volume_percent.min(100),
-                muted: audio_muted,
-            },
-            media: MediaView {
-                visible: system.media.availability != ServiceAvailability::Unavailable,
-                enabled: media_enabled,
-                // Shows the action the control performs: Playing -> Pause glyph, Paused -> Play glyph.
-                play_pause_icon: match system.media.playback {
-                    PlaybackState::Playing => Some(IconRole::MediaPause),
-                    PlaybackState::Paused => Some(IconRole::MediaPlay),
-                    PlaybackState::Stopped | PlaybackState::Unavailable => None,
-                },
-                identity: system.media.identity.clone(),
-                title: system.media.title.clone(),
-                artist: system.media.artist.clone(),
-                can_play: system.media.can_play,
-                can_pause: system.media.can_pause,
-                can_next: system.media.can_next,
-                can_previous: system.media.can_previous,
-            },
-        }
+        Self::from_snapshot_gated(system)
     }
 }
 
