@@ -117,11 +117,20 @@ impl Writer {
         self.f32(style.font_size);
         self.u16(style.font_weight);
         self.f32(style.opacity);
-        self.tag(style.overflow_x);
-        self.tag(style.overflow_y);
-        self.tag(style.image_treatment);
-        self.tag(style.text_wrap);
-        self.u8(u8::from(style.break_anywhere));
+        // Mirror the reader gates exactly: v2 has no overflow tags, v2/v3 have
+        // no image-treatment tag, and v2..v4 have no text-wrap/break tags.
+        if version != FORMAT_VERSION_RGB8_LEGACY {
+            self.tag(style.overflow_x);
+            self.tag(style.overflow_y);
+        }
+        if version >= FORMAT_VERSION_TEXT_WRAP_LEGACY || version == FORMAT_VERSION_TREATMENT_LEGACY
+        {
+            self.tag(style.image_treatment);
+        }
+        if version >= FORMAT_VERSION_TEXT_WRAP_LEGACY {
+            self.tag(style.text_wrap);
+            self.u8(u8::from(style.break_anywhere));
+        }
         // v10-only field: pre-v10 layouts have no text-overflow tag.
         if version > FORMAT_VERSION_OVERFLOW_LEGACY {
             self.tag(style.text_overflow);
@@ -134,15 +143,21 @@ impl Writer {
         if version > FORMAT_VERSION_POINTER_EVENTS_LEGACY {
             self.tag(style.pointer_events);
         }
-        match style.text_shadow {
-            Some(shadow) => {
-                self.u8(1);
-                self.f32(shadow.offset_x);
-                self.f32(shadow.offset_y);
-                self.color_value(shadow.color);
-                self.f32(shadow.blur_radius);
+        // Mirror the reader: pre-v6 layouts have no text-shadow flag at all,
+        // and shadow blur_radius was only added in v10.
+        if version >= FORMAT_VERSION_SHADOW_LEGACY {
+            match style.text_shadow {
+                Some(shadow) => {
+                    self.u8(1);
+                    self.f32(shadow.offset_x);
+                    self.f32(shadow.offset_y);
+                    self.color_value(shadow.color);
+                    if version > FORMAT_VERSION_OVERFLOW_LEGACY {
+                        self.f32(shadow.blur_radius);
+                    }
+                }
+                None => self.u8(0),
             }
-            None => self.u8(0),
         }
     }
 }
