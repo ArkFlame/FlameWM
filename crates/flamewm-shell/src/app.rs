@@ -93,6 +93,8 @@ pub(crate) struct ShellLoop {
     pub(crate) start_highlight: Option<usize>,
     /// Whether `start_highlight` was painted in the rail (search mode) instead of the flyout.
     pub(crate) start_highlight_in_rail: bool,
+    /// Hovered Start session row (lock/logout/…), painted by projection.
+    pub(crate) start_session_highlight: Option<start_view::SessionRow>,
     /// First visible Start application row (rows, not pixels); clamped at use.
     pub(crate) start_scroll: usize,
     pub(crate) desktop_hidden: Vec<flamewm_api::WindowRef>,
@@ -312,6 +314,7 @@ impl ShellLoop {
             start_selection: flamewm_shell_core::selection::ListSelection::default(),
             start_highlight: None,
             start_highlight_in_rail: false,
+            start_session_highlight: None,
             start_scroll: 0,
             desktop_hidden: Vec::new(),
             launcher: Default::default(),
