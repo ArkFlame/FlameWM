@@ -327,18 +327,21 @@ impl ShellLoop {
                             runtime.redraw(handle)?;
                         }
                     }
+                    // Heap trim runs only on a tick that actually projected the clock, and
+                    // is gated to once per CLOCK_HEAP_TRIM_INTERVAL, so a seconds-mode
+                    // clock does not release the free heap every second and a duplicate
+                    // boundary tick does not consult the gate at all. Forced ticks enter
+                    // this block too, but the gate still applies to them unchanged.
+                    LAST_CLOCK_HEAP_TRIM.with(|last| {
+                        let due = last.get().is_none_or(|at| {
+                            now_instant.duration_since(at) >= CLOCK_HEAP_TRIM_INTERVAL
+                        });
+                        if due {
+                            last.set(Some(now_instant));
+                            flamewm_ui_x11::release_free_heap();
+                        }
+                    });
                 }
-                // Heap trim is gated to once per CLOCK_HEAP_TRIM_INTERVAL, so a seconds-mode
-                // clock does not release the free heap every second.
-                LAST_CLOCK_HEAP_TRIM.with(|last| {
-                    if last
-                        .get()
-                        .is_none_or(|at| now_instant.duration_since(at) >= CLOCK_HEAP_TRIM_INTERVAL)
-                    {
-                        last.set(Some(now_instant));
-                        flamewm_ui_x11::release_free_heap();
-                    }
-                });
             }
         }
         // The minute chain runs only while the clock is shown: a hidden clock arms no wake.
