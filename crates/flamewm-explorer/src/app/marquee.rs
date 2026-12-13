@@ -33,6 +33,9 @@ pub fn clamp_span(desired: Option<RowSpan>, window_len: usize) -> Option<RowSpan
 ///
 /// The symmetric difference of two spans is at most two contiguous ranges per side, so the
 /// selection update touches each changed range once instead of testing every row of the band.
+/// This diff is also the repaint contract for a live band step: rows outside `leave`/`enter`
+/// keep their selection flag, so only these ranges may need a row repaint, while the band
+/// outline itself is four edge strips repositioned over the old and new band edges.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SpanDiff {
     /// Ranges in `previous` that `wanted` no longer covers, low range first.
