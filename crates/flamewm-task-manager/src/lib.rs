@@ -10,6 +10,7 @@ mod ui_state;
 use app::Application;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -84,6 +85,10 @@ enum WorkerMsg {
     /// cadence. Sent on a real `FocusGained` and, as a fallback, on the first `Action`/`Key`
     /// after a loss (a grab can filter the focus notification out).
     FocusRegained,
+    /// PIDs in the currently painted rows. The sampler defers off-screen `status`/`cmdline`
+    /// probes (`detail_needed` false) for every PID not in this set. Sending an empty set is
+    /// avoided by the UI, so before the first message the worker treats every PID as needed.
+    VisiblePids(Vec<u32>),
 }
 
 /// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
@@ -171,6 +176,10 @@ pub fn run() -> Result<(), String> {
         .name("flamewm-task-manager-sampler".into())
         .spawn(move || {
             let mut sampler = model::Sampler::default();
+            // Worker-local visible-row set (no lock needed: only this thread reads it at
+            // `collect_gated` and only this thread's recv loop writes it). `None` until the
+            // UI paints a non-empty viewport, preserving the all-details-needed behavior.
+            let mut visible_pids: Option<HashSet<u32>> = None;
             'sampler: while active.load(Ordering::Relaxed) {
                 // Obscured: sleep with no timer until uncovered. Visible: sample at once.
                 if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
@@ -183,8 +192,10 @@ pub fn run() -> Result<(), String> {
                 }
                 // Gated collect: a hide landing mid-walk abandons the rest of the
                 // /proc pass instead of completing a sample that will be dropped.
-                let snapshot =
-                    sampler.collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|_| true);
+                let snapshot = sampler
+                    .collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|pid| {
+                        visible_pids.as_ref().map_or(true, |set| set.contains(&pid))
+                    });
                 // The hide can also land *during* the walk, after the flag check above. A sample
                 // completed once the window is obscured must not write the wake socket: that is
                 // the one residual reactor tick a hidden window could still cause. Drop it; the
@@ -247,6 +258,11 @@ pub fn run() -> Result<(), String> {
                         // Input after a focus loss: take the sample now instead of waiting out the
                         // slow unfocused interval.
                         Ok(WorkerMsg::FocusRegained | WorkerMsg::RefreshNow) => break,
+                        // Viewport moved: record the new set and keep waiting out the
+                        // deadline; the next scheduled sample applies it.
+                        Ok(WorkerMsg::VisiblePids(pids)) => {
+                            visible_pids = Some(pids.into_iter().collect());
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         // The UI side is gone: exit now instead of arming a final timed sleep.
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'sampler,

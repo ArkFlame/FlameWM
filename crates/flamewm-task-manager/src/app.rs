@@ -189,6 +189,9 @@ pub(super) struct Application {
     pub(super) viewport: usize,
     pub(super) window: (f32, f32),
     pub(super) message: String,
+    /// Last visible PID set the worker accepted; a failed `try_send` leaves this stale so the
+    /// next paint retries instead of the sampler keeping a superseded viewport forever.
+    visible_pids: Vec<u32>,
     actions: SyncSender<WorkerMsg>,
     pub(super) window_visible: bool,
 }
@@ -237,6 +240,7 @@ impl Application {
             viewport: visible_rows(HEIGHT),
             window: (WIDTH as f32, HEIGHT as f32),
             message: "Monitoring active · updates every second".into(),
+            visible_pids: Vec::new(),
             actions,
             window_visible: false,
         }
@@ -802,9 +806,29 @@ impl Application {
         self.scrollbar = None;
         self.painted_header_sort = None;
     }
+    /// Tells the sampler which PIDs are on screen so off-screen rows defer their
+    /// `status`/`cmdline` probes. Only a changed, non-empty set is sent: empty would defer
+    /// every row (e.g. before the first sample), and an unchanged set costs a channel slot
+    /// per paint. On a full channel the set stays unrecorded and the next paint retries.
+    fn send_visible_pids(&mut self) {
+        let slots = visible_slots(self.first, self.viewport, self.hits.len());
+        let pids: Vec<u32> = slots
+            .map(|slot| self.snapshot.processes[self.hits[self.first + slot]].pid)
+            .collect();
+        if !pids.is_empty()
+            && pids != self.visible_pids
+            && self
+                .actions
+                .try_send(WorkerMsg::VisiblePids(pids.clone()))
+                .is_ok()
+        {
+            self.visible_pids = pids;
+        }
+    }
     fn paint_table(&mut self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
         self.ensure_hits();
         self.clamp_first();
+        self.send_visible_pids();
         self.paint_scrollbar(doc)?;
         // One id buffer and one value buffer for the search box and the column headers: a repaint
         // costs no `String` per cell, and `text_ref` skips unchanged text inside the document. Row
