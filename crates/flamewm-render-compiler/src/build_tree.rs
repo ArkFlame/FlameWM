@@ -19,6 +19,12 @@ fn stage_entries(source: &Path, dest: &Path) {
         // A symlink to a regular file reaches the `is_file` branch
         // below (`Path::is_file` follows links) and `fs::copy`
         // stages the target's content, not the link itself.
+        let is_symlink = fs::symlink_metadata(&path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink && !path.exists() {
+            panic!("broken symlink staged asset: {}", path.display());
+        }
         if entry
             .file_type()
             .expect("read staged asset entry type")
