@@ -168,8 +168,12 @@ impl<C: Connection> Wm<'_, C> {
         let corners = live_settings::hot_corners_enabled();
         let shake = live_settings::shake_to_locate_enabled();
         if !corners && self.hot_corner.corners {
-            // Turning corners off drops any pending dwell; the reset clears the selection too.
+            // Turning corners off drops any pending dwell and the selected corner, but the root
+            // selection is server state: keep `root_motion` so the deselect below is still sent
+            // when neither hot corners nor shake-to-locate needs raw motion.
+            let root_motion = self.hot_corner.root_motion;
             self.hot_corner = HotCornerState::new();
+            self.hot_corner.root_motion = root_motion;
         }
         self.hot_corner.corners = corners;
         // Corners that cannot fire (fullscreen client, see `corner_sampling_allowed`) do not need

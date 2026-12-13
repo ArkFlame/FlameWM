@@ -67,8 +67,10 @@ impl<C: Connection> Wm<'_, C> {
         }
         workspace_counters().query_tree.increment();
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;
-        self.enforce_stack_layers_from_tree(&tree)?;
-        Ok(())
+        let restacked = self.enforce_stack_layers_from_tree(&tree)?;
+        // A corrective restack invalidates the snapshot for `_NET_CLIENT_LIST_STACKING`;
+        // publishing from the stale tree would keep the old order observable.
+        self.publish_client_list_from_tree(tree_reusable(!restacked).then_some(&tree))
     }
 
     /// Enforce layers against one already-read root tree. Returns `true` when client frames

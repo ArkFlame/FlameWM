@@ -1,4 +1,5 @@
 use super::*;
+use x11rb::protocol::xproto::NotifyMode;
 
 /// Root pointer state from one `QueryPointer` in `tick_edge_drag`, reused by the second tick of
 /// the same loop turn. `pending_since` ties it to one pending edge dwell.
@@ -34,8 +35,10 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         // Default is click-to-focus: pointer entry (title bar included) only focuses when the user
-        // opted in with focusFollowsMouse.
-        if crate::live_settings::focus_follows_mouse() {
+        // opted in with focusFollowsMouse. Grab-mode crossings (a menu or a drag holds the
+        // pointer) are not a request to focus the window under it; icewm filters the same way
+        // in `wmframe.cc` `handleCrossing`.
+        if event.mode == NotifyMode::NORMAL && crate::live_settings::focus_follows_mouse() {
             self.focus_hover(client_id)?;
         }
         let _ = self.reduce_and_execute(client_id, FrameEvent::Enter);
@@ -337,8 +340,13 @@ impl<C: Connection> Wm<'_, C> {
         // Root points during active session; route through controller reduce().
         // One registry walk serves source, trace region and hover: a high-refresh
         // pointer stream otherwise repeats the same hash lookups three times.
-        let target = self.registry.lookup_by_xid(event.child);
-        let source = target.map_or(event.event, |_| event.child);
+        // The deepest registered input child owns the region: during a grab the
+        // pointer's child is reported on the grab window, while an idle motion is
+        // delivered to the child itself with no child under it.
+        let (source, target) = match self.registry.lookup_by_xid(event.child) {
+            Some(hit) => (event.child, Some(hit)),
+            None => (event.event, self.registry.lookup_by_xid(event.event)),
+        };
         let client_id = self.session_client().or_else(|| {
             if let Some(hit) = target {
                 Some(hit.client)
