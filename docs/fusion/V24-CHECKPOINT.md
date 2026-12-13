@@ -57,6 +57,7 @@ PUSH 104-105: succeeded through `c19629c` (BT reopen preserve, codec bounds).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
 Deferred fixture: power.rs mapping tests expect raw 5/6 Unknown (now Charging/Discharging).
+Deferred fixture: network_manager/tests.rs:212 WifiDevice literal omits interface field.
 Deferred fixture: battery_popup_tests compiled-doc test should assert both battery-time nodes present (Some("") when no estimate; time_text None → empty).
 
 ## V24 active lanes (first pool)
