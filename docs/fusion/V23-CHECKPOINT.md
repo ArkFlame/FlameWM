@@ -50,3 +50,13 @@ Later: b8c79fd V23-08 TM reveal-no-alloc. V23-13 widgets-core no-code
 (already-correct in desktop owner) -> V23-19 desktop/widgets. V23-14
 resource_runner no-code (ctx read failure) -> V23-20 narrowed retry.
 V23-18 Ember TM >40-row template+cap (parent grant ui/task-manager).
+Later landings: 0c859c8 TM 256-row viewport (deferred tests app/tests.rs:164,175) ·
+99c375b startup tooltip alloc gate · 36bb019 BlueZ discovery lifecycle ·
+10e8b9d dock backdrop pooling (worker test hunk removed, forbidden) ·
+092a3de NM snapshot.interface (deferred fixture tests.rs:212) · 7cf2e4e adapter
+api fields (deferred fixtures network.rs tests :521,:1287,:1298) ·
+72f2cce backdrop region clip. No-code evidence: V23-19/23 widgets already
+correct, V23-29 wayland render cadence already correct, V23-31 shell audio
+view has no slider mechanism in owned file. Blocked: V23-25 session-row paint
+needs session selection owner (parent hub, future); Bluetooth adapter_path
+population pending V23-30 lib.rs wiring.
