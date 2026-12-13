@@ -1117,15 +1117,23 @@ impl ExplorerApp {
                 {
                     self.open_access_dialog(&path, kind, flamewm_explorer::access::Operation::Open);
                 }
-                // A removed device or folder falls back to Home with a visible notice.
+                // A removed device or folder falls back to Home with a visible notice. With no
+                // real home the fallback is the synthetic `/` (the sidebar's Local Disk), so
+                // name `/` rather than mislabeling it as Home.
                 if applied && vanished && path == *self.model.tab().path() && path != home_dir() {
                     let home = home_dir();
                     let mut candidate = self.model.tab().clone();
                     candidate.replace_current(home);
                     self.scan_candidate(candidate);
+                    let destination = if home_dir_opt().is_some() {
+                        "Home"
+                    } else {
+                        "/"
+                    };
                     self.activity = Some(format!(
-                        "{} is no longer available; opened Home",
-                        path.display()
+                        "{} is no longer available; opened {}",
+                        path.display(),
+                        destination
                     ));
                 }
             }
