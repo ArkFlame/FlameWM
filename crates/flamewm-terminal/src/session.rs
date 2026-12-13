@@ -260,6 +260,8 @@ impl Session {
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
+        // Backpressure (WouldBlock past the backlog cap) drops this chunk; a dead child
+        // (BrokenPipe) ends input. Neither may panic in the event loop.
         let _ = self.pty.write(bytes);
     }
 
