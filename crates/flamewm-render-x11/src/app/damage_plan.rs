@@ -486,6 +486,37 @@ pub(crate) fn region_scale_allowed(scale: f32) -> bool {
     scale == 1.0 || (scale.is_finite() && scale > 0.0 && region_scaled_enabled())
 }
 
+/// Whether one region may be replayed at `scale` without the opt-in.
+///
+/// At unit scale every supported command is device-exact. At another scale the global opt-in
+/// admits anything, but without it a region is still exact when no Xft text or text shadow
+/// intersects it: glyph ink is the one bound the planner only estimates, and a hard clip edge
+/// across a glyph is the historical scaled-region regression. Rect fills, strokes, images and
+/// cached node backdrops are bounded in device space with their anti-aliasing pad
+/// ([`command_bounds_at`]), so they replay exactly inside the region clip.
+pub(crate) fn region_scale_exact(
+    commands: &[PaintCommand],
+    region: PixelRegion,
+    viewport: (u32, u32),
+    scale: f32,
+) -> bool {
+    if region_scale_allowed(scale) {
+        return true;
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        return false;
+    }
+    commands.iter().all(|command| match command {
+        PaintCommand::Text { .. } | PaintCommand::TextShadow { .. } => command_bounds_at(
+            command,
+            viewport,
+            scale,
+        )
+        .is_some_and(|bounds| !bounds.intersects(region)),
+        _ => true,
+    })
+}
+
 /// Kill-switch parse for `FLAMEWM_RENDER_REGION_SCALED`: only the exact value `1` opts in.
 pub(crate) fn region_scaled_from_env(value: Option<&str>) -> bool {
     value == Some("1")
@@ -598,20 +629,27 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
         return full("region_disabled");
     }
     if !region_eligible(input.new, input.scale, input.translucent) {
-        if plan_debug_enabled() {
-            let bad = input
-                .new
-                .iter()
-                .find(|command| !region_supported(command, input.translucent));
-            eprintln!(
-                "FLAMEWM_PLAN full reason=new_commands_ineligible scale={} translucent={} \
-                 commands={} first_unsupported={bad:?}",
-                input.scale,
-                input.translucent,
-                input.new.len()
-            );
+        // At a non-unit scale without the global opt-in, keep the glyph gate but still admit a
+        // region that cannot cut text: a hover fill away from any text is device-exact.
+        let scaled_exact = !input.new.is_empty()
+            && region_supported_all(input.new, input.translucent)
+            && region_scale_exact(input.new, region, input.viewport, input.scale);
+        if !scaled_exact {
+            if plan_debug_enabled() {
+                let bad = input
+                    .new
+                    .iter()
+                    .find(|command| !region_supported(command, input.translucent));
+                eprintln!(
+                    "FLAMEWM_PLAN full reason=new_commands_ineligible scale={} translucent={} \
+                     commands={} first_unsupported={bad:?}",
+                    input.scale,
+                    input.translucent,
+                    input.new.len()
+                );
+            }
+            return RedrawPlan::Full;
         }
-        return RedrawPlan::Full;
     }
     // A scaled frame that would run on the GPU whole-frame painter or the tile plan is never a region.
     if input.scale != 1.0 && scaled_paint_path_active() {

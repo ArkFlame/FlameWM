@@ -209,9 +209,9 @@ impl X11App {
         Ok((hit, dispatch))
     }
 
-    /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when a
-    /// change was delivered, so the caller repaints the owners' response once. Also called by the
-    /// reactor turn, which would otherwise block on a final hover state queued by its paint.
+    /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when
+    /// an owner handled the change, so the caller repaints the owners' response once. Also called
+    /// by the reactor turn, which would otherwise block on a final hover state queued by its paint.
     pub(super) fn flush_pending_hover<F>(
         &mut self,
         document: &mut RuntimeDocument,
@@ -226,9 +226,42 @@ impl X11App {
             return Ok(false);
         }
         let pointer = self.pointer_pos.unwrap_or((0, 0));
-        fire_hover_change(on_action, document, buffers, pending, pointer, 0)?;
-        self.mark_input_repaint();
-        Ok(true)
+        let fired = fire_hover_change(on_action, document, buffers, pending, pointer, 0)?;
+        // No owner handled the change: the changed node has no action, so no document edit or
+        // damage exists and an input repaint would only rebuild the command list to skip it.
+        if fired {
+            self.mark_input_repaint();
+        }
+        Ok(fired)
+    }
+
+    /// Ends a drained input burst: deliver the owner's held batch actions, paint the coalesced
+    /// damage, then deliver the hover and resize work that paint queued and paint their response.
+    /// Shared by the event-loop tail and the input paths that return early before it runs.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns the live X11 display, window and backbuffer for this app.
+    unsafe fn settle_input_burst<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+        buffers: &mut ActionBuffers,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        self.emit_batch_end(document, on_action)?;
+        unsafe { self.redraw_if_dirty(document)? };
+        // A post-layout re-test may have moved hover: deliver it, then repaint once for the
+        // owners' response. The repaint is input-only, so it cannot re-test again.
+        if self.flush_pending_hover(document, on_action, buffers)? {
+            unsafe { self.redraw_if_dirty(document)? };
+        }
+        unsafe { self.flush_pending_window_resize(document, on_action)? };
+        // The settled-size hand-off latches a full repaint: paint it here, once.
+        unsafe { self.redraw_if_dirty(document)? };
+        Ok(())
     }
 
     /// Reports the end of a drained X batch to the reactor owner, when this app has one. The action
@@ -622,10 +655,15 @@ impl X11App {
                             // Coverage of a fired slider action by a document revision or damage bump
                             // cannot be proven from this path, so the input repaint is owed when it fired.
                             self.mark_input_repaint();
-                            if self.single_event && !self.input_backlog() {
-                                self.emit_batch_end(document, on_action)?;
-                                unsafe { self.redraw_if_dirty(document)? };
-                                return Ok(());
+                            // A burst coalesces until the queue drains; the drained hand-off must
+                            // run here because `continue` skips the event-loop tail.
+                            if !self.input_backlog() {
+                                unsafe {
+                                    self.settle_input_burst(document, on_action, &mut buffers)?
+                                };
+                                if self.single_event {
+                                    return Ok(());
+                                }
                             }
                             continue;
                         }
@@ -727,27 +765,36 @@ impl X11App {
                 LEAVE_NOTIFY => {
                     // SAFETY: The discriminator identifies XCrossingEvent in this match arm.
                     let crossing = unsafe { event.xcrossing };
-                    self.pointer_pos = None;
-                    // A queued hover enter must reach its owner before the leave, or it would fire
-                    // after the pointer left and leave a stuck highlight. UNBUILT (V18).
-                    self.flush_pending_hover(document, on_action, &mut buffers)?;
-                    let left = self.interaction.hover.take();
-                    self.set_cursor(CursorKind::Default);
-                    if let Some(index) = left {
-                        // Leave is a hover with `inside == false` on the node that was hovered,
-                        // so owners can reset their per-list highlight without a new action kind.
-                        let mut event = action_event(
-                            document.ui_scale(),
-                            ActionPhase::Hover,
-                            0,
-                            (crossing.x, crossing.y),
-                            false,
-                            crossing.time as u64,
-                            None,
-                            crossing.state,
-                        );
-                        fire_node(on_action, document, &mut buffers, index, &mut event)?;
-                        self.mark_input_repaint();
+                    // Grab crossings are not pointer movement over an item: the pointer can rest
+                    // exactly where it was when a grab activates (menu popup, file drag), and the
+                    // paired EnterNotify(NotifyUngrab) is ignored by the ENTER_NOTIFY arm above.
+                    // Treating the grab leave as a real one would clear hover, cursor and the last
+                    // pointer position with nothing to restore them until the next motion.
+                    if crossing_tracks_hover(crossing.mode) {
+                        // A queued hover enter must reach its owner before the leave, or it would
+                        // fire after the pointer left and leave a stuck highlight. Deliver it
+                        // while the last inside position is still known, not at (0, 0).
+                        self.flush_pending_hover(document, on_action, &mut buffers)?;
+                        self.pointer_pos = None;
+                        let left = self.interaction.hover.take();
+                        self.set_cursor(CursorKind::Default);
+                        if let Some(index) = left {
+                            // Leave is a hover with `inside == false` on the node that was
+                            // hovered, so owners reset their per-list highlight without a new
+                            // action kind.
+                            let mut event = action_event(
+                                document.ui_scale(),
+                                ActionPhase::Hover,
+                                0,
+                                (crossing.x, crossing.y),
+                                false,
+                                crossing.time as u64,
+                                None,
+                                crossing.state,
+                            );
+                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            self.mark_input_repaint();
+                        }
                     }
                 }
                 KEY_PRESS => {
@@ -926,10 +973,15 @@ impl X11App {
                         }
                         reclaim_payload(&mut buffers, &mut event);
                         self.mark_input_repaint();
-                        // A wheel burst shares one paint: defer while more input is queued.
-                        if self.single_event && !self.input_backlog() {
-                            unsafe { self.redraw_if_dirty(document)? };
-                            return Ok(());
+                        // A wheel burst shares one paint: defer while more input is queued. The
+                        // drained hand-off runs here because `continue` skips the event-loop tail.
+                        if !self.input_backlog() {
+                            unsafe {
+                                self.settle_input_burst(document, on_action, &mut buffers)?
+                            };
+                            if self.single_event {
+                                return Ok(());
+                            }
                         }
                         continue;
                     }
@@ -974,8 +1026,18 @@ impl X11App {
                                     )?;
                                 }
                                 self.mark_input_repaint();
-                                unsafe { self.redraw_if_dirty(document)? };
-                                return Ok(());
+                                // Only the single-event pump returns per event. Returning from
+                                // the full loop here would end `event_loop` and stop the window
+                                // from processing any further X event after a double title click.
+                                if !self.input_backlog() {
+                                    unsafe {
+                                        self.settle_input_burst(document, on_action, &mut buffers)?
+                                    };
+                                    if self.single_event {
+                                        return Ok(());
+                                    }
+                                }
+                                continue;
                             }
                             if is_title_move {
                                 self.last_title_press = Some((index, now));
@@ -1109,16 +1171,7 @@ impl X11App {
             let queue_empty = unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0;
             if queue_empty {
                 // The batch ends here: the owner delivers its held motion before the paint below.
-                self.emit_batch_end(document, on_action)?;
-                unsafe { self.redraw_if_dirty(document)? };
-                // A post-layout re-test may have moved hover: deliver it, then repaint once for
-                // the owners' response. The repaint is input-only, so it cannot re-test again.
-                if self.flush_pending_hover(document, on_action, &mut buffers)? {
-                    unsafe { self.redraw_if_dirty(document)? };
-                }
-                unsafe { self.flush_pending_window_resize(document, on_action)? };
-                // The settled-size hand-off latches a full repaint: paint it here, once.
-                unsafe { self.redraw_if_dirty(document)? };
+                unsafe { self.settle_input_burst(document, on_action, &mut buffers)? };
             }
             if let Some(gained) = self.pending_focus.take() {
                 let action = if gained {

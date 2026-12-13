@@ -87,10 +87,8 @@ impl X11App {
         }
         // Defence in depth: the planner already refuses these, but a scaled region must never run on
         // the GPU whole-frame path or the tile plan, whose bounds are not device-exact.
-        if !super::damage_plan::region_scale_allowed(scale)
-            || (scale != 1.0 && super::damage_plan::scaled_paint_path_active())
-        {
-            return Err("region paint refused at this scale".to_string());
+        if scale != 1.0 && super::damage_plan::scaled_paint_path_active() {
+            return Err("region paint refused on the scaled whole-frame path".to_string());
         }
         // Validate before touching the backbuffer: bailing out after the clear below would leave
         // the region blank, so an unsupported command must fall back with the pixels intact.
@@ -100,6 +98,18 @@ impl X11App {
                 .cached_paint
                 .as_ref()
                 .ok_or("region paint has no cached scene")?;
+            // A scaled region without the global opt-in may not cut a glyph: the planner admits it
+            // only when no text intersects, and this re-check fails closed if a caller bypasses it.
+            if regions.iter().any(|region| {
+                !super::damage_plan::region_scale_exact(
+                    cached.commands.as_slice(),
+                    *region,
+                    viewport,
+                    scale,
+                )
+            }) {
+                return Err("region paint refused at this scale".to_string());
+            }
             if cached.commands.iter().any(|command| {
                 !super::damage_plan::no_pixel_command(command)
                     && super::damage_plan::command_bounds_at(command, viewport, scale).is_none()
@@ -170,8 +180,8 @@ impl X11App {
                         break;
                     }
                 }
-                RegionOp::RestoreBackdrop(_) => {
-                    if let Err(error) = unsafe { self.paint_surface_backdrop() } {
+                RegionOp::RestoreBackdrop(region) => {
+                    if let Err(error) = unsafe { self.paint_surface_backdrop_in(Some(region)) } {
                         failure = Some((error, RegionFailure::Backdrop(completed)));
                         break;
                     }

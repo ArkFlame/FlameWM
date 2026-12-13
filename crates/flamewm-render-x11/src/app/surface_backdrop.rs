@@ -68,6 +68,34 @@ pub(crate) struct SurfaceBackdrop {
     pub(crate) rgba: Option<Vec<u8>>,
 }
 
+/// Source and destination sub-rect of a retained backdrop that a region restore must copy.
+///
+/// A region repaint sets the destination clip to the strip before restoring the backdrop, so
+/// anything outside it is discarded by the server anyway; copying only the strip keeps the
+/// CompositePicture request region-sized instead of spanning the whole surface once per strip.
+/// Returns `None` when the region misses the backdrop extent.
+fn backdrop_region_crop(
+    backdrop: (u32, u32),
+    region: super::damage_plan::PixelRegion,
+) -> Option<((i32, i32), (i32, i32), u32, u32)> {
+    let x0 = region.x.max(0);
+    let y0 = region.y.max(0);
+    let x1 = region
+        .x
+        .saturating_add(region.width as i32)
+        .min(backdrop.0 as i32);
+    let y1 = region
+        .y
+        .saturating_add(region.height as i32)
+        .min(backdrop.1 as i32);
+    (x1 > x0 && y1 > y0).then_some((
+        (x0, y0),
+        (x0, y0),
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ))
+}
+
 impl X11App {
     /// Replaces the retained backdrop with `argb` (row-major 0xAARRGGBB, `width * height`
     /// words). The previous pixmap is freed only after the replacement is uploaded. Identical
@@ -196,10 +224,16 @@ impl X11App {
     /// grow-only drag uploads just the strips it added, because the mirror of a pixel depends on
     /// its own coordinates and the origin alone, never on the canvas size.
     ///
+    /// When `region` is given, the mirror is built exactly as for a full restore but the final
+    /// blit copies only that strip, matching the destination clip of a region repaint.
+    ///
     /// # Safety
     ///
     /// Must run on the app's display thread.
-    unsafe fn paint_mirrored_window_backdrop(&mut self) -> Result<(), String> {
+    unsafe fn paint_mirrored_window_backdrop(
+        &mut self,
+        region: Option<super::damage_plan::PixelRegion>,
+    ) -> Result<(), String> {
         let root = unsafe { XRootWindow(self.display, self.screen) };
         // The desktop publish already caches this translation. Any move arrives as a
         // ConfigureNotify (which clears the cache), and pending events force a fresh query so a
@@ -250,7 +284,7 @@ impl X11App {
         if let Some((old, _, _, pixmap)) = retained
             && old == key
         {
-            return unsafe { self.blit_mirror(pixmap, width, height) };
+            return unsafe { self.blit_mirror(pixmap, width, height, region) };
         }
         let plan = {
             let Some(captured) = self
@@ -349,10 +383,10 @@ impl X11App {
             filled,
             pixmap,
         });
-        unsafe { self.blit_mirror(pixmap, width, height) }
+        unsafe { self.blit_mirror(pixmap, width, height, region) }
     }
 
-    /// Blits a retained mirrored pixmap at its key size.
+    /// Blits a retained mirrored pixmap at its key size, or only `region` of it.
     ///
     /// # Safety
     ///
@@ -362,9 +396,18 @@ impl X11App {
         pixmap: Pixmap,
         width: u32,
         height: u32,
+        region: Option<super::damage_plan::PixelRegion>,
     ) -> Result<(), String> {
         match self.xrender.as_mut() {
-            Some(xrender) => unsafe { xrender.blit_argb32_over(pixmap, 0, 0, width, height) },
+            Some(xrender) => {
+                match region.and_then(|region| backdrop_region_crop((width, height), region)) {
+                    Some((src, dst, width, height)) => unsafe {
+                        xrender.blit_argb32_over_from(pixmap, src, dst, width, height)
+                    },
+                    None if region.is_some() => Ok(()),
+                    None => unsafe { xrender.blit_argb32_over(pixmap, 0, 0, width, height) },
+                }
+            }
             None => Ok(()),
         }
     }
@@ -377,6 +420,20 @@ impl X11App {
     ///
     /// Must run on the app's display thread after `clear_scene`.
     pub(crate) unsafe fn paint_surface_backdrop(&mut self) -> Result<(), String> {
+        unsafe { self.paint_surface_backdrop_in(None) }
+    }
+
+    /// [`Self::paint_surface_backdrop`] limited to `region` when one is given: a region repaint
+    /// restores only the strip it replays instead of compositing the whole surface per strip.
+    ///
+    /// # Safety
+    ///
+    /// Must run on the app's display thread after the region's clear, with the destination clip
+    /// set to `region`.
+    pub(crate) unsafe fn paint_surface_backdrop_in(
+        &mut self,
+        region: Option<super::damage_plan::PixelRegion>,
+    ) -> Result<(), String> {
         let Some(backdrop) = self
             .surface_backdrop
             .as_ref()
@@ -396,7 +453,7 @@ impl X11App {
             // settled capture lands), so the translucent fill never shows raw transparent pixels.
             let is_window = self.surface_backdrop.is_none();
             if is_window {
-                return unsafe { self.paint_mirrored_window_backdrop() };
+                return unsafe { self.paint_mirrored_window_backdrop(region) };
             }
             return Ok(());
         }
@@ -404,8 +461,21 @@ impl X11App {
             trace_paint(|| "no-xrender".to_string());
             return Ok(());
         };
-        trace_paint(|| format!("blit {}x{}", backdrop.width, backdrop.height));
-        unsafe { xrender.blit_argb32_over(backdrop.pixmap, 0, 0, backdrop.width, backdrop.height) }
+        match region.and_then(|region| {
+            backdrop_region_crop((backdrop.width, backdrop.height), region)
+        }) {
+            Some((src, dst, width, height)) => {
+                trace_paint(|| format!("region-blit {width}x{height}"));
+                unsafe { xrender.blit_argb32_over_from(backdrop.pixmap, src, dst, width, height) }
+            }
+            None if region.is_some() => Ok(()),
+            None => {
+                trace_paint(|| format!("blit {}x{}", backdrop.width, backdrop.height));
+                unsafe {
+                    xrender.blit_argb32_over(backdrop.pixmap, 0, 0, backdrop.width, backdrop.height)
+                }
+            }
+        }
     }
 }
 
