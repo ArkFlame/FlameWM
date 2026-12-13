@@ -380,7 +380,10 @@ fn hangup_then_reap_with_master(
         if let Some(master) = master {
             if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
                 let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                if fg.as_raw_nonzero() != pid.as_raw_nonzero() && own_group != fg.as_raw_nonzero() {
+                if fg.as_raw_nonzero().is_some()
+                    && fg.as_raw_nonzero() != pid.as_raw_nonzero()
+                    && own_group != fg.as_raw_nonzero()
+                {
                     let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::HUP);
                 }
             }
@@ -402,9 +405,15 @@ fn hangup_then_reap_with_master(
             if let Some(master) = master {
                 if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
                     // Never signal our own group: without `setsid` the shell
-                    // shares it, and killpg would hit FlameWM itself.
+                    // shares it, and killpg would hit FlameWM itself. The
+                    // direct-spawn slave is never acquired as a controlling
+                    // terminal, so its foreground group is unset: pinned
+                    // rustix maps that 0 to an error above, and the nonzero
+                    // check keeps a 0 from ever reaching killpg, where it
+                    // would mean the caller's own group.
                     let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                    if fg.as_raw_nonzero() != pid.as_raw_nonzero()
+                    if fg.as_raw_nonzero().is_some()
+                        && fg.as_raw_nonzero() != pid.as_raw_nonzero()
                         && own_group != fg.as_raw_nonzero()
                     {
                         let _ =
