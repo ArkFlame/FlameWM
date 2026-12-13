@@ -97,7 +97,16 @@ impl Finder {
             // The match set does not depend on the second (only the order does), so the pool of
             // matches survives a second boundary. Only a new index revision or edited terms rescan.
             let same_index = view.revision == self.hits_revision;
-            let reused = same_index && now == self.hits_now && self.hits_query == self.query;
+            // Key on the parsed query, not the raw text: `Query::parse` splits on whitespace
+            // and lowercases terms, so a trim-only edit (`foo` -> ` foo `, or `` -> `   ` for
+            // the recent view) parses identically and `rank_pool` would return the same hits.
+            // Keying on raw text forced a full rescan for that edit. `hits_query` holds the
+            // trimmed text of the cached ranking; requiring both keeps the trim-only reuse
+            // without claiming reuse across different trimmed texts that parse alike.
+            let reused = same_index
+                && now == self.hits_now
+                && self.hits_parsed == self.parsed
+                && self.hits_query == self.query.trim();
             if reused {
                 None
             } else {
@@ -156,7 +165,8 @@ impl Finder {
             self.hits_parsed.clone_from(&self.parsed);
             self.hits_revision = revision;
             self.hits_now = now;
-            self.hits_query.clone_from(&self.query);
+            self.hits_query.clear();
+            self.hits_query.push_str(self.query.trim());
         }
         let quick = files && !self.query.trim().is_empty();
         let inputs = QuickInputs {
@@ -608,7 +618,9 @@ pub(super) struct QuickInputs {
 }
 
 /// True when the rows built for `cached` (query text and inputs) still hold for `query` and
-/// `inputs`. A missing cache entry is never current.
+/// `inputs`. A missing cache entry is never current. Edge whitespace is ignored: every quick
+/// consumer trims its input (`calculate`, `rank_apps`, `actions_matching`), so a trim-only
+/// edit rebuilds nothing and cannot bump the list revision.
 pub(super) fn quick_rows_current(
     cached: Option<(&str, QuickInputs)>,
     query: &str,
@@ -617,7 +629,7 @@ pub(super) fn quick_rows_current(
     matches!(
         cached,
         Some((cached_query, cached_inputs))
-            if cached_query == query && cached_inputs == inputs
+            if cached_query.trim() == query.trim() && cached_inputs == inputs
     )
 }
 
