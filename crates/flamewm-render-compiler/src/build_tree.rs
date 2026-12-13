@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Panic on a destination type collision before the failing syscall.
 /// An existing regular file at a file target is not a collision:
@@ -36,7 +36,50 @@ fn check_dest_collision(target: &Path, want_dir: bool, source: &Path) {
     }
 }
 
+/// Canonicalize `path`, resolving a not-yet-created tail against the
+/// nearest existing ancestor (whose canonical form resolves symlinks
+/// and `.`/`..`), so overlap is caught before `dest` is created.
+fn canonical_any(path: &Path) -> PathBuf {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            let mut resolved = canonical;
+            for component in rest.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    std::env::current_dir().unwrap_or_default().join(path)
+}
+
+/// Panic if `source` and `dest` overlap in either direction. A dest
+/// inside the source is picked up by `read_dir` and recursed into
+/// forever (each level creates a deeper copy); a source inside the
+/// dest has its files overwritten by their own staged copies.
+fn check_no_overlap(source: &Path, dest: &Path) {
+    let source = canonical_any(source);
+    let dest = canonical_any(dest);
+    if source.starts_with(&dest) || dest.starts_with(&source) {
+        panic!(
+            "stage_tree: source and destination overlap: source {} and \
+             destination {} must not contain or equal each other",
+            source.display(),
+            dest.display(),
+        );
+    }
+}
+
 pub fn stage_tree(source: &Path, dest: &Path) {
+    check_no_overlap(source, dest);
     check_dest_collision(dest, true, source);
     fs::create_dir_all(dest).unwrap_or_else(|error| {
         panic!(
