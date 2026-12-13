@@ -302,7 +302,15 @@ impl Watcher {
         // reporting no-ops. Paths are unique in both indexes, so equality of
         // the path-sorted entries (plus `truncated`; `doc_paths` was just
         // copied from the current index) is content equality, whatever the
-        // walk order. Entries and watches need no such guard: `upsert` is
+        // walk order. Neither side is path-sorted to begin with (walk is
+        // breadth-first over `read_dir` order; `upsert` appends and removals
+        // `swap_remove`), so the sort is not redundant — but stability is:
+        // unique keys make the unstable order identical, without merge
+        // sort's auxiliary buffer. The cost is two sorts of at most
+        // `MAX_ENTRIES` path references, paid only here — a deferred
+        // overflow rebuild, coalesced by `OVERFLOW_REBUILD_COALESCE` and
+        // already dominated by the fresh walk and re-watch above.
+        // Entries and watches need no such guard: `upsert` is
         // keyed by path, the rebuild replaces the whole index, and watches
         // were cleared above before `watch_all` re-added them by descriptor.
         let unchanged = {
@@ -313,8 +321,8 @@ impl Watcher {
                 && {
                     let mut old: Vec<&Entry> = current.entries.iter().collect();
                     let mut new: Vec<&Entry> = fresh.entries.iter().collect();
-                    old.sort_by(|a, b| a.path.cmp(&b.path));
-                    new.sort_by(|a, b| a.path.cmp(&b.path));
+                    old.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                    new.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                     old == new
                 }
         };
