@@ -118,21 +118,35 @@ pub fn task_visual_states_on_output_and_workspace(
     output: Option<&OutputId>,
     workspace: Option<usize>,
 ) -> Vec<TaskVisualState> {
-    let window_index = window_index(windows);
-    let app_index = app_index(applications);
+    // Indexing every window/application pays off only when many tasks are
+    // projected: callers that pass a small changed subset (often one entry)
+    // would otherwise build O(windows + applications) hash maps to serve a
+    // handful of first-match linear scans, the same winners the index picks.
+    let use_index =
+        panels.tasks.len().saturating_mul(4) >= windows.len().saturating_add(applications.len());
+    let window_idx = use_index.then(|| window_index(windows));
+    let app_idx = use_index.then(|| app_index(applications));
     panels
         .tasks
         .iter()
         .filter_map(|entry| {
             let (window, snapshot) = listed_task(
                 entry,
-                |reference| window_index.get(&reference).copied(),
+                |reference| match &window_idx {
+                    Some(index) => index.get(&reference).copied(),
+                    None => windows.iter().find(|item| item.reference == reference),
+                },
                 output,
                 workspace,
             )?;
+            let app = match &app_idx {
+                Some(index) => index.get(entry.app_id.as_str()).copied(),
+                None => applications
+                    .iter()
+                    .find(|app| app.id.as_str() == entry.app_id.as_str()),
+            };
             // The icon name is cloned because `TaskVisualState::icon_name` is an owned `String`.
-            let icon_name = app_index
-                .get(entry.app_id.as_str())
+            let icon_name = app
                 .map(|app| app.icon_name.clone())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| entry.app_id.as_str().to_owned());
