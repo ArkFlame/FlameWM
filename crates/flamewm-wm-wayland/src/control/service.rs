@@ -396,8 +396,8 @@ impl Service {
     /// largest subsystem in the composition dump.
     pub fn after_dispatch(&self, state: &mut State) {
         // Pointer motion repaints without touching the mirror: rebuilding it on every loop turn
-        // was per-motion work on the input path. Every path that changes the mirror also requests a
-        // redraw (`State::request_full_redraw` sets `mirror_dirty`), so this gate cannot miss a change.
+        // was per-motion work on the input path. Mirror changes mark `mirror_dirty`, either through
+        // a full redraw or a metadata-only sync request.
         if state.take_mirror_dirty() {
             self.sync(state);
         }

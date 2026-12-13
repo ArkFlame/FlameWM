@@ -379,6 +379,11 @@ impl State {
         self.request_paint();
     }
 
+    /// Requests a control-mirror refresh without repainting unchanged compositor pixels.
+    pub fn request_mirror_sync(&self) {
+        self.mirror_dirty.set(true);
+    }
+
     /// Repaint only: the frame has to show new pixels (pointer motion moves the cursor), but nothing
     /// the shell mirror reports has changed.
     pub fn request_paint(&self) {

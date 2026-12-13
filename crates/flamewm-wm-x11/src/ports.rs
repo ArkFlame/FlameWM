@@ -72,6 +72,7 @@ struct WindowPropRequests<'a> {
     types: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
     desktop: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
     name: Option<Cookie<'a, Rc<RustConnection>, GetPropertyReply>>,
+    legacy_name: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
     class: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
 }
 
@@ -150,6 +151,17 @@ impl X11Desktop {
                 u32::MAX,
             )
             .ok();
+        let legacy_name = self
+            .conn
+            .get_property(
+                false,
+                window,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                0,
+                u32::MAX,
+            )
+            .map_err(classify_reply_error)?;
         let class = self
             .conn
             .get_property(
@@ -166,6 +178,7 @@ impl X11Desktop {
             types,
             desktop,
             name,
+            legacy_name,
             class,
         })
     }
@@ -209,6 +222,7 @@ impl X11Desktop {
             types: types_cookie,
             desktop: desktop_cookie,
             name: name_cookie,
+            legacy_name: legacy_name_cookie,
             class: class_cookie,
         } = located.props;
         let geometry_cookie = located.geometry;
@@ -228,9 +242,16 @@ impl X11Desktop {
             .value32()
             .and_then(|mut values| values.next())
             .unwrap_or(0);
-        let title_bytes = match name_cookie.and_then(|cookie| cookie.reply().ok()) {
-            Some(reply) => reply.value,
-            None => self.property_bytes(window, "WM_NAME")?,
+        let title_bytes = match name_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.value)
+            .filter(|bytes| !bytes.is_empty())
+        {
+            Some(bytes) => bytes,
+            None => legacy_name_cookie
+                .reply()
+                .map_err(classify_reply_error)?
+                .value,
         };
         let title = shared::text_from_bytes(&title_bytes);
         let wm_class_bytes = class_cookie.reply().map_err(classify_reply_error)?.value;

@@ -1014,10 +1014,12 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.request_mirror_sync();
         self.foreign_toplevel_refresh(&surface);
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.request_mirror_sync();
         self.foreign_toplevel_refresh(&surface);
     }
 
