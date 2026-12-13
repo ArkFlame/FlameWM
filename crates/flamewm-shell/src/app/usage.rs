@@ -358,6 +358,7 @@ impl ShellLoop {
     /// once and the deadline re-arms from that probe.
     fn probe_usage_widget(&mut self, runtime: &mut SurfaceRuntime, now: Instant, forced: bool) {
         // Apply a finished probe first. The worker sends its result before the wake, so it is queued.
+        let mut dropped_stale = false;
         if let Some(rx) = self.usage_probe_inflight.as_ref() {
             match rx.try_recv() {
                 Ok(visible) => {
@@ -379,6 +380,8 @@ impl ShellLoop {
                     }
                     if !stale {
                         self.apply_usage_widget_visible(runtime, visible);
+                    } else {
+                        dropped_stale = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -408,10 +411,14 @@ impl ShellLoop {
             return;
         }
         // Hidden item: nothing to show, so no credential read. Visibility is re-probed when the item
-        // is turned on (forced), so the cached result never serves a stale on-screen state.
+        // is turned on (forced), so the cached result never serves a stale on-screen state. A
+        // dropped stale result is the exception: `item_on` is the last applied probe result, so
+        // gating the respawn on it would strand the widget off forever after a forced change
+        // (its stamp was cleared, yet no later tick is forced or armed). Respawn once with the
+        // new settings; an empty provider list simply applies visibility off.
         let item_on =
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
-        if !item_on {
+        if !item_on && !dropped_stale {
             return;
         }
         let period = usage_probe_period(self.game_mode.active());
