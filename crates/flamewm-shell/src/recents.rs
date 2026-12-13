@@ -71,8 +71,12 @@ impl Recents {
         recents
     }
 
-    /// Atomically replace the newline-separated store using a sibling
-    /// temporary file. Each identifier is escaped with `escape_id`, so an
+    /// Durably and atomically replace the newline-separated store using a
+    /// sibling temporary file: the `.tmp` file is flushed and synced before
+    /// the rename, and the parent directory is synced after it, mirroring
+    /// the launcher's production saver (`save_recents_durably`), so power
+    /// loss cannot publish an unsynced file or lose the rename. Each
+    /// identifier is escaped with `escape_id`, so an
     /// identifier containing a newline, carriage return, tab, backslash, or
     /// the replacement character stays on its own line instead of splitting
     /// into phantom entries or being dropped on load. Identifiers without
@@ -102,7 +106,11 @@ impl Recents {
                 }
             }
             file.flush()?;
-            fs::rename(&temporary, path)
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)?;
+            let directory = parent.unwrap_or_else(|| Path::new("."));
+            fs::File::open(directory)?.sync_all()
         })();
         if result.is_err() {
             let _ = fs::remove_file(temporary);
