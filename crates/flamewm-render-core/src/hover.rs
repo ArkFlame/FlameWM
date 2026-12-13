@@ -28,15 +28,23 @@ impl HoverChange {
         // The later leave names the node this change enters. Its enter was never delivered, so
         // the owner never heard of that node: both halves cancel, and the owner keeps the leave
         // of the node it last heard about.
-        if self.enter.is_some() && later.leave == self.enter {
-            return HoverChange {
+        let folded = if self.enter.is_some() && later.leave == self.enter {
+            HoverChange {
                 leave: self.leave,
                 enter: later.enter,
-            };
-        }
-        HoverChange {
-            leave: self.leave.or(later.leave),
-            enter: later.enter,
+            }
+        } else {
+            HoverChange {
+                leave: self.leave.or(later.leave),
+                enter: later.enter,
+            }
+        };
+        // Returning to the node the owner last heard about (3 -> 4 -> 3, or 3 -> none -> 3)
+        // folds to leave and enter of that same node; undelivered, it owes nothing.
+        if folded.leave == folded.enter {
+            HoverChange::default()
+        } else {
+            folded
         }
     }
 }
