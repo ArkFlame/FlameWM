@@ -1388,8 +1388,23 @@ fn sampled_region(rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
 /// made its own hover damage invalidate the desktop capture on every commit. A managed window's
 /// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
 /// is listed. A desktop commit outside all these regions changes no pixel any consumer shows.
-fn desktop_consumer_regions(state: &State, regions: &mut Vec<Rectangle<i32, Physical>>) {
+fn desktop_consumer_regions(
+    state: &State,
+    size: Size<i32, Physical>,
+    regions: &mut Vec<Rectangle<i32, Physical>>,
+) {
     let scale = state.output_scale();
+    // The capture is one output-sized texture: a sampled rect wholly outside it is never
+    // read, so listing it only turned unrelated damage there into a false recapture.
+    let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
+    let mut push_sampled = |rect: Rect, regions: &mut Vec<Rectangle<i32, Physical>>| {
+        if let Some(clipped) = sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
+        {
+            if clipped.size.w > 0 && clipped.size.h > 0 {
+                regions.push(clipped);
+            }
+        }
+    };
     for id in state.model.visible_top_first_iter() {
         let Some(managed) = state.model.get(id) else {
             continue;
@@ -1398,8 +1413,10 @@ fn desktop_consumer_regions(state: &State, regions: &mut Vec<Rectangle<i32, Phys
             continue;
         }
         let frame = managed.frame();
-        let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
-        regions.push(sampled_region(client_backdrop_rect(titlebar, scale)));
+        push_sampled(
+            Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT),
+            regions,
+        );
     }
     for entry in &state.unmanaged {
         if !unmanaged_reads_desktop(
@@ -1410,10 +1427,10 @@ fn desktop_consumer_regions(state: &State, regions: &mut Vec<Rectangle<i32, Phys
             continue;
         }
         let rect = entry.visible_rect();
-        regions.push(sampled_region(client_backdrop_rect(
+        push_sampled(
             Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
-            scale,
-        )));
+            regions,
+        );
     }
 }
 
@@ -1486,7 +1503,7 @@ pub(crate) fn refresh_desktop_backdrop(
     let cached = DESKTOP_CONSUMERS.with(|consumers| {
         let mut consumer_regions = consumers.borrow_mut();
         consumer_regions.clear();
-        desktop_consumer_regions(state, &mut consumer_regions);
+        desktop_consumer_regions(state, size, &mut consumer_regions);
         let cached = if consumer_regions.is_empty() {
             None
         } else {
