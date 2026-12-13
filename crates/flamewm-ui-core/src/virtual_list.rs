@@ -32,12 +32,15 @@ impl VirtualListModel {
         if self.row_count == 0 || self.row_height == 0 || self.viewport_height == 0 {
             return (0, 0);
         }
-        let first = (self.clamped_offset() / self.row_height) as usize;
-        let first = first.min(self.row_count);
-        let rows_visible = self.viewport_height.div_ceil(self.row_height) as usize;
-        let last = first
-            .saturating_add(rows_visible.max(1))
-            .min(self.row_count);
+        let offset = self.clamped_offset();
+        let first = ((offset / self.row_height) as usize).min(self.row_count);
+        // The last partially visible row counts too: with an unaligned offset,
+        // `first + ceil(viewport / row_height)` can exclude a row that the
+        // viewport's bottom edge cuts through.
+        let end = offset.saturating_add(self.viewport_height);
+        let last = (end.div_ceil(self.row_height) as usize)
+            .min(self.row_count)
+            .max(first);
         (first, last)
     }
 
