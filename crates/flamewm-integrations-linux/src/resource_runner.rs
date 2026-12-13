@@ -466,10 +466,17 @@ impl Runner {
             .as_ref()
             .is_none_or(|stamp| stamp.session != snapshot.session);
         if new_session {
-            // A replaced coordinator cannot hold leases: no lease is ever created without a gate.
             // Quota leases outlive their sampler unless released here, so no cap stays applied
-            // with no owner to clear it.
+            // with no owner to clear it. Releases run first, matching the shutdown order.
             self.release_quotas();
+            // Desired weights are coordinator-owned state, so drop the replaced session's
+            // targets before the new coordinator installs its plan: a dropped plan action must
+            // not leave stale-session weights for `reconcile` to apply. Weight leases stay
+            // journaled in `self.leases`; `reconcile` restores those absent from the new plan
+            // (removing each journal line only after its restore write) and reuses the rest.
+            self.targets.clear();
+            self.cap_candidates.clear();
+            self.fullscreen_active = false;
             self.coordinator = Some(Coordinator::new(
                 snapshot.session.clone(),
                 DEMOTION_MS,
