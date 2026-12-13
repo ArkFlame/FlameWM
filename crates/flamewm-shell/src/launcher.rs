@@ -228,6 +228,17 @@ struct OrderCache {
     indices: Vec<usize>,
 }
 
+impl OrderCache {
+    /// Key match on (generation, query, recents). Two whitespace-only queries
+    /// share the empty-query order, so they match even when the raw strings
+    /// differ; otherwise the exact query must match.
+    fn matches(&self, generation: u64, query: &str, recent: &[DesktopAppId]) -> bool {
+        self.generation == generation
+            && self.recent == recent
+            && (self.query == query || (self.query.trim().is_empty() && query.trim().is_empty()))
+    }
+}
+
 impl LauncherState {
     /// Opening clears the query and selection; launch history survives across opens.
     pub fn open(&mut self, model: &StartModel) {
@@ -426,11 +437,7 @@ impl LauncherState {
     /// query and model generation still match; otherwise filters again without caching.
     fn order<'c>(&'c self, model: &StartModel) -> Cow<'c, [usize]> {
         match &self.order {
-            Some(cache)
-                if cache.generation == model.generation()
-                    && cache.query == self.query
-                    && cache.recent == self.recent =>
-            {
+            Some(cache) if cache.matches(model.generation(), &self.query, &self.recent) => {
                 Cow::Borrowed(cache.indices.as_slice())
             }
             _ => Cow::Owned(ordered_indices(model, &self.query, &self.recent)),
@@ -465,11 +472,10 @@ impl LauncherState {
         // reopen reuses it instead of rescanning every indexed entry and allocating a fresh
         // index vector. Keeping the epoch also keeps in-flight launcher icon requests valid.
         let cached = self.order.take();
-        if cached.as_ref().is_some_and(|cache| {
-            cache.generation == model.generation()
-                && cache.query == self.query
-                && cache.recent == self.recent
-        }) {
+        if cached
+            .as_ref()
+            .is_some_and(|cache| cache.matches(model.generation(), &self.query, &self.recent))
+        {
             if let Some(cache) = &cached {
                 self.count = cache.indices.len();
             }
@@ -598,15 +604,26 @@ fn ordered_indices(model: &StartModel, query: &str, recent: &[DesktopAppId]) -> 
     }
     let applications = model.applications();
     let all = model.sorted_order();
+    // No recents: the result is the sorted order itself, no catalog scan needed.
+    if recent.is_empty() {
+        return all.to_vec();
+    }
     // One pass over the sorted order remembers the first index of each recent app;
     // a second pass appends everything else. `recent` holds at most RECENT_LIMIT
     // ids, so membership in the found indices stays a short integer scan, and the
     // result needs a single allocation instead of a rest list plus a copy of it.
+    // The scan stops once every recent app has been found: later entries cannot
+    // change any slot (first index wins).
     let mut recent_slots: Vec<Option<usize>> = vec![None; recent.len()];
+    let mut found = 0usize;
     for index in all.iter().copied() {
         if let Some(slot) = recent.iter().position(|id| &applications[index].id == id) {
             if recent_slots[slot].is_none() {
                 recent_slots[slot] = Some(index);
+                found += 1;
+                if found == recent.len() {
+                    break;
+                }
             }
         }
     }
