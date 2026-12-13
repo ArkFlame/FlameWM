@@ -1477,6 +1477,22 @@ impl ShellLoop {
         // the cached rect. `dock_settings_key` is the key `sync_dock`
         // stamps when it rebuilds the frame from current settings, so
         // refuse until a sync has done so.
+        //
+        // E175: sync once here instead of refusing outright. The only caller
+        // is the right-click release, which first calls `close_dock_menu`;
+        // closing an open menu nulls the key, so the gate below would refuse
+        // every slot-switch (and any open racing the first settings apply,
+        // where `settings_cache.is_some()` flips) even though an ordinary
+        // sync would re-stamp the current key. `sync_dock` early-outs are
+        // still safe: disabled dock, no panel, or no output leaves the key
+        // unstamped and the gate refuses.
+        if self.dock_settings_key != Some((self.settings_revision, self.settings_cache.is_some())) {
+            self.sync_dock(
+                runtime,
+                flamewm_shell::runtime::ChangedDomains::default(),
+                false,
+            );
+        }
         if self.dock_settings_key != Some((self.settings_revision, self.settings_cache.is_some())) {
             return;
         }
