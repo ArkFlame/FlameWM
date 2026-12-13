@@ -895,7 +895,7 @@ pub(super) fn execute() -> Result<(), String> {
                         .is_none_or(|(kind, projected_label)| {
                             *kind != network.kind || projected_label.as_str() != label
                         });
-                    changed.then(|| {
+                    if changed {
                         let tooltip = match network.kind {
                             flamewm_api::system::NetworkKind::Wireless => {
                                 format!("Wi-Fi: {}", network.label)
@@ -903,8 +903,10 @@ pub(super) fn execute() -> Result<(), String> {
                             flamewm_api::system::NetworkKind::Wired => "Ethernet".to_owned(),
                             _ => "Not connected".to_owned(),
                         };
-                        ((network.kind, label.to_owned()), tooltip)
-                    })
+                        Some(((network.kind, label.to_owned()), tooltip))
+                    } else {
+                        None
+                    }
                 };
                 if let Some((network_state, tooltip)) = network_update {
                     let panels = tick_state.borrow().surfaces.panel_handles();
