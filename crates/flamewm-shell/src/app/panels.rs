@@ -229,6 +229,63 @@ impl ShellLoop {
         changed
     }
 
+    /// Cheap signature of everything the task-cell projection reads at the
+    /// `project_panels_partial` call site: snapshot windows (reference, title,
+    /// app id, state, sticky/focused, workspace, output, state generation,
+    /// unresponsive/skip-taskbar/attention), panel task entries and pinned
+    /// apps, `self.task_progress`, and the pressed task slot
+    /// (`self.task_press_target.0`). No hovered task slot is available at this
+    /// call site (`dock_hover` is the dock, hover styling is backend `:hover`),
+    /// so none is hashed. Equal signature therefore proves no window,
+    /// progress, app-id or title input moved since the last task projection.
+    fn task_cells_signature_of(&self, snapshot: &ShellSnapshot) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        snapshot.windows.len().hash(&mut hasher);
+        for window in &snapshot.windows {
+            window.reference.id.hash(&mut hasher);
+            window.reference.generation.hash(&mut hasher);
+            window.title.hash(&mut hasher);
+            window.app_id.hash(&mut hasher);
+            (window.state as u8).hash(&mut hasher);
+            window.sticky.hash(&mut hasher);
+            window.focused.hash(&mut hasher);
+            window.workspace.index.hash(&mut hasher);
+            window.workspace.revision.hash(&mut hasher);
+            window.output.hash(&mut hasher);
+            window.state_generation.hash(&mut hasher);
+            window.unresponsive.hash(&mut hasher);
+            window.skip_taskbar.hash(&mut hasher);
+            window.attention.hash(&mut hasher);
+        }
+        snapshot.panels.tasks.len().hash(&mut hasher);
+        for task in &snapshot.panels.tasks {
+            task.id.hash(&mut hasher);
+            task.app_id.hash(&mut hasher);
+            match task.kind {
+                flamewm_api::panels::TaskEntryKind::PinnedSlot { window } => {
+                    0u8.hash(&mut hasher);
+                    window.hash(&mut hasher);
+                }
+                flamewm_api::panels::TaskEntryKind::Window { window } => {
+                    1u8.hash(&mut hasher);
+                    window.hash(&mut hasher);
+                }
+            }
+            task.order_index.hash(&mut hasher);
+        }
+        for pinned in &snapshot.panels.pinned_apps {
+            pinned.hash(&mut hasher);
+        }
+        self.task_progress.len().hash(&mut hasher);
+        for entry in &self.task_progress {
+            entry.task_id.hash(&mut hasher);
+            entry.progress.percent().hash(&mut hasher);
+        }
+        self.task_press_target.map(|(slot, _)| slot).hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Projects the changed domains into every panel, redraws them and republishes pager cells.
     /// Returns `false` when projection failed; `stage` names the caller in the diagnostic.
     pub(super) fn project_panels_partial(
@@ -238,6 +295,10 @@ impl ShellLoop {
         changed: flamewm_shell::runtime::ChangedDomains,
         stage: &str,
     ) -> bool {
+        // Computed before the disjoint `icon_loader`/`task_icon_caches`
+        // field borrows below: the signature helper takes `&self`.
+        let signature = self.task_cells_signature_of(snapshot);
+        let scope = async_projection::PanelScope::for_changed(changed);
         let loader = &mut self.icon_loader;
         let icon_caches = &mut self.task_icon_caches;
         let items = crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
@@ -246,7 +307,24 @@ impl ShellLoop {
         // (handle, output id) list so the projection can consume the original.
         let redraw_handles: Vec<_> = panel_outputs.iter().map(|(handle, _)| *handle).collect();
         icon_caches.retain(|handle, _| redraw_handles.contains(handle));
-        let projected =
+        // `project_panel_for_changed` is scoped but not separable from this
+        // caller: task slots share its `ChangedDomains` with pager/geometry/
+        // tray, so the task-cell block can only be skipped by skipping the
+        // whole call, and only when task slots are the sole subsystem in
+        // scope. The signature covers the window/progress/title/app inputs
+        // `projection_changed.windows` cannot isolate (it is also forced for
+        // progress/panel/app ticks in `refresh_dynamic`); an applications or
+        // forced full-settings reprojection still goes through.
+        let skip_task_cells = scope.task_slots
+            && !scope.pager
+            && !scope.geometry
+            && !scope.tray
+            && !changed.applications
+            && !self.settings_full_reprojection
+            && self.task_cells_signature == Some(signature);
+        let projected: Result<(), String> = if skip_task_cells {
+            Ok(())
+        } else {
             projection::for_each_panel_record(snapshot, panel_outputs, |handle, view| {
                 runtime.with_document(handle, |document| {
                     async_projection::project_panel_for_changed(
@@ -258,7 +336,8 @@ impl ShellLoop {
                         changed,
                     )
                 })
-            });
+            })
+        };
         if let Err(error) = &projected {
             crate::log_limit::emit(
                 "panel projection failed",
@@ -270,14 +349,19 @@ impl ShellLoop {
                 flamewm_shell::runtime::ProjectionKind::Partial,
             )
             .increment();
+            // Only a pass that actually projected task slots may record the
+            // signature; a tray/pager/geometry-only pass must not mark
+            // unprojected task inputs as painted.
+            if scope.task_slots && !skip_task_cells {
+                self.task_cells_signature = Some(signature);
+            }
             // `project_panel_for_changed` is a no-op when the scope is
             // `none` (no windows/workspaces/system/panels domain), so a
             // redraw would repaint unchanged panel surfaces. Current
             // callers pass a non-empty scope; this gate keeps a future
             // empty-scope caller from forcing a redraw-all. The pager
             // publish below and caller trailing updates are unaffected.
-            let scope_none = async_projection::PanelScope::for_changed(changed)
-                == async_projection::PanelScope::none();
+            let scope_none = scope == async_projection::PanelScope::none();
             if !scope_none {
                 for handle in &redraw_handles {
                     let _ = runtime.redraw(*handle);
@@ -400,6 +484,7 @@ impl ShellLoop {
         };
         // Newly created panels start with fresh template documents.
         self.clock_text_cache.clear();
+        self.task_cells_signature = None;
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.
         if let Some(tray) = self.tray.as_ref() {
