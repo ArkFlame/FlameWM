@@ -51,6 +51,7 @@ PUSH 95-100: succeeded through `0e40858` (settings tokens, secondary css,
 lock rerun_tree, artifact parity).
 PUSH 101-103: succeeded through `e88ef3f` (codec gates, tick BT stop).
 PUSH 104-109: succeeded through `954612d` (codec bounds, BT same_view fix).
+PUSH 110-112: succeeded through `e278dce` (discovering bumps, NM interface).
 PUSH 110-111: succeeded through `d8c3aba` (discovering bumps, NM interface signals).
 PUSH 104-107: succeeded through `2a90b4e` (BT reopen/flag, codec bounds).
 PUSH 104-105: succeeded through `c19629c` (BT reopen preserve, codec bounds).
