@@ -463,6 +463,13 @@ impl PowerProvider {
                 _ => {}
             }
         }
+        if !snapshot.present {
+            snapshot.percent = None;
+            snapshot.state = PowerState::Unknown;
+            snapshot.time_to_empty_secs = None;
+            snapshot.time_to_full_secs = None;
+            snapshot.power_rate_mw = None;
+        }
         // Estimates from an earlier state (or a non-flow state) are stale; an
         // estimate carried by this same dictionary is fresh and survives.
         let transitioned = snapshot.state != previous_state;
