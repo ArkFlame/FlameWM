@@ -280,6 +280,28 @@ pub fn route_helper_event(
         }
         return true;
     }
+    if action == "__flamewm.ui.key"
+        && event.action.phase == ActionPhase::Press
+        && surfaces.open == Some(QuickControlKind::Calendar)
+    {
+        if let Some(payload) = event.action.text.as_deref() {
+            if let Some((_, key)) = flamewm_shell::launcher::parse_typed_key(payload) {
+                let calendar_action = match key {
+                    "PageUp" => Some("calendar.prev"),
+                    "PageDown" => Some("calendar.next"),
+                    "Home" => Some("calendar.today"),
+                    _ => None,
+                };
+                if let Some(calendar_action) = calendar_action {
+                    snapshot
+                        .calendar
+                        .apply(calendar_action, crate::projection::local_date());
+                    *reprojection = true;
+                    return true;
+                }
+            }
+        }
+    }
     // A drag owns the pointer until release: motion keeps routing to the grabbed
     // slot even when the pointer leaves its track; release or close ends it.
     match event.action.phase {
