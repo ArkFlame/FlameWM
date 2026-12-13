@@ -301,21 +301,7 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
         .skip(page * NETWORK_SLOT_COUNT)
         .take(NETWORK_SLOT_COUNT)
         .enumerate()
-        .map(|(slot, access_point)| NetworkRowView {
-            slot,
-            path: access_point.path.clone(),
-            interface: access_point.interface.clone(),
-            label: if access_point.ssid.is_empty() {
-                "Hidden network".to_owned()
-            } else {
-                access_point.ssid.clone()
-            },
-            strength_percent: access_point.strength_percent.min(100),
-            secured: access_point.secured,
-            security: access_point.security,
-            known: access_point.known,
-            connected: is_connected_path(network, &access_point.path),
-        })
+        .map(|(slot, access_point)| visible_row(slot, network, access_point))
         .collect();
     Some(NetworkPopoverView {
         connected_label: popover.details.clone(),
