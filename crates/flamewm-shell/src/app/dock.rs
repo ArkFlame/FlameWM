@@ -1469,6 +1469,17 @@ impl ShellLoop {
         if self.refuse_popup_on_inconsistent_geometry().is_some() {
             return;
         }
+        // E174: the fresh `place` below reads output rect/scale and panel
+        // geometry from the current snapshot, but `frame` and the taskbar
+        // inset gate come from cached fields. A settings change (edge, icon
+        // size, taskbar enabled) that has not been synced yet would make
+        // those cached inputs stale while the recomputation still matches
+        // the cached rect. `dock_settings_key` is the key `sync_dock`
+        // stamps when it rebuilds the frame from current settings, so
+        // refuse until a sync has done so.
+        if self.dock_settings_key != Some((self.settings_revision, self.settings_cache.is_some())) {
+            return;
+        }
         let Some((frame, rect, ..)) = self.dock_last.as_ref() else {
             return;
         };
