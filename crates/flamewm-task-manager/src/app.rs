@@ -1102,7 +1102,10 @@ impl Application {
                     self.search_active = true;
                     self.context = false;
                 }
-                "tm.refresh" => self.message = "Live data refreshes every second".into(),
+                "tm.refresh" => {
+                    let _ = self.actions.try_send(WorkerMsg::RefreshNow);
+                    self.message = "Refreshing process data".into();
+                }
                 "tm.cancel" => {
                     self.context = false;
                     self.confirm = None;
@@ -1171,6 +1174,10 @@ impl Application {
             }
         } else {
             match name.as_str() {
+                "f5" => {
+                    let _ = self.actions.try_send(WorkerMsg::RefreshNow);
+                    self.message = "Refreshing process data".into();
+                }
                 "f3" | "/" => self.search_active = true,
                 "f" if key
                     .modifiers

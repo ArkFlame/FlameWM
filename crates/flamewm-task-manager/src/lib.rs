@@ -71,6 +71,7 @@ impl ProcessRequest {
 enum WorkerMsg {
     Action(ProcessRequest),
     VisibilityChanged,
+    RefreshNow,
     /// Focus or input returned after a focus loss: sample now, then return to the focused
     /// cadence. Sent on a real `FocusGained` and, as a fallback, on the first `Action`/`Key`
     /// after a loss (a grab can filter the focus notification out).
@@ -234,7 +235,7 @@ pub fn run() -> Result<(), String> {
                         }
                         // Input after a focus loss: take the sample now instead of waiting out the
                         // slow unfocused interval.
-                        Ok(WorkerMsg::FocusRegained) => break,
+                        Ok(WorkerMsg::FocusRegained | WorkerMsg::RefreshNow) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         // The UI side is gone: exit now instead of arming a final timed sleep.
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'sampler,
