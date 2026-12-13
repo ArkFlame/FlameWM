@@ -886,18 +886,28 @@ fn retained_source_by_id(
 ) -> Option<flamewm_api::Rect> {
     runtime
         .node_device_rect_by_id(panel, source_id)
+        // Reject a zero-area node before conversion: `to_api_rect` guarantees a
+        // positive size, so a filter after the conversion could never reject.
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .map(|rect| to_api_rect(rect.x, rect.y, rect.width, rect.height))
-        .filter(|rect| rect.width > 0 && rect.height > 0)
 }
 
 /// Render-space device rect (f32 root space) -> API integer rect.
 /// Inferred render rect type; this crate names no render-core type.
 fn to_api_rect(x: f32, y: f32, width: f32, height: f32) -> flamewm_api::Rect {
+    // Root space is signed (an output left of the primary has negative coordinates) and
+    // fractional under a fractional output scale. `as i32` truncates toward zero, moving a
+    // negative origin right by up to a pixel, and drops a partially covered far edge.
+    // Floor the near edge and ceil the far edge so the integer rect covers the source.
+    let left = x.floor();
+    let top = y.floor();
+    let right = (x + width).ceil();
+    let bottom = (y + height).ceil();
     flamewm_api::Rect::new(
-        x as i32,
-        y as i32,
-        width.max(1.0) as i32,
-        height.max(1.0) as i32,
+        left as i32,
+        top as i32,
+        (right - left).max(1.0) as i32,
+        (bottom - top).max(1.0) as i32,
     )
 }
 
