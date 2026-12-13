@@ -93,29 +93,15 @@ pub(crate) fn stat_ppid_pgrp_session(stat: &str) -> Option<(u32, u32, u32)> {
 /// yields the whole line when it is absent, which could align the pid token as the state.
 /// A truncated line or an overflowing field yields `false`, failing closed.
 fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -> bool {
-    // Parse ppid, pgrp, session, and tty_nr (fields 4-7) strictly up front:
-    // a truncated line or an overflowing field fails closed even on the
-    // direct-child branch, matching the doc comment above.
-    let mut fields = stat_fields_after_state(stat);
-    let mut next_u32 = || -> Option<u32> {
-        fields
-            .as_mut()
-            .and_then(|f| f.next())
-            .and_then(|f| f.parse().ok())
-    };
-    let Some(ppid) = next_u32() else {
+    // Parse ppid, pgrp, session (shared fields 4-6) and tty_nr (field 7)
+    // strictly up front: a truncated line or an overflowing field fails
+    // closed even on the direct-child branch, matching the doc comment above.
+    let Some((ppid, _pgrp, session)) = stat_ppid_pgrp_session(stat) else {
         return false;
     };
-    let Some(_pgrp) = next_u32() else {
-        return false;
-    };
-    let Some(session) = next_u32() else {
-        return false;
-    };
-    let Some(tty) = fields
-        .as_mut()
-        .and_then(|f| f.next())
-        .and_then(|f| f.parse::<u64>().ok())
+    let Some(tty) = stat_fields_after_state(stat)
+        .and_then(|mut fields| fields.nth(3))
+        .and_then(|token| token.parse::<u64>().ok())
     else {
         return false;
     };
@@ -128,6 +114,8 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -
     session == pid && tty_dev.is_none_or(|dev| tty == dev)
 }
 
+/// Only field 4: the ancestor walk needs no other field, so a truncated or
+/// overflowing pgrp/session must not fail it (unlike the strict triple above).
 fn stat_ppid(stat: &str) -> Option<u32> {
     stat_fields_after_state(stat)?.next()?.parse().ok()
 }

@@ -469,11 +469,7 @@ fn hangup_then_reap_with_master(
 fn stat_group_fields(pid: rustix::process::Pid) -> Option<(u32, u32, u32)> {
     let raw = pid.as_raw_nonzero()?.get();
     let stat = std::fs::read_to_string(format!("/proc/{raw}/stat")).ok()?;
-    parse_stat_group_fields(&stat)
-}
-
-fn parse_stat_group_fields(stat: &str) -> Option<(u32, u32, u32)> {
-    crate::session::stat_ppid_pgrp_session(stat)
+    crate::session::stat_ppid_pgrp_session(&stat)
 }
 
 /// Our direct child still leading its session (ppid == us, pgrp == session == pid).
