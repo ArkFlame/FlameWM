@@ -304,16 +304,15 @@ impl ShellLoop {
         // arms defer the settle past the cap forever. `ZONE_SETTLE_FIRST` is
         // only touched from this tick, which runs on the single reactor
         // thread that owns the shell state, so the thread-local is shared.
-        let settled = self.zone_settle_at.is_some_and(|at| {
-            now_instant >= at
-                || ZONE_SETTLE_FIRST.with(|first| {
-                    first.get().is_some_and(|first| {
-                        first
-                            .checked_add(ZONE_SETTLE_CAP)
-                            .is_some_and(|cap| now_instant >= cap)
-                    })
+        let cap_due = self.zone_settle_at.is_some()
+            && ZONE_SETTLE_FIRST.with(|first| {
+                first.get().is_some_and(|first| {
+                    first
+                        .checked_add(ZONE_SETTLE_CAP)
+                        .is_some_and(|cap| now_instant >= cap)
                 })
-        });
+            });
+        let settled = cap_due || self.zone_settle_at.is_some_and(|at| now_instant >= at);
         if settled {
             self.zone_settle_at = None;
             ZONE_SETTLE_FIRST.with(|first| first.set(None));
@@ -326,10 +325,18 @@ impl ShellLoop {
         // change already forces the clock, so the cap only bounds deferral of
         // this final re-read; at the cap it fires, clears, and samples the
         // then-current offset. `publish_wake` already carries `zone_settle_at`.
+        // On a cap-fire tick that sample is terminal: `zone_offset_changed`
+        // has just stored the current offset and this tick is already forced,
+        // so re-arming a fresh episode for a change sampled on the same tick
+        // would re-force the clock one settle window later (and chain under
+        // repeated flapping). A later change starts a new episode normally.
         let zone_changed = zone_offset_changed(&local_now);
         if zone_changed {
-            let first = zone_settle_first(now_instant, self.zone_settle_at);
-            self.zone_settle_at = Some((now_instant + ZONE_SETTLE).min(first + ZONE_SETTLE_CAP));
+            if !cap_due {
+                let first = zone_settle_first(now_instant, self.zone_settle_at);
+                self.zone_settle_at =
+                    Some((now_instant + ZONE_SETTLE).min(first + ZONE_SETTLE_CAP));
+            }
         } else if let Some(at) = self.zone_settle_at {
             // An arm from `set_auto_time_zone` between ticks obeys the same cap.
             let first = zone_settle_first(now_instant, Some(at));
