@@ -197,13 +197,21 @@ impl RuntimeDocument {
             .get(&index)
             .is_some_and(|slot| slot.family.is_some());
         let changed = had_family || resolved.is_some();
-        self.text_families.insert(
-            index,
-            TextFamilySlot {
-                requested,
-                family: resolved,
-            },
-        );
+        // An empty request resolves to `None` without running `fc-match`, so
+        // dropping the slot is a cheap repeat-clear and does not retain an
+        // empty map entry per touched node. Non-empty slots stay so a repeat
+        // of an unresolved name remains free.
+        if requested.is_empty() && resolved.is_none() {
+            self.text_families.remove(&index);
+        } else {
+            self.text_families.insert(
+                index,
+                TextFamilySlot {
+                    requested,
+                    family: resolved,
+                },
+            );
+        }
         if changed {
             self.touch_paint();
         }
