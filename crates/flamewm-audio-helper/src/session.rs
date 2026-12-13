@@ -74,11 +74,13 @@ pub fn serve(
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         };
+        let mut ack_published = false;
         if std::mem::take(&mut first) && !backend.wait_until_ready(ready_wait) {
             eprintln!("flamewm-audio-helper: PulseAudio not ready after {ready_wait:?}");
             // Record the absent backend immediately so the shell degrades its volume controls
             // even when the first request is not a `get` and no write is ever attempted.
             publish(&backend.snapshot());
+            ack_published = true;
         }
         match parse_request(&line) {
             Ok(AudioRequest::Get) => publish(&backend.snapshot()),
@@ -110,7 +112,16 @@ pub fn serve(
                     reconcile(backend, publish);
                 }
             },
-            Err(error) => eprintln!("flamewm-audio-helper: {error}"),
+            Err(error) => {
+                eprintln!("flamewm-audio-helper: {error}");
+                // A line that does not parse (for example a percent outside `u8`) never reaches
+                // a write, so reconcile here: the shell's generation-keyed optimistic slider
+                // state gets its final ack with the true level instead of staying pending.
+                // Skipped only when the failed first ready wait already published for this line.
+                if !ack_published {
+                    reconcile(backend, publish);
+                }
+            }
         }
     }
 }
