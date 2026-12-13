@@ -478,7 +478,10 @@ impl ShellLoop {
         // Fellow shared-slot writers (toast, tray, image) min-merge against the
         // slot instead of overwriting it, so an earlier deadline they published
         // since the last tick must survive this publish too; a plain set here
-        // would clobber it with a later shell deadline and miss that wake. A
+        // would clobber it with a later shell deadline and miss that wake. The
+        // badge tick in `startup.rs` does the same (`old.min(next)`), and its
+        // retry timer arms `register_timer` rather than writing this slot, so
+        // neither badge path can clobber an earlier shell deadline. A
         // still-future slot value is therefore a candidate below. Past values
         // are excluded: they already forced this tick (the reactor saturates
         // an overdue deadline to a zero timeout), their owners progress on it,
