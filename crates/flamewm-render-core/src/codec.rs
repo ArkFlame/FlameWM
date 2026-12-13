@@ -120,6 +120,11 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     }
 
     // Each variable is at least a string length (4) plus a color (4).
+    // Fail fast when the declared count cannot fit in the remaining input.
+    let remaining = reader.bytes.len().saturating_sub(reader.cursor);
+    if variable_count > remaining / 8 {
+        return Err("compiled document is truncated".to_string());
+    }
     let mut variables = Vec::with_capacity(reader.bounded_capacity(variable_count, 8));
     for _ in 0..variable_count {
         variables.push(ColorVariable {
@@ -128,7 +133,13 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         });
     }
 
-    // Each asset is at least a string length (4) plus width/height/byte count (12).
+    // Each asset is at least a string length (4) plus width/height/byte count (12);
+    // pixel bytes can be zero when width*height is zero, in every version.
+    // Fail fast when the declared count cannot fit in the remaining input.
+    let remaining = reader.bytes.len().saturating_sub(reader.cursor);
+    if asset_count > remaining / 16 {
+        return Err("compiled document is truncated".to_string());
+    }
     let mut assets = Vec::with_capacity(reader.bounded_capacity(asset_count, 16));
     for _ in 0..asset_count {
         let source = reader.string(borrow)?;
