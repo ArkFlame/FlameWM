@@ -707,9 +707,12 @@ impl X11App {
                         // the same retained node. Dispatch on each motion and let semantic
                         // owners deduplicate unchanged state. Only changes of hovered node
                         // force a renderer redraw; actual document mutations carry damage.
-                        if let Some(index) = hover
-                            .filter(|_| hover_dispatch_needed(changed, HOVER_OWNERS_TRACK_POSITION))
-                        {
+                        if let Some(index) = hover.filter(|index| {
+                            let owner_tracks_position = hover_owner_tracks_position(
+                                &document.document.nodes[index as usize].action,
+                            );
+                            hover_dispatch_needed(changed, owner_tracks_position)
+                        }) {
                             let mut event = action_event(
                                 document.ui_scale(),
                                 ActionPhase::Hover,
@@ -1227,10 +1230,32 @@ pub(crate) fn motion_needs_repaint(hover_changed: bool) -> bool {
     hover_changed
 }
 
-/// Hover owners that need every pointer position (radial wheels, terminal pointer). No owner flag
-/// exists yet, so every hover dispatches; a position-insensitive owner can clear this to skip
-/// dispatch while the hovered node is unchanged.
+/// Default for hover owners that need every pointer position (radial wheels, terminal pointer,
+/// dock magnification, drags and scrolls): every hover dispatches. `hover_owner_tracks_position`
+/// clears it only for owners proven to key on the node identity alone.
 pub(crate) const HOVER_OWNERS_TRACK_POSITION: bool = true;
+
+/// Whether the owner behind a node action needs a Hover dispatch per pointer position. The
+/// Start/launcher panel rows encode their slot or row in the action and their handlers ignore
+/// the coordinates, deduplicating by identity (`hover_start_slot`, `hover_start_session_row`,
+/// `LauncherModel::hover_slot`), so an unchanged hovered node owes them nothing. Every other
+/// owner keeps per-motion dispatch: the radial wheel derives its sector from the coordinates
+/// within one node, the dock derives its magnified slot likewise, and terminal/drag/scroll
+/// owners extend by cell from the pointer position.
+pub(crate) fn hover_owner_tracks_position(action: &str) -> bool {
+    let position_independent = action.starts_with("launcher.app.")
+        || action.starts_with("start.app.")
+        || matches!(
+            action,
+            "start-session-lock"
+                | "start-session-logout"
+                | "start-session-suspend"
+                | "start-session-hibernate"
+                | "start-session-reboot"
+                | "start-session-shutdown"
+        );
+    !position_independent && HOVER_OWNERS_TRACK_POSITION
+}
 
 /// Whether a motion over a node must dispatch a Hover action. A moved hover always dispatches;
 /// an unchanged hover only when its owner needs per-position updates.
