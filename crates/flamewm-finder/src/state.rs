@@ -6,11 +6,16 @@ use super::*;
 /// most one position per indexed entry, so this bounds the retained positions.
 const HITS_HISTORY_LIMIT: usize = 8;
 
-/// Canonical cache key for a parsed query: length-prefixed terms, types and scope in order.
+/// Canonical cache key for a parsed query: length-prefixed terms, types and scope.
 ///
 /// `Query::parse` collapses whitespace runs, lowercases terms and `type:` values, drops empty
 /// filters and keeps only the last `in:` scope, so spelling edits that parse alike (`a  b` vs
-/// `a b`, `FOO` vs `foo`) share a key, while token order (`b a`) stays distinct.
+/// `a b`, `FOO` vs `foo`) share a key. Ranking is also order-insensitive where the derived
+/// `PartialEq` on `Query` is not: term scores are summed (`score`) and `type:` filters are a
+/// set membership test (`passes_filters`), so term order, type order and repeated `type:`
+/// filters do not affect hits. Sorting terms and de-duplicating types makes the key cover
+/// every result-relevant field and nothing else; repeated terms are kept because each one
+/// adds its score again.
 fn query_cache_key(query: &Query) -> String {
     let mut key = String::new();
     let mut push = |tag: u8, value: &str| {
@@ -19,10 +24,15 @@ fn query_cache_key(query: &Query) -> String {
         key.push(':');
         key.push_str(value);
     };
-    for term in &query.terms {
+    let mut terms: Vec<&str> = query.terms.iter().map(String::as_str).collect();
+    terms.sort_unstable();
+    for term in terms {
         push(b't', term);
     }
-    for ext in &query.types {
+    let mut types: Vec<&str> = query.types.iter().map(String::as_str).collect();
+    types.sort_unstable();
+    types.dedup();
+    for ext in types {
         push(b'y', ext);
     }
     if let Some(scope) = &query.scope {
@@ -117,6 +127,7 @@ impl Finder {
         // application, session and watcher messages in bursts, and each one used to rescore every
         // entry again for the same text.
         let mut list_changed = false;
+        let parsed_key = query_cache_key(&self.parsed);
         let fresh = if files {
             let view = self.view();
             // The match set does not depend on the second (only the order does), so the pool of
@@ -127,11 +138,10 @@ impl Finder {
             // (`a  b` vs `a b`), surrounding trim, case or filter spelling parse identically
             // and `rank_pool` returns the same hits. Keying on trimmed text missed that
             // reuse (perf only, never wrong hits). `hits_query` holds the canonical key of
-            // the cached parsed query; token order stays in the key, so `b a` still rescans.
-            let reused = same_index
-                && now == self.hits_now
-                && self.hits_parsed == self.parsed
-                && self.hits_query == query_cache_key(&self.parsed);
+            // the cached parsed query, and the key alone decides reuse: derived `Query`
+            // equality is stricter than the key (term/type order and repeated `type:`
+            // filters), so requiring it would miss reuse for hits that rank identically.
+            let reused = same_index && now == self.hits_now && self.hits_query == parsed_key;
             if reused {
                 None
             } else {
@@ -173,7 +183,7 @@ impl Finder {
             if revision == self.hits_revision {
                 // Retire the outgoing pool for widening edits, unless this pass only rescored
                 // the same query (a new second), which would store a duplicate pool.
-                if !self.hits_parsed.is_empty() && self.hits_parsed != self.parsed {
+                if !self.hits_parsed.is_empty() && self.hits_query != parsed_key {
                     let past = self.hits_parsed.clone();
                     let matches = std::mem::take(&mut self.hits_matches);
                     self.hits_history.push((past, matches));
@@ -190,7 +200,7 @@ impl Finder {
             self.hits_parsed.clone_from(&self.parsed);
             self.hits_revision = revision;
             self.hits_now = now;
-            self.hits_query.clone_from(&query_cache_key(&self.parsed));
+            self.hits_query.clone_from(&parsed_key);
         }
         let quick = files && !self.query.trim().is_empty();
         let inputs = QuickInputs {
