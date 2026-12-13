@@ -46,6 +46,29 @@ pub struct Session {
     queued: Arc<AtomicUsize>,
 }
 
+/// Tokens after `state` (stat fields 4..) of a `/proc/<pid>/stat` line. Shared
+/// by every parser in this crate so comm-parenthesis, truncation, and
+/// overflow handling cannot diverge between callers: the last `)` delimits
+/// comm, and a missing delimiter or state token yields `None`.
+fn stat_fields_after_state(stat: &str) -> Option<impl Iterator<Item = &str> + '_> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    fields.next()?;
+    Some(fields)
+}
+
+/// `(ppid, pgrp, session)` (stat fields 4-6), each a strict `u32` parse:
+/// a truncated token or an overflowing field (e.g. pid `0` parses, values
+/// above `u32::MAX` do not) yields `None`, failing closed.
+pub(crate) fn stat_ppid_pgrp_session(stat: &str) -> Option<(u32, u32, u32)> {
+    let mut fields = stat_fields_after_state(stat)?;
+    Some((
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ))
+}
+
 /// Whether `/proc/<pid>/stat` (`pid (comm) state ppid pgrp session ...`) still
 /// describes our PTY child: either it is our direct child, or it is the
 /// session leader `setsid` made it (the `setsid` launcher can fork when it is
@@ -70,14 +93,30 @@ pub struct Session {
 /// yields the whole line when it is absent, which could align the pid token as the state.
 /// A truncated line or an overflowing field yields `false`, failing closed.
 fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -> bool {
-    let Some((_, rest)) = stat.rsplit_once(')') else {
+    // Parse ppid, pgrp, session, and tty_nr (fields 4-7) strictly up front:
+    // a truncated line or an overflowing field fails closed even on the
+    // direct-child branch, matching the doc comment above.
+    let mut fields = stat_fields_after_state(stat);
+    let mut next_u32 = || -> Option<u32> {
+        fields
+            .as_mut()
+            .and_then(|f| f.next())
+            .and_then(|f| f.parse().ok())
+    };
+    let Some(ppid) = next_u32() else {
         return false;
     };
-    let mut fields = rest.split_whitespace();
-    let Some(_state) = fields.next() else {
+    let Some(_pgrp) = next_u32() else {
         return false;
     };
-    let Some(ppid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
+    let Some(session) = next_u32() else {
+        return false;
+    };
+    let Some(tty) = fields
+        .as_mut()
+        .and_then(|f| f.next())
+        .and_then(|f| f.parse::<u64>().ok())
+    else {
         return false;
     };
     if ppid == own_pid {
@@ -86,28 +125,11 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -
     if ppid != 1 && !stat_is_own_ancestor(ppid, own_pid) {
         return false;
     }
-    let Some(_pgrp) = fields.next() else {
-        return false;
-    };
-    let Some(session) = fields
-        .next()
-        .and_then(|field| field.parse::<u32>().ok())
-        .filter(|session| *session == pid)
-    else {
-        return false;
-    };
-    // Next field is tty_nr (7th stat field overall): session was consumed
-    // above, so one more next() lands on it.
-    let tty_matches = fields
-        .next()
-        .and_then(|field| field.parse::<u64>().ok())
-        .is_some_and(|tty| tty_dev.is_none_or(|dev| tty == dev));
-    tty_matches && session == pid
+    session == pid && tty_dev.is_none_or(|dev| tty == dev)
 }
 
 fn stat_ppid(stat: &str) -> Option<u32> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(1)?.parse().ok()
+    stat_fields_after_state(stat)?.next()?.parse().ok()
 }
 
 /// Whether `ancestor` is on this process's parent chain, the only possible

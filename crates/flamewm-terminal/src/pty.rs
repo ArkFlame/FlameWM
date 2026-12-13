@@ -473,13 +473,7 @@ fn stat_group_fields(pid: rustix::process::Pid) -> Option<(u32, u32, u32)> {
 }
 
 fn parse_stat_group_fields(stat: &str) -> Option<(u32, u32, u32)> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let _state = fields.next()?;
-    let ppid = fields.next()?.parse().ok()?;
-    let pgrp = fields.next()?.parse().ok()?;
-    let session = fields.next()?.parse().ok()?;
-    Some((ppid, pgrp, session))
+    crate::session::stat_ppid_pgrp_session(stat)
 }
 
 /// Our direct child still leading its session (ppid == us, pgrp == session == pid).
