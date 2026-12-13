@@ -438,22 +438,32 @@ pub fn item_at(view: &CenterView, index: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// What a key does on the centre. `Focus` moves the Tab stop; the others act on a row.
+/// What a key does on the centre. `Focus` moves the Tab stop; the others dispatch a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     Focus(usize),
+    ClearAll,
     Dismiss { group: usize, item: usize },
     InvokeDefault { group: usize, item: usize },
 }
 
 /// Maps a `__flamewm.ui.key` payload to a centre action. Tab and Shift+Tab walk the rows; Delete
-/// dismisses the focused row; Enter invokes its `default` action, and does nothing without one.
+/// dismisses the focused row, Ctrl+Shift+Delete clears all, and Enter invokes its `default` action.
 #[must_use]
 pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Option<KeyAction> {
     if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, item_count(view)) {
         return Some(KeyAction::Focus(next));
     }
-    let (_, key) = crate::launcher::parse_typed_key(payload)?;
+    let (modifiers, key) = crate::launcher::parse_typed_key(payload)?;
+    if key == "Delete"
+        && modifiers.split('+').any(|modifier| modifier == "Ctrl")
+        && modifiers.split('+').any(|modifier| modifier == "Shift")
+    {
+        return Some(KeyAction::ClearAll);
+    }
+    if key == "Delete" && !modifiers.is_empty() {
+        return None;
+    }
     let index = focus.filter(|index| *index < item_count(view))?;
     let (group, item) = item_at(view, index)?;
     match key {

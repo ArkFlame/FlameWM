@@ -862,8 +862,9 @@ impl NotificationHost {
         }
     }
 
-    /// Keyboard on the open centre: Tab walks rows, Delete dismisses the focused row, Enter invokes
-    /// its default action. Returns whether the key was used.
+    /// Keyboard on the open centre: Tab walks rows, Delete dismisses the focused row,
+    /// Ctrl+Shift+Delete clears all, and Enter invokes its default action.
+    /// Returns whether the key was used.
     fn center_key(&mut self, payload: &str, runtime: &mut SurfaceRuntime) -> bool {
         let Some(action) =
             notification_center::key_action(payload, self.center_focus, &self.center_view)
@@ -871,6 +872,9 @@ impl NotificationHost {
             return false;
         };
         match action {
+            notification_center::KeyAction::ClearAll => {
+                self.apply_center_command(notification_center::Command::Clear, runtime);
+            }
             notification_center::KeyAction::Focus(index) => {
                 self.center_focus = Some(index);
                 self.center_revision = None;

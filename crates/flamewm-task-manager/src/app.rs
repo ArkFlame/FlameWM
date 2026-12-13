@@ -1257,6 +1257,14 @@ impl Application {
                     }
                 }
                 "f9" => self.ask(ConfirmAction::Terminate),
+                "delete"
+                    if key
+                        .modifiers
+                        .iter()
+                        .any(|modifier| modifier.eq_ignore_ascii_case("shift")) =>
+                {
+                    self.ask(ConfirmAction::Kill);
+                }
                 "delete" => self.ask(ConfirmAction::Terminate),
                 _ => (),
             }
