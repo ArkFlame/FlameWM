@@ -2,6 +2,7 @@
 
 use super::layout::PaneNode;
 use super::{App, Tab, View};
+use crate::glyphs::Arm;
 use crate::pty::Launch;
 use crate::screen::char_width;
 use crate::view::Row;
@@ -24,6 +25,68 @@ fn bar_text_run(col: usize, text: &str, fg: u32, bg: Option<u32>, bold: bool) ->
     run
 }
 
+/// Paints a one-cell insertion marker at `col`, splitting the run that covers it. Past the last cell the marker
+/// lands on the last cell instead, so it is always visible.
+fn mark_drop(row: Vec<Run>, col: usize, colour: u32) -> Vec<Run> {
+    let past_end = row
+        .last()
+        .map(|run| run.col + run.cells)
+        .filter(|end| col >= *end);
+    let col = past_end.map_or(col, |end| end.saturating_sub(1));
+    let mut out = Vec::with_capacity(row.len() + 2);
+    let mut marked = false;
+    for run in row {
+        let end = run.col + run.cells;
+        if marked || !(run.col..end).contains(&col) {
+            out.push(run);
+            continue;
+        }
+        let at = col - run.col;
+        if at > 0 {
+            out.push(slice_run(&run, 0, at));
+        }
+        let mut marker = slice_run(&run, at, at + 1);
+        marker.bg = Some(colour);
+        out.push(marker);
+        if at + 1 < run.cells {
+            out.push(slice_run(&run, at + 1, run.cells));
+        }
+        marked = true;
+    }
+    out
+}
+
+/// `run` cut to cells `from..to` (relative to the run), text cut one character per cell.
+fn slice_run(run: &Run, from: usize, to: usize) -> Run {
+    let shape = run.shape.map(|arm| Arm {
+        x0: (arm.x0 - from as f32).max(0.0),
+        x1: (arm.x1 - from as f32).min((to - from) as f32),
+        ..arm
+    });
+    Run {
+        col: run.col + from,
+        cells: to - from,
+        text: run.text.chars().skip(from).take(to - from).collect(),
+        fg: run.fg,
+        bg: run.bg,
+        bold: run.bold,
+        shape,
+    }
+}
+
+/// Index of an element after the element at `from` moved to `to`.
+fn remap_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 /// Inline tab rename in progress: the tab index and the text typed so far.
 pub struct Rename {
     pub tab: usize,
@@ -37,6 +100,32 @@ pub enum Hit {
     Close(usize),
     NewTab,
     Settings,
+}
+
+/// A tab drag in progress: the tab the primary press started on and the insertion slot under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabDrag {
+    /// Index of the dragged tab in the current order.
+    tab: usize,
+    /// Insertion index under the pointer, `0..=tabs.len()`, in the current order.
+    drop: usize,
+}
+
+impl TabDrag {
+    /// Index the tab takes once removed from its slot, or `None` when the drag would not move it.
+    fn target(self) -> Option<usize> {
+        let slot = if self.drop <= self.tab {
+            self.drop
+        } else {
+            self.drop - 1
+        };
+        (slot != self.tab).then_some(slot)
+    }
+
+    /// Whether the bar paints a drop marker for this drag.
+    fn marks(self) -> bool {
+        self.target().is_some()
+    }
 }
 
 /// Grid rows the tab strip takes at the top of the window: 1 when the strip shows, else 0. The strip shows with
@@ -69,6 +158,8 @@ pub(super) struct TabBarCache {
     pub(super) row: Row,
     pub(super) hits: Vec<(usize, usize, Hit)>,
     hover: Option<Hit>,
+    /// Tab drag in progress, kept across rebuilds so a title change does not end it.
+    drag: Option<TabDrag>,
     base_row: Row,
 }
 
@@ -82,8 +173,87 @@ impl TabBarCache {
             row: Row::from(Vec::<Run>::new()),
             hits: Vec::new(),
             hover: None,
+            drag: None,
             base_row: Row::from(Vec::<Run>::new()),
         }
+    }
+
+    /// Rebuilds `row` from `base_row` with the hover fill and the drag drop marker applied. With neither, the
+    /// row stays the shared base allocation, so an idle bar allocates nothing.
+    fn repaint_row(&mut self) {
+        if self.hover.is_none() && !self.drag.is_some_and(TabDrag::marks) {
+            self.row = self.base_row.clone();
+            return;
+        }
+        let selection = self.colours.2;
+        let hover = self.hover.and_then(|hit| {
+            self.hits
+                .iter()
+                .find(|(_, _, candidate)| *candidate == hit)
+                .map(|(start, end, _)| (*start, *end))
+        });
+        let mut row: Vec<Run> = self
+            .base_row
+            .iter()
+            .map(|run| {
+                let mut run = run.clone();
+                if let Some((start, end)) = hover
+                    && run.col < end
+                    && run.col + run.cells > start
+                {
+                    run.bg = Some(selection);
+                }
+                run
+            })
+            .collect();
+        if let Some(drag) = self.drag
+            && drag.marks()
+            && let Some(col) = self.drop_column(drag.drop)
+        {
+            row = mark_drop(row, col, selection);
+        }
+        self.row = Row::from(row);
+    }
+
+    /// Cell column the drop marker for insertion index `drop` is painted at: the slot's first cell, or the last
+    /// tab's last cell for the slot after every tab.
+    fn drop_column(&self, drop: usize) -> Option<usize> {
+        let mut index = 0;
+        let mut last_end = 0;
+        for (start, end, hit) in &self.hits {
+            match hit {
+                Hit::Tab(_) => {
+                    if index == drop {
+                        return Some(*start);
+                    }
+                    index += 1;
+                }
+                Hit::Close(_) => last_end = *end,
+                _ => {}
+            }
+        }
+        last_end.checked_sub(1).filter(|_| index == drop)
+    }
+
+    /// Insertion index for a pointer at column `col`: before the first tab whose midpoint is past it.
+    fn drop_index(&self, col: usize) -> usize {
+        let mut index = 0;
+        let mut start = None;
+        for (from, to, hit) in &self.hits {
+            match hit {
+                Hit::Tab(_) => start = Some(*from),
+                Hit::Close(_) => {
+                    if let Some(from) = start.take() {
+                        if col < from + (*to - from) / 2 {
+                            return index;
+                        }
+                        index += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        index
     }
 }
 
@@ -139,6 +309,8 @@ impl App {
 
     pub fn close_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            // A drag's source and drop indices do not survive a tab leaving the order.
+            self.bar_cache.drag = None;
             if self
                 .rename
                 .as_ref()
@@ -283,7 +455,7 @@ impl App {
             BarShape::Hidden | BarShape::Unbuilt => {}
         }
         let row = Row::from(runs);
-        TabBarCache {
+        let mut cache = TabBarCache {
             shape,
             active: self.active,
             colours,
@@ -291,8 +463,15 @@ impl App {
             row: row.clone(),
             hits,
             hover: None,
+            // A drag outlives a rebuild caused by a title change; a hidden bar or a closed tab ends it.
+            drag: self
+                .bar_cache
+                .drag
+                .filter(|drag| shape == BarShape::Strip && drag.tab < self.tabs.len()),
             base_row: row,
-        }
+        };
+        cache.repaint_row();
+        cache
     }
 
     /// Tab bar layout: labels, the new-tab button and their hit areas on row 0. The tab strip shows only with more
@@ -321,46 +500,109 @@ impl App {
     /// Update only the cached tab-bar row's hover colours; geometry and hit areas remain stable.
     pub(super) fn set_tab_hover(&mut self, col: Option<usize>) -> bool {
         self.tab_bar_cached();
-        let cache = &self.bar_cache;
         let hover = col.and_then(|col| {
-            cache
+            self.bar_cache
                 .hits
                 .iter()
                 .find(|(start, end, _)| (*start..*end).contains(&col))
                 .map(|(_, _, hit)| *hit)
         });
-        if cache.hover == hover {
+        if self.bar_cache.hover == hover {
             return false;
         }
-        let cache = &mut self.bar_cache;
-        cache.hover = hover;
-        let Some(hit) = hover else {
-            cache.row = cache.base_row.clone();
-            return true;
-        };
-        let Some((start, end, _)) = cache
+        self.bar_cache.hover = hover;
+        self.bar_cache.repaint_row();
+        true
+    }
+
+    /// The bar target at column `col`, if a hit area covers it.
+    pub(super) fn tab_hit_at(&mut self, col: usize) -> Option<Hit> {
+        self.tab_bar_cached()
             .hits
             .iter()
-            .find(|(_, _, candidate)| *candidate == hit)
-            .copied()
-        else {
-            cache.hover = None;
-            cache.row = cache.base_row.clone();
-            return true;
+            .find(|(start, end, _)| (*start..*end).contains(&col))
+            .map(|(_, _, hit)| *hit)
+    }
+
+    /// Starts dragging tab `index`, after a primary press landed on it.
+    pub(super) fn begin_tab_drag(&mut self, index: usize) {
+        self.tab_bar_cached();
+        if index < self.tabs.len() {
+            self.bar_cache.drag = Some(TabDrag {
+                tab: index,
+                drop: index,
+            });
+        }
+    }
+
+    /// Whether a tab drag is in progress.
+    pub(super) fn dragging_tab(&self) -> bool {
+        self.bar_cache.drag.is_some()
+    }
+
+    /// Moves the drag's insertion slot to the tab boundary under `col`; only the bar row changes.
+    pub(super) fn drag_tab_to(&mut self, col: usize) -> bool {
+        self.tab_bar_cached();
+        let drop = self.bar_cache.drop_index(col);
+        let (was, now) = {
+            let Some(drag) = &mut self.bar_cache.drag else {
+                return false;
+            };
+            if drag.drop == drop {
+                return false;
+            }
+            let was = drag.marks();
+            drag.drop = drop;
+            (was, drag.marks())
         };
-        let selection = cache.colours.2;
-        cache.row = cache
-            .base_row
-            .iter()
-            .map(|run| {
-                let mut run = run.clone();
-                if run.col < end && run.col + run.cells > start {
-                    run.bg = Some(selection);
-                }
-                run
-            })
-            .collect();
+        // A slot change only repaints while a marker is shown before or after it.
+        if !was && !now {
+            return false;
+        }
+        self.bar_cache.repaint_row();
         true
+    }
+
+    /// Ends a tab drag. `commit` moves the tab to the marked slot; otherwise the drag is cancelled.
+    pub(super) fn finish_tab_drag(&mut self, commit: bool) -> bool {
+        let Some(drag) = self.bar_cache.drag.take() else {
+            return false;
+        };
+        let marked = drag.marks();
+        let moved = commit && drag.target().is_some_and(|to| self.move_tab(drag.tab, to));
+        if moved {
+            // The tab order under the cached hit areas changed: rebuild before the next event reads them.
+            self.bar_cache.shape = BarShape::Unbuilt;
+        } else {
+            self.bar_cache.repaint_row();
+        }
+        self.tab_bar_cached();
+        marked || moved
+    }
+
+    /// Moves tab `from` to `to` (an index after the removal), keeping the active tab and an inline rename on the
+    /// tab they belong to.
+    fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = remap_index(self.active, from, to);
+        if let Some(rename) = &mut self.rename {
+            rename.tab = remap_index(rename.tab, from, to);
+        }
+        true
+    }
+
+    /// Middle click on the bar closes the tab under column `col`.
+    pub(super) fn middle_click_tab(&mut self, col: usize) -> bool {
+        if let Some(Hit::Tab(index) | Hit::Close(index)) = self.tab_hit_at(col) {
+            self.close_tab(index);
+            true
+        } else {
+            false
+        }
     }
 
     /// Ends an inline rename. A blank name clears the custom title, so the shell's title shows again.

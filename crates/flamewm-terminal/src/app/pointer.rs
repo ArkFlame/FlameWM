@@ -1,7 +1,7 @@
 //! Pointer and wheel input: mouse selection, mouse reports to the child, and pane scrollback.
 
 use super::overlay::{MENU, menu_width};
-use super::{App, Pane, View};
+use super::{App, Hit, Pane, View};
 use crate::screen::MouseMode;
 use crate::settings::Command;
 use crate::view::Span;
@@ -120,27 +120,41 @@ impl App {
         let col = (event.x / self.cell_w).floor().max(0.0) as usize;
         // Window row of the first grid row: 1 under the tab strip, 0 when the strip is hidden.
         let strip = self.strip_rows();
+        // A tab drag ends on the primary release wherever the pointer is; only a release on the bar keeps the move.
+        if event.phase == UiActionPhase::Release
+            && event.button == 1
+            && self.finish_tab_drag(row < strip)
+        {
+            return true;
+        }
         if row < strip {
-            let changed = self.set_tab_hover(Some(col));
-            if event.phase == UiActionPhase::Press && event.button == 1 {
-                let hit = self
-                    .tab_bar_cached()
-                    .hits
-                    .iter()
-                    .find(|(start, end, _)| (*start..*end).contains(&col))
-                    .map(|(_, _, hit)| *hit);
-                if let Some(hit) = hit {
-                    self.tab_hit(hit);
-                    return true;
+            match (event.phase, event.button) {
+                (UiActionPhase::Press, 1) => {
+                    if let Some(hit) = self.tab_hit_at(col) {
+                        self.tab_hit(hit);
+                        if let Hit::Tab(index) = hit {
+                            self.begin_tab_drag(index);
+                        }
+                        return true;
+                    }
                 }
+                (UiActionPhase::Motion, 1) if self.dragging_tab() => return self.drag_tab_to(col),
+                (UiActionPhase::Release, 2) => return self.middle_click_tab(col),
+                _ => {}
             }
-            return changed;
+            return self.set_tab_hover(Some(col));
         }
         let hover_changed = if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion) {
             self.set_tab_hover(None)
         } else {
             false
         };
+        // A tab drag that left the bar stays a bar gesture: its motion must not reach pane mouse handling.
+        if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion)
+            && self.dragging_tab()
+        {
+            return hover_changed;
+        }
         if let (View::Settings(settings), UiActionPhase::Hover | UiActionPhase::Motion) =
             (&mut self.view, event.phase)
         {
