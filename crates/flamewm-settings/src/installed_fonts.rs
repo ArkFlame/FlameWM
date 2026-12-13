@@ -353,6 +353,10 @@ pub(crate) fn scan_installed_fonts(current: &str) -> FontScan {
 
 /// Resolves the configured family against what is really installed. A blank value or one that is not installed
 /// falls back to the default; the page reports the fallback instead of pretending the choice is active.
+///
+/// Deliberately a linear scan: `installed` is the deduplicated family list, callers resolve only when projecting
+/// the Fonts page (event-driven, not per paint), and `FontScan` is borrowed immutably there with no generation
+/// or cache field, so caching would need interior mutability for a scan that already short-circuits on a hit.
 pub(crate) fn resolve_active_family(configured: &str, installed: &[InstalledFont]) -> ActiveFamily {
     let wanted = configured.trim();
     if wanted.is_empty() {
