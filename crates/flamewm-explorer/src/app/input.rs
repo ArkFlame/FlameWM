@@ -41,6 +41,26 @@ mod rubber_rows_tests {
 }
 
 impl ExplorerApp {
+    /// Scroll one row when an active drag reaches the list edge, retaining its latest pointer
+    /// position so marquee selection is recalculated against the updated viewport.
+    fn drag_autoscroll(&mut self,x:f32,y:f32) {
+        let top=list_top(self.model.tabs.len()>1);
+        let bottom=(self.window.1-STATUS_STRIP_HEIGHT).max(top);
+        let delta=if y<top+24.0 {-1} else if y>bottom-24.0 {1} else {return};
+        let rows=self.visible_rows();
+        let scrolled={
+            let tab=self.model.tab_mut();
+            let before=tab.window_start(rows);
+            tab.scroll_by(delta,rows);
+            tab.window_start(rows)!=before
+        };
+        if scrolled && let Some((start,_))=self.rubber {
+            let point=self.clamp_to_list(x,y);
+            self.rubber=Some((start,point));
+            self.model.tab_mut().band_update(rubber_rows(start,point,top,rows),rows);
+        }
+    }
+
     /// Clamps a rubber-band point into the file list: right of the sidebar, below the header, above the status strip.
     pub(crate) fn clamp_to_list(&self,x:f32,y:f32)->(f32,f32) {
         let top=list_top(self.model.tabs.len()>1);
@@ -149,7 +169,8 @@ impl ExplorerApp {
                 },
                 UiActionPhase::Motion => {
                     let active=self.row_drag.as_mut().is_some_and(|drag|drag.motion(e.x,e.y));
-                    let outside=!(0.0..self.window.0).contains(&e.x)||!(0.0..self.window.1).contains(&e.y);                    if active && outside {
+                    let outside=!(0.0..self.window.0).contains(&e.x)||!(0.0..self.window.1).contains(&e.y);
+                    if active && outside {
                         // Leaving the window turns the row drag into an XDND drag of the same files.
                         if let Some(drag)=self.row_drag.take() {
                             self.drop_folder=None;
@@ -157,6 +178,7 @@ impl ExplorerApp {
                             self.file_drag_out=Some(self.drag_files(&drag));
                         }
                     } else if active {
+                        self.drag_autoscroll(e.x,e.y);
                         let target=self.drop_target_at(e.x,e.y);
                         self.drop_folder.clone_from(&target);
                         self.spring_hover(target);
@@ -199,8 +221,9 @@ impl ExplorerApp {
                         self.model.tab_mut().band_begin(e.ctrl_down() || e.shift_down());
                     },
                     UiActionPhase::Motion => if let Some((start,_))=self.rubber {
-                        let p=self.clamp_to_list(e.x,e.y);
-                        self.rubber=Some((start,p));
+                        self.rubber=Some((start,self.clamp_to_list(e.x,e.y)));
+                        self.drag_autoscroll(e.x,e.y);
+                        let p=self.rubber.map_or_else(||self.clamp_to_list(e.x,e.y),|(_,p)|p);
                         let top=list_top(self.model.tabs.len()>1);
                         let rows=self.visible_rows();
                         self.model.tab_mut().band_update(rubber_rows(start,p,top,rows),rows);
