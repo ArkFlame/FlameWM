@@ -10,7 +10,12 @@ use crate::resource_supervisor::{HotGroupProof, RecoveryProof, RestoreProof};
 pub enum Unsupported {
     /// No resource backend has been installed.
     BackendUnavailable,
+    /// The systemd manager is older than the release supporting CPU quota properties.
+    SystemdQuotaVersion,
 }
+
+/// First systemd release supporting CPU quota properties used by this backend.
+pub const SYSTEMD_QUOTA_MIN_VERSION: u64 = 242;
 
 /// Observed resource backend capabilities.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +227,8 @@ pub enum Outcome {
     Created(OwnedUnit),
     /// A mutation was applied.
     Applied,
+    /// The requested operation is unsupported by the observed backend version.
+    Unsupported(Unsupported),
     /// The operation failed.
     Failed(Reason),
 }

@@ -14,7 +14,7 @@ use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisp
 use crate::mpris::retry_delay;
 use crate::resource_backend::{
     BackendError, Capabilities, Completion, MAX_IN_FLIGHT, Op, Outcome, OwnedUnit, Reason,
-    ResourceBackend, Ticket, UnitId, UnitProps, Unsupported,
+    ResourceBackend, Ticket, UnitId, UnitProps, Unsupported, SYSTEMD_QUOTA_MIN_VERSION,
 };
 use crate::resource_systemd::{
     JobRemoved, Prop, UnitCpuProps, get_property_message, parse_cpu_props, parse_job_removed,
@@ -46,6 +46,7 @@ pub struct SystemdResourceBackend {
     in_flight: Vec<InFlight>,
     completed: Vec<Completion>,
     early_jobs: Vec<JobRemoved>,
+    systemd_version: Option<Option<String>>,
 }
 
 /// One submitted operation awaiting a reply or a job completion.
@@ -124,6 +125,7 @@ impl SystemdResourceBackend {
             in_flight: Vec::new(),
             completed: Vec::new(),
             early_jobs: Vec::new(),
+            systemd_version: None,
         };
         backend.try_connect(0);
         Ok(backend)
@@ -159,6 +161,8 @@ impl SystemdResourceBackend {
         if self.pump.take().is_none() {
             return;
         }
+        // The replacement bus connection may reach a restarted manager with a different version.
+        self.systemd_version = None;
         self.early_jobs.clear();
         for entry in self.in_flight.drain(..) {
             self.completed.push(Completion {
@@ -326,6 +330,7 @@ impl SystemdResourceBackend {
                 self.await_job(ticket, deadline_ms, unit, job);
             }
             (Stage::Probe, true, Payload::Version(version)) => {
+                self.systemd_version = Some(version.clone());
                 self.finish(ticket, Outcome::Capabilities(capabilities(version)));
             }
             (
@@ -452,6 +457,33 @@ impl ResourceBackend for SystemdResourceBackend {
         }
         let ticket = Ticket(self.next_ticket);
         self.next_ticket = self.next_ticket.wrapping_add(1);
+        if matches!(&op, Op::Probe { .. }) {
+            if let Some(version) = &self.systemd_version {
+                self.finish(ticket, Outcome::Capabilities(capabilities(version.clone())));
+                return Ok(ticket);
+            }
+        }
+        if matches!(&op, Op::SetQuota { .. } | Op::RestoreQuota { .. }) {
+            let version = self
+                .systemd_version
+                .as_ref()
+                .and_then(Option::as_deref)
+                .and_then(leading_number);
+            match version {
+                Some(major) if major >= SYSTEMD_QUOTA_MIN_VERSION => {}
+                Some(_) => {
+                    self.finish(
+                        ticket,
+                        Outcome::Unsupported(Unsupported::SystemdQuotaVersion),
+                    );
+                    return Ok(ticket);
+                }
+                None => {
+                    self.finish(ticket, FAILED);
+                    return Ok(ticket);
+                }
+            }
+        }
         match Self::build(op) {
             Ok((message, stage)) => self.dispatch(ticket, None, message, stage),
             Err(result) => self.finish(ticket, result),
@@ -578,4 +610,10 @@ fn capabilities(version: Option<String>) -> Capabilities {
         delegated_cpu,
         systemd_version: version,
     }
+}
+
+/// Parses the leading decimal digits of a systemd version such as `256.5-1ubuntu1`.
+fn leading_number(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }

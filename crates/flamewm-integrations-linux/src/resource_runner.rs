@@ -284,12 +284,16 @@ enum Pending {
     Set { unit: UnitId, weight: u16 },
     /// Restoration of a leased unit's original weight.
     Restore { unit: UnitId },
+    /// Read-back before restoring a leased weight.
+    RestoreRead { unit: UnitId },
     /// Read-back of a unit that requested a quota. The write waits for its validation.
     QuotaRead { unit: UnitId },
     /// Quota write for a unit whose write-ahead record has been journaled.
     QuotaSet { unit: UnitId },
     /// Restoration of a quota lease by clearing its quota.
     QuotaClear { unit: UnitId },
+    /// Read-back before restoring a quota lease.
+    QuotaRestoreRead { unit: UnitId },
     /// Read-back of a scope named by a snapshot. It is adopted only if its control group matches
     /// `identity`, the same check a lease needs.
     Adopt { name: String, identity: String },
@@ -302,9 +306,11 @@ impl Pending {
             Self::Read { unit, .. }
             | Self::Set { unit, .. }
             | Self::Restore { unit }
+            | Self::RestoreRead { unit }
             | Self::QuotaRead { unit }
             | Self::QuotaSet { unit }
-            | Self::QuotaClear { unit } => Some(unit),
+            | Self::QuotaClear { unit }
+            | Self::QuotaRestoreRead { unit } => Some(unit),
             Self::Adopt { .. } => None,
         }
     }
@@ -908,6 +914,54 @@ impl Runner {
                         }
                     }
                 }
+                Pending::RestoreRead { unit } => {
+                    if self.targets.contains_key(&unit) {
+                        continue;
+                    }
+                    let Some(lease) = self.leases.get(&unit) else {
+                        continue;
+                    };
+                    let Outcome::UnitProps(props) = result else {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    };
+                    let Some(scope) = owned_for(&self.owned, &unit) else {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    };
+                    if props.control_group.as_deref() != Some(scope.control_group()) {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    }
+                    if props.cpu_weight != Some(u64::from(lease.target)) {
+                        if swap_record(
+                            self.journal.as_ref(),
+                            &self.boot_id,
+                            Some(&lease.line),
+                            None,
+                        ) {
+                            self.leases.remove(&unit);
+                            self.conflict = true;
+                        } else {
+                            self.degraded.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
+                    let Some(authority) = self.authority.as_ref() else {
+                        continue;
+                    };
+                    let op = Op::RestoreWeight {
+                        gate: authority.restore(),
+                        unit: scope,
+                        weight: lease.original,
+                    };
+                    submit(
+                        self.backend.as_mut(),
+                        &mut self.pending,
+                        op,
+                        Pending::Restore { unit },
+                    );
+                }
                 Pending::QuotaRead { unit } => {
                     actions.extend(self.on_quota_read(&unit, result, token, now_ms));
                 }
@@ -921,6 +975,41 @@ impl Runner {
                         Outcome::Applied | Outcome::Failed(Reason::NoSuchUnit)
                     );
                     actions.extend(self.on_quota_clear(&unit, restored, now_ms));
+                }
+                Pending::QuotaRestoreRead { unit } => {
+                    let Some(entry) = self.quotas.get(&unit) else {
+                        continue;
+                    };
+                    let Outcome::UnitProps(props) = result else {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    };
+                    let Some(scope) = owned_for(&self.owned, &unit) else {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    };
+                    if props.control_group.as_deref() != Some(scope.control_group()) {
+                        self.degraded.store(true, Ordering::Release);
+                        continue;
+                    }
+                    if props.cpu_quota_per_second != Some(entry.per_second_usec) {
+                        self.conflict = true;
+                        actions.extend(self.finish_quota(&unit, now_ms));
+                        continue;
+                    }
+                    let Some(authority) = self.authority.as_ref() else {
+                        continue;
+                    };
+                    submit(
+                        self.backend.as_mut(),
+                        &mut self.pending,
+                        Op::RestoreQuota {
+                            gate: authority.restore(),
+                            unit: scope,
+                            per_second_usec: None,
+                        },
+                        Pending::QuotaClear { unit },
+                    );
                 }
             }
         }
@@ -1221,19 +1310,14 @@ impl Runner {
                         }
                         continue;
                     };
-                    let op = match lease.original {
-                        Some(weight) => Op::SetWeight {
-                            gate,
-                            unit: scope,
-                            weight,
-                        },
-                        None => Op::ClearWeight { gate, unit: scope },
-                    };
                     submit(
                         self.backend.as_mut(),
                         &mut self.pending,
-                        op,
-                        Pending::Restore { unit: id.clone() },
+                        Op::ReadUnit {
+                            access: ReadAccess,
+                            unit: id.clone(),
+                        },
+                        Pending::RestoreRead { unit: id.clone() },
                     );
                 }
                 (None, None) => {}
@@ -1262,23 +1346,18 @@ impl Runner {
             .collect();
         let mut actions = Vec::new();
         for unit in due {
-            let Some(scope) = owned_for(&self.owned, &unit) else {
+            if owned_for(&self.owned, &unit).is_none() {
                 actions.extend(self.finish_quota(&unit, now_ms));
                 continue;
-            };
-            let Some(authority) = self.authority.as_ref() else {
-                continue;
-            };
-            let op = Op::RestoreQuota {
-                gate: authority.restore(),
-                unit: scope,
-                per_second_usec: None,
-            };
+            }
             submit(
                 self.backend.as_mut(),
                 &mut self.pending,
-                op,
-                Pending::QuotaClear { unit },
+                Op::ReadUnit {
+                    access: ReadAccess,
+                    unit: unit.clone(),
+                },
+                Pending::QuotaRestoreRead { unit },
             );
         }
         actions

@@ -25,14 +25,13 @@ use rustix::fs::{Mode, OFlags};
 use crate::process_identity::{lineage, read_identity};
 use crate::resource_backend::{
     Capabilities, MutationGate, Op, Outcome, QuotaGate, ReadAccess, ResourceBackend, RestoreGate,
+    SYSTEMD_QUOTA_MIN_VERSION,
 };
 use crate::resource_facts::CGROUP_ROOT;
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const AUDIT_SESSION_PATH: &str = "/proc/self/sessionid";
 const SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
-/// The first systemd release whose manager exposes `CPUQuotaPerSecUSec`.
-const QUOTA_PROPERTY_MIN_SYSTEMD: u64 = 242;
 const LOGIND_SESSIONS: &str = "/run/systemd/sessions";
 const BOOT_ID_MAX: usize = 64;
 const BOOT_ID_MAX_BYTES: u64 = 64;
@@ -438,7 +437,7 @@ fn quota_capable(capabilities: &Capabilities) -> bool {
             .systemd_version
             .as_deref()
             .and_then(leading_number)
-            .is_some_and(|major| major >= QUOTA_PROPERTY_MIN_SYSTEMD)
+            .is_some_and(|major| major >= SYSTEMD_QUOTA_MIN_VERSION)
 }
 
 /// Parses the leading decimal digits of a systemd version such as `256.5-1ubuntu1`.
