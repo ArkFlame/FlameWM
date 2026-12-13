@@ -137,13 +137,16 @@ fn stat_ppid(stat: &str) -> Option<u32> {
 /// admitted when some node is parented by it; ancestor 0 is the kernel
 /// swapper, never a subreaper target, and is rejected up front instead of
 /// matching pid 1's own `ppid`. Pid 1 itself has no parent chain to walk
-/// (its `ppid` is 0), so as container init it is its own only match.
+/// (its `ppid` is 0), so it is never its own ancestor, matching the strict
+/// parent chain for `own_pid > 1` below. `stat_is_pty_child` handles a
+/// pid-1 process's children before calling this: `ppid == own_pid` direct
+/// children return early, and `ppid == 1` orphans skip the walk entirely.
 fn stat_is_own_ancestor(ancestor: u32, own_pid: u32) -> bool {
     if ancestor == 0 {
         return false;
     }
     if own_pid <= 1 {
-        return ancestor == own_pid;
+        return false;
     }
     let mut pid = own_pid;
     for _ in 0..64 {
