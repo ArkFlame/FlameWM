@@ -94,16 +94,21 @@ impl XftBackend {
         }
         // SAFETY: as for `font_for`; the new face is owned by `named_fonts` from here on.
         let font = unsafe { self.open_font(family, key) }?;
-        // Bound total named faces: at the cap, close every retained face
-        // before inserting (same wholesale-clear pattern as `measures`), so
-        // family churn cannot accumulate open XftFont handles unboundedly.
-        // The new face is not in the map yet, and no caller holds a pointer
-        // into it across this `&mut self` miss path.
-        let retained: usize = self.named_fonts.values().map(|fonts| fonts.len()).sum();
-        if retained >= MAX_NAMED_FONTS {
-            for (_, fonts) in self.named_fonts.drain() {
+        // Bound total named faces: at the cap, close one retained family's
+        // faces before inserting (a single family can itself approach the
+        // cap across sizes/weights, so wholesale drain would thrash every
+        // hot face on each new size). The new face is not in the map yet,
+        // and no caller holds a pointer into it across this `&mut self`
+        // miss path.
+        let mut retained: usize = self.named_fonts.values().map(|fonts| fonts.len()).sum();
+        while retained >= MAX_NAMED_FONTS {
+            let Some(victim) = self.named_fonts.keys().next().cloned() else {
+                break;
+            };
+            if let Some(fonts) = self.named_fonts.remove(&victim) {
+                retained -= fonts.len();
                 for (_, face) in fonts {
-                    // SAFETY: drained faces were opened on `self.display` and are owned only here.
+                    // SAFETY: evicted faces were opened on `self.display` and are owned only here.
                     unsafe { (self.api.font_close)(self.display, face) };
                 }
             }
