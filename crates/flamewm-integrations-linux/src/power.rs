@@ -170,6 +170,7 @@ pub struct PowerProvider {
     pump: Option<BusPump>,
     dormant: DormantWatch,
     pending_get_all: Option<u32>,
+    pending_get_all_generation: Option<u64>,
     /// When the in-flight `GetAll` was sent; a reply that never arrives must
     /// not wedge `flush_refresh` forever (see `GET_ALL_TIMEOUT`).
     pending_get_all_since: Option<std::time::Instant>,
@@ -180,6 +181,7 @@ pub struct PowerProvider {
     started: bool,
     /// Bumped only when `snapshot` content changes. Read via [`Self::revision`].
     revision: u64,
+    generation: u64,
 }
 
 impl PowerProvider {
@@ -200,6 +202,7 @@ impl PowerProvider {
             pump,
             dormant,
             pending_get_all: None,
+            pending_get_all_generation: None,
             pending_get_all_since: None,
             refresh_needed: false,
             snapshot,
@@ -207,6 +210,7 @@ impl PowerProvider {
             menu_open: false,
             started: false,
             revision: 0,
+            generation: 0,
         })
     }
 
@@ -269,6 +273,7 @@ impl PowerProvider {
     pub fn stop(&mut self) {
         self.started = false;
         self.pending_get_all = None;
+        self.pending_get_all_generation = None;
         self.pending_get_all_since = None;
         self.refresh_needed = false;
         self.clear_cpu();
@@ -296,6 +301,7 @@ impl PowerProvider {
             .is_some_and(|since| since.elapsed() >= GET_ALL_TIMEOUT)
         {
             self.pending_get_all = None;
+            self.pending_get_all_generation = None;
             self.pending_get_all_since = None;
             self.refresh_needed = true;
         }
@@ -317,8 +323,14 @@ impl PowerProvider {
                     if self.pending_get_all != Some(serial) {
                         continue;
                     }
+                    let stale = self.pending_get_all_generation != Some(self.generation)
+                        || self.snapshot.available == ServiceAvailability::Unavailable;
                     self.pending_get_all = None;
+                    self.pending_get_all_generation = None;
                     self.pending_get_all_since = None;
+                    if stale {
+                        continue;
+                    }
                     if is_error {
                         self.mark_unavailable();
                     } else {
@@ -331,13 +343,16 @@ impl PowerProvider {
                     if name == UPOWER_SERVICE {
                         if new_owner.is_empty() {
                             self.pending_get_all = None;
+                            self.pending_get_all_generation = None;
                             self.pending_get_all_since = None;
                             self.refresh_needed = false;
                             self.mark_unavailable();
                         } else {
+                            self.generation = self.generation.wrapping_add(1);
                             // A reply addressed to the previous owner cannot
                             // satisfy this refresh; release its single-flight slot.
                             self.pending_get_all = None;
+                            self.pending_get_all_generation = None;
                             self.pending_get_all_since = None;
                             self.refresh_needed = true;
                         }
@@ -387,6 +402,7 @@ impl PowerProvider {
         .map_err(|_| FlameError::invalid("UPower message construction failed"))?
         .append1(UPOWER_DEVICE_INTERFACE.to_owned());
         self.pending_get_all = Some(pump.send(message)?);
+        self.pending_get_all_generation = Some(self.generation);
         self.pending_get_all_since = Some(std::time::Instant::now());
         Ok(())
     }
@@ -423,6 +439,10 @@ impl PowerProvider {
     }
 
     fn mark_unavailable(&mut self) {
+        if self.snapshot.available != ServiceAvailability::Unavailable {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.pending_get_all_generation = None;
         let next = PowerSnapshot {
             available: ServiceAvailability::Unavailable,
             cpu_percent: self.snapshot.cpu_percent,
