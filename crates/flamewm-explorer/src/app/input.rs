@@ -118,7 +118,7 @@ impl ExplorerApp {
         // An open context menu takes the wheel so rows that do not fit the window can be reached.
         if action=="scroll" && self.context.is_some() {
             let dy=e.text.as_deref().and_then(|t|t.split_once(',')).and_then(|(_,dy)|dy.parse::<f32>().ok()).unwrap_or(0.0);
-            if dy>0.0 {self.context_scroll+=1;} else if dy<0.0 {self.context_scroll=self.context_scroll.saturating_sub(1);}
+            if dy>0.0 {self.context_scroll=self.context_scroll.saturating_add(1);} else if dy<0.0 {self.context_scroll=self.context_scroll.saturating_sub(1);}
             return;
         }
         // Inline renames commit when the pointer goes down elsewhere; the overflow button handles its own toggle.
@@ -458,15 +458,15 @@ impl ExplorerApp {
             "return"|"enter" if alt=>if let Some(path)=self.selected(){self.open_properties(path)},
             "backspace"=>self.history_navigation(flamewm_explorer::Tab::up),
             "escape"=>{if self.busy {self.cancel_job();return;}
-            if self.search_rows.is_some() {self.clear_search();self.model.status="Search cleared".into();return;}self.context=None;if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.row_drag=None;self.drop_folder=None;self.spring.reset();self.last_click=None;self.model.tab_mut().clear_selection();},
+            if self.search_rows.is_some() {self.clear_search();self.model.status="Search cleared".into();return;}self.context=None;self.menu_overflow=false;self.context_place=None;if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.row_drag=None;self.drop_folder=None;self.spring.reset();self.last_click=None;self.model.tab_mut().clear_selection();},
             "return"|"enter"=>if let Some(path)=self.selected(){self.open(&path)},
             "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
             "l" if ctrl=>self.begin_path_edit(),
             "f6"=>self.begin_path_edit(),
             "f" if ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
-            "t" if ctrl=>{if self.model.tabs.len()<5{self.model.new_tab();self.scan();}},
-            "w" if ctrl=>{self.model.close_tab();self.scan();},
+            "t" if ctrl=>{if self.model.tabs.len()<5{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.new_tab();self.scan();}},
+            "w" if ctrl=>{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.close_tab();self.scan();},
             "h" if ctrl=>self.toggle_hidden(),
             "a" if ctrl=>self.model.tab_mut().select_all_filtered(),
             "space"|" " if ctrl=>if let Some(path)=self.selected() {self.model.tab_mut().toggle_selection(path)},

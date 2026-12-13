@@ -220,6 +220,11 @@ impl WeatherHost {
         if !settings.enabled || location_changed {
             self.inflight = None;
         }
+        if became_active {
+            // Freshness belongs to the configured location, not the previous
+            // disabled/location generation.
+            self.last_started = None;
+        }
         if location_changed {
             self.state = WeatherState::Disabled;
         }

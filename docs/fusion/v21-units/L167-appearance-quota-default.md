@@ -188,3 +188,38 @@ redundant gate field only if useful. Future acceptance observations: default and
 must never create authority; explicit opt-in must still pass capability checks; percentage values,
 admission budget and applied lease must share defined semantics. No code was compiled or tested.
 
+## V21 rerun (L167 current-source confirmation)
+
+Status: UNVERIFIED — no production change was justified; source-only constraints prohibit
+verification and test authoring.
+
+Route evidence: read `AGENTS.md`, `docs/fusion/V21-HANDOFF.md` sections 3–12,
+`docs/ARCHITECTURE.md`, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`,
+`.agents/README.md`, `.agents/CONTRACTS.md`, and `.agents/JOBS.md`. Loaded `lean-code`,
+`no-adhoc-scripts`, and `flamewm-source-first`. No git, builds, tests, test authoring, runtime
+execution, or adhoc scripts were used, as prohibited by the brief.
+
+Fresh source trace confirms opt-in remains explicit:
+- `crates/flamewm-platform/src/settings/product.rs:370` defaults `hard_quota_opt_in` to
+  false; `settings/stable.rs:174,181` persists the separate quota switch and percentage.
+  `settings/types.rs:81` derives quota opt-in from a configured percentage.
+- `crates/flamewm-integrations-linux/src/resource_supervisor.rs:207-213` opens quota authority
+  only when opt-in is true and capability is verified; `resource_backend.rs:125-129` rejects a
+  false opt-in. `resource_runner.rs:622-623` intersects the preference with granted authority;
+  `resource_systemd_backend.rs:201` is the downstream quota-operation owner.
+- `QuotaGate.enabled` remains redundant (`resource_backend.rs:115-135`), but is not a default-on
+  path: successful construction sets it true and disabled construction returns `None`.
+- `backgroundQuotaPercent` remains disconnected from the sampler's fixed policy. Correct
+  percentage semantics need an API/design decision outside the owned integration files, so no
+  speculative change was made.
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records this current-source
+  confirmation and constrained verification status.
+
+Blockers: percentage semantics require an API/design decision beyond owned paths.
+Next worst issue: settle and assign the percentage contract before changing quota admission.
+Future acceptance observations (not tests): absent/default preference cannot mint quota
+authority; explicit opt-in still requires verified capability; persisted percentage, admission
+budget, and applied lease share defined semantics. Nothing was compiled or tested.
+

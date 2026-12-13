@@ -1458,6 +1458,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         ) {
             self.startup_command = None;
         }
+        if !matches!(
+            action,
+            SettingsAction::SearchFocus
+                | SettingsAction::FontSearchFocus
+                | SettingsAction::NativeKeyEvent
+        ) {
+            self.nav_search_focused = false;
+            self.font_search_focused = false;
+        }
         match action {
             SettingsAction::RenderBackendUnavailable => {
                 return Err("Vulkan is not built into this version".to_owned());
@@ -1698,7 +1707,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::AnimationSpeedSlider
             | SettingsAction::DisplayScaleSlider
             | SettingsAction::GlassSlider => {}
-            SettingsAction::SearchFocus => self.nav_search_focused = true,
+            SettingsAction::SearchFocus => {
+                self.nav_search_focused = true;
+                self.font_search_focused = false;
+            }
             SettingsAction::ResetGlass => {
                 self.client.reset_section("glass").map_err(control_error)?;
             }
@@ -1717,7 +1729,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // Size is the global `taskbarHeight` service setting, shared by all outputs.
             SettingsAction::TaskbarSizeCycle => self.set_taskbar_size(1)?,
             SettingsAction::FontFamilyStep(step) => self.step_font_family(step)?,
-            SettingsAction::FontSearchFocus => self.font_search_focused = true,
+            SettingsAction::FontSearchFocus => {
+                self.font_search_focused = true;
+                self.nav_search_focused = false;
+            }
             SettingsAction::FontRescan => self.rescan_fonts()?,
             SettingsAction::FontPage(step) => self.step_font_page(step)?,
             SettingsAction::FontPick(slot) => self.pick_font_row(slot)?,

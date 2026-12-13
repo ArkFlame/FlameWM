@@ -64,10 +64,11 @@ pub fn parse_ipwho(body: &str) -> Result<IpFix, WeatherError> {
     let longitude = number_field(root.field("longitude")?)?;
     let name = text_field(root.field("city")?)?;
     let country = text_field(root.field("country")?)?;
-    let time_zone = match root.optional("timezone")? {
-        Some(tz) => zone(text_field(tz.field("id")?)?),
-        None => None,
-    };
+    let time_zone = root
+        .optional("timezone")?
+        .and_then(|tz| tz.optional("id").ok().flatten())
+        .and_then(|value| text_field(value).ok())
+        .and_then(zone);
     Ok(IpFix {
         location: WeatherLocation::new(name, latitude, longitude, Some(country))?,
         time_zone,
@@ -89,10 +90,10 @@ pub fn parse_ipinfo(body: &str) -> Result<IpFix, WeatherError> {
     let longitude = lon
         .parse::<f64>()
         .map_err(|_| WeatherError::Parse("malformed loc"))?;
-    let time_zone = match root.optional("timezone")? {
-        Some(tz) => zone(text_field(tz)?),
-        None => None,
-    };
+    let time_zone = root
+        .optional("timezone")?
+        .and_then(|value| text_field(value).ok())
+        .and_then(zone);
     Ok(IpFix {
         location: WeatherLocation::new(name, latitude, longitude, Some(country))?,
         time_zone,
@@ -164,11 +165,12 @@ impl AutoLookup {
         if finished {
             self.inflight = None;
         }
-        let due = enable_edge
-            || online_edge
-            || self
-                .last_started
-                .is_none_or(|started| now.duration_since(started) >= AUTO_LOOKUP_INTERVAL);
+        let due = online
+            && (enable_edge
+                || online_edge
+                || self
+                    .last_started
+                    .is_none_or(|started| now.duration_since(started) >= AUTO_LOOKUP_INTERVAL));
         if due && self.inflight.is_none() {
             self.last_started = Some(now);
             self.inflight = Some(Arc::new(Mutex::new(start())));
@@ -181,7 +183,7 @@ impl AutoLookup {
     /// deadline (a past-due absolute deadline would busy-poll until the worker answers).
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        if !self.was_enabled || self.inflight.is_some() {
+        if !self.was_enabled || !self.was_online || self.inflight.is_some() {
             return None;
         }
         self.last_started

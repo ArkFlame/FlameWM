@@ -76,7 +76,7 @@ pub struct Hits {
 /// Score of one term against a lowercase path, or `None` when it does not match.
 #[must_use]
 pub fn term_score(lower: &str, name_at: usize, term: &str) -> Option<i64> {
-    let name = &lower[name_at..];
+    let name = lower.get(name_at..)?;
     if name == term {
         return Some(1000);
     }
@@ -256,9 +256,21 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         // Recently used documents lead, then the newest files that are not already listed. A set
         // replaces the per-item `contains` scan, which was quadratic in the recent list.
         let mut seen = std::collections::HashSet::with_capacity(index.docs.len());
-        let mut indices = index.docs.clone();
-        seen.extend(index.docs.iter().copied());
-        indices.extend(index.recent.iter().copied().filter(|i| seen.insert(*i)));
+        let mut indices = Vec::with_capacity(index.docs.len() + index.recent.len());
+        indices.extend(
+            index
+                .docs
+                .iter()
+                .copied()
+                .filter(|&pos| pos < index.entries.len() && seen.insert(pos)),
+        );
+        indices.extend(
+            index
+                .recent
+                .iter()
+                .copied()
+                .filter(|&pos| pos < index.entries.len() && seen.insert(pos)),
+        );
         return Ranked {
             hits: Hits {
                 total: indices.len(),
