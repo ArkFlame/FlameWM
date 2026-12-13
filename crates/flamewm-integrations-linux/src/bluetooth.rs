@@ -531,6 +531,29 @@ impl BluetoothState {
                                 self.bump();
                             }
                         }
+                    } else if iface == DEVICE_INTERFACE && self.is_device(path) {
+                        if let Some(MessageItem::Array(invalidated)) = items.get(2) {
+                            let Some(entry) = self.devices.get_mut(path) else {
+                                return true;
+                            };
+                            let before = entry.clone();
+                            for item in invalidated {
+                                let MessageItem::Str(name) = item else {
+                                    continue;
+                                };
+                                match name.as_str() {
+                                    "Alias" => entry.alias = None,
+                                    "Name" => entry.name = None,
+                                    "Paired" => entry.paired = false,
+                                    "Trusted" => entry.trusted = false,
+                                    "Connected" => entry.connected = false,
+                                    _ => {}
+                                }
+                            }
+                            if *entry != before {
+                                self.bump();
+                            }
+                        }
                     }
                     return true;
                 }
