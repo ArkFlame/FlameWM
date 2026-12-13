@@ -413,7 +413,14 @@ impl BluetoothState {
         self.available == other.available
             && self.powered == other.powered
             && self.adapter_path == other.adapter_path
-            && self.devices == other.devices
+            && self
+                .devices
+                .iter()
+                .filter(|(_, entry)| device_visible(entry))
+                .eq(other
+                    .devices
+                    .iter()
+                    .filter(|(_, entry)| device_visible(entry)))
             // `snapshot()` publishes the selected adapter's discovering flag;
             // leaving it out here served a stale cached snapshot after a swap
             // that only changed discovery state.
@@ -475,7 +482,9 @@ impl BluetoothState {
                 self.devices.remove(path);
                 return;
             }
-            if !existed || *entry != before {
+            if !existed || device_visible(entry) != device_visible(&before) || {
+                device_visible(entry) && *entry != before
+            } {
                 self.bump();
             }
         }
