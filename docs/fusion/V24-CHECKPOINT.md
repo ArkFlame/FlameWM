@@ -17,6 +17,7 @@ PUSH 3: succeeded — `8d181a95e..ee7d360ea main -> main` (exit 0).
 PUSH 4: succeeded — `ee7d360ea..53539af61 main -> main` (exit 0).
 PUSH 5: succeeded — `53539af61..7aaadb314 main -> main` (exit 0).
 PUSH 6: succeeded — `7aaadb314..6abef3427 main -> main` (exit 0).
+PUSH 7-10: succeeded through `e81646f` (status parity, gamma LUT reset).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
