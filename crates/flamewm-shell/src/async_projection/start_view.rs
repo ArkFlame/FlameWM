@@ -629,8 +629,10 @@ fn paint_start_row(
     node_id: &str,
     highlight: Option<StartHighlight>,
 ) -> Result<(), String> {
-    let fill = crate::projection::start_row_fill(highlight)
-        .unwrap_or(UiColor { a: 0, ..crate::projection::task_accent() });
+    let fill = crate::projection::start_row_fill(highlight).unwrap_or(UiColor {
+        a: 0,
+        ..crate::projection::task_accent()
+    });
     document.background(node_id, fill)?;
     match crate::projection::start_row_ring(highlight) {
         Some(ring) => document.border(node_id, ring),
@@ -662,7 +664,9 @@ pub fn project_start_highlight(
     };
     let mut slot_id = String::with_capacity("start-app-slot-".len() + 2);
     for index in 0..START_APP_SLOT_COUNT {
-        let row = (Some(index) == highlighted_index).then_some(highlighted).flatten();
+        let row = (Some(index) == highlighted_index)
+            .then_some(highlighted)
+            .flatten();
         paint_start_slot(document, index, &mut slot_id, row)?;
     }
     Ok(())

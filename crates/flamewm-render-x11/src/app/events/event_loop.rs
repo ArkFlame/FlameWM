@@ -979,9 +979,7 @@ impl X11App {
                         // A wheel burst shares one paint: defer while more input is queued. The
                         // drained hand-off runs here because `continue` skips the event-loop tail.
                         if !self.input_backlog() {
-                            unsafe {
-                                self.settle_input_burst(document, on_action, &mut buffers)?
-                            };
+                            unsafe { self.settle_input_burst(document, on_action, &mut buffers)? };
                             if self.single_event {
                                 return Ok(());
                             }

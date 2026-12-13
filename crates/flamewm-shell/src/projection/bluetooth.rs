@@ -1,5 +1,7 @@
 use super::*;
-use crate::bluetooth_dialog::{button_focus_ring, BluetoothDialog, PairingState, Shown, BUTTON_IDS};
+use crate::bluetooth_dialog::{
+    button_focus_ring, BluetoothDialog, PairingState, Shown, BUTTON_IDS,
+};
 use flamewm_integrations_linux::bluetooth_agent::PromptKind;
 
 /// Projects the card into `ui/shell/bluetooth.html`: the request text and its details, the entry
@@ -35,14 +37,17 @@ pub fn project_bluetooth(
     };
     let card = describe(kind);
     document.text("bluetooth-message", card.message)?;
-    document.text("bluetooth-status", match dialog.state() {
-        PairingState::Idle => "",
-        PairingState::Requesting => "Requesting",
-        PairingState::ConfirmPasskey(_) => "Confirm passkey",
-        PairingState::EnterPin => "Enter PIN or passkey",
-        PairingState::Failed(_) => "Failed",
-        PairingState::Cancelled => "Cancelled",
-    })?;
+    document.text(
+        "bluetooth-status",
+        match dialog.state() {
+            PairingState::Idle => "",
+            PairingState::Requesting => "Requesting",
+            PairingState::ConfirmPasskey(_) => "Confirm passkey",
+            PairingState::EnterPin => "Enter PIN or passkey",
+            PairingState::Failed(_) => "Failed",
+            PairingState::Cancelled => "Cancelled",
+        },
+    )?;
     document.text("bluetooth-details", card.details)?;
     document.text("bluetooth-label", card.entry.to_owned())?;
     document.text(

@@ -548,7 +548,10 @@ impl Worker {
                 .ok_or("requested size overflows")?;
             self.reduced = Some((path.to_path_buf(), stamp, display, Arc::new(scaled)));
         }
-        let reduced = self.reduced.as_ref().map(|(_, _, _, image)| Arc::clone(image));
+        let reduced = self
+            .reduced
+            .as_ref()
+            .map(|(_, _, _, image)| Arc::clone(image));
         let reduced = reduced.ok_or("reduced image missing")?;
         let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
         if full {

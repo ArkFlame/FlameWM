@@ -195,17 +195,33 @@ impl NetworkManagerProvider {
                     self.queue(message, PendingRequest::VpnActiveList { uuid })
                 }
             },
-            SystemAction::ForgetWifiProfile { profile_path, generation } => {
+            SystemAction::ForgetWifiProfile {
+                profile_path,
+                generation,
+            } => {
                 self.check_wifi_profile_action(generation, &profile_path)?;
-                self.queue(profile_call(&profile_path, DELETE)?, PendingRequest::ForgetProfile {
-                    generation, profile: profile_path,
-                })
+                self.queue(
+                    profile_call(&profile_path, DELETE)?,
+                    PendingRequest::ForgetProfile {
+                        generation,
+                        profile: profile_path,
+                    },
+                )
             }
-            SystemAction::SetWifiProfileAutoconnect { profile_path, autoconnect, generation } => {
+            SystemAction::SetWifiProfileAutoconnect {
+                profile_path,
+                autoconnect,
+                generation,
+            } => {
                 self.check_wifi_profile_action(generation, &profile_path)?;
-                self.queue(profile_call(&profile_path, GET_SETTINGS)?, PendingRequest::ReadAutoconnect {
-                    generation, profile: profile_path, enabled: autoconnect,
-                })?;
+                self.queue(
+                    profile_call(&profile_path, GET_SETTINGS)?,
+                    PendingRequest::ReadAutoconnect {
+                        generation,
+                        profile: profile_path,
+                        enabled: autoconnect,
+                    },
+                )?;
                 Ok(())
             }
             SystemAction::Scan => {
@@ -284,7 +300,10 @@ impl NetworkManagerProvider {
             return Err(FlameError::stale("stale NetworkManager service generation"));
         }
         if !self.wifi_profile_metadata.contains_key(path) {
-            return Err(FlameError::new(ErrorCode::NotFound, "saved Wi-Fi profile was not found"));
+            return Err(FlameError::new(
+                ErrorCode::NotFound,
+                "saved Wi-Fi profile was not found",
+            ));
         }
         Ok(())
     }
@@ -387,7 +406,13 @@ impl NetworkManagerProvider {
             "org.freedesktop.NetworkManager.Settings",
             LIST_CONNECTIONS,
         )?;
-        self.queue(message, PendingRequest::Profiles { generation, refresh_id })
+        self.queue(
+            message,
+            PendingRequest::Profiles {
+                generation,
+                refresh_id,
+            },
+        )
     }
 
     pub(super) fn queue_profile_settings(
@@ -867,37 +892,58 @@ pub(super) fn profile_autoconnect_settings(
     enabled: bool,
 ) -> FlameResult<MessageItem> {
     let MessageItem::Dict(sections) = settings else {
-        return Err(FlameError::invalid("NetworkManager profile settings are not a dictionary"));
+        return Err(FlameError::invalid(
+            "NetworkManager profile settings are not a dictionary",
+        ));
     };
     let mut found = false;
     let mut updated = Vec::new();
     for (section, value) in sections.into_vec() {
         if item_string(&section, "NetworkManager profile section")? == "connection" {
             let MessageItem::Dict(properties) = unwrap_variant(value) else {
-                return Err(FlameError::invalid("NetworkManager connection settings are invalid"));
+                return Err(FlameError::invalid(
+                    "NetworkManager connection settings are invalid",
+                ));
             };
             let mut entries = Vec::new();
             for (key, value) in properties.into_vec() {
                 if item_string(&key, "NetworkManager connection property")? == "autoconnect" {
                     found = true;
-                    entries.push((key, MessageItem::Variant(Box::new(MessageItem::Bool(enabled)))));
+                    entries.push((
+                        key,
+                        MessageItem::Variant(Box::new(MessageItem::Bool(enabled))),
+                    ));
                 } else {
                     entries.push((key, MessageItem::Variant(Box::new(unwrap_variant(value)))));
                 }
             }
             if !found {
-                entries.push((MessageItem::Str("autoconnect".to_owned()), MessageItem::Variant(Box::new(MessageItem::Bool(enabled)))));
+                entries.push((
+                    MessageItem::Str("autoconnect".to_owned()),
+                    MessageItem::Variant(Box::new(MessageItem::Bool(enabled))),
+                ));
                 found = true;
             }
-            updated.push((section, MessageItem::new_dict(entries).map_err(|_| FlameError::invalid("NetworkManager connection settings are invalid"))?));
+            updated.push((
+                section,
+                MessageItem::new_dict(entries).map_err(|_| {
+                    FlameError::invalid("NetworkManager connection settings are invalid")
+                })?,
+            ));
         } else {
-            updated.push((section, MessageItem::Variant(Box::new(unwrap_variant(value)))));
+            updated.push((
+                section,
+                MessageItem::Variant(Box::new(unwrap_variant(value))),
+            ));
         }
     }
     if !found {
-        return Err(FlameError::invalid("NetworkManager profile has no connection settings"));
+        return Err(FlameError::invalid(
+            "NetworkManager profile has no connection settings",
+        ));
     }
-    MessageItem::new_dict(updated).map_err(|_| FlameError::invalid("NetworkManager profile settings are invalid"))
+    MessageItem::new_dict(updated)
+        .map_err(|_| FlameError::invalid("NetworkManager profile settings are invalid"))
 }
 
 pub(super) fn wireless_security_with_secret(

@@ -88,7 +88,10 @@ impl SwitcherFrame {
                 let (left, right) = (self.previews.get(index), other.previews.get(index));
                 self.entries.get(index) == other.entries.get(index)
                     && left.is_some() == right.is_some()
-                    && match (left.and_then(Option::as_ref), right.and_then(Option::as_ref)) {
+                    && match (
+                        left.and_then(Option::as_ref),
+                        right.and_then(Option::as_ref),
+                    ) {
                         (None, None) => true,
                         (Some(left), Some(right)) => left.same_content(right),
                         _ => false,

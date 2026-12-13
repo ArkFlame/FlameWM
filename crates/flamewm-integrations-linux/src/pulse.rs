@@ -356,7 +356,10 @@ impl PulseAdapter {
         if snapshot.generation != action.generation
             || snapshot.server_generation != action.server_generation
         {
-            return Err(FlameError::new(ErrorCode::InvalidArgument, "stale audio output selection"));
+            return Err(FlameError::new(
+                ErrorCode::InvalidArgument,
+                "stale audio output selection",
+            ));
         }
         let name = endpoint.name.clone();
         self.with_ready_context(|context| {
@@ -364,7 +367,9 @@ impl PulseAdapter {
             let hub = self.hub.clone();
             let _operation = introspector.set_default_sink(&name, move |succeeded| {
                 if !succeeded {
-                    eprintln!("flamewm-integrations-linux: PulseAudio default output write rejected");
+                    eprintln!(
+                        "flamewm-integrations-linux: PulseAudio default output write rejected"
+                    );
                 }
                 mark_full(&hub);
             });

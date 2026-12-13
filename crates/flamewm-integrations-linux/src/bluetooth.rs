@@ -218,7 +218,11 @@ pub fn discovery_message(adapter: &str, start: bool) -> FlameResult<Message> {
     method_call(
         &adapter_object(adapter),
         ADAPTER_INTERFACE,
-        if start { "StartDiscovery" } else { "StopDiscovery" },
+        if start {
+            "StartDiscovery"
+        } else {
+            "StopDiscovery"
+        },
     )
 }
 
@@ -576,9 +580,7 @@ impl BluetoothState {
         if message.msg_type() == MessageType::Signal {
             return Ok(self.apply_signal(message));
         }
-        if let Some((adapter, want)) =
-            self.discovery_pending.remove(&message.get_reply_serial())
-        {
+        if let Some((adapter, want)) = self.discovery_pending.remove(&message.get_reply_serial()) {
             // Only a success reply starts/stops a session; the `Discovering` property
             // signal remains the final authority. An error leaves state untouched.
             if message.msg_type() == MessageType::MethodReturn {
@@ -843,7 +845,13 @@ impl BluetoothDeviceControl {
             .keys()
             .find(|path| address_from_path(path).eq_ignore_ascii_case(&action.address))
             .and_then(|path| path.strip_prefix("/org/bluez/")?.split('/').next())
-            .unwrap_or_else(|| state.adapter_path.rsplit('/').next().unwrap_or(DEFAULT_ADAPTER))
+            .unwrap_or_else(|| {
+                state
+                    .adapter_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(DEFAULT_ADAPTER)
+            })
             .to_owned();
         drop(state);
         self.request(action.op, &adapter, &action.address)

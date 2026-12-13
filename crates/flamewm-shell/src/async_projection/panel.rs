@@ -128,7 +128,11 @@ fn pager_cells_key(
     let (count, active_index, occupied_mask) = match workspaces {
         Some(workspaces) => {
             let mut mask = 0u64;
-            for (index, count) in workspaces.occupancy.iter().enumerate().take(workspaces.count)
+            for (index, count) in workspaces
+                .occupancy
+                .iter()
+                .enumerate()
+                .take(workspaces.count)
             {
                 if *count > 0 && index < 64 {
                     mask |= 1u64 << index;

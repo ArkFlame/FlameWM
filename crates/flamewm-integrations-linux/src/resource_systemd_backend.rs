@@ -14,7 +14,7 @@ use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisp
 use crate::mpris::retry_delay;
 use crate::resource_backend::{
     BackendError, Capabilities, Completion, MAX_IN_FLIGHT, Op, Outcome, OwnedUnit, Reason,
-    ResourceBackend, Ticket, UnitId, UnitProps, Unsupported, SYSTEMD_QUOTA_MIN_VERSION,
+    ResourceBackend, SYSTEMD_QUOTA_MIN_VERSION, Ticket, UnitId, UnitProps, Unsupported,
 };
 use crate::resource_systemd::{
     JobRemoved, Prop, UnitCpuProps, get_property_message, parse_cpu_props, parse_job_removed,

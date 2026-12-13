@@ -262,10 +262,7 @@ fn ordered_endpoints(snapshot: &AudioSnapshot) -> impl Iterator<Item = &AudioEnd
 
 /// Total rows on `tab`, without materializing row labels or ids.
 #[must_use]
-pub fn tab_row_count(
-    snapshot: &AudioSnapshot,
-    tab: flamewm_shell_core::status::AudioTab,
-) -> usize {
+pub fn tab_row_count(snapshot: &AudioSnapshot, tab: flamewm_shell_core::status::AudioTab) -> usize {
     match tab {
         flamewm_shell_core::status::AudioTab::Applications => snapshot.streams().len(),
         flamewm_shell_core::status::AudioTab::Devices => snapshot.endpoints().len(),
@@ -286,7 +283,9 @@ pub fn tab_rows(
             .iter()
             .map(RowSource::from_stream)
             .collect(),
-        AudioTab::Devices => ordered_endpoints(snapshot).map(RowSource::from_endpoint).collect(),
+        AudioTab::Devices => ordered_endpoints(snapshot)
+            .map(RowSource::from_endpoint)
+            .collect(),
     }
 }
 

@@ -1398,7 +1398,8 @@ fn desktop_consumer_regions(
     // read, so listing it only turned unrelated damage there into a false recapture.
     let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
     let mut push_sampled = |rect: Rect, regions: &mut Vec<Rectangle<i32, Physical>>| {
-        if let Some(clipped) = sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
+        if let Some(clipped) =
+            sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
         {
             if clipped.size.w > 0 && clipped.size.h > 0 {
                 regions.push(clipped);

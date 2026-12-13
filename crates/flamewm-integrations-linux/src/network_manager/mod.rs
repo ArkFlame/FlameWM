@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use dbus::arg::messageitem::MessageItem;
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
-use flamewm_api::system::{NetworkKind, NetworkSecurity, NetworkSnapshot, SystemAction};
 use flamewm_api::system::WifiProfileSnapshot;
+use flamewm_api::system::{NetworkKind, NetworkSecurity, NetworkSnapshot, SystemAction};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 use flamewm_integrations_core::network::{
@@ -143,9 +143,19 @@ enum PendingRequest {
         refresh_id: u64,
         profile: String,
     },
-    ForgetProfile { generation: u64, profile: String },
-    ReadAutoconnect { generation: u64, profile: String, enabled: bool },
-    UpdateAutoconnect { generation: u64, profile: String },
+    ForgetProfile {
+        generation: u64,
+        profile: String,
+    },
+    ReadAutoconnect {
+        generation: u64,
+        profile: String,
+        enabled: bool,
+    },
+    UpdateAutoconnect {
+        generation: u64,
+        profile: String,
+    },
     RegisterSecretAgent,
     Scan {
         generation: u64,
@@ -221,7 +231,9 @@ enum Incoming {
         new_state: u32,
         reason: u32,
     },
-    ProfileRemoved { path: String },
+    ProfileRemoved {
+        path: String,
+    },
 }
 
 struct ProfileRefresh {
@@ -457,15 +469,23 @@ impl NetworkManagerProvider {
     }
 
     pub(super) fn publish_wifi_profiles(&mut self) {
-        self.status.snapshot.wifi_profiles = self.wifi_profile_metadata.iter()
+        self.status.snapshot.wifi_profiles = self
+            .wifi_profile_metadata
+            .iter()
             .map(|(path, (id, autoconnect))| WifiProfileSnapshot {
-                path: path.clone(), id: id.clone(), autoconnect: *autoconnect,
-                active: self.wifi_devices.values().any(|device| {
-                    device.active_connection == path
-                }),
+                path: path.clone(),
+                id: id.clone(),
+                autoconnect: *autoconnect,
+                active: self
+                    .wifi_devices
+                    .values()
+                    .any(|device| device.active_connection == path),
             })
             .collect();
-        self.status.snapshot.wifi_profiles.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
+        self.status
+            .snapshot
+            .wifi_profiles
+            .sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
         self.publish_status();
     }
 
@@ -565,10 +585,10 @@ impl NetworkManagerProvider {
                 .values()
                 .find(|wifi| wifi.active_connection == active_connection)
         };
-        self.status.snapshot.active_access_point_path = active_wifi
-            .map_or_else(String::new, |wifi| wifi.active_access_point.clone());
-        self.status.snapshot.interface = active_wifi
-            .map_or_else(String::new, |wifi| wifi.interface.clone());
+        self.status.snapshot.active_access_point_path =
+            active_wifi.map_or_else(String::new, |wifi| wifi.active_access_point.clone());
+        self.status.snapshot.interface =
+            active_wifi.map_or_else(String::new, |wifi| wifi.interface.clone());
         // The header depends on the connected AP, so it must follow every change to the active
         // path. Recomputing it only when access points publish left "Not connected" stuck when the
         // primary connection arrived after the last AP reply.

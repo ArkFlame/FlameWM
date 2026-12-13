@@ -535,18 +535,24 @@ impl StartModel {
                 return;
             }
         }
-        let narrowed = cache.as_ref().and_then(|(cached_needle, cached_category, indices)| {
-            (cached_category == &category
-                && needle.len() > cached_needle.len()
-                && needle.starts_with(cached_needle.as_str()))
-            .then_some(indices.as_slice())
-        });
+        let narrowed = cache
+            .as_ref()
+            .and_then(|(cached_needle, cached_category, indices)| {
+                (cached_category == &category
+                    && needle.len() > cached_needle.len()
+                    && needle.starts_with(cached_needle.as_str()))
+                .then_some(indices.as_slice())
+            });
         let candidates = narrowed.unwrap_or(self.sorted.as_slice());
         let mut ranked: Vec<(usize, (u8, usize))> = candidates
             .iter()
             .copied()
             .filter(|&index| self.admits(category, index))
-            .filter_map(|index| self.entries[index].score(needle).map(|score| (index, score)))
+            .filter_map(|index| {
+                self.entries[index]
+                    .score(needle)
+                    .map(|score| (index, score))
+            })
             .collect();
         ranked.sort_by(|(left, left_score), (right, right_score)| {
             left_score

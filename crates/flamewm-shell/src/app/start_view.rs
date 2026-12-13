@@ -382,9 +382,7 @@ impl ShellLoop {
         // Backward entry from no selection lands on the last session row, mirroring
         // the wrap at the far end.
         let past_last_app = match self.start_selection.highlighted() {
-            Some(cursor) => {
-                delta > 0 && selectable.iter().skip(cursor + 1).all(|row| !*row)
-            }
+            Some(cursor) => delta > 0 && selectable.iter().skip(cursor + 1).all(|row| !*row),
             None => !selectable.iter().any(|row| *row),
         };
         if past_last_app && !sessions.is_empty() {
@@ -778,13 +776,11 @@ impl ShellLoop {
         };
         // Ownership kind rides along so the delta paints the hover wash or the
         // keyboard fill/ring; a same-index change of kind must repaint that row.
-        let highlighted_kind = highlighted.map(|index| {
-            match self.start_selection.highlight() {
-                Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
-                    flamewm_shell_core::selection::Highlight::Keyboard(index)
-                }
-                _ => flamewm_shell_core::selection::Highlight::Hover(index),
+        let highlighted_kind = highlighted.map(|index| match self.start_selection.highlight() {
+            Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
+                flamewm_shell_core::selection::Highlight::Keyboard(index)
             }
+            _ => flamewm_shell_core::selection::Highlight::Hover(index),
         });
         runtime.with_document(new_surface, |document| {
             async_projection::project_start_highlight_delta(

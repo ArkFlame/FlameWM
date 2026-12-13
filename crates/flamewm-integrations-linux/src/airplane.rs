@@ -48,7 +48,10 @@ impl AirplanePolicy {
                         format!("airplane state save failed: {error}"),
                     )
                 })?;
-                (network.wifi_enabled, bluetooth.available && bluetooth.powered)
+                (
+                    network.wifi_enabled,
+                    bluetooth.available && bluetooth.powered,
+                )
             };
             let mut failures = Vec::new();
             if wifi_was_on && network.wifi_enabled {
@@ -94,7 +97,10 @@ impl AirplanePolicy {
         }
         if failures.is_empty() {
             fs::remove_file(path).map_err(|error| {
-                FlameError::new(ErrorCode::InternalFailure, format!("airplane state clear failed: {error}"))
+                FlameError::new(
+                    ErrorCode::InternalFailure,
+                    format!("airplane state clear failed: {error}"),
+                )
             })?;
             Ok(())
         } else {

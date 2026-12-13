@@ -330,11 +330,16 @@ impl LinuxIntegrationRuntime {
         media: &MediaSnapshot,
     ) -> FlameResult<()> {
         match action {
-            SystemAction::SetAirplaneMode(enabled) => {
-                self.airplane.apply(enabled, network, &self.bluetooth.snapshot(), |wifi| {
-                    self.network_manager.perform_action(SystemAction::SetWifiEnabled(wifi), network)
-                }, |powered| self.bluetooth.set_powered(powered))
-            }
+            SystemAction::SetAirplaneMode(enabled) => self.airplane.apply(
+                enabled,
+                network,
+                &self.bluetooth.snapshot(),
+                |wifi| {
+                    self.network_manager
+                        .perform_action(SystemAction::SetWifiEnabled(wifi), network)
+                },
+                |powered| self.bluetooth.set_powered(powered),
+            ),
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }
@@ -359,9 +364,7 @@ impl LinuxIntegrationRuntime {
             }
             SystemAction::SetPowerProfile(profile) => self.power_profiles.set_active(profile),
             SystemAction::BluetoothDevice(action) => self.bluetooth.perform_action(&action),
-            SystemAction::SetBluetoothPowered { powered } => {
-                self.bluetooth.set_powered(powered)
-            }
+            SystemAction::SetBluetoothPowered { powered } => self.bluetooth.set_powered(powered),
             SystemAction::SetBluetoothDiscovering { discovering } => {
                 self.bluetooth.set_discovering(discovering).map(|_| ())
             }
@@ -372,12 +375,10 @@ impl LinuxIntegrationRuntime {
             SystemAction::SetBrightness(action) => self.set_brightness(action),
             SystemAction::SetVolume(_)
             | SystemAction::SetMute(_)
-            | SystemAction::SetDefaultOutput(_) => {
-                Err(flamewm_api::FlameError::new(
-                    flamewm_api::ErrorCode::Unsupported,
-                    "system action is not a D-Bus integration action",
-                ))
-            }
+            | SystemAction::SetDefaultOutput(_) => Err(flamewm_api::FlameError::new(
+                flamewm_api::ErrorCode::Unsupported,
+                "system action is not a D-Bus integration action",
+            )),
         }
     }
 }

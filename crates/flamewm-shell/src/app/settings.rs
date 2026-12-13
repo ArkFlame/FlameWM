@@ -217,30 +217,30 @@ impl ShellLoop {
                 })?;
             }
             for (surface, kind) in [
-            (
-                self.surfaces.launcher,
-                crate::entry::settings_projection::SurfaceKind::Launcher,
-            ),
-            (
-                self.surfaces.start,
-                crate::entry::settings_projection::SurfaceKind::Start,
-            ),
-            (
-                self.surfaces.start_flyout,
-                crate::entry::settings_projection::SurfaceKind::StartFlyout,
-            ),
-            (
-                self.surfaces.task_menu,
-                crate::entry::settings_projection::SurfaceKind::TaskMenu,
-            ),
-            (
-                self.surfaces.media,
-                crate::entry::settings_projection::SurfaceKind::Media,
-            ),
-            (
-                self.surfaces.usage,
-                crate::entry::settings_projection::SurfaceKind::Usage,
-            ),
+                (
+                    self.surfaces.launcher,
+                    crate::entry::settings_projection::SurfaceKind::Launcher,
+                ),
+                (
+                    self.surfaces.start,
+                    crate::entry::settings_projection::SurfaceKind::Start,
+                ),
+                (
+                    self.surfaces.start_flyout,
+                    crate::entry::settings_projection::SurfaceKind::StartFlyout,
+                ),
+                (
+                    self.surfaces.task_menu,
+                    crate::entry::settings_projection::SurfaceKind::TaskMenu,
+                ),
+                (
+                    self.surfaces.media,
+                    crate::entry::settings_projection::SurfaceKind::Media,
+                ),
+                (
+                    self.surfaces.usage,
+                    crate::entry::settings_projection::SurfaceKind::Usage,
+                ),
             ] {
                 runtime.with_document(surface, |document| {
                     crate::entry::settings_projection::project(document, snapshot, kind)

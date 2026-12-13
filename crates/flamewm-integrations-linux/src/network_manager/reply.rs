@@ -607,26 +607,44 @@ pub(super) fn parse_profile_identity(
 pub(super) fn parse_wifi_profile_metadata(
     item: Option<&MessageItem>,
 ) -> FlameResult<Option<(String, bool)>> {
-    let Some(MessageItem::Dict(sections)) = item else { return Ok(None) };
+    let Some(MessageItem::Dict(sections)) = item else {
+        return Ok(None);
+    };
     let mut wireless = false;
     let mut id = None;
     let mut autoconnect = false;
     for (section, value) in sections.clone().into_vec() {
         let section = item_string(&section, "NetworkManager profile section")?;
-        let MessageItem::Dict(properties) = unwrap_variant(value) else { continue };
+        let MessageItem::Dict(properties) = unwrap_variant(value) else {
+            continue;
+        };
         match section.as_str() {
             "802-11-wireless" => wireless = true,
-            "connection" => for (key, value) in properties.into_vec() {
-                match item_string(&key, "NetworkManager connection property")?.as_str() {
-                    "id" => id = Some(item_string(&unwrap_variant(value), "NetworkManager profile id")?),
-                    "autoconnect" => autoconnect = item_bool(&unwrap_variant(value), "NetworkManager autoconnect")?,
-                    _ => {}
+            "connection" => {
+                for (key, value) in properties.into_vec() {
+                    match item_string(&key, "NetworkManager connection property")?.as_str() {
+                        "id" => {
+                            id = Some(item_string(
+                                &unwrap_variant(value),
+                                "NetworkManager profile id",
+                            )?)
+                        }
+                        "autoconnect" => {
+                            autoconnect =
+                                item_bool(&unwrap_variant(value), "NetworkManager autoconnect")?
+                        }
+                        _ => {}
+                    }
                 }
-            },
+            }
             _ => {}
         }
     }
-    Ok(if wireless { id.map(|id| (id, autoconnect)) } else { None })
+    Ok(if wireless {
+        id.map(|id| (id, autoconnect))
+    } else {
+        None
+    })
 }
 
 impl NetworkManagerProvider {
@@ -814,7 +832,8 @@ impl NetworkManagerProvider {
                     eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
                     return Ok(());
                 }
-                PendingRequest::Action | PendingRequest::RegisterSecretAgent
+                PendingRequest::Action
+                | PendingRequest::RegisterSecretAgent
                 | PendingRequest::ForgetProfile { .. }
                 | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
                 PendingRequest::ReadAutoconnect { .. } => return Ok(()),
@@ -910,23 +929,41 @@ impl NetworkManagerProvider {
             | PendingRequest::Action
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent => Ok(()),
-            PendingRequest::ForgetProfile { generation, profile: _ } => {
+            PendingRequest::ForgetProfile {
+                generation,
+                profile: _,
+            } => {
                 if generation == self.controller.generation() {
                     self.queue_profiles(generation)?;
                 }
                 Ok(())
             }
-            PendingRequest::ReadAutoconnect { generation, profile, enabled } => {
+            PendingRequest::ReadAutoconnect {
+                generation,
+                profile,
+                enabled,
+            } => {
                 if generation != self.controller.generation()
                     || !self.wifi_profile_metadata.contains_key(&profile)
                 {
                     return Ok(());
                 }
-                let settings = items.first().cloned().ok_or_else(|| FlameError::invalid("NetworkManager profile settings reply is invalid"))?;
+                let settings = items.first().cloned().ok_or_else(|| {
+                    FlameError::invalid("NetworkManager profile settings reply is invalid")
+                })?;
                 let updated = super::actions::profile_autoconnect_settings(settings, enabled)?;
-                self.queue(super::actions::update_connection_message(&profile, updated)?, PendingRequest::UpdateAutoconnect { generation, profile })
+                self.queue(
+                    super::actions::update_connection_message(&profile, updated)?,
+                    PendingRequest::UpdateAutoconnect {
+                        generation,
+                        profile,
+                    },
+                )
             }
-            PendingRequest::UpdateAutoconnect { generation, profile: _ } => {
+            PendingRequest::UpdateAutoconnect {
+                generation,
+                profile: _,
+            } => {
                 if generation == self.controller.generation() {
                     self.queue_profiles(generation)?;
                 }
@@ -1146,7 +1183,10 @@ impl NetworkManagerProvider {
                 }
                 Ok(())
             }
-            PendingRequest::Profiles { generation, refresh_id } => {
+            PendingRequest::Profiles {
+                generation,
+                refresh_id,
+            } => {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
@@ -1190,20 +1230,21 @@ impl NetworkManagerProvider {
                 }
                 let identity = parse_profile_identity(items.first())?;
                 let metadata = parse_wifi_profile_metadata(items.first())?;
-                let completed = if let Some(refresh) = self.profile_refresh.as_mut().filter(|refresh| {
-                    refresh.generation == generation && refresh.id == refresh_id
-                }) {
-                    if let Some(identity) = identity {
-                        refresh.wireless.insert(profile.clone(), identity);
-                    }
-                    if let Some(metadata) = metadata {
-                        refresh.metadata.insert(profile, metadata);
-                    }
-                    refresh.remaining = refresh.remaining.saturating_sub(1);
-                    refresh.remaining == 0
-                } else {
-                    false
-                };
+                let completed =
+                    if let Some(refresh) = self.profile_refresh.as_mut().filter(|refresh| {
+                        refresh.generation == generation && refresh.id == refresh_id
+                    }) {
+                        if let Some(identity) = identity {
+                            refresh.wireless.insert(profile.clone(), identity);
+                        }
+                        if let Some(metadata) = metadata {
+                            refresh.metadata.insert(profile, metadata);
+                        }
+                        refresh.remaining = refresh.remaining.saturating_sub(1);
+                        refresh.remaining == 0
+                    } else {
+                        false
+                    };
                 if completed && let Some(refresh) = self.profile_refresh.take() {
                     self.wireless_profiles = refresh.wireless;
                     self.wifi_profile_metadata = refresh.metadata;

@@ -219,7 +219,11 @@ impl LauncherState {
             return;
         }
         self.recents_loaded = true;
-        self.recents_path = if cfg!(test) { None } else { crate::recents::default_path() };
+        self.recents_path = if cfg!(test) {
+            None
+        } else {
+            crate::recents::default_path()
+        };
         let Some(path) = self.recents_path.as_ref() else {
             return;
         };
@@ -289,9 +293,9 @@ impl LauncherState {
         // A query edit that keeps the same rows in the same order is not a new result list:
         // bumping the epoch would drop in-flight icon results for rows that did not move and
         // re-request every visible icon. Only a changed row set invalidates the bindings.
-        let rows_changed = cached.as_ref().is_none_or(|cache| {
-            cache.generation != model.generation() || cache.indices != indices
-        });
+        let rows_changed = cached
+            .as_ref()
+            .is_none_or(|cache| cache.generation != model.generation() || cache.indices != indices);
         self.count = indices.len();
         self.order = Some(OrderCache {
             generation: model.generation(),

@@ -282,9 +282,10 @@ pub fn start_row_ring(
     highlight: Option<flamewm_shell_core::selection::Highlight>,
 ) -> Option<UiColor> {
     match highlight {
-        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
-            Some(UiColor { a: 0x99, ..task_accent() })
-        }
+        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => Some(UiColor {
+            a: 0x99,
+            ..task_accent()
+        }),
         _ => None,
     }
 }

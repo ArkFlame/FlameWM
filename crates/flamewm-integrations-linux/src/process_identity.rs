@@ -296,12 +296,10 @@ pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
         || PROTECTED_APP_FAMILIES
             .iter()
             .any(|family| starts_with_ignore_case(app_id, family))
-        || user_exclusions
-            .iter()
-            .any(|entry| {
-                let entry = entry.trim();
-                !entry.is_empty() && entry.eq_ignore_ascii_case(app_id)
-            })
+        || user_exclusions.iter().any(|entry| {
+            let entry = entry.trim();
+            !entry.is_empty() && entry.eq_ignore_ascii_case(app_id)
+        })
 }
 
 /// Walk at most sixteen same-user ancestors for a new association, stopping on uncertainty.

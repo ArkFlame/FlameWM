@@ -507,12 +507,10 @@ pub(crate) fn region_scale_exact(
         return false;
     }
     commands.iter().all(|command| match command {
-        PaintCommand::Text { .. } | PaintCommand::TextShadow { .. } => command_bounds_at(
-            command,
-            viewport,
-            scale,
-        )
-        .is_some_and(|bounds| !bounds.intersects(region)),
+        PaintCommand::Text { .. } | PaintCommand::TextShadow { .. } => {
+            command_bounds_at(command, viewport, scale)
+                .is_some_and(|bounds| !bounds.intersects(region))
+        }
         _ => true,
     })
 }
@@ -1737,7 +1735,10 @@ pub(crate) fn diff_command_regions_at(
             continue;
         }
         for command in [before, after] {
-            if matches!(command, PaintCommand::PushClip { .. } | PaintCommand::PopClip) {
+            if matches!(
+                command,
+                PaintCommand::PushClip { .. } | PaintCommand::PopClip
+            ) {
                 return None;
             }
             let bounds = command_bounds_at(command, viewport, scale)?;

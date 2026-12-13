@@ -1205,13 +1205,14 @@ pub(crate) fn refresh_dock_backdrops(
                 .docks
                 .remove(&site.site)
                 .map(|old| (old.buffer, old.reduced));
-            let mut backing = match capture_dock(renderer, &mut decorations, elements, key, region, spare) {
-                Ok(backing) => backing,
-                Err(error) => {
-                    give_scene_order(scene_order);
-                    return Err(error);
-                }
-            };
+            let mut backing =
+                match capture_dock(renderer, &mut decorations, elements, key, region, spare) {
+                    Ok(backing) => backing,
+                    Err(error) => {
+                        give_scene_order(scene_order);
+                        return Err(error);
+                    }
+                };
             backing.cheap = cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect());
             decorations.docks.insert(site.site, backing);
         } else {

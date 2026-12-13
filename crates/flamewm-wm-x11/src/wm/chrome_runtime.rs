@@ -263,22 +263,22 @@ impl ChromeRuntime {
                     scene.pressed,
                     &scene.tokens,
                 );
-                let glyphs =
-                    crate::chrome::control_blits_for_height(
-                        scene.frame_w,
-                        scene.titlebar_height,
-                        scene.maximized,
-                        scene.fullscreen,
-                        scene.hover,
-                        scene.pressed,
-                        &scene.tokens,
-                    );
+                let glyphs = crate::chrome::control_blits_for_height(
+                    scene.frame_w,
+                    scene.titlebar_height,
+                    scene.maximized,
+                    scene.fullscreen,
+                    scene.hover,
+                    scene.pressed,
+                    &scene.tokens,
+                );
                 for (control, cell_x, cell_w) in &cells {
                     // Clear the cell to the cached base fill, then the new
                     // backplate: this removes the old hover/pressed plate
                     // (and, for circle buttons, the old glyph disk under it).
                     let stride = scene.frame_w as usize * 4;
-                    let mut pixels = vec![0_u8; *cell_w as usize * scene.titlebar_height as usize * 4];
+                    let mut pixels =
+                        vec![0_u8; *cell_w as usize * scene.titlebar_height as usize * 4];
                     for row in 0..scene.titlebar_height as usize {
                         let src = row * stride + *cell_x as usize * 4;
                         let dst = row * *cell_w as usize * 4;

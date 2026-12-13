@@ -148,8 +148,8 @@ impl<C: Connection> Wm<'_, C> {
                             .resize_probe
                             .as_ref()
                             .is_some_and(|probe| probe.client == client);
-                        let unchanged = !probe_active
-                            && self.frame_payload_unchanged(client, frame_payload);
+                        let unchanged =
+                            !probe_active && self.frame_payload_unchanged(client, frame_payload);
                         let result = if unchanged {
                             Ok(())
                         } else {
@@ -366,11 +366,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Whether the shared frame-configure cache last confirmed this exact frame payload
     /// (x, y, w, h, border) on the client's frame window.
-    fn frame_payload_unchanged(
-        &self,
-        client: Window,
-        payload: (i32, i32, u32, u32, u32),
-    ) -> bool {
+    fn frame_payload_unchanged(&self, client: Window, payload: (i32, i32, u32, u32, u32)) -> bool {
         self.clients.get(&client).is_some_and(|state| {
             state
                 .frame_configured
@@ -380,11 +376,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Whether the shared frame-configure cache last confirmed this exact client-local
     /// payload (x, y, w, h) on the client window.
-    fn client_payload_unchanged(
-        &self,
-        client: Window,
-        payload: (i32, i32, u32, u32),
-    ) -> bool {
+    fn client_payload_unchanged(&self, client: Window, payload: (i32, i32, u32, u32)) -> bool {
         self.clients.get(&client).is_some_and(|state| {
             state
                 .frame_configured
