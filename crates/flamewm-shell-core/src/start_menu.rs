@@ -528,12 +528,27 @@ impl StartModel {
         needle: &str,
         visit: impl FnOnce(&[usize]) -> R,
     ) -> R {
-        self.ensure_ranked(category, needle);
-        let cache = self.search_cache.borrow();
-        let indices = cache
-            .as_ref()
-            .map_or(&[][..], |(_, _, _, indices)| indices.as_slice());
-        visit(indices)
+        // `ensure_ranked` keys the cache by (generation, needle, category),
+        // but re-check the key at the borrow itself rather than trusting
+        // that no cache write intervened: a reader must never serve indices
+        // from a stale generation/query. Generation can only change via
+        // `rebuild(&mut self)`, which cannot run while this `&self` loan is
+        // live, so the retry only guards the interior `RefCell` writes.
+        // `visit` runs under the shared borrow, so it must not trigger a
+        // cache miss (that would need `borrow_mut`); all callers only read.
+        for _ in 0..2 {
+            self.ensure_ranked(category, needle);
+            let cache = self.search_cache.borrow();
+            if let Some((generation, cached_needle, cached_category, indices)) = cache.as_ref() {
+                if *generation == self.generation
+                    && cached_needle == needle
+                    && *cached_category == category
+                {
+                    return visit(indices.as_slice());
+                }
+            }
+        }
+        visit(&[][..])
     }
 
     fn ranked_indices(&self, category: StartCategory, needle: &str) -> Vec<usize> {
@@ -590,11 +605,7 @@ impl StartModel {
     pub fn filtered_count(&self, category: StartCategory, query: &str) -> usize {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.ensure_ranked(category, &needle);
-        self.search_cache
-            .borrow()
-            .as_ref()
-            .map_or(0, |(_, _, _, indices)| indices.len())
+        self.with_ranked(category, &needle, <[usize]>::len)
     }
 
     /// Row `n` of [`filter_view`], stopping at the match instead of collecting every
@@ -608,13 +619,7 @@ impl StartModel {
     ) -> Option<&DesktopApplication> {
         let mut needle = String::new();
         normalize_into(&mut needle, query);
-        self.ensure_ranked(category, &needle);
-        let index = self
-            .search_cache
-            .borrow()
-            .as_ref()
-            .and_then(|(_, _, _, indices)| indices.get(n))
-            .copied()?;
+        let index = self.with_ranked(category, &needle, |indices| indices.get(n).copied())?;
         Some(&self.applications[index])
     }
 
