@@ -14,9 +14,11 @@ pub fn encode(document: &CompiledDocument) -> Result<Vec<u8>, String> {
     encode_version(document, FORMAT_VERSION)
 }
 
-/// Encodes at an explicit `version`, so tests can rebuild pre-v8 wire layouts.
-/// Only fields added in a newer revision are gated on `version`; the reader in
-/// [`decode_with`] is the mirror image of these gates.
+/// Encodes at an explicit `version`. Production entry point [`encode`] calls
+/// this at `FORMAT_VERSION`; other versions are exercised only by tests
+/// rebuilding legacy wire layouts. Only fields added in a newer revision are
+/// gated on `version`; the reader in [`decode_with`] is the mirror image of
+/// these gates.
 fn encode_version(document: &CompiledDocument, version: u16) -> Result<Vec<u8>, String> {
     document.validate()?;
     let mut writer = Writer { bytes: Vec::new() };
