@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::path::PathBuf;
 
 use flamewm_api::applications::DesktopApplication;
 use flamewm_api::DesktopAppId;
@@ -20,7 +21,7 @@ use crate::icon_loader::{IconLoader, IconTarget};
 pub const LAUNCHER_ROWS: usize = 8;
 /// Logical row height. Must match `.launcher-row` and `.launcher-highlight` in `flamewm.css`.
 pub const LAUNCHER_ROW_HEIGHT: i32 = 40;
-/// Launch history kept for the empty-query view. Session-only; never persisted.
+/// Launch history kept for the empty-query view.
 const RECENT_LIMIT: usize = 8;
 const ICON_SIZE: u32 = 20;
 
@@ -37,6 +38,8 @@ pub struct LauncherState {
     /// Cached result count for the current query; navigation reads this, never re-filters.
     count: usize,
     recent: Vec<DesktopAppId>,
+    recents_loaded: bool,
+    recents_path: Option<PathBuf>,
     /// Result order filtered once per query change; keyed by the model generation.
     order: Option<OrderCache>,
     /// True from open until the first launch claims it; guards against duplicate activations.
@@ -54,6 +57,7 @@ struct OrderCache {
 impl LauncherState {
     /// Opening clears the query and selection; launch history survives across opens.
     pub fn open(&mut self, model: &StartModel) {
+        self.load_recents();
         self.query.clear();
         self.selection.reset();
         self.hovered_slot = None;
@@ -197,12 +201,46 @@ impl LauncherState {
         self.recent.retain(|recent| recent != id);
         self.recent.insert(0, id.clone());
         self.recent.truncate(RECENT_LIMIT);
+        self.persist_recents();
         let indices = ordered_indices(model, &self.query, &self.recent);
         self.count = indices.len();
         self.order = Some(OrderCache {
             generation: model.generation(),
             query: self.query.clone(),
             indices,
+        });
+    }
+
+    fn load_recents(&mut self) {
+        if self.recents_loaded {
+            return;
+        }
+        self.recents_loaded = true;
+        self.recents_path = if cfg!(test) { None } else { crate::recents::default_path() };
+        let Some(path) = self.recents_path.as_ref() else {
+            return;
+        };
+        let stored = crate::recents::Recents::load(path);
+        self.recent = stored
+            .items
+            .iter()
+            .map(|id| DesktopAppId::new(id.clone()))
+            .take(RECENT_LIMIT)
+            .collect();
+    }
+
+    fn persist_recents(&self) {
+        let Some(path) = self.recents_path.clone() else {
+            return;
+        };
+        let mut stored = crate::recents::Recents::default();
+        for id in self.recent.iter().take(RECENT_LIMIT).rev() {
+            stored.push(id.as_str());
+        }
+        std::thread::spawn(move || {
+            if let Err(error) = stored.save(path) {
+                eprintln!("flamewm-shell: launcher recents save failed: {error}");
+            }
         });
     }
 
