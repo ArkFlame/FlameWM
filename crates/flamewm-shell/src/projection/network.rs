@@ -1392,6 +1392,7 @@ mod bluetooth_row_tests {
     ) -> BluetoothDevice {
         BluetoothDevice {
             path: format!("/org/bluez/hci0/dev_{}", address.replace(':', "_")),
+            adapter: "hci0".to_owned(),
             address: address.to_owned(),
             name: name.to_owned(),
             paired,
@@ -1488,6 +1489,7 @@ mod bluetooth_row_tests {
             panic!("expected a bluetooth device action");
         };
         assert_eq!(action.address, "AA:BB:CC:DD:EE:01");
+        assert_eq!(action.adapter, "hci0");
         assert_eq!(
             action.op,
             flamewm_api::system::BluetoothDeviceOp::SetTrusted(false)
