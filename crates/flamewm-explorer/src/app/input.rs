@@ -424,6 +424,7 @@ impl ExplorerApp {
             }
             if ctrl && name=="a" {self.field.select_all();return;}
             match name {
+                "tab" if matches!(edit,EditMode::Path)=>self.complete_from_listing(),
                 "backspace"=>self.field.backspace(),
                 "delete"=>self.field.delete(),
                 "left"=>{let to=self.field.caret.saturating_sub(1);self.field.move_caret(to);},
