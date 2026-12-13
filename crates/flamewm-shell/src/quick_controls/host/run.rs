@@ -110,10 +110,17 @@ fn arm_calendar_midnight(
             {
                 return;
             }
-            // The projected "today" is now stale: reproject on this turn, then let the tick
-            // arm the following midnight.
+            // Only a changed local date makes the projected "today" stale. A timer
+            // firing before the date moves (a fall-back at midnight repeats the
+            // previous evening after the first 00:00, and a sub-millisecond delay
+            // can fire just early) must not reproject: re-arming below records the
+            // still-current day and arms the real (second) midnight.
+            let now = chrono::Local::now();
+            let today = (now.year(), now.month() as u8, now.day() as u8);
+            if host.calendar_day != Some(today) {
+                host.system_reprojection_pending = true;
+            }
             host.calendar_day = None;
-            host.system_reprojection_pending = true;
         }
         arm_calendar_midnight(&timer_state, &timer_handle);
     });
