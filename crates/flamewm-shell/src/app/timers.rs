@@ -298,7 +298,22 @@ impl ShellLoop {
             use flamewm_reactor::{SystemWallClock, WallClockSource};
             wall_clock_jumped(now_instant, SystemWallClock.now_epoch_ms())
         };
-        let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);
+        // Cap expiry settles even when an external arm (`set_auto_time_zone`)
+        // overwrote the capped deadline with a fresh future one between
+        // ticks: checking only `zone_settle_at` would let repeated external
+        // arms defer the settle past the cap forever. `ZONE_SETTLE_FIRST` is
+        // only touched from this tick, which runs on the single reactor
+        // thread that owns the shell state, so the thread-local is shared.
+        let settled = self.zone_settle_at.is_some_and(|at| {
+            now_instant >= at
+                || ZONE_SETTLE_FIRST.with(|first| {
+                    first.get().is_some_and(|first| {
+                        first
+                            .checked_add(ZONE_SETTLE_CAP)
+                            .is_some_and(|cap| now_instant >= cap)
+                    })
+                })
+        });
         if settled {
             self.zone_settle_at = None;
             ZONE_SETTLE_FIRST.with(|first| first.set(None));
