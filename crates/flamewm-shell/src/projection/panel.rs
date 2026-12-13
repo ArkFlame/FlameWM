@@ -1454,8 +1454,22 @@ pub fn project_battery_menu(
     document.text("battery-percent", format!("{}%", power.percent.min(100)))?;
     document.text("battery-state", state_text(power.state).to_owned())?;
     document.text("battery-rate", rate_text(power.power_rate_mw))?;
-    document.text("battery-time-to-empty", time_text(power.time_to_empty_secs))?;
-    document.text("battery-time-to-full", time_text(power.time_to_full_secs))?;
+    document.text(
+        "battery-time-to-empty",
+        time_text(
+            (power.state == PowerState::Discharging)
+                .then_some(power.time_to_empty_secs)
+                .flatten(),
+        ),
+    )?;
+    document.text(
+        "battery-time-to-full",
+        time_text(
+            (power.state == PowerState::Charging)
+                .then_some(power.time_to_full_secs)
+                .flatten(),
+        ),
+    )?;
     document.text("battery-cpu", cpu_text(power.cpu_percent))?;
     document.size(
         "battery-progress-fill",
