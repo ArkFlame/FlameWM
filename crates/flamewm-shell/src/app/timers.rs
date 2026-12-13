@@ -292,8 +292,25 @@ impl ShellLoop {
         // comes first and the instant second, so the rearm deadline never lands before
         // the boundary it targets. `publish_wake` clamps against the later of this
         // sample and its own, taken at publish time.
-        let local_now = Local::now();
-        let now_instant = Instant::now();
+        //
+        // The pair still straddles when a boundary falls between the two samples:
+        // the local side is pre-boundary while the instant is post, so `rearm_clock`
+        // arms from the post-boundary instant with the pre-boundary epoch (delay
+        // <= the sample gap + 1 ms, floored by `clock_boundary_delay`) while the
+        // projection of this tick shows the old minute. That next deadline is
+        // 1 ms..=gap+1 ms ahead, so the following tick is due, resamples both
+        // clocks, and corrects the text: one extra tick, never a stuck minute.
+        // Bracketing the instant with a second local read and resampling only
+        // when the bracket crossed a millisecond removes that stale tick in the
+        // ordinary (microsecond-gap) case; a repeated preemption between the
+        // final pair keeps the bounded one-extra-tick behaviour above.
+        let mut local_now = Local::now();
+        let mut now_instant = Instant::now();
+        let bracket = Local::now();
+        if bracket.timestamp_millis() != local_now.timestamp_millis() {
+            local_now = bracket;
+            now_instant = Instant::now();
+        }
         let now_epoch_ms = u64::try_from(local_now.timestamp_millis()).unwrap_or(0);
         // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
         // the suspend duration after a resume; a wall clock step does the same. Sampling both
@@ -604,15 +621,18 @@ impl ShellLoop {
         //   due, else `Wait(last + MIN_INTERVAL)` in the future.
         // - `drag_hover_at`: `tick_drag_hover` polls when due; a fired hold
         //   reports no wait, so the deadline clears instead of re-arming past.
-        // - `clock_next_at`: a due boundary rearms to the next boundary
-        //   (>= 1 ms ahead) earlier in this tick. The one exception is a
-        //   boundary crossed during the scheduler work after the clock
-        //   check: the projection above used the entry sample, so the
-        //   rearm from that sample targets the just-crossed boundary and
-        //   sits in the past here. It publishes unclamped, the reactor
-        //   saturates a past deadline to a zero timeout, and the immediate
-        //   next tick samples the new minute, fires `clock_boundary_due`,
-        //   and rearms 1 ms..=interval ahead — one extra tick, never a
+        // - `clock_next_at`: clamped to `now` like `shared_deadline` and
+        //   `osd` (E337), so there is no unclamped candidate left to audit.
+        //   Clamping is behavior-identical: the reactor saturates a past
+        //   deadline to a zero timeout, and `now` is that same zero timeout.
+        //   A past value arises when a boundary is crossed during the
+        //   scheduler work after the clock check (the rearm from the entry
+        //   sample then targets the just-crossed boundary), or when a
+        //   non-tick publisher (`dock_pointer`, `arm_drag_hover`) runs
+        //   between ticks with a boundary already due. Either way the
+        //   immediate wake runs a tick whose entry sample makes
+        //   `clock_boundary_due` fire and `rearm_clock` arm 1 ms..=interval
+        //   ahead (`clock_boundary_delay` floor) — one extra tick, never a
         //   stuck old minute until the next boundary, and never a spin
         //   because that rearm is always in the future.
         // - `weather` / `auto_lookup` / `usage`: a past deadline makes the
@@ -667,7 +687,7 @@ impl ShellLoop {
             self.task_progress_deadline
                 .filter(|_| self.task_progress_pending),
             self.drag_hover_at,
-            self.clock_next_at,
+            self.clock_next_at.map(|at| at.max(now)),
             // Game mode suspends the weather and usage schedulers (their ticks do not run), so a
             // deadline they report would sit in the past and busy-spin the loop until exit.
             self.weather
