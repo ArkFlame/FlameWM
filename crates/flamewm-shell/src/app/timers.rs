@@ -605,7 +605,16 @@ impl ShellLoop {
         // - `drag_hover_at`: `tick_drag_hover` polls when due; a fired hold
         //   reports no wait, so the deadline clears instead of re-arming past.
         // - `clock_next_at`: a due boundary rearms to the next boundary
-        //   (>= 1 ms ahead) earlier in this tick.
+        //   (>= 1 ms ahead) earlier in this tick. The one exception is a
+        //   boundary crossed during the scheduler work after the clock
+        //   check: the projection above used the entry sample, so the
+        //   rearm from that sample targets the just-crossed boundary and
+        //   sits in the past here. It publishes unclamped, the reactor
+        //   saturates a past deadline to a zero timeout, and the immediate
+        //   next tick samples the new minute, fires `clock_boundary_due`,
+        //   and rearms 1 ms..=interval ahead — one extra tick, never a
+        //   stuck old minute until the next boundary, and never a spin
+        //   because that rearm is always in the future.
         // - `weather` / `auto_lookup` / `usage`: a past deadline makes the
         //   scheduler due, and its tick starts a fetch (in-flight => no
         //   deadline) or drops the arm while offline/hidden/disabled.
