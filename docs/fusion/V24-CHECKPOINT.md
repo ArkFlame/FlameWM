@@ -22,6 +22,9 @@ PUSH 11-14: succeeded through `02159b8` (status parity, matches_needle,
 solid connector keys; note plain `rustfmt` without --edition breaks guard
 import ordering — always pass edition).
 PUSH 15-18: succeeded through `a38efe0` (audio paging, solid LRU stamps).
+PUSH 19-24: succeeded through `73d0db4`. NOTE: b9405f6 referenced missing
+idle_ever_fired field (compile break + wake never runs); fixed 6398d5d with
+set/clear lifecycle.
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
