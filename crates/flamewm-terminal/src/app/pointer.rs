@@ -128,6 +128,22 @@ impl App {
             return true;
         }
         if row < strip {
+            // A selection drag reaching the tab bar keeps extending at the grid's top row and scrolls into history.
+            if let Some(id) = self.drag_pane() {
+                let hover = self.set_tab_hover(None);
+                if event.phase == UiActionPhase::Release {
+                    // Drop the drag at the bar: no ticker may keep scrolling without a held button.
+                    if let Some(pane) = self.pane_mut(id) {
+                        pane.drag_pointer = None;
+                        pane.drag_anchor = None;
+                    }
+                    if self.drag_scroll == Some(id) {
+                        self.drag_scroll = None;
+                    }
+                    return hover;
+                }
+                return self.extend_drag(id, -1, col) || hover;
+            }
             match (event.phase, event.button) {
                 (UiActionPhase::Press, 1) => {
                     if let Some(hit) = self.tab_hit_at(col) {
@@ -200,16 +216,21 @@ impl App {
         if !matches!(self.view, View::Terminal) {
             return changed || hover_changed;
         }
-        let Some(grid_row) = (row - strip).checked_sub(self.banner_rows()) else {
-            return changed || hover_changed;
+        let raw_grid_row = (row - strip).checked_sub(self.banner_rows());
+        let grid_row = match raw_grid_row {
+            Some(grid_row) if grid_row < self.grid_rows && col < self.cols => grid_row,
+            // A drag that leaves the grid keeps extending at the edge row: the view auto-scrolls under it.
+            _ if self.drag_pane().is_some() => raw_grid_row
+                .unwrap_or(0)
+                .min(self.grid_rows.saturating_sub(1)),
+            _ => return changed || hover_changed,
         };
-        if grid_row >= self.grid_rows || col >= self.cols {
-            return changed || hover_changed;
-        }
         // The pane under the pointer, except during a drag: that press belongs to the pane it started in.
         let drag = self.drag_pane();
         let target = drag.or_else(|| self.pane_at(grid_row, col).map(|(id, _)| id));
-        let Some(target) = target else { return changed || hover_changed };
+        let Some(target) = target else {
+            return changed || hover_changed;
+        };
         let Some(rect) = self.pane_rect(target) else {
             return changed || hover_changed;
         };
@@ -270,8 +291,10 @@ impl App {
                     let had = pane.selection.is_some();
                     pane.selection = None;
                     pane.drag_anchor = None;
+                    pane.drag_pointer = None;
                     had
                 });
+                self.drag_scroll = None;
                 match self.register_click(target, abs_row, pane_col) {
                     2 => {
                         changed = true;
@@ -293,23 +316,18 @@ impl App {
             }
             UiActionPhase::Motion | UiActionPhase::Hover => {
                 // The press count decides what a drag extends: cells, whole words after a double press, or whole
-                // lines after a triple press.
-                let drag = self.pane(target).and_then(|pane| {
-                    pane.drag_anchor
-                        .map(|anchor| (anchor, pane.last_click.map_or(1, |click| click.3)))
-                });
-                if let Some((anchor, count)) = drag {
-                    let span =
-                        self.drag_span(target, rect.cols, anchor, count, (abs_row, pane_col));
-                    if let Some(pane) = self.pane_mut(target)
-                        && pane.selection != Some(span)
-                    {
-                        pane.selection = Some(span);
-                        changed = true;
-                    }
-                }
+                // lines after a triple press. The pointer is recorded even outside the pane, where it auto-scrolls;
+                // the raw row keeps the direction when the pointer is above the grid or past its last row.
+                let drag_row = raw_grid_row.map_or(-1, |row| row as i64);
+                changed |= self.extend_drag(target, drag_row, col);
             }
             UiActionPhase::Release => {
+                if let Some(pane) = self.pane_mut(target) {
+                    pane.drag_pointer = None;
+                }
+                if self.drag_scroll == Some(target) {
+                    self.drag_scroll = None;
+                }
                 if let Some(anchor) = self
                     .pane_mut(target)
                     .and_then(|pane| pane.drag_anchor.take())
@@ -395,6 +413,114 @@ impl App {
                 (pointer.0, pointer_word.1),
             ))
         }
+    }
+
+    /// Extends the drag in `id` to window grid row `grid_row` (clamped into the pane) and records the pointer in
+    /// pane-local signed rows. Starts auto-scroll while the pointer is above or below the pane and stops it once the
+    /// pointer is back inside. Returns whether the selection changed.
+    fn extend_drag(&mut self, id: u64, grid_row: i64, window_col: usize) -> bool {
+        let Some(rect) = self.pane_rect(id) else {
+            self.drag_scroll = None;
+            return false;
+        };
+        let signed = grid_row - rect.y0 as i64;
+        let row = signed.clamp(0, rect.rows.saturating_sub(1) as i64) as usize;
+        let col = window_col
+            .saturating_sub(rect.x0)
+            .min(rect.cols.saturating_sub(1));
+        if let Some(pane) = self.pane_mut(id) {
+            pane.drag_pointer = Some((signed, col));
+        }
+        if signed < 0 || signed >= rect.rows as i64 {
+            if self.schedule_scroll_tick() {
+                self.drag_scroll = Some(id);
+            }
+        } else if self.drag_scroll == Some(id) {
+            self.drag_scroll = None;
+        }
+        let Some(span) = self.drag_span_at(id, row, col) else {
+            return false;
+        };
+        if let Some(pane) = self.pane_mut(id)
+            && pane.selection != Some(span)
+        {
+            pane.selection = Some(span);
+            return true;
+        }
+        false
+    }
+
+    /// Span from the stored drag anchor to `row`/`col` of pane `id`, honouring the press count.
+    fn drag_span_at(&self, id: u64, row: usize, col: usize) -> Option<Span> {
+        let rect = self.pane_rect(id)?;
+        let pane = self.pane(id)?;
+        let anchor = pane.drag_anchor?;
+        let count = pane.last_click.map_or(1, |click| click.3);
+        let abs_row = absolute_row(pane, row)?;
+        Some(self.drag_span(id, rect.cols, anchor, count, (abs_row, col)))
+    }
+
+    /// One auto-scroll step of a selection drag held past the pane's top or bottom edge: moves the pane's view one
+    /// line toward the pointer, re-extends the selection, and re-arms the ticker while the pointer stays outside.
+    /// Returns whether the frame changed.
+    pub(super) fn advance_drag_scroll(&mut self) -> bool {
+        let Some(id) = self.drag_scroll else {
+            return false;
+        };
+        let Some(rect) = self.pane_rect(id) else {
+            self.drag_scroll = None;
+            return false;
+        };
+        let Some(pane) = self.pane(id) else {
+            self.drag_scroll = None;
+            return false;
+        };
+        let Some((signed, col)) = pane.drag_pointer else {
+            self.drag_scroll = None;
+            return false;
+        };
+        let max = pane.session.screen.scrollback_len();
+        let offset = pane.view_offset.min(max);
+        // Above the pane scrolls into history; below it scrolls back toward the live grid.
+        let direction: i8 = if signed < 0 {
+            1
+        } else if signed >= rect.rows as i64 {
+            -1
+        } else {
+            0
+        };
+        if direction == 0 {
+            self.drag_scroll = None;
+            return false;
+        }
+        let next = if direction > 0 {
+            (offset + 1).min(max)
+        } else {
+            offset.saturating_sub(1)
+        };
+        if next == offset {
+            // The scrollback is at its end for this direction: the selection already reaches the edge.
+            self.drag_scroll = None;
+            return false;
+        }
+        if let Some(pane) = self.pane_mut(id) {
+            pane.view_offset = next;
+        }
+        let row = if direction > 0 {
+            0
+        } else {
+            rect.rows.saturating_sub(1)
+        };
+        if let Some(span) = self.drag_span_at(id, row, col)
+            && let Some(pane) = self.pane_mut(id)
+            && pane.selection != Some(span)
+        {
+            pane.selection = Some(span);
+        }
+        if !self.schedule_scroll_tick() {
+            self.drag_scroll = None;
+        }
+        true
     }
 
     /// Wheel over a pane: mouse report or arrow keys to that pane, else its scrollback moves. The pane under the

@@ -9,14 +9,45 @@ use crate::view::Row;
 use crate::view::Run;
 use crate::view::text_run;
 
-/// Characters of a tab title the bar shows.
-const TAB_TITLE_CHARS: usize = 24;
+/// Display cells of a tab title the bar shows.
+const TAB_TITLE_CELLS: usize = 24;
+
+/// Cells a tab's close affordance (`× `) takes after its label.
+const CLOSE_CELLS: usize = 2;
+
+/// Cells the new-tab button (` + `) takes.
+const NEW_TAB_CELLS: usize = 3;
 
 /// Cursor drawn after the text of a tab being renamed.
 const RENAME_CURSOR: &str = "\u{258f}";
 
 fn display_cells(text: &str) -> usize {
     text.chars().map(char_width).sum()
+}
+
+/// `text` cut to at most `TAB_TITLE_CELLS` display cells. A wide glyph that would cross the limit is dropped, so the
+/// result never exceeds the limit and never splits a character.
+fn title_prefix(text: &str) -> &str {
+    let mut cells = 0;
+    for (at, c) in text.char_indices() {
+        cells += char_width(c);
+        if cells > TAB_TITLE_CELLS {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+/// First tab a strip `budget` cells wide shows: the window ending at the active tab, so the active tab is always
+/// visible. A window always starts at a tab boundary; when everything fits it starts at tab 0.
+fn strip_window(widths: &[usize], active: usize, budget: usize) -> usize {
+    let mut first = active.min(widths.len().saturating_sub(1));
+    let mut used = widths.get(first).copied().unwrap_or(0);
+    while first > 0 && used + widths[first - 1] <= budget {
+        used += widths[first - 1];
+        first -= 1;
+    }
+    first
 }
 
 fn bar_text_run(col: usize, text: &str, fg: u32, bg: Option<u32>, bold: bool) -> Run {
@@ -158,6 +189,9 @@ pub(super) struct TabBarCache {
     pub(super) row: Row,
     pub(super) hits: Vec<(usize, usize, Hit)>,
     hover: Option<Hit>,
+    /// Pointer column the hover was resolved from, kept across rebuilds so a title change does not blink the fill
+    /// off under a stationary pointer.
+    hover_col: Option<usize>,
     /// Tab drag in progress, kept across rebuilds so a title change does not end it.
     drag: Option<TabDrag>,
     base_row: Row,
@@ -173,9 +207,18 @@ impl TabBarCache {
             row: Row::from(Vec::<Run>::new()),
             hits: Vec::new(),
             hover: None,
+            hover_col: None,
             drag: None,
             base_row: Row::from(Vec::<Run>::new()),
         }
+    }
+
+    /// Hit area at column `col`, if any covers it.
+    fn hit_at(&self, col: usize) -> Option<Hit> {
+        self.hits
+            .iter()
+            .find(|(start, end, _)| (*start..*end).contains(&col))
+            .map(|(_, _, hit)| *hit)
     }
 
     /// Rebuilds `row` from `base_row` with the hover fill and the drag drop marker applied. With neither, the
@@ -311,17 +354,6 @@ impl App {
         if index < self.tabs.len() {
             // A drag's source and drop indices do not survive a tab leaving the order.
             self.bar_cache.drag = None;
-            if self
-                .rename
-                .as_ref()
-                .is_some_and(|rename| rename.tab == index)
-            {
-                self.rename = None;
-            } else if let Some(rename) = &mut self.rename {
-                if rename.tab > index {
-                    rename.tab -= 1;
-                }
-            }
             let mut tab = self.tabs.remove(index);
             for pane in tab.root.leaves_mut() {
                 pane.session.pty.kill();
@@ -336,13 +368,21 @@ impl App {
         }
     }
 
-    /// Keeps `active` on the same tab after the tab at `index` was removed.
+    /// Keeps `active` and an inline rename on the same tab after the tab at `index` was removed. Every tab-removal
+    /// path (close, last shell exit) runs through here.
     pub(super) fn retarget_active(&mut self, index: usize) {
         if index < self.active {
             self.active -= 1;
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
+        }
+        if self.rename.as_ref().is_some_and(|rename| rename.tab == index) {
+            self.rename = None;
+        } else if let Some(rename) = &mut self.rename {
+            if rename.tab > index {
+                rename.tab -= 1;
+            }
         }
     }
 
@@ -359,7 +399,7 @@ impl App {
             .clone()
             .or(shell)
             .unwrap_or_else(|| format!("Terminal {}", index + 1));
-        title.chars().take(TAB_TITLE_CHARS).collect()
+        title_prefix(&title).to_owned()
     }
 
     /// Whether `shown` is the title tab `index` displays now, compared in place: the title is never built or copied.
@@ -374,7 +414,7 @@ impl App {
             .or_else(|| tab.root.leaf())
             .and_then(|pane| pane.session.screen.title.as_deref());
         match tab.title.as_deref().or(shell) {
-            Some(title) => title.chars().take(TAB_TITLE_CHARS).eq(shown.chars()),
+            Some(title) => title_prefix(title).chars().eq(shown.chars()),
             None => is_default_title(shown, index + 1),
         }
     }
@@ -423,6 +463,9 @@ impl App {
                 hits.push((0, width, Hit::Settings));
             }
             BarShape::Strip => {
+                // Lay every tab out first: a strip wider than the window shows the tabs up to the active one
+                // instead of painting past the right edge, where they could never be clicked.
+                let mut entries = Vec::with_capacity(self.tabs.len());
                 for index in 0..self.tabs.len() {
                     let active = index == self.active;
                     let title = match &self.rename {
@@ -433,24 +476,32 @@ impl App {
                     };
                     let label = format!(" {title} ");
                     let label_width = display_cells(&label);
-                    let width = label_width + 2;
-                    let bg = if active { accent_bg } else { None };
-                    let colour = if active { fg } else { muted };
-                    runs.push(bar_text_run(col, &label, colour, bg, active));
+                    entries.push((label, label_width, title, active));
+                }
+                let budget = self.cols.saturating_sub(NEW_TAB_CELLS);
+                let widths: Vec<usize> = entries
+                    .iter()
+                    .map(|(_, label_width, _, _)| *label_width + CLOSE_CELLS)
+                    .collect();
+                let first = strip_window(&widths, self.active, budget);
+                for (offset, (label, label_width, _, active)) in entries[first..].iter().enumerate() {
+                    let index = first + offset;
+                    let width = *label_width + CLOSE_CELLS;
+                    // The active tab is always painted, even in a window too narrow for it.
+                    if col + width > budget && !*active {
+                        break;
+                    }
+                    let bg = if *active { accent_bg } else { None };
+                    let colour = if *active { fg } else { muted };
+                    runs.push(bar_text_run(col, label, colour, bg, *active));
                     hits.push((col, col + label_width, Hit::Tab(index)));
-                    runs.push(bar_text_run(
-                        col + label_width,
-                        "× ",
-                        colour,
-                        bg,
-                        false,
-                    ));
+                    runs.push(bar_text_run(col + label_width, "× ", colour, bg, false));
                     hits.push((col + label_width, col + width, Hit::Close(index)));
                     col += width;
-                    titles.push(title);
                 }
+                titles.extend(entries.into_iter().map(|(_, _, title, _)| title));
                 runs.push(bar_text_run(col, " + ", fg, None, true));
-                hits.push((col, col + 3, Hit::NewTab));
+                hits.push((col, col + NEW_TAB_CELLS, Hit::NewTab));
             }
             BarShape::Hidden | BarShape::Unbuilt => {}
         }
@@ -463,6 +514,7 @@ impl App {
             row: row.clone(),
             hits,
             hover: None,
+            hover_col: self.bar_cache.hover_col,
             // A drag outlives a rebuild caused by a title change; a hidden bar or a closed tab ends it.
             drag: self
                 .bar_cache
@@ -470,6 +522,9 @@ impl App {
                 .filter(|drag| shape == BarShape::Strip && drag.tab < self.tabs.len()),
             base_row: row,
         };
+        // A rebuild (a shell title change, a tab switch) re-resolves the fill under the stationary pointer.
+        let hover = cache.hover_col.and_then(|col| cache.hit_at(col));
+        cache.hover = hover;
         cache.repaint_row();
         cache
     }
@@ -500,13 +555,8 @@ impl App {
     /// Update only the cached tab-bar row's hover colours; geometry and hit areas remain stable.
     pub(super) fn set_tab_hover(&mut self, col: Option<usize>) -> bool {
         self.tab_bar_cached();
-        let hover = col.and_then(|col| {
-            self.bar_cache
-                .hits
-                .iter()
-                .find(|(start, end, _)| (*start..*end).contains(&col))
-                .map(|(_, _, hit)| *hit)
-        });
+        let hover = col.and_then(|col| self.bar_cache.hit_at(col));
+        self.bar_cache.hover_col = col;
         if self.bar_cache.hover == hover {
             return false;
         }
@@ -517,11 +567,7 @@ impl App {
 
     /// The bar target at column `col`, if a hit area covers it.
     pub(super) fn tab_hit_at(&mut self, col: usize) -> Option<Hit> {
-        self.tab_bar_cached()
-            .hits
-            .iter()
-            .find(|(start, end, _)| (*start..*end).contains(&col))
-            .map(|(_, _, hit)| *hit)
+        self.tab_bar_cached().hit_at(col)
     }
 
     /// Starts dragging tab `index`, after a primary press landed on it.

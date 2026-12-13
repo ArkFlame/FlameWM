@@ -485,6 +485,10 @@ impl App {
         self.pane_runs.remove(&id);
         // Every pane-removal path (close, exit, tab close) drops the recorded title with the pane.
         self.pane_titles.remove(&id);
+        // A drag auto-scroll target that leaves cannot keep requesting frames.
+        if self.drag_scroll == Some(id) {
+            self.drag_scroll = None;
+        }
         if matches!(tab.root, PaneNode::Vacant) {
             self.tabs.remove(index);
             self.pane_runs.shrink_to_fit();

@@ -84,6 +84,9 @@ pub struct Pane {
     /// Open find bar, when the user has searched this pane.
     pub search: Option<crate::search::Search>,
     drag_anchor: Option<(usize, usize)>,
+    /// Pointer of the drag in pane-local rows (negative above the pane, past its height below it) and column. Kept
+    /// while the pointer is outside so auto-scroll can extend the selection as the view moves under it.
+    drag_pointer: Option<(i64, usize)>,
     /// Last primary press in this pane: time, absolute row, column and click count (1 to 3).
     last_click: Option<(Instant, usize, usize, u8)>,
     /// Text of this pane's last mouse selection.
@@ -178,6 +181,8 @@ pub struct App {
     scroll_timer: Option<Sender<()>>,
     /// Whether one glide frame request is in flight, so a frame does not queue a second.
     scroll_ticking: bool,
+    /// Pane whose selection drag is auto-scrolling because the pointer left it vertically.
+    drag_scroll: Option<u64>,
     /// Startup banner shown above the first tab until its output scrolls.
     banner: bool,
     /// Window size in logical px, as last reported by the window. Grid and PTY size follow it.
@@ -246,6 +251,7 @@ impl App {
             scroll: crate::scroll::ScrollGlide::default(),
             scroll_timer: None,
             scroll_ticking: false,
+            drag_scroll: None,
             menu: None,
             rename: None,
             history: History::open_default(),
@@ -304,10 +310,12 @@ impl App {
         if cols != self.cols || rows != self.grid_rows {
             self.cols = cols;
             self.grid_rows = rows;
+            self.drag_scroll = None;
             for tab in &mut self.tabs {
                 for pane in tab.root.leaves_mut() {
                     pane.selection = None;
                     pane.drag_anchor = None;
+                    pane.drag_pointer = None;
                 }
             }
         }
@@ -428,6 +436,7 @@ impl App {
             selection: None,
             search: None,
             drag_anchor: None,
+            drag_pointer: None,
             last_click: None,
             selection_text: String::new(),
             size: (cols.max(1), rows.max(1)),
@@ -480,9 +489,11 @@ impl App {
                 if clear {
                     self.scroll_ticking = false;
                 }
+                // A selection drag held past the pane edge scrolls one line per tick and re-arms while it stays there.
+                let scrolled = self.advance_drag_scroll();
                 EventOutcome {
                     closed: false,
-                    repaint,
+                    repaint: repaint || scrolled,
                 }
             }
         }
