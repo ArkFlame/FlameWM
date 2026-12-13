@@ -85,13 +85,35 @@ fn arm_calendar_midnight(
     });
     if let Err(error) = registered {
         // Registration dropped the timer, so no midnight wake exists. Clear the recorded
-        // day (bumping the generation fences nothing, as no callback survived) so the next
-        // tick retries instead of leaving the open calendar stale until it is reopened.
+        // day (bumping the generation fences nothing, as no callback survived) so a retry
+        // can re-arm. The tick alone cannot be that retry: an idle settled popup parks the
+        // reactor with no timeout, so no tick follows until an unrelated event. Schedule
+        // the retry on the reactor itself; a repeated failure re-schedules one second out.
         eprintln!("flamewm-quick-control: calendar midnight registration failed: {error}");
-        let mut host = state.borrow_mut();
-        if host.calendar_midnight == generation {
-            host.calendar_day = None;
-            host.calendar_midnight = host.calendar_midnight.wrapping_add(1);
+        let retry_generation = {
+            let mut host = state.borrow_mut();
+            if host.calendar_midnight == generation {
+                host.calendar_day = None;
+                host.calendar_midnight = host.calendar_midnight.wrapping_add(1);
+            }
+            host.calendar_midnight
+        };
+        let retry_state = std::rc::Rc::clone(state);
+        let retry_handle = handle.clone();
+        if let Err(retry_error) = handle.register_timer(Duration::from_secs(1), move || {
+            let retry = {
+                let host = retry_state.borrow();
+                host.surfaces.open == Some(QuickControlKind::Calendar)
+                    && host.calendar_midnight == retry_generation
+                    && host.calendar_day.is_none()
+            };
+            if retry {
+                arm_calendar_midnight(&retry_state, &retry_handle);
+            }
+        }) {
+            eprintln!(
+                "flamewm-quick-control: calendar midnight retry registration failed: {retry_error}"
+            );
         }
     }
 }
