@@ -237,6 +237,18 @@ struct TaskContent {
     rows: HashMap<TaskEntryId, Rc<TaskRow>>,
 }
 
+/// Retained-input equality for the task-cell projection. Compared: reference
+/// (its generation mirrors `state_generation` in the X11 producer, so a
+/// generation bump alone already differs), output, workspace index, sticky,
+/// skip-taskbar, state, focused, unresponsive and attention — every
+/// `WindowSnapshot` field this projection renders or filters on. Iconified
+/// is `WindowState::Minimized` (the `_NET_WM_STATE_HIDDEN` atom), hence the
+/// compared `state`; shaded lives only in `WindowFeatureSnapshot`, which
+/// this projection never reads, and its toggle bumps the reference
+/// generation anyway. Deliberately not compared: `state_generation` (see
+/// reference), `title` and `app_id` (labels/icons come from the task entry
+/// and desktop applications), geometries (listing uses the stored output)
+/// and `workspace.revision` (not rendered).
 fn same_window(left: &WindowSnapshot, right: &WindowSnapshot) -> bool {
     left.reference == right.reference
         && left.output == right.output
