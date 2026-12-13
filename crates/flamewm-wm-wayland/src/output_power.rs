@@ -173,6 +173,9 @@ fn next_apply(output: &str, state: &mut OutputPower) -> Option<Apply> {
 pub struct PowerRegistry {
     outputs: BTreeMap<String, OutputPower>,
     idle_inhibitors: u32,
+    /// An idle timeout has turned at least one output off since the last time
+    /// `input_activity` found none left to wake. Gates the per-event scan.
+    idle_ever_fired: bool,
     pending: Vec<Apply>,
 }
 
@@ -364,6 +367,7 @@ impl PowerRegistry {
             .filter(|(_, s)| s.capability != Capability::None && s.target == PowerMode::On)
             .map(|(name, _)| name.clone())
             .collect();
+        self.idle_ever_fired = true;
         self.request_all(&names, PowerMode::Off, OffReason::Idle)
     }
 
@@ -375,6 +379,7 @@ impl PowerRegistry {
             return Vec::new();
         }
         if !self.wakes_on_input() {
+            self.idle_ever_fired = false;
             return Vec::new();
         }
         let names: Vec<String> = self
@@ -383,7 +388,11 @@ impl PowerRegistry {
             .filter(|(_, s)| s.target == PowerMode::Off && s.off_reason == Some(OffReason::Idle))
             .map(|(name, _)| name.clone())
             .collect();
-        self.request_all(&names, PowerMode::On, OffReason::Client)
+        let issued = self.request_all(&names, PowerMode::On, OffReason::Client);
+        if !self.wakes_on_input() {
+            self.idle_ever_fired = false;
+        }
+        issued
     }
 
     /// True when input would wake at least one output: some output is off because of idle. Same
