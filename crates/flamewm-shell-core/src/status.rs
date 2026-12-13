@@ -157,7 +157,7 @@ impl NetworkQuery {
     /// [`NetworkQuery::matches_needle`] per row.
     #[must_use]
     pub fn needle(&self) -> String {
-        self.filter.trim().to_lowercase()
+        fold_lowercase(self.filter.trim())
     }
 
     #[must_use]
@@ -179,7 +179,7 @@ impl NetworkQuery {
             return true;
         }
         // ASCII fast path: case-insensitive byte compare, no allocation.
-        // Non-ASCII keeps the Unicode `to_lowercase` path unchanged.
+        // Non-ASCII uses the context-free per-character fold on both sides.
         if needle.is_ascii() && label.is_ascii() {
             if needle.len() > label.len() {
                 return false;
@@ -189,8 +189,25 @@ impl NetworkQuery {
                 .windows(needle.len())
                 .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
         }
-        label.to_lowercase().contains(needle)
+        fold_lowercase(label).contains(&fold_lowercase(needle))
     }
+}
+
+/// Context-free per-character lowercase fold. Whole-string
+/// `str::to_lowercase()` maps word-final `Σ` to `ς`, so a needle at string
+/// end folds to `…ς` while a medial `Σ` in a label folds to `…σ`. Folding
+/// each `char` independently maps `Σ` to `σ` everywhere and `ς` to `σ`, so
+/// both sides share one canonical form; other mappings are unchanged.
+fn fold_lowercase(value: &str) -> String {
+    let mut folded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == 'ς' {
+            folded.push('σ');
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
+    }
+    folded
 }
 
 #[cfg(test)]
