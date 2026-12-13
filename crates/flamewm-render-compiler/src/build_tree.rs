@@ -58,14 +58,16 @@ fn collect_tracked_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
     for entry in fs::read_dir(dir).expect("read tracked asset dir") {
         let entry = entry.expect("read tracked asset entry");
         let path = entry.path();
-        if entry
-            .file_type()
-            .expect("read tracked asset entry type")
-            .is_dir()
-        {
+        let file_type = entry.file_type().expect("read tracked asset entry type");
+        if file_type.is_dir() {
             println!("cargo:rerun-if-changed={}", path.display());
             collect_tracked_files(&path, files);
-        } else if path.is_file() {
+        } else if file_type.is_symlink() || path.is_file() {
+            // Emit symlinks explicitly, including broken ones: `is_file`
+            // follows links, so a broken link was skipped, and creating
+            // its target touches neither the link nor its parent dir, so
+            // a build that panicked in `stage_tree` stayed stale. Tracking
+            // the link lets Cargo notice when the target appears.
             files.push(path);
         }
     }
