@@ -733,6 +733,7 @@ pub(super) fn execute() -> Result<(), String> {
     let tray_wake = reactor.owned_wake_deadline();
     let tray_wake_host = tray_host.clone();
     let mut notification_dnd_projected = None;
+    let mut volume_tooltip_projected = None;
     let run_result = run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
@@ -785,6 +786,34 @@ pub(super) fn execute() -> Result<(), String> {
                             .as_ref()
                             .and_then(|host| host.borrow().next_deadline()),
                     );
+                }
+                let (volume_percent, volume_muted) = {
+                    let state = tick_state.borrow();
+                    let audio = &state.shell.snapshot().system.audio;
+                    (audio.volume_percent, audio.muted)
+                };
+                let volume_state = (volume_percent, volume_muted);
+                if volume_tooltip_projected != Some(volume_state) {
+                    let tooltip = if volume_muted {
+                        "Muted".to_owned()
+                    } else {
+                        format!("Volume {volume_percent}%")
+                    };
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
+                    for panel in panels {
+                        if let Err(error) = runtime.with_document(panel, |document| {
+                            document.attribute("tray-volume", "title", &tooltip)
+                        }) {
+                            eprintln!(
+                                "flamewm-shell: volume tooltip projection failed: {error:?}"
+                            );
+                            projected = false;
+                        }
+                    }
+                    if projected {
+                        volume_tooltip_projected = Some(volume_state);
+                    }
                 }
                 if let Some(host) = notifications.as_ref() {
                     let mut host = host.borrow_mut();
