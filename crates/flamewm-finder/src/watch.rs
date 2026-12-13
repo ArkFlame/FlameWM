@@ -245,15 +245,27 @@ impl Watcher {
     /// Removes a watch and marks its descriptor retired until the queued
     /// `IGNORED` is consumed (see `retired`).
     fn retire(&mut self, fd: &OwnedFd, wd: i32) {
-        // Count the pending `IGNORED` even when `remove_watch` fails: on a
-        // dir the kernel already auto-removed (delete), `remove_watch` gets
-        // EINVAL but the queued `IGNORED` is still unread while `dirs` holds
-        // `wd`. Skipping the count would let that `IGNORED` delete a new
-        // mapping if the kernel reuses `wd` before it is consumed. Queue
-        // order protects new events: the `IGNORED` precedes any event of a
-        // watch added after the reuse, so it drains (above) before they flow.
-        let _ = inotify::remove_watch(fd.as_fd(), wd);
-        *self.retired.entry(wd).or_default() += 1;
+        // Count the pending `IGNORED` only when the kernel has queued one:
+        // on success, and on `EINVAL`, where the watch was already
+        // auto-removed (for example on delete) and its `IGNORED` is still
+        // unread while `dirs` holds `wd`. Skipping the count in that case
+        // would let that `IGNORED` delete a new mapping if the kernel reuses
+        // `wd` before it is consumed. Queue order protects new events: the
+        // `IGNORED` precedes any event of a watch added after the reuse, so
+        // it drains before they flow.
+        //
+        // Any other error (for example `EBADF` or `EIO`) leaves the watch
+        // live and queues no `IGNORED`, so counting a retirement would
+        // swallow the next genuine event for `wd` in `collect` and a later
+        // real `IGNORED` would be absorbed by the phantom count instead of
+        // removing the mapping.
+        let queued = match inotify::remove_watch(fd.as_fd(), wd) {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::InvalidInput,
+        };
+        if queued {
+            *self.retired.entry(wd).or_default() += 1;
+        }
     }
 
     fn unwatch(&mut self, fd: &OwnedFd, mut remove: impl FnMut(&Path) -> bool) {
