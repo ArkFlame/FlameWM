@@ -47,9 +47,12 @@ pub struct Session {
 }
 
 /// Tokens after `state` (stat fields 4..) of a `/proc/<pid>/stat` line. Shared
-/// by every parser in this crate so comm-parenthesis, truncation, and
-/// overflow handling cannot diverge between callers: the last `)` delimits
-/// comm, and a missing delimiter or state token yields `None`.
+/// by every parser in this crate so comm-parenthesis handling and strict
+/// parsing of each consumed token cannot diverge between callers: the last
+/// `)` delimits comm, and a missing delimiter or state token yields `None`.
+/// How many trailing tokens a caller must consume deliberately differs (see
+/// `stat_ppid` versus `stat_is_pty_child`): each requires exactly the fields
+/// it consumes as identity or ancestry evidence.
 fn stat_fields_after_state(stat: &str) -> Option<impl Iterator<Item = &str> + '_> {
     let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
@@ -96,6 +99,10 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -
     // Parse ppid, pgrp, session (shared fields 4-6) and tty_nr (field 7)
     // strictly up front: a truncated line or an overflowing field fails
     // closed even on the direct-child branch, matching the doc comment above.
+    // Unlike the `stat_ppid` walk over our own live ancestors, where ppid is
+    // the only consumed field and a suffix truncated after it cannot weaken
+    // that proof, identity also consumes session and tty_nr to distinguish
+    // pid reuse, so a suffix truncated after ppid must fail closed here.
     let Some((ppid, _pgrp, session)) = stat_ppid_pgrp_session(stat) else {
         return false;
     };
