@@ -377,14 +377,12 @@ impl Application {
         let model = self.list_model();
         (model.content_height().saturating_sub(model.viewport_height) / ROW_HEIGHT) as usize
     }
-    fn row_keys(&self) -> Vec<(u32, u64)> {
-        self.hits
-            .iter()
-            .map(|&index| {
-                let process = &self.snapshot.processes[index];
-                (process.pid, process.start)
-            })
-            .collect()
+    /// Display-order position of a stable `(pid, start)` identity in the current projection.
+    fn row_position(&self, key: (u32, u64)) -> Option<usize> {
+        self.hits.iter().position(|&index| {
+            let process = &self.snapshot.processes[index];
+            (process.pid, process.start) == key
+        })
     }
     fn visible_model(&self) -> VirtualListModel {
         let mut model = self.list_model();
@@ -395,9 +393,16 @@ impl Application {
         self.first = (self.visible_model().scroll_offset / ROW_HEIGHT) as usize;
     }
     fn reveal_key(&mut self, key: (u32, u64)) {
-        let keys = self.row_keys();
-        let model = self.visible_model().ensure_key_visible(&keys, &key);
-        self.first = (model.clamped_offset() / ROW_HEIGHT) as usize;
+        // Resolve the identity to its current display row instead of materializing every
+        // `(pid, start)` key: keyboard navigation, sorting and the context menu reveal on each
+        // keypress, and `hits` already carries the position-to-process mapping.
+        match self.row_position(key) {
+            Some(row) => {
+                let model = self.visible_model().ensure_row_visible(row);
+                self.first = (model.clamped_offset() / ROW_HEIGHT) as usize;
+            }
+            None => self.clamp_first(),
+        }
     }
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
         ScrollbarGeometry::for_model(self.visible_model(), self.list_height())
