@@ -237,8 +237,12 @@ impl SystemService {
                 }
             }
             SystemAction::BluetoothDevice(action) => {
-                if flamewm_api::system::BluetoothDeviceAction::new(action.op, &action.address)
-                    .is_none()
+                if flamewm_api::system::BluetoothDeviceAction::new_on_adapter(
+                    action.op,
+                    &action.address,
+                    &action.adapter,
+                )
+                .is_none()
                 {
                     return Err(FlameError::new(
                         ErrorCode::InvalidArgument,
