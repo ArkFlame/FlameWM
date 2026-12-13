@@ -719,6 +719,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Ok(Some(scan)) => {
                 self.font_scan_job = None;
                 self.font_scan = Some(scan);
+                self.font_page = 0;
                 true
             }
             // The worker died without a result: show the unavailable list instead of leaving "Scanning"
@@ -727,12 +728,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.font_scan_job = None;
                 let current = self.configured_font_family();
                 self.font_scan = Some(installed_fonts::unavailable_scan(&current));
+                self.font_page = 0;
                 true
             }
         }
     }
 
-    /// Runs a fresh bounded scan now (fontconfig, then the font folders) and returns to the first page.
+    /// Runs a fresh bounded scan now (fontconfig, then the font folders).
     /// Clearing the in-flight job here (rather than relying on `prepare_font_scan`'s duplicate
     /// guard) is the escape hatch for a hung worker: its result channel loses its receiver, so its
     /// eventual result is discarded even if it finishes after the replacement job starts.
@@ -741,7 +743,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Keep the current scan visible until the replacement installs:
         // clearing it here flashed an empty picker for the whole scan.
         self.font_scan_job = None;
-        self.font_page = 0;
         self.prepare_font_scan_inner(true);
         Ok(())
     }
