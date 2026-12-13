@@ -870,15 +870,23 @@ fn classify_commit(
             InvalidationReason::FrameCallback,
         );
     }
+    // Children/state-only commits can move pixels arbitrarily far outside the committing
+    // surface's rect: subsurface position is unbounded, and so are buffer offset/transform.
+    // For an unmanaged surface (popup/layer) `scoped_pixel_damage` derives its rect from that
+    // surface's `visible_rect` plus the 64px halo, so pixels at the old (or new) position
+    // beyond that halo would never be repainted. `classify_commit` cannot tell managed from
+    // unmanaged here, so both take `Geometry` (scene scope, full-damage fallback, no mirror),
+    // as resized commits do. Deferred fixture: the children/state expectations in
+    // `commit_work_maps_to_its_own_invalidation` still assert `SurfaceLocalPixels`.
     if work.children && !work.content && !work.frame && !work.state {
         return (
-            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Geometry,
             InvalidationReason::SubsurfaceSync,
         );
     }
     if work.state && !work.content && !work.frame && !work.children {
         return (
-            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Geometry,
             InvalidationReason::ProtocolState,
         );
     }
