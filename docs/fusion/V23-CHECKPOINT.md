@@ -72,3 +72,9 @@ wiring · 8763f0f control-dbus sender borrow · 4620bea CSS hover removal ·
 354f68e VirtualList range · e097531 selection reconcile · b99b11f grid
 streaming · e37c1bd session keyboard · ecc2fa1 start-core cache borrows.
 Running: Ember 76,77 · Luna 78.
+Later: ce7d0e7 session Enter · 0a1e1a3 launcher OrderCache · dc5c0d0 switcher
+window compare · 3cdcba2 panels scope gate · 0a0af09 clipboard list · caed506
+mimeapps stamp cache · 8c632d8 settings caller gate · d7954e4 media status ·
+bbcb492 network status filter-once · f10768a tray press guard.
+Evidence-correct: icons cache, dock gate, weather/usage hosts, app catalog.
+Running: Ember 95,97 · Luna 96.
