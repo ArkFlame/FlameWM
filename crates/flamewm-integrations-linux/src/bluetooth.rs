@@ -523,6 +523,9 @@ impl BluetoothState {
                     Some(MessageItem::Dict(changed)),
                 ) = (object, items.first(), items.get(1))
                 {
+                    // One bump per signal: if `apply_interface` already bumped,
+                    // the invalidated-property handling below must not bump again.
+                    let revision_before = self.revision;
                     self.apply_interface(path, iface, changed, false);
                     // Invalidated adapter properties revert to their BlueZ defaults.
                     if iface == ADAPTER_INTERFACE && path == self.adapter_path {
@@ -547,7 +550,7 @@ impl BluetoothState {
                                     _ => {}
                                 }
                             }
-                            if changed {
+                            if changed && self.revision == revision_before {
                                 self.bump();
                             }
                         }
@@ -570,7 +573,7 @@ impl BluetoothState {
                                     _ => {}
                                 }
                             }
-                            if *entry != before {
+                            if *entry != before && self.revision == revision_before {
                                 self.bump();
                             }
                         }
