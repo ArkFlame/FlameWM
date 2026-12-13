@@ -74,7 +74,11 @@ impl ShellLoop {
                     PointerButton::from_raw_x(event.action.button),
                     PointerButton::Primary
                 );
-                // A new gesture never inherits the previous drag's cached slot count.
+                // A new gesture never inherits the previous drag's cached slot count,
+                // nor a marker the previous drag left shown (no release/cancel ran).
+                if let Some((panel, _, vertical)) = self.task_insert_marker {
+                    self.set_task_insert_marker_on_panel(runtime, panel, None, vertical);
+                }
                 self.task_drag_slot_count = None;
                 self.task_drag = slot
                     .filter(|slot| {
@@ -139,7 +143,27 @@ impl ShellLoop {
                     return false;
                 };
                 let cached = self.task_drag_slot_count.take();
-                self.set_task_insert_marker(runtime, event_output, None, drag.is_vertical());
+                // Clear on the panel the marker was shown on: the release may be
+                // over another output or that panel may already be gone, in which
+                // case resolving by `event_output` would leave the node shown.
+                match self.task_insert_marker {
+                    Some((panel, _, _)) => {
+                        self.set_task_insert_marker_on_panel(
+                            runtime,
+                            panel,
+                            None,
+                            drag.is_vertical(),
+                        );
+                    }
+                    None => {
+                        self.set_task_insert_marker(
+                            runtime,
+                            event_output,
+                            None,
+                            drag.is_vertical(),
+                        );
+                    }
+                }
                 // A short press releases as a click before the count is read, so only a real
                 // drag resolves it (normally already cached by a motion).
                 let count = cached.unwrap_or_else(|| {
@@ -281,6 +305,10 @@ impl ShellLoop {
     ) {
         if let Some(panel) = self.surfaces.panel_for_output(output) {
             self.set_task_insert_marker_on_panel(runtime, panel, target, vertical);
+        } else {
+            // No panel to project onto: forget the shown marker so the next
+            // motion retries instead of trusting a marker never written here.
+            self.task_insert_marker = None;
         }
     }
 
@@ -295,11 +323,18 @@ impl ShellLoop {
     }
 
     pub(super) fn cancel_task_drag(&mut self, runtime: &mut SurfaceRuntime) {
+        // Prefer the panel the marker was actually shown on: the press target
+        // may already be gone (window closed mid-drag) or the output changed,
+        // and resolving only through it would leave the marker node shown.
         let panel = self
-            .task_press_target
-            .as_ref()
-            .and_then(|(_, target)| task_drag_cleanup_output(Some(target)))
-            .and_then(|output| self.surfaces.panel_for_output(output));
+            .task_insert_marker
+            .map(|(panel, _, _)| panel)
+            .or_else(|| {
+                self.task_press_target
+                    .as_ref()
+                    .and_then(|(_, target)| task_drag_cleanup_output(Some(target)))
+                    .and_then(|output| self.surfaces.panel_for_output(output))
+            });
         self.task_drag = None;
         self.task_drag_slot_count = None;
         self.task_press_target = None;
