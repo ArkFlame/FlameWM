@@ -208,6 +208,20 @@ pub fn device_op_message(op: DeviceOp, adapter: &str, address: &str) -> FlameRes
     }
 }
 
+/// `StartDiscovery` / `StopDiscovery` on an adapter. Pure: no bus required.
+/// Precedent: `.vendor/vela-main/bluetooth/src/search.c` calls both with no arguments on
+/// `org.bluez.Adapter1`, and only marks its session running on the success reply.
+pub fn discovery_message(adapter: &str, start: bool) -> FlameResult<Message> {
+    if !is_adapter_name(adapter) {
+        return Err(FlameError::invalid("bluetooth adapter name"));
+    }
+    method_call(
+        &adapter_object(adapter),
+        ADAPTER_INTERFACE,
+        if start { "StartDiscovery" } else { "StopDiscovery" },
+    )
+}
+
 /// `GetManagedObjects` on the `BlueZ` object manager root. Pure: no bus required.
 pub fn managed_objects_message() -> FlameResult<Message> {
     method_call("/", OBJECT_MANAGER_INTERFACE, "GetManagedObjects")
@@ -301,6 +315,10 @@ struct BluetoothState {
     devices: BTreeMap<String, DeviceEntry>,
     /// Serial of the in-flight `GetManagedObjects`, if any.
     pending: Option<u32>,
+    /// Authoritative `Discovering` per adapter path, as last reported by `BlueZ`.
+    discovering: BTreeMap<String, bool>,
+    /// In-flight discovery calls: reply serial to (adapter path, wanted state).
+    discovery_pending: BTreeMap<u32, (String, bool)>,
     /// Bumped only when adapter or device state visible in a snapshot changes.
     revision: u64,
     /// Last built snapshot and its revision. Rebuilt lazily when `revision` moves.
@@ -344,10 +362,26 @@ impl BluetoothState {
             powered: false,
             devices: BTreeMap::new(),
             pending: None,
+            discovering: BTreeMap::new(),
+            discovery_pending: BTreeMap::new(),
             revision: 0,
             cache: RefCell::new(None),
             owner_changed: false,
         }
+    }
+
+    /// True when `want` for `adapter` is already the reported state or an in-flight call
+    /// will produce it, so a duplicate `StartDiscovery`/`StopDiscovery` would be wasted.
+    fn discovery_settled(&self, adapter: &str, want: bool) -> bool {
+        (self.discovering.get(adapter).copied().unwrap_or(false) == want
+            && !self
+                .discovery_pending
+                .values()
+                .any(|(path, wanted)| path == adapter && *wanted != want))
+            || self
+                .discovery_pending
+                .values()
+                .any(|(path, wanted)| path == adapter && *wanted == want)
     }
 
     /// Records a change to snapshot-visible state.
@@ -378,6 +412,11 @@ impl BluetoothState {
             for (key, value) in named_values(changed) {
                 if let ("Powered", MessageItem::Bool(on)) = (key, value) {
                     self.powered = *on;
+                    if !*on {
+                        self.discovering.remove(&self.adapter_path.clone());
+                    }
+                } else if let ("Discovering", MessageItem::Bool(on)) = (key, value) {
+                    self.discovering.insert(self.adapter_path.clone(), *on);
                 }
             }
             if (self.available, self.powered) != before {
@@ -415,6 +454,7 @@ impl BluetoothState {
                     let changed = self.available || self.powered || !self.devices.is_empty();
                     self.available = false;
                     self.powered = false;
+                    self.discovering.remove(path);
                     self.devices.clear();
                     if changed {
                         self.bump();
@@ -471,11 +511,13 @@ impl BluetoothState {
                 ] if name.as_str() == BLUEZ_SERVICE => {
                     // Any in-flight object list belongs to the previous owner.
                     self.pending = None;
+                    self.discovery_pending.clear();
                     if new.is_empty() {
                         // The daemon is gone: its objects are stale.
                         let changed = self.available || self.powered || !self.devices.is_empty();
                         self.available = false;
                         self.powered = false;
+                        self.discovering.clear();
                         self.devices.clear();
                         if changed {
                             self.bump();
@@ -534,6 +576,16 @@ impl BluetoothState {
         if message.msg_type() == MessageType::Signal {
             return Ok(self.apply_signal(message));
         }
+        if let Some((adapter, want)) =
+            self.discovery_pending.remove(&message.get_reply_serial())
+        {
+            // Only a success reply starts/stops a session; the `Discovering` property
+            // signal remains the final authority. An error leaves state untouched.
+            if message.msg_type() == MessageType::MethodReturn {
+                self.discovering.insert(adapter, want);
+            }
+            return Ok(true);
+        }
         if self.pending.is_none() || message.get_reply_serial() != self.pending {
             return Ok(false);
         }
@@ -541,6 +593,7 @@ impl BluetoothState {
         if message.msg_type() == MessageType::MethodReturn {
             // Replace content field by field so the revision and cache survive the swap.
             let next = Self::from_managed_objects(&self.adapter_path, &message.get_items())?;
+            self.discovering = next.discovering.clone();
             if !self.same_view(&next) {
                 self.adapter_path = next.adapter_path;
                 self.available = next.available;
@@ -787,8 +840,63 @@ impl BluetoothDeviceControl {
             .map(|_| ())
     }
 
+    /// Whether the selected adapter is discovering, as last reported by `BlueZ`
+    /// (a pending `StartDiscovery` reply does not count until it succeeds).
+    #[must_use]
+    pub fn discovering(&self) -> bool {
+        let state = self.state.borrow();
+        state
+            .discovering
+            .get(&state.adapter_path)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Starts or stops discovery on the selected adapter. Returns `true` only when a call
+    /// was sent: repeats of the reported or already in-flight state are deduped per adapter,
+    /// and a start against an unavailable, unpowered or rfkill-blocked adapter sends nothing.
+    /// `BlueZ` reference-counts discovery sessions per client, so a stop is sent only when
+    /// this facade owns the session it started.
+    pub fn set_discovering(&self, want: bool) -> FlameResult<bool> {
+        let adapter = {
+            let state = self.state.borrow();
+            if want && (!state.available || !state.powered || self.rfkill_blocked) {
+                return Ok(false);
+            }
+            if state.discovery_settled(&state.adapter_path, want) {
+                return Ok(false);
+            }
+            state.adapter_path.clone()
+        };
+        let name = adapter
+            .rsplit('/')
+            .next()
+            .ok_or_else(|| FlameError::invalid("bluetooth adapter name"))?;
+        let message = discovery_message(name, want)?;
+        let pump = self
+            .pump
+            .as_ref()
+            .ok_or_else(|| FlameError::unavailable("system bus unavailable"))?;
+        let serial = pump.send(message)?;
+        self.state
+            .borrow_mut()
+            .discovery_pending
+            .insert(serial, (adapter, want));
+        Ok(true)
+    }
+
+    /// Stops discovery owned by this facade, for orderly close. A daemon that already
+    /// lost the bus name has cleared the session in `absorb`, so this sends nothing then.
+    pub fn shutdown(&self) -> FlameResult<()> {
+        self.set_discovering(false).map(|_| ())
+    }
+
     /// Requests the default adapter's power state; observed `Powered` remains signal-authoritative.
     pub fn set_powered(&self, powered: bool) -> FlameResult<()> {
+        // Powering off ends any session this facade started; stop it explicitly first.
+        if !powered {
+            let _ = self.set_discovering(false);
+        }
         let state = self.state.borrow();
         if !state.available || self.rfkill_blocked || state.powered == powered {
             return Ok(());
