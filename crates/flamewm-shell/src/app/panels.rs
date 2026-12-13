@@ -461,14 +461,33 @@ impl ShellLoop {
             Ok(true) => (),
             Ok(false) => {
                 eprintln!("flamewm-shell: panel context sync refused (missing output/panel)");
-                let live: Vec<_> = self
-                    .surfaces
-                    .panel_outputs()
-                    .iter()
-                    .map(|(handle, _)| *handle)
-                    .collect();
+                let live_pairs = self.surfaces.panel_outputs();
+                let live: Vec<_> = live_pairs.iter().map(|(handle, _)| *handle).collect();
                 self.task_icon_caches
                     .retain(|handle, _| live.contains(handle));
+                // A sync refused after destroying/recreating a panel can
+                // leave a recycled handle whose new (output, handle) pair
+                // is not in `panels_before`. Handle-only retention above
+                // would keep that handle's old tray/task cache, and the
+                // next successful sync would then treat the recycled pair
+                // as pre-existing, so run the success path's created-panel
+                // invalidation (pair-compared) here as well. Destroy-only
+                // partial syncs keep the caches: the pruned entries are
+                // gone and the retained clock text has no document.
+                let created: Vec<_> = live_pairs
+                    .iter()
+                    .filter(|pair| !panels_before.contains(pair))
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                if !created.is_empty() {
+                    self.clock_text_cache.clear();
+                    for handle in &created {
+                        self.task_icon_caches.remove(handle);
+                    }
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.borrow().forget_panel_documents();
+                    }
+                }
                 return false;
             }
             Err(error) => {
@@ -480,14 +499,31 @@ impl ShellLoop {
                 // record before a later destroy failed, so prune the caches
                 // of those panels now instead of waiting for a successful
                 // projection pass that may not run while sync keeps failing.
-                let live: Vec<_> = self
-                    .surfaces
-                    .panel_outputs()
-                    .iter()
-                    .map(|(handle, _)| *handle)
-                    .collect();
+                let live_pairs = self.surfaces.panel_outputs();
+                let live: Vec<_> = live_pairs.iter().map(|(handle, _)| *handle).collect();
                 self.task_icon_caches
                     .retain(|handle, _| live.contains(handle));
+                // As in the `Ok(false)` arm: a pair absent from
+                // `panels_before` was created (or a handle recycled onto a
+                // new output) before the failure, so handle-only retention
+                // would let it inherit the old panel's caches and SNI/clock
+                // documents on the next successful sync. Invalidate exactly
+                // those created panels; destroy-only partial syncs keep the
+                // remaining caches untouched.
+                let created: Vec<_> = live_pairs
+                    .iter()
+                    .filter(|pair| !panels_before.contains(pair))
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                if !created.is_empty() {
+                    self.clock_text_cache.clear();
+                    for handle in &created {
+                        self.task_icon_caches.remove(handle);
+                    }
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.borrow().forget_panel_documents();
+                    }
+                }
                 return false;
             }
         }
