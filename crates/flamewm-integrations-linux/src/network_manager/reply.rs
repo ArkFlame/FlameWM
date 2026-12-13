@@ -656,6 +656,26 @@ impl NetworkManagerProvider {
                     self.reconcile_pending = false;
                     self.ap_props_epoch = None;
                 } else if old_owner != new_owner {
+                    // A direct replacement (old and new owners both set) means the previous
+                    // daemon instance is gone without a vanish signal. Its in-flight replies,
+                    // secret prompt and connect attempt can never complete against the new
+                    // instance, so drop that state exactly as on vanish; otherwise the stuck
+                    // attempt blocks every later connect as busy.
+                    let _ = self.cancel_secret_context();
+                    if self.secret_prompt.is_some() {
+                        self.controller.cancel_secret_from_agent();
+                    }
+                    self.pending.clear();
+                    self.wifi_devices.clear();
+                    self.access_points.clear();
+                    self.wireless_profiles.clear();
+                    self.wifi_profile_metadata.clear();
+                    self.vpn_profiles.clear();
+                    self.vpn_active.clear();
+                    self.profile_refresh = None;
+                    self.secret_prompt = None;
+                    self.attempts.clear();
+                    self.last_injected = None;
                     self.controller.service_appeared();
                     self.ap_props_epoch = None;
                     self.scan_requested.clear();
