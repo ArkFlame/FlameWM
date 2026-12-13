@@ -625,6 +625,11 @@ impl BluetoothState {
             available: self.available,
             powered: self.powered,
             blocked: false,
+            discovering: self
+                .discovering
+                .get(&self.adapter_path)
+                .copied()
+                .unwrap_or(false),
             adapter_path: if self.available {
                 self.adapter_path.clone()
             } else {

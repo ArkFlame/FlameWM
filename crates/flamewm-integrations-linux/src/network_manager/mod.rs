@@ -620,6 +620,10 @@ impl NetworkManagerProvider {
             .map(|(path, properties)| AccessPoint {
                 path: path.clone(),
                 device_path: properties.device.clone(),
+                interface: self
+                    .wifi_devices
+                    .get(&properties.device)
+                    .map_or_else(String::new, |wifi| wifi.interface.clone()),
                 ssid: properties.ssid.clone(),
                 ssid_bytes: properties.ssid_bytes.clone(),
                 strength_percent: properties.strength_percent,

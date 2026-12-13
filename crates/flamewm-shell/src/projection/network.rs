@@ -93,6 +93,30 @@ pub fn project_network_status(
     document.text_ref("network-action-error", error.unwrap_or_default())
 }
 
+/// Adapter label for one AP row, shown only when the scan spans more than one wireless
+/// device. The identity is the originating device's NetworkManager object path
+/// (`NetworkAccessPointSnapshot::device_path`, from the AP's `Device` property) — never the
+/// snapshot-global `interface`, which names only the scan-owning device and would mislabel
+/// rows reported by another adapter. `Bluetooth` rows set the precedent: the real adapter
+/// path is appended to the status node when several adapters are present.
+fn ap_adapter_label(network: &flamewm_api::system::NetworkSnapshot, ap_path: &str) -> Option<String> {
+    let devices = network
+        .access_points
+        .iter()
+        .map(|ap| ap.device_path.as_str())
+        .filter(|path| !path.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if devices.len() <= 1 {
+        return None;
+    }
+    let tail = network
+        .access_points
+        .iter()
+        .find(|ap| ap.path == ap_path)
+        .map_or("", |ap| ap.device_path.rsplit('/').next().unwrap_or_default());
+    (!tail.is_empty()).then(|| format!("device {tail}"))
+}
+
 /// Expands the `>` details of the visible row whose AP path is `expanded`: its status line lists
 /// the real model fields (signal, security, saved state, AP object). Rows not on this page are
 /// left as projected. Only model values are shown; nothing is fabricated.
@@ -115,7 +139,7 @@ pub fn project_network_details(
         return Ok(());
     };
     let access_point = row.path.rsplit('/').next().unwrap_or_default();
-    let details = format!(
+    let mut details = format!(
         "Signal {}% · {} · {} · AP {}",
         row.strength_percent,
         crate::taskbar::status::network::security_label(row.security, row.secured),
@@ -126,6 +150,10 @@ pub fn project_network_details(
         },
         access_point,
     );
+    if let Some(adapter) = ap_adapter_label(&snapshot.system.network, &row.path) {
+        details.push_str(" · ");
+        details.push_str(&adapter);
+    }
     document.text(&format!("network-slot-{}-status", row.slot + 1), details)
 }
 
@@ -284,6 +312,10 @@ pub fn project_network_full(
                 if pending_secret_path == Some(row.path.as_str()) {
                     status.push_str(" · password required");
                 }
+                if let Some(adapter) = ap_adapter_label(network, &row.path) {
+                    status.push_str(" · ");
+                    status.push_str(&adapter);
+                }
             }
             document.visible(&slot_id, row.is_some())?;
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
@@ -302,17 +334,41 @@ pub fn project_network_full(
                 document.text_ref(&name_id, &profile.id)?;
                 document.text_ref(
                     &status_id,
-                    if profile.autoconnect { "Autoconnect on" } else { "Autoconnect off" },
+                    if profile.autoconnect {
+                        "Autoconnect on"
+                    } else {
+                        "Autoconnect off"
+                    },
                 )?;
                 document.text_ref(
                     &forget_id,
                     if snapshot.network_forget_confirmation.as_ref()
                         == Some(&(profile.path.clone(), network.generation))
-                    { "Confirm" } else { "Forget" },
+                    {
+                        "Confirm"
+                    } else {
+                        "Forget"
+                    },
                 )?;
-                document.attribute(&forget_id, "disabled", if profile.active { "true" } else { "false" })?;
-                document.attribute(&forget_id, "title", if profile.active { "Disconnect first" } else { "Forget saved network" })?;
-                document.attribute(&auto_id, "aria-pressed", if profile.autoconnect { "true" } else { "false" })?;
+                document.attribute(
+                    &forget_id,
+                    "disabled",
+                    if profile.active { "true" } else { "false" },
+                )?;
+                document.attribute(
+                    &forget_id,
+                    "title",
+                    if profile.active {
+                        "Disconnect first"
+                    } else {
+                        "Forget saved network"
+                    },
+                )?;
+                document.attribute(
+                    &auto_id,
+                    "aria-pressed",
+                    if profile.autoconnect { "true" } else { "false" },
+                )?;
             } else {
                 document.visible(&row_id, false)?;
                 document.text_ref(&name_id, "")?;
@@ -1172,8 +1228,13 @@ pub fn project_bluetooth_devices(
     let mut status_id = String::with_capacity(30);
     let mut trust_id = String::with_capacity(30);
     let mut forget_id = String::with_capacity(31);
-    let adapter_count = bluetooth.devices.iter().filter(|device| device.paired)
-        .map(|device| device.adapter_path.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let adapter_count = bluetooth
+        .devices
+        .iter()
+        .filter(|device| device.paired)
+        .map(|device| device.adapter_path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     let mut paired = bluetooth.devices.iter().filter(|device| device.paired);
     for slot in 1..=5 {
         let device = paired.next();
@@ -1199,7 +1260,11 @@ pub fn project_bluetooth_devices(
             }),
         )?;
         let status = device.map_or("", |device| {
-            if device.connected { "Connected" } else { "Paired" }
+            if device.connected {
+                "Connected"
+            } else {
+                "Paired"
+            }
         });
         if adapter_count > 1 {
             let adapter = device.map_or("", |device| device.adapter_path.as_str());
@@ -1209,13 +1274,16 @@ pub fn project_bluetooth_devices(
         }
         document.text_ref(
             &trust_id,
-            device.map_or("Trust", |device| {
-                if device.trusted {
-                    "Untrust"
-                } else {
-                    "Trust"
-                }
-            }),
+            device.map_or(
+                "Trust",
+                |device| {
+                    if device.trusted {
+                        "Untrust"
+                    } else {
+                        "Trust"
+                    }
+                },
+            ),
         )?;
         let confirmed = device.is_some_and(|device| {
             forget_confirmation.is_some_and(|(address, confirmed_revision)| {

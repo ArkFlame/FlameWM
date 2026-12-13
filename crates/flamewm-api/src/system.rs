@@ -65,6 +65,8 @@ pub struct NetworkAccessPointSnapshot {
     pub path: String,
     /// Object path of the wireless device that reported this access point.
     pub device_path: String,
+    /// Interface name (`wlan0`) of that device; empty when NM did not report it.
+    pub interface: String,
     /// Display form of the SSID. Invalid UTF-8 is replaced for display only.
     pub ssid: String,
     /// Raw SSID bytes from `NetworkManager`: the identity used for selection and profile matching.
@@ -452,6 +454,8 @@ pub struct BluetoothSnapshot {
     pub powered: bool,
     /// The adapter radio is disabled by an rfkill soft or hard block.
     pub blocked: bool,
+    /// Whether the selected adapter is discovering, as last reported by BlueZ.
+    pub discovering: bool,
     pub devices: Vec<BluetoothDevice>,
 }
 

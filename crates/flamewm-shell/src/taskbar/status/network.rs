@@ -79,7 +79,7 @@ fn visible_row(
     NetworkRowView {
         slot,
         path: access_point.path.clone(),
-        interface: network.interface.clone(),
+        interface: access_point.interface.clone(),
         label: row_label(access_point).to_owned(),
         strength_percent: access_point.strength_percent.min(100),
         secured: access_point.secured,
