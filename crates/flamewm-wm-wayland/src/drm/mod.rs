@@ -2690,6 +2690,9 @@ impl Drm {
         // the hardware table.
         let mut every_warm_output_on_lut = true;
         for out in self.surfaces.iter_mut() {
+            if out.blue_light.applied != Some(state.blue_light_intensity) {
+                out.blue_light.failed = false;
+            }
             out.blue_light_lut = outputs::sync_blue_light(
                 &self.device,
                 out.crtc,
