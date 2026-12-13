@@ -444,12 +444,12 @@ impl IconLoader {
     /// worker resolve per key; the result drain caches by key and marks only
     /// dependent surfaces.
     pub fn request(&mut self, target: IconTarget, name: &str, width: u32, height: u32) {
-        self.high_enqueued += 1;
+        self.high_enqueued = self.high_enqueued.saturating_add(1);
         // Probe the pending set by reference: a repeated request for a still-visible slot is
         // the common case (views reproject often) and must not allocate a throwaway key.
         if self.pending.contains(target, name, width, height) {
             // The published `shell.icon.coalesced` metric counts these deduped repeats.
-            self.coalesced += 1;
+            self.coalesced = self.coalesced.saturating_add(1);
             return;
         }
         flamewm_integrations_linux::icon_service::note_icon_request();
@@ -468,7 +468,7 @@ impl IconLoader {
         match self.req_tx.try_send(WorkerMsg::Icon(req)) {
             Ok(()) => self.replies_outstanding += 1,
             Err(TrySendError::Full(WorkerMsg::Icon(returned))) => {
-                self.queue_full_drops += 1;
+                self.queue_full_drops = self.queue_full_drops.saturating_add(1);
                 if self.retry.len() < RETRY_CAP {
                     // Key stays pending so duplicate requests coalesce.
                     self.retry.push(returned);
@@ -483,7 +483,7 @@ impl IconLoader {
             }
             Err(TrySendError::Disconnected(WorkerMsg::Icon(returned))) => {
                 // Worker is gone: clear the key so it is never stranded.
-                self.queue_full_drops += 1;
+                self.queue_full_drops = self.queue_full_drops.saturating_add(1);
                 self.pending.remove(
                     returned.target,
                     &returned.name,
@@ -547,7 +547,7 @@ impl IconLoader {
                     // current generation by the theme-switch re-request, and only its own
                     // reply may release it.
                     if res.generation != self.generation {
-                        self.stale_drops += 1;
+                    self.stale_drops = self.stale_drops.saturating_add(1);
                         continue;
                     }
                     self.pending
@@ -577,7 +577,9 @@ impl IconLoader {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
-        self.results_applied += out.len() as u64;
+        self.results_applied = self
+            .results_applied
+            .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX));
         out
     }
 

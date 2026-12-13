@@ -534,14 +534,17 @@ pub fn edge_geometry_consistent(
 ) -> bool {
     match edge {
         flamewm_api::PanelEdge::Bottom => {
-            (0..=max_inset).contains(&(output.bottom() - panel.bottom()))
+            edge_inset(output.bottom(), panel.bottom(), max_inset)
         }
-        flamewm_api::PanelEdge::Top => (0..=max_inset).contains(&(panel.y - output.y)),
-        flamewm_api::PanelEdge::Left => (0..=max_inset).contains(&(panel.x - output.x)),
-        flamewm_api::PanelEdge::Right => {
-            (0..=max_inset).contains(&(output.right() - panel.right()))
-        }
+        flamewm_api::PanelEdge::Top => edge_inset(panel.y, output.y, max_inset),
+        flamewm_api::PanelEdge::Left => edge_inset(panel.x, output.x, max_inset),
+        flamewm_api::PanelEdge::Right => edge_inset(output.right(), panel.right(), max_inset),
     }
+}
+
+fn edge_inset(edge: i32, panel_edge: i32, max_inset: i32) -> bool {
+    let inset = i64::from(edge) - i64::from(panel_edge);
+    max_inset >= 0 && (0..=i64::from(max_inset)).contains(&inset)
 }
 
 /// F10: pure resync resolver. Prefer the stored edge (rejects mixed-edge
