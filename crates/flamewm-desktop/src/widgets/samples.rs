@@ -108,7 +108,10 @@ impl Samples {
                 memory.total_kib as f64 / 1_048_576.0
             );
         }
-        self.uptime_seconds.hash(&mut hasher);
+        self.uptime_seconds
+            .map(format_uptime)
+            .unwrap_or_default()
+            .hash(&mut hasher);
         self.cpu_history.hash(&mut hasher);
         self.memory_history.hash(&mut hasher);
         for history in [&self.net_rx_history, &self.net_tx_history] {
