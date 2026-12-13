@@ -1467,6 +1467,7 @@ impl ShellLoop {
         // the menu from the stale cached rect.
         self.note_popup_generation("dock-menu");
         if self.refuse_popup_on_inconsistent_geometry().is_some() {
+            eprintln!("flamewm-shell: dock menu open refused: inconsistent geometry");
             return;
         }
         // E174: the fresh `place` below reads output rect/scale and panel
@@ -1494,9 +1495,11 @@ impl ShellLoop {
             );
         }
         if self.dock_settings_key != Some((self.settings_revision, self.settings_cache.is_some())) {
+            eprintln!("flamewm-shell: dock menu open refused: dock settings are stale");
             return;
         }
         let Some((frame, rect, ..)) = self.dock_last.as_ref() else {
+            eprintln!("flamewm-shell: dock menu open refused: dock not synced");
             return;
         };
         {
