@@ -33,10 +33,19 @@ impl PixelRegion {
     }
 
     pub(crate) fn intersects(self, other: PixelRegion) -> bool {
-        self.x < other.x + other.width as i32
-            && other.x < self.x + self.width as i32
-            && self.y < other.y + other.height as i32
-            && other.y < self.y + self.height as i32
+        // i64 ends: `other.x + other.width as i32` overflows/wraps for width > i32::MAX.
+        let (x1, y1) = (
+            i64::from(self.x) + i64::from(self.width),
+            i64::from(self.y) + i64::from(self.height),
+        );
+        let (ox1, oy1) = (
+            i64::from(other.x) + i64::from(other.width),
+            i64::from(other.y) + i64::from(other.height),
+        );
+        i64::from(self.x) < ox1
+            && i64::from(other.x) < x1
+            && i64::from(self.y) < oy1
+            && i64::from(other.y) < y1
     }
 }
 
@@ -854,19 +863,16 @@ impl CoverageBuffer {
 }
 
 fn bounded_region(region: PixelRegion, viewport: (u32, u32)) -> Option<PixelRegion> {
-    let x0 = region.x.max(0);
-    let y0 = region.y.max(0);
-    let x1 = region
-        .x
-        .saturating_add(region.width as i32)
-        .min(viewport.0 as i32);
-    let y1 = region
-        .y
-        .saturating_add(region.height as i32)
-        .min(viewport.1 as i32);
+    // i64 clip arithmetic: `width as i32` / `viewport as i32` wrap to negative above
+    // i32::MAX, which would drop a huge rect instead of clipping it to the viewport.
+    // x0/y0 come from i32 coords, so they cast back exactly; x1-x0 <= viewport fits u32.
+    let x0 = i64::from(region.x).max(0);
+    let y0 = i64::from(region.y).max(0);
+    let x1 = (i64::from(region.x) + i64::from(region.width)).min(i64::from(viewport.0));
+    let y1 = (i64::from(region.y) + i64::from(region.height)).min(i64::from(viewport.1));
     (x1 > x0 && y1 > y0).then_some(PixelRegion {
-        x: x0,
-        y: y0,
+        x: x0 as i32,
+        y: y0 as i32,
         width: (x1 - x0) as u32,
         height: (y1 - y0) as u32,
     })
@@ -1193,6 +1199,12 @@ pub(crate) fn plan_damage_paint(
         .into_iter()
         .filter_map(|strip| bounded_region(strip, viewport))
         .collect();
+    // The fallback region is the bounded one, never the raw input: a zero-size or fully
+    // outside region clips to nothing, so the only consistent empty representation is
+    // `Full` (no 0-area/out-of-viewport rect reaches the painter), matching `pixel_region`.
+    let Some(region) = bounded_region(region, viewport) else {
+        return DamagePaintPlan::Full;
+    };
     let rects: Vec<Rect> = if strips.is_empty() {
         vec![Rect {
             x: region.x as f32,
@@ -1217,9 +1229,13 @@ pub(crate) fn plan_damage_paint(
     let exact_area: u64 = if strips.is_empty() {
         region.area()
     } else {
-        strips.iter().map(|strip| strip.area()).sum()
+        strips
+            .iter()
+            .map(|strip| strip.area())
+            .fold(0, u64::saturating_add)
     };
-    if exact_area * 2 > output_area {
+    // `exact_area * 2 > output_area` rewritten: doubling saturates/wraps near u64::MAX.
+    if exact_area > output_area / 2 {
         if plan_debug_enabled() {
             eprintln!(
                 "FLAMEWM_PLAN full reason=region_too_large area={exact_area} viewport={output_area} \
@@ -1245,12 +1261,9 @@ pub(crate) fn plan_damage_paint(
         DamageStrategy::Full => return DamagePaintPlan::Full,
         // The caller already committed to painting this frame; NoRender is only meaningful at a
         // whole-frame decision point, so keep the bounded region rather than dropping damage.
-        DamageStrategy::NoRender => vec![bounded_region(region, viewport).unwrap_or(region)],
+        DamageStrategy::NoRender => vec![region],
         DamageStrategy::CursorOnly(rect) | DamageStrategy::MergedRegion(rect) => {
-            pixel_region(rect, viewport).map_or_else(
-                || vec![bounded_region(region, viewport).unwrap_or(region)],
-                |rect| vec![rect],
-            )
+            pixel_region(rect, viewport).map_or_else(|| vec![region], |rect| vec![rect])
         }
         DamageStrategy::PreciseRegions | DamageStrategy::Batched => {
             if strips.is_empty() {
@@ -1621,8 +1634,11 @@ pub(crate) fn plan_exact_strip_paint(
         );
     }
     let output_area = u64::from(viewport.0) * u64::from(viewport.1);
-    let exact_area: u64 = strips.iter().map(|strip| strip.area()).sum();
-    if exact_area * 2 > output_area {
+    let exact_area: u64 = strips
+        .iter()
+        .map(|strip| strip.area())
+        .fold(0, u64::saturating_add);
+    if exact_area > output_area / 2 {
         return DamagePaintPlan::Full;
     }
     DamagePaintPlan::Regions(strips)
@@ -1633,15 +1649,19 @@ fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion 
     match union {
         None => bounds,
         Some(u) => {
-            let x0 = u.x.min(bounds.x);
-            let y0 = u.y.min(bounds.y);
-            let x1 = (u.x + u.width as i32).max(bounds.x + bounds.width as i32);
-            let y1 = (u.y + u.height as i32).max(bounds.y + bounds.height as i32);
+            // i64 grow arithmetic: `x + width as i32` overflows/wraps for width > i32::MAX,
+            // and a union wider than u32::MAX saturates instead of wrapping the extent.
+            let x0 = i64::from(u.x.min(bounds.x));
+            let y0 = i64::from(u.y.min(bounds.y));
+            let x1 = (i64::from(u.x) + i64::from(u.width))
+                .max(i64::from(bounds.x) + i64::from(bounds.width));
+            let y1 = (i64::from(u.y) + i64::from(u.height))
+                .max(i64::from(bounds.y) + i64::from(bounds.height));
             PixelRegion {
-                x: x0,
-                y: y0,
-                width: (x1 - x0) as u32,
-                height: (y1 - y0) as u32,
+                x: x0 as i32,
+                y: y0 as i32,
+                width: u32::try_from(x1 - x0).unwrap_or(u32::MAX),
+                height: u32::try_from(y1 - y0).unwrap_or(u32::MAX),
             }
         }
     }
