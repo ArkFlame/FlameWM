@@ -404,7 +404,11 @@ impl RuntimeDocument {
 
     pub fn set_z_index(&mut self, id: &str, z: i32) -> Result<(), String> {
         let index = self.require_node(id)?;
-        self.z_index_overrides.insert(index, z);
+        if self.z_index_overrides.insert(index, z) != Some(z) {
+            // Paint order is derived only by a full compute, so clear any
+            // isolated geometry patch that would otherwise retain stale z_order.
+            self.touch_node(index, DirtyReason::Paint, true);
+        }
         Ok(())
     }
 
