@@ -6,7 +6,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::colour_filter::{ColourFilter, effective_matrix};
+use crate::colour_filter::{effective_matrix, ColourFilter};
 use flamewm_api::settings::ZOOM_LEVEL_MIN;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -15,7 +15,7 @@ use smithay::backend::renderer::element::memory::{
 };
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
-    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+    render_elements_from_surface_tree, WaylandSurfaceRenderElement,
 };
 use smithay::backend::renderer::element::{Element, Id, Kind};
 use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
@@ -24,7 +24,7 @@ use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserD
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{PopupManager, layer_map_for_output};
+use smithay::desktop::{layer_map_for_output, PopupManager};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
@@ -68,10 +68,10 @@ pub use titlebar::*;
 
 use crate::chrome_buttons::Feedback;
 use crate::clip::RoundedSurfaceElement;
-use crate::model::{Button, Hit, Managed, Mode, Rect, TITLEBAR_HEIGHT, WindowId};
+use crate::model::{Button, Hit, Managed, Mode, Rect, WindowId, TITLEBAR_HEIGHT};
 use crate::session_lock::Screen;
 use crate::state::State;
-use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_with};
+use flamewm_image_core::blur::{frosted_backdrop_with, BlurScratch};
 use flamewm_image_core::{Rect as ImageRect, RgbaImage};
 use flamewm_render_core::outline;
 use flamewm_skin::recipes::decoration::DecorationStyle;
@@ -138,10 +138,10 @@ enum SolidKey {
     BackdropTop(WindowId),
     /// Likewise for the bottom corner arcs.
     BackdropBottom(WindowId),
-    /// The stand-in lock cover of an output, keyed by its physical size.
-    LockCover(i32, i32),
-    /// The blue-light veil of an output, keyed by its physical size.
-    BlueLight(i32, i32),
+    /// The stand-in lock cover of an output, keyed by its connector and physical size.
+    LockCover(String, i32, i32),
+    /// The blue-light veil of an output, keyed by its connector and physical size.
+    BlueLight(String, i32, i32),
     /// One letterbox bar of a fitted fullscreen window, by its index in `window_letterbox_bars`.
     Letterbox(WindowId, u8),
 }
@@ -219,9 +219,9 @@ fn stable_solid(
 }
 
 /// One opaque full-area element. Used for outputs the lock client did not give a surface for.
-fn solid_lock_cover(rect: Rectangle<i32, Physical>) -> Elem {
+fn solid_lock_cover(output: &str, rect: Rectangle<i32, Physical>) -> Elem {
     Elem::Solid(stable_solid(
-        SolidKey::LockCover(rect.size.w, rect.size.h),
+        SolidKey::LockCover(output.to_owned(), rect.size.w, rect.size.h),
         rect,
         LOCK_COVER,
     ))
@@ -246,11 +246,14 @@ fn lock_placeholder_rect(
 /// The cover an output shows when no live lock surface is bound to it.
 fn lock_cover_placeholder(state: &State, output: &smithay::output::Output) -> Elem {
     let scale = output.current_scale().fractional_scale();
-    solid_lock_cover(lock_placeholder_rect(
-        output.current_mode().map(|mode| mode.size),
-        state.lock_size(),
-        scale,
-    ))
+    solid_lock_cover(
+        &output.name(),
+        lock_placeholder_rect(
+            output.current_mode().map(|mode| mode.size),
+            state.lock_size(),
+            scale,
+        ),
+    )
 }
 
 // Shared Xephyr skin metrics and palette, never per-backend coloured-square placeholders.
@@ -402,7 +405,7 @@ mod lock_cover_placeholder_tests {
     #[test]
     fn a_placeholder_is_an_opaque_solid_cover() {
         let rect = Rectangle::from_size(Size::<i32, Physical>::from((640, 480)));
-        assert!(matches!(solid_lock_cover(rect), Elem::Solid(_)));
+        assert!(matches!(solid_lock_cover("DP-1", rect), Elem::Solid(_)));
         assert_eq!(LOCK_COVER[3], 1.0);
     }
 }
@@ -458,7 +461,7 @@ mod solid_slot_cache_tests {
     #[test]
     fn an_evicted_lock_cover_keeps_its_opaque_pixels_and_reuse_signal() {
         reset();
-        let key = SolidKey::LockCover(640, 480);
+        let key = SolidKey::LockCover("DP-1".into(), 640, 480);
         let first = stable_solid(key, rect(), LOCK_COVER);
         let reused = stable_solid(key, rect(), LOCK_COVER);
         let (id, commit) = SOLID_SLOTS.with(|cache| {
@@ -1055,7 +1058,7 @@ pub(crate) fn build_elements_recorded(
 
 #[cfg(test)]
 mod client_run_tests {
-    use super::{ClientRun, absolute_run, relative_run};
+    use super::{absolute_run, relative_run, ClientRun};
 
     #[test]
     fn a_relative_run_follows_a_cursor_slice_that_changed_length() {
@@ -1077,8 +1080,8 @@ mod client_run_tests {
 #[cfg(test)]
 mod ring_slice_tests {
     use super::{
-        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
-        relative_span, ring_plan, splice_ring,
+        absolute_run, note_ring, relative_span, ring_plan, splice_ring, ClientRun, RingKey,
+        RingPlan, SceneRing, SceneRuns, SCENE_RUNS,
     };
     use crate::model::Rect;
 
@@ -1224,7 +1227,7 @@ mod ring_slice_tests {
 
 #[cfg(test)]
 mod marquee_slot_tests {
-    use super::{Layer, marquee_in_scene, marquee_slot_starts};
+    use super::{marquee_in_scene, marquee_slot_starts, Layer};
 
     #[test]
     fn a_locked_session_draws_no_rubber_band() {
@@ -1528,7 +1531,7 @@ mod occluder_tests {
 
 #[cfg(test)]
 mod frame_reaches_output_tests {
-    use super::{Rect, frame_reaches_output};
+    use super::{frame_reaches_output, Rect};
     use smithay::utils::{Physical, Rectangle, Size};
 
     fn visible() -> Rectangle<i32, Physical> {
@@ -1968,7 +1971,7 @@ fn scene_elements_with(
                 // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
                 let size = state.physical_output_size();
                 out.push(Elem::Solid(stable_solid(
-                    SolidKey::BlueLight(size.w, size.h),
+                    SolidKey::BlueLight(output.name(), size.w, size.h),
                     Rectangle::new((0, 0).into(), (size.w, size.h).into()),
                     flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
                 )));
@@ -2689,8 +2692,8 @@ impl OcclusionCache {
 mod occlusion_cache_tests {
     use super::{OcclusionCache, WindowFrame};
     use crate::model::{
-        Rect, WindowId,
         occlusion::{occluded, occluded_into},
+        Rect, WindowId,
     };
     use std::cell::Cell;
 
