@@ -349,7 +349,12 @@ pub struct StartModel {
     sorted: Vec<usize>,
     /// Desktop application ids in the Favorites category, in the persisted order.
     favorites: Vec<String>,
-    search_cache: RefCell<Option<(String, StartCategory, Vec<usize>)>>,
+    /// Key is (generation, normalized needle, category): a generation bump from
+    /// any application-set, favorites or stored-query change misses even where
+    /// the cache was not cleared. There is no match_case dimension to key on:
+    /// `normalize_into` lowercases unconditionally and entry fields are stored
+    /// pre-lowercased, so case variants yield the same needle and same results.
+    search_cache: RefCell<Option<(u64, String, StartCategory, Vec<usize>)>>,
     query: String,
     /// Fresh on every application-set, favorites or stored-query change so callers can key caches on it.
     generation: u64,
@@ -421,8 +426,8 @@ impl StartModel {
     }
 
     /// Replaces the stored query and bumps the generation when it changes, so
-    /// generation-keyed caches of the stored-query views refresh. The internal
-    /// `search_cache` key already includes the normalized needle, so it is kept.
+    /// generation-keyed caches (including the internal `search_cache`, whose key
+    /// carries the generation) refresh instead of reusing the previous entry.
     pub fn set_query(&mut self, query: impl Into<String>) {
         let query = query.into();
         if query != self.query {
@@ -527,7 +532,7 @@ impl StartModel {
         let cache = self.search_cache.borrow();
         let indices = cache
             .as_ref()
-            .map_or(&[][..], |(_, _, indices)| indices.as_slice());
+            .map_or(&[][..], |(_, _, _, indices)| indices.as_slice());
         visit(indices)
     }
 
@@ -537,19 +542,24 @@ impl StartModel {
 
     fn ensure_ranked(&self, category: StartCategory, needle: &str) {
         let cache = self.search_cache.borrow();
-        if let Some((cached_needle, cached_category, _indices)) = cache.as_ref() {
-            if cached_needle == needle && *cached_category == category {
+        if let Some((cached_generation, cached_needle, cached_category, _indices)) = cache.as_ref()
+        {
+            if *cached_generation == self.generation
+                && cached_needle == needle
+                && *cached_category == category
+            {
                 return;
             }
         }
-        let narrowed = cache
-            .as_ref()
-            .and_then(|(cached_needle, cached_category, indices)| {
-                (cached_category == &category
+        let narrowed = cache.as_ref().and_then(
+            |(cached_generation, cached_needle, cached_category, indices)| {
+                (*cached_generation == self.generation
+                    && cached_category == &category
                     && needle.len() > cached_needle.len()
                     && needle.starts_with(cached_needle.as_str()))
                 .then_some(indices.as_slice())
-            });
+            },
+        );
         let candidates = narrowed.unwrap_or(self.sorted.as_slice());
         let mut ranked: Vec<(usize, (u8, usize))> = candidates
             .iter()
@@ -570,7 +580,8 @@ impl StartModel {
         });
         let indices = ranked.into_iter().map(|(index, _)| index).collect();
         drop(cache);
-        *self.search_cache.borrow_mut() = Some((needle.to_owned(), category, indices));
+        *self.search_cache.borrow_mut() =
+            Some((self.generation, needle.to_owned(), category, indices));
     }
 
     /// Number of rows [`filter_view`] would list, without collecting the view. Pointer
@@ -583,7 +594,7 @@ impl StartModel {
         self.search_cache
             .borrow()
             .as_ref()
-            .map_or(0, |(_, _, indices)| indices.len())
+            .map_or(0, |(_, _, _, indices)| indices.len())
     }
 
     /// Row `n` of [`filter_view`], stopping at the match instead of collecting every
@@ -602,7 +613,7 @@ impl StartModel {
             .search_cache
             .borrow()
             .as_ref()
-            .and_then(|(_, _, indices)| indices.get(n))
+            .and_then(|(_, _, _, indices)| indices.get(n))
             .copied()?;
         Some(&self.applications[index])
     }
