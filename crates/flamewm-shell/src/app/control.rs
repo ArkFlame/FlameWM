@@ -327,7 +327,12 @@ impl ShellLoop {
                     // forward to the supervisor, then return immediately.
                     if matches!(
                         name.as_str(),
-                        "volume" | "audio" | "network" | "bluetooth" | "clock" | "battery"
+                        "volume"
+                            | "audio"
+                            | "network"
+                            | "bluetooth"
+                            | "clock"
+                            | "battery"
                             | "weather"
                     ) {
                         // Network and Bluetooth share one popup session. Replacing

@@ -28,20 +28,41 @@ impl ExplorerApp {
     /// Completes a typed final component from the active tab's already loaded listing.
     /// It deliberately does not inspect another directory or perform filesystem I/O.
     pub(crate) fn complete_from_listing(&mut self) {
-        if !matches!(self.edit,Some(EditMode::Path)) {return;}
-        let text=&self.field.text;
-        let Some((parent,typed))=text.rsplit_once('/') else {return};
-        if typed.is_empty() {return;}
-        let parent=if parent.is_empty() {PathBuf::from("/")} else {PathBuf::from(parent)};
-        if parent!=self.model.tab().path() {return;}
-        let Some(entry)=self.model.tab().entries.iter().find(|entry|
-            entry.directory && entry.name.get(..typed.len()).is_some_and(|prefix|prefix.eq_ignore_ascii_case(typed))) else {return;};
-        let base_len=text.len()-typed.len();
-        let completion=format!("{}{}",text.get(..base_len).unwrap_or_default(),entry.name);
-        if completion==*text {return;}
-        let prefix_chars=completion.len()-entry.name.len()+typed.len();
-        let end=completion.chars().count();
-        let start=completion[..prefix_chars].chars().count();
-        self.field.set_selected(completion,(start,end));
+        if !matches!(self.edit, Some(EditMode::Path)) {
+            return;
+        }
+        let text = &self.field.text;
+        let Some((parent, typed)) = text.rsplit_once('/') else {
+            return;
+        };
+        if typed.is_empty() {
+            return;
+        }
+        let parent = if parent.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(parent)
+        };
+        if parent != self.model.tab().path() {
+            return;
+        }
+        let Some(entry) = self.model.tab().entries.iter().find(|entry| {
+            entry.directory
+                && entry
+                    .name
+                    .get(..typed.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(typed))
+        }) else {
+            return;
+        };
+        let base_len = text.len() - typed.len();
+        let completion = format!("{}{}", text.get(..base_len).unwrap_or_default(), entry.name);
+        if completion == *text {
+            return;
+        }
+        let prefix_chars = completion.len() - entry.name.len() + typed.len();
+        let end = completion.chars().count();
+        let start = completion[..prefix_chars].chars().count();
+        self.field.set_selected(completion, (start, end));
     }
 }

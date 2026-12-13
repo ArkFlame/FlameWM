@@ -156,7 +156,11 @@ impl Finder {
                 while query.chars().next_back().is_some_and(char::is_whitespace) {
                     query.pop();
                 }
-                while query.chars().next_back().is_some_and(|ch| !ch.is_whitespace()) {
+                while query
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                {
                     query.pop();
                 }
                 self.set_query(query);

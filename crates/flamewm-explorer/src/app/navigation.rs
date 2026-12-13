@@ -2,417 +2,641 @@ use super::super::*;
 
 impl ExplorerApp {
     /// Reports and returns true when a file operation is already running; callers return early.
-    pub(crate) fn refuse_if_busy(&mut self)->bool {
-        if self.busy {self.model.status="File operation already in progress".into();}
+    pub(crate) fn refuse_if_busy(&mut self) -> bool {
+        if self.busy {
+            self.model.status = "File operation already in progress".into();
+        }
         self.busy
     }
 
     /// The single selected folder entry, when the context menu is on an entry.
-    pub(crate) fn selected_folder(&self)->Option<PathBuf> {
-        if self.model.tab().selected_paths.len()!=1 {return None;}
-        let path=self.selected()?;
-        self.model.tab().entries.iter().any(|entry|entry.path==path && entry.directory).then_some(path)
+    pub(crate) fn selected_folder(&self) -> Option<PathBuf> {
+        if self.model.tab().selected_paths.len() != 1 {
+            return None;
+        }
+        let path = self.selected()?;
+        self.model
+            .tab()
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && entry.directory)
+            .then_some(path)
     }
 
     /// Folder that Open Terminal Here and Add Folder to Places act on: a right-clicked folder, else the current folder.
-    pub(crate) fn target_directory(&self)->PathBuf {
-        if self.context_on_entry&& let Some(folder)=self.selected_folder() {return folder;}
+    pub(crate) fn target_directory(&self) -> PathBuf {
+        if self.context_on_entry
+            && let Some(folder) = self.selected_folder()
+        {
+            return folder;
+        }
         self.model.tab().path().to_path_buf()
     }
 
     pub(crate) fn clear_search(&mut self) {
-        self.search_rows=None;
-        self.search_running=false;
-        if let Some(search)=self.search.as_mut() {search.cancel();}
+        self.search_rows = None;
+        self.search_running = false;
+        if let Some(search) = self.search.as_mut() {
+            search.cancel();
+        }
     }
 
-    pub(crate) fn start_search(&mut self,query:String) {
+    pub(crate) fn start_search(&mut self, query: String) {
         if remote::is_remote(self.model.tab().path()) {
             self.clear_search();
-            self.model.status="Search is not available in remote folders yet".into();
+            self.model.status = "Search is not available in remote folders yet".into();
             return;
         }
-        if query.trim().is_empty() {self.clear_search();self.model.status="Search cleared".into();return;}
-        let root=self.model.tab().path().to_path_buf();
+        if query.trim().is_empty() {
+            self.clear_search();
+            self.model.status = "Search cleared".into();
+            return;
+        }
+        let root = self.model.tab().path().to_path_buf();
         // Re-committing the same query while its walk is still running would cancel it and start the same
         // tree walk again; keep the live job and its streamed results instead.
-        if self.search_running && self.search_text==query && self.model.tab().path()==root.as_path() {return;}
-        let same_root=self.search.as_ref().is_some_and(|search|search.has_root(&root));
-        let keep_hits=same_root && self.search_rows.as_ref().is_some_and(|rows|
-            crate::search::extends_query(&query,&self.search_text)
-                && rows.iter().all(|entry|entry.path.starts_with(&root))
-        );
+        if self.search_running
+            && self.search_text == query
+            && self.model.tab().path() == root.as_path()
+        {
+            return;
+        }
+        let same_root = self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.has_root(&root));
+        let keep_hits = same_root
+            && self.search_rows.as_ref().is_some_and(|rows| {
+                crate::search::extends_query(&query, &self.search_text)
+                    && rows.iter().all(|entry| entry.path.starts_with(&root))
+            });
         if keep_hits {
-            if let Some(rows)=self.search_rows.as_mut() {
-                rows.retain(|entry|crate::search::name_matches(&entry.name,&query));
+            if let Some(rows) = self.search_rows.as_mut() {
+                rows.retain(|entry| crate::search::name_matches(&entry.name, &query));
             }
         }
-        let hidden=self.model.hidden;
-        let query_text=query.clone();
-        let started=self.search.as_mut().map(|search|search.start(root,query,hidden));
+        let hidden = self.model.hidden;
+        let query_text = query.clone();
+        let started = self
+            .search
+            .as_mut()
+            .map(|search| search.start(root, query, hidden));
         match started {
-            Some(Ok(id))=>{self.search_id=id;self.search_text=query_text;self.search_running=true;if !keep_hits {self.search_rows=Some(Vec::new());}self.model.status="Searching…".into();},
-            Some(Err(error))=>{
+            Some(Ok(id)) => {
+                self.search_id = id;
+                self.search_text = query_text;
+                self.search_running = true;
+                if !keep_hits {
+                    self.search_rows = Some(Vec::new());
+                }
+                self.model.status = "Searching…".into();
+            }
+            Some(Err(error)) => {
                 self.clear_search();
-                self.model.status=format!("Search unavailable: {error}");
-            },
-            None=>{
+                self.model.status = format!("Search unavailable: {error}");
+            }
+            None => {
                 self.clear_search();
-                self.model.status="Search worker unavailable".into();
-            },
+                self.model.status = "Search worker unavailable".into();
+            }
         }
     }
 
     pub(crate) fn take_search_results(&mut self) {
-        let Some(search)=self.search.as_mut() else {return};
-        let events=search.poll();
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let events = search.poll();
         for event in events {
             match event {
-                SearchEvent::Batch{id,hits} if id==self.search_id=>{
-                    let rows=self.search_rows.get_or_insert_with(Vec::new);
+                SearchEvent::Batch { id, hits } if id == self.search_id => {
+                    let rows = self.search_rows.get_or_insert_with(Vec::new);
                     for hit in hits {
-                        if !rows.iter().any(|entry|entry.path==hit.path) {
-                            rows.push(Entry::new(hit.path,hit.name,hit.directory,false,hit.size,hit.modified));
+                        if !rows.iter().any(|entry| entry.path == hit.path) {
+                            rows.push(Entry::new(
+                                hit.path,
+                                hit.name,
+                                hit.directory,
+                                false,
+                                hit.size,
+                                hit.modified,
+                            ));
                         }
                     }
-                    self.model.status=format!("Searching… {} found",rows.len());
-                },
-                SearchEvent::Done{id,truncated,cancelled} if id==self.search_id=>{
-                    self.search_running=false;
-                    if cancelled {continue;}
-                    let query=self.search_text.as_str();
-                    if let Some(rows)=self.search_rows.as_mut() {rows.sort_by_cached_key(|entry|crate::search::result_order(query,&entry.name));}
-                    let count=self.search_rows.as_ref().map_or(0,Vec::len);
-                    self.model.status=if crate::search::hit_cap_reached(count) {crate::search::cap_notice()} else {format!("{count} result(s){}",if truncated {" (truncated)"} else {""})};
-                },
-                SearchEvent::Batch{..}|SearchEvent::Done{..}=>{},
+                    self.model.status = format!("Searching… {} found", rows.len());
+                }
+                SearchEvent::Done {
+                    id,
+                    truncated,
+                    cancelled,
+                } if id == self.search_id => {
+                    self.search_running = false;
+                    if cancelled {
+                        continue;
+                    }
+                    let query = self.search_text.as_str();
+                    if let Some(rows) = self.search_rows.as_mut() {
+                        rows.sort_by_cached_key(|entry| {
+                            crate::search::result_order(query, &entry.name)
+                        });
+                    }
+                    let count = self.search_rows.as_ref().map_or(0, Vec::len);
+                    self.model.status = if crate::search::hit_cap_reached(count) {
+                        crate::search::cap_notice()
+                    } else {
+                        format!(
+                            "{count} result(s){}",
+                            if truncated { " (truncated)" } else { "" }
+                        )
+                    };
+                }
+                SearchEvent::Batch { .. } | SearchEvent::Done { .. } => {}
             }
         }
     }
 
     /// Entries shown in the file pane: search results replace the folder listing while active.
     /// First window row: the search-result window when searching, else the folder window.
-    pub(crate) fn origin(&self,rows:usize)->usize {
+    pub(crate) fn origin(&self, rows: usize) -> usize {
         match self.search_rows.as_ref() {
-            Some(results)=>self.model.tab().scroll.min(results.len().saturating_sub(rows)),
-            None=>self.model.tab().window_start(rows),
+            Some(results) => self
+                .model
+                .tab()
+                .scroll
+                .min(results.len().saturating_sub(rows)),
+            None => self.model.tab().window_start(rows),
         }
     }
 
-    pub(crate) fn entry_at(&self,index:isize)->Option<&Entry> {
-        let index=usize::try_from(index).ok()?;
+    pub(crate) fn entry_at(&self, index: isize) -> Option<&Entry> {
+        let index = usize::try_from(index).ok()?;
         match self.search_rows.as_ref() {
-            Some(results)=>results.get(index),
-            None=>self.model.tab().visible_nth(index),
+            Some(results) => results.get(index),
+            None => self.model.tab().visible_nth(index),
         }
     }
 
     /// Rows that fit between the column header and the status strip. Paint, hit-testing and keys all use this.
-    pub(crate) fn visible_rows(&self)->usize {
-        let bottom=self.window.1-STATUS_STRIP_HEIGHT;
-        let fit=((bottom-list_top(self.model.tabs.len()>1))/ROW_HEIGHT).floor();
-        fit.clamp(1.0,ROW_SLOTS as f32) as usize
+    pub(crate) fn visible_rows(&self) -> usize {
+        let bottom = self.window.1 - STATUS_STRIP_HEIGHT;
+        let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / ROW_HEIGHT).floor();
+        fit.clamp(1.0, ROW_SLOTS as f32) as usize
     }
 
-    pub(crate) fn sort_by(&mut self,column:Column) {
-        self.column_sort=self.column_sort.click(column);
+    pub(crate) fn sort_by(&mut self, column: Column) {
+        self.column_sort = self.column_sort.click(column);
         self.model.tab_mut().sort_entries(self.column_sort);
     }
 
     /// Type-ahead moves the selection to the first visible name starting with the typed prefix.
-    pub(crate) fn typeahead(&mut self,text:&str) {
-        let now=Instant::now();
-        if self.typed_at.is_none_or(|at|now.duration_since(at)>TYPEAHEAD_RESET) {self.typed.clear();}
+    pub(crate) fn typeahead(&mut self, text: &str) {
+        let now = Instant::now();
+        if self
+            .typed_at
+            .is_none_or(|at| now.duration_since(at) > TYPEAHEAD_RESET)
+        {
+            self.typed.clear();
+        }
         self.typed.push_str(text);
-        self.typed_at=Some(now);
-        let tab=self.model.tab();
-        let from=self.selected().as_ref().and_then(|p|tab.visible_index_of(p)).unwrap_or(0);
+        self.typed_at = Some(now);
+        let tab = self.model.tab();
+        let from = self
+            .selected()
+            .as_ref()
+            .and_then(|p| tab.visible_index_of(p))
+            .unwrap_or(0);
         // No active filter: match names in place instead of collecting every name into a Vec.
         // With a filter, walk the filter iterator itself: collecting every visible name used to
         // allocate up to ~800 KB per typed character in a 100k-row folder.
-        let matched=if tab.search.is_empty() {
-            view::typeahead_match_entries(&tab.entries,&self.typed,from)
+        let matched = if tab.search.is_empty() {
+            view::typeahead_match_entries(&tab.entries, &self.typed, from)
         } else {
-            tab.typeahead_match(&self.typed,from)
+            tab.typeahead_match(&self.typed, from)
         };
-        if let Some(index)=matched {
-            let Some(path)=tab.visible_nth(index).map(|entry|entry.path.clone()) else {return;};
-            let rows=self.visible_rows();
-            let tab=self.model.tab_mut();
+        if let Some(index) = matched {
+            let Some(path) = tab.visible_nth(index).map(|entry| entry.path.clone()) else {
+                return;
+            };
+            let rows = self.visible_rows();
+            let tab = self.model.tab_mut();
             tab.select_one(path);
-            tab.reveal(index,rows);
+            tab.reveal(index, rows);
         }
     }
 
     pub(crate) fn scan(&mut self) {
-        self.row_drag=None;
-        self.drop_folder=None;
+        self.row_drag = None;
+        self.drop_folder = None;
         self.spring.reset();
-        self.activity=None;
+        self.activity = None;
         self.request_listing();
     }
 
     /// Lists the current folder without clearing transient feedback (used by live refresh).
     /// Records one watcher change. Coalesced changes union their names; an unknown change makes the
     /// whole pending set unknown, so the next refresh falls back to the rotating window.
-    pub(crate) fn note_directory_change(&mut self,names:Option<Vec<std::ffi::OsString>>) {
-        self.pending_directory_names=if self.pending_directory_dirty {
-            flamewm_explorer::refresh::union_changed(self.pending_directory_names.take(),names)
-        } else {names};
-        self.pending_directory_dirty=true;
+    pub(crate) fn note_directory_change(&mut self, names: Option<Vec<std::ffi::OsString>>) {
+        self.pending_directory_names = if self.pending_directory_dirty {
+            flamewm_explorer::refresh::union_changed(self.pending_directory_names.take(), names)
+        } else {
+            names
+        };
+        self.pending_directory_dirty = true;
     }
 
     /// Lists the current folder without clearing transient feedback (used by live refresh).
     pub(crate) fn request_listing(&mut self) {
-        self.pending_navigation=None;
-        self.pending_directory_dirty=false;
-        let mut changed=self.pending_directory_names.take();
+        self.pending_navigation = None;
+        self.pending_directory_dirty = false;
+        let mut changed = self.pending_directory_names.take();
         // A live refresh keeps the rows on screen: the worker sends one complete listing in display
         // order and the UI merge-updates it. A fresh load (empty pane or new path) still streams
         // batches so its first rows paint early.
-        let refresh=!self.model.tab().entries.is_empty();
-        let generation=if refresh {self.model.refresh_generation()} else {self.model.next_generation()};
-        let path=self.model.tab().path().to_path_buf();
-        if let Some(previous)=self.remote_cancel.take() {previous.cancel();}
-        if let Some(url)=remote::url_of(&path) {
-            self.watch=None;
-            self.watched=None;
-            self.start_remote_listing(generation,url);
+        let refresh = !self.model.tab().entries.is_empty();
+        let generation = if refresh {
+            self.model.refresh_generation()
+        } else {
+            self.model.next_generation()
+        };
+        let path = self.model.tab().path().to_path_buf();
+        if let Some(previous) = self.remote_cancel.take() {
+            previous.cancel();
+        }
+        if let Some(url) = remote::url_of(&path) {
+            self.watch = None;
+            self.watched = None;
+            self.start_remote_listing(generation, url);
             return;
         }
-        if self.watched.as_ref()!=Some(&path) {
+        if self.watched.as_ref() != Some(&path) {
             // A new folder: names the old folder's watcher reported must not reach this scan.
-            changed=None;
-            self.pending_directory_names=None;
-            self.watched=Some(path.clone());
-            self.watch=self.events.as_ref().and_then(|(tx,wake)|{
-                let (tx,wake)=(tx.clone(),wake.try_clone().ok()?);
-                DirWatch::spawn(&path,move|names|{if tx.send(WorkerResult::DirChanged(names)).is_ok() {let _=(&wake).write_all(&[1]);}}).ok()
+            changed = None;
+            self.pending_directory_names = None;
+            self.watched = Some(path.clone());
+            self.watch = self.events.as_ref().and_then(|(tx, wake)| {
+                let (tx, wake) = (tx.clone(), wake.try_clone().ok()?);
+                DirWatch::spawn(&path, move |names| {
+                    if tx.send(WorkerResult::DirChanged(names)).is_ok() {
+                        let _ = (&wake).write_all(&[1]);
+                    }
+                })
+                .ok()
             });
         }
-        self.model.status="Loading directory…".into();
+        self.model.status = "Loading directory…".into();
         // Only a live refresh re-stats by name; a fresh load streams and ignores the names.
-        let changed=if refresh {changed} else {None};
-        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:!refresh,changed}).is_err() {
-            self.model.status="File worker unavailable".into();
+        let changed = if refresh { changed } else { None };
+        if self
+            .scan_tx
+            .send(WorkerJob::Scan {
+                generation,
+                path,
+                hidden: self.model.hidden,
+                sort: self.column_sort,
+                stream: !refresh,
+                changed,
+            })
+            .is_err()
+        {
+            self.model.status = "File worker unavailable".into();
         }
     }
 
     /// Streams a remote folder: the worker converts each chunk and the UI loop appends it. The UI never waits on ssh.
-    pub(crate) fn start_remote_listing(&mut self,generation:u64,url:RemoteUrl) {
-        let cancel=RemoteCancel::new();
-        self.remote_cancel=Some(cancel.clone());
+    pub(crate) fn start_remote_listing(&mut self, generation: u64, url: RemoteUrl) {
+        let cancel = RemoteCancel::new();
+        self.remote_cancel = Some(cancel.clone());
         self.model.tab_mut().clear_entries();
-        self.model.status="Loading…".into();
-        let path=remote::to_path(&url);
-        let events=self.remote.list_dir(&url,&cancel);
-        let Some((tx,wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
-            self.model.status="Remote listing needs the event loop".into();
+        self.model.status = "Loading…".into();
+        let path = remote::to_path(&url);
+        let events = self.remote.list_dir(&url, &cancel);
+        let Some((tx, wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
+            self.model.status = "Remote listing needs the event loop".into();
             return;
         };
-        remote_pool().submit(move||forward_listing(generation,path,url,events,tx,wake));
+        remote_pool().submit(move || forward_listing(generation, path, url, events, tx, wake));
     }
 
     pub(crate) fn save_remote_recent(&mut self) {
-        if let Err(error)=prefs::save_recent(&prefs::config_dir(),&self.remote_recent) {
-            self.model.status=format!("Recent servers not saved: {error}");
+        if let Err(error) = prefs::save_recent(&prefs::config_dir(), &self.remote_recent) {
+            self.model.status = format!("Recent servers not saved: {error}");
         }
     }
 
     /// Downloads a remote file into the cache, then opens the local copy with the default application.
-    pub(crate) fn download_and_open(&mut self,url:RemoteUrl) {
-        let Some((tx,wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
-            self.model.status="Remote open needs the event loop".into();
+    pub(crate) fn download_and_open(&mut self, url: RemoteUrl) {
+        let Some((tx, wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
+            self.model.status = "Remote open needs the event loop".into();
             return;
         };
-        let local=remote::cache_path(&remote::cache_root(),&url,url.file_name());
-        if let Some(parent)=local.parent()
-            && let Err(error)=fs::create_dir_all(parent) {
-                self.model.status=format!("Cannot create download cache: {error}");
-                return;
-            }
-        let transfer=self.remote.download(&url,&local,&RemoteCancel::new());
-        self.model.status=format!("Downloading {}…",url.file_name());
-        remote_pool().submit(move||forward_download(local,transfer,tx,wake));
+        let local = remote::cache_path(&remote::cache_root(), &url, url.file_name());
+        if let Some(parent) = local.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            self.model.status = format!("Cannot create download cache: {error}");
+            return;
+        }
+        let transfer = self.remote.download(&url, &local, &RemoteCancel::new());
+        self.model.status = format!("Downloading {}…", url.file_name());
+        remote_pool().submit(move || forward_download(local, transfer, tx, wake));
     }
 
-    pub(crate) fn navigate(&mut self,path:PathBuf) {
+    pub(crate) fn navigate(&mut self, path: PathBuf) {
         if remote::is_remote(&path) {
             self.clear_search();
             self.model.tab_mut().visit(path);
             self.scan();
-            self.context=None;
+            self.context = None;
             return;
         }
         // Opening Trash creates the XDG layout (files/ and info/) when it is missing; it never errors on a fresh home.
         if self.is_trash_files(&path)
-            && let Err(e)=fs::create_dir_all(&path).and_then(|()|fs::create_dir_all(self.trash_base.join("info"))) {
-                self.model.status=format!("Cannot create Trash: {e}");
-                return;
-            }
+            && let Err(e) = fs::create_dir_all(&path)
+                .and_then(|()| fs::create_dir_all(self.trash_base.join("info")))
+        {
+            self.model.status = format!("Cannot create Trash: {e}");
+            return;
+        }
         // Let the scan worker validate the path; stat here can block the UI on slow mounts.
-        let mut candidate=self.model.tab().clone_for_navigation();
+        let mut candidate = self.model.tab().clone_for_navigation();
         candidate.visit(path);
         self.scan_candidate(candidate);
-        self.context=None;
+        self.context = None;
     }
 
-    pub(crate) fn scan_candidate(&mut self,candidate:flamewm_explorer::Tab) {
-        let path=candidate.path().to_path_buf();
+    pub(crate) fn scan_candidate(&mut self, candidate: flamewm_explorer::Tab) {
+        let path = candidate.path().to_path_buf();
         if remote::is_remote(&path) {
             self.clear_search();
-            *self.model.tab_mut()=candidate;
+            *self.model.tab_mut() = candidate;
             self.scan();
             return;
         }
-        let generation=self.model.next_generation();
-        if let Some(cancel)=self.remote_cancel.take() {cancel.cancel();}
-        self.pending_navigation=Some((generation,self.model.active,candidate));
-        self.model.status="Loading directory…".into();
-        if self.scan_tx.send(WorkerJob::Scan{generation,path,hidden:self.model.hidden,sort:self.column_sort,stream:true,changed:None}).is_err() {
-            self.pending_navigation=None;
-            if self.pending_directory_dirty {self.request_listing();}
-            self.model.tab_mut().loading=false;
-            self.model.status="File worker unavailable".into();
+        let generation = self.model.next_generation();
+        if let Some(cancel) = self.remote_cancel.take() {
+            cancel.cancel();
+        }
+        self.pending_navigation = Some((generation, self.model.active, candidate));
+        self.model.status = "Loading directory…".into();
+        if self
+            .scan_tx
+            .send(WorkerJob::Scan {
+                generation,
+                path,
+                hidden: self.model.hidden,
+                sort: self.column_sort,
+                stream: true,
+                changed: None,
+            })
+            .is_err()
+        {
+            self.pending_navigation = None;
+            if self.pending_directory_dirty {
+                self.request_listing();
+            }
+            self.model.tab_mut().loading = false;
+            self.model.status = "File worker unavailable".into();
         }
     }
 
-    pub(crate) fn history_navigation(&mut self, action:fn(&mut flamewm_explorer::Tab)->bool) {
-        let mut candidate=self.pending_navigation.as_ref().filter(|(_,tab,_)|*tab==self.model.active)
-            .map_or_else(||self.model.tab().clone_for_navigation(),|(_,_,candidate)|candidate.clone());
-        if action(&mut candidate) {self.scan_candidate(candidate);}
+    pub(crate) fn history_navigation(&mut self, action: fn(&mut flamewm_explorer::Tab) -> bool) {
+        let mut candidate = self
+            .pending_navigation
+            .as_ref()
+            .filter(|(_, tab, _)| *tab == self.model.active)
+            .map_or_else(
+                || self.model.tab().clone_for_navigation(),
+                |(_, _, candidate)| candidate.clone(),
+            );
+        if action(&mut candidate) {
+            self.scan_candidate(candidate);
+        }
     }
 
     /// Entry behind DOM row `explorer.row.<slot>`. Paint places slot k at window row k-1 (the
     /// glide keeps one buffer slot above the window), so hit-testing must use the same mapping.
-    pub(crate) fn row_entry(&self,slot:usize) -> Option<&Entry> {
-        self.entry_at(flamewm_explorer::row_slot_index(self.origin(self.visible_rows()),slot))
+    pub(crate) fn row_entry(&self, slot: usize) -> Option<&Entry> {
+        self.entry_at(flamewm_explorer::row_slot_index(
+            self.origin(self.visible_rows()),
+            slot,
+        ))
     }
 
-    pub(crate) fn chosen(&self,slot:usize) -> Option<&Entry> {
+    pub(crate) fn chosen(&self, slot: usize) -> Option<&Entry> {
         // Window slot → display index directly: collecting the whole window into a Vec for a drop
         // target allocated once per pointer move, and the mapping is the same one `entry_at` uses.
-        let index=isize::try_from(self.origin(self.visible_rows()).checked_add(slot)?).ok()?;
+        let index = isize::try_from(self.origin(self.visible_rows()).checked_add(slot)?).ok()?;
         self.entry_at(index)
     }
 
-    pub(crate) fn selected(&self) -> Option<PathBuf> {self.model.tab().selected.clone()}
+    pub(crate) fn selected(&self) -> Option<PathBuf> {
+        self.model.tab().selected.clone()
+    }
 
     /// Drop coordinates belong to the Explorer surface. Only visible folder rows
     /// inside the file pane are eligible; no guessed external-window targets.
-    pub(crate) fn folder_at(&self,x:f32,y:f32)->Option<PathBuf> {
-        if !x.is_finite() || !y.is_finite() || !(SIDEBAR_WIDTH..self.window.0).contains(&x) {return None;}
-        let top=list_top(self.model.tabs.len()>1);
-        if y<top || y>=top+ROW_HEIGHT*self.visible_rows() as f32 {return None;}
-        let slot=((y-top)/ROW_HEIGHT) as usize;
-        self.chosen(slot).filter(|entry|entry.directory).map(|entry|entry.path.clone())
+    pub(crate) fn folder_at(&self, x: f32, y: f32) -> Option<PathBuf> {
+        if !x.is_finite() || !y.is_finite() || !(SIDEBAR_WIDTH..self.window.0).contains(&x) {
+            return None;
+        }
+        let top = list_top(self.model.tabs.len() > 1);
+        if y < top || y >= top + ROW_HEIGHT * self.visible_rows() as f32 {
+            return None;
+        }
+        let slot = ((y - top) / ROW_HEIGHT) as usize;
+        self.chosen(slot)
+            .filter(|entry| entry.directory)
+            .map(|entry| entry.path.clone())
     }
 
     /// Unknown host key: fetch the key for the trust dialog. Failed sign-in: retry dialog. Others: status only.
-    pub(crate) fn remote_blocked(&mut self,path:PathBuf,error:RemoteError) {
-        let Some(url)=remote::url_of(&path) else {return};
+    pub(crate) fn remote_blocked(&mut self, path: PathBuf, error: RemoteError) {
+        let Some(url) = remote::url_of(&path) else {
+            return;
+        };
         match &error {
-            RemoteError::HostKeyUnknown{..}=>{
-                self.model.status="Checking the server's host key…".into();
-                self.dialog=Some(Dialog::HostKey{url:url.clone(),prompt:None});
-                let Some((tx,mut wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
-                    self.dialog=None;
-                    self.model.status="Host key check needs the event loop".into();
+            RemoteError::HostKeyUnknown { .. } => {
+                self.model.status = "Checking the server's host key…".into();
+                self.dialog = Some(Dialog::HostKey {
+                    url: url.clone(),
+                    prompt: None,
+                });
+                let Some((tx, mut wake)) = self
+                    .events
+                    .as_ref()
+                    .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+                else {
+                    self.dialog = None;
+                    self.model.status = "Host key check needs the event loop".into();
                     return;
                 };
-                let fs=self.remote.clone();
-                remote_pool().submit(move||{
-                    let result=fs.probe_host_key(&url).wait().map_err(|e|remote::describe(&e));
-                    if tx.send(WorkerResult::HostKeyProbed{url,result}).is_ok() {let _=wake.write_all(&[1]);}
+                let fs = self.remote.clone();
+                remote_pool().submit(move || {
+                    let result = fs
+                        .probe_host_key(&url)
+                        .wait()
+                        .map_err(|e| remote::describe(&e));
+                    if tx.send(WorkerResult::HostKeyProbed { url, result }).is_ok() {
+                        let _ = wake.write_all(&[1]);
+                    }
                 });
-            },
-            RemoteError::AuthFailed{password_possible,..}=>{
-                self.model.status=remote::describe(&error);
-                self.dialog=Some(Dialog::AuthFailed{url,password_possible:*password_possible});
-            },
-            other=>self.model.status=remote::describe(other),
+            }
+            RemoteError::AuthFailed {
+                password_possible, ..
+            } => {
+                self.model.status = remote::describe(&error);
+                self.dialog = Some(Dialog::AuthFailed {
+                    url,
+                    password_possible: *password_possible,
+                });
+            }
+            other => self.model.status = remote::describe(other),
         }
     }
 
     /// Appends the user-confirmed key to `known_hosts` on a thread (the file write and the check never run on the UI thread).
-    pub(crate) fn save_host_key(&mut self,url:RemoteUrl,prompt:HostKeyPrompt) {
-        let Some((tx,mut wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
-            self.model.status="Host key save needs the event loop".into();
+    pub(crate) fn save_host_key(&mut self, url: RemoteUrl, prompt: HostKeyPrompt) {
+        let Some((tx, mut wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
+            self.model.status = "Host key save needs the event loop".into();
             return;
         };
-        self.model.status="Saving host key…".into();
-        let fs=self.remote.clone();
-        remote_pool().submit(move||{
-            let result=fs.trust_host_key(&prompt).wait().map_err(|e|remote::describe(&e));
-            if tx.send(WorkerResult::HostKeyTrusted{url,result}).is_ok() {let _=wake.write_all(&[1]);}
+        self.model.status = "Saving host key…".into();
+        let fs = self.remote.clone();
+        remote_pool().submit(move || {
+            let result = fs
+                .trust_host_key(&prompt)
+                .wait()
+                .map_err(|e| remote::describe(&e));
+            if tx
+                .send(WorkerResult::HostKeyTrusted { url, result })
+                .is_ok()
+            {
+                let _ = wake.write_all(&[1]);
+            }
         });
     }
 
-    pub(crate) fn open(&mut self, path:&Path) {
-        if let Some(url)=remote::url_of(path) {
-            if self.model.tab().entries.iter().any(|entry|entry.path==path && entry.directory) {self.navigate(path.to_path_buf());}
-            else {self.download_and_open(url);}
+    pub(crate) fn open(&mut self, path: &Path) {
+        if let Some(url) = remote::url_of(path) {
+            if self
+                .model
+                .tab()
+                .entries
+                .iter()
+                .any(|entry| entry.path == path && entry.directory)
+            {
+                self.navigate(path.to_path_buf());
+            } else {
+                self.download_and_open(url);
+            }
             return;
         }
         // A row of the current listing already carries its folder flag: no stat on the UI thread for it.
-        let listed=self.model.tab().entries.iter().find(|entry|entry.path==path).map(|entry|entry.directory);
-        if listed.unwrap_or_else(|| crate::probe::is_dir(path)) {self.navigate(path.to_path_buf());return;}
+        let listed = self
+            .model
+            .tab()
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.directory);
+        if listed.unwrap_or_else(|| crate::probe::is_dir(path)) {
+            self.navigate(path.to_path_buf());
+            return;
+        }
         // A .desktop file is not executed as a shell script. XDG application handlers own launch policy.
         // spawn_reaped reports every spawn failure as IoFailure, so a missing binary cannot be told apart
         // from another error here. Any failure falls through to the XDG path, which reports its own error.
         if is_archive(path) {
-            let mut command=Command::new("ark");
+            let mut command = Command::new("ark");
             command.arg(path);
-            if flamewm_applications::spawn_reaped(&mut command).is_ok() {return;}
+            if flamewm_applications::spawn_reaped(&mut command).is_ok() {
+                return;
+            }
         }
         // Images go to the FlameWM Image Viewer when it is installed; otherwise the XDG path below applies.
         if flamewm_image_core::ImageSourceFormat::from_extension(path).is_some() {
-            let mut command=Command::new("flamewm-imageviewer");
+            let mut command = Command::new("flamewm-imageviewer");
             command.arg(path);
-            if flamewm_applications::spawn_reaped(&mut command).is_ok() {return;}
+            if flamewm_applications::spawn_reaped(&mut command).is_ok() {
+                return;
+            }
         }
         // The XDG default application opens the file; with none configured, the user chooses (no browser fallback).
         // xdg-mime and the catalog run on a worker; the result returns through the event loop.
-        let path=path.to_path_buf();
-        let Some((tx,mut wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
+        let path = path.to_path_buf();
+        let Some((tx, mut wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
             match mime::open_with_default(&path) {
-                Ok(true)=>{},
-                Ok(false)=>self.request_open_with(path),
-                Err(e)=>self.model.status=format!("Open failed: {e}"),
+                Ok(true) => {}
+                Ok(false) => self.request_open_with(path),
+                Err(e) => self.model.status = format!("Open failed: {e}"),
             }
             return;
         };
-        self.model.status="Opening…".into();
-        aux_pool().submit(move||{
-            let result=mime::open_with_default(&path);
-            if tx.send(WorkerResult::OpenResolved{path,result}).is_ok() {let _=wake.write_all(&[1]);}
+        self.model.status = "Opening…".into();
+        aux_pool().submit(move || {
+            let result = mime::open_with_default(&path);
+            if tx.send(WorkerResult::OpenResolved { path, result }).is_ok() {
+                let _ = wake.write_all(&[1]);
+            }
         });
     }
 
-    pub(crate) fn tab_shows(&self,url:&RemoteUrl)->bool {
-        remote::url_of(self.model.tab().path()).is_some_and(|tab|tab.to_string()==url.to_string())
+    pub(crate) fn tab_shows(&self, url: &RemoteUrl) -> bool {
+        remote::url_of(self.model.tab().path())
+            .is_some_and(|tab| tab.to_string() == url.to_string())
     }
 
-    pub(crate) fn selected_files(&self)->Vec<PathBuf> {self.model.tab().ordered_selection()}
+    pub(crate) fn selected_files(&self) -> Vec<PathBuf> {
+        self.model.tab().ordered_selection()
+    }
 
     /// Ctrl+Z (`undoing`) and Ctrl+Shift+Z / Ctrl+Y redo, run on the file worker so the UI never blocks.
-    pub(crate) fn history_last(&mut self,undoing:bool) {
-        if self.refuse_if_busy() {return;}
-        let job=if undoing {WorkerJob::Undo} else {WorkerJob::Redo};
-        if self.tx.send(job).is_ok() {self.busy=true;self.model.status=if undoing {"Undoing…"} else {"Redoing…"}.into();}
-        else {self.model.status="File worker unavailable".into();}
+    pub(crate) fn history_last(&mut self, undoing: bool) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        let job = if undoing {
+            WorkerJob::Undo
+        } else {
+            WorkerJob::Redo
+        };
+        if self.tx.send(job).is_ok() {
+            self.busy = true;
+            self.model.status = if undoing { "Undoing…" } else { "Redoing…" }.into();
+        } else {
+            self.model.status = "File worker unavailable".into();
+        }
     }
 
-    pub(crate) fn open_containing(&mut self,path:PathBuf) {
-        let Some(parent)=path.parent().map(Path::to_path_buf) else {return};
+    pub(crate) fn open_containing(&mut self, path: PathBuf) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
         self.clear_search();
         self.navigate(parent.clone());
-        if let Some((_,tab,candidate))=self.pending_navigation.as_mut()
-            && *tab==self.model.active {
-                candidate.select_one(path.clone());
-            } else if self.model.tab().path()==parent {
-                self.model.tab_mut().select_one(path);
-            }
+        if let Some((_, tab, candidate)) = self.pending_navigation.as_mut()
+            && *tab == self.model.active
+        {
+            candidate.select_one(path.clone());
+        } else if self.model.tab().path() == parent {
+            self.model.tab_mut().select_one(path);
+        }
     }
 }
 

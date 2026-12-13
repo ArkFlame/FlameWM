@@ -128,8 +128,12 @@ pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
     let mut last_grid = state.grid;
     // Only the first `SLOT_COUNT` items own a document slot; a larger desktop directory keeps
     // the rest in the model, and the slot id table is indexed by that bounded budget.
-    for (index, (item, (output, cell))) in
-        state.model.items().zip(cells.iter()).take(SLOT_COUNT).enumerate()
+    for (index, (item, (output, cell))) in state
+        .model
+        .items()
+        .zip(cells.iter())
+        .take(SLOT_COUNT)
+        .enumerate()
     {
         let grid = if last_output.as_ref() == Some(output) {
             last_grid

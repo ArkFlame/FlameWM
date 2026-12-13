@@ -291,9 +291,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                 self.client.set_shell_scale(percent).map_err(control_error)
                             }
                         }
-                        Ok(_) => {
-                            Err("display topology changed during scale adjustment".to_owned())
-                        }
+                        Ok(_) => Err("display topology changed during scale adjustment".to_owned()),
                         Err(error) => Err(error),
                     };
                     return self.settle_slider_release(write, document);
@@ -582,7 +580,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 match self.client.refresh_settings() {
                     Ok(()) => errors.push(error),
                     Err(resync) => {
-                        errors.push(format!("{error} (resync failed: {})", control_error(resync)));
+                        errors.push(format!(
+                            "{error} (resync failed: {})",
+                            control_error(resync)
+                        ));
                     }
                 }
             }

@@ -306,7 +306,8 @@ impl WeatherHost {
             return None;
         }
         if self.fetch_on_open {
-            return self.is_stale(now)
+            return self
+                .is_stale(now)
                 .then(|| self.retry_at.map_or(now, |retry_at| retry_at.max(now)));
         }
         if !self.tray_visible || !self.online {

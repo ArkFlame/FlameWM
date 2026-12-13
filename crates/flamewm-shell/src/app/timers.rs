@@ -546,10 +546,7 @@ impl ShellLoop {
         if changed.workspaces {
             if let Some(index) = active {
                 let name = names.get(index).map_or("", String::as_str);
-                if let Err(error) = self
-                    .osd
-                    .workspace_renamed(index, name, runtime, settings)
-                {
+                if let Err(error) = self.osd.workspace_renamed(index, name, runtime, settings) {
                     eprintln!("flamewm-shell: workspace OSD rename failed (nonfatal): {error:?}");
                 }
             }

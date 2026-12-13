@@ -307,16 +307,25 @@ pub enum BluetoothDeviceOp {
 }
 
 /// Device write. `address` is a validated `AA:BB:CC:DD:EE:FF` string; build with [`Self::new`].
+/// `adapter` names the adapter the device was seen on (for example `hci0`); empty means
+/// legacy address-only lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDeviceAction {
     pub op: BluetoothDeviceOp,
     pub address: String,
+    pub adapter: String,
 }
 
 impl BluetoothDeviceAction {
     /// Returns `None` unless `address` is six colon-separated hex octets.
     #[must_use]
     pub fn new(op: BluetoothDeviceOp, address: &str) -> Option<Self> {
+        Self::new_on_adapter(op, address, "")
+    }
+
+    /// Like [`Self::new`], but pins the write to `adapter` when non-empty.
+    #[must_use]
+    pub fn new_on_adapter(op: BluetoothDeviceOp, address: &str, adapter: &str) -> Option<Self> {
         let bytes = address.as_bytes();
         let ok = bytes.len() == 17
             && bytes.iter().enumerate().all(|(index, byte)| {
@@ -329,6 +338,7 @@ impl BluetoothDeviceAction {
         ok.then(|| Self {
             op,
             address: address.to_owned(),
+            adapter: adapter.to_owned(),
         })
     }
 }

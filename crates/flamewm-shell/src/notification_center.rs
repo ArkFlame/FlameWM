@@ -233,7 +233,8 @@ pub fn hide_unavailable_actions(view: &mut CenterView, active: &[NotificationVie
         .iter_mut()
         .flat_map(|group| group.items.iter_mut())
     {
-        let Some(notification) = active.iter().find(|entry| entry.id == item.notification_id) else {
+        let Some(notification) = active.iter().find(|entry| entry.id == item.notification_id)
+        else {
             item.actions.clear();
             item.default_action = false;
             continue;

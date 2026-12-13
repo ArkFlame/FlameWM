@@ -240,7 +240,12 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
     out.insert(
         "wifiProfiles".to_owned(),
         WireValue::Array(
-            snapshot.network.wifi_profiles.iter().map(wifi_profile_wire_value).collect(),
+            snapshot
+                .network
+                .wifi_profiles
+                .iter()
+                .map(wifi_profile_wire_value)
+                .collect(),
         ),
     );
     out.insert(

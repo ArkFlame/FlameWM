@@ -8,10 +8,8 @@ pub(crate) fn scroll_audio_rows(snapshot: &mut QuickControlSnapshot, dy: f32) {
     if dy == 0.0 {
         return;
     }
-    let total = crate::taskbar::status::audio::tab_row_count(
-        &snapshot.system.audio,
-        snapshot.audio_tab,
-    );
+    let total =
+        crate::taskbar::status::audio::tab_row_count(&snapshot.system.audio, snapshot.audio_tab);
     let max_rows = total.saturating_sub(AUDIO_POPUP_ROWS);
     let row = (snapshot.audio_scroll_offset / AUDIO_ROW_HEIGHT) as usize;
     let next = if dy > 0.0 {
@@ -187,7 +185,11 @@ pub(crate) fn helper_control_request(
     if let Some((operation, slot)) = action
         .strip_prefix("network.saved.")
         .and_then(|value| value.split_once('.'))
-        .and_then(|(operation, slot)| slot.parse::<usize>().ok().and_then(|slot| slot.checked_sub(1).map(|slot| (operation, slot))))
+        .and_then(|(operation, slot)| {
+            slot.parse::<usize>()
+                .ok()
+                .and_then(|slot| slot.checked_sub(1).map(|slot| (operation, slot)))
+        })
     {
         let profile = system.network.wifi_profiles.get(slot)?;
         let action = match operation {
@@ -196,9 +198,10 @@ pub(crate) fn helper_control_request(
                 autoconnect: !profile.autoconnect,
                 generation: system.network.generation,
             },
-            "forget" if !profile.active
-                && snapshot.network_forget_confirmation.as_ref()
-                    == Some(&(profile.path.clone(), system.network.generation)) =>
+            "forget"
+                if !profile.active
+                    && snapshot.network_forget_confirmation.as_ref()
+                        == Some(&(profile.path.clone(), system.network.generation)) =>
             {
                 flamewm_api::system::SystemAction::ForgetWifiProfile {
                     profile_path: profile.path.clone(),
@@ -240,12 +243,11 @@ pub(crate) fn helper_control_request(
                     .iter()
                     .filter(|device| device.paired)
                     .nth(slot.checked_sub(1)?)?;
-                let confirmed = snapshot
-                    .bluetooth_forget_confirmation
-                    .as_ref()
-                    .is_some_and(|(address, revision)| {
+                let confirmed = snapshot.bluetooth_forget_confirmation.as_ref().is_some_and(
+                    |(address, revision)| {
                         address == &device.address && *revision == system.revision
-                    });
+                    },
+                );
                 if !confirmed {
                     return None;
                 }
@@ -253,11 +255,12 @@ pub(crate) fn helper_control_request(
             }
             _ => return None,
         };
-        return crate::projection::bluetooth_row_action(&system.bluetooth, slot, op)
-            .map(|action| ControlRequest::SystemAction {
+        return crate::projection::bluetooth_row_action(&system.bluetooth, slot, op).map(
+            |action| ControlRequest::SystemAction {
                 action,
                 expected_revision: system.revision,
-            });
+            },
+        );
     }
     if action == "bluetooth.trust.toggle" {
         return crate::projection::bluetooth_trust_action(&system.bluetooth).map(|action| {

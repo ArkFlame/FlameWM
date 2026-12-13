@@ -1,6 +1,6 @@
-use super::sampling::{CustomNeeds, clock_tick};
 #[cfg(test)]
 use super::sampling::custom_needs;
+use super::sampling::{CustomNeeds, clock_tick};
 use super::*;
 
 /// Values one widget card hands the document: fill, backdrop blur and corner radius.
@@ -534,8 +534,7 @@ fn sync_wall_time_slots(
             WidgetKind::Clock if !is_analog(widget) => {
                 // A seconds clock wakes this pass every second; a minute or date-only clock on
                 // the same desktop must not rewrite identical text each time.
-                if previous_time
-                    .is_some_and(|before| !clock_content_changed(widget, before, time))
+                if previous_time.is_some_and(|before| !clock_content_changed(widget, before, time))
                 {
                     continue;
                 }
@@ -544,9 +543,7 @@ fn sync_wall_time_slots(
             WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
             WidgetKind::Custom => {
                 // A seconds clock elsewhere must not re-expand a minute-resolution template.
-                if previous_time
-                    .is_some_and(|before| !custom_clock_changed(needs, before, time))
-                {
+                if previous_time.is_some_and(|before| !custom_clock_changed(needs, before, time)) {
                     continue;
                 }
                 let editing = editing_text(caches.editing, widget);
@@ -581,8 +578,13 @@ fn clock_content_changed(widget: &Widget, before: WallTime, after: WallTime) -> 
         // Compare the date too: a resume after a whole-day suspend can land on the same hour and
         // minute while the date (drawn by `showDate`) moved on.
         Some(TickRate::Minute) => {
-            (before.year, before.month, before.day, before.hour, before.minute)
-                != (after.year, after.month, after.day, after.hour, after.minute)
+            (
+                before.year,
+                before.month,
+                before.day,
+                before.hour,
+                before.minute,
+            ) != (after.year, after.month, after.day, after.hour, after.minute)
         }
         Some(TickRate::Day) => {
             (before.year, before.month, before.day) != (after.year, after.month, after.day)
@@ -596,8 +598,13 @@ fn clock_content_changed(widget: &Widget, before: WallTime, after: WallTime) -> 
 /// placeholder derives from the date alone.
 fn custom_clock_changed(needs: CustomNeeds, before: WallTime, after: WallTime) -> bool {
     if needs.minute {
-        (before.year, before.month, before.day, before.hour, before.minute)
-            != (after.year, after.month, after.day, after.hour, after.minute)
+        (
+            before.year,
+            before.month,
+            before.day,
+            before.hour,
+            before.minute,
+        ) != (after.year, after.month, after.day, after.hour, after.minute)
     } else {
         (before.year, before.month, before.day) != (after.year, after.month, after.day)
     }

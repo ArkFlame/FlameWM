@@ -547,7 +547,7 @@ impl IconLoader {
                     // current generation by the theme-switch re-request, and only its own
                     // reply may release it.
                     if res.generation != self.generation {
-                    self.stale_drops = self.stale_drops.saturating_add(1);
+                        self.stale_drops = self.stale_drops.saturating_add(1);
                         continue;
                     }
                     self.pending

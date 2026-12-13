@@ -465,9 +465,7 @@ impl App {
                             &search.query,
                             search.match_case,
                         );
-                        search.current = search
-                            .current
-                            .min(search.matches.len().saturating_sub(1));
+                        search.current = search.current.min(search.matches.len().saturating_sub(1));
                     }
                     pane.session.consumed(bytes.len());
                     // Hand the buffer back so the reader's next batch reuses it instead of allocating again.

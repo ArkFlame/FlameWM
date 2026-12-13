@@ -17,7 +17,9 @@ struct ParsedMarkupEntry {
 fn parsed_markup(id: &str, widget: &Widget, base: SpanStyle) -> Vec<Vec<Span>> {
     static CACHE: OnceLock<Mutex<VecDeque<ParsedMarkupEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(index) = entries.iter().position(|entry| {
         entry.widget_id == id
             && entry.template == widget.template

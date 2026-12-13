@@ -533,9 +533,7 @@ pub fn edge_geometry_consistent(
     max_inset: i32,
 ) -> bool {
     match edge {
-        flamewm_api::PanelEdge::Bottom => {
-            edge_inset(output.bottom(), panel.bottom(), max_inset)
-        }
+        flamewm_api::PanelEdge::Bottom => edge_inset(output.bottom(), panel.bottom(), max_inset),
         flamewm_api::PanelEdge::Top => edge_inset(panel.y, output.y, max_inset),
         flamewm_api::PanelEdge::Left => edge_inset(panel.x, output.x, max_inset),
         flamewm_api::PanelEdge::Right => edge_inset(output.right(), panel.right(), max_inset),

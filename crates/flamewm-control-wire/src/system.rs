@@ -21,12 +21,17 @@ pub(crate) fn wifi_profile_wire_value(profile: &WifiProfileSnapshot) -> WireValu
     let mut item = WireDict::new();
     item.insert("path".to_owned(), WireValue::String(profile.path.clone()));
     item.insert("id".to_owned(), WireValue::String(profile.id.clone()));
-    item.insert("autoconnect".to_owned(), WireValue::Bool(profile.autoconnect));
+    item.insert(
+        "autoconnect".to_owned(),
+        WireValue::Bool(profile.autoconnect),
+    );
     item.insert("active".to_owned(), WireValue::Bool(profile.active));
     WireValue::Dict(item)
 }
 
-pub(crate) fn wifi_profile_snapshot(value: &WireValue) -> Result<WifiProfileSnapshot, ControlError> {
+pub(crate) fn wifi_profile_snapshot(
+    value: &WireValue,
+) -> Result<WifiProfileSnapshot, ControlError> {
     let dict = required_dict(value, "wifiProfile")?;
     Ok(WifiProfileSnapshot {
         path: dict_string(dict, "path")?.to_owned(),

@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, Rect, UnitId, WindowKind, WindowResourceSnapshot};
-use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope, window_unit};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;

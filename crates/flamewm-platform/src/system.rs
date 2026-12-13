@@ -289,9 +289,17 @@ impl SystemService {
             }
             SystemAction::ForgetWifiProfile { profile_path, .. }
             | SystemAction::SetWifiProfileAutoconnect { profile_path, .. }
-                if !self.snapshot.network.wifi_profiles.iter().any(|profile| profile.path == *profile_path) =>
+                if !self
+                    .snapshot
+                    .network
+                    .wifi_profiles
+                    .iter()
+                    .any(|profile| profile.path == *profile_path) =>
             {
-                return Err(FlameError::new(ErrorCode::NotFound, "saved Wi-Fi profile was not found"));
+                return Err(FlameError::new(
+                    ErrorCode::NotFound,
+                    "saved Wi-Fi profile was not found",
+                ));
             }
             SystemAction::ConnectWifi { generation, .. }
             | SystemAction::SubmitNetworkSecret { generation, .. }

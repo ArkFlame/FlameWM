@@ -153,8 +153,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             "aria-valuetext",
             &format!("{value}%"),
         )?;
-        let ratio = f32::from(value.clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX) - DISPLAY_SCALE_MIN)
-            / f32::from(DISPLAY_SCALE_MAX - DISPLAY_SCALE_MIN);
+        let ratio =
+            f32::from(value.clamp(DISPLAY_SCALE_MIN, DISPLAY_SCALE_MAX) - DISPLAY_SCALE_MIN)
+                / f32::from(DISPLAY_SCALE_MAX - DISPLAY_SCALE_MIN);
         let thumb = ratio * GLASS_SLIDER_TRAVEL as f32;
         document.size(
             "display-scale-fill",

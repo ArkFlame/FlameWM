@@ -2,40 +2,62 @@ use super::super::*;
 
 impl ExplorerApp {
     /// Sets `path` as the desktop and lock-screen wallpaper through Flame Control, off the UI thread.
-    pub(crate) fn set_as_wallpaper(&mut self,path:PathBuf) {
-        use flamewm_integrations_linux::media_store::{import_for_setting,MediaKind};
-        use flamewm_settings_core::{SettingsClient,ControlTransport};
+    pub(crate) fn set_as_wallpaper(&mut self, path: PathBuf) {
+        use flamewm_integrations_linux::media_store::{MediaKind, import_for_setting};
+        use flamewm_settings_core::{ControlTransport, SettingsClient};
         struct Bus(flamewm_control_dbus::ControlClient);
         impl ControlTransport for Bus {
-            fn call(&mut self,r:flamewm_control_core::ControlRequest)->Result<flamewm_control_core::ControlResponse,flamewm_control_core::ControlError> {self.0.call(&r)}
+            fn call(
+                &mut self,
+                r: flamewm_control_core::ControlRequest,
+            ) -> Result<flamewm_control_core::ControlResponse, flamewm_control_core::ControlError>
+            {
+                self.0.call(&r)
+            }
         }
-        self.model.status="Setting wallpaper…".into();
-        aux_pool().submit(move||{
-            let run=||->Result<(),String>{
-                let desktop=import_for_setting(MediaKind::DesktopWallpaper,&path)?;
-                let lock=import_for_setting(MediaKind::LockWallpaper,&path)?;
-                let bus=flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session).map_err(|e|e.to_string())?;
-                let mut c=SettingsClient::new(Bus(bus));
+        self.model.status = "Setting wallpaper…".into();
+        aux_pool().submit(move || {
+            let run = || -> Result<(), String> {
+                let desktop = import_for_setting(MediaKind::DesktopWallpaper, &path)?;
+                let lock = import_for_setting(MediaKind::LockWallpaper, &path)?;
+                let bus = flamewm_control_dbus::ControlClient::connect(
+                    flamewm_dbus_reactor::BusKind::Session,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut c = SettingsClient::new(Bus(bus));
                 // A fresh client has no revision; load the live snapshot or the write is refused as stale.
-                c.refresh_settings().map_err(|e|format!("{e:?}"))?;
-                c.set_wallpaper(desktop).map_err(|e|format!("{e:?}"))?;
-                for (k,v) in [("wallpaperMode","custom".to_owned()),("lockBackgroundImage",lock),("lockBackgroundMode","custom".to_owned())] {
-                    c.apply_setting(k,flamewm_api::settings::SettingValue::Text(v)).map_err(|e|format!("{e:?}"))?;
+                c.refresh_settings().map_err(|e| format!("{e:?}"))?;
+                c.set_wallpaper(desktop).map_err(|e| format!("{e:?}"))?;
+                for (k, v) in [
+                    ("wallpaperMode", "custom".to_owned()),
+                    ("lockBackgroundImage", lock),
+                    ("lockBackgroundMode", "custom".to_owned()),
+                ] {
+                    c.apply_setting(k, flamewm_api::settings::SettingValue::Text(v))
+                        .map_err(|e| format!("{e:?}"))?;
                 }
                 Ok(())
             };
-            if let Err(e)=run() {eprintln!("flamewm-explorer: set as wallpaper failed: {e}");}
+            if let Err(e) = run() {
+                eprintln!("flamewm-explorer: set as wallpaper failed: {e}");
+            }
         });
     }
 
     /// Current preferences, as persisted. Every setting writes the whole file so none can drop another.
-    pub(crate) fn current_prefs(&self)->prefs::Prefs {
-        prefs::Prefs{show_hidden:self.model.hidden,show_type:self.show_type,col_modified:self.widths.modified as u32,col_size:self.widths.size as u32,col_kind:self.widths.kind as u32}
+    pub(crate) fn current_prefs(&self) -> prefs::Prefs {
+        prefs::Prefs {
+            show_hidden: self.model.hidden,
+            show_type: self.show_type,
+            col_modified: self.widths.modified as u32,
+            col_size: self.widths.size as u32,
+            col_kind: self.widths.kind as u32,
+        }
     }
 
     pub(crate) fn save_prefs(&mut self) {
-        if let Err(error)=prefs::save(&prefs::config_dir(),&self.current_prefs()) {
-            self.model.status=format!("Could not save Explorer settings: {error}");
+        if let Err(error) = prefs::save(&prefs::config_dir(), &self.current_prefs()) {
+            self.model.status = format!("Could not save Explorer settings: {error}");
         }
     }
 
@@ -52,81 +74,122 @@ impl ExplorerApp {
         self.save_prefs();
     }
 
-    pub(crate) fn request_open_with(&mut self, path:PathBuf) {
-        self.context=None;
-        self.context_on_entry=false;
-        self.chooser_request=self.chooser_request.wrapping_add(1);
-        self.chooser_loading=true;
-        self.chooser=None;
-        let request=self.chooser_request;
-        if self.chooser_tx.send(ChooserJob::Discover{request,path}).is_err() {
-            self.chooser_loading=false;
-            self.model.status="Open With service unavailable".into();
+    pub(crate) fn request_open_with(&mut self, path: PathBuf) {
+        self.context = None;
+        self.context_on_entry = false;
+        self.chooser_request = self.chooser_request.wrapping_add(1);
+        self.chooser_loading = true;
+        self.chooser = None;
+        let request = self.chooser_request;
+        if self
+            .chooser_tx
+            .send(ChooserJob::Discover { request, path })
+            .is_err()
+        {
+            self.chooser_loading = false;
+            self.model.status = "Open With service unavailable".into();
         }
     }
 
     pub(crate) fn dismiss_chooser(&mut self) {
-        self.chooser_request=self.chooser_request.wrapping_add(1);
-        self.chooser_loading=false;
-        self.chooser=None;
+        self.chooser_request = self.chooser_request.wrapping_add(1);
+        self.chooser_loading = false;
+        self.chooser = None;
     }
 
-    pub(crate) fn launch_chooser_choice(&mut self, always:bool) {
-        let Some(chooser)=self.chooser.as_ref() else{return};
-        let Some(index)=chooser.selected else{return};
-        let Some(app)=chooser.apps.get(index) else{return};
-        let (entry,path,mime,desktop_id)=(app.entry.clone(),chooser.path.clone(),
-            chooser.mime.clone(),app.entry.id().as_str().to_owned());
-        match mime::launch(&entry,&path) {
-            Ok(())=>{
-                self.model.status=format!("Opened with {}",entry.name());
+    pub(crate) fn launch_chooser_choice(&mut self, always: bool) {
+        let Some(chooser) = self.chooser.as_ref() else {
+            return;
+        };
+        let Some(index) = chooser.selected else {
+            return;
+        };
+        let Some(app) = chooser.apps.get(index) else {
+            return;
+        };
+        let (entry, path, mime, desktop_id) = (
+            app.entry.clone(),
+            chooser.path.clone(),
+            chooser.mime.clone(),
+            app.entry.id().as_str().to_owned(),
+        );
+        match mime::launch(&entry, &path) {
+            Ok(()) => {
+                self.model.status = format!("Opened with {}", entry.name());
                 self.dismiss_chooser();
-                if always && self.chooser_tx.send(ChooserJob::SetDefault{mime,desktop_id}).is_err(){
-                    self.model.status="Opened file; MIME default could not be saved".into();
+                if always
+                    && self
+                        .chooser_tx
+                        .send(ChooserJob::SetDefault { mime, desktop_id })
+                        .is_err()
+                {
+                    self.model.status = "Opened file; MIME default could not be saved".into();
                 }
             }
-            Err(error)=>self.model.status=format!("Cannot launch {}: {error}",entry.name()),
+            Err(error) => self.model.status = format!("Cannot launch {}: {error}", entry.name()),
         }
     }
 
-    pub(crate) fn chooser_action(&mut self, action:&str) {
+    pub(crate) fn chooser_action(&mut self, action: &str) {
         match action {
-            "cancel"=>self.dismiss_chooser(),
-            "open"=>self.launch_chooser_choice(false),
-            "always"=>self.launch_chooser_choice(true),
-            "all"=>if let Some(chooser)=self.chooser.as_mut(){chooser.show_every_app();},
-            "prev"=>if let Some(chooser)=self.chooser.as_mut(){chooser.page=chooser.page.saturating_sub(1);},
-            "next"=>if let Some(chooser)=self.chooser.as_mut(){chooser.page=(chooser.page+1).min(chooser.page_count()-1);},
-            _=>if let Some(slot)=action.strip_prefix("choice.").and_then(|id|id.parse::<usize>().ok())
-                && let Some(chooser)=self.chooser.as_mut(){chooser.select_visible(slot);}
+            "cancel" => self.dismiss_chooser(),
+            "open" => self.launch_chooser_choice(false),
+            "always" => self.launch_chooser_choice(true),
+            "all" => {
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.show_every_app();
+                }
+            }
+            "prev" => {
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.page = chooser.page.saturating_sub(1);
+                }
+            }
+            "next" => {
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.page = (chooser.page + 1).min(chooser.page_count() - 1);
+                }
+            }
+            _ => {
+                if let Some(slot) = action
+                    .strip_prefix("choice.")
+                    .and_then(|id| id.parse::<usize>().ok())
+                    && let Some(chooser) = self.chooser.as_mut()
+                {
+                    chooser.select_visible(slot);
+                }
+            }
         }
     }
 
     /// Opens the configured terminal (`FlameWM` Terminal by default) in `directory`. Only `FlameWM` Terminal takes
     /// `--working-directory`; other emulators get the directory as their working directory and no command.
-    pub(crate) fn spawn_terminal(&mut self,directory:PathBuf) {
-        let program=flamewm_applications::terminal::terminal_program();
-        let mut argv=flamewm_applications::terminal::terminal_command(&program,&[],Some(&directory));
-        if argv.len()>1 && matches!(argv.last().map(String::as_str),Some("-e"|"--")) {argv.pop();}
+    pub(crate) fn spawn_terminal(&mut self, directory: PathBuf) {
+        let program = flamewm_applications::terminal::terminal_program();
+        let mut argv =
+            flamewm_applications::terminal::terminal_command(&program, &[], Some(&directory));
+        if argv.len() > 1 && matches!(argv.last().map(String::as_str), Some("-e" | "--")) {
+            argv.pop();
+        }
         // An empty command list means no emulator resolved; report it instead of indexing argv[0].
-        let Some(executable)=argv.first() else {
-            self.model.status="Terminal unavailable".into();
+        let Some(executable) = argv.first() else {
+            self.model.status = "Terminal unavailable".into();
             return;
         };
-        let mut command=Command::new(executable.as_str());
+        let mut command = Command::new(executable.as_str());
         command.args(&argv[1..]).current_dir(&directory);
-        self.model.status=match flamewm_applications::spawn_reaped(&mut command) {
-            Ok(_)=>"Opened terminal".into(),
-            Err(e)=>format!("Terminal failed: {e}"),
+        self.model.status = match flamewm_applications::spawn_reaped(&mut command) {
+            Ok(_) => "Opened terminal".into(),
+            Err(e) => format!("Terminal failed: {e}"),
         };
     }
 
-    pub(crate) fn spawn_ark(&mut self, args:&[&str], path:&Path) {
-        let mut command=Command::new("ark");
+    pub(crate) fn spawn_ark(&mut self, args: &[&str], path: &Path) {
+        let mut command = Command::new("ark");
         command.args(args).arg(path);
         match flamewm_applications::spawn_reaped(&mut command) {
-            Ok(_)=>self.model.status="Opened Ark".into(),
-            Err(e)=>self.model.status=format!("Ark unavailable: {e}"),
+            Ok(_) => self.model.status = "Opened Ark".into(),
+            Err(e) => self.model.status = format!("Ark unavailable: {e}"),
         }
     }
 
@@ -134,258 +197,446 @@ impl ExplorerApp {
     /// through `WorkerResult::ExtractedHere`.
     /// Runs as a job like copy and move: the shared progress snapshot drives the task bar, Cancel and Escape
     /// stop it through the job token, and the outcome arrives as `WorkerResult::ExtractedHere`.
-    pub(crate) fn start_extract_here(&mut self,archive:PathBuf) {
-        if self.refuse_if_busy() {return;}
-        let Some((tx,wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
-            self.model.status="Extract unavailable".into();
+    pub(crate) fn start_extract_here(&mut self, archive: PathBuf) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        let Some((tx, wake)) = self
+            .events
+            .as_ref()
+            .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
+        else {
+            self.model.status = "Extract unavailable".into();
             return;
         };
-        let name=archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.progress=None;
-        self.activity=None;
-        self.busy=true;
-        self.model.status=format!("Extracting {name}…");
-        let cancel=self.cancel.clone();
-        let mut reporter=progress::Reporter::connected(JobId::next(),cancel.clone(),snapshot_sink(&tx,&wake));
-        let mut wake=wake;
-        aux_pool().submit(move||{
+        let name = archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.progress = None;
+        self.activity = None;
+        self.busy = true;
+        self.model.status = format!("Extracting {name}…");
+        let cancel = self.cancel.clone();
+        let mut reporter =
+            progress::Reporter::connected(JobId::next(), cancel.clone(), snapshot_sink(&tx, &wake));
+        let mut wake = wake;
+        aux_pool().submit(move || {
             reporter.announce(JobState::Counting);
-            let (mut bytes,mut entries,mut started)=(0u64,0usize,false);
-            let outcome=crate::archive::extract_here(&archive,&cancel,&mut |p:flamewm_archiver::Progress|{
-                if !started {
-                    started=true;
-                    reporter.set_totals(p.bytes_total,p.entries_total as u64);
-                    reporter.announce(JobState::Running);
-                }
-                reporter.add_bytes(p.bytes_done.saturating_sub(bytes));
-                for _ in entries..p.entries_done {reporter.finish_item();}
-                bytes=p.bytes_done;
-                entries=p.entries_done;
-            });
-            let state=match &outcome {
-                Ok(_)=>JobState::Completed,
-                Err(error) if error==crate::archive::EXTRACT_CANCELLED=>JobState::Cancelled,
-                Err(_)=>JobState::Failed,
+            let (mut bytes, mut entries, mut started) = (0u64, 0usize, false);
+            let outcome = crate::archive::extract_here(
+                &archive,
+                &cancel,
+                &mut |p: flamewm_archiver::Progress| {
+                    if !started {
+                        started = true;
+                        reporter.set_totals(p.bytes_total, p.entries_total as u64);
+                        reporter.announce(JobState::Running);
+                    }
+                    reporter.add_bytes(p.bytes_done.saturating_sub(bytes));
+                    for _ in entries..p.entries_done {
+                        reporter.finish_item();
+                    }
+                    bytes = p.bytes_done;
+                    entries = p.entries_done;
+                },
+            );
+            let state = match &outcome {
+                Ok(_) => JobState::Completed,
+                Err(error) if error == crate::archive::EXTRACT_CANCELLED => JobState::Cancelled,
+                Err(_) => JobState::Failed,
             };
             reporter.finish(state);
-            if tx.send(WorkerResult::ExtractedHere(outcome)).is_ok() {let _=wake.write_all(&[1]);}
+            if tx.send(WorkerResult::ExtractedHere(outcome)).is_ok() {
+                let _ = wake.write_all(&[1]);
+            }
         });
     }
 
     /// Reports the finished extraction: status line, folder refresh on success, and a desktop
     /// notification for completion or failure. A cancel is only reported in the status line.
-    pub(crate) fn extract_here_finished(&mut self,outcome:Result<PathBuf,String>) {
+    pub(crate) fn extract_here_finished(&mut self, outcome: Result<PathBuf, String>) {
         self.finish_task_progress();
-        self.busy=false;
-        self.cancel=CancellationToken::new();
-        self.progress=None;
+        self.busy = false;
+        self.cancel = CancellationToken::new();
+        self.progress = None;
         match outcome {
-            Ok(dest)=>{
-                let name=dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.model.status=format!("Extracted to {name}");
-                self.activity=Some(self.model.status.clone());
+            Ok(dest) => {
+                let name = dest
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.model.status = format!("Extracted to {name}");
+                self.activity = Some(self.model.status.clone());
                 self.scan();
-                Self::notify_desktop("Extraction complete",&format!("Extracted to {name}"));
-            },
-            Err(error) if error==crate::archive::EXTRACT_CANCELLED=>{
+                Self::notify_desktop("Extraction complete", &format!("Extracted to {name}"));
+            }
+            Err(error) if error == crate::archive::EXTRACT_CANCELLED => {
                 self.model.status.clone_from(&error);
-                self.activity=Some(error);
-            },
-            Err(error)=>{
-                Self::notify_desktop("Extraction failed",&error);
-                self.model.status=format!("Extract failed: {error}");
-                self.activity=Some(self.model.status.clone());
-            },
+                self.activity = Some(error);
+            }
+            Err(error) => {
+                Self::notify_desktop("Extraction failed", &error);
+                self.model.status = format!("Extract failed: {error}");
+                self.activity = Some(self.model.status.clone());
+            }
         }
     }
 
     /// Desktop notification through the same `notify-send` path the file-operation jobs use.
-    fn notify_desktop(title:&str,body:&str) {
-        let mut command=Command::new("notify-send");
-        command.arg("--app-name=FlameWM Explorer").arg(title).arg(body);
-        if let Err(e)=flamewm_applications::spawn_reaped(&mut command) {
+    fn notify_desktop(title: &str, body: &str) {
+        let mut command = Command::new("notify-send");
+        command
+            .arg("--app-name=FlameWM Explorer")
+            .arg(title)
+            .arg(body);
+        if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
             eprintln!("flamewm-explorer: notification unavailable: {e}");
         }
     }
 
     pub(crate) fn compress_selected(&mut self) {
-        let paths=self.selected_files();
-        if paths.is_empty() {return;}
+        let paths = self.selected_files();
+        if paths.is_empty() {
+            return;
+        }
         // Same validation as every other archive call: refuses relative paths and option-like names.
-        let dir=self.model.tab().path().to_path_buf();
-        let archive=crate::archive::unique_archive_name(&dir,&crate::archive::default_archive_base(&paths),"zip");
-        let args=match crate::archive::compress_args(&archive,&paths) {
-            Ok(args)=>args,
-            Err(e)=>{self.model.status=e;return;}
+        let dir = self.model.tab().path().to_path_buf();
+        let archive = crate::archive::unique_archive_name(
+            &dir,
+            &crate::archive::default_archive_base(&paths),
+            "zip",
+        );
+        let args = match crate::archive::compress_args(&archive, &paths) {
+            Ok(args) => args,
+            Err(e) => {
+                self.model.status = e;
+                return;
+            }
         };
-        let mut command=Command::new("ark");
+        let mut command = Command::new("ark");
         command.args(&args);
         match flamewm_applications::spawn_reaped(&mut command) {
-            Ok(_)=>self.model.status=format!("Compressing to {}",archive.display()),
-            Err(e)=>self.model.status=format!("Ark unavailable: {e}"),
+            Ok(_) => self.model.status = format!("Compressing to {}", archive.display()),
+            Err(e) => self.model.status = format!("Ark unavailable: {e}"),
         }
     }
 
-    pub(crate) fn action_menu(&mut self,cmd:&str) {
+    pub(crate) fn action_menu(&mut self, cmd: &str) {
         if remote::is_remote(self.model.tab().path()) && !REMOTE_ACTIONS.contains(&cmd) {
-            self.model.status="Not available in remote folders yet".into();
-            self.context=None;
+            self.model.status = "Not available in remote folders yet".into();
+            self.context = None;
             return;
         }
-        if self.busy && ["paste","duplicate","trash","newfolder","rename"].contains(&cmd) {
-            self.model.status="File operation already in progress".into();self.context=None;return;
+        if self.busy && ["paste", "duplicate", "trash", "newfolder", "rename"].contains(&cmd) {
+            self.model.status = "File operation already in progress".into();
+            self.context = None;
+            return;
         }
-        let selected=self.selected();
-        let paths=self.selected_files();
-        if paths.len()>1 && ["open","openwith","rename","properties","extract","extracthere"].contains(&cmd) {
-            self.model.status="Select one item for this action".into();
-            self.context=None;
+        let selected = self.selected();
+        let paths = self.selected_files();
+        if paths.len() > 1
+            && [
+                "open",
+                "openwith",
+                "rename",
+                "properties",
+                "extract",
+                "extracthere",
+            ]
+            .contains(&cmd)
+        {
+            self.model.status = "Select one item for this action".into();
+            self.context = None;
             return;
         }
         match cmd {
-            "open"=>if let Some(index)=self.context_place {self.activate_place(index)} else if let Some(path)=selected {self.open(&path)},
-            "openwith"=>if let Some(path)=selected {self.request_open_with(path)},
-            "convert"=>if let Some(path)=selected {self.open_convert_picker(path)},
-            "setwallpaper"=>if let Some(path)=selected {self.set_as_wallpaper(path)},
-            "copy"|"cut"=>{
-                if !paths.is_empty() {
-                    self.model.status=format!("{} {} item(s)",if cmd=="cut"{"Cut"}else{"Copied"},paths.len());
-                    self.model.clipboard=Some((paths.clone(),cmd=="cut"));
-                    self.publish_system_clipboard(paths,cmd=="cut");
+            "open" => {
+                if let Some(index) = self.context_place {
+                    self.activate_place(index)
+                } else if let Some(path) = selected {
+                    self.open(&path)
                 }
-            },
-            "copy_path"=>{
+            }
+            "openwith" => {
+                if let Some(path) = selected {
+                    self.request_open_with(path)
+                }
+            }
+            "convert" => {
+                if let Some(path) = selected {
+                    self.open_convert_picker(path)
+                }
+            }
+            "setwallpaper" => {
+                if let Some(path) = selected {
+                    self.set_as_wallpaper(path)
+                }
+            }
+            "copy" | "cut" => {
                 if !paths.is_empty() {
-                    let text=paths.iter().map(|path|path.to_string_lossy()).collect::<Vec<_>>().join("\n");
-                    self.model.status=format!("Copied {} path(s)",paths.len());
-                    aux_pool().submit(move||match Clipboard::connect() {
-                        Ok(clipboard)=>if let Err(error)=clipboard.set_text(&text) {
-                            eprintln!("flamewm-explorer: path clipboard unavailable: {error}");
-                        },
-                        Err(error)=>eprintln!("flamewm-explorer: system clipboard unavailable: {error}"),
+                    self.model.status = format!(
+                        "{} {} item(s)",
+                        if cmd == "cut" { "Cut" } else { "Copied" },
+                        paths.len()
+                    );
+                    self.model.clipboard = Some((paths.clone(), cmd == "cut"));
+                    self.publish_system_clipboard(paths, cmd == "cut");
+                }
+            }
+            "copy_path" => {
+                if !paths.is_empty() {
+                    let text = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.model.status = format!("Copied {} path(s)", paths.len());
+                    aux_pool().submit(move || match Clipboard::connect() {
+                        Ok(clipboard) => {
+                            if let Err(error) = clipboard.set_text(&text) {
+                                eprintln!("flamewm-explorer: path clipboard unavailable: {error}");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("flamewm-explorer: system clipboard unavailable: {error}")
+                        }
                     });
                 }
-            },
-            "paste"=>self.request_paste(),
-            "duplicate"=>self.start_duplicate(paths),
-            "newfolder"=>{
-                if let Some(parent)=remote::url_of(self.model.tab().path()) {
-                    self.send_remote(RemoteOp::NewFolder{parent},"Creating folder…");
+            }
+            "paste" => self.request_paste(),
+            "duplicate" => self.start_duplicate(paths),
+            "newfolder" => {
+                if let Some(parent) = remote::url_of(self.model.tab().path()) {
+                    self.send_remote(RemoteOp::NewFolder { parent }, "Creating folder…");
                 } else {
-                    let directory=self.model.tab().path().to_path_buf();
-                    self.op_path=Some((directory.clone(),flamewm_explorer::access::Operation::Open));
-                    if self.tx.send(WorkerJob::Create{directory}).is_ok() {
-                        self.busy=true;self.model.status="Creating folder…".into();
-                    }else{self.model.status="File worker unavailable".into();}
+                    let directory = self.model.tab().path().to_path_buf();
+                    self.op_path =
+                        Some((directory.clone(), flamewm_explorer::access::Operation::Open));
+                    if self.tx.send(WorkerJob::Create { directory }).is_ok() {
+                        self.busy = true;
+                        self.model.status = "Creating folder…".into();
+                    } else {
+                        self.model.status = "File worker unavailable".into();
+                    }
                 }
-            },
-            "rename"=>if let Some(path)=selected {
-                // Inline rename: the name cell becomes the field, with the stem selected (folders select all).
-                let name=path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let folder=self.model.tab().entries.iter().any(|entry|entry.path==path && entry.directory);
-                let select=flamewm_explorer::rename_selection(&name,folder);
-                self.rename_target=Some(path);
-                self.begin_edit(EditMode::Rename,name,Some(select));
-            },
-            "trash"=>self.request_trash(paths),
-            "terminal"=>{let directory=self.target_directory();self.spawn_terminal(directory);},
-            "compress"=>self.compress_selected(),
-            "extracthere"=>if let Some(path)=selected {self.start_extract_here(path)},
-            "extract"=>if let Some(path)=selected.as_deref() {
-                // Ark opens a destination dialog; no implicit overwrites in Explorer.
-                self.spawn_ark(&["--batch","--dialog"],path);
-            },
-            "newtab"=>if self.model.tabs.len()<5 {
-                // From the sidebar menu the new tab opens that place; from a file or background menu it repeats the folder.
-                let target=self.context_place_path().or_else(||if self.context_on_entry {self.selected_folder()} else {None});
-                self.model.new_tab();self.scan();
-                if let Some(path)=target {self.navigate(path);}
-            },
-            "bookmark"=>{let path=self.target_directory();match add_bookmark(&path,&home_dir()) {Ok(())=>{self.reload_places_async();self.model.status="Added to Places".into();},Err(e)=>self.model.status=format!("Bookmark failed: {e}")}},
-            "properties"=>if let Some(path)=self.context_place_path().or(selected) {self.open_properties(path)},
-            "opencontaining"=>if let Some(path)=selected {self.open_containing(path)},
-            "restore"=>if let Some(path)=selected
-                && self.tx.send(WorkerJob::Restore{base:self.trash_base.clone(),stored:path}).is_ok() {
-                    self.busy=true;self.model.status="Restoring…".into();
-                },
-            "emptytrash"=>self.dialog=Some(Dialog::Confirm{
-                title:"Empty Trash?".into(),
-                lines:vec!["Permanently empty the Trash? This cannot be undone.".into()],
-                pending:Pending::EmptyTrash(self.trash_base.clone()),
-            }),
-            "placerename"=>if let Some(place)=self.context_place.and_then(|i|self.places.get(i)).cloned() {
-                let len=place.name.chars().count();
-                self.rename_target=Some(place.path.clone());
-                self.begin_edit(EditMode::PlaceName,place.name.clone(),Some((0,len)));
-            },
-            "placeremove"=>if let Some(path)=self.context_place_path() {self.mutate_bookmark(&path,|items,index|bookmarks::remove(items,index).is_some());},
-            "connect"=>{self.begin_edit(EditMode::Path,"sftp://".into(),None);self.model.status="Type sftp://user@host/path, fish://user@host/path or ssh://user@host and press Enter".into();},
-            "hidden"=>self.toggle_hidden(),
-            "showtype"=>self.toggle_show_type(),
-                "unmount"|"eject"=>if let Some(place)=self.context_place.and_then(|i|self.places.get(i)).cloned()
-                && let Some(device)=place.device {self.device_action(if cmd=="eject"{"eject"}else{"unmount"},device,place.name);},
-            _=>{}
+            }
+            "rename" => {
+                if let Some(path) = selected {
+                    // Inline rename: the name cell becomes the field, with the stem selected (folders select all).
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let folder = self
+                        .model
+                        .tab()
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path == path && entry.directory);
+                    let select = flamewm_explorer::rename_selection(&name, folder);
+                    self.rename_target = Some(path);
+                    self.begin_edit(EditMode::Rename, name, Some(select));
+                }
+            }
+            "trash" => self.request_trash(paths),
+            "terminal" => {
+                let directory = self.target_directory();
+                self.spawn_terminal(directory);
+            }
+            "compress" => self.compress_selected(),
+            "extracthere" => {
+                if let Some(path) = selected {
+                    self.start_extract_here(path)
+                }
+            }
+            "extract" => {
+                if let Some(path) = selected.as_deref() {
+                    // Ark opens a destination dialog; no implicit overwrites in Explorer.
+                    self.spawn_ark(&["--batch", "--dialog"], path);
+                }
+            }
+            "newtab" => {
+                if self.model.tabs.len() < 5 {
+                    // From the sidebar menu the new tab opens that place; from a file or background menu it repeats the folder.
+                    let target = self.context_place_path().or_else(|| {
+                        if self.context_on_entry {
+                            self.selected_folder()
+                        } else {
+                            None
+                        }
+                    });
+                    self.model.new_tab();
+                    self.scan();
+                    if let Some(path) = target {
+                        self.navigate(path);
+                    }
+                }
+            }
+            "bookmark" => {
+                let path = self.target_directory();
+                match add_bookmark(&path, &home_dir()) {
+                    Ok(()) => {
+                        self.reload_places_async();
+                        self.model.status = "Added to Places".into();
+                    }
+                    Err(e) => self.model.status = format!("Bookmark failed: {e}"),
+                }
+            }
+            "properties" => {
+                if let Some(path) = self.context_place_path().or(selected) {
+                    self.open_properties(path)
+                }
+            }
+            "opencontaining" => {
+                if let Some(path) = selected {
+                    self.open_containing(path)
+                }
+            }
+            "restore" => {
+                if let Some(path) = selected
+                    && self
+                        .tx
+                        .send(WorkerJob::Restore {
+                            base: self.trash_base.clone(),
+                            stored: path,
+                        })
+                        .is_ok()
+                {
+                    self.busy = true;
+                    self.model.status = "Restoring…".into();
+                }
+            }
+            "emptytrash" => {
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Empty Trash?".into(),
+                    lines: vec!["Permanently empty the Trash? This cannot be undone.".into()],
+                    pending: Pending::EmptyTrash(self.trash_base.clone()),
+                })
+            }
+            "placerename" => {
+                if let Some(place) = self.context_place.and_then(|i| self.places.get(i)).cloned() {
+                    let len = place.name.chars().count();
+                    self.rename_target = Some(place.path.clone());
+                    self.begin_edit(EditMode::PlaceName, place.name.clone(), Some((0, len)));
+                }
+            }
+            "placeremove" => {
+                if let Some(path) = self.context_place_path() {
+                    self.mutate_bookmark(&path, |items, index| {
+                        bookmarks::remove(items, index).is_some()
+                    });
+                }
+            }
+            "connect" => {
+                self.begin_edit(EditMode::Path, "sftp://".into(), None);
+                self.model.status="Type sftp://user@host/path, fish://user@host/path or ssh://user@host and press Enter".into();
+            }
+            "hidden" => self.toggle_hidden(),
+            "showtype" => self.toggle_show_type(),
+            "unmount" | "eject" => {
+                if let Some(place) = self.context_place.and_then(|i| self.places.get(i)).cloned()
+                    && let Some(device) = place.device
+                {
+                    self.device_action(
+                        if cmd == "eject" { "eject" } else { "unmount" },
+                        device,
+                        place.name,
+                    );
+                }
+            }
+            _ => {}
         }
-        self.context=None;
-        self.context_place=None;
+        self.context = None;
+        self.context_place = None;
     }
 
-    pub(crate) fn open_properties(&mut self,path:PathBuf) {
+    pub(crate) fn open_properties(&mut self, path: PathBuf) {
         // Metadata and the symlink target are syscalls that can block on a stale network mount.
         // When the event channel exists the read runs on a worker and the dialog opens on arrival;
         // before that (startup, tests) it reads synchronously.
-        if let Some((tx,wake))=self.events.as_ref()
-            && let Ok(mut wake)=wake.try_clone() {
-            let tx=tx.clone();
-            aux_pool().submit(move||{
-                let result=properties::read(&path).map_err(|e|e.to_string());
-                if tx.send(WorkerResult::Properties(result)).is_ok() {let _=wake.write_all(&[1]);}
+        if let Some((tx, wake)) = self.events.as_ref()
+            && let Ok(mut wake) = wake.try_clone()
+        {
+            let tx = tx.clone();
+            aux_pool().submit(move || {
+                let result = properties::read(&path).map_err(|e| e.to_string());
+                if tx.send(WorkerResult::Properties(result)).is_ok() {
+                    let _ = wake.write_all(&[1]);
+                }
             });
             return;
         }
-        let result=properties::read(&path).map_err(|e|e.to_string());
+        let result = properties::read(&path).map_err(|e| e.to_string());
         self.show_properties(result);
     }
 
     /// Opens the Properties dialog once its metadata is known; the directory flag comes from the
     /// same `stat` the worker already made, so no second `symlink_metadata` runs on the UI thread.
-    pub(crate) fn show_properties(&mut self,result:Result<properties::Properties,String>) {
-        let props=match result {
-            Ok(props)=>props,
-            Err(error)=>{self.model.status=format!("Properties: {error}");return;},
+    pub(crate) fn show_properties(&mut self, result: Result<properties::Properties, String>) {
+        let props = match result {
+            Ok(props) => props,
+            Err(error) => {
+                self.model.status = format!("Properties: {error}");
+                return;
+            }
         };
         // Dropping the dialog cancels its size walk; a covered window parks it (see `set_display_scans_paused`).
-        let cancel=ScanOwner::new(self.hidden.is_dropped());
-        let is_dir=props.is_dir;
-        let size=(!is_dir).then_some(props.size);
+        let cancel = ScanOwner::new(self.hidden.is_dropped());
+        let is_dir = props.is_dir;
+        let size = (!is_dir).then_some(props.size);
         if is_dir {
             // Recursive size runs on its own thread so the UI and file worker stay responsive.
-            let events=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?)));
-            if let Some((tx,mut wake))=events {
-                let (flag,target)=(cancel.handle(),props.path.clone());
-                aux_pool().submit(move||{
-                    let bytes=properties::recursive_size(&target,&flag);
-                    if tx.send(WorkerResult::SizeReady{path:target,bytes}).is_ok() {let _=wake.write_all(&[1]);}
+            let events = self
+                .events
+                .as_ref()
+                .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)));
+            if let Some((tx, mut wake)) = events {
+                let (flag, target) = (cancel.handle(), props.path.clone());
+                aux_pool().submit(move || {
+                    let bytes = properties::recursive_size(&target, &flag);
+                    if tx
+                        .send(WorkerResult::SizeReady {
+                            path: target,
+                            bytes,
+                        })
+                        .is_ok()
+                    {
+                        let _ = wake.write_all(&[1]);
+                    }
                 });
             }
         }
-        self.context=None;
-        self.dialog=Some(Dialog::Properties{props,size,cancel});
+        self.context = None;
+        self.dialog = Some(Dialog::Properties {
+            props,
+            size,
+            cancel,
+        });
     }
 
     /// Applies a permission string entered in the Properties address field.
-    pub(crate) fn apply_mode(&mut self,text:&str) {
-        let Some(Dialog::Properties{props,..})=self.dialog.as_ref() else {return};
-        let path=props.path.clone();
-        let result=properties::parse_mode(text).and_then(|mode|properties::set_mode(&path,mode).map_err(|e|e.to_string()));
+    pub(crate) fn apply_mode(&mut self, text: &str) {
+        let Some(Dialog::Properties { props, .. }) = self.dialog.as_ref() else {
+            return;
+        };
+        let path = props.path.clone();
+        let result = properties::parse_mode(text)
+            .and_then(|mode| properties::set_mode(&path, mode).map_err(|e| e.to_string()));
         match result {
-            Ok(())=>{
-                if let Some(Dialog::Properties{props,..})=self.dialog.as_mut()
-                    && let Ok(fresh)=properties::read(&path) {*props=fresh;}
-                self.model.status="Permissions changed".into();
+            Ok(()) => {
+                if let Some(Dialog::Properties { props, .. }) = self.dialog.as_mut()
+                    && let Ok(fresh) = properties::read(&path)
+                {
+                    *props = fresh;
+                }
+                self.model.status = "Permissions changed".into();
                 self.scan();
-            },
-            Err(error)=>self.model.status=format!("Permissions not changed: {error}"),
+            }
+            Err(error) => self.model.status = format!("Permissions not changed: {error}"),
         }
     }
 }

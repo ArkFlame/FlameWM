@@ -33,9 +33,17 @@ const HEIGHT: u32 = 805;
 // Only the existing on-demand sampler may execute process-control commands.
 // UI callbacks enqueue requests without blocking X11 input or document rendering.
 enum ProcessRequest {
-    Nice { pid: u32, start: u64, nice: i32 },
+    Nice {
+        pid: u32,
+        start: u64,
+        nice: i32,
+    },
     /// `force` sends SIGKILL; otherwise SIGTERM. Each is confirmed separately by the UI.
-    Signal { pid: u32, start: u64, force: bool },
+    Signal {
+        pid: u32,
+        start: u64,
+        force: bool,
+    },
 }
 impl ProcessRequest {
     fn execute(self) -> String {

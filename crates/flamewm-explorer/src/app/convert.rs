@@ -6,7 +6,10 @@ pub(crate) const CONVERT_SLOTS: usize = 8;
 
 /// `offered_formats` scans `PATH` (a stat per directory) and probes the local codecs, and the picker is
 /// re-projected while it is open: the offer and its uppercased labels are built once per source file.
-struct PickerCache { path: PathBuf, labels: Rc<Vec<String>> }
+struct PickerCache {
+    path: PathBuf,
+    labels: Rc<Vec<String>>,
+}
 thread_local! {
     static PICKER_CACHE: RefCell<Option<PickerCache>> = const { RefCell::new(None) };
     static CONVERT_IDS: RefCell<Option<Rc<Vec<String>>>> = const { RefCell::new(None) };
@@ -25,14 +28,21 @@ fn picker_labels(path: &Path) -> Rc<Vec<String>> {
                 .map(|format| format.to_ascii_uppercase())
                 .collect::<Vec<_>>(),
         );
-        *cell = Some(PickerCache { path: path.to_path_buf(), labels: Rc::clone(&labels) });
+        *cell = Some(PickerCache {
+            path: path.to_path_buf(),
+            labels: Rc::clone(&labels),
+        });
         labels
     })
 }
 fn convert_ids() -> Rc<Vec<String>> {
     CONVERT_IDS.with(|cell| {
         Rc::clone(cell.borrow_mut().get_or_insert_with(|| {
-            Rc::new((0..CONVERT_SLOTS).map(|slot| format!("convert-choice-{slot}")).collect::<Vec<String>>())
+            Rc::new(
+                (0..CONVERT_SLOTS)
+                    .map(|slot| format!("convert-choice-{slot}"))
+                    .collect::<Vec<String>>(),
+            )
         }))
     })
 }
@@ -102,7 +112,10 @@ impl ExplorerApp {
     }
 
     /// Projects the picker: one labelled button per offered format, centred in the window.
-    pub(crate) fn project_convert_picker(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+    pub(crate) fn project_convert_picker(
+        &self,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
         let labels = self.convert_picker.as_deref().map(picker_labels);
         doc.visible("convert-dialog", labels.is_some())?;
         let Some(labels) = labels else {

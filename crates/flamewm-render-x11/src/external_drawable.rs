@@ -677,8 +677,7 @@ impl ExternalDrawableTarget {
                         Some(cached) => (cached.pixmap, None),
                         None => {
                             return Err(
-                                "external image cache entry exceeds byte cap; evicted"
-                                    .to_string(),
+                                "external image cache entry exceeds byte cap; evicted".to_string()
                             );
                         }
                     }

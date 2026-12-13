@@ -688,9 +688,7 @@ impl NotificationHost {
             eprintln!("flamewm-shell: notification center toggle failed: {error:?}");
             self.center = None;
             if let Err(destroy_error) = runtime.destroy(center) {
-                eprintln!(
-                    "flamewm-shell: notification center teardown failed: {destroy_error:?}"
-                );
+                eprintln!("flamewm-shell: notification center teardown failed: {destroy_error:?}");
             }
             return;
         }
@@ -925,10 +923,8 @@ impl NotificationHost {
                             .iter()
                             .zip(&self.center_active)
                             .all(|(view, id)| view.id == *id)
-                        && views
-                            .iter()
-                            .zip(&self.center_active_controls)
-                            .all(|(view, (id, actions, default_action))| {
+                        && views.iter().zip(&self.center_active_controls).all(
+                            |(view, (id, actions, default_action))| {
                                 view.id == *id
                                     && view.default_action == *default_action
                                     && view.actions.len() == actions.len()
@@ -937,7 +933,8 @@ impl NotificationHost {
                                         .iter()
                                         .zip(actions)
                                         .all(|(action, key)| action.key == *key)
-                            })
+                            },
+                        )
                     {
                         return Ok(());
                     }
@@ -1192,10 +1189,8 @@ impl NotificationHost {
                         "notification-summary",
                         &display_text(&notification.summary, 120),
                     )?;
-                    document.text_ref(
-                        "notification-body",
-                        &display_text(&notification.body, 500),
-                    )?;
+                    document
+                        .text_ref("notification-body", &display_text(&notification.body, 500))?;
                     document.visible("notification-actions", !notification.actions.is_empty())?;
                     for (index, id) in TOAST_ACTION_IDS.into_iter().enumerate() {
                         match notification.actions.get(index) {

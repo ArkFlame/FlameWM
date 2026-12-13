@@ -5,7 +5,10 @@ fn app_at(path: &str) -> (ExplorerApp, mpsc::Receiver<WorkerJob>) {
     let (tx, _rx) = mpsc::channel();
     let (scan_tx, scan_rx) = mpsc::channel();
     let (chooser_tx, _chooser_rx) = mpsc::channel();
-    (ExplorerApp::new(PathBuf::from(path), tx, scan_tx, chooser_tx), scan_rx)
+    (
+        ExplorerApp::new(PathBuf::from(path), tx, scan_tx, chooser_tx),
+        scan_rx,
+    )
 }
 
 #[test]
@@ -23,7 +26,10 @@ fn refuse_if_busy_reports_only_while_an_operation_runs() {
 fn target_directory_is_the_current_folder_without_an_entry_context() {
     let (app, _scan_rx) = app_at("/tmp/flamewm-nav-target");
     assert!(!app.context_on_entry);
-    assert_eq!(app.target_directory(), PathBuf::from("/tmp/flamewm-nav-target"));
+    assert_eq!(
+        app.target_directory(),
+        PathBuf::from("/tmp/flamewm-nav-target")
+    );
 }
 
 #[test]
@@ -40,7 +46,10 @@ fn blank_search_query_clears_results_and_reports_it() {
 fn open_containing_queues_a_listing_of_the_parent_folder() {
     let (mut app, _scan_rx) = app_at("/tmp");
     app.open_containing(PathBuf::from("/tmp/flamewm-nav-test/child.txt"));
-    let (_, _, candidate) = app.pending_navigation.as_ref().expect("parent listing queued");
+    let (_, _, candidate) = app
+        .pending_navigation
+        .as_ref()
+        .expect("parent listing queued");
     assert_eq!(candidate.path(), Path::new("/tmp/flamewm-nav-test"));
 }
 
@@ -62,7 +71,10 @@ fn transfer_checked_while_busy_cancels_with_status_and_opens_nothing() {
         move_it: false,
         count: 0,
     });
-    assert_eq!(app.model.status, "Transfer cancelled: another operation started first");
+    assert_eq!(
+        app.model.status,
+        "Transfer cancelled: another operation started first"
+    );
     assert!(app.dialog.is_none());
     assert!(app.deferred_transfer.is_none());
 }
@@ -71,11 +83,23 @@ fn transfer_checked_while_busy_cancels_with_status_and_opens_nothing() {
 fn a_paste_while_busy_is_deferred_and_the_latest_one_wins() {
     let (mut app, _scan_rx) = app_at("/tmp");
     app.busy = true;
-    app.start_transfer_to(vec![PathBuf::from("/tmp/first")], PathBuf::from("/tmp/dst"), false);
-    app.start_transfer_to(vec![PathBuf::from("/tmp/second")], PathBuf::from("/tmp/dst"), true);
+    app.start_transfer_to(
+        vec![PathBuf::from("/tmp/first")],
+        PathBuf::from("/tmp/dst"),
+        false,
+    );
+    app.start_transfer_to(
+        vec![PathBuf::from("/tmp/second")],
+        PathBuf::from("/tmp/dst"),
+        true,
+    );
     assert_eq!(
         app.deferred_transfer,
-        Some((vec![PathBuf::from("/tmp/second")], PathBuf::from("/tmp/dst"), true))
+        Some((
+            vec![PathBuf::from("/tmp/second")],
+            PathBuf::from("/tmp/dst"),
+            true
+        ))
     );
     // Still held while busy: replay waits for the operation to finish.
     app.resume_deferred_transfer();

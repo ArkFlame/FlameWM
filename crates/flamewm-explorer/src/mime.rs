@@ -44,13 +44,18 @@ pub struct OpenWithChooser {
 
 impl OpenWithChooser {
     pub fn matching_count(&self) -> usize {
-        self.apps.iter().filter(|app| self.show_all || app.associated).count()
+        self.apps
+            .iter()
+            .filter(|app| self.show_all || app.associated)
+            .count()
     }
     pub fn page_count(&self) -> usize {
         self.matching_count().div_ceil(CHOICE_ROWS).max(1)
     }
     pub fn page_choices(&self) -> Vec<(usize, &AppChoice)> {
-        self.apps.iter().enumerate()
+        self.apps
+            .iter()
+            .enumerate()
             .filter(|(_, app)| self.show_all || app.associated)
             .skip(self.page.saturating_mul(CHOICE_ROWS))
             .take(CHOICE_ROWS)
@@ -58,13 +63,19 @@ impl OpenWithChooser {
     }
     pub fn select_visible(&mut self, slot: usize) {
         let index = self.page_choices().get(slot).map(|(index, _)| *index);
-        if let Some(index) = index { self.selected = Some(index); }
+        if let Some(index) = index {
+            self.selected = Some(index);
+        }
     }
     pub fn show_every_app(&mut self) {
         self.show_all = !self.show_all;
         self.page = 0;
         // `selected` indexes the unfiltered list; guard it so a stale choice cannot panic.
-        if self.selected.is_some_and(|index| self.apps.get(index).is_some_and(|app| !self.show_all && !app.associated)) {
+        if self.selected.is_some_and(|index| {
+            self.apps
+                .get(index)
+                .is_some_and(|app| !self.show_all && !app.associated)
+        }) {
             self.selected = self.apps.iter().position(|choice| choice.associated);
         }
     }
@@ -75,10 +86,12 @@ pub fn desktop_supports_mime(source: &str, mime: &str) -> bool {
     for line in source.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
             in_desktop_entry = line == "[Desktop Entry]";
-        } else if in_desktop_entry && !line.starts_with('#')
-            && let Some(types) = line.strip_prefix("MimeType=") {
-                return types.split(';').any(|value| value.trim() == mime);
-            }
+        } else if in_desktop_entry
+            && !line.starts_with('#')
+            && let Some(types) = line.strip_prefix("MimeType=")
+        {
+            return types.split(';').any(|value| value.trim() == mime);
+        }
     }
     false
 }
@@ -96,22 +109,31 @@ fn parse_association_changes(text: &str, mime: &str) -> AssociationChanges {
     let mut changes = AssociationChanges::default();
     let mut group = "";
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') { continue; }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if line.starts_with('[') && line.ends_with(']') {
             group = &line[1..line.len() - 1];
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue; };
-        if key.trim() != mime { continue; }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != mime {
+            continue;
+        }
         let destination = match group {
             "Added Associations" => &mut changes.added,
             "Removed Associations" => &mut changes.removed,
             _ => continue,
         };
-        destination.extend(value.split(';')
-            .map(str::trim)
-            .filter(|id| id.ends_with(".desktop") && !id.contains('/'))
-            .map(str::to_owned));
+        destination.extend(
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|id| id.ends_with(".desktop") && !id.contains('/'))
+                .map(str::to_owned),
+        );
     }
     changes
 }
@@ -123,31 +145,46 @@ struct AssociationLayer {
 }
 
 fn xdg_dirs(variable: &str, fallback: &str) -> Vec<PathBuf> {
-    let raw = std::env::var(variable).ok().filter(|value| !value.is_empty())
+    let raw = std::env::var(variable)
+        .ok()
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| fallback.to_owned());
-    raw.split(':').filter(|part| !part.is_empty()).map(PathBuf::from).collect()
+    raw.split(':')
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Files appear in the exact XDG precedence order, highest-priority first.
 /// Do not apply [Added/Removed Associations] from desktop-specific files.
 fn association_layers() -> Vec<AssociationLayer> {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from);
+    let home =
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from);
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from);
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty()).map_or_else(|| home.join(".local/share"), PathBuf::from);
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| home.join(".local/share"), PathBuf::from);
     let mut layers = vec![AssociationLayer {
-        mimeapps: config_home.join("mimeapps.list"), applications: None,
+        mimeapps: config_home.join("mimeapps.list"),
+        applications: None,
     }];
-    layers.extend(xdg_dirs("XDG_CONFIG_DIRS", "/etc/xdg").into_iter().map(|root| AssociationLayer {
-        mimeapps: root.join("mimeapps.list"), applications: None,
-    }));
-    let data = std::iter::once(data_home)
-        .chain(xdg_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+    layers.extend(
+        xdg_dirs("XDG_CONFIG_DIRS", "/etc/xdg")
+            .into_iter()
+            .map(|root| AssociationLayer {
+                mimeapps: root.join("mimeapps.list"),
+                applications: None,
+            }),
+    );
+    let data =
+        std::iter::once(data_home).chain(xdg_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
     layers.extend(data.map(|root| {
         let applications = root.join("applications");
         AssociationLayer {
-            mimeapps: applications.join("mimeapps.list"), applications: Some(applications),
+            mimeapps: applications.join("mimeapps.list"),
+            applications: Some(applications),
         }
     }));
     layers
@@ -157,13 +194,24 @@ fn association_layers() -> Vec<AssociationLayer> {
 /// Removed entry suppresses a lower-priority declared MIME type; a lower-
 /// priority rule cannot override a higher-priority desktop file.
 fn associated_ids(
-    entries: &[DesktopEntry], mime: &str, layers: &[AssociationLayer],
+    entries: &[DesktopEntry],
+    mime: &str,
+    layers: &[AssociationLayer],
 ) -> Vec<String> {
-    let owners = entries.iter().map(|entry| {
-        layers.iter().position(|layer| layer.applications.as_ref()
-            .is_some_and(|dir| entry.path().starts_with(dir)))
-    }).collect::<Vec<_>>();
-    let by_id = entries.iter().enumerate()
+    let owners = entries
+        .iter()
+        .map(|entry| {
+            layers.iter().position(|layer| {
+                layer
+                    .applications
+                    .as_ref()
+                    .is_some_and(|dir| entry.path().starts_with(dir))
+            })
+        })
+        .collect::<Vec<_>>();
+    let by_id = entries
+        .iter()
+        .enumerate()
         .map(|(index, entry)| (entry.id().as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut accepted = Vec::new();
@@ -171,22 +219,33 @@ fn associated_ids(
     let mut removed = HashSet::new();
     let mut declared = Vec::with_capacity(entries.len());
     for entry in entries {
-        let supports = fs::read_to_string(entry.path()).is_ok_and(|text| desktop_supports_mime(&text, mime));
+        let supports =
+            fs::read_to_string(entry.path()).is_ok_and(|text| desktop_supports_mime(&text, mime));
         declared.push(supports);
     }
     for (layer_index, layer) in layers.iter().enumerate() {
-        let rules = fs::read_to_string(&layer.mimeapps).ok()
-            .map(|text| parse_association_changes(&text, mime)).unwrap_or_default();
+        let rules = fs::read_to_string(&layer.mimeapps)
+            .ok()
+            .map(|text| parse_association_changes(&text, mime))
+            .unwrap_or_default();
         for id in &rules.added {
-            let Some(&index) = by_id.get(id.as_str()) else { continue; };
-            if owners[index].is_some_and(|owner| owner < layer_index) { continue; }
+            let Some(&index) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            if owners[index].is_some_and(|owner| owner < layer_index) {
+                continue;
+            }
             if !removed.contains(id) && seen.insert(id.clone()) {
                 accepted.push(id.clone());
             }
         }
         for id in rules.removed {
-            let Some(&index) = by_id.get(id.as_str()) else { continue; };
-            if owners[index].is_some_and(|owner| owner < layer_index) { continue; }
+            let Some(&index) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            if owners[index].is_some_and(|owner| owner < layer_index) {
+                continue;
+            }
             removed.insert(id);
         }
         for (index, entry) in entries.iter().enumerate() {
@@ -211,7 +270,9 @@ fn associated_ids(
 }
 
 fn xdg_query(args: &[&std::ffi::OsStr]) -> Result<String, String> {
-    let output = Command::new("xdg-mime").args(args).output()
+    let output = Command::new("xdg-mime")
+        .args(args)
+        .output()
         .map_err(|error| format!("xdg-mime unavailable: {error}"))?;
     if !output.status.success() {
         return Err(format!("xdg-mime returned {}", output.status));
@@ -231,7 +292,9 @@ pub fn visible_raster(pixels: &[u8]) -> bool {
 /// Application icon raster for a chooser row. Brand marks, blank theme slots and misses yield `None`,
 /// so the row stays text-only instead of showing an empty icon box.
 fn choice_icon(resolver: &mut IconResolver, name: &str) -> Option<ChoiceIcon> {
-    if name.is_empty() { return None; }
+    if name.is_empty() {
+        return None;
+    }
     let size = IconSize::new(CHOICE_ICON_SIZE, CHOICE_ICON_SIZE);
     let raster = resolver.prepare_name(name, size).ok()?;
     if raster.source.ends_with("flamewm-icon.svg") || raster.source.ends_with("flamewm-start.svg") {
@@ -240,7 +303,11 @@ fn choice_icon(resolver: &mut IconResolver, name: &str) -> Option<ChoiceIcon> {
     if !visible_raster(&raster.pixels) {
         return None;
     }
-    Some(ChoiceIcon { width: raster.width, height: raster.height, pixels: Arc::new(raster.pixels.to_vec()) })
+    Some(ChoiceIcon {
+        width: raster.width,
+        height: raster.height,
+        pixels: Arc::new(raster.pixels.to_vec()),
+    })
 }
 
 /// One file's XDG lookup (MIME type, default handler) plus the catalog once it has been read.
@@ -271,17 +338,34 @@ fn take_lookup(slot: &Mutex<Option<FileLookup>>, path: &Path) -> Option<FileLook
 
 fn query_file(path: &Path) -> Result<FileLookup, String> {
     use std::ffi::OsStr;
-    let mime = xdg_query(&[OsStr::new("query"), OsStr::new("filetype"), path.as_os_str()])?;
+    let mime = xdg_query(&[
+        OsStr::new("query"),
+        OsStr::new("filetype"),
+        path.as_os_str(),
+    ])?;
     let default = if mime.is_empty() {
         String::new()
     } else {
-        xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(&mime)]).unwrap_or_default()
+        xdg_query(&[
+            OsStr::new("query"),
+            OsStr::new("default"),
+            OsStr::new(&mime),
+        ])
+        .unwrap_or_default()
     };
-    Ok(FileLookup { path: path.to_path_buf(), mime, default, catalog: None, at: Instant::now() })
+    Ok(FileLookup {
+        path: path.to_path_buf(),
+        mime,
+        default,
+        catalog: None,
+        at: Instant::now(),
+    })
 }
 
 fn file_catalog(lookup: &mut FileLookup) -> Result<Arc<ApplicationCatalog>, String> {
-    if let Some(catalog) = &lookup.catalog { return Ok(Arc::clone(catalog)); }
+    if let Some(catalog) = &lookup.catalog {
+        return Ok(Arc::clone(catalog));
+    }
     let catalog = ApplicationCatalog::discover_file_handlers()
         .map_err(|error| format!("Application catalog unavailable: {error}"))?;
     lookup.catalog = Some(Arc::clone(&catalog));
@@ -293,40 +377,67 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
         Some(lookup) => lookup,
         None => query_file(&path)?,
     };
-    if lookup.mime.is_empty() { return Err("Cannot determine file MIME type".into()); }
+    if lookup.mime.is_empty() {
+        return Err("Cannot determine file MIME type".into());
+    }
     let default = lookup.default.clone();
     let catalog = file_catalog(&mut lookup)?;
     let order = associated_ids(catalog.entries(), &lookup.mime, &association_layers());
-    let positions = order.into_iter().enumerate()
-        .map(|(index, id)| (id, index)).collect::<HashMap<_, _>>();
+    let positions = order
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect::<HashMap<_, _>>();
     let mut icons = IconResolver::from_environment_with_theme(packaged_root, 0, None);
-    let mut apps = catalog.entries().iter().map(|entry| {
-        // An explicit user-selected default should remain visible even when the
-        // third-party launcher omitted MimeType= (xdg-mime only writes defaults).
-        let is_default = entry.id().as_str() == default;
-        let associated = is_default || positions.contains_key(entry.id().as_str());
-        AppChoice {
-            associated,
-            is_default,
-            icon: choice_icon(&mut icons, entry.icon()),
-            entry: entry.clone(),
-        }
-    }).collect::<Vec<_>>();
+    let mut apps = catalog
+        .entries()
+        .iter()
+        .map(|entry| {
+            // An explicit user-selected default should remain visible even when the
+            // third-party launcher omitted MimeType= (xdg-mime only writes defaults).
+            let is_default = entry.id().as_str() == default;
+            let associated = is_default || positions.contains_key(entry.id().as_str());
+            AppChoice {
+                associated,
+                is_default,
+                icon: choice_icon(&mut icons, entry.icon()),
+                entry: entry.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
     apps.sort_by(|a, b| {
-        b.is_default.cmp(&a.is_default)
-            .then_with(|| match (positions.get(a.entry.id().as_str()), positions.get(b.entry.id().as_str())) {
-                (Some(left), Some(right)) => left.cmp(right),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                match (
+                    positions.get(a.entry.id().as_str()),
+                    positions.get(b.entry.id().as_str()),
+                ) {
+                    (Some(left), Some(right)) => left.cmp(right),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
             })
-            .then_with(|| a.entry.name().to_lowercase().cmp(&b.entry.name().to_lowercase()))
+            .then_with(|| {
+                a.entry
+                    .name()
+                    .to_lowercase()
+                    .cmp(&b.entry.name().to_lowercase())
+            })
             .then_with(|| a.entry.id().as_str().cmp(b.entry.id().as_str()))
     });
     let selected = apps.iter().position(|app| app.associated);
     let show_all = selected.is_none();
     let selected = selected.or_else(|| (!apps.is_empty()).then_some(0));
-    Ok(OpenWithChooser {path, mime: lookup.mime, apps, show_all, page: 0, selected})
+    Ok(OpenWithChooser {
+        path,
+        mime: lookup.mime,
+        apps,
+        show_all,
+        page: 0,
+        selected,
+    })
 }
 
 /// Convert an absolute local pathname to an RFC 8089 file URI for %u/%U.
@@ -346,7 +457,10 @@ pub fn local_file_uri(path: &Path) -> String {
 }
 
 pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
-    if !["%f", "%F", "%u", "%U"].iter().any(|code| entry.exec().contains(code)) {
+    if !["%f", "%F", "%u", "%U"]
+        .iter()
+        .any(|code| entry.exec().contains(code))
+    {
         return Err("This application has no file argument in its desktop launcher".into());
     }
     // The existing shared .desktop launcher handles quoting and field codes;
@@ -356,7 +470,11 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
     } else {
         path.to_string_lossy().into_owned()
     };
-    entry.launch(&ApplicationLaunchOptions {uris: vec![target], extra_args: vec![]})
+    entry
+        .launch(&ApplicationLaunchOptions {
+            uris: vec![target],
+            extra_args: vec![],
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -370,14 +488,20 @@ pub fn open_with_default(path: &Path) -> Result<bool, String> {
         Ok(false)
     } else {
         file_catalog(&mut lookup).and_then(|catalog| {
-            match catalog.entries().iter().find(|entry| entry.id().as_str() == default) {
+            match catalog
+                .entries()
+                .iter()
+                .find(|entry| entry.id().as_str() == default)
+            {
                 Some(entry) => launch(entry, path).map(|()| true),
                 None => Ok(false),
             }
         })
     };
     // Only a fall-back to the chooser needs the lookup again; a launch or an error leaves nothing behind.
-    if matches!(result, Ok(false)) { remember_lookup(&LAST_LOOKUP, lookup); }
+    if matches!(result, Ok(false)) {
+        remember_lookup(&LAST_LOOKUP, lookup);
+    }
     result
 }
 
@@ -387,9 +511,18 @@ pub fn set_default(mime: &str, desktop_id: &str) -> Result<(), String> {
         return Err("Invalid MIME default request".into());
     }
     let status = Command::new("xdg-mime")
-        .args([OsStr::new("default"), OsStr::new(desktop_id), OsStr::new(mime)])
-        .status().map_err(|error| format!("Cannot save MIME default: {error}"))?;
-    if status.success() {Ok(())} else {Err(format!("xdg-mime default failed: {status}"))}
+        .args([
+            OsStr::new("default"),
+            OsStr::new(desktop_id),
+            OsStr::new(mime),
+        ])
+        .status()
+        .map_err(|error| format!("Cannot save MIME default: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xdg-mime default failed: {status}"))
+    }
 }
 
 #[cfg(test)]
@@ -424,7 +557,10 @@ mod tests {
 
     #[test]
     fn generic_mimeapps_parses_additions_removals_without_using_defaults() {
-        let rules = parse_association_changes("[Default Applications]\ntext/plain=default.desktop;\n[Added Associations]\ntext/plain=first.desktop;second.desktop;\napplication/pdf=pdf.desktop;\n[Removed Associations]\ntext/plain=blocked.desktop;\n", "text/plain");
+        let rules = parse_association_changes(
+            "[Default Applications]\ntext/plain=default.desktop;\n[Added Associations]\ntext/plain=first.desktop;second.desktop;\napplication/pdf=pdf.desktop;\n[Removed Associations]\ntext/plain=blocked.desktop;\n",
+            "text/plain",
+        );
         assert_eq!(rules.added, vec!["first.desktop", "second.desktop"]);
         assert_eq!(rules.removed, vec!["blocked.desktop"]);
     }
@@ -432,7 +568,14 @@ mod tests {
     #[test]
     fn higher_precedence_removal_and_addition_respect_desktop_file_priority() {
         use flamewm_api::DesktopAppId;
-        let root = std::env::temp_dir().join(format!("flamewm-mime-layers-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-mime-layers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let config = root.join("config");
         let local = root.join("local/applications");
         let system = root.join("system/applications");
@@ -440,33 +583,70 @@ mod tests {
         fs::create_dir_all(&local).unwrap();
         fs::create_dir_all(&system).unwrap();
         fs::write(config.join("mimeapps.list"), "[Added Associations]\ntext/plain=custom.desktop;third.desktop;\n[Removed Associations]\ntext/plain=removed.desktop;\n").unwrap();
-        fs::write(system.join("mimeapps.list"), "[Removed Associations]\ntext/plain=custom.desktop;local.desktop;\n").unwrap();
+        fs::write(
+            system.join("mimeapps.list"),
+            "[Removed Associations]\ntext/plain=custom.desktop;local.desktop;\n",
+        )
+        .unwrap();
         let make = |dir: &Path, id: &str, supports: bool| {
             let file = dir.join(id);
-            fs::write(&file, format!("[Desktop Entry]\nType=Application\nName=App\nExec=test %f\n{}", if supports {"MimeType=text/plain;\n"} else {""})).unwrap();
-            DesktopEntry::from_file_with_id(&file, DesktopAppId::new(id)).unwrap().unwrap()
+            fs::write(
+                &file,
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=App\nExec=test %f\n{}",
+                    if supports {
+                        "MimeType=text/plain;\n"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .unwrap();
+            DesktopEntry::from_file_with_id(&file, DesktopAppId::new(id))
+                .unwrap()
+                .unwrap()
         };
         let entries = vec![
-            make(&local,"local.desktop",true),
-            make(&system,"custom.desktop",false),
-            make(&system,"removed.desktop",true),
-            make(&system,"third.desktop",false),
-            make(&system,"normal.desktop",true),
+            make(&local, "local.desktop", true),
+            make(&system, "custom.desktop", false),
+            make(&system, "removed.desktop", true),
+            make(&system, "third.desktop", false),
+            make(&system, "normal.desktop", true),
         ];
         let layers = vec![
-            AssociationLayer {mimeapps: config.join("mimeapps.list"), applications: None},
-            AssociationLayer {mimeapps: local.join("mimeapps.list"), applications: Some(local)},
-            AssociationLayer {mimeapps: system.join("mimeapps.list"), applications: Some(system)},
+            AssociationLayer {
+                mimeapps: config.join("mimeapps.list"),
+                applications: None,
+            },
+            AssociationLayer {
+                mimeapps: local.join("mimeapps.list"),
+                applications: Some(local),
+            },
+            AssociationLayer {
+                mimeapps: system.join("mimeapps.list"),
+                applications: Some(system),
+            },
         ];
-        let associated = associated_ids(&entries,"text/plain",&layers);
-        assert_eq!(associated,vec!["custom.desktop","third.desktop","local.desktop","normal.desktop"]);
+        let associated = associated_ids(&entries, "text/plain", &layers);
+        assert_eq!(
+            associated,
+            vec![
+                "custom.desktop",
+                "third.desktop",
+                "local.desktop",
+                "normal.desktop"
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
     fn lookup_for(path: &str, at: Instant) -> FileLookup {
         FileLookup {
-            path: PathBuf::from(path), mime: "application/pdf".into(),
-            default: String::new(), catalog: None, at,
+            path: PathBuf::from(path),
+            mime: "application/pdf".into(),
+            default: String::new(),
+            catalog: None,
+            at,
         }
     }
 
@@ -478,14 +658,21 @@ mod tests {
         assert!(take_lookup(&slot, Path::new("/docs/b.pdf")).is_none());
         assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
         remember_lookup(&slot, lookup_for("/docs/a.pdf", Instant::now()));
-        assert_eq!(take_lookup(&slot, Path::new("/docs/a.pdf")).map(|lookup| lookup.mime).as_deref(), Some("application/pdf"));
+        assert_eq!(
+            take_lookup(&slot, Path::new("/docs/a.pdf"))
+                .map(|lookup| lookup.mime)
+                .as_deref(),
+            Some("application/pdf")
+        );
         assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
     }
 
     #[test]
     fn open_with_default_handoff_expires_before_a_later_request_can_reuse_it() {
         let slot = Mutex::new(None);
-        let stale = Instant::now().checked_sub(LOOKUP_HANDOFF + Duration::from_secs(1)).unwrap();
+        let stale = Instant::now()
+            .checked_sub(LOOKUP_HANDOFF + Duration::from_secs(1))
+            .unwrap();
         remember_lookup(&slot, lookup_for("/docs/a.pdf", stale));
         assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
     }

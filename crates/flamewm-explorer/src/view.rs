@@ -100,26 +100,40 @@ pub(crate) fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
                 let mut ac = a.clone();
                 let mut bc = b.clone();
-                while ac.peek() == Some(&b'0') { ac.next(); }
-                while bc.peek() == Some(&b'0') { bc.next(); }
+                while ac.peek() == Some(&b'0') {
+                    ac.next();
+                }
+                while bc.peek() == Some(&b'0') {
+                    bc.next();
+                }
                 let alen = ac.clone().take_while(u8::is_ascii_digit).count();
                 let blen = bc.clone().take_while(u8::is_ascii_digit).count();
                 let mut order = alen.cmp(&blen);
                 if order == std::cmp::Ordering::Equal {
                     for _ in 0..alen {
                         order = ac.next().cmp(&bc.next());
-                        if order != std::cmp::Ordering::Equal { break; }
+                        if order != std::cmp::Ordering::Equal {
+                            break;
+                        }
                     }
                 }
-                while a.peek().is_some_and(u8::is_ascii_digit) { a.next(); }
-                while b.peek().is_some_and(u8::is_ascii_digit) { b.next(); }
-                if order != std::cmp::Ordering::Equal { return order; }
+                while a.peek().is_some_and(u8::is_ascii_digit) {
+                    a.next();
+                }
+                while b.peek().is_some_and(u8::is_ascii_digit) {
+                    b.next();
+                }
+                if order != std::cmp::Ordering::Equal {
+                    return order;
+                }
             }
             (Some(x), Some(y)) => {
                 let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
                 a.next();
                 b.next();
-                if order != std::cmp::Ordering::Equal { return order; }
+                if order != std::cmp::Ordering::Equal {
+                    return order;
+                }
             }
             (None, None) => return std::cmp::Ordering::Equal,
             (None, Some(_)) => return std::cmp::Ordering::Less,

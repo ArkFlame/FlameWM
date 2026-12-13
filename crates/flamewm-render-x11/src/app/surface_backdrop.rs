@@ -88,12 +88,7 @@ fn backdrop_region_crop(
         .y
         .saturating_add(region.height as i32)
         .min(backdrop.1 as i32);
-    (x1 > x0 && y1 > y0).then_some((
-        (x0, y0),
-        (x0, y0),
-        (x1 - x0) as u32,
-        (y1 - y0) as u32,
-    ))
+    (x1 > x0 && y1 > y0).then_some(((x0, y0), (x0, y0), (x1 - x0) as u32, (y1 - y0) as u32))
 }
 
 impl X11App {
@@ -461,9 +456,9 @@ impl X11App {
             trace_paint(|| "no-xrender".to_string());
             return Ok(());
         };
-        match region.and_then(|region| {
-            backdrop_region_crop((backdrop.width, backdrop.height), region)
-        }) {
+        match region
+            .and_then(|region| backdrop_region_crop((backdrop.width, backdrop.height), region))
+        {
             Some((src, dst, width, height)) => {
                 trace_paint(|| format!("region-blit {width}x{height}"));
                 unsafe { xrender.blit_argb32_over_from(backdrop.pixmap, src, dst, width, height) }

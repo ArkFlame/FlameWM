@@ -248,10 +248,12 @@ impl X11Desktop {
             .filter(|bytes| !bytes.is_empty())
         {
             Some(bytes) => bytes,
-            None => legacy_name_cookie
-                .reply()
-                .map_err(classify_reply_error)?
-                .value,
+            None => {
+                legacy_name_cookie
+                    .reply()
+                    .map_err(classify_reply_error)?
+                    .value
+            }
         };
         let title = shared::text_from_bytes(&title_bytes);
         let wm_class_bytes = class_cookie.reply().map_err(classify_reply_error)?.value;

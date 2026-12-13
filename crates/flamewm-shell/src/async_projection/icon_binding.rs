@@ -337,9 +337,7 @@ pub(crate) fn schedule_visible_reporting_cache(
     // returning so a completion for an unchanged row remains applicable.
     if let Some(loader) = loader.as_deref_mut() {
         let generation = loader.generation();
-        if loader.is_pending(target, name, w, h)
-            && shows_key(target, name, w, h, generation)
-        {
+        if loader.is_pending(target, name, w, h) && shows_key(target, name, w, h, generation) {
             record_binding(target, name, w, h, generation);
             return Ok(false);
         }

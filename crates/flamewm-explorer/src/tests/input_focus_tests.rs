@@ -13,11 +13,21 @@ fn press(action: &str) -> UiActionEvent {
     }
 }
 
-fn app() -> (ExplorerApp, mpsc::Receiver<WorkerJob>, mpsc::Receiver<WorkerJob>, mpsc::Receiver<ChooserJob>) {
+fn app() -> (
+    ExplorerApp,
+    mpsc::Receiver<WorkerJob>,
+    mpsc::Receiver<WorkerJob>,
+    mpsc::Receiver<ChooserJob>,
+) {
     let (tx, rx) = mpsc::channel();
     let (scan_tx, scan_rx) = mpsc::channel();
     let (chooser_tx, chooser_rx) = mpsc::channel();
-    (ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx), rx, scan_rx, chooser_rx)
+    (
+        ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx),
+        rx,
+        scan_rx,
+        chooser_rx,
+    )
 }
 
 #[test]
@@ -55,16 +65,31 @@ fn press_inside_either_field_keeps_its_focus() {
 }
 
 fn key_press(key: &str, text: Option<&str>) -> UiKeyEvent {
-    UiKeyEvent { phase: UiKeyPhase::Press, modifiers: Vec::new(), key: key.into(), text: text.map(str::to_owned) }
+    UiKeyEvent {
+        phase: UiKeyPhase::Press,
+        modifiers: Vec::new(),
+        key: key.into(),
+        text: text.map(str::to_owned),
+    }
 }
 
 #[test]
 fn modal_confirm_swallows_typed_letters_before_type_ahead() {
     let (mut app, _rx, _scan_rx, _chooser_rx) = app();
-    app.dialog = Some(Dialog::Confirm { title: "Move to trash?".into(), lines: Vec::new(), pending: Pending::Trash(Vec::new()) });
+    app.dialog = Some(Dialog::Confirm {
+        title: "Move to trash?".into(),
+        lines: Vec::new(),
+        pending: Pending::Trash(Vec::new()),
+    });
     app.key_inner(&key_press("a", Some("a")));
-    assert!(app.typed.is_empty(), "a letter under a modal dialog must not start type-ahead");
-    assert!(app.dialog.is_some(), "the dialog stays open for Enter or Escape");
+    assert!(
+        app.typed.is_empty(),
+        "a letter under a modal dialog must not start type-ahead"
+    );
+    assert!(
+        app.dialog.is_some(),
+        "the dialog stays open for Enter or Escape"
+    );
 }
 
 #[test]
@@ -76,16 +101,27 @@ fn permissions_field_takes_keys_while_properties_is_open_and_escape_only_ends_th
     assert!(matches!(app.edit, Some(EditMode::Mode)));
     let before = app.field.text.clone();
     app.key_inner(&key_press("backspace", None));
-    assert_eq!(app.field.text, before[..before.len() - 1].to_string(), "Backspace edits the permissions field");
+    assert_eq!(
+        app.field.text,
+        before[..before.len() - 1].to_string(),
+        "Backspace edits the permissions field"
+    );
     app.key_inner(&key_press("escape", None));
     assert!(app.edit.is_none(), "Escape ends the permissions edit");
-    assert!(app.dialog.is_some(), "Escape must not close the Properties dialog it sits in");
+    assert!(
+        app.dialog.is_some(),
+        "Escape must not close the Properties dialog it sits in"
+    );
 }
 
 #[test]
 fn tab_cycles_visible_confirm_buttons_and_enter_activates_the_focused_one() {
     let (mut app, rx, _scan_rx, _chooser_rx) = app();
-    app.dialog = Some(Dialog::Confirm { title: "Move to trash?".into(), lines: Vec::new(), pending: Pending::Trash(Vec::new()) });
+    app.dialog = Some(Dialog::Confirm {
+        title: "Move to trash?".into(),
+        lines: Vec::new(),
+        pending: Pending::Trash(Vec::new()),
+    });
     assert_eq!(app.dialog_focus, 0, "focus starts on the primary button");
     // Confirm shows only OK (slot 0) and Cancel (slot 3): Tab skips the hidden slots and wraps.
     app.key_inner(&key_press("Tab", None));
@@ -94,17 +130,35 @@ fn tab_cycles_visible_confirm_buttons_and_enter_activates_the_focused_one() {
     assert_eq!(app.dialog_focus, 0);
     app.key_inner(&key_press("Tab", None));
     app.key_inner(&key_press("Return", None));
-    assert!(app.dialog.is_none(), "Enter on the focused Cancel closes the dialog");
-    assert!(rx.try_recv().is_err(), "Cancel must not run the pending trash");
+    assert!(
+        app.dialog.is_none(),
+        "Enter on the focused Cancel closes the dialog"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "Cancel must not run the pending trash"
+    );
 }
 
 #[test]
 fn shift_tab_moves_back_and_space_activates_the_focused_button() {
     let (mut app, rx, _scan_rx, _chooser_rx) = app();
-    app.dialog = Some(Dialog::Confirm { title: "Move to trash?".into(), lines: Vec::new(), pending: Pending::Trash(Vec::new()) });
-    let shift_tab = UiKeyEvent { phase: UiKeyPhase::Press, modifiers: vec!["Shift".into()], key: "Tab".into(), text: None };
+    app.dialog = Some(Dialog::Confirm {
+        title: "Move to trash?".into(),
+        lines: Vec::new(),
+        pending: Pending::Trash(Vec::new()),
+    });
+    let shift_tab = UiKeyEvent {
+        phase: UiKeyPhase::Press,
+        modifiers: vec!["Shift".into()],
+        key: "Tab".into(),
+        text: None,
+    };
     app.key_inner(&shift_tab);
-    assert_eq!(app.dialog_focus, 3, "Shift+Tab from the first button wraps to Cancel");
+    assert_eq!(
+        app.dialog_focus, 3,
+        "Shift+Tab from the first button wraps to Cancel"
+    );
     app.key_inner(&key_press("space", Some(" ")));
     assert!(app.dialog.is_none());
     assert!(rx.try_recv().is_err());

@@ -303,10 +303,9 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
         SystemAction::SetWifiEnabled(enabled) => {
             ("SetWifiEnabled", vec![WireValue::Bool(*enabled)])
         }
-        SystemAction::SetBluetoothPowered { powered } => (
-            "SetBluetoothPowered",
-            vec![WireValue::Bool(*powered)],
-        ),
+        SystemAction::SetBluetoothPowered { powered } => {
+            ("SetBluetoothPowered", vec![WireValue::Bool(*powered)])
+        }
         SystemAction::SetAirplaneMode(enabled) => {
             ("SetAirplaneMode", vec![WireValue::Bool(*enabled)])
         }
@@ -416,11 +415,21 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
                 ],
             )
         }
-        SystemAction::ForgetWifiProfile { profile_path, generation } => (
+        SystemAction::ForgetWifiProfile {
+            profile_path,
+            generation,
+        } => (
             "ForgetWifiProfile",
-            vec![WireValue::String(profile_path.clone()), WireValue::U64(*generation)],
+            vec![
+                WireValue::String(profile_path.clone()),
+                WireValue::U64(*generation),
+            ],
         ),
-        SystemAction::SetWifiProfileAutoconnect { profile_path, autoconnect, generation } => (
+        SystemAction::SetWifiProfileAutoconnect {
+            profile_path,
+            autoconnect,
+            generation,
+        } => (
             "SetWifiProfileAutoconnect",
             vec![
                 WireValue::String(profile_path.clone()),

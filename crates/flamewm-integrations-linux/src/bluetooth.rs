@@ -845,19 +845,27 @@ impl BluetoothDeviceControl {
         action: &flamewm_api::system::BluetoothDeviceAction,
     ) -> FlameResult<()> {
         let state = self.state.borrow();
-        let adapter = state
-            .devices
-            .keys()
-            .find(|path| address_from_path(path).eq_ignore_ascii_case(&action.address))
-            .and_then(|path| path.strip_prefix("/org/bluez/")?.split('/').next())
-            .unwrap_or_else(|| {
-                state
-                    .adapter_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(DEFAULT_ADAPTER)
-            })
-            .to_owned();
+        // A named adapter wins when it resolves to a device path; otherwise fall back
+        // to the legacy address-only search across every adapter.
+        let adapter = if !action.adapter.is_empty()
+            && device_object_path(&action.adapter, &action.address).is_ok()
+        {
+            action.adapter.clone()
+        } else {
+            state
+                .devices
+                .keys()
+                .find(|path| address_from_path(path).eq_ignore_ascii_case(&action.address))
+                .and_then(|path| path.strip_prefix("/org/bluez/")?.split('/').next())
+                .unwrap_or_else(|| {
+                    state
+                        .adapter_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(DEFAULT_ADAPTER)
+                })
+                .to_owned()
+        };
         drop(state);
         self.request(action.op, &adapter, &action.address)
             .map(|_| ())

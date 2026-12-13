@@ -39,20 +39,31 @@ impl ShellLoop {
         let mut dialog = shared.borrow_mut();
         let shown = match shown {
             Some(shown) => shown,
-            None if matches!(dialog.state(), PairingState::Requesting
-                | PairingState::ConfirmPasskey(_)
-                | PairingState::EnterPin) => Shown::Cancelled,
+            None if matches!(
+                dialog.state(),
+                PairingState::Requesting | PairingState::ConfirmPasskey(_) | PairingState::EnterPin
+            ) =>
+            {
+                Shown::Cancelled
+            }
             None => {
                 dialog.follow(None);
                 dialog.set_state(PairingState::Idle);
-                return self.surfaces.close_bluetooth(runtime).map_err(UiBackendError::Renderer);
+                return self
+                    .surfaces
+                    .close_bluetooth(runtime)
+                    .map_err(UiBackendError::Renderer);
             }
         };
         let state = match &shown {
-            Shown::Prompt { kind: PromptKind::Confirm { passkey, .. }, .. } =>
-                PairingState::ConfirmPasskey(*passkey),
-            Shown::Prompt { kind: PromptKind::PinCode { .. } | PromptKind::Passkey { .. }, .. } =>
-                PairingState::EnterPin,
+            Shown::Prompt {
+                kind: PromptKind::Confirm { passkey, .. },
+                ..
+            } => PairingState::ConfirmPasskey(*passkey),
+            Shown::Prompt {
+                kind: PromptKind::PinCode { .. } | PromptKind::Passkey { .. },
+                ..
+            } => PairingState::EnterPin,
             Shown::Prompt { .. } => PairingState::Requesting,
             Shown::Notice(_) => PairingState::Idle,
             Shown::Cancelled => PairingState::Cancelled,
@@ -131,7 +142,10 @@ impl ShellLoop {
             Some(id) => report(agent.decide(id, Decision::Reject)),
             None => agent.dismiss_notice(),
         }
-        if matches!(self.bluetooth_dialog.borrow().state(), PairingState::Cancelled) {
+        if matches!(
+            self.bluetooth_dialog.borrow().state(),
+            PairingState::Cancelled
+        ) {
             self.bluetooth_dialog
                 .borrow_mut()
                 .set_state(PairingState::Idle);

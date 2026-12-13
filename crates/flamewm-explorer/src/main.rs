@@ -1,145 +1,232 @@
 //! FlameWM Explorer — native X11 retained UI; scans and transfers have separate workers.
-mod theme;
 mod mime;
-use mime::{OpenWithChooser, CHOICE_ROWS};
-use flamewm_explorer::ops::{self,Verdict};
+mod theme;
+use flamewm_explorer::ops::{self, Verdict};
+use mime::{CHOICE_ROWS, OpenWithChooser};
 use std::cell::RefCell;
 use std::fs;
-use std::io::{Read,Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path,PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc::{self,Receiver,Sender};
-use std::time::{Duration,Instant};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
-use flamewm_clipboard::{Clipboard,FileOp};
-use flamewm_explorer::clipboard::{resolve_paste,settle_cut};
-use flamewm_explorer::{prefs,AddressTarget,BatchReport,Entry,Explorer,Place,PlaceGroup,SidebarRow,sidebar_rows,fill_sidebar_rows,ROW_SLOTS,add_bookmark,display_location,home_dir,is_archive,list_directory_streamed_cancellable,fill_entry_facts_cancellable,parse_address};
-use flamewm_explorer::view::{self,Column,ColumnSort};
-use flamewm_explorer::thumbs::{self,Lookup,ThumbKey,Thumbnails,THUMB_SIZE};
-use flamewm_explorer::columns::{Divider,Widths};
-use flamewm_explorer::scroll::{self,Resize,ResizeGate,RowGlide};
-use flamewm_explorer::{archive,properties,refresh::DirWatch,scan_gate::ScanOwner,search::{SearchEvent,SearchWorker},trash,places as bookmarks};
-use std::sync::atomic::{AtomicBool,Ordering};
-use std::sync::Arc;
+use flamewm_api::settings::SettingsSnapshot;
+use flamewm_clipboard::{Clipboard, FileOp};
+use flamewm_control_core::{ControlRequest, ControlResponse};
+use flamewm_control_dbus::{ControlClient, ControlSignal, ControlSignalClient, IFACE_SETTINGS};
+use flamewm_dbus_reactor::BusKind;
+use flamewm_desktop_core::{file_actions::create_new_folder, trash::Trash};
+use flamewm_explorer::clipboard::{resolve_paste, settle_cut};
+use flamewm_explorer::columns::{Divider, Widths};
+use flamewm_explorer::jobs::{
+    self, CancellationToken, Conflict, JobId, JobState, TransferSink, Undo,
+};
+use flamewm_explorer::progress::{self, Snapshot};
+use flamewm_explorer::remote::{self, CopyEvent};
+use flamewm_explorer::scroll::{self, Resize, ResizeGate, RowGlide};
+use flamewm_explorer::thumbs::{self, Lookup, THUMB_SIZE, ThumbKey, Thumbnails};
+use flamewm_explorer::view::{self, Column, ColumnSort};
+use flamewm_explorer::{
+    AddressTarget, BatchReport, Entry, Explorer, Place, PlaceGroup, ROW_SLOTS, SidebarRow,
+    add_bookmark, display_location, fill_entry_facts_cancellable, fill_sidebar_rows, home_dir,
+    is_archive, list_directory_streamed_cancellable, parse_address, prefs, sidebar_rows,
+};
+use flamewm_explorer::{
+    archive, places as bookmarks, properties,
+    refresh::DirWatch,
+    scan_gate::ScanOwner,
+    search::{SearchEvent, SearchWorker},
+    trash,
+};
 use flamewm_integrations_linux::device_watch::DeviceWatch;
 use flamewm_integrations_linux::job_view::KioJobClient;
-use flamewm_explorer::jobs::{self,CancellationToken,Conflict,JobId,JobState,TransferSink,Undo};
-use flamewm_explorer::progress::{self,Snapshot};
-use flamewm_explorer::remote::{self,CopyEvent};
-use flamewm_remote_fs::{Cancel as RemoteCancel,Config as RemoteConfig,Error as RemoteError,HostKeyPrompt,ListEvent,RemoteFs,TransferEvent,Url as RemoteUrl};
+use flamewm_remote_fs::{
+    Cancel as RemoteCancel, Config as RemoteConfig, Error as RemoteError, HostKeyPrompt, ListEvent,
+    RemoteFs, TransferEvent, Url as RemoteUrl,
+};
+use flamewm_ui_x11::{
+    UiActionEvent, UiActionPhase, UiControllerEvent, UiDocumentAccess, UiDragEvent, UiKeyEvent,
+    UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, decode_document,
+    run_with_controller_events_role_and_two_readable_fds,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use theme::ExplorerTheme;
-use flamewm_control_core::{ControlRequest,ControlResponse};
-use flamewm_control_dbus::{ControlClient,ControlSignal,ControlSignalClient,IFACE_SETTINGS};
-use flamewm_dbus_reactor::BusKind;
-use flamewm_api::settings::SettingsSnapshot;
-use flamewm_desktop_core::{file_actions::create_new_folder,trash::Trash};
-use flamewm_ui_x11::{UiActionEvent,UiActionPhase,UiControllerEvent,UiDocumentAccess,UiDragEvent,UiKeyEvent,UiKeyPhase,UiWakeDrain,UiWindowConfig,UiWindowRole,run_with_controller_events_role_and_two_readable_fds,decode_document};
 
-const UI: &[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/flamewm-explorer.rwr"));
+const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-explorer.rwr"));
 /// Menu commands that also work in remote folders; every other command is refused there until its remote path exists.
-const REMOTE_ACTIONS: [&str;7]=["open","showtype","hidden","copy","paste","rename","newfolder"];
-const MENU_ITEMS: [&str;28]=["connect","showtype","open","openwith","convert","setwallpaper","cut","copy","paste","rename","duplicate","newfolder","bookmark","trash","properties","terminal","compress","extract","extracthere","newtab","opencontaining","restore","emptytrash","placerename","placeremove","unmount","eject","hidden"];
+const REMOTE_ACTIONS: [&str; 7] = [
+    "open",
+    "showtype",
+    "hidden",
+    "copy",
+    "paste",
+    "rename",
+    "newfolder",
+];
+const MENU_ITEMS: [&str; 28] = [
+    "connect",
+    "showtype",
+    "open",
+    "openwith",
+    "convert",
+    "setwallpaper",
+    "cut",
+    "copy",
+    "paste",
+    "rename",
+    "duplicate",
+    "newfolder",
+    "bookmark",
+    "trash",
+    "properties",
+    "terminal",
+    "compress",
+    "extract",
+    "extracthere",
+    "newtab",
+    "opencontaining",
+    "restore",
+    "emptytrash",
+    "placerename",
+    "placeremove",
+    "unmount",
+    "eject",
+    "hidden",
+];
 /// Sidebar rows (group headings plus places) that the template provides; extra rows are not drawn.
-const SIDEBAR_SLOTS:usize=32;
-const BREADCRUMB_SLOTS:usize=6;
+const SIDEBAR_SLOTS: usize = 32;
+const BREADCRUMB_SLOTS: usize = 6;
 
 // Keep the deepest ancestors when the fixed template cannot show the whole path.
-fn breadcrumbs(path:&Path)->Vec<(String,PathBuf)> {
-    if remote::is_remote(path) {return Vec::new();}
+fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    if remote::is_remote(path) {
+        return Vec::new();
+    }
     // Drop the leading components while walking instead of building a label and an ancestor path
     // for every component only to drain all but the last `BREADCRUMB_SLOTS`.
-    let total=path.components().count();
-    let skip=total.saturating_sub(BREADCRUMB_SLOTS);
-    let mut result=Vec::with_capacity(total-skip);
-    let mut ancestor=PathBuf::new();
-    for (index,component) in path.components().enumerate() {
+    let total = path.components().count();
+    let skip = total.saturating_sub(BREADCRUMB_SLOTS);
+    let mut result = Vec::with_capacity(total - skip);
+    let mut ancestor = PathBuf::new();
+    for (index, component) in path.components().enumerate() {
         ancestor.push(component.as_os_str());
-        if index>=skip {
-            result.push((component.as_os_str().to_string_lossy().into_owned(),ancestor.clone()));
+        if index >= skip {
+            result.push((
+                component.as_os_str().to_string_lossy().into_owned(),
+                ancestor.clone(),
+            ));
         }
     }
     result
 }
 // Canonical geometry: paint (project) and hit-testing (cell_rect, folder_at, select bands) all derive from these.
-const TOOLBAR_HEIGHT:f32=45.0;
-const TABBAR_HEIGHT:f32=36.0;
-const HEADER_HEIGHT:f32=29.0;
+const TOOLBAR_HEIGHT: f32 = 45.0;
+const TABBAR_HEIGHT: f32 = 36.0;
+const HEADER_HEIGHT: f32 = 29.0;
 /// Half the hit width of a column divider grip, centred on the divider line.
-const COLUMN_GRIP_HALF:f32=4.0;
+const COLUMN_GRIP_HALF: f32 = 4.0;
 /// Scrollbar strip on the list's right edge; the thumb is inset inside it.
-const SCROLLBAR_TRACK_WIDTH:f32=10.0;
-const SCROLLBAR_THUMB_WIDTH:f32=6.0;
-const SCROLLBAR_THUMB_INSET:f32=2.0;
-const ROW_HEIGHT:f32=35.0;
+const SCROLLBAR_TRACK_WIDTH: f32 = 10.0;
+const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
+const SCROLLBAR_THUMB_INSET: f32 = 2.0;
+const ROW_HEIGHT: f32 = 35.0;
 /// Status strip (30px) plus the hairline above it; the file rows fill the space above.
-const STATUS_STRIP_HEIGHT:f32=31.0;
+const STATUS_STRIP_HEIGHT: f32 = 31.0;
 /// Painted width of `#progress-fill`; the popup track is 274px wide with 6px of inset.
-const PROGRESS_TRACK_WIDTH:f32=274.0;
+const PROGRESS_TRACK_WIDTH: f32 = 274.0;
 /// Rows moved by one wheel notch.
-const WHEEL_ROWS:isize=3;
-const SIDEBAR_WIDTH:f32=201.0;
-const DRAG_THRESHOLD_PX:f32=7.0;
+const WHEEL_ROWS: isize = 3;
+const SIDEBAR_WIDTH: f32 = 201.0;
+const DRAG_THRESHOLD_PX: f32 = 7.0;
 // Maximum window size; the actual size is clamped to 90% of the root (see `window_size`).
-const WINDOW_WIDTH:u32=1250;
-const WINDOW_HEIGHT:u32=740;
+const WINDOW_WIDTH: u32 = 1250;
+const WINDOW_HEIGHT: u32 = 740;
 /// Icon families compiled into the template; each slot toggles the one it needs (`pico-<slot>-<kind>`, `ico-<slot>-<kind>`).
-const PLACE_ICONS:[&str;11]=["home","desktop","documents","downloads","music","pictures","videos","trash","folder","drive","usb"];
-const ROW_ICONS:[&str;4]=["folder","pdf","source","file"];
+const PLACE_ICONS: [&str; 11] = [
+    "home",
+    "desktop",
+    "documents",
+    "downloads",
+    "music",
+    "pictures",
+    "videos",
+    "trash",
+    "folder",
+    "drive",
+    "usb",
+];
+const ROW_ICONS: [&str; 4] = ["folder", "pdf", "source", "file"];
 /// Side of the square that holds a row's icon (`.row-ico` in explorer.css, and `.row-thumb`, which
 /// inherits the same box). The type glyph and the thumbnail are laid out in this exact square, so a
 /// row never reflows when a thumbnail arrives and the glyph is never squeezed out of the cell.
-const ROW_ICON_BOX:f32=18.0;
+const ROW_ICON_BOX: f32 = 18.0;
 /// Width of the status-strip usage track (`.usage-track` in explorer.css).
-const USAGE_TRACK_WIDTH:f32=114.0;
+const USAGE_TRACK_WIDTH: f32 = 114.0;
 
 /// Height kept free at the bottom of the screen for the taskbar panel.
-const TASKBAR_RESERVE:u32=56;
+const TASKBAR_RESERVE: u32 = 56;
 /// Top edge of the window when there is room for it.
-const WINDOW_TOP:u32=65;
+const WINDOW_TOP: u32 = 65;
 /// WM frame chrome around the client: a 31px titlebar (flamewm-wm-x11 frame/layout `TITLEBAR_H`) plus a 1px border on each side.
 /// The WM draws it outside the client rect, so the height budget must include it or the bottom of the client (the status strip) lands under the taskbar.
-const FRAME_CHROME_HEIGHT:u32=31+2;
+const FRAME_CHROME_HEIGHT: u32 = 31 + 2;
 /// Client size and top edge. The whole framed window (client plus chrome) is clamped to 90% of the work area (root minus taskbar),
 /// so the status strip stays above the taskbar at any screen size.
-fn window_frame(root:(u32,u32))->(u32,u32,i32) {
-    let work_w=root.0;
-    let work_h=root.1.saturating_sub(TASKBAR_RESERVE);
-    let w=WINDOW_WIDTH.min((u64::from(work_w)*9/10) as u32).max(1);
-    let frame_h=(WINDOW_HEIGHT+FRAME_CHROME_HEIGHT).min((u64::from(work_h)*9/10) as u32);
-    let h=frame_h.saturating_sub(FRAME_CHROME_HEIGHT).max(1);
-    let y=WINDOW_TOP.min(work_h.saturating_sub(frame_h));
-    (w,h,y as i32)
+fn window_frame(root: (u32, u32)) -> (u32, u32, i32) {
+    let work_w = root.0;
+    let work_h = root.1.saturating_sub(TASKBAR_RESERVE);
+    let w = WINDOW_WIDTH.min((u64::from(work_w) * 9 / 10) as u32).max(1);
+    let frame_h = (WINDOW_HEIGHT + FRAME_CHROME_HEIGHT).min((u64::from(work_h) * 9 / 10) as u32);
+    let h = frame_h.saturating_sub(FRAME_CHROME_HEIGHT).max(1);
+    let y = WINDOW_TOP.min(work_h.saturating_sub(frame_h));
+    (w, h, y as i32)
 }
 /// Top of the column header: below the toolbar and, with more than one tab, the tab strip.
-fn header_top(tab_strip:bool)->f32 {TOOLBAR_HEIGHT+if tab_strip {TABBAR_HEIGHT} else {0.0}}
+fn header_top(tab_strip: bool) -> f32 {
+    TOOLBAR_HEIGHT + if tab_strip { TABBAR_HEIGHT } else { 0.0 }
+}
 /// Top of the first row, directly below the column header.
-fn list_top(tab_strip:bool)->f32 {header_top(tab_strip)+HEADER_HEIGHT}
+fn list_top(tab_strip: bool) -> f32 {
+    header_top(tab_strip) + HEADER_HEIGHT
+}
 /// Frame interval of the sub-row scroll glide (timing lives in `scroll::RowGlide`).
-const SCROLL_FRAME:Duration=Duration::from_millis(16);
+const SCROLL_FRAME: Duration = Duration::from_millis(16);
 /// Typing pauses longer than this start a fresh type-ahead prefix.
-const TYPEAHEAD_RESET:Duration=Duration::from_millis(800);
+const TYPEAHEAD_RESET: Duration = Duration::from_millis(800);
 
 /// A pressed file row can become a drag only after measurable pointer motion.
 /// Release outside a folder cancels without changing files or the clipboard.
 #[derive(Debug)]
 struct RowDrag {
-    source:PathBuf,
-    origin:(f32,f32),
+    source: PathBuf,
+    origin: (f32, f32),
     /// Latest pointer position; the drag ghost follows it.
-    pointer:(f32,f32),
-    dragging:bool,
+    pointer: (f32, f32),
+    dragging: bool,
     /// Files the drag carries, frozen the first time a spring-loaded folder opens: the selection of
     /// the folder being left must still decide the drop after the list has changed.
-    sources:Option<Vec<PathBuf>>,
+    sources: Option<Vec<PathBuf>>,
 }
 impl RowDrag {
-    fn new(source:PathBuf,x:f32,y:f32)->Self { Self{source,origin:(x,y),pointer:(x,y),dragging:false,sources:None} }
-    fn motion(&mut self,x:f32,y:f32)->bool {
-        self.pointer=(x,y);
-        if (x-self.origin.0).hypot(y-self.origin.1)>=DRAG_THRESHOLD_PX {self.dragging=true;}
+    fn new(source: PathBuf, x: f32, y: f32) -> Self {
+        Self {
+            source,
+            origin: (x, y),
+            pointer: (x, y),
+            dragging: false,
+            sources: None,
+        }
+    }
+    fn motion(&mut self, x: f32, y: f32) -> bool {
+        self.pointer = (x, y);
+        if (x - self.origin.0).hypot(y - self.origin.1) >= DRAG_THRESHOLD_PX {
+            self.dragging = true;
+        }
         self.dragging
     }
 }
@@ -147,31 +234,70 @@ impl RowDrag {
 enum WorkerJob {
     /// `changed` names the children a live refresh must re-stat; `None` is unknown (rotating window).
     Scan {
-        generation:u64,
-        path:PathBuf,
-        hidden:bool,
-        sort:ColumnSort,
-        stream:bool,
-        changed:Option<Vec<std::ffi::OsString>>,
+        generation: u64,
+        path: PathBuf,
+        hidden: bool,
+        sort: ColumnSort,
+        stream: bool,
+        changed: Option<Vec<std::ffi::OsString>>,
     },
-    Transfer {sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,conflict:Conflict,cancel:CancellationToken},
-    Drop {sources:Vec<PathBuf>,directory:PathBuf,force_copy:bool,cancel:CancellationToken},
-    Trash {paths:Vec<PathBuf>},
-    Delete {paths:Vec<PathBuf>},
-    EmptyTrash {base:PathBuf},
-    Restore {base:PathBuf,stored:PathBuf},
-    Create {directory:PathBuf},
-    Rename {from:PathBuf,to:PathBuf},
+    Transfer {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        move_it: bool,
+        conflict: Conflict,
+        cancel: CancellationToken,
+    },
+    Drop {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        force_copy: bool,
+        cancel: CancellationToken,
+    },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    Delete {
+        paths: Vec<PathBuf>,
+    },
+    EmptyTrash {
+        base: PathBuf,
+    },
+    Restore {
+        base: PathBuf,
+        stored: PathBuf,
+    },
+    Create {
+        directory: PathBuf,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Undo,
     Redo,
     /// Work on a remote folder. Blocking ssh calls run here, never on the UI thread.
-    Remote {fs:RemoteFs,op:RemoteOp},
+    Remote {
+        fs: RemoteFs,
+        op: RemoteOp,
+    },
 }
 enum RemoteOp {
-    NewFolder {parent:RemoteUrl},
-    Rename {from:RemoteUrl,to:RemoteUrl},
-    Delete {urls:Vec<RemoteUrl>},
-    Copy {sources:Vec<PathBuf>,directory:PathBuf,cancel:CancellationToken},
+    NewFolder {
+        parent: RemoteUrl,
+    },
+    Rename {
+        from: RemoteUrl,
+        to: RemoteUrl,
+    },
+    Delete {
+        urls: Vec<RemoteUrl>,
+    },
+    Copy {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        cancel: CancellationToken,
+    },
 }
 enum ChooserJob {
     Discover { request: u64, path: PathBuf },
@@ -182,7 +308,11 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
         match job {
             ChooserJob::Discover { request, path } => {
                 let chooser = mime::discover(path, &flamewm_api::paths::workspace_packaged_root());
-                send_wake(&mut wake, &result, WorkerResult::ChooserReady { request, chooser });
+                send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::ChooserReady { request, chooser },
+                );
             }
             ChooserJob::SetDefault { mime, desktop_id } => {
                 let outcome = mime::set_default(&mime, &desktop_id);
@@ -192,15 +322,31 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
     }
 }
 enum WorkerResult {
-    Scanned {generation:u64,path:PathBuf,entries:std::io::Result<Vec<Entry>>},
+    Scanned {
+        generation: u64,
+        path: PathBuf,
+        entries: std::io::Result<Vec<Entry>>,
+    },
     /// One sorted batch of a local listing still being read; `first` restarts the rows of a fresh load.
-    ScanBatch {generation:u64,path:PathBuf,first:bool,entries:Vec<Entry>},
+    ScanBatch {
+        generation: u64,
+        path: PathBuf,
+        first: bool,
+        entries: Vec<Entry>,
+    },
     /// Filled metadata (size, time, lock, symlink target) for rows of a listing already shown.
-    Facts {generation:u64,path:PathBuf,entries:Vec<(usize,Entry)>},
+    Facts {
+        generation: u64,
+        path: PathBuf,
+        entries: Vec<(usize, Entry)>,
+    },
     /// One throttled job snapshot from the worker that owns the transfer.
     Progress(Box<progress::Snapshot>),
     /// Recursive size of a folder shown in Properties; `path` identifies the dialog it belongs to.
-    SizeReady {path:PathBuf,bytes:std::io::Result<u64>},
+    SizeReady {
+        path: PathBuf,
+        bytes: std::io::Result<u64>,
+    },
     /// One frame of the list scroll glide.
     ScrollTick,
     /// Search worker has a new poll result; the app drains it on the UI thread.
@@ -208,80 +354,162 @@ enum WorkerResult {
     /// Directory watcher saw a change in the listed folder: the changed child names, or `None` if unknown.
     DirChanged(Option<Vec<std::ffi::OsString>>),
     /// Outcome of a background "Convert to" run; the listing refreshes on success.
-    Converted(Result<PathBuf,String>),
+    Converted(Result<PathBuf, String>),
     /// Outcome of a background "Extract here" run; the listing refreshes on success.
-    ExtractedHere(Result<PathBuf,String>),
-    ChooserReady { request: u64, chooser: Result<OpenWithChooser, String> },
+    ExtractedHere(Result<PathBuf, String>),
+    ChooserReady {
+        request: u64,
+        chooser: Result<OpenWithChooser, String>,
+    },
     DefaultSaved(Result<(), String>),
-    BatchCompleted {report:BatchReport,action:&'static str,cut_sources:Option<Vec<PathBuf>>},
-    Completed(Result<String,String>),
-    RenameCompleted(Result<String,String>),
+    BatchCompleted {
+        report: BatchReport,
+        action: &'static str,
+        cut_sources: Option<Vec<PathBuf>>,
+    },
+    Completed(Result<String, String>),
+    RenameCompleted(Result<String, String>),
     /// Rebuilt sidebar places from the background loader; `generation` drops a stale result.
-    Places {generation:u64,list:Vec<Place>},
+    Places {
+        generation: u64,
+        list: Vec<Place>,
+    },
     /// Metadata read for the Properties dialog on a worker (`stat/read_link` off the UI thread).
-    Properties(Result<properties::Properties,String>),
+    Properties(Result<properties::Properties, String>),
     /// Unmounted filesystems from lsblk.
     Devices(Vec<bookmarks::BlockDevice>),
     /// Free/total bytes of the filesystem behind `path`, sampled on a worker; `None` when statvfs failed.
-    Space{path:PathBuf,value:Option<(u64,u64)>},
+    Space {
+        path: PathBuf,
+        value: Option<(u64, u64)>,
+    },
     /// A block device or mount-table change arrived from the kernel; the sidebar reloads.
     DevicesChanged,
     /// Outcome of a udisks2 mount/unmount/eject, already worded for the status strip.
-    DeviceDone(Result<String,String>),
+    DeviceDone(Result<String, String>),
     /// Paste decision from the system clipboard read; `None` means nothing to paste.
-    PasteResolved(Option<(Vec<PathBuf>,bool)>),
+    PasteResolved(Option<(Vec<PathBuf>, bool)>),
     /// Outcome of "Fix permissions" (recursive owner unlock) run on the aux pool.
-    PermissionsFixed{path:PathBuf,origin:PathBuf,result:Result<(),String>},
+    PermissionsFixed {
+        path: PathBuf,
+        origin: PathBuf,
+        result: Result<(), String>,
+    },
     /// Existing-name count for a paste or drop into a folder that is not on screen, checked on the aux pool.
-    TransferChecked{sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize},
+    TransferChecked {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        move_it: bool,
+        count: usize,
+    },
     /// Default-app lookup for a double-clicked file; `Ok(false)` means no default, so the chooser opens.
-    OpenResolved{path:PathBuf,result:Result<bool,String>},
+    OpenResolved {
+        path: PathBuf,
+        result: Result<bool, String>,
+    },
     /// Decoded 24px row thumbnail (`None` when the image could not be thumbnailed).
-    Thumbnail{key:ThumbKey,pixels:Option<Vec<u8>>},
+    Thumbnail {
+        key: ThumbKey,
+        pixels: Option<Vec<u8>>,
+    },
     /// Trailing-edge timer for held resize sizes.
     ResizeFlush,
     /// The hidden-window grace elapsed: drop this window's decoded thumbnails and queued decodes.
     HiddenCacheDue,
     /// A spring-loaded folder timer fired; stale generations are ignored by the app.
-    SpringLoadDue{generation:u64},
+    SpringLoadDue {
+        generation: u64,
+    },
     /// Streamed remote listing chunk, converted off the UI thread.
-    RemoteRows {generation:u64,path:PathBuf,rows:Vec<Entry>},
+    RemoteRows {
+        generation: u64,
+        path: PathBuf,
+        rows: Vec<Entry>,
+    },
     /// End of a remote listing; `failure` is worded for the status strip.
-    RemoteDone {generation:u64,path:PathBuf,failure:Option<String>},
+    RemoteDone {
+        generation: u64,
+        path: PathBuf,
+        failure: Option<String>,
+    },
     /// Remote file downloaded to the cache (`Ok`) or failed (`Err`).
-    RemoteDownloaded(Result<PathBuf,String>),
+    RemoteDownloaded(Result<PathBuf, String>),
     /// The listing needs the user first: an unknown host key or a failed sign-in.
-    RemoteBlocked {generation:u64,path:PathBuf,error:RemoteError},
+    RemoteBlocked {
+        generation: u64,
+        path: PathBuf,
+        error: RemoteError,
+    },
     /// Host key fetched for the trust dialog; `Err` is worded for the status strip.
-    HostKeyProbed {url:RemoteUrl,result:Result<HostKeyPrompt,String>},
+    HostKeyProbed {
+        url: RemoteUrl,
+        result: Result<HostKeyPrompt, String>,
+    },
     /// Outcome of appending the confirmed host key to `known_hosts`.
-    HostKeyTrusted {url:RemoteUrl,result:Result<(),String>},
+    HostKeyTrusted {
+        url: RemoteUrl,
+        result: Result<(), String>,
+    },
 }
 /// Runs one remote operation on the file worker and reports it through the same result paths as local work.
-fn remote_job(fs:&RemoteFs,op:RemoteOp,wake:&mut UnixStream,result:&Sender<WorkerResult>) {
+fn remote_job(fs: &RemoteFs, op: RemoteOp, wake: &mut UnixStream, result: &Sender<WorkerResult>) {
     match op {
-        RemoteOp::NewFolder{parent}=>{
-            let done=remote::new_folder(fs,&parent).map(|name|format!("Created {name}")).map_err(|e|remote::describe(&e));
-            send_wake(wake,result,WorkerResult::Completed(done));
-        },
-        RemoteOp::Rename{from,to}=>{
-            let done=remote::rename_item(fs,&from,&to).map(|()|"Renamed".to_owned()).map_err(|e|remote::describe(&e));
-            send_wake(wake,result,WorkerResult::Completed(done));
-        },
-        RemoteOp::Delete{urls}=>{
-            let report=remote::delete_items(fs,&urls);
-            send_wake(wake,result,WorkerResult::BatchCompleted{report,action:"Deleted",cut_sources:None});
-        },
-        RemoteOp::Copy{sources,directory,cancel}=>{
-            let mut reporter=progress::Reporter::connected(JobId::next(),cancel.clone(),snapshot_sink(result,wake));
-            let report=run_transfer(&mut reporter,&cancel,|reporter|{
-                remote::copy_items(fs,&sources,&directory,&cancel,&mut |event|match event {
-                    CopyEvent::Total(bytes)=>reporter.set_totals(bytes,sources.len() as u64),
-                    CopyEvent::Progress(bytes)=>TransferSink::bytes(reporter,bytes),
-                })
+        RemoteOp::NewFolder { parent } => {
+            let done = remote::new_folder(fs, &parent)
+                .map(|name| format!("Created {name}"))
+                .map_err(|e| remote::describe(&e));
+            send_wake(wake, result, WorkerResult::Completed(done));
+        }
+        RemoteOp::Rename { from, to } => {
+            let done = remote::rename_item(fs, &from, &to)
+                .map(|()| "Renamed".to_owned())
+                .map_err(|e| remote::describe(&e));
+            send_wake(wake, result, WorkerResult::Completed(done));
+        }
+        RemoteOp::Delete { urls } => {
+            let report = remote::delete_items(fs, &urls);
+            send_wake(
+                wake,
+                result,
+                WorkerResult::BatchCompleted {
+                    report,
+                    action: "Deleted",
+                    cut_sources: None,
+                },
+            );
+        }
+        RemoteOp::Copy {
+            sources,
+            directory,
+            cancel,
+        } => {
+            let mut reporter = progress::Reporter::connected(
+                JobId::next(),
+                cancel.clone(),
+                snapshot_sink(result, wake),
+            );
+            let report = run_transfer(&mut reporter, &cancel, |reporter| {
+                remote::copy_items(
+                    fs,
+                    &sources,
+                    &directory,
+                    &cancel,
+                    &mut |event| match event {
+                        CopyEvent::Total(bytes) => reporter.set_totals(bytes, sources.len() as u64),
+                        CopyEvent::Progress(bytes) => TransferSink::bytes(reporter, bytes),
+                    },
+                )
             });
-            send_wake(wake,result,WorkerResult::BatchCompleted{report,action:"Copied",cut_sources:None});
-        },
+            send_wake(
+                wake,
+                result,
+                WorkerResult::BatchCompleted {
+                    report,
+                    action: "Copied",
+                    cut_sources: None,
+                },
+            );
+        }
     }
 }
 mod workers;
@@ -291,378 +519,611 @@ enum Pending {
     Delete(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
     EmptyTrash(PathBuf),
-    Transfer {sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,conflict:Conflict},
+    Transfer {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        move_it: bool,
+        conflict: Conflict,
+    },
     RemoteDelete(Vec<PathBuf>),
-    Drop{sources:Vec<PathBuf>,directory:PathBuf,force_copy:bool},
-    RemoteCopy{sources:Vec<PathBuf>,directory:PathBuf},
+    Drop {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        force_copy: bool,
+    },
+    RemoteCopy {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+    },
 }
 /// One modal at a time. Buttons map to fixed slots: primary, secondary, tertiary, cancel.
 enum Dialog {
-    Properties {props:properties::Properties, size:Option<u64>, cancel:ScanOwner},
-    Conflicts {sources:Vec<PathBuf>,directory:PathBuf,move_it:bool,count:usize},
-    Confirm {title:String, lines:Vec<String>, pending:Pending},
+    Properties {
+        props: properties::Properties,
+        size: Option<u64>,
+        cancel: ScanOwner,
+    },
+    Conflicts {
+        sources: Vec<PathBuf>,
+        directory: PathBuf,
+        move_it: bool,
+        count: usize,
+    },
+    Confirm {
+        title: String,
+        lines: Vec<String>,
+        pending: Pending,
+    },
     /// Unknown host key: `prompt` is `None` while the key is being fetched.
-    HostKey {url:RemoteUrl, prompt:Option<HostKeyPrompt>},
-    AuthFailed {url:RemoteUrl, password_possible:bool},
+    HostKey {
+        url: RemoteUrl,
+        prompt: Option<HostKeyPrompt>,
+    },
+    AuthFailed {
+        url: RemoteUrl,
+        password_possible: bool,
+    },
     /// "Permission denied" acknowledge popup: the diagnosis names the owner, mode and fixes.
-    Access {diagnosis:flamewm_explorer::access::Diagnosis},
+    Access {
+        diagnosis: flamewm_explorer::access::Diagnosis,
+    },
 }
-#[derive(Clone,Copy)]
-enum EditMode { Path, Search, Rename, PlaceName, Mode }
+#[derive(Clone, Copy)]
+enum EditMode {
+    Path,
+    Search,
+    Rename,
+    PlaceName,
+    Mode,
+}
 struct ExplorerApp {
-    model:Explorer, tx:Sender<WorkerJob>, scan_tx:Sender<WorkerJob>,
-    pending_navigation:Option<(u64,usize,flamewm_explorer::Tab)>,
-    pending_directory_dirty:bool,
+    model: Explorer,
+    tx: Sender<WorkerJob>,
+    scan_tx: Sender<WorkerJob>,
+    pending_navigation: Option<(u64, usize, flamewm_explorer::Tab)>,
+    pending_directory_dirty: bool,
     /// Names changed since the last listing while `pending_directory_dirty`; `None` is unknown.
-    pending_directory_names:Option<Vec<std::ffi::OsString>>,
-    chooser_tx:Sender<ChooserJob>, chooser:Option<OpenWithChooser>,
+    pending_directory_names: Option<Vec<std::ffi::OsString>>,
+    chooser_tx: Sender<ChooserJob>,
+    chooser: Option<OpenWithChooser>,
     // Row thumbnails: the cache and the image id each row slot currently shows. `project` takes `&self`, hence the cells.
-    thumbs:RefCell<Thumbnails>, thumb_queue:Option<Arc<thumbs::ThumbQueue>>, thumb_bound:RefCell<[Option<u64>;ROW_SLOTS]>,
+    thumbs: RefCell<Thumbnails>,
+    thumb_queue: Option<Arc<thumbs::ThumbQueue>>,
+    thumb_bound: RefCell<[Option<u64>; ROW_SLOTS]>,
     /// Hidden-window policy and the one long-lived timer lane that arms its single deadline wake.
-    hidden:thumbs::HiddenCache, hidden_timer:Option<std::sync::mpsc::Sender<()>>,
+    hidden: thumbs::HiddenCache,
+    hidden_timer: Option<std::sync::mpsc::Sender<()>>,
     /// Internal drag targets outside the file list (sidebar places, breadcrumbs), as layout boxes read during the drag.
-    drop_zones:Vec<flamewm_explorer::dropzone::DropZone>,
+    drop_zones: Vec<flamewm_explorer::dropzone::DropZone>,
     /// Spring-loaded folders: the folder under an internal drag and its open timer generation.
-    spring:flamewm_explorer::dropzone::SpringLoad,
-    chooser_loading:bool, chooser_request:u64, places:Vec<Place>,
+    spring: flamewm_explorer::dropzone::SpringLoad,
+    chooser_loading: bool,
+    chooser_request: u64,
+    places: Vec<Place>,
     /// Source file of the open "Convert to" picker; `None` when the picker is closed.
-    convert_picker:Option<PathBuf>,
-    context:Option<(f32,f32)>, edit:Option<EditMode>, field:flamewm_explorer::TextField, rename_target:Option<PathBuf>, /// Folder or file of the last local create/rename, so a refusal can open its popup.
-    op_path:Option<(PathBuf,flamewm_explorer::access::Operation)>, theme:ExplorerTheme, window:(f32,f32),
-    last_click:Option<(PathBuf,Instant)>, progress:Option<progress::Snapshot>,
+    convert_picker: Option<PathBuf>,
+    context: Option<(f32, f32)>,
+    edit: Option<EditMode>,
+    field: flamewm_explorer::TextField,
+    rename_target: Option<PathBuf>,
+    /// Folder or file of the last local create/rename, so a refusal can open its popup.
+    op_path: Option<(PathBuf, flamewm_explorer::access::Operation)>,
+    theme: ExplorerTheme,
+    window: (f32, f32),
+    last_click: Option<(PathBuf, Instant)>,
+    progress: Option<progress::Snapshot>,
     /// KIO `JobView` client and the path of the job currently published to the shell taskbar.
     /// `None` when the session bus/provider is unavailable; progress still fills the explorer's
     /// own status strip in that case.
-    job_view:Option<KioJobClient>, job_path:Option<String>,
-    context_on_entry:bool, rubber:Option<((f32,f32),(f32,f32))>, activity:Option<String>, busy:bool,
-    row_drag:Option<RowDrag>, drop_folder:Option<PathBuf>, file_drag_out:Option<Vec<PathBuf>>,
+    job_view: Option<KioJobClient>,
+    job_path: Option<String>,
+    context_on_entry: bool,
+    rubber: Option<((f32, f32), (f32, f32))>,
+    activity: Option<String>,
+    busy: bool,
+    row_drag: Option<RowDrag>,
+    drop_folder: Option<PathBuf>,
+    file_drag_out: Option<Vec<PathBuf>>,
     /// Ark drag-out extractions in flight; polled from the event loop.
-    ark_extracts: Vec<std::sync::mpsc::Receiver<Result<flamewm_explorer::dndext::ExtractReport, flamewm_explorer::dndext::ExtractError>>>, cancel:CancellationToken,
-    menu_overflow:bool, context_scroll:usize, glide:RowGlide, scroll_origin:usize, scroll_ticking:bool,
+    ark_extracts: Vec<
+        std::sync::mpsc::Receiver<
+            Result<flamewm_explorer::dndext::ExtractReport, flamewm_explorer::dndext::ExtractError>,
+        >,
+    >,
+    cancel: CancellationToken,
+    menu_overflow: bool,
+    context_scroll: usize,
+    glide: RowGlide,
+    scroll_origin: usize,
+    scroll_ticking: bool,
     /// One long-lived ticker thread for the row glide; requests wake it, it never spawns per frame.
-    scroll_timer:Option<Sender<()>>,
+    scroll_timer: Option<Sender<()>>,
     /// The window origin or its end-of-glide position changed since the last full projection.
-    list_dirty:bool,
+    list_dirty: bool,
     /// Resize coalescing (one relayout per interval) and whether its trailing-edge timer is already queued.
-    resize_gate:ResizeGate, resize_flush_scheduled:bool,
+    resize_gate: ResizeGate,
+    resize_flush_scheduled: bool,
     /// Header columns: fixed widths for Modified, Size and Type, and whether the Type column is shown.
-    widths:Widths, show_type:bool, col_drag:Option<(Divider,f32)>,
+    widths: Widths,
+    show_type: bool,
+    col_drag: Option<(Divider, f32)>,
     /// Scrollbar thumb drag: pointer y and the origin at press time.
-    scroll_drag:Option<(f32,usize)>,
-    column_sort:ColumnSort, typed:String, typed_at:Option<Instant>,
-    dialog:Option<Dialog>, dialog_focus:usize,
+    scroll_drag: Option<(f32, usize)>,
+    column_sort: ColumnSort,
+    typed: String,
+    typed_at: Option<Instant>,
+    dialog: Option<Dialog>,
+    dialog_focus: usize,
     /// One paste waiting for a busy operation or an open dialog to finish; the latest paste wins.
-    deferred_transfer:Option<(Vec<PathBuf>,PathBuf,bool)>, ark:bool, search:Option<SearchWorker>, search_id:u64, search_text:String,
+    deferred_transfer: Option<(Vec<PathBuf>, PathBuf, bool)>,
+    ark: bool,
+    search: Option<SearchWorker>,
+    search_id: u64,
+    search_text: String,
     /// True between a job's start and its `Done`, so re-committing the identical query does not restart the walk.
-    search_running:bool,
-    search_rows:Option<Vec<Entry>>, watch:Option<DirWatch>, watched:Option<PathBuf>, device_watch:Option<DeviceWatch>,
-    context_place:Option<usize>, trash_base:PathBuf,
+    search_running: bool,
+    search_rows: Option<Vec<Entry>>,
+    watch: Option<DirWatch>,
+    watched: Option<PathBuf>,
+    device_watch: Option<DeviceWatch>,
+    context_place: Option<usize>,
+    trash_base: PathBuf,
     /// Latest sidebar rebuild requested; a worker result with an older id is ignored.
-    places_gen:u64,
+    places_gen: u64,
     /// Removable filesystems that are present but unmounted; merged into the sidebar's Devices group.
-    unmounted:Vec<bookmarks::BlockDevice>,
+    unmounted: Vec<bookmarks::BlockDevice>,
     /// UI-side free-space sample for the status strip. The projection only reads it; `statvfs`
     /// runs on a background lane, so a stale network mount can never stall a frame.
-    space:RefCell<view::SpaceCache>,
+    space: RefCell<view::SpaceCache>,
     /// Wake channel for background threads (watcher, search, size). Set once in `run`.
-    events:Option<(Sender<WorkerResult>,UnixStream)>,
+    events: Option<(Sender<WorkerResult>, UnixStream)>,
     /// Cut sources the explorer already moved; the system clipboard still lists them, so they are not pasted twice.
-    system_spent:Option<Vec<PathBuf>>,
+    system_spent: Option<Vec<PathBuf>>,
     /// One remote client per process; listings and downloads run on its workers.
-    remote:RemoteFs,
+    remote: RemoteFs,
     /// Cancels the streaming listing that is still running; replaced on the next listing.
-    remote_cancel:Option<RemoteCancel>,
+    remote_cancel: Option<RemoteCancel>,
     /// Recently visited remote URLs (no secrets), newest first, persisted in explorer.toml.
-    remote_recent:Vec<String>,
+    remote_recent: Vec<String>,
 }
 mod app {
-    mod lifecycle;
-    mod editing;
-    mod navigation;
-    mod transfers;
-    mod places;
-    mod menus;
-    mod convert;
-    mod scroll;
-    mod input;
-    mod drop_targets;
-    pub(crate) mod projection;
     mod access_ui;
     mod address_bar;
+    mod convert;
+    mod drop_targets;
+    mod editing;
+    mod input;
+    mod lifecycle;
+    mod menus;
+    mod navigation;
+    mod places;
+    pub(crate) mod projection;
+    mod scroll;
+    mod transfers;
 }
 
-
 /// A startup settings answer is applied only while no live snapshot has been applied; a live one is newer.
-fn startup_settings_apply(live_seen:bool)->bool{
+fn startup_settings_apply(live_seen: bool) -> bool {
     !live_seen
 }
 
 #[cfg(test)]
-mod startup_settings_guard_tests{
+mod startup_settings_guard_tests {
     use super::startup_settings_apply;
 
     #[test]
-    fn late_startup_settings_are_dropped_after_a_live_snapshot(){
+    fn late_startup_settings_are_dropped_after_a_live_snapshot() {
         assert!(startup_settings_apply(false));
         assert!(!startup_settings_apply(true));
     }
 }
 
 /// Live settings at startup; `None` when the control service is unavailable (defaults apply).
-fn initial_settings()->Option<SettingsSnapshot> {
-    let client=ControlClient::connect(BusKind::Session).ok()?;
-    match client.call_with_timeout(&ControlRequest::GetSettings,Duration::from_millis(300)) {
-        Ok(ControlResponse::Settings(snapshot))=>Some(snapshot),
-        _=>None,
+fn initial_settings() -> Option<SettingsSnapshot> {
+    let client = ControlClient::connect(BusKind::Session).ok()?;
+    match client.call_with_timeout(&ControlRequest::GetSettings, Duration::from_millis(300)) {
+        Ok(ControlResponse::Settings(snapshot)) => Some(snapshot),
+        _ => None,
     }
 }
 /// Packaged asset root for the default wallpaper: the installed share directory, else the source tree (same rule as the desktop).
-pub fn main(){if let Err(error)=run(){eprintln!("flamewm-explorer: {error}");std::process::exit(1);}}
-fn run()->Result<(),String>{
+pub fn main() {
+    if let Err(error) = run() {
+        eprintln!("flamewm-explorer: {error}");
+        std::process::exit(1);
+    }
+}
+fn run() -> Result<(), String> {
     flamewm_profiler::init_process("flamewm-explorer");
     if flamewm_profiler::enabled() {
         // No reactor timer in this process: a plain thread drains the span window every interval.
-        let interval=std::time::Duration::from_secs(flamewm_profiler::profile_interval_secs());
+        let interval = std::time::Duration::from_secs(flamewm_profiler::profile_interval_secs());
         // A refused thread only costs profiling samples, never the window.
-        let _=std::thread::Builder::new().name("flamewm-explorer-profiler".into())
-            .spawn(move||loop{std::thread::sleep(interval);let _=flamewm_profiler::report_window();});
+        let _ = std::thread::Builder::new()
+            .name("flamewm-explorer-profiler".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(interval);
+                    let _ = flamewm_profiler::report_window();
+                }
+            });
     }
     // One-shot: startup's scan and decode temporaries stay free-but-resident in the malloc arena.
     // A single sleeping thread hands them back; no periodic wake is added.
     // Heap trimming is optional: a refused thread keeps the memory but must not panic the window.
-    let _=std::thread::Builder::new().name("flamewm-explorer-trim".into())
-        .spawn(||{std::thread::sleep(std::time::Duration::from_secs(10));flamewm_ui_x11::release_free_heap();});
-    let args=std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.iter().any(|a|matches!(a.to_string_lossy().as_ref(),"--help"|"-h")) {println!("FlameWM Explorer — usage: flamewm-explorer [DIRECTORY] | --properties PATH");return Ok(());}
+    let _ = std::thread::Builder::new()
+        .name("flamewm-explorer-trim".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            flamewm_ui_x11::release_free_heap();
+        });
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args
+        .iter()
+        .any(|a| matches!(a.to_string_lossy().as_ref(), "--help" | "-h"))
+    {
+        println!("FlameWM Explorer — usage: flamewm-explorer [DIRECTORY] | --properties PATH");
+        return Ok(());
+    }
     // `--properties PATH` opens the folder holding PATH and the Properties dialog for PATH (desktop Properties row).
-    let properties_target=match args.first().map(|a|a.to_string_lossy().into_owned()).as_deref() {
-        Some("--properties")=>args.get(1).map(PathBuf::from),
-        _=>None,
+    let properties_target = match args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .as_deref()
+    {
+        Some("--properties") => args.get(1).map(PathBuf::from),
+        _ => None,
     };
-    let path=match &properties_target {
-        Some(target)=>target.clone(),
-        None=>args.first().map_or_else(home_dir, PathBuf::from),
+    let path = match &properties_target {
+        Some(target) => target.clone(),
+        None => args.first().map_or_else(home_dir, PathBuf::from),
     };
-    let directory=if properties_target.is_some() {
+    let directory = if properties_target.is_some() {
         path.parent().unwrap_or(Path::new("/")).to_path_buf()
-    } else if path.is_dir(){path}else if path.is_file(){path.parent().unwrap_or(Path::new("/")).to_path_buf()}else{return Err(format!("not a directory: {}",path.display()));};
-    let directory=fs::canonicalize(&directory).map_err(|e|e.to_string())?;
-    let (tx,jobs)=mpsc::channel();
-    let (scan_tx,scans)=mpsc::channel();
-    let (result_tx,results)=mpsc::channel();
-    let (chooser_tx,chooser_jobs)=mpsc::channel();
-    let (mut reader,writer)=UnixStream::pair().map_err(|e|e.to_string())?;
-    reader.set_nonblocking(true).map_err(|e|e.to_string())?;
+    } else if path.is_dir() {
+        path
+    } else if path.is_file() {
+        path.parent().unwrap_or(Path::new("/")).to_path_buf()
+    } else {
+        return Err(format!("not a directory: {}", path.display()));
+    };
+    let directory = fs::canonicalize(&directory).map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel();
+    let (scan_tx, scans) = mpsc::channel();
+    let (result_tx, results) = mpsc::channel();
+    let (chooser_tx, chooser_jobs) = mpsc::channel();
+    let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
+    reader.set_nonblocking(true).map_err(|e| e.to_string())?;
     // Every clone shares this open file description, so one call makes all wake writers non-blocking.
-    writer.set_nonblocking(true).map_err(|e|e.to_string())?;
-    let scan_wake=writer.try_clone().map_err(|e|e.to_string())?;
-    let chooser_wake=writer.try_clone().map_err(|e|e.to_string())?;
-    let chooser_results=result_tx.clone();
-    std::thread::Builder::new().name("flamewm-explorer-mime".into())
-        .spawn(move||chooser_worker(chooser_jobs,chooser_results,chooser_wake))
-        .map_err(|e|e.to_string())?;
-    let scan_results=result_tx.clone();
-    std::thread::Builder::new().name("flamewm-explorer-scan".into()).spawn(move||scan_worker(scans,scan_results,scan_wake)).map_err(|e|e.to_string())?;
-    let thumb_queue=Arc::new(thumbs::ThumbQueue::default());
-    let thumb_results=result_tx.clone();
-    let thumb_wake=writer.try_clone().map_err(|e|e.to_string())?;
-    let thumb_jobs=Arc::clone(&thumb_queue);
-    std::thread::Builder::new().name("flamewm-explorer-thumbs".into()).spawn(move||{flamewm_integrations_linux::background::lower_current_thread();thumb_worker(thumb_jobs,thumb_results,thumb_wake)}).map_err(|e|e.to_string())?;
+    writer.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let scan_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    let chooser_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    let chooser_results = result_tx.clone();
+    std::thread::Builder::new()
+        .name("flamewm-explorer-mime".into())
+        .spawn(move || chooser_worker(chooser_jobs, chooser_results, chooser_wake))
+        .map_err(|e| e.to_string())?;
+    let scan_results = result_tx.clone();
+    std::thread::Builder::new()
+        .name("flamewm-explorer-scan".into())
+        .spawn(move || scan_worker(scans, scan_results, scan_wake))
+        .map_err(|e| e.to_string())?;
+    let thumb_queue = Arc::new(thumbs::ThumbQueue::default());
+    let thumb_results = result_tx.clone();
+    let thumb_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    let thumb_jobs = Arc::clone(&thumb_queue);
+    std::thread::Builder::new()
+        .name("flamewm-explorer-thumbs".into())
+        .spawn(move || {
+            flamewm_integrations_linux::background::lower_current_thread();
+            thumb_worker(thumb_jobs, thumb_results, thumb_wake)
+        })
+        .map_err(|e| e.to_string())?;
     // Background threads (search, watcher, recursive size) wake the UI through the same socket.
-    let app_events=(result_tx.clone(),writer.try_clone().map_err(|e|e.to_string())?);
+    let app_events = (
+        result_tx.clone(),
+        writer.try_clone().map_err(|e| e.to_string())?,
+    );
     // At most one SearchTick is queued: the search worker's wake passes through this flag, and the UI
     // clears it when it drains the tick, before it reads the search results.
-    let search_tick_pending=Arc::new(AtomicBool::new(false));
-    let tick_flag=Arc::clone(&search_tick_pending);
-    let (search_tx,search_wake)=(result_tx.clone(),writer.try_clone().map_err(|e|e.to_string())?);
-    let search=SearchWorker::spawn(move||{
+    let search_tick_pending = Arc::new(AtomicBool::new(false));
+    let tick_flag = Arc::clone(&search_tick_pending);
+    let (search_tx, search_wake) = (
+        result_tx.clone(),
+        writer.try_clone().map_err(|e| e.to_string())?,
+    );
+    let search = SearchWorker::spawn(move || {
         if workers::claim_tick(&tick_flag) && search_tx.send(WorkerResult::SearchTick).is_ok() {
             workers::wake_byte(&search_wake);
         }
-    }).map_err(|e|e.to_string())?;
-    let settings_wake=writer.try_clone().map_err(|e|e.to_string())?;
-    std::thread::Builder::new().name("flamewm-explorer-io".into()).spawn(move||worker(jobs,result_tx,writer)).map_err(|e|e.to_string())?;
+    })
+    .map_err(|e| e.to_string())?;
+    let settings_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("flamewm-explorer-io".into())
+        .spawn(move || worker(jobs, result_tx, writer))
+        .map_err(|e| e.to_string())?;
     // The session-bus settings round trip (up to its full timeout when the control service is
     // slow) runs on a worker and is applied from the wake socket, so it never adds to
     // first-paint time; the first frame uses the default theme and no backdrop.
-    let (settings_tx,settings_rx)=mpsc::sync_channel::<SettingsSnapshot>(1);
-    std::thread::Builder::new().name("flamewm-explorer-settings".into())
-        .spawn(move||{
-            let Some(snapshot)=initial_settings() else {return;};
-            if settings_tx.try_send(snapshot).is_ok() {let _=(&settings_wake).write_all(&[1]);}
+    let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    std::thread::Builder::new()
+        .name("flamewm-explorer-settings".into())
+        .spawn(move || {
+            let Some(snapshot) = initial_settings() else {
+                return;
+            };
+            if settings_tx.try_send(snapshot).is_ok() {
+                let _ = (&settings_wake).write_all(&[1]);
+            }
         })
-        .map_err(|e|e.to_string())?;
-    let (window_w,window_h,window_y)=window_frame(flamewm_ui_x11::root_geometry().unwrap_or((u32::MAX,u32::MAX)));
-    let app=Rc::new(RefCell::new(ExplorerApp::new(directory,tx,scan_tx,chooser_tx)));
+        .map_err(|e| e.to_string())?;
+    let (window_w, window_h, window_y) =
+        window_frame(flamewm_ui_x11::root_geometry().unwrap_or((u32::MAX, u32::MAX)));
+    let app = Rc::new(RefCell::new(ExplorerApp::new(
+        directory, tx, scan_tx, chooser_tx,
+    )));
     {
-        let mut app=app.borrow_mut();
-        app.window=(window_w as f32,window_h as f32);
-        app.events=Some(app_events);
-        app.thumb_queue=Some(thumb_queue);
-        app.search=Some(search);
+        let mut app = app.borrow_mut();
+        app.window = (window_w as f32, window_h as f32);
+        app.events = Some(app_events);
+        app.thumb_queue = Some(thumb_queue);
+        app.search = Some(search);
         // The first frame shows the quick sidebar; the full one (mount table, GVFS shares) follows as WorkerResult::Places.
         app.reload_places_async();
     }
     // The listing starts before the template decodes, so rows stream in while the window is built.
     app.borrow_mut().scan();
-    let mut doc=decode_document(UI)?.with_file_drop_target();
-    let saved=prefs::load(&prefs::config_dir());
+    let mut doc = decode_document(UI)?.with_file_drop_target();
+    let saved = prefs::load(&prefs::config_dir());
     {
-        let mut app=app.borrow_mut();
-        app.model.hidden=saved.show_hidden;
-        app.show_type=saved.show_type;
-        app.widths=Widths{modified:saved.col_modified as f32,size:saved.col_size as f32,kind:saved.col_kind as f32}.clamped();
+        let mut app = app.borrow_mut();
+        app.model.hidden = saved.show_hidden;
+        app.show_type = saved.show_type;
+        app.widths = Widths {
+            modified: saved.col_modified as f32,
+            size: saved.col_size as f32,
+            kind: saved.col_kind as f32,
+        }
+        .clamped();
     }
-    if let Some(target)=properties_target {app.borrow_mut().open_properties(target);}
+    if let Some(target) = properties_target {
+        app.borrow_mut().open_properties(target);
+    }
     app.borrow().project(&mut doc)?;
     // Present-but-unmounted devices arrive from lsblk on a worker, and the udev watch follows;
     // both start after the first paint so device enumeration never delays the window.
     app.borrow().refresh_devices();
     app.borrow_mut().watch_devices();
-    let event_app=Rc::clone(&app);
-    let wake_app=Rc::clone(&app);
-    let fd=reader.as_raw_fd();
-    let snapshots=Rc::new(RefCell::new(None::<SettingsSnapshot>));
-    let wake_snapshots=Rc::clone(&snapshots);
+    let event_app = Rc::clone(&app);
+    let wake_app = Rc::clone(&app);
+    let fd = reader.as_raw_fd();
+    let snapshots = Rc::new(RefCell::new(None::<SettingsSnapshot>));
+    let wake_snapshots = Rc::clone(&snapshots);
     // Set once a live snapshot is applied; a late startup answer is then dropped.
-    let live_seen=Rc::new(std::cell::Cell::new(false));
-    let wake_live_seen=Rc::clone(&live_seen);
-    let notifications=ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)).ok().map(|signals| {
-        let fd=signals.watch().fd;
-        let queue=Rc::clone(&snapshots);
-        (fd,Box::new(move || {
-            if signals.on_ready(|signal| {
-                if let ControlSignal::SettingsSnapshotChanged{snapshot}=signal { *queue.borrow_mut()=Some(snapshot);}
-            }).is_ok(){UiWakeDrain::Keep}else{UiWakeDrain::Retire}
-        }) as Box<dyn FnMut()->UiWakeDrain>)
-    });
-    let tick_clear=Arc::clone(&search_tick_pending);
+    let live_seen = Rc::new(std::cell::Cell::new(false));
+    let wake_live_seen = Rc::clone(&live_seen);
+    let notifications = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
+        .ok()
+        .map(|signals| {
+            let fd = signals.watch().fd;
+            let queue = Rc::clone(&snapshots);
+            (
+                fd,
+                Box::new(move || {
+                    if signals
+                        .on_ready(|signal| {
+                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                *queue.borrow_mut() = Some(snapshot);
+                            }
+                        })
+                        .is_ok()
+                    {
+                        UiWakeDrain::Keep
+                    } else {
+                        UiWakeDrain::Retire
+                    }
+                }) as Box<dyn FnMut() -> UiWakeDrain>,
+            )
+        });
+    let tick_clear = Arc::clone(&search_tick_pending);
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         doc,
-        UiWindowConfig{width:window_w,height:window_h,x:80,y:window_y,title:"FlameWM Explorer".into(),identity:Some(flamewm_ui_x11::X11WindowIdentity{
-            // Matches flamewm-explorer.desktop (StartupWMClass) so the taskbar resolves the app icon.
-            instance:"flamewm-explorer".to_owned(),class:"flamewm-explorer".to_owned(),
-        })},
-        UiWindowRole::Normal,fd,
-        move||{
-            let mut bytes=[0_u8;1024];
-            loop {match reader.read(&mut bytes){Ok(0)=>return UiWakeDrain::Retire,Ok(_)=>{},Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>return UiWakeDrain::Keep,Err(_)=>return UiWakeDrain::Retire}}
-        },notifications,
-        move |event,document|{
-            let mut app=event_app.borrow_mut();
-            let _event_span=flamewm_profiler::start(match event {
-                UiControllerEvent::Resized{..}=>"explorer.event.resized",
-                UiControllerEvent::Action(_)=>"explorer.event.action",
-                UiControllerEvent::Key(_)=>"explorer.event.key",
-                UiControllerEvent::Drag(_)=>"explorer.event.other",
-                UiControllerEvent::Visibility{..}=>"explorer.event.other",
-                UiControllerEvent::FocusLost=>"explorer.event.other",
-                UiControllerEvent::FocusGained=>"explorer.event.other",
+        UiWindowConfig {
+            width: window_w,
+            height: window_h,
+            x: 80,
+            y: window_y,
+            title: "FlameWM Explorer".into(),
+            identity: Some(flamewm_ui_x11::X11WindowIdentity {
+                // Matches flamewm-explorer.desktop (StartupWMClass) so the taskbar resolves the app icon.
+                instance: "flamewm-explorer".to_owned(),
+                class: "flamewm-explorer".to_owned(),
+            }),
+        },
+        UiWindowRole::Normal,
+        fd,
+        move || {
+            let mut bytes = [0_u8; 1024];
+            loop {
+                match reader.read(&mut bytes) {
+                    Ok(0) => return UiWakeDrain::Retire,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return UiWakeDrain::Keep;
+                    }
+                    Err(_) => return UiWakeDrain::Retire,
+                }
+            }
+        },
+        notifications,
+        move |event, document| {
+            let mut app = event_app.borrow_mut();
+            let _event_span = flamewm_profiler::start(match event {
+                UiControllerEvent::Resized { .. } => "explorer.event.resized",
+                UiControllerEvent::Action(_) => "explorer.event.action",
+                UiControllerEvent::Key(_) => "explorer.event.key",
+                UiControllerEvent::Drag(_) => "explorer.event.other",
+                UiControllerEvent::Visibility { .. } => "explorer.event.other",
+                UiControllerEvent::FocusLost => "explorer.event.other",
+                UiControllerEvent::FocusGained => "explorer.event.other",
             });
             match event {
-                UiControllerEvent::Action(action)=>{
-                    let rubber_before=app.rubber;
-                    let band_before=app.model.tab().band_epoch;
+                UiControllerEvent::Action(action) => {
+                    let rubber_before = app.rubber;
+                    let band_before = app.model.tab().band_epoch;
                     // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
                     // Only a Motion that changes the band's window rows can flip a selection, so only it takes the
                     // whole-window flag scan; a corner move inside the same rows skips it (same clamp `event` applies).
-                    let rubber_rows_move=matches!(action.phase,UiActionPhase::Motion)&&app.rubber_rows_move(action.x,action.y);
-                    let marquee_before=if rubber_rows_move {Some((app.marquee_selected_slots(),app.model.tab().selected_paths.len()))} else {None};
+                    let rubber_rows_move = matches!(action.phase, UiActionPhase::Motion)
+                        && app.rubber_rows_move(action.x, action.y);
+                    let marquee_before = if rubber_rows_move {
+                        Some((
+                            app.marquee_selected_slots(),
+                            app.model.tab().selected_paths.len(),
+                        ))
+                    } else {
+                        None
+                    };
                     // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
-                    if app.row_drag.is_some() && matches!(action.phase,UiActionPhase::Motion|UiActionPhase::Release) {app.refresh_drop_zones(&*document);}
+                    if app.row_drag.is_some()
+                        && matches!(action.phase, UiActionPhase::Motion | UiActionPhase::Release)
+                    {
+                        app.refresh_drop_zones(&*document);
+                    }
                     app.event(action);
                     // Before the early returns below: the drag must start while the button is still down.
-                    if let Some(paths)=app.file_drag_out.take()
-                        && let Err(error)=document.begin_file_drag(paths) {app.model.status=error;}
+                    if let Some(paths) = app.file_drag_out.take()
+                        && let Err(error) = document.begin_file_drag(paths)
+                    {
+                        app.model.status = error;
+                    }
                     app.sync_scroll();
                     // A wheel notch during a glide only moves the target: the next frame tick projects the burst, so
                     // N notches cost one relayout per frame instead of N.
-                    if action.action=="scroll" && app.glide.is_animating(Instant::now()) {return Ok(());}
+                    if action.action == "scroll" && app.glide.is_animating(Instant::now()) {
+                        return Ok(());
+                    }
                     // A hover is a pointer position, not a state change: the Explorer paints no hover
                     // state, so every pointer move over a row would otherwise re-project the whole window.
-                    let pointer_drag=app.row_drag.is_some()||app.rubber.is_some()||app.col_drag.is_some()||app.scroll_drag.is_some();
-                    if hover_skips_projection(action.phase,app.list_dirty,pointer_drag) {return Ok(());}
-                    // A rubber drag changes only the overlay and the rows it crosses (selection is live).
-                    if rubber_motion_only(action.phase,app.list_dirty,app.rubber.is_some(),app.row_drag.is_some()||app.col_drag.is_some()||app.scroll_drag.is_some()) {
-                        // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
-                        let band_changed=app.model.tab().band_epoch!=band_before;
-                        if app.rubber==rubber_before && !band_changed {return Ok(());}
-                        if !band_changed {return app.project_rubber(document);}
-                        // Rows joined or left the band: repaint only the rows whose selection flipped, the count and the overlay.
-                        if let Some((before,count_before))=marquee_before {return app.project_rubber_step(document,&before,count_before);}
+                    let pointer_drag = app.row_drag.is_some()
+                        || app.rubber.is_some()
+                        || app.col_drag.is_some()
+                        || app.scroll_drag.is_some();
+                    if hover_skips_projection(action.phase, app.list_dirty, pointer_drag) {
+                        return Ok(());
                     }
-                },
-                UiControllerEvent::Key(key)=>{app.key(key);app.sync_scroll();},
+                    // A rubber drag changes only the overlay and the rows it crosses (selection is live).
+                    if rubber_motion_only(
+                        action.phase,
+                        app.list_dirty,
+                        app.rubber.is_some(),
+                        app.row_drag.is_some()
+                            || app.col_drag.is_some()
+                            || app.scroll_drag.is_some(),
+                    ) {
+                        // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
+                        let band_changed = app.model.tab().band_epoch != band_before;
+                        if app.rubber == rubber_before && !band_changed {
+                            return Ok(());
+                        }
+                        if !band_changed {
+                            return app.project_rubber(document);
+                        }
+                        // Rows joined or left the band: repaint only the rows whose selection flipped, the count and the overlay.
+                        if let Some((before, count_before)) = marquee_before {
+                            return app.project_rubber_step(document, &before, count_before);
+                        }
+                    }
+                }
+                UiControllerEvent::Key(key) => {
+                    app.key(key);
+                    app.sync_scroll();
+                }
                 // Settled client size: sizes, scroll window and rows all follow from `window` in project.
-                UiControllerEvent::Resized{width,height}=>{
+                UiControllerEvent::Resized { width, height } => {
                     // Held sizes are projected by the trailing ResizeFlush wake, not on every event.
-                    if !app.resize(*width,*height) {return Ok(());}
-                },
-                UiControllerEvent::Drag(UiDragEvent::Drop{payload:flamewm_ui_x11::DropPayload::ArkExtract{service,path},..})=>app.ark_drop(service.clone(),path.clone()),
-                UiControllerEvent::Drag(UiDragEvent::Drop{paths,x,y,..})=>app.external_drop(paths.clone(),*x,*y),
+                    if !app.resize(*width, *height) {
+                        return Ok(());
+                    }
+                }
+                UiControllerEvent::Drag(UiDragEvent::Drop {
+                    payload: flamewm_ui_x11::DropPayload::ArkExtract { service, path },
+                    ..
+                }) => app.ark_drop(service.clone(), path.clone()),
+                UiControllerEvent::Drag(UiDragEvent::Drop { paths, x, y, .. }) => {
+                    app.external_drop(paths.clone(), *x, *y)
+                }
                 // Enter/over/leave do not change the list layout.
-                UiControllerEvent::Drag(_)=>{},
-                UiControllerEvent::Visibility{obscured}=>app.visibility(*obscured),
-                UiControllerEvent::FocusLost=>app.focus_lost(),
-                UiControllerEvent::FocusGained=>{},
+                UiControllerEvent::Drag(_) => {}
+                UiControllerEvent::Visibility { obscured } => app.visibility(*obscured),
+                UiControllerEvent::FocusLost => app.focus_lost(),
+                UiControllerEvent::FocusGained => {}
             }
             // A row dragged out of the window starts the XDND drag here, once the event is handled.
-            if let Some(paths)=app.file_drag_out.take()
-                && let Err(error)=document.begin_file_drag(paths) {app.model.status=error;}
+            if let Some(paths) = app.file_drag_out.take()
+                && let Err(error) = document.begin_file_drag(paths)
+            {
+                app.model.status = error;
+            }
             // A dialog that just closed (or any event that ended a blocker) releases its deferred relist.
             app.relist_deferred_if_idle();
-            app.list_dirty=false;
+            app.list_dirty = false;
             app.project(document)
         },
-        move |document|{
-            let mut app=wake_app.borrow_mut();
-            let root=flamewm_api::paths::workspace_packaged_root();
+        move |document| {
+            let mut app = wake_app.borrow_mut();
+            let root = flamewm_api::paths::workspace_packaged_root();
             // The startup answer arrives after the first frame; a live signal reuses this path.
-            let mut snapshot_changed=match settings_rx.try_recv(){
-                Ok(snapshot) if startup_settings_apply(wake_live_seen.get())=>{
-                    app.theme=ExplorerTheme::from_snapshot(&snapshot);
-                    document.request_window_backdrop(Some(theme::window_backdrop(&snapshot,&root)));
+            let mut snapshot_changed = match settings_rx.try_recv() {
+                Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
+                    app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                    document
+                        .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
                     true
-                },
-                _=>false,
+                }
+                _ => false,
             };
-            if let Some(snapshot)=wake_snapshots.borrow_mut().take(){
+            if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
                 wake_live_seen.set(true);
-                app.theme=ExplorerTheme::from_snapshot(&snapshot);
-                document.request_window_backdrop(Some(theme::window_backdrop(&snapshot,&root)));
-                snapshot_changed=true;
+                app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
+                snapshot_changed = true;
             }
             // Every X wake (a pure window move included) lands here. Project only when something this
             // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
-            let mut changed=snapshot_changed;
-            while let Ok(message)=results.try_recv(){
+            let mut changed = snapshot_changed;
+            while let Ok(message) = results.try_recv() {
                 // Clear before the app reads search results, so a tick claimed after this point is sent again.
-                if matches!(message,WorkerResult::SearchTick) {
-                    tick_clear.store(false,Ordering::Release);
+                if matches!(message, WorkerResult::SearchTick) {
+                    tick_clear.store(false, Ordering::Release);
                 }
-                app.wake(message);changed=true;
+                app.wake(message);
+                changed = true;
             }
             for rx in std::mem::take(&mut app.ark_extracts) {
                 match rx.try_recv() {
                     Ok(Ok(report)) => {
-                        app.busy=false;
-                        app.model.status=format!("Extracted {} item(s) from Ark",report.created.len());
+                        app.busy = false;
+                        app.model.status =
+                            format!("Extracted {} item(s) from Ark", report.created.len());
                         app.scan();
                     }
                     Ok(Err(flamewm_explorer::dndext::ExtractError::Cancelled)) => {
-                        app.busy=false;
-                        app.cancel=CancellationToken::new();
-                        app.model.status="Extraction cancelled; no partial files were left".into();
+                        app.busy = false;
+                        app.cancel = CancellationToken::new();
+                        app.model.status =
+                            "Extraction cancelled; no partial files were left".into();
                     }
                     Ok(Err(error)) => {
-                        app.busy=false;
-                        app.cancel=CancellationToken::new();
-                        app.model.status=format!("Ark extraction failed: {error:?}");
+                        app.busy = false;
+                        app.cancel = CancellationToken::new();
+                        app.model.status = format!("Ark extraction failed: {error:?}");
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => app.ark_extracts.push(rx),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        app.busy=false;
-                        app.model.status="Ark extraction ended unexpectedly".into();
+                        app.busy = false;
+                        app.model.status = "Ark extraction ended unexpectedly".into();
                     }
                 }
             }
@@ -670,14 +1131,20 @@ fn run()->Result<(),String>{
             app.sync_scroll();
             // A batch or operation that just finished (even one that completed nothing) releases its deferred relist.
             app.relist_deferred_if_idle();
-            changed|=std::mem::take(&mut app.list_dirty);
+            changed |= std::mem::take(&mut app.list_dirty);
             // A covered window paints nothing: worker results stay in the model, and the uncover
             // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and
             // glide ticks would otherwise re-project a hidden window on every decode.
-            if app.hidden.is_hidden() {return Ok(());}
-            if changed {return app.project(document);}
+            if app.hidden.is_hidden() {
+                return Ok(());
+            }
+            if changed {
+                return app.project(document);
+            }
             // A glide frame moves the rows only: no text, icon or chrome relayout.
-            if app.glide.is_animating(Instant::now()) {return app.project_rows(document,false);}
+            if app.glide.is_animating(Instant::now()) {
+                return app.project_rows(document, false);
+            }
             Ok(())
         },
     );
@@ -689,16 +1156,21 @@ fn run()->Result<(),String>{
     outcome
 }
 
-
 /// A hover moves no Explorer state, so it needs no projection unless a list change is already pending.
 /// A hover, or a motion with no drag in progress, changes no state, so it does not re-project the window.
-fn hover_skips_projection(phase:UiActionPhase,list_dirty:bool,pointer_drag:bool)->bool {
-    !list_dirty && (phase==UiActionPhase::Hover || (phase==UiActionPhase::Motion && !pointer_drag))
+fn hover_skips_projection(phase: UiActionPhase, list_dirty: bool, pointer_drag: bool) -> bool {
+    !list_dirty
+        && (phase == UiActionPhase::Hover || (phase == UiActionPhase::Motion && !pointer_drag))
 }
 
 /// Motion during a pure rubber-band drag (no row, column or scroll drag) with a clean list.
-fn rubber_motion_only(phase:UiActionPhase,list_dirty:bool,rubber:bool,other_drag:bool)->bool {
-    !list_dirty && phase==UiActionPhase::Motion && rubber && !other_drag
+fn rubber_motion_only(
+    phase: UiActionPhase,
+    list_dirty: bool,
+    rubber: bool,
+    other_drag: bool,
+) -> bool {
+    !list_dirty && phase == UiActionPhase::Motion && rubber && !other_drag
 }
 
 #[cfg(test)]
@@ -741,10 +1213,10 @@ enum RowIcon {
 /// A row shows the thumbnail only when one is ready in the cache; every other state (queued, failed,
 /// empty canvas, non-image row) resolves to a compiled family glyph. Keeping this pure makes the
 /// "never blank" contract testable without a live document.
-fn row_icon_choice(entry:&Entry, thumbnail:Option<&(u64,Arc<Vec<u8>>)>)->RowIcon {
+fn row_icon_choice(entry: &Entry, thumbnail: Option<&(u64, Arc<Vec<u8>>)>) -> RowIcon {
     match thumbnail {
-        Some((id,_))=>RowIcon::Thumbnail(*id),
-        None=>RowIcon::Type(view::file_icon(entry)),
+        Some((id, _)) => RowIcon::Thumbnail(*id),
+        None => RowIcon::Type(view::file_icon(entry)),
     }
 }
 
@@ -753,48 +1225,111 @@ fn row_icon_choice(entry:&Entry, thumbnail:Option<&(u64,Arc<Vec<u8>>)>)->RowIcon
 mod icon_slot_tests;
 
 /// Parent directory of the first path, used as the location line of a confirmation.
-fn parent_dir(paths:&[PathBuf])->PathBuf {
-    paths.first().and_then(|p|p.parent()).unwrap_or(Path::new("/")).to_path_buf()
+fn parent_dir(paths: &[PathBuf]) -> PathBuf {
+    paths
+        .first()
+        .and_then(|p| p.parent())
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
 }
 
 /// Converts `flamewm-remote-fs` listing chunks on this thread and forwards them to the UI loop.
-fn forward_listing(generation:u64,path:PathBuf,url:RemoteUrl,events:Receiver<ListEvent>,tx:Sender<WorkerResult>,mut wake:UnixStream) {
+fn forward_listing(
+    generation: u64,
+    path: PathBuf,
+    url: RemoteUrl,
+    events: Receiver<ListEvent>,
+    tx: Sender<WorkerResult>,
+    mut wake: UnixStream,
+) {
     loop {
         match events.recv() {
-            Ok(ListEvent::Chunk(items))=>{
-                let rows=items.iter().map(|item|remote::entry_of(&url,item)).collect();
-                send_wake(&mut wake,&tx,WorkerResult::RemoteRows{generation,path:path.clone(),rows});
-            },
-            Ok(ListEvent::Done{..})=>{
-                send_wake(&mut wake,&tx,WorkerResult::RemoteDone{generation,path:path.clone(),failure:None});
+            Ok(ListEvent::Chunk(items)) => {
+                let rows = items
+                    .iter()
+                    .map(|item| remote::entry_of(&url, item))
+                    .collect();
+                send_wake(
+                    &mut wake,
+                    &tx,
+                    WorkerResult::RemoteRows {
+                        generation,
+                        path: path.clone(),
+                        rows,
+                    },
+                );
+            }
+            Ok(ListEvent::Done { .. }) => {
+                send_wake(
+                    &mut wake,
+                    &tx,
+                    WorkerResult::RemoteDone {
+                        generation,
+                        path: path.clone(),
+                        failure: None,
+                    },
+                );
                 return;
-            },
-            Ok(ListEvent::Failed(flamewm_remote_fs::Error::Cancelled))=>return,
-            Ok(ListEvent::Failed(error))=>{
-                if matches!(error,flamewm_remote_fs::Error::HostKeyUnknown{..}|flamewm_remote_fs::Error::AuthFailed{..}) {
-                    send_wake(&mut wake,&tx,WorkerResult::RemoteBlocked{generation,path:path.clone(),error});
+            }
+            Ok(ListEvent::Failed(flamewm_remote_fs::Error::Cancelled)) => return,
+            Ok(ListEvent::Failed(error)) => {
+                if matches!(
+                    error,
+                    flamewm_remote_fs::Error::HostKeyUnknown { .. }
+                        | flamewm_remote_fs::Error::AuthFailed { .. }
+                ) {
+                    send_wake(
+                        &mut wake,
+                        &tx,
+                        WorkerResult::RemoteBlocked {
+                            generation,
+                            path: path.clone(),
+                            error,
+                        },
+                    );
                 } else {
-                    send_wake(&mut wake,&tx,WorkerResult::RemoteDone{generation,path:path.clone(),failure:Some(remote::describe(&error))});
+                    send_wake(
+                        &mut wake,
+                        &tx,
+                        WorkerResult::RemoteDone {
+                            generation,
+                            path: path.clone(),
+                            failure: Some(remote::describe(&error)),
+                        },
+                    );
                 }
                 return;
-            },
-            Err(_)=>{
-                send_wake(&mut wake,&tx,WorkerResult::RemoteDone{generation,path:path.clone(),failure:Some("Remote listing ended unexpectedly".into())});
+            }
+            Err(_) => {
+                send_wake(
+                    &mut wake,
+                    &tx,
+                    WorkerResult::RemoteDone {
+                        generation,
+                        path: path.clone(),
+                        failure: Some("Remote listing ended unexpectedly".into()),
+                    },
+                );
                 return;
-            },
+            }
         }
     }
 }
 
 /// Waits for a remote download and reports the local cache path, or the error, to the UI loop.
-fn forward_download(local:PathBuf,transfers:Receiver<TransferEvent>,tx:Sender<WorkerResult>,mut wake:UnixStream) {
-    let result:Result<PathBuf,String>=loop {
+fn forward_download(
+    local: PathBuf,
+    transfers: Receiver<TransferEvent>,
+    tx: Sender<WorkerResult>,
+    mut wake: UnixStream,
+) {
+    let result: Result<PathBuf, String> = loop {
         match transfers.recv() {
-            Ok(TransferEvent::Done{..})=>break Ok(local.clone()),
-            Ok(TransferEvent::Progress{..})=>{},
-            Ok(TransferEvent::Failed(error))=>break Err(remote::describe(&error)),
-            Err(_)=>break Err("Download ended unexpectedly".into()),
+            Ok(TransferEvent::Done { .. }) => break Ok(local.clone()),
+            Ok(TransferEvent::Progress { .. }) => {}
+            Ok(TransferEvent::Failed(error)) => break Err(remote::describe(&error)),
+            Err(_) => break Err("Download ended unexpectedly".into()),
         }
     };
-    send_wake(&mut wake,&tx,WorkerResult::RemoteDownloaded(result));
+    send_wake(&mut wake, &tx, WorkerResult::RemoteDownloaded(result));
 }

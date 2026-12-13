@@ -1124,7 +1124,11 @@ pub fn bluetooth_row_action(
         }
         other => other,
     };
-    let action = flamewm_api::system::BluetoothDeviceAction::new(op, &device.address)?;
+    let action = flamewm_api::system::BluetoothDeviceAction::new_on_adapter(
+        op,
+        &device.address,
+        &device.adapter,
+    )?;
     Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
 }
 

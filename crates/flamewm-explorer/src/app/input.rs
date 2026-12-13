@@ -1,20 +1,31 @@
 use super::super::*;
 
 /// Button slots in dialog order; a dialog action name is the slot's `explorer.dialog.<slot>` suffix.
-pub(crate) const DIALOG_SLOTS:[&str;4]=["primary","secondary","tertiary","cancel"];
+pub(crate) const DIALOG_SLOTS: [&str; 4] = ["primary", "secondary", "tertiary", "cancel"];
 
 /// The focused slot when it is visible, else the first visible slot (`None` when no button shows).
-pub(crate) fn dialog_focus_slot(slots:&[Option<&str>;4],wanted:usize)->Option<usize>{
-    if slots.get(wanted).is_some_and(Option::is_some) {Some(wanted)} else {slots.iter().position(Option::is_some)}
+pub(crate) fn dialog_focus_slot(slots: &[Option<&str>; 4], wanted: usize) -> Option<usize> {
+    if slots.get(wanted).is_some_and(Option::is_some) {
+        Some(wanted)
+    } else {
+        slots.iter().position(Option::is_some)
+    }
 }
 
 /// Window rows (inclusive slots from the scroll offset) that a rubber rectangle covers, or `None` while
 /// the drag is still a click: both sides within 5px.
-pub(crate) fn rubber_rows(a:(f32,f32),b:(f32,f32),top:f32,rows:usize)->Option<(usize,usize)> {
-    if (b.0-a.0).abs()<=5.0 && (b.1-a.1).abs()<=5.0 {return None;}
-    let start=((a.1.min(b.1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
-    let end=((a.1.max(b.1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
-    Some((start.min(rows),end.min(rows)))
+pub(crate) fn rubber_rows(
+    a: (f32, f32),
+    b: (f32, f32),
+    top: f32,
+    rows: usize,
+) -> Option<(usize, usize)> {
+    if (b.0 - a.0).abs() <= 5.0 && (b.1 - a.1).abs() <= 5.0 {
+        return None;
+    }
+    let start = ((a.1.min(b.1) - top) / ROW_HEIGHT).floor().max(0.0) as usize;
+    let end = ((a.1.max(b.1) - top) / ROW_HEIGHT).floor().max(0.0) as usize;
+    Some((start.min(rows), end.min(rows)))
 }
 
 #[cfg(test)]
@@ -23,373 +34,575 @@ mod rubber_rows_tests {
 
     #[test]
     fn a_click_within_five_pixels_covers_no_rows() {
-        assert_eq!(rubber_rows((10.0,100.0),(13.0,103.0),100.0,8),None);
-        assert_eq!(rubber_rows((10.0,100.0),(15.0,105.0),100.0,8),None);
+        assert_eq!(rubber_rows((10.0, 100.0), (13.0, 103.0), 100.0, 8), None);
+        assert_eq!(rubber_rows((10.0, 100.0), (15.0, 105.0), 100.0, 8), None);
     }
 
     #[test]
     fn rows_follow_the_rectangle_in_either_drag_direction() {
-        assert_eq!(rubber_rows((10.0,100.0),(50.0,180.0),100.0,8),Some((0,2)));
-        assert_eq!(rubber_rows((50.0,180.0),(10.0,100.0),100.0,8),Some((0,2)));
+        assert_eq!(
+            rubber_rows((10.0, 100.0), (50.0, 180.0), 100.0, 8),
+            Some((0, 2))
+        );
+        assert_eq!(
+            rubber_rows((50.0, 180.0), (10.0, 100.0), 100.0, 8),
+            Some((0, 2))
+        );
     }
 
     #[test]
     fn rows_clamp_at_the_list_top_and_the_window_bottom() {
-        assert_eq!(rubber_rows((10.0,50.0),(10.0,120.0),100.0,8),Some((0,0)));
-        assert_eq!(rubber_rows((10.0,100.0),(10.0,400.0),100.0,1),Some((0,1)));
+        assert_eq!(
+            rubber_rows((10.0, 50.0), (10.0, 120.0), 100.0, 8),
+            Some((0, 0))
+        );
+        assert_eq!(
+            rubber_rows((10.0, 100.0), (10.0, 400.0), 100.0, 1),
+            Some((0, 1))
+        );
     }
 }
 
 impl ExplorerApp {
     /// Scroll one row when an active drag reaches the list edge, retaining its latest pointer
     /// position so marquee selection is recalculated against the updated viewport.
-    fn drag_autoscroll(&mut self,x:f32,y:f32) {
-        let top=list_top(self.model.tabs.len()>1);
-        let bottom=(self.window.1-STATUS_STRIP_HEIGHT).max(top);
-        let delta=if y<top+24.0 {-1} else if y>bottom-24.0 {1} else {return};
-        let rows=self.visible_rows();
-        let scrolled={
-            let tab=self.model.tab_mut();
-            let before=tab.window_start(rows);
-            tab.scroll_by(delta,rows);
-            tab.window_start(rows)!=before
+    fn drag_autoscroll(&mut self, x: f32, y: f32) {
+        let top = list_top(self.model.tabs.len() > 1);
+        let bottom = (self.window.1 - STATUS_STRIP_HEIGHT).max(top);
+        let delta = if y < top + 24.0 {
+            -1
+        } else if y > bottom - 24.0 {
+            1
+        } else {
+            return;
         };
-        if scrolled && let Some((start,_))=self.rubber {
-            let point=self.clamp_to_list(x,y);
-            self.rubber=Some((start,point));
-            self.model.tab_mut().band_update(rubber_rows(start,point,top,rows),rows);
+        let rows = self.visible_rows();
+        let scrolled = {
+            let tab = self.model.tab_mut();
+            let before = tab.window_start(rows);
+            tab.scroll_by(delta, rows);
+            tab.window_start(rows) != before
+        };
+        if scrolled && let Some((start, _)) = self.rubber {
+            let point = self.clamp_to_list(x, y);
+            self.rubber = Some((start, point));
+            self.model
+                .tab_mut()
+                .band_update(rubber_rows(start, point, top, rows), rows);
         }
     }
 
     /// Clamps a rubber-band point into the file list: right of the sidebar, below the header, above the status strip.
-    pub(crate) fn clamp_to_list(&self,x:f32,y:f32)->(f32,f32) {
-        let top=list_top(self.model.tabs.len()>1);
-        let bottom=(self.window.1-STATUS_STRIP_HEIGHT).max(top);
-        (x.clamp(SIDEBAR_WIDTH,self.window.0.max(SIDEBAR_WIDTH)),y.clamp(top,bottom))
+    pub(crate) fn clamp_to_list(&self, x: f32, y: f32) -> (f32, f32) {
+        let top = list_top(self.model.tabs.len() > 1);
+        let bottom = (self.window.1 - STATUS_STRIP_HEIGHT).max(top);
+        (
+            x.clamp(SIDEBAR_WIDTH, self.window.0.max(SIDEBAR_WIDTH)),
+            y.clamp(top, bottom),
+        )
     }
 
-    fn open_entry_context(&mut self,path:PathBuf,x:f32,y:f32) {
+    fn open_entry_context(&mut self, path: PathBuf, x: f32, y: f32) {
         if !self.model.tab().selected_paths.contains(&path) {
             self.model.tab_mut().select_one(path);
         }
-        self.last_click=None;
-        self.context_on_entry=true;
-        self.context_place=None;
-        self.context=Some((x,y));
-        self.menu_overflow=false;
-        self.context_scroll=0;
+        self.last_click = None;
+        self.context_on_entry = true;
+        self.context_place = None;
+        self.context = Some((x, y));
+        self.menu_overflow = false;
+        self.context_scroll = 0;
     }
 
     /// Whether a rubber Motion to `(x,y)` changes the window rows the band covers (`rubber_rows`). Only such a
     /// move can flip a row's selection, so only it needs the painted-slot scan. A corner that stays inside the
     /// same rows leaves `band_update` with the same desired rows, so the overlay alone is repainted.
-    pub(crate) fn rubber_rows_move(&self,x:f32,y:f32)->bool {
-        let Some((start,corner))=self.rubber else {return false};
-        let point=self.clamp_to_list(x,y);
-        if point==corner {return false;}
-        let top=list_top(self.model.tabs.len()>1);
-        let rows=self.visible_rows();
-        rubber_rows(start,point,top,rows)!=rubber_rows(start,corner,top,rows)
+    pub(crate) fn rubber_rows_move(&self, x: f32, y: f32) -> bool {
+        let Some((start, corner)) = self.rubber else {
+            return false;
+        };
+        let point = self.clamp_to_list(x, y);
+        if point == corner {
+            return false;
+        }
+        let top = list_top(self.model.tabs.len() > 1);
+        let rows = self.visible_rows();
+        rubber_rows(start, point, top, rows) != rubber_rows(start, corner, top, rows)
     }
 
     /// Selection flag of each painted row slot (the slots and entries `project_rows` paints), read before a
     /// rubber step. `project_rubber_step` compares against it, so the step repaints exactly the rows whose
     /// selection flipped, including any shift caused by a scroll since the last paint.
-    pub(crate) fn marquee_selected_slots(&self)->[bool;ROW_SLOTS] {
-        let rows=self.visible_rows();
-        let origin=self.origin(rows);
-        let tab=self.model.tab();
-        let mut selected=[false;ROW_SLOTS];
-        for (slot,flag) in selected.iter_mut().enumerate().take(ROW_SLOTS.min(rows+2)) {
-            if let Some(entry)=self.entry_at(flamewm_explorer::row_slot_index(origin,slot)) {*flag=tab.selected_paths.contains(&entry.path);}
+    pub(crate) fn marquee_selected_slots(&self) -> [bool; ROW_SLOTS] {
+        let rows = self.visible_rows();
+        let origin = self.origin(rows);
+        let tab = self.model.tab();
+        let mut selected = [false; ROW_SLOTS];
+        for (slot, flag) in selected
+            .iter_mut()
+            .enumerate()
+            .take(ROW_SLOTS.min(rows + 2))
+        {
+            if let Some(entry) = self.entry_at(flamewm_explorer::row_slot_index(origin, slot)) {
+                *flag = tab.selected_paths.contains(&entry.path);
+            }
         }
         selected
     }
 
-    pub(crate) fn event(&mut self,e:&UiActionEvent) {
-        let action=e.action.as_str();
+    pub(crate) fn event(&mut self, e: &UiActionEvent) {
+        let action = e.action.as_str();
         // A wheel notch or a scrollbar drag moves only the row window and the thumb. Everything else
         // can change chrome, so it advances the projection revision and forces the next full pass.
         // Wheel over an open menu scrolls its rows, which is a chrome change.
-        let rows_only=matches!(action,"scroll"|"explorer.scroll.track"|"explorer.scroll.thumb") && self.context.is_none();
+        let rows_only = matches!(
+            action,
+            "scroll" | "explorer.scroll.track" | "explorer.scroll.thumb"
+        ) && self.context.is_none();
         // A hover, or a motion with no drag in progress, changes no state (the window paints no hover
         // state), so it must not force the next glide frame back into a full projection.
-        let passive=e.phase==UiActionPhase::Hover
-            || (e.phase==UiActionPhase::Motion && self.row_drag.is_none() && self.rubber.is_none()
-                && self.col_drag.is_none() && self.scroll_drag.is_none());
+        let passive = e.phase == UiActionPhase::Hover
+            || (e.phase == UiActionPhase::Motion
+                && self.row_drag.is_none()
+                && self.rubber.is_none()
+                && self.col_drag.is_none()
+                && self.scroll_drag.is_none());
         if !rows_only && !passive {
             super::projection::note_state_change();
         }
-        if let Some(divider)=action.strip_prefix("explorer.colgrip.") {
-            let divider=match divider {"mod"=>Some(Divider::Modified),"size"=>Some(Divider::Size),"kind"=>Some(Divider::Kind),_=>None};
-            if let Some(divider)=divider {self.column_grip(divider,e);}
+        if let Some(divider) = action.strip_prefix("explorer.colgrip.") {
+            let divider = match divider {
+                "mod" => Some(Divider::Modified),
+                "size" => Some(Divider::Size),
+                "kind" => Some(Divider::Kind),
+                _ => None,
+            };
+            if let Some(divider) = divider {
+                self.column_grip(divider, e);
+            }
             return;
         }
-        if action=="explorer.scroll.track"||action=="explorer.scroll.thumb" {
-            self.scrollbar_event(action,e);
+        if action == "explorer.scroll.track" || action == "explorer.scroll.thumb" {
+            self.scrollbar_event(action, e);
             return;
         }
         if self.convert_picker.is_some() {
-            if e.phase==UiActionPhase::Release && e.inside
-                && let Some(choice)=action.strip_prefix("explorer.convert.") {self.convert_picker_action(choice);}
+            if e.phase == UiActionPhase::Release
+                && e.inside
+                && let Some(choice) = action.strip_prefix("explorer.convert.")
+            {
+                self.convert_picker_action(choice);
+            }
             return;
         }
         if self.chooser_loading || self.chooser.is_some() {
-            if e.phase==UiActionPhase::Release && e.inside
-                && let Some(action)=action.strip_prefix("explorer.chooser.") {
-                    self.chooser_action(action);
-                }
+            if e.phase == UiActionPhase::Release
+                && e.inside
+                && let Some(action) = action.strip_prefix("explorer.chooser.")
+            {
+                self.chooser_action(action);
+            }
             return;
         }
         // Dialogs are modal: only their own buttons and the progress Cancel react.
         if self.dialog.is_some() {
-            if let Some(slot)=action.strip_prefix("explorer.dialog.")
-                && e.phase==UiActionPhase::Release && e.inside {self.dialog_action(slot);}
+            if let Some(slot) = action.strip_prefix("explorer.dialog.")
+                && e.phase == UiActionPhase::Release
+                && e.inside
+            {
+                self.dialog_action(slot);
+            }
             return;
         }
         // An open context menu takes the wheel so rows that do not fit the window can be reached.
-        if action=="scroll" && self.context.is_some() {
-            let dy=e.text.as_deref().and_then(|t|t.split_once(',')).and_then(|(_,dy)|dy.parse::<f32>().ok()).unwrap_or(0.0);
-            if dy>0.0 {self.context_scroll=self.context_scroll.saturating_add(1);} else if dy<0.0 {self.context_scroll=self.context_scroll.saturating_sub(1);}
+        if action == "scroll" && self.context.is_some() {
+            let dy = e
+                .text
+                .as_deref()
+                .and_then(|t| t.split_once(','))
+                .and_then(|(_, dy)| dy.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            if dy > 0.0 {
+                self.context_scroll = self.context_scroll.saturating_add(1);
+            } else if dy < 0.0 {
+                self.context_scroll = self.context_scroll.saturating_sub(1);
+            }
             return;
         }
         // Inline renames commit when the pointer goes down elsewhere; the overflow button handles its own toggle.
-        if e.phase==UiActionPhase::Press && !action.starts_with("explorer.menu") {
-            if matches!(self.edit,Some(EditMode::Rename|EditMode::PlaceName)) {
-                let content=self.field.text.clone();
-                if matches!(self.edit,Some(EditMode::PlaceName)) {self.field.set(String::new());}
-                if let Some(edit)=self.edit.filter(|edit|matches!(edit,EditMode::PlaceName|EditMode::Rename)) {
-                    if matches!(edit,EditMode::PlaceName) {self.edit=None;}
-                    self.commit_edit(edit,&content);
+        if e.phase == UiActionPhase::Press && !action.starts_with("explorer.menu") {
+            if matches!(self.edit, Some(EditMode::Rename | EditMode::PlaceName)) {
+                let content = self.field.text.clone();
+                if matches!(self.edit, Some(EditMode::PlaceName)) {
+                    self.field.set(String::new());
+                }
+                if let Some(edit) = self
+                    .edit
+                    .filter(|edit| matches!(edit, EditMode::PlaceName | EditMode::Rename))
+                {
+                    if matches!(edit, EditMode::PlaceName) {
+                        self.edit = None;
+                    }
+                    self.commit_edit(edit, &content);
                 }
             }
             // Pressing anywhere outside an open menu closes it.
-            if self.context.is_some() {self.context=None;self.menu_overflow=false;self.context_place=None;}
+            if self.context.is_some() {
+                self.context = None;
+                self.menu_overflow = false;
+                self.context_place = None;
+            }
             // A press outside the address and search fields blurs them like Escape: nothing is committed or navigated.
-            if matches!(self.edit,Some(EditMode::Path|EditMode::Search)) && !action.starts_with("explorer.address") && !action.starts_with("explorer.search") {
-                self.edit=None;self.context_place=None;
+            if matches!(self.edit, Some(EditMode::Path | EditMode::Search))
+                && !action.starts_with("explorer.address")
+                && !action.starts_with("explorer.search")
+            {
+                self.edit = None;
+                self.context_place = None;
             }
         }
-        if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
+        if let Some(slot) = action
+            .strip_prefix("explorer.row.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             match e.phase {
-                UiActionPhase::Press if e.button==1 && e.inside && !e.shift_down()
-                    && !e.ctrl_down() && !self.busy => {
-                    if let Some(entry)=self.row_entry(slot) {
-                        self.row_drag=Some(RowDrag::new(entry.path.clone(),e.x,e.y));
+                UiActionPhase::Press
+                    if e.button == 1
+                        && e.inside
+                        && !e.shift_down()
+                        && !e.ctrl_down()
+                        && !self.busy =>
+                {
+                    if let Some(entry) = self.row_entry(slot) {
+                        self.row_drag = Some(RowDrag::new(entry.path.clone(), e.x, e.y));
                     }
                     return;
-                },
+                }
                 UiActionPhase::Motion => {
-                    let active=self.row_drag.as_mut().is_some_and(|drag|drag.motion(e.x,e.y));
-                    let outside=!(0.0..self.window.0).contains(&e.x)||!(0.0..self.window.1).contains(&e.y);
+                    let active = self
+                        .row_drag
+                        .as_mut()
+                        .is_some_and(|drag| drag.motion(e.x, e.y));
+                    let outside = !(0.0..self.window.0).contains(&e.x)
+                        || !(0.0..self.window.1).contains(&e.y);
                     if active && outside {
                         // Leaving the window turns the row drag into an XDND drag of the same files.
-                        if let Some(drag)=self.row_drag.take() {
-                            self.drop_folder=None;
+                        if let Some(drag) = self.row_drag.take() {
+                            self.drop_folder = None;
                             self.spring.reset();
-                            self.file_drag_out=Some(self.drag_files(&drag));
+                            self.file_drag_out = Some(self.drag_files(&drag));
                         }
                     } else if active {
-                        self.drag_autoscroll(e.x,e.y);
-                        let target=self.drop_target_at(e.x,e.y);
+                        self.drag_autoscroll(e.x, e.y);
+                        let target = self.drop_target_at(e.x, e.y);
                         self.drop_folder.clone_from(&target);
                         self.spring_hover(target);
                     }
                     return;
-                },
+                }
                 UiActionPhase::Release => {
-                    if self.finish_row_drag(e) {return;}
-                },
-                _=>{},
+                    if self.finish_row_drag(e) {
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
         // Wheel notches arrive as the render layer's "scroll" action; text is "dx,dy" with dy<0 for up.
-        if action=="scroll" {
-            let dy=e.text.as_deref().and_then(|t|t.split_once(',')).and_then(|(_,dy)|dy.parse::<f32>().ok()).unwrap_or(0.0);
-            if e.inside && dy!=0.0 && (SIDEBAR_WIDTH..self.window.0).contains(&e.x) {
-                let rows=self.visible_rows();
-                self.model.tab_mut().scroll_by(dy.signum() as isize*WHEEL_ROWS,rows);
+        if action == "scroll" {
+            let dy = e
+                .text
+                .as_deref()
+                .and_then(|t| t.split_once(','))
+                .and_then(|(_, dy)| dy.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            if e.inside && dy != 0.0 && (SIDEBAR_WIDTH..self.window.0).contains(&e.x) {
+                let rows = self.visible_rows();
+                self.model
+                    .tab_mut()
+                    .scroll_by(dy.signum() as isize * WHEEL_ROWS, rows);
             }
             return;
         }
-        if action=="explorer.surface" {
-            if e.button==3 && e.phase==UiActionPhase::Press && e.inside {
-                self.context_on_entry=false;
-                self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
-                self.rubber=None;
+        if action == "explorer.surface" {
+            if e.button == 3 && e.phase == UiActionPhase::Press && e.inside {
+                self.context_on_entry = false;
+                self.context = Some((e.x, e.y));
+                self.menu_overflow = false;
+                self.context_scroll = 0;
+                self.rubber = None;
                 // A context click during a band drag cancels it and restores the selection from press.
                 self.model.tab_mut().band_cancel();
             } else {
                 match e.phase {
-                    UiActionPhase::Press if e.button==1 && e.inside && (SIDEBAR_WIDTH..).contains(&e.x) => {
-                        self.context=None;
+                    UiActionPhase::Press
+                        if e.button == 1 && e.inside && (SIDEBAR_WIDTH..).contains(&e.x) =>
+                    {
+                        self.context = None;
                         // A blank press starts a fresh double-click window; a stale row click from
                         // before must not turn the next row click into a double click.
-                        self.last_click=None;
-                        let p=self.clamp_to_list(e.x,e.y);
-                        self.rubber=Some((p,p));
+                        self.last_click = None;
+                        let p = self.clamp_to_list(e.x, e.y);
+                        self.rubber = Some((p, p));
                         // Ctrl/Shift keep the selection as the band's base (blank_press_clears in
                         // flamewm-desktop-core); a plain press clears it and the band replaces it.
-                        self.model.tab_mut().band_begin(e.ctrl_down() || e.shift_down());
-                    },
-                    UiActionPhase::Motion => if let Some((start,_))=self.rubber {
-                        self.rubber=Some((start,self.clamp_to_list(e.x,e.y)));
-                        self.drag_autoscroll(e.x,e.y);
-                        let p=self.rubber.map_or_else(||self.clamp_to_list(e.x,e.y),|(_,p)|p);
-                        let top=list_top(self.model.tabs.len()>1);
-                        let rows=self.visible_rows();
-                        self.model.tab_mut().band_update(rubber_rows(start,p,top,rows),rows);
-                    },
+                        self.model
+                            .tab_mut()
+                            .band_begin(e.ctrl_down() || e.shift_down());
+                    }
+                    UiActionPhase::Motion => {
+                        if let Some((start, _)) = self.rubber {
+                            self.rubber = Some((start, self.clamp_to_list(e.x, e.y)));
+                            self.drag_autoscroll(e.x, e.y);
+                            let p = self
+                                .rubber
+                                .map_or_else(|| self.clamp_to_list(e.x, e.y), |(_, p)| p);
+                            let top = list_top(self.model.tabs.len() > 1);
+                            let rows = self.visible_rows();
+                            self.model
+                                .tab_mut()
+                                .band_update(rubber_rows(start, p, top, rows), rows);
+                        }
+                    }
                     UiActionPhase::Release => {
-                        if let Some((start,_))=self.rubber.take() {
+                        if let Some((start, _)) = self.rubber.take() {
                             // The band ends where the button was released, not at the last Motion.
-                            let end=self.clamp_to_list(e.x,e.y);
-                            let top=list_top(self.model.tabs.len()>1);
-                            let rows=self.visible_rows();
-                            let desired=rubber_rows(start,end,top,rows);
+                            let end = self.clamp_to_list(e.x, e.y);
+                            let top = list_top(self.model.tabs.len() > 1);
+                            let rows = self.visible_rows();
+                            let desired = rubber_rows(start, end, top, rows);
                             // A modified press that never became a band keeps the selection
                             // (blank_release_keeps_selection); a plain click clears it.
                             if desired.is_none() && self.model.tab().band_additive() {
                                 self.model.tab_mut().band_cancel();
                             } else {
-                                self.model.tab_mut().band_release(desired,rows);
+                                self.model.tab_mut().band_release(desired, rows);
                             }
                         }
-                    },
-                    _=>{},
+                    }
+                    _ => {}
                 }
             }
             return;
         }
-        if e.phase==UiActionPhase::Press && e.button==3 && e.inside {
-            if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
-                if let Some(entry)=self.row_entry(slot).cloned() {
-                    self.open_entry_context(entry.path,e.x,e.y);
+        if e.phase == UiActionPhase::Press && e.button == 3 && e.inside {
+            if let Some(slot) = action
+                .strip_prefix("explorer.row.")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                if let Some(entry) = self.row_entry(slot).cloned() {
+                    self.open_entry_context(entry.path, e.x, e.y);
                 }
                 return;
             }
-            if let Some(row)=action.strip_prefix("explorer.place.").and_then(|v|v.parse::<usize>().ok()) {
-                if let Some(SidebarRow::Place(index))=sidebar_rows(&self.places).get(row).copied() {
-                    self.context_on_entry=false;
-                    self.context_place=Some(index);
-                    self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
+            if let Some(row) = action
+                .strip_prefix("explorer.place.")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied()
+                {
+                    self.context_on_entry = false;
+                    self.context_place = Some(index);
+                    self.context = Some((e.x, e.y));
+                    self.menu_overflow = false;
+                    self.context_scroll = 0;
                 }
                 return;
             }
         }
-        if e.phase!=UiActionPhase::Release || !e.inside {return;}
-        if let Some(slot)=action.strip_prefix("explorer.breadcrumb.").and_then(|v|v.parse::<usize>().ok()) {
+        if e.phase != UiActionPhase::Release || !e.inside {
+            return;
+        }
+        if let Some(slot) = action
+            .strip_prefix("explorer.breadcrumb.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             if self.edit.is_none()
-                && let Some((_,path))=breadcrumbs(self.model.tab().path()).get(slot) {
-                if e.button==1 {self.navigate(path.clone());}
-                else if e.button==2 && self.model.tabs.len()<5 {
+                && let Some((_, path)) = breadcrumbs(self.model.tab().path()).get(slot)
+            {
+                if e.button == 1 {
+                    self.navigate(path.clone());
+                } else if e.button == 2 && self.model.tabs.len() < 5 {
                     self.model.new_tab_at(path.clone());
                     self.scan();
                 }
             }
             return;
         }
-        if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
-            if let Some(entry)=self.row_entry(slot).cloned() {
-                let path=entry.path;
-                if e.button==2 && entry.directory && self.model.tabs.len()<5 {
+        if let Some(slot) = action
+            .strip_prefix("explorer.row.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if let Some(entry) = self.row_entry(slot).cloned() {
+                let path = entry.path;
+                if e.button == 2 && entry.directory && self.model.tabs.len() < 5 {
                     self.model.new_tab_at(path);
                     self.scan();
                 } else if e.button == 1 && e.shift_down() {
                     // Shift selects a contiguous range using the existing anchor.
                     // Ctrl+Shift adds that range to the current selection.
-                    self.model.tab_mut().select_range_to_with_mode(path,e.ctrl_down());
-                    self.last_click=None;
-                    self.context=None;
+                    self.model
+                        .tab_mut()
+                        .select_range_to_with_mode(path, e.ctrl_down());
+                    self.last_click = None;
+                    self.context = None;
                 } else if e.button == 1 && e.ctrl_down() {
                     self.model.tab_mut().toggle_selection(path);
-                    self.last_click=None;
-                    self.context=None;
+                    self.last_click = None;
+                    self.context = None;
                 } else if e.button == 1 {
-                    let double_click=self.model.tab().selected_paths.len()==1
-                        && self.last_click.as_ref().is_some_and(|(prev,t)|
-                            prev==&path && t.elapsed()<Duration::from_millis(500));
-                    let slow_second_click=self.model.tab().selected_paths.len()==1
+                    let double_click = self.model.tab().selected_paths.len() == 1
+                        && self.last_click.as_ref().is_some_and(|(prev, t)| {
+                            prev == &path && t.elapsed() < Duration::from_millis(500)
+                        });
+                    let slow_second_click = self.model.tab().selected_paths.len() == 1
                         && self.model.tab().selected_paths.contains(&path)
-                        && self.last_click.as_ref().is_some_and(|(prev,t)|
-                            prev==&path && (Duration::from_millis(500)..Duration::from_millis(1500)).contains(&t.elapsed()));
+                        && self.last_click.as_ref().is_some_and(|(prev, t)| {
+                            prev == &path
+                                && (Duration::from_millis(500)..Duration::from_millis(1500))
+                                    .contains(&t.elapsed())
+                        });
                     self.model.tab_mut().select_one(path.clone());
-                    if double_click {self.last_click=None;self.open(&path);}
-                    else if slow_second_click {
-                        self.last_click=None;
+                    if double_click {
+                        self.last_click = None;
+                        self.open(&path);
+                    } else if slow_second_click {
+                        self.last_click = None;
                         self.action_menu("rename");
+                    } else {
+                        self.context = None;
+                        self.last_click = Some((path, Instant::now()));
                     }
-                    else {self.context=None;self.last_click=Some((path,Instant::now()));}
                 }
             }
             return;
         }
-        if let Some(row)=action.strip_prefix("explorer.place.").and_then(|v|v.parse::<usize>().ok()) {
+        if let Some(row) = action
+            .strip_prefix("explorer.place.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             // `row` is a sidebar slot; headings have no place and ignore clicks.
-            if let Some(SidebarRow::Place(index))=sidebar_rows(&self.places).get(row).copied() {
-                if e.button==1 {self.activate_place(index);}
+            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied() {
+                if e.button == 1 {
+                    self.activate_place(index);
+                }
             }
             return;
         }
-        if let Some(row)=action.strip_prefix("explorer.placeact.").and_then(|v|v.parse::<usize>().ok()) {
-            if let Some(SidebarRow::Place(index))=sidebar_rows(&self.places).get(row).copied() {self.place_button(index);}
+        if let Some(row) = action
+            .strip_prefix("explorer.placeact.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if let Some(SidebarRow::Place(index)) = sidebar_rows(&self.places).get(row).copied() {
+                self.place_button(index);
+            }
             return;
         }
-        if let Some(slot)=action.strip_prefix("explorer.tab.").and_then(|v|v.parse::<usize>().ok()) {
-            if self.model.switch_tab(slot) {self.scan();} return;
+        if let Some(slot) = action
+            .strip_prefix("explorer.tab.")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if self.model.switch_tab(slot) {
+                self.scan();
+            }
+            return;
         }
-        if let Some(action)=action.strip_prefix("explorer.menu.") {self.action_menu(action);return;}
+        if let Some(action) = action.strip_prefix("explorer.menu.") {
+            self.action_menu(action);
+            return;
+        }
         match action {
-            "explorer.back"=>self.history_navigation(flamewm_explorer::Tab::back),
-            "explorer.forward"=>self.history_navigation(flamewm_explorer::Tab::forward),
-            "explorer.up"=>self.history_navigation(flamewm_explorer::Tab::up),
-            "explorer.reload"=>{self.reload_places_async();self.refresh_devices();self.scan();},
-            "explorer.hidden"=>self.toggle_hidden(),
-            "explorer.search"=>{if !matches!(self.edit,Some(EditMode::Search)){let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);}},
-            "explorer.search.clear"=>{self.edit=None;self.clear_search();self.search_text.clear();self.model.status="Search cleared".into();},
-            "explorer.address"=>self.begin_path_edit(),
-            "explorer.tab.new"=>{if self.model.tabs.len()<5 {self.model.new_tab();self.scan();}},
-            "explorer.tab.close"=>{self.model.close_tab();self.scan();},
-            "explorer.sort.name"=>self.sort_by(Column::Name),
-            "explorer.sort.size"=>self.sort_by(Column::Size),
-            "explorer.sort.modified"=>self.sort_by(Column::Modified),
-            "explorer.sort.kind"=>self.sort_by(Column::Type),
-            "explorer.menu"=>{
+            "explorer.back" => self.history_navigation(flamewm_explorer::Tab::back),
+            "explorer.forward" => self.history_navigation(flamewm_explorer::Tab::forward),
+            "explorer.up" => self.history_navigation(flamewm_explorer::Tab::up),
+            "explorer.reload" => {
+                self.reload_places_async();
+                self.refresh_devices();
+                self.scan();
+            }
+            "explorer.hidden" => self.toggle_hidden(),
+            "explorer.search" => {
+                if !matches!(self.edit, Some(EditMode::Search)) {
+                    let text = self.model.tab().search.clone();
+                    self.begin_edit(EditMode::Search, text, None);
+                }
+            }
+            "explorer.search.clear" => {
+                self.edit = None;
+                self.clear_search();
+                self.search_text.clear();
+                self.model.status = "Search cleared".into();
+            }
+            "explorer.address" => self.begin_path_edit(),
+            "explorer.tab.new" => {
+                if self.model.tabs.len() < 5 {
+                    self.model.new_tab();
+                    self.scan();
+                }
+            }
+            "explorer.tab.close" => {
+                self.model.close_tab();
+                self.scan();
+            }
+            "explorer.sort.name" => self.sort_by(Column::Name),
+            "explorer.sort.size" => self.sort_by(Column::Size),
+            "explorer.sort.modified" => self.sort_by(Column::Modified),
+            "explorer.sort.kind" => self.sort_by(Column::Type),
+            "explorer.menu" => {
                 // The overflow button toggles: a second click on it closes the menu.
-                if self.context.is_some() && self.menu_overflow {self.context=None;self.menu_overflow=false;}
-                else {self.context_on_entry=false;self.menu_overflow=true;self.context_scroll=0;self.context=Some((self.window.0-8.0,53.0));}
-            },
-            "explorer.cancel"=>self.cancel_job(),
-            _=>{}
+                if self.context.is_some() && self.menu_overflow {
+                    self.context = None;
+                    self.menu_overflow = false;
+                } else {
+                    self.context_on_entry = false;
+                    self.menu_overflow = true;
+                    self.context_scroll = 0;
+                    self.context = Some((self.window.0 - 8.0, 53.0));
+                }
+            }
+            "explorer.cancel" => self.cancel_job(),
+            _ => {}
         }
     }
 
     /// Publish determinate transfer progress to the shell taskbar through KIO `JobView`.
     /// A missing provider is nonfatal: the explorer's own status strip still fills with progress.
-    pub(crate) fn publish_task_progress(&mut self,snapshot:&Snapshot) {
-        if !snapshot.is_determinate() || snapshot.is_finished() {return;}
-        let Some(client)=self.job_view.take() else {return;};
-        if self.job_path.is_none() {
-            match client.request_view("flamewm-explorer") {
-                Ok(path)=>self.job_path=Some(path),
-                Err(error)=>{eprintln!("flamewm-explorer: task progress unavailable: {error}");return;}
-            }
-        }
-        if let Some(path)=self.job_path.clone()
-            && let Err(error)=client.set_percent(&path,snapshot.percent()) {
-            eprintln!("flamewm-explorer: task progress update failed: {error}");
-            self.job_path=None;
+    pub(crate) fn publish_task_progress(&mut self, snapshot: &Snapshot) {
+        if !snapshot.is_determinate() || snapshot.is_finished() {
             return;
         }
-        self.job_view=Some(client);
+        let Some(client) = self.job_view.take() else {
+            return;
+        };
+        if self.job_path.is_none() {
+            match client.request_view("flamewm-explorer") {
+                Ok(path) => self.job_path = Some(path),
+                Err(error) => {
+                    eprintln!("flamewm-explorer: task progress unavailable: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(path) = self.job_path.clone()
+            && let Err(error) = client.set_percent(&path, snapshot.percent())
+        {
+            eprintln!("flamewm-explorer: task progress update failed: {error}");
+            self.job_path = None;
+            return;
+        }
+        self.job_view = Some(client);
     }
 
     /// Terminate the published KIO job on cancel/completion so no stale 0% bar is left behind.
     pub(crate) fn finish_task_progress(&mut self) {
-        let client=self.job_view.take();
-        let Some(path)=self.job_path.take() else {self.job_view=client;return;};
-        if let Some(client)=client
-            && let Err(error)=client.terminate(&path) {
+        let client = self.job_view.take();
+        let Some(path) = self.job_path.take() else {
+            self.job_view = client;
+            return;
+        };
+        if let Some(client) = client
+            && let Err(error) = client.terminate(&path)
+        {
             eprintln!("flamewm-explorer: task progress terminate failed: {error}");
         }
     }
@@ -398,16 +611,18 @@ impl ExplorerApp {
     /// go through here. The UI only flips the token; the worker stops at its next
     /// chunk check and removes its staging output.
     pub(crate) fn cancel_job(&mut self) {
-        if !self.busy {return;}
+        if !self.busy {
+            return;
+        }
         self.finish_task_progress();
         self.cancel.cancel();
-        self.model.status="Cancelling…".into();
-        if let Some(snapshot)=self.progress.as_mut() {
-            snapshot.state=JobState::Cancelling;
+        self.model.status = "Cancelling…".into();
+        if let Some(snapshot) = self.progress.as_mut() {
+            snapshot.state = JobState::Cancelling;
         }
     }
 
-    pub(crate) fn key(&mut self,key:&UiKeyEvent) {
+    pub(crate) fn key(&mut self, key: &UiKeyEvent) {
         super::projection::note_state_change();
         self.key_inner(key);
         self.write_debug_field();
@@ -416,64 +631,140 @@ impl ExplorerApp {
     /// Debug-only read-back: `FLAMEWM_EXPLORER_DEBUG_FIELD`=<file> receives the active field's length and text after each key.
     pub(crate) fn write_debug_field(&self) {
         // Read the variable once per process: every key press would otherwise take the environment lock.
-        static DEBUG_PATH:std::sync::OnceLock<Option<std::ffi::OsString>>=std::sync::OnceLock::new();
-        let Some(path)=DEBUG_PATH.get_or_init(||std::env::var_os("FLAMEWM_EXPLORER_DEBUG_FIELD")) else {return};
-        let mode=match self.edit {Some(EditMode::Path)=>"path",Some(EditMode::Search)=>"search",Some(_)=>"other",None=>"none"};
-        let _=std::fs::write(path,format!("{}\n{}\n{}",self.field.text.chars().count(),mode,self.field.text));
+        static DEBUG_PATH: std::sync::OnceLock<Option<std::ffi::OsString>> =
+            std::sync::OnceLock::new();
+        let Some(path) =
+            DEBUG_PATH.get_or_init(|| std::env::var_os("FLAMEWM_EXPLORER_DEBUG_FIELD"))
+        else {
+            return;
+        };
+        let mode = match self.edit {
+            Some(EditMode::Path) => "path",
+            Some(EditMode::Search) => "search",
+            Some(_) => "other",
+            None => "none",
+        };
+        let _ = std::fs::write(
+            path,
+            format!(
+                "{}\n{}\n{}",
+                self.field.text.chars().count(),
+                mode,
+                self.field.text
+            ),
+        );
     }
 
     #[allow(clippy::suspicious_else_formatting)]
-    pub(crate) fn key_inner(&mut self,key:&UiKeyEvent) {
-        if key.phase!=UiKeyPhase::Press {return;}
+    pub(crate) fn key_inner(&mut self, key: &UiKeyEvent) {
+        if key.phase != UiKeyPhase::Press {
+            return;
+        }
         // Key names are almost always already lowercase ("up", "return"): lowercasing into a fresh
         // String on every press made typing in the path or search field allocate per keystroke.
         let lower;
-        let name:&str=if key.key.chars().any(char::is_uppercase) {lower=key.key.to_lowercase();&lower} else {&key.key};
+        let name: &str = if key.key.chars().any(char::is_uppercase) {
+            lower = key.key.to_lowercase();
+            &lower
+        } else {
+            &key.key
+        };
         if self.chooser_loading || self.chooser.is_some() {
             match name {
-                "escape"=>self.dismiss_chooser(),
-                "return"|"enter"=>self.launch_chooser_choice(false),
-                "up"|"down"=>if let Some(chooser)=self.chooser.as_mut() {
-                    let indexes=chooser.page_choices().iter().map(|(index,_)|*index).collect::<Vec<_>>();
-                    if !indexes.is_empty() {
-                        let position=indexes.iter().position(|index|Some(*index)==chooser.selected).unwrap_or(0);
-                        let next=if name=="up"{position.saturating_sub(1)}else{(position+1).min(indexes.len()-1)};
-                        chooser.selected=Some(indexes[next]);
+                "escape" => self.dismiss_chooser(),
+                "return" | "enter" => self.launch_chooser_choice(false),
+                "up" | "down" => {
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        let indexes = chooser
+                            .page_choices()
+                            .iter()
+                            .map(|(index, _)| *index)
+                            .collect::<Vec<_>>();
+                        if !indexes.is_empty() {
+                            let position = indexes
+                                .iter()
+                                .position(|index| Some(*index) == chooser.selected)
+                                .unwrap_or(0);
+                            let next = if name == "up" {
+                                position.saturating_sub(1)
+                            } else {
+                                (position + 1).min(indexes.len() - 1)
+                            };
+                            chooser.selected = Some(indexes[next]);
+                        }
                     }
-                },
-                _=>{}
+                }
+                _ => {}
             }
             return;
         }
-        let ctrl=key.modifiers.iter().any(|m|m.eq_ignore_ascii_case("ctrl")||m.eq_ignore_ascii_case("control"));
-        let alt=key.modifiers.iter().any(|m|m.eq_ignore_ascii_case("alt"));
-        let shift=key.modifiers.iter().any(|m|m.eq_ignore_ascii_case("shift"));
+        let ctrl = key
+            .modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("ctrl") || m.eq_ignore_ascii_case("control"));
+        let alt = key.modifiers.iter().any(|m| m.eq_ignore_ascii_case("alt"));
+        let shift = key
+            .modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("shift"));
         // The permissions field lives inside the Properties dialog (Enter on it), so it is the one edit that takes keys
         // while a dialog is open. Every other edit yields to the modal dialog.
-        if let Some(edit)=self.edit.filter(|_|self.dialog.is_none()||matches!(self.edit,Some(EditMode::Mode))) {
+        if let Some(edit) = self
+            .edit
+            .filter(|_| self.dialog.is_none() || matches!(self.edit, Some(EditMode::Mode)))
+        {
             // Escape closes an open menu first and keeps the edit focused; a second Escape ends the edit.
-            if name=="escape" && self.context.is_some() {self.context=None;self.menu_overflow=false;self.context_place=None;return;}
-            if name=="escape" {self.edit=None;self.rename_target=None;self.context_place=None;return;}
-            if name=="return"||name=="enter" {
-                let content=self.field.text.clone();
-                if !matches!(edit,EditMode::Rename) {self.field.set(String::new());self.edit=None;}
-                self.commit_edit(edit,&content);
+            if name == "escape" && self.context.is_some() {
+                self.context = None;
+                self.menu_overflow = false;
+                self.context_place = None;
                 return;
             }
-            if ctrl && name=="a" {self.field.select_all();return;}
+            if name == "escape" {
+                self.edit = None;
+                self.rename_target = None;
+                self.context_place = None;
+                return;
+            }
+            if name == "return" || name == "enter" {
+                let content = self.field.text.clone();
+                if !matches!(edit, EditMode::Rename) {
+                    self.field.set(String::new());
+                    self.edit = None;
+                }
+                self.commit_edit(edit, &content);
+                return;
+            }
+            if ctrl && name == "a" {
+                self.field.select_all();
+                return;
+            }
             match name {
-                "tab" if matches!(edit,EditMode::Path)=>self.complete_from_listing(),
-                "backspace"=>self.field.backspace(),
-                "delete"=>self.field.delete(),
-                "left"=>{let to=self.field.caret.saturating_sub(1);self.field.move_caret(to);},
-                "right"=>{let to=self.field.caret+1;self.field.move_caret(to);},
-                "keysym(0xff50)"=>self.field.move_caret(0),
-                "keysym(0xff57)"=>self.field.move_caret(usize::MAX),
-                _=>if let Some(text)=&key.text&& !ctrl && !text.chars().any(char::is_control) {
-                    self.field.insert(text);
-                    // Only typed text completes: after Backspace/Delete the user is removing characters.
-                    if matches!(edit,EditMode::Path) {self.complete_from_listing();}
-                },
+                "tab" if matches!(edit, EditMode::Path) => self.complete_from_listing(),
+                "backspace" => self.field.backspace(),
+                "delete" => self.field.delete(),
+                "left" => {
+                    let to = self.field.caret.saturating_sub(1);
+                    self.field.move_caret(to);
+                }
+                "right" => {
+                    let to = self.field.caret + 1;
+                    self.field.move_caret(to);
+                }
+                "keysym(0xff50)" => self.field.move_caret(0),
+                "keysym(0xff57)" => self.field.move_caret(usize::MAX),
+                _ => {
+                    if let Some(text) = &key.text
+                        && !ctrl
+                        && !text.chars().any(char::is_control)
+                    {
+                        self.field.insert(text);
+                        // Only typed text completes: after Backspace/Delete the user is removing characters.
+                        if matches!(edit, EditMode::Path) {
+                            self.complete_from_listing();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -481,355 +772,621 @@ impl ExplorerApp {
         // (the primary button until Tab moves focus); Escape cancels. Checked before type-ahead so a typed letter
         // under a modal confirmation cannot move the selection behind it.
         if self.dialog.is_some() {
-            let slots=self.dialog.as_ref().map_or([None;4],|dialog|Self::dialog_model(dialog).2);
+            let slots = self
+                .dialog
+                .as_ref()
+                .map_or([None; 4], |dialog| Self::dialog_model(dialog).2);
             match name {
-                "escape"=>self.dialog_action("cancel"),
-                "tab"|"iso_left_tab"=>self.step_dialog_focus(slots,shift||name=="iso_left_tab"),
-                "return"|"enter"|"space"|" "=>if let Some(index)=dialog_focus_slot(&slots,self.dialog_focus) {self.dialog_action(DIALOG_SLOTS[index]);},
-                _=>{},
+                "escape" => self.dialog_action("cancel"),
+                "tab" | "iso_left_tab" => {
+                    self.step_dialog_focus(slots, shift || name == "iso_left_tab")
+                }
+                "return" | "enter" | "space" | " " => {
+                    if let Some(index) = dialog_focus_slot(&slots, self.dialog_focus) {
+                        self.dialog_action(DIALOG_SLOTS[index]);
+                    }
+                }
+                _ => {}
             }
             return;
         }
-        if name=="menu" || name=="keysym(0xff67)" || (name=="f10"&&shift) {
-            let Some(path)=self.selected() else {return};
-            let Some(slot)=(1..=self.visible_rows()).find(|&slot|
-                self.row_entry(slot).is_some_and(|entry|entry.path==path)) else {return};
-            let x=SIDEBAR_WIDTH+8.0;
-            let y=list_top(self.model.tabs.len()>1)+(slot as f32-0.5)*ROW_HEIGHT;
-            self.open_entry_context(path,x,y);
+        if name == "menu" || name == "keysym(0xff67)" || (name == "f10" && shift) {
+            let Some(path) = self.selected() else { return };
+            let Some(slot) = (1..=self.visible_rows())
+                .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
+            else {
+                return;
+            };
+            let x = SIDEBAR_WIDTH + 8.0;
+            let y = list_top(self.model.tabs.len() > 1) + (slot as f32 - 0.5) * ROW_HEIGHT;
+            self.open_entry_context(path, x, y);
             return;
         }
-        if let Some(text)=key.text.as_deref().filter(|t|!ctrl && !alt && t.chars().count()==1 && !t.chars().any(char::is_control)) {
+        if let Some(text) = key
+            .text
+            .as_deref()
+            .filter(|t| !ctrl && !alt && t.chars().count() == 1 && !t.chars().any(char::is_control))
+        {
             self.typeahead(text);
             return;
         }
         match name {
-            "f5"=>self.scan(),
-            "f2"=>self.action_menu("rename"),
-            "delete" if shift || remote::is_remote(self.model.tab().path())=>self.confirm_delete(),
-            "delete"=>self.action_menu("trash"),
-            "return"|"enter" if alt=>if let Some(path)=self.selected(){self.open_properties(path)},
-            "backspace"=>self.history_navigation(flamewm_explorer::Tab::up),
-            "escape"=>{if self.busy {self.cancel_job();return;}
-            if self.search_rows.is_some() {self.clear_search();self.model.status="Search cleared".into();return;}self.context=None;self.menu_overflow=false;self.context_place=None;if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.row_drag=None;self.drop_folder=None;self.spring.reset();self.last_click=None;self.model.tab_mut().clear_selection();},
-            "return"|"enter"=>if let Some(path)=self.selected(){self.open(&path)},
-            "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
-            "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
-            "up" if alt=>self.history_navigation(flamewm_explorer::Tab::up),
-            "l" if ctrl=>self.begin_path_edit(),
-            "d" if alt=>self.begin_path_edit(),
-            "n" if ctrl&&shift=>self.action_menu("newfolder"),
-            "f6"=>self.begin_path_edit(),
-            "f3"|"f" if name=="f3"||ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
-            "tab" if ctrl=>{let count=self.model.tabs.len();if count>1{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}let index=if shift{(self.model.active+count-1)%count}else{(self.model.active+1)%count};if self.model.switch_tab(index){self.scan();}}},
-            "t" if ctrl=>{if self.model.tabs.len()<5{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.new_tab();self.scan();}},
-            "w" if ctrl=>{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.close_tab();self.scan();},
-            "h" if ctrl=>self.toggle_hidden(),
-            "a" if ctrl&&shift=>self.model.tab_mut().invert_selection_filtered(),
-            "a" if ctrl=>self.model.tab_mut().select_all_filtered(),
-            "i" if ctrl=>self.model.tab_mut().invert_selection_filtered(),
-            "space"|" " if ctrl=>if let Some(path)=self.selected() {self.model.tab_mut().toggle_selection(path)},
-            "c" if ctrl&&shift=>self.action_menu("copy_path"),
-            "c" if ctrl=>self.action_menu("copy"),
-            "x" if ctrl=>self.action_menu("cut"),
-            "v" if ctrl=>self.action_menu("paste"),
-            "z" if ctrl&&shift=>self.history_last(false),
-            "z" if ctrl=>self.history_last(true),
-            "y" if ctrl=>self.history_last(false),
-            "up"=>self.step_selection(-1,shift),
-            "down"=>self.step_selection(1,shift),
+            "f5" => self.scan(),
+            "f2" => self.action_menu("rename"),
+            "delete" if shift || remote::is_remote(self.model.tab().path()) => {
+                self.confirm_delete()
+            }
+            "delete" => self.action_menu("trash"),
+            "return" | "enter" if alt => {
+                if let Some(path) = self.selected() {
+                    self.open_properties(path)
+                }
+            }
+            "backspace" => self.history_navigation(flamewm_explorer::Tab::up),
+            "escape" => {
+                if self.busy {
+                    self.cancel_job();
+                    return;
+                }
+                if self.search_rows.is_some() {
+                    self.clear_search();
+                    self.model.status = "Search cleared".into();
+                    return;
+                }
+                self.context = None;
+                self.menu_overflow = false;
+                self.context_place = None;
+                if self.rubber.take().is_some() {
+                    self.model.tab_mut().band_cancel();
+                }
+                self.row_drag = None;
+                self.drop_folder = None;
+                self.spring.reset();
+                self.last_click = None;
+                self.model.tab_mut().clear_selection();
+            }
+            "return" | "enter" => {
+                if let Some(path) = self.selected() {
+                    self.open(&path)
+                }
+            }
+            "left" if alt => self.history_navigation(flamewm_explorer::Tab::back),
+            "right" if alt => self.history_navigation(flamewm_explorer::Tab::forward),
+            "up" if alt => self.history_navigation(flamewm_explorer::Tab::up),
+            "l" if ctrl => self.begin_path_edit(),
+            "d" if alt => self.begin_path_edit(),
+            "n" if ctrl && shift => self.action_menu("newfolder"),
+            "f6" => self.begin_path_edit(),
+            "f3" | "f" if name == "f3" || ctrl => {
+                let text = self.model.tab().search.clone();
+                self.begin_edit(EditMode::Search, text, None);
+            }
+            "tab" if ctrl => {
+                let count = self.model.tabs.len();
+                if count > 1 {
+                    if self.rubber.take().is_some() {
+                        self.model.tab_mut().band_cancel();
+                    }
+                    let index = if shift {
+                        (self.model.active + count - 1) % count
+                    } else {
+                        (self.model.active + 1) % count
+                    };
+                    if self.model.switch_tab(index) {
+                        self.scan();
+                    }
+                }
+            }
+            "t" if ctrl => {
+                if self.model.tabs.len() < 5 {
+                    if self.rubber.take().is_some() {
+                        self.model.tab_mut().band_cancel();
+                    }
+                    self.model.new_tab();
+                    self.scan();
+                }
+            }
+            "w" if ctrl => {
+                if self.rubber.take().is_some() {
+                    self.model.tab_mut().band_cancel();
+                }
+                self.model.close_tab();
+                self.scan();
+            }
+            "h" if ctrl => self.toggle_hidden(),
+            "a" if ctrl && shift => self.model.tab_mut().invert_selection_filtered(),
+            "a" if ctrl => self.model.tab_mut().select_all_filtered(),
+            "i" if ctrl => self.model.tab_mut().invert_selection_filtered(),
+            "space" | " " if ctrl => {
+                if let Some(path) = self.selected() {
+                    self.model.tab_mut().toggle_selection(path)
+                }
+            }
+            "c" if ctrl && shift => self.action_menu("copy_path"),
+            "c" if ctrl => self.action_menu("copy"),
+            "x" if ctrl => self.action_menu("cut"),
+            "v" if ctrl => self.action_menu("paste"),
+            "z" if ctrl && shift => self.history_last(false),
+            "z" if ctrl => self.history_last(true),
+            "y" if ctrl => self.history_last(false),
+            "up" => self.step_selection(-1, shift),
+            "down" => self.step_selection(1, shift),
             // PageUp, PageDown, Home and End have no named keysym in the UI key table, so they arrive as Keysym(0x...).
-            "keysym(0xff55)"=>self.step_selection(-(self.visible_rows() as isize),shift),
-            "keysym(0xff56)"=>self.step_selection(self.visible_rows() as isize,shift),
-            "keysym(0xff50)"=>self.select_index(0,shift),
-            "keysym(0xff57)"=>{let count=self.model.tab().filtered_count();if count>0{self.select_index(count-1,shift);}},
-            _=>{}
+            "keysym(0xff55)" => self.step_selection(-(self.visible_rows() as isize), shift),
+            "keysym(0xff56)" => self.step_selection(self.visible_rows() as isize, shift),
+            "keysym(0xff50)" => self.select_index(0, shift),
+            "keysym(0xff57)" => {
+                let count = self.model.tab().filtered_count();
+                if count > 0 {
+                    self.select_index(count - 1, shift);
+                }
+            }
+            _ => {}
         }
     }
 
     /// Moves dialog focus to the next (or previous) visible button, wrapping at the ends.
-    pub(crate) fn step_dialog_focus(&mut self,slots:[Option<&'static str>;4],reverse:bool){
-        let visible:Vec<usize>=(0..DIALOG_SLOTS.len()).filter(|&i|slots[i].is_some()).collect();
-        let Some(&first)=visible.first() else {return};
-        let current=dialog_focus_slot(&slots,self.dialog_focus).unwrap_or(first);
-        let position=visible.iter().position(|&i|i==current).unwrap_or(0);
-        let next=if reverse {(position+visible.len()-1)%visible.len()} else {(position+1)%visible.len()};
-        self.dialog_focus=visible[next];
+    pub(crate) fn step_dialog_focus(&mut self, slots: [Option<&'static str>; 4], reverse: bool) {
+        let visible: Vec<usize> = (0..DIALOG_SLOTS.len())
+            .filter(|&i| slots[i].is_some())
+            .collect();
+        let Some(&first) = visible.first() else {
+            return;
+        };
+        let current = dialog_focus_slot(&slots, self.dialog_focus).unwrap_or(first);
+        let position = visible.iter().position(|&i| i == current).unwrap_or(0);
+        let next = if reverse {
+            (position + visible.len() - 1) % visible.len()
+        } else {
+            (position + 1) % visible.len()
+        };
+        self.dialog_focus = visible[next];
     }
 
-    pub(crate) fn step_selection(&mut self,delta:isize,extend:bool){
-        let tab=self.model.tab();
-        let count=tab.filtered_count();
-        if count==0{return;}
-        let current=self.selected().as_ref().and_then(|p|tab.visible_index_of(p)).unwrap_or(0);
-        let next=(current as isize+delta).clamp(0,count as isize-1) as usize;
-        self.select_index(next,extend);
+    pub(crate) fn step_selection(&mut self, delta: isize, extend: bool) {
+        let tab = self.model.tab();
+        let count = tab.filtered_count();
+        if count == 0 {
+            return;
+        }
+        let current = self
+            .selected()
+            .as_ref()
+            .and_then(|p| tab.visible_index_of(p))
+            .unwrap_or(0);
+        let next = (current as isize + delta).clamp(0, count as isize - 1) as usize;
+        self.select_index(next, extend);
     }
 
     /// Select the filtered row at `index` and scroll the window just enough to show it.
-    pub(crate) fn select_index(&mut self,index:usize,extend:bool){
-        let rows=self.visible_rows();
-        let tab=self.model.tab();
-        let Some(path)=tab.visible_nth(index).map(|entry|entry.path.clone()) else {return};
-        let tab=self.model.tab_mut();
-        if extend {tab.select_range_to(path)}else{tab.select_one(path)}
-        tab.reveal(index,rows);
+    pub(crate) fn select_index(&mut self, index: usize, extend: bool) {
+        let rows = self.visible_rows();
+        let tab = self.model.tab();
+        let Some(path) = tab.visible_nth(index).map(|entry| entry.path.clone()) else {
+            return;
+        };
+        let tab = self.model.tab_mut();
+        if extend {
+            tab.select_range_to(path)
+        } else {
+            tab.select_one(path)
+        }
+        tab.reveal(index, rows);
     }
 
-    pub(crate) fn wake(&mut self,event:WorkerResult){
+    pub(crate) fn wake(&mut self, event: WorkerResult) {
         // A glide tick repaints only the rows; every other worker message can change chrome or the
         // listing and advances the projection revision.
-        if !matches!(&event,WorkerResult::ScrollTick) {super::projection::note_state_change();}
+        if !matches!(&event, WorkerResult::ScrollTick) {
+            super::projection::note_state_change();
+        }
         match event {
-            WorkerResult::ChooserReady{request,chooser}=>{
-                if request!=self.chooser_request || !self.chooser_loading {return;}
-                self.chooser_loading=false;
-                match chooser {
-                    Ok(chooser)=>self.chooser=Some(chooser),
-                    Err(error)=>self.model.status=format!("Open With: {error}"),
+            WorkerResult::ChooserReady { request, chooser } => {
+                if request != self.chooser_request || !self.chooser_loading {
+                    return;
                 }
-            },
-            WorkerResult::Converted(outcome)=>self.conversion_finished(outcome),
-            WorkerResult::ExtractedHere(outcome)=>self.extract_here_finished(outcome),
-            WorkerResult::DefaultSaved(outcome)=>{
-                if let Err(error)=outcome {self.model.status=format!("MIME default was not saved: {error}");}
-            },
-            WorkerResult::ScanBatch{generation,path,first,entries}=>{
+                self.chooser_loading = false;
+                match chooser {
+                    Ok(chooser) => self.chooser = Some(chooser),
+                    Err(error) => self.model.status = format!("Open With: {error}"),
+                }
+            }
+            WorkerResult::Converted(outcome) => self.conversion_finished(outcome),
+            WorkerResult::ExtractedHere(outcome) => self.extract_here_finished(outcome),
+            WorkerResult::DefaultSaved(outcome) => {
+                if let Err(error) = outcome {
+                    self.model.status = format!("MIME default was not saved: {error}");
+                }
+            }
+            WorkerResult::ScanBatch {
+                generation,
+                path,
+                first,
+                entries,
+            } => {
                 // Rows of a load in progress; the final `Scanned` replaces them with the complete sorted listing.
-                if self.pending_navigation.is_none() {self.model.append_scan(generation,&path,first,entries);}
-            },
-            WorkerResult::Facts{generation,path,entries}=>{
+                if self.pending_navigation.is_none() {
+                    self.model.append_scan(generation, &path, first, entries);
+                }
+            }
+            WorkerResult::Facts {
+                generation,
+                path,
+                entries,
+            } => {
                 // Lazy metadata for the rows already on screen; the worker sends it after `Scanned`.
-                if self.pending_navigation.is_none() {self.model.apply_facts(generation,&path,entries,self.column_sort);}
-            },
-            WorkerResult::Scanned{generation,path,entries}=>{
-                let matches_pending=self.pending_navigation.as_ref().is_some_and(|(g,tab,candidate)|*g==generation && *tab==self.model.active && candidate.path()==path);
+                if self.pending_navigation.is_none() {
+                    self.model
+                        .apply_facts(generation, &path, entries, self.column_sort);
+                }
+            }
+            WorkerResult::Scanned {
+                generation,
+                path,
+                entries,
+            } => {
+                let matches_pending =
+                    self.pending_navigation
+                        .as_ref()
+                        .is_some_and(|(g, tab, candidate)| {
+                            *g == generation
+                                && *tab == self.model.active
+                                && candidate.path() == path
+                        });
                 if matches_pending {
-                    let Some((_,_,candidate))=self.pending_navigation.take() else {return;};
+                    let Some((_, _, candidate)) = self.pending_navigation.take() else {
+                        return;
+                    };
                     match entries {
-                        Ok(items)=>{
+                        Ok(items) => {
                             self.clear_search();
-                            *self.model.tab_mut()=candidate;
-                            self.model.apply_listing(generation,&path,Ok(items),self.column_sort);
-                            if !view::is_sorted_by(&self.model.tab().entries,self.column_sort) {self.model.tab_mut().sort_entries(self.column_sort);}
+                            *self.model.tab_mut() = candidate;
+                            self.model.apply_listing(
+                                generation,
+                                &path,
+                                Ok(items),
+                                self.column_sort,
+                            );
+                            if !view::is_sorted_by(&self.model.tab().entries, self.column_sort) {
+                                self.model.tab_mut().sort_entries(self.column_sort);
+                            }
                             self.request_listing();
-                        },
-                        Err(error)=>{
-                            self.model.tab_mut().loading=false;
-                            if self.pending_directory_dirty {self.request_listing();}
-                            self.model.status=format!("Cannot read directory: {error}");
+                        }
+                        Err(error) => {
+                            self.model.tab_mut().loading = false;
+                            if self.pending_directory_dirty {
+                                self.request_listing();
+                            }
+                            self.model.status = format!("Cannot read directory: {error}");
                             // Double-click, Enter, breadcrumbs and the sidebar all land here: explain the refusal.
                             if flamewm_explorer::access::is_access_error(error.kind()) {
-                                self.open_access_dialog(&path,error.kind(),flamewm_explorer::access::Operation::Open);
+                                self.open_access_dialog(
+                                    &path,
+                                    error.kind(),
+                                    flamewm_explorer::access::Operation::Open,
+                                );
                             }
-                        },
+                        }
                     }
                     return;
                 }
-                let vanished=entries.as_ref().is_err_and(|error|error.kind()==std::io::ErrorKind::NotFound);
+                let vanished = entries
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
                 // A refused first load (startup into a locked folder, or a refresh that finds it locked) explains itself too.
-                let refused=entries.as_ref().err().map(std::io::Error::kind).filter(|kind|flamewm_explorer::access::is_access_error(*kind));
+                let refused = entries
+                    .as_ref()
+                    .err()
+                    .map(std::io::Error::kind)
+                    .filter(|kind| flamewm_explorer::access::is_access_error(*kind));
                 // A current live refresh whose complete listing is already on screen (same rows, same order,
                 // same name, kind, size, time and lock: `listing_unchanged` compares every `Entry` field) would
                 // make `apply_refresh` a no-op. Skip the merge and the repaint, and end the load the way
                 // `apply_listing` does for a current `Ok` listing. The sort check keeps the fresh order equal
                 // to the display order (otherwise `apply_refresh` replaces rather than merges). Stale generations
                 // and other folders still take the `apply_listing` path, which ignores them.
-                if let Ok(items)=&entries
-                    && generation==self.model.generation && path==*self.model.tab().path()
+                if let Ok(items) = &entries
+                    && generation == self.model.generation
+                    && path == *self.model.tab().path()
                     && !self.model.tab().streaming
-                    && view::is_sorted_by(items,self.column_sort)
-                    && flamewm_explorer::refresh::listing_unchanged(&self.model.tab().entries,items)
+                    && view::is_sorted_by(items, self.column_sort)
+                    && flamewm_explorer::refresh::listing_unchanged(
+                        &self.model.tab().entries,
+                        items,
+                    )
                 {
-                    self.model.tab_mut().loading=false;
+                    self.model.tab_mut().loading = false;
                     self.model.status.clear();
                     return;
                 }
-                let applied=self.model.apply_listing(generation,&path,entries,self.column_sort);
+                let applied =
+                    self.model
+                        .apply_listing(generation, &path, entries, self.column_sort);
                 if applied {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
-                    let tab=self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries,self.column_sort) {tab.sort_entries(self.column_sort);}
-                }
-                if let Some(kind)=refused && applied && path==*self.model.tab().path() && self.dialog.is_none() {
-                    self.open_access_dialog(&path,kind,flamewm_explorer::access::Operation::Open);
-                }
-                // A removed device or folder falls back to Home with a visible notice.
-                if applied && vanished && path==*self.model.tab().path() && path!=home_dir() {
-                    let home=home_dir();
-                    let mut candidate=self.model.tab().clone();
-                    candidate.replace_current(home);
-                    self.scan_candidate(candidate);
-                    self.activity=Some(format!("{} is no longer available; opened Home",path.display()));
-                }
-            },
-            WorkerResult::RemoteRows{generation,path,mut rows}=>{
-                // Local listings filter hidden names in `list_directory`; remote chunks are filtered here.
-                if !self.model.hidden {rows.retain(|entry|!entry.name.starts_with('.'));}
-                if self.model.append_listing(generation,&path,rows) {
-                    // Servers usually return rows already in order: the sortedness scan is O(n) where
-                    // the unconditional sort was O(n log n) and ran again for every appended chunk.
-                    let tab=self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries,self.column_sort) {tab.sort_entries(self.column_sort);}
-                }
-            },
-            WorkerResult::RemoteDone{generation,path,failure}=>{
-                if self.model.finish_listing(generation,&path) {
-                    match failure {
-                        Some(message)=>self.model.status=message,
-                        None=>if let Some(url)=remote::url_of(&path) {
-                            remote::remember(&mut self.remote_recent,&url);
-                            self.save_remote_recent();
-                        },
+                    let tab = self.model.tab_mut();
+                    if !view::is_sorted_by(&tab.entries, self.column_sort) {
+                        tab.sort_entries(self.column_sort);
                     }
                 }
+                if let Some(kind) = refused
+                    && applied
+                    && path == *self.model.tab().path()
+                    && self.dialog.is_none()
+                {
+                    self.open_access_dialog(&path, kind, flamewm_explorer::access::Operation::Open);
+                }
+                // A removed device or folder falls back to Home with a visible notice.
+                if applied && vanished && path == *self.model.tab().path() && path != home_dir() {
+                    let home = home_dir();
+                    let mut candidate = self.model.tab().clone();
+                    candidate.replace_current(home);
+                    self.scan_candidate(candidate);
+                    self.activity = Some(format!(
+                        "{} is no longer available; opened Home",
+                        path.display()
+                    ));
+                }
+            }
+            WorkerResult::RemoteRows {
+                generation,
+                path,
+                mut rows,
+            } => {
+                // Local listings filter hidden names in `list_directory`; remote chunks are filtered here.
+                if !self.model.hidden {
+                    rows.retain(|entry| !entry.name.starts_with('.'));
+                }
+                if self.model.append_listing(generation, &path, rows) {
+                    // Servers usually return rows already in order: the sortedness scan is O(n) where
+                    // the unconditional sort was O(n log n) and ran again for every appended chunk.
+                    let tab = self.model.tab_mut();
+                    if !view::is_sorted_by(&tab.entries, self.column_sort) {
+                        tab.sort_entries(self.column_sort);
+                    }
+                }
+            }
+            WorkerResult::RemoteDone {
+                generation,
+                path,
+                failure,
+            } => {
+                if self.model.finish_listing(generation, &path) {
+                    match failure {
+                        Some(message) => self.model.status = message,
+                        None => {
+                            if let Some(url) = remote::url_of(&path) {
+                                remote::remember(&mut self.remote_recent, &url);
+                                self.save_remote_recent();
+                            }
+                        }
+                    }
+                }
+            }
+            WorkerResult::RemoteBlocked {
+                generation,
+                path,
+                error,
+            } => {
+                if self.model.finish_listing(generation, &path) {
+                    self.remote_blocked(path, error);
+                }
+            }
+            WorkerResult::HostKeyProbed { url, result } => match result {
+                Ok(prompt) => {
+                    if let Some(Dialog::HostKey {
+                        url: open,
+                        prompt: slot,
+                    }) = self.dialog.as_mut()
+                        && open.to_string() == url.to_string()
+                    {
+                        *slot = Some(prompt);
+                        self.model.status =
+                            "Host key received: compare the fingerprint before trusting".into();
+                    }
+                }
+                Err(message) => {
+                    if matches!(self.dialog, Some(Dialog::HostKey { .. })) {
+                        self.dialog = None;
+                    }
+                    self.model.status = message;
+                }
             },
-            WorkerResult::RemoteBlocked{generation,path,error}=>{
-                if self.model.finish_listing(generation,&path) {self.remote_blocked(path,error);}
+            WorkerResult::HostKeyTrusted { url, result } => match result {
+                Ok(()) => {
+                    self.model.status = "Host key saved; connecting…".into();
+                    if self.tab_shows(&url) {
+                        self.scan();
+                    }
+                }
+                Err(message) => self.model.status = message,
             },
-            WorkerResult::HostKeyProbed{url,result}=>match result {
-                Ok(prompt)=>if let Some(Dialog::HostKey{url:open,prompt:slot})=self.dialog.as_mut()
-                    && open.to_string()==url.to_string() {*slot=Some(prompt);self.model.status="Host key received: compare the fingerprint before trusting".into();},
-                Err(message)=>{
-                    if matches!(self.dialog,Some(Dialog::HostKey{..})) {self.dialog=None;}
-                    self.model.status=message;
-                },
+            WorkerResult::RemoteDownloaded(result) => match result {
+                Ok(local) => self.open(&local),
+                Err(message) => self.model.status = message,
             },
-            WorkerResult::HostKeyTrusted{url,result}=>match result {
-                Ok(())=>{
-                    self.model.status="Host key saved; connecting…".into();
-                    if self.tab_shows(&url) {self.scan();}
-                },
-                Err(message)=>self.model.status=message,
-            },
-            WorkerResult::RemoteDownloaded(result)=>match result {
-                Ok(local)=>self.open(&local),
-                Err(message)=>self.model.status=message,
-            },
-            WorkerResult::DirChanged(names)=>{
+            WorkerResult::DirChanged(names) => {
                 // Deferred changes keep the dirty flag and their names: uncover, or the next listing,
                 // consumes them. A busy or dialog-blocked change used to be dropped, leaving a stale listing.
                 self.note_directory_change(names);
-                if !flamewm_explorer::refresh::defer_directory_change(self.hidden.is_hidden(),self.pending_navigation.is_some(),self.busy,self.dialog.is_some()) {self.request_listing();}
-            },
-            WorkerResult::ScrollTick=>self.step_scroll(),
-            WorkerResult::ResizeFlush=>self.flush_resize(),
-            WorkerResult::SpringLoadDue{generation}=>self.spring_due(generation),
-            WorkerResult::HiddenCacheDue=>{
-                let now=Instant::now();
-                if let Some(queue)=self.thumb_queue.as_ref() {
-                    let _=self.hidden.check(now,&mut self.thumbs.borrow_mut(),queue);
+                if !flamewm_explorer::refresh::defer_directory_change(
+                    self.hidden.is_hidden(),
+                    self.pending_navigation.is_some(),
+                    self.busy,
+                    self.dialog.is_some(),
+                ) {
+                    self.request_listing();
+                }
+            }
+            WorkerResult::ScrollTick => self.step_scroll(),
+            WorkerResult::ResizeFlush => self.flush_resize(),
+            WorkerResult::SpringLoadDue { generation } => self.spring_due(generation),
+            WorkerResult::HiddenCacheDue => {
+                let now = Instant::now();
+                if let Some(queue) = self.thumb_queue.as_ref() {
+                    let _ = self.hidden.check(now, &mut self.thumbs.borrow_mut(), queue);
                 }
                 // The grace has elapsed for this covered period (dropped now, or dropped earlier): park the
                 // display-only scans too. `is_due` covers a run without a thumbnail queue.
-                if self.hidden.is_dropped() || self.hidden.is_due(now) {self.set_display_scans_paused(true);}
-            },
+                if self.hidden.is_dropped() || self.hidden.is_due(now) {
+                    self.set_display_scans_paused(true);
+                }
+            }
             // A decode that finished after the grace dropped the cache is not cached: a covered window holds no
             // pixels. Its key leaves the pending set, so the uncover projection requests it again.
-            WorkerResult::Thumbnail{key,pixels}=>{
-                let mut cache=self.thumbs.borrow_mut();
-                if self.hidden.is_dropped() {cache.discard(&key);} else {cache.complete(key,pixels);}
-            },
-            WorkerResult::SearchTick=>self.take_search_results(),
-            WorkerResult::Properties(result)=>self.show_properties(result),
-            WorkerResult::SizeReady{path,bytes}=>{
-                if let Some(Dialog::Properties{props,size,..})=self.dialog.as_mut()
-                    && props.path==path {*size=Some(bytes.unwrap_or(0));}
-            },
-            WorkerResult::Places{generation,list}=>{
-                if generation==self.places_gen {self.places=list;}
-            },
-            WorkerResult::DevicesChanged=>{self.reload_places_async();self.refresh_devices();},
-            WorkerResult::Devices(devices)=>{
-                if self.unmounted!=devices {self.unmounted=devices;self.reload_places_async();}
-            },
-            // Free space sampled on a worker: the projection only reads the cache.
-            WorkerResult::Space{path,value}=>self.space.borrow_mut().store(path,value,Instant::now()),
-            WorkerResult::DeviceDone(outcome)=>{
-                let message=outcome.unwrap_or_else(|error|error);
-                self.model.status.clone_from(&message);
-                self.activity=Some(message);
+            WorkerResult::Thumbnail { key, pixels } => {
+                let mut cache = self.thumbs.borrow_mut();
+                if self.hidden.is_dropped() {
+                    cache.discard(&key);
+                } else {
+                    cache.complete(key, pixels);
+                }
+            }
+            WorkerResult::SearchTick => self.take_search_results(),
+            WorkerResult::Properties(result) => self.show_properties(result),
+            WorkerResult::SizeReady { path, bytes } => {
+                if let Some(Dialog::Properties { props, size, .. }) = self.dialog.as_mut()
+                    && props.path == path
+                {
+                    *size = Some(bytes.unwrap_or(0));
+                }
+            }
+            WorkerResult::Places { generation, list } => {
+                if generation == self.places_gen {
+                    self.places = list;
+                }
+            }
+            WorkerResult::DevicesChanged => {
                 self.reload_places_async();
                 self.refresh_devices();
-            },
+            }
+            WorkerResult::Devices(devices) => {
+                if self.unmounted != devices {
+                    self.unmounted = devices;
+                    self.reload_places_async();
+                }
+            }
+            // Free space sampled on a worker: the projection only reads the cache.
+            WorkerResult::Space { path, value } => {
+                self.space.borrow_mut().store(path, value, Instant::now())
+            }
+            WorkerResult::DeviceDone(outcome) => {
+                let message = outcome.unwrap_or_else(|error| error);
+                self.model.status.clone_from(&message);
+                self.activity = Some(message);
+                self.reload_places_async();
+                self.refresh_devices();
+            }
             // The worker owns the counters; the UI stores the latest snapshot and
             // repaints. A cancel intent already shown locally wins over a stale
             // running snapshot that was queued before the token was observed.
-            WorkerResult::Progress(snapshot)=>{
-                let mut snapshot=*snapshot;
+            WorkerResult::Progress(snapshot) => {
+                let mut snapshot = *snapshot;
                 if self.cancel.is_cancelled() && !snapshot.is_finished() {
-                    snapshot.state=JobState::Cancelling;
+                    snapshot.state = JobState::Cancelling;
                 }
                 self.publish_task_progress(&snapshot);
-                self.progress=Some(snapshot);
-            },
-            WorkerResult::BatchCompleted{report,action,cut_sources}=>{
+                self.progress = Some(snapshot);
+            }
+            WorkerResult::BatchCompleted {
+                report,
+                action,
+                cut_sources,
+            } => {
                 self.finish_task_progress();
-                self.busy=false;
-                self.cancel=CancellationToken::new();
-                if let Some(sources)=cut_sources.as_ref() {
+                self.busy = false;
+                self.cancel = CancellationToken::new();
+                if let Some(sources) = cut_sources.as_ref() {
                     // Partial moves keep only the failed sources for a safe retry; the system list is spent.
-                    self.model.clipboard=settle_cut(self.model.clipboard.take(),sources,report.failed_sources.clone());
-                    self.system_spent=Some(sources.clone());
+                    self.model.clipboard = settle_cut(
+                        self.model.clipboard.take(),
+                        sources,
+                        report.failed_sources.clone(),
+                    );
+                    self.system_spent = Some(sources.clone());
                 }
-                self.progress=None;
-                if report.completed>0 {self.scan();}
-                let summary=report.message(action);
-                self.activity=Some(summary.clone());
-                self.model.status=summary;
-                self.access_from_batch(&report,action);
-                if report.completed>0 {
-                    let title=if report.failed>0 {"File operation partially completed"}else{"File operation completed"};
-                    let mut command=Command::new("notify-send");
-                    command.arg("--app-name=FlameWM Explorer")
-                        .arg(title).arg(format!("{} succeeded, {} failed",report.completed,report.failed));
-                    let _=flamewm_applications::spawn_reaped(&mut command);
+                self.progress = None;
+                if report.completed > 0 {
+                    self.scan();
+                }
+                let summary = report.message(action);
+                self.activity = Some(summary.clone());
+                self.model.status = summary;
+                self.access_from_batch(&report, action);
+                if report.completed > 0 {
+                    let title = if report.failed > 0 {
+                        "File operation partially completed"
+                    } else {
+                        "File operation completed"
+                    };
+                    let mut command = Command::new("notify-send");
+                    command
+                        .arg("--app-name=FlameWM Explorer")
+                        .arg(title)
+                        .arg(format!(
+                            "{} succeeded, {} failed",
+                            report.completed, report.failed
+                        ));
+                    let _ = flamewm_applications::spawn_reaped(&mut command);
                 }
             }
-            WorkerResult::PasteResolved(resolved)=>self.apply_paste(resolved),
-            WorkerResult::PermissionsFixed{path,origin,result}=>self.permissions_fixed(path,origin,result),
-            WorkerResult::TransferChecked{sources,directory,move_it,count}=>self.transfer_checked(sources,directory,move_it,count),
-            WorkerResult::OpenResolved{path,result}=>{
+            WorkerResult::PasteResolved(resolved) => self.apply_paste(resolved),
+            WorkerResult::PermissionsFixed {
+                path,
+                origin,
+                result,
+            } => self.permissions_fixed(path, origin, result),
+            WorkerResult::TransferChecked {
+                sources,
+                directory,
+                move_it,
+                count,
+            } => self.transfer_checked(sources, directory, move_it, count),
+            WorkerResult::OpenResolved { path, result } => {
                 // The "Opening…" status set by navigation is only ever cleared here.
-                if self.model.status=="Opening…" {self.model.status.clear();}
-                match result {
-                    Ok(true)=>{},
-                    Ok(false)=>self.request_open_with(path),
-                    Err(e)=>self.model.status=format!("Open failed: {e}"),
+                if self.model.status == "Opening…" {
+                    self.model.status.clear();
                 }
-            },
-            WorkerResult::Completed(result)=>{
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.request_open_with(path),
+                    Err(e) => self.model.status = format!("Open failed: {e}"),
+                }
+            }
+            WorkerResult::Completed(result) => {
                 self.finish_task_progress();
-                self.busy=false;
-                let good=result.is_ok();
-                let message=result.unwrap_or_else(|e|e);
+                self.busy = false;
+                let good = result.is_ok();
+                let message = result.unwrap_or_else(|e| e);
                 self.model.status.clone_from(&message);
-                self.progress=None;
+                self.progress = None;
                 if good {
-                    let mut command=Command::new("notify-send");
-                    command.arg("--app-name=FlameWM Explorer").arg("File operation completed");
-                    if let Err(e)=flamewm_applications::spawn_reaped(&mut command) {
+                    let mut command = Command::new("notify-send");
+                    command
+                        .arg("--app-name=FlameWM Explorer")
+                        .arg("File operation completed");
+                    if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
                         eprintln!("flamewm-explorer: notification unavailable: {e}");
                     }
                     self.scan();
                 }
-                self.activity=Some(message);
+                self.activity = Some(message);
             }
-            WorkerResult::RenameCompleted(result)=>{
-                self.busy=false;
-                self.progress=None;
+            WorkerResult::RenameCompleted(result) => {
+                self.busy = false;
+                self.progress = None;
                 match result {
-                    Ok(message)=>{
-                        self.model.status=message.clone();
-                        self.activity=Some(message);
-                        self.edit=None;
-                        self.rename_target=None;
+                    Ok(message) => {
+                        self.model.status = message.clone();
+                        self.activity = Some(message);
+                        self.edit = None;
+                        self.rename_target = None;
                         self.scan();
-                    },
-                    Err(error)=>{
-                        self.model.status=format!("Rename failed: {error}");
-                    },
+                    }
+                    Err(error) => {
+                        self.model.status = format!("Rename failed: {error}");
+                    }
                 }
             }
         }

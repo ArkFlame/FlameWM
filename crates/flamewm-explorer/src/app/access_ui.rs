@@ -49,10 +49,19 @@ impl ExplorerApp {
                     .spawn(move || {
                         let mut wake = wake;
                         let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
-                        send_wake(&mut wake, &tx, WorkerResult::PermissionsFixed { path, origin, result });
+                        send_wake(
+                            &mut wake,
+                            &tx,
+                            WorkerResult::PermissionsFixed {
+                                path,
+                                origin,
+                                result,
+                            },
+                        );
                     });
                 if let Err(error) = spawned {
-                    self.model.status = format!("Fix permissions failed: could not start worker: {error}");
+                    self.model.status =
+                        format!("Fix permissions failed: could not start worker: {error}");
                 }
             }
             Fix::TakeOwnership | Fix::DeleteAsAdministrator => {
@@ -75,7 +84,12 @@ impl ExplorerApp {
         }
     }
     /// Outcome of "Fix permissions": enters the folder on success, otherwise keeps the error in the status.
-    pub(crate) fn permissions_fixed(&mut self, path: PathBuf, origin: PathBuf, result: Result<(), String>) {
+    pub(crate) fn permissions_fixed(
+        &mut self,
+        path: PathBuf,
+        origin: PathBuf,
+        result: Result<(), String>,
+    ) {
         match result {
             Ok(()) => {
                 self.model.status = format!("Permissions fixed: {}", path.display());
@@ -90,22 +104,32 @@ impl ExplorerApp {
 
     /// Routes a failed local create/rename (text-only result) to the popup. Returns true when shown.
     #[allow(dead_code)] // no caller wired yet; the text-only completion route is not connected
-    pub(crate) fn access_from_completed(&mut self,message:&str)->bool {
-        if !access::message_is_access_denied(message) {return false;}
-        let Some((path,operation))=self.op_path.take() else {return false};
-        let kind=if message.to_ascii_lowercase().contains("read-only") {std::io::ErrorKind::ReadOnlyFilesystem} else {std::io::ErrorKind::PermissionDenied};
-        self.open_access_dialog(&path,kind,operation);
+    pub(crate) fn access_from_completed(&mut self, message: &str) -> bool {
+        if !access::message_is_access_denied(message) {
+            return false;
+        }
+        let Some((path, operation)) = self.op_path.take() else {
+            return false;
+        };
+        let kind = if message.to_ascii_lowercase().contains("read-only") {
+            std::io::ErrorKind::ReadOnlyFilesystem
+        } else {
+            std::io::ErrorKind::PermissionDenied
+        };
+        self.open_access_dialog(&path, kind, operation);
         true
     }
 
     /// Routes the first permission refusal of a batch (delete, trash, paste, drop) to the popup.
     /// Removals diagnose the entry itself; copies and moves diagnose the folder they write into.
-    pub(crate) fn access_from_batch(&mut self,report:&BatchReport,action:&str) {
-        let Some((source,kind))=report.first_access_denied.clone() else {return};
-        let (target,operation)=match action {
-            "Deleted"|"Trashed"|"Emptied Trash"=>(source,Operation::Delete),
-            _=>(self.model.tab().path().to_path_buf(),Operation::Open),
+    pub(crate) fn access_from_batch(&mut self, report: &BatchReport, action: &str) {
+        let Some((source, kind)) = report.first_access_denied.clone() else {
+            return;
         };
-        self.open_access_dialog(&target,kind,operation);
+        let (target, operation) = match action {
+            "Deleted" | "Trashed" | "Emptied Trash" => (source, Operation::Delete),
+            _ => (self.model.tab().path().to_path_buf(), Operation::Open),
+        };
+        self.open_access_dialog(&target, kind, operation);
     }
 }

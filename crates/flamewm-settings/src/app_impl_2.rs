@@ -1135,7 +1135,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     output.connector
                 ),
             )?;
-            let mode = output.modes.iter().find(|mode| mode.id == output.current_mode);
+            let mode = output
+                .modes
+                .iter()
+                .find(|mode| mode.id == output.current_mode);
             let resolution = mode.map_or(output.geometry.size(), |mode| mode.resolution);
             let summary = if shown {
                 let refresh = mode

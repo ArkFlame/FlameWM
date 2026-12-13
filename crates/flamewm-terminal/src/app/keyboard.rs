@@ -45,10 +45,7 @@ impl App {
         let mods = Mods::from_names(event.modifiers.iter());
         let shortcut = keys::shortcut(&event.key, mods);
         if let Some(shortcut) = shortcut
-            && !matches!(
-                shortcut,
-                Shortcut::SelectAll | Shortcut::ClearScrollback
-            )
+            && !matches!(shortcut, Shortcut::SelectAll | Shortcut::ClearScrollback)
         {
             self.shortcut(shortcut);
             return;
