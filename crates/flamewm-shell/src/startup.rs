@@ -821,18 +821,23 @@ pub(super) fn execute() -> Result<(), String> {
                 let battery_state = {
                     let state = tick_state.borrow();
                     let power = &state.shell.snapshot().system.power;
-                    (
-                        power.percent.min(100),
-                        power.state == flamewm_api::system::PowerState::Charging,
-                    )
+                    (power.percent.min(100), power.state)
                 };
                 if battery_tooltip_projected != Some(battery_state) {
                     let panels = tick_state.borrow().surfaces.panel_handles();
                     let mut projected = true;
-                    let tooltip = if battery_state.1 {
-                        format!("Battery: {}% (charging)", battery_state.0)
-                    } else {
-                        format!("Battery: {}%", battery_state.0)
+                    let tooltip = match battery_state.1 {
+                        flamewm_api::system::PowerState::Charging => {
+                            format!("Battery: {}% (charging)", battery_state.0)
+                        }
+                        flamewm_api::system::PowerState::Discharging => {
+                            format!("Battery: {}%", battery_state.0)
+                        }
+                        other => format!(
+                            "Battery: {}% ({})",
+                            battery_state.0,
+                            crate::taskbar::status::battery::state_text(other).to_lowercase()
+                        ),
                     };
                     for panel in panels {
                         if let Err(error) = runtime.with_document(panel, |document| {
