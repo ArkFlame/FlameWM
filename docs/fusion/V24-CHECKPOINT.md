@@ -49,6 +49,7 @@ PUSH 77-84: succeeded through `f36d389` (watch, build tree recursion, publish).
 PUSH 85-94: succeeded through `b83274d` (build staging/publish, canonical overlap).
 PUSH 95-100: succeeded through `0e40858` (settings tokens, secondary css,
 lock rerun_tree, artifact parity).
+PUSH 101-103: succeeded through `e88ef3f` (codec gates, tick BT stop).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
 Deferred fixture: power.rs mapping tests expect raw 5/6 Unknown (now Charging/Discharging).
