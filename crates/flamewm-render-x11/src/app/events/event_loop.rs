@@ -411,7 +411,7 @@ impl X11App {
                     // Grab transitions (pointer or keyboard grab, menus) are not focus loss, and focus
                     // moving into a child window of ours is not loss either.
                     if focus_out_is_focus_loss(focus.mode, focus.detail) {
-                        self.pending_focus_lost = true;
+                        self.pending_focus = Some(false);
                         // A press in progress can lose its release to focus loss: end it now as a
                         // lost release at the last known pointer position.
                         if let Some(button) = self.pointer_button {
@@ -431,6 +431,15 @@ impl X11App {
                             )?;
                             self.mark_input_repaint();
                         }
+                    }
+                }
+                FOCUS_IN => {
+                    // SAFETY: type_ selects the XFocusChangeEvent variant of the union.
+                    let focus = unsafe { event.xfocus };
+                    // The exact mirror of the loss filter: a grab (menu, pointer grab) is not a
+                    // real focus gain, and focus moving to a child window is not a gain either.
+                    if focus_in_is_focus_gain(focus.mode, focus.detail) {
+                        self.pending_focus = Some(true);
                     }
                 }
                 MAP_NOTIFY => {
@@ -1111,9 +1120,14 @@ impl X11App {
                 // The settled-size hand-off latches a full repaint: paint it here, once.
                 unsafe { self.redraw_if_dirty(document)? };
             }
-            if std::mem::take(&mut self.pending_focus_lost) {
-                let focus_lost = ActionEvent {
-                    action: WINDOW_FOCUS_LOST_ACTION.to_string(),
+            if let Some(gained) = self.pending_focus.take() {
+                let action = if gained {
+                    WINDOW_FOCUS_GAINED_ACTION
+                } else {
+                    WINDOW_FOCUS_LOST_ACTION
+                };
+                let focus = ActionEvent {
+                    action: action.to_string(),
                     phase: flamewm_render_core::ActionPhase::Release,
                     button: 0,
                     modifiers: 0,
@@ -1123,7 +1137,7 @@ impl X11App {
                     time_ms: 0,
                     text: None,
                 };
-                on_action(&focus_lost, document)?;
+                on_action(&focus, document)?;
             }
             if let Some(obscured) = self.pending_visibility.take() {
                 let visibility = ActionEvent {
@@ -1174,6 +1188,12 @@ pub(crate) fn hover_dispatch_needed(hover_changed: bool, owner_tracks_position: 
 /// Whether a FocusOut is a real loss of keyboard focus. Grab modes (NotifyGrab, NotifyWhileGrabbed)
 /// are temporary pointer/keyboard grabs, and NotifyInferior means focus went to a child window.
 pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
+    mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
+}
+
+/// Whether a FocusIn is a real focus gain: grabs and child-window focus are excluded, exactly
+/// like `focus_out_is_focus_loss`.
+pub(crate) fn focus_in_is_focus_gain(mode: c_int, detail: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
 }
 

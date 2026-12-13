@@ -427,8 +427,10 @@ pub(crate) struct X11App {
     pub(crate) state_hidden: bool,
     pub(crate) net_wm_state: Atom,
     pub(crate) net_wm_state_hidden: Atom,
-    /// A FocusOut that is a real focus loss (not a grab), dispatched once per loop turn.
-    pub(crate) pending_focus_lost: bool,
+    /// Last real focus change of this loop turn (not a grab): `Some(true)` gained, `Some(false)`
+    /// lost. One slot keeps the newest event when both arrive in one batch, so the delivered
+    /// action always matches the final focus state.
+    pub(crate) pending_focus: Option<bool>,
     /// When a throttled live window backdrop refresh is due.
     pub(crate) backdrop_deadline: Option<std::time::Instant>,
     /// Reused ARGB upload target for text shadows: (pixmap, capacity width, capacity height, bytes).
@@ -934,7 +936,7 @@ impl X11App {
             } else {
                 0
             },
-            pending_focus_lost: false,
+            pending_focus: None,
             backdrop_deadline: None,
             shadow_pixmap: None,
             shadow_images: Default::default(),

@@ -501,7 +501,7 @@ pub fn main() -> Result<(), String> {
                     UiControllerEvent::Key(key) => handle_desktop_key(key, document, &mut state),
                     UiControllerEvent::Resized { .. } => Ok(()),
                     UiControllerEvent::Drag(drag) => handle_desktop_drag(drag, &mut state),
-                    UiControllerEvent::FocusLost => Ok(()),
+                    UiControllerEvent::FocusLost | UiControllerEvent::FocusGained => Ok(()),
                     UiControllerEvent::Visibility { obscured } => {
                         if *obscured {
                             state.downloads.suspend_wake();

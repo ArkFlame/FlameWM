@@ -907,7 +907,8 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
                 }
                 UiControllerEvent::Drag(_)
                 | UiControllerEvent::Resized { .. }
-                | UiControllerEvent::FocusLost => {}
+                | UiControllerEvent::FocusLost
+                | UiControllerEvent::FocusGained => {}
             }
             app.paint(doc)
         },

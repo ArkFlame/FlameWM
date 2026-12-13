@@ -26,6 +26,9 @@ pub const WINDOW_RESIZE_ACTION: &str = "__flamewm.window.resize";
 pub const WINDOW_VISIBILITY_ACTION: &str = "__flamewm.window.visibility";
 /// Window lost keyboard focus (every role). Emitted on X FocusOut with a real focus change only.
 pub const WINDOW_FOCUS_LOST_ACTION: &str = "__flamewm.window.focus_lost";
+/// Window gained keyboard focus (every role). Emitted on X FocusIn with a real focus change only,
+/// the exact mirror of `WINDOW_FOCUS_LOST_ACTION`.
+pub const WINDOW_FOCUS_GAINED_ACTION: &str = "__flamewm.window.focus_gained";
 
 /// Reserved action names for XDND drop-target events. `x`/`y` carry the window-relative
 /// pointer position. The drop payload is percent-encoded `text/uri-list` in `text`.

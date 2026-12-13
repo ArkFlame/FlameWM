@@ -279,6 +279,7 @@ fn run() -> Result<(), String> {
                 }
                 UiControllerEvent::Drag(drag) => app.drag(drag),
                 UiControllerEvent::FocusLost => app.focus_lost(),
+                UiControllerEvent::FocusGained => false,
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);

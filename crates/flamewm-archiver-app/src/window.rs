@@ -409,7 +409,8 @@ pub fn run(start: Start) -> Result<(), String> {
                 }
                 UiControllerEvent::Drag(_)
                 | UiControllerEvent::Visibility { .. }
-                | UiControllerEvent::FocusLost => Ok(()),
+                | UiControllerEvent::FocusLost
+                | UiControllerEvent::FocusGained => Ok(()),
             }
         },
         move |doc| wake_window.borrow_mut().drain(doc),

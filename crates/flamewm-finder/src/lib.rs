@@ -600,7 +600,8 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 }
                 UiControllerEvent::Resized { .. }
                 | UiControllerEvent::Drag(_)
-                | UiControllerEvent::FocusLost => Ok(()),
+                | UiControllerEvent::FocusLost
+                | UiControllerEvent::FocusGained => Ok(()),
             };
             // Typing and visibility changes arm or disarm the tick here, not in the wake handler.
             sync_placeholder(

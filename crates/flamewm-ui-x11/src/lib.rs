@@ -172,6 +172,9 @@ pub enum UiControllerEvent {
     },
     /// The window lost keyboard focus (real focus loss only, not grabs or child-window focus).
     FocusLost,
+    /// The window gained keyboard focus (real focus gain only, not grabs or child-window focus).
+    /// The exact counterpart of [`Self::FocusLost`].
+    FocusGained,
 }
 
 const TYPED_KEY_ACTION: &str = "__flamewm.ui.key";
@@ -239,6 +242,9 @@ fn controller_event(event: &flamewm_render_core::ActionEvent) -> UiControllerEve
     }
     if event.action == flamewm_render_x11::WINDOW_FOCUS_LOST_ACTION {
         return UiControllerEvent::FocusLost;
+    }
+    if event.action == flamewm_render_x11::WINDOW_FOCUS_GAINED_ACTION {
+        return UiControllerEvent::FocusGained;
     }
     if event.action == TYPED_KEY_ACTION
         && let Some(payload) = event.text.as_deref()
