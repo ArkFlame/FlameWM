@@ -197,7 +197,14 @@ pub(crate) fn system_action_request(
             )
         }
         "BluetoothDevice" => {
-            expect_arity(call, 3)?;
+            // Additive: legacy [op, address, expectedRevision]; adapter form inserts
+            // `adapter` before `expectedRevision`. Missing adapter decodes as empty.
+            if call.args.len() != 3 && call.args.len() != 4 {
+                return Err(invalid(&format!(
+                    "{} expects 3 or 4 arguments",
+                    call.member
+                )));
+            }
             let op = match required_string(&call.args[0], "op")? {
                 "pair" => BluetoothDeviceOp::Pair,
                 "trust" => BluetoothDeviceOp::SetTrusted(true),
@@ -206,11 +213,16 @@ pub(crate) fn system_action_request(
                 _ => return Err(invalid("unknown bluetooth device operation")),
             };
             let address = required_string(&call.args[1], "address")?;
-            let action = BluetoothDeviceAction::new(op, address)
+            let (adapter, revision_index) = if call.args.len() == 4 {
+                (required_string(&call.args[2], "adapter")?, 3)
+            } else {
+                ("", 2)
+            };
+            let action = BluetoothDeviceAction::new_on_adapter(op, address, adapter)
                 .ok_or_else(|| invalid("bluetooth device address"))?;
             (
                 SystemAction::BluetoothDevice(action),
-                required_u64(&call.args[2], "expectedRevision")?,
+                required_u64(&call.args[revision_index], "expectedRevision")?,
             )
         }
         "VpnConnection" => {
@@ -394,13 +406,15 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
                 BluetoothDeviceOp::SetTrusted(false) => "untrust",
                 BluetoothDeviceOp::Remove => "remove",
             };
-            (
-                "BluetoothDevice",
-                vec![
-                    WireValue::String(op.to_owned()),
-                    WireValue::String(action.address.clone()),
-                ],
-            )
+            // Additive: emit `adapter` only when non-empty so empty stays legacy-shaped.
+            let mut args = vec![
+                WireValue::String(op.to_owned()),
+                WireValue::String(action.address.clone()),
+            ];
+            if !action.adapter.is_empty() {
+                args.push(WireValue::String(action.adapter.clone()));
+            }
+            ("BluetoothDevice", args)
         }
         SystemAction::VpnConnection(action) => {
             let op = match action.op {
