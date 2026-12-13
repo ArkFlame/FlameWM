@@ -18,7 +18,10 @@ use crate::sort::{Sort, folded_cmp, process_matches};
 use crate::ui_state::{Histories, PaintedRow, RowBackground, RowText};
 use crate::{HEIGHT, ProcessRequest, WIDTH, WorkerMsg, graph, model};
 
-const ROWS: usize = 40;
+/// Row nodes in the compiled template (`ui/task-manager/task-manager.html`, `row-0..row-255`):
+/// the document API can only restyle existing nodes, so this is the physical slot ceiling, sized
+/// for a list viewport taller than any display (256*30px) rather than the old 40-row cap.
+const ROWS: usize = 256;
 const CORES: usize = 32;
 const CORES_PER_COLUMN: usize = 8;
 const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
@@ -56,9 +59,10 @@ pub(super) fn visible_rows(height: u32) -> usize {
 }
 
 /// Visible row slots for the current first row and hit count. Only these slots are formatted;
-/// the always-empty tail of the table is never touched.
+/// the always-empty tail of the table is never touched. No fixed cap: `row_text` grows to the
+/// viewport on resize (see `grow_row_text`), and the model viewport is bounded by the template.
 fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<usize> {
-    0..viewport.min(hits.saturating_sub(first)).min(ROWS)
+    0..viewport.min(hits.saturating_sub(first))
 }
 
 /// Thumb geometry for the bounded process viewport, derived from the same model as the row
@@ -211,7 +215,7 @@ impl Application {
             selected: None,
             hovered: None,
             rows: Vec::new(),
-            row_text: (0..ROWS).map(|_| RowText::default()).collect(),
+            row_text: (0..visible_rows(HEIGHT)).map(|_| RowText::default()).collect(),
             hits: Vec::new(),
             hits_dirty: true,
             cpu_sort_keys: HashMap::new(),
@@ -364,9 +368,9 @@ impl Application {
         VirtualListModel {
             row_count: self.hits.len(),
             row_height: ROW_HEIGHT,
-            // Only `ROWS` slots exist, so rows past the 40th could never be painted; counting
-            // them as visible would make the tail of a tall table unreachable and the thumb
-            // disproportionately small.
+            // Bounded only by the template's physical row nodes (`ROWS`), sized above any
+            // display height; a taller window now really shows more rows instead of leaving
+            // blank space under a 40-row ceiling.
             viewport_height: self.list_height().min(MAX_VIEWPORT_HEIGHT as f32) as u32,
             scroll_offset: (self.first as u32).saturating_mul(ROW_HEIGHT),
         }
@@ -776,6 +780,17 @@ impl Application {
     }
     /// Forgets what every row last emitted, so the next table paint re-emits all visible rows.
     /// Called on resize and on uncover, where the document may have been laid out afresh.
+    /// Applies a new window height: the viewport row count follows it and the per-slot text
+    /// buffers grow to match (never shrink, so a shrink/grow cycle reallocates nothing).
+    pub(super) fn set_viewport(&mut self, height: u32) {
+        self.viewport = visible_rows(height);
+        self.grow_row_text(self.viewport);
+    }
+    fn grow_row_text(&mut self, slots: usize) {
+        while self.row_text.len() < slots {
+            self.row_text.push(RowText::default());
+        }
+    }
     pub(super) fn forget_painted_rows(&mut self) {
         for cells in &mut self.row_text {
             cells.painted = None;
@@ -836,12 +851,13 @@ impl Application {
         self.rows.clear();
         let total = self.snapshot.mem_total.max(1);
         // Row slots that can be visible with the current first row. Their visibility flags are
-        // emitted only when this count moves: restating all 40 slots (25 of them always empty at
-        // the default window size) cost 40 document calls on every sample, repaint and scroll.
+        // emitted only when this count moves: restating every template slot (most of them always
+        // empty at the default window size) cost a document call per slot on every paint.
         let model = self.list_model();
         let visible_rows = model.visible_rows();
         let shown_slots = visible_slots(self.first, visible_rows.len(), self.hits.len());
         let shown = shown_slots.end;
+        self.grow_row_text(shown);
         if shown != self.painted_rows {
             // A slot whose visibility flips is re-emitted in full on its next paint, so the row
             // diff never trusts what the document held before it was hidden.

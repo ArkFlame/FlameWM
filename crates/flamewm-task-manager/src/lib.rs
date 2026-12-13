@@ -7,7 +7,7 @@ mod sample_gate;
 mod sort;
 mod ui_state;
 
-use app::{Application, visible_rows};
+use app::Application;
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -330,7 +330,7 @@ pub fn run() -> Result<(), String> {
                 UiControllerEvent::Action(action) => app.action(action, doc),
                 UiControllerEvent::Key(key) => app.key(key, doc),
                 UiControllerEvent::Resized { width, height } => {
-                    app.viewport = visible_rows(*height);
+                    app.set_viewport(*height);
                     app.window = (*width as f32, *height as f32);
                     app.metrics_dirty = true;
                     app.forget_painted_rows();
