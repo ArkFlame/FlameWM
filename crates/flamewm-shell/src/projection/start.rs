@@ -151,6 +151,16 @@ struct CategoryCache {
 }
 
 thread_local! {
+    /// Memoized category rail for one [`CategoryCacheKey`]. Audit (E49): unlike
+    /// the audio projection digest, this cache stores computed data, not a
+    /// write-skip digest, so a recreated document cannot inherit stale output
+    /// from it. A hit returns the category list and the caller still paints it
+    /// unconditionally ([`project_start`] writes every category row), so no
+    /// reset hook is needed at any document-creation site; a reset would only
+    /// force a catalog rescan. Correctness rests on the key: the model
+    /// generation is globally unique and fresh on every change (see
+    /// [`CategoryCacheKey`]), so a hit can only serve data computed from the
+    /// same model and session the caller is painting.
     static CATEGORY_CACHE: RefCell<Option<CategoryCache>> = const { RefCell::new(None) };
     #[cfg(test)]
     static CATEGORY_CACHE_TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
