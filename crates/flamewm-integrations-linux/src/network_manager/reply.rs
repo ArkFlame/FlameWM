@@ -717,7 +717,10 @@ impl NetworkManagerProvider {
                             device.last_scan = Some(scan);
                             scan_advanced = true;
                         }
+                        // An empty `Interface` in a signal must not erase the
+                        // learned name, mirroring the `GetAll` preserve logic.
                         if let Some(interface) = &properties.interface
+                            && !interface.is_empty()
                             && device.interface != *interface
                         {
                             device.interface = interface.clone();
