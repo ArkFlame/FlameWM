@@ -335,6 +335,10 @@ impl PowerProvider {
                             self.refresh_needed = false;
                             self.mark_unavailable();
                         } else {
+                            // A reply addressed to the previous owner cannot
+                            // satisfy this refresh; release its single-flight slot.
+                            self.pending_get_all = None;
+                            self.pending_get_all_since = None;
                             self.refresh_needed = true;
                         }
                     }
