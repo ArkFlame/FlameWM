@@ -366,10 +366,20 @@ impl ShellLoop {
                     // of the period would otherwise retrigger at once and run back-to-back.
                     // A forced change during the probe cleared the stamp to request an
                     // immediate re-probe, so only restamp while it is still set.
+                    // A forced change during the probe (cleared stamp, or `forced` on this
+                    // tick, whether the settings key was consumed before or after the
+                    // result queued) makes this result stale: it was probed with the old
+                    // providers. Drop it instead of flashing the old visibility; the
+                    // respawn below (due via the cleared stamp, or forced) reprobes with
+                    // the new settings. An interval-only change is not forced and the
+                    // providers are unchanged, so its result still applies.
+                    let stale = forced || self.usage_probed_at.is_none();
                     if self.usage_probed_at.is_some() {
                         self.usage_probed_at = Some(now);
                     }
-                    self.apply_usage_widget_visible(runtime, visible);
+                    if !stale {
+                        self.apply_usage_widget_visible(runtime, visible);
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
