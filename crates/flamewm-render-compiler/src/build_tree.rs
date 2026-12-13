@@ -1,7 +1,43 @@
 use std::fs;
 use std::path::Path;
 
+/// Panic on a destination type collision before the failing syscall.
+/// An existing regular file at a file target is not a collision:
+/// `fs::copy` overwriting it is the rebuild-idempotence contract.
+fn check_dest_collision(target: &Path, want_dir: bool, source: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(target) else {
+        return;
+    };
+    let found_dir = target.is_dir();
+    let collision = if want_dir {
+        // A symlink to a directory counts as a directory (`is_dir` follows).
+        !found_dir
+    } else {
+        found_dir || (!metadata.file_type().is_symlink() && !metadata.is_file())
+    };
+    if collision {
+        panic!(
+            "stage_tree: destination collision: expected {} for staged asset {} \
+             (from {}), but {} already exists and is not a {}",
+            if want_dir {
+                "a directory"
+            } else {
+                "a regular file"
+            },
+            target.display(),
+            source.display(),
+            target.display(),
+            if want_dir {
+                "directory"
+            } else {
+                "regular file"
+            },
+        );
+    }
+}
+
 pub fn stage_tree(source: &Path, dest: &Path) {
+    check_dest_collision(dest, true, source);
     fs::create_dir_all(dest).unwrap_or_else(|error| {
         panic!(
             "stage_tree: create staged asset dir {} (from {}): {error}",
@@ -58,6 +94,7 @@ fn stage_entries(source: &Path, dest: &Path) {
         });
         if file_type.is_dir() {
             let target = dest.join(entry.file_name());
+            check_dest_collision(&target, true, &path);
             fs::create_dir_all(&target).unwrap_or_else(|error| {
                 panic!(
                     "stage_tree: create staged asset subdir {} (from {}): {error}",
@@ -68,6 +105,7 @@ fn stage_entries(source: &Path, dest: &Path) {
             stage_entries(&path, &target);
         } else if path.is_file() {
             let target = dest.join(entry.file_name());
+            check_dest_collision(&target, false, &path);
             fs::copy(&path, &target).unwrap_or_else(|error| {
                 panic!(
                     "stage_tree: stage asset file {} -> {} (tree {}): {error}",
