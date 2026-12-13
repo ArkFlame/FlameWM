@@ -54,6 +54,7 @@ PUSH 104-109: succeeded through `954612d` (codec bounds, BT same_view fix).
 PUSH 110-112: succeeded through `e278dce` (discovering bumps, NM interface).
 PUSH 113-118: succeeded through `e1be31e` (interface guards, NM appearance races).
 PUSH 119-121: succeeded through `53735fd` (secret-agent dedup, pending sweep).
+PUSH 122-127: succeeded through `0ac23f5` (sweep completions, shutdown condvar).
 PUSH 122-125: succeeded through `6c0452d` (sweep completions, dispatcher topology).
 Deferred fixture: power.rs mapping tests raw 5/6 (see above) + NM tests.rs:212 WifiDevice literal.
 PUSH 122-124: succeeded through `dc6a0bd` (sweep completions, lane topology).
