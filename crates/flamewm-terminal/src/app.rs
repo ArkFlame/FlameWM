@@ -547,8 +547,23 @@ impl App {
 }
 
 /// Whether `dir` is a directory this process can read and enter, so a shell spawned there can start in it.
+///
+/// The permission check is `faccessat(..., AT_EACCESS)` rather than permission bits, so ACLs, owner/group selection,
+/// capabilities and root follow the kernel's own decision for this process's effective IDs; `AT_EACCESS` matches what
+/// `open`/`chdir` in the spawned shell would be granted, unlike plain `access(2)`, which tests the real IDs. It also
+/// needs no file descriptor, so a process at its descriptor limit does not spuriously reject a usable directory, as the
+/// previous `read_dir` probe did. One traversal is saved too: `read_dir` plus `stat` on `dir/.` needed three path
+/// walks (including `is_dir`) where `is_dir` plus this check needs two.
 fn usable_dir(dir: &std::path::Path) -> bool {
-    dir.is_dir() && std::fs::read_dir(dir).is_ok() && dir.join(".").metadata().is_ok()
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    dir.is_dir()
+        && accessat(
+            CWD,
+            dir,
+            Access::READ_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .is_ok()
 }
 
 /// The user's home directory, when it exists.
