@@ -59,7 +59,7 @@ impl StartCategory {
     pub fn from_categories(categories: &[String]) -> Self {
         categories
             .iter()
-            .map(|category| category.to_lowercase())
+            .map(|category| fold_lowercase(category))
             .find_map(|category| match category.as_str() {
                 "accessories" | "utility" => Some(Self::Accessories),
                 "development" => Some(Self::Development),
