@@ -340,7 +340,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             Err(error) => return Err(error),
         };
-        let changed = self.integer_setting("animationSpeed").ok() != Some(speed);
+        let changed = self.desired_number("animationSpeed") != Some(speed);
         if event.phase == UiActionPhase::Motion {
             // The pill, fill and thumb follow every pointer sample from the preview; the
             // authoritative write is coalesced, so a drag sends one transaction per interval
@@ -393,7 +393,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             Err(error) => return Err(error),
         };
-        let changed = self.number_setting(slider.key) != Some(value);
+        let changed = self.desired_number(slider.key) != Some(value);
         if event.phase == UiActionPhase::Motion {
             // The three glass sliders redraw from the preview on every sample; the blocking
             // control write is coalesced so a drag is not one round trip per pointer sample.
@@ -508,9 +508,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         (changed, errors)
     }
 
-    /// Blocks until the writer reports `Idle`, so a synchronous write that follows never carries
-    /// a stale revision. A writer that stays silent for `DRAG_FLUSH_TIMEOUT` is finished here.
-    /// Refused writes land in `self.error`; they never abort the unrelated caller.
+    /// Blocks until the writer reports `Idle` after every write this client queued has been
+    /// acknowledged, so a synchronous write that follows never carries a stale revision. The
+    /// writer publishes `Idle` when its command queue drains, so one from before the last queued
+    /// command can arrive first: it ends the flush only once `drag_pending` is empty. A writer
+    /// that stays silent for `DRAG_FLUSH_TIMEOUT` is finished here. Refused writes land in
+    /// `self.error`; they never abort the unrelated caller.
     pub(crate) fn flush_drag_writes(&mut self) -> Result<(), String> {
         loop {
             let reply = {
@@ -526,7 +529,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 break;
             };
             if matches!(reply, crate::control::DragWriteReply::Idle) {
-                break;
+                if self.drag_pending.is_empty() {
+                    break;
+                }
+                // This `Idle` predates the last queued command: wait for its outcome first.
+                continue;
             }
             let mut changed = false;
             let mut errors = Vec::new();
@@ -687,6 +694,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .as_ref()
             .filter(|(preview_key, _)| *preview_key == key)
             .map(|(_, value)| *value)
+    }
+
+    /// The latest value this client intends for `key`: an unacknowledged queued write wins over
+    /// the cache, so dragging back to the cached value still supersedes the queued one.
+    fn desired_number(&self, key: &str) -> Option<i64> {
+        self.drag_pending
+            .iter()
+            .rev()
+            .find_map(|(queued, value)| match value {
+                SettingValue::Percent(percent) if queued.as_str() == key => {
+                    Some(i64::from(*percent))
+                }
+                SettingValue::Integer(integer) if queued.as_str() == key => Some(*integer),
+                _ => None,
+            })
+            .or_else(|| self.number_setting(key))
     }
 
     /// `taskbarMaterialMode` is `inherit`, which makes the taskbar opacity unavailable.
@@ -1249,85 +1272,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         self.error = None;
         self.sync_error(document);
-        let filtering = !self.nav_query.is_empty();
-        let index = self.nav_index();
         self.sync_nav_selection_position(document)?;
-        let accent = match self.setting_value("accent") {
-            Some(SettingValue::Text(value)) => Some(solid_color(value.as_str())?),
+        let selected = NAV_PAGES[self.nav_index()].0;
+        let accent_text = match self.setting_value("accent") {
+            Some(SettingValue::Text(value)) => Some(value.as_str()),
             _ => None,
         };
-        let selected = NAV_PAGES[index].0;
-        let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
-        let nav_groups = field_match_groups(&self.nav_query);
-        let row_key = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            selected.hash(&mut hasher);
-            filtering.hash(&mut hasher);
-            self.nav_query.hash(&mut hasher);
-            match self.setting_value("accent") {
-                Some(SettingValue::Text(value)) => Some(value),
-                _ => None,
-            }
-            .hash(&mut hasher);
-            hasher.finish()
-        };
-        let prior_focus = document.focused_action().map(str::to_owned);
-        // Keep the shared section complete: keyed_section records the key only after this closure
-        // has projected both row visibility and selected-row ink.
-        self.keyed_section("nav-rows", Some(row_key), document, |document| {
-            let ink = accent.map(flamewm_ui_x11::on_accent_color);
-            for (row_index, (slug, _, _)) in NAV_PAGES.into_iter().enumerate() {
-                let id = format!("nav-{slug}");
-                let visible = nav_needle.as_deref().is_none_or(|needle| {
-                    nav_page_matches_at(row_index, needle) || field_page_matches(slug, needle)
-                });
-                document.visible(&id, visible)?;
-                let group = format!("nav-group-{slug}");
-                let count_node = format!("nav-group-count-{slug}");
-                let count = nav_groups
-                    .iter()
-                    .find(|(group_slug, _, _)| *group_slug == slug)
-                    .map(|(_, _, count)| *count)
-                    .unwrap_or_else(|| {
-                        if nav_needle
-                            .as_deref()
-                            .is_some_and(|needle| nav_page_matches_at(row_index, needle))
-                        {
-                            1
-                        } else {
-                            0
-                        }
-                    });
-                document.visible(&group, filtering && visible)?;
-                document.text(
-                    &count_node,
-                    if count == 0 {
-                        String::new()
-                    } else {
-                        count.to_string()
-                    },
-                )?;
-                if let Some(ink) = ink {
-                    if slug == selected && !filtering {
-                        document.foreground(&id, ink)?;
-                    } else {
-                        document.foreground_clear(&id)?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        if filtering
-            && prior_focus.as_deref().is_some_and(|focus| {
-                focus.starts_with("settings.page.") || focus == "settings.search.focus"
-            })
-        {
-            let target =
-                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query));
-            let node = target.map(|slug| format!("nav-{slug}"));
-            document.set_focus_node(node.as_deref())?;
-        }
+        let accent = accent_text.map(solid_color).transpose()?;
+        self.project_nav_search(
+            document,
+            selected,
+            accent_text,
+            accent.map(flamewm_ui_x11::on_accent_color),
+        )?;
         self.sync_page_visibility(document)?;
         if self.client.ui().page == SettingsPage::Fonts {
             self.sync_font_picker(document)?;

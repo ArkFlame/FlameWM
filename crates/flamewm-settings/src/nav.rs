@@ -158,6 +158,9 @@ pub(crate) fn nav_page_matches_at(index: usize, needle: &str) -> bool {
 }
 
 /// True when at least one sidebar page matches `query`; an empty query matches every page.
+/// Test-only: the application search matches rows through `search_field::SearchNeedle`, which
+/// folds the query once for the page and control indexes together.
+#[cfg(test)]
 pub(crate) fn nav_has_matches(query: &str) -> bool {
     if query.is_empty() {
         return true;
@@ -168,6 +171,7 @@ pub(crate) fn nav_has_matches(query: &str) -> bool {
 
 /// Slug of the first sidebar page, in row order, that matches a non-empty `query`.
 /// An empty query has no first match, so Enter on an idle field opens nothing.
+#[cfg(test)]
 pub(crate) fn nav_first_match(query: &str) -> Option<&'static str> {
     if query.is_empty() {
         return None;

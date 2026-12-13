@@ -339,8 +339,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// filter, so the selection indicator returns; Escape clears the filter and leaves the field.
     pub(crate) fn nav_search_text(&mut self, text: &str) -> Result<(), String> {
         if apply_search_keys(&mut self.nav_query, &mut self.nav_search_focused, text)
-            && let Some(slug) =
-                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query))
+            && let Some(slug) = SearchNeedle::new(&self.nav_query).first_match()
         {
             self.nav_query.clear();
             self.execute(parse_action(&format!("settings.page.{slug}"))?)?;
@@ -972,6 +971,86 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
+    /// Projects the sidebar search from one folded needle: row and group-heading visibility,
+    /// per-row result counts, empty state, search text and the focus retarget to the first match.
+    /// `sync_nodes` and the page-switch path both call this, so one key always writes the same
+    /// nodes whichever path runs first.
+    pub(crate) fn project_nav_search(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        selected_slug: &str,
+        accent_text: Option<&str>,
+        ink: Option<UiColor>,
+    ) -> Result<(), String> {
+        let filtering = !self.nav_query.trim().is_empty();
+        let search = filtering.then(|| SearchNeedle::new(&self.nav_query));
+        let nav_rows_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            selected_slug.hash(&mut hasher);
+            filtering.hash(&mut hasher);
+            self.nav_query.hash(&mut hasher);
+            accent_text.hash(&mut hasher);
+            hasher.finish()
+        };
+        let prior_focus = document.focused_action().map(str::to_owned);
+        self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
+            let group_counts = search
+                .as_ref()
+                .map(SearchNeedle::group_counts)
+                .unwrap_or_default();
+            for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
+                let id = format!("nav-{slug}");
+                let visible = search
+                    .as_ref()
+                    .is_none_or(|search| search.page_matches(index));
+                document.visible(&id, visible)?;
+                let group = format!("nav-group-{slug}");
+                let count_node = format!("nav-group-count-{slug}");
+                let count = group_counts.get(index).copied().unwrap_or(0);
+                document.visible(&group, filtering && visible)?;
+                document.text(
+                    &count_node,
+                    if count == 0 {
+                        String::new()
+                    } else {
+                        count.to_string()
+                    },
+                )?;
+                if let Some(ink) = ink {
+                    if slug == selected_slug && !filtering {
+                        document.foreground(&id, ink)?;
+                    } else {
+                        document.foreground_clear(&id)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if filtering
+            && prior_focus.as_deref().is_some_and(|focus| {
+                focus.starts_with("settings.page.") || focus == "settings.search.focus"
+            })
+        {
+            let node = search
+                .as_ref()
+                .and_then(SearchNeedle::first_match)
+                .map(|slug| format!("nav-{slug}"));
+            document.set_focus_node(node.as_deref())?;
+        }
+        document.visible("nav-selection", !filtering)?;
+        document.visible(
+            "nav-empty",
+            search.as_ref().is_some_and(|search| !search.has_matches()),
+        )?;
+        let search_text = match (self.nav_search_focused, self.nav_query.is_empty()) {
+            (false, true) => "Search".to_owned(),
+            (true, _) => format!("{}|", self.nav_query),
+            (false, false) => self.nav_query.clone(),
+        };
+        document.text("nav-search-text", search_text)
+    }
+
     pub(crate) fn sync_nodes(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         if let Some(snapshot) = self.client.settings() {
             self.keyed_section(
@@ -989,7 +1068,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             )?;
         }
         self.sync_nav_selection_position(document)?;
-        let filtering = !self.nav_query.is_empty();
         let selected_slug = NAV_PAGES[self.nav_index()].0;
         // Both the accent fill and the contrast-picked ink come from one resolved accent, so a
         // single pass formats each row id once for its visibility and its label colour.
@@ -1002,86 +1080,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None => None,
         };
         let nav_ink = accent_color.map(flamewm_ui_x11::on_accent_color);
-        // Fold the query once per projection and reuse the process-wide folded labels: the row loop
-        // used to lowercase every page title and keyword again for every row.
-        let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
-        let nav_groups = field_match_groups(&self.nav_query);
-        // Inputs of the row loop: the selected page, the filter query and the accent. Row visibility is
-        // a pure function of the query and the static page table, so an unchanged key skips every row.
-        // `sync_page` writes these rows from the same inputs, and a changed key re-projects them.
-        let nav_rows_key = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            selected_slug.hash(&mut hasher);
-            filtering.hash(&mut hasher);
-            self.nav_query.hash(&mut hasher);
-            accent_text.hash(&mut hasher);
-            hasher.finish()
-        };
-        let prior_focus = document.focused_action().map(str::to_owned);
-        self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
-            for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
-                let id = format!("nav-{slug}");
-                let visible = nav_needle.as_deref().is_none_or(|needle| {
-                    nav_page_matches_at(index, needle) || field_page_matches(slug, needle)
-                });
-                document.visible(&id, visible)?;
-                let group = format!("nav-group-{slug}");
-                let count_node = format!("nav-group-count-{slug}");
-                let count = nav_groups
-                    .iter()
-                    .find(|(group_slug, _, _)| *group_slug == slug)
-                    .map(|(_, _, count)| *count)
-                    .unwrap_or_else(|| {
-                        if nav_needle
-                            .as_deref()
-                            .is_some_and(|needle| nav_page_matches_at(index, needle))
-                        {
-                            1
-                        } else {
-                            0
-                        }
-                    });
-                document.visible(&group, filtering && visible)?;
-                document.text(
-                    &count_node,
-                    if count == 0 {
-                        String::new()
-                    } else {
-                        count.to_string()
-                    },
-                )?;
-                if let Some(ink) = nav_ink {
-                    if slug == selected_slug && !filtering {
-                        document.foreground(&id, ink)?;
-                    } else {
-                        document.foreground_clear(&id)?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        if filtering
-            && prior_focus.as_deref().is_some_and(|focus| {
-                focus.starts_with("settings.page.") || focus == "settings.search.focus"
-            })
-        {
-            let target =
-                nav_first_match(&self.nav_query).or_else(|| field_first_match(&self.nav_query));
-            let node = target.map(|slug| format!("nav-{slug}"));
-            document.set_focus_node(node.as_deref())?;
-        }
-        document.visible("nav-selection", !filtering)?;
-        document.visible(
-            "nav-empty",
-            !nav_has_matches(&self.nav_query) && !field_has_matches(&self.nav_query) && filtering,
+        self.project_nav_search(
+            &mut *document,
+            selected_slug,
+            accent_text.map(String::as_str),
+            nav_ink,
         )?;
-        let search_text = match (self.nav_search_focused, self.nav_query.is_empty()) {
-            (false, true) => "Search".to_owned(),
-            (true, _) => format!("{}|", self.nav_query),
-            (false, false) => self.nav_query.clone(),
-        };
-        document.text("nav-search-text", search_text)?;
         if let (Some(accent), Some(color)) = (accent_text, accent_color) {
             // Inputs: the `accent` setting only. Swatch visibility and the accent nodes share that key.
             self.keyed_section(

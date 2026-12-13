@@ -280,53 +280,87 @@ fn field_terms(slug: &str) -> Option<&'static [&'static str]> {
         .map(|(_, terms)| *terms)
 }
 
-/// True when every word of an already lowercased `needle` appears in a control label or keyword
-/// on `slug`. An empty needle never matches here; the page list handles the idle query.
-pub(crate) fn field_page_matches(slug: &str, needle: &str) -> bool {
-    !needle.is_empty()
-        && field_terms(slug).is_some_and(|terms| {
-            needle
-                .split_whitespace()
-                .all(|word| terms.iter().any(|term| term.contains(word)))
-        })
+/// One sidebar query, folded and split once. Every matcher below reuses it, so a keystroke
+/// allocates one needle instead of folding the query again per check, and the static page and
+/// field labels stay the only other input.
+pub(crate) struct SearchNeedle {
+    folded: String,
+    words: Vec<String>,
 }
 
-/// True when any page has a control matching `query`, folded once for the whole check.
-pub(crate) fn field_has_matches(query: &str) -> bool {
-    let needle = query.to_ascii_lowercase();
-    FIELD_SEARCH
-        .iter()
-        .any(|(slug, _)| field_page_matches(slug, &needle))
-}
+impl SearchNeedle {
+    pub(crate) fn new(query: &str) -> Self {
+        let folded = query.trim().to_lowercase();
+        let words = folded.split_whitespace().map(str::to_owned).collect();
+        Self { folded, words }
+    }
 
-/// Slug of the first page, in index order, with a control matching `query`.
-pub(crate) fn field_first_match(query: &str) -> Option<&'static str> {
-    let needle = query.to_ascii_lowercase();
-    FIELD_SEARCH
-        .iter()
-        .find(|(slug, _)| field_page_matches(slug, &needle))
-        .map(|(slug, _)| *slug)
-}
+    fn is_empty(&self) -> bool {
+        self.folded.is_empty()
+    }
 
-/// Matching page groups in navigation order, with one compact result count per page.
-pub(crate) fn field_match_groups(query: &str) -> Vec<(&'static str, &'static str, usize)> {
-    let needle = query.to_ascii_lowercase();
-    FIELD_SEARCH
-        .iter()
-        .filter(|(slug, _)| field_page_matches(slug, &needle))
-        .map(|(slug, terms)| {
-            let title = crate::nav::NAV_PAGES
+    /// True when the page title/keywords or one of the page controls matches the query. Every
+    /// query word must appear in one indexed control term, so terms do not need whole phrases.
+    pub(crate) fn page_matches(&self, index: usize) -> bool {
+        let Some((slug, _, _)) = crate::nav::NAV_PAGES.get(index) else {
+            return false;
+        };
+        crate::nav::nav_page_matches_at(index, &self.folded) || self.field_page_matches(*slug)
+    }
+
+    /// First matching page in sidebar row order: the row Enter opens.
+    pub(crate) fn first_match(&self) -> Option<&'static str> {
+        if self.is_empty() {
+            return None;
+        }
+        (0..crate::nav::NAV_PAGES.len())
+            .find(|&index| self.page_matches(index))
+            .map(|index| crate::nav::NAV_PAGES[index].0)
+    }
+
+    /// True when at least one row matches; an idle needle matches every page.
+    pub(crate) fn has_matches(&self) -> bool {
+        self.is_empty() || (0..crate::nav::NAV_PAGES.len()).any(|index| self.page_matches(index))
+    }
+
+    /// One compact result count per sidebar row, in row order, for the group headings. A row
+    /// matched only by its page title counts once; a row with matching controls counts them.
+    pub(crate) fn group_counts(&self) -> Vec<usize> {
+        crate::nav::NAV_PAGES
+            .iter()
+            .enumerate()
+            .map(|(index, (slug, _, _))| {
+                let fields = self.field_match_count(*slug);
+                let nav = if crate::nav::nav_page_matches_at(index, &self.folded) {
+                    1
+                } else {
+                    0
+                };
+                fields.max(nav)
+            })
+            .collect()
+    }
+
+    fn field_page_matches(&self, slug: &str) -> bool {
+        !self.words.is_empty()
+            && field_terms(slug).is_some_and(|terms| {
+                self.words
+                    .iter()
+                    .all(|word| terms.iter().any(|term| term.contains(word.as_str())))
+            })
+    }
+
+    fn field_match_count(&self, slug: &str) -> usize {
+        if self.words.is_empty() {
+            return 0;
+        }
+        field_terms(slug).map_or(0, |terms| {
+            terms
                 .iter()
-                .find(|(page, _, _)| page == slug)
-                .map_or(*slug, |(_, title, _)| *title);
-            let count = terms
-                .iter()
-                .filter(|term| needle.split_whitespace().all(|word| term.contains(word)))
+                .filter(|term| self.words.iter().all(|word| term.contains(word.as_str())))
                 .count()
-                .max(1);
-            (*slug, title, count)
         })
-        .collect()
+    }
 }
 
 /// Applies typed text to a search query. Printable characters append, backspace deletes, Escape clears the
