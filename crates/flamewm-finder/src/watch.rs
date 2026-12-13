@@ -245,9 +245,15 @@ impl Watcher {
     /// Removes a watch and marks its descriptor retired until the queued
     /// `IGNORED` is consumed (see `retired`).
     fn retire(&mut self, fd: &OwnedFd, wd: i32) {
-        if inotify::remove_watch(fd.as_fd(), wd).is_ok() {
-            *self.retired.entry(wd).or_default() += 1;
-        }
+        // Count the pending `IGNORED` even when `remove_watch` fails: on a
+        // dir the kernel already auto-removed (delete), `remove_watch` gets
+        // EINVAL but the queued `IGNORED` is still unread while `dirs` holds
+        // `wd`. Skipping the count would let that `IGNORED` delete a new
+        // mapping if the kernel reuses `wd` before it is consumed. Queue
+        // order protects new events: the `IGNORED` precedes any event of a
+        // watch added after the reuse, so it drains (above) before they flow.
+        let _ = inotify::remove_watch(fd.as_fd(), wd);
+        *self.retired.entry(wd).or_default() += 1;
     }
 
     fn unwatch(&mut self, fd: &OwnedFd, mut remove: impl FnMut(&Path) -> bool) {
