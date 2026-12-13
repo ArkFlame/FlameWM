@@ -52,6 +52,7 @@ lock rerun_tree, artifact parity).
 PUSH 101-103: succeeded through `e88ef3f` (codec gates, tick BT stop).
 PUSH 104-109: succeeded through `954612d` (codec bounds, BT same_view fix).
 PUSH 110-112: succeeded through `e278dce` (discovering bumps, NM interface).
+PUSH 113-118: succeeded through `e1be31e` (interface guards, NM appearance races).
 PUSH 113-117: succeeded through `97f40d2` (interface guards, tooltip, NM root race).
 PUSH 113-116: succeeded through `4fe1267` (interface guards, tooltip allocs).
 PUSH 113-114: succeeded through `b065621` (empty-interface guards).
