@@ -148,6 +148,12 @@ enum Event {
     Changed {
         items: Vec<MessageItem>,
     },
+    /// `NameOwnerChanged` for `UPower` itself: `new_owner` empty means the
+    /// daemon went away, non-empty means it (re)appeared on the bus.
+    OwnerChanged {
+        name: String,
+        new_owner: String,
+    },
 }
 
 /// Fail-soft `UPower` `DisplayDevice` provider on the system bus.
@@ -232,6 +238,19 @@ impl PowerProvider {
             "AddMatch",
         )
         .is_ok_and(|message| pump.send(message.append1(rule)).is_ok());
+        // Owner changes drive restart recovery: without this rule a UPower
+        // restart is only noticed at the next property change. Failure to
+        // subscribe degrades to the pre-existing behaviour (no recovery).
+        let owner_rule = format!(
+            "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{UPOWER_SERVICE}'"
+        );
+        let _ = Message::new_method_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "AddMatch",
+        )
+        .map(|message| pump.send(message.append1(owner_rule)));
         self.refresh_needed = subscribed;
         if !subscribed || self.flush_refresh().is_err() {
             self.mark_unavailable();
@@ -299,6 +318,18 @@ impl PowerProvider {
                 }
                 Event::Changed { items } if self.started => self.apply_change(&items),
                 Event::Changed { .. } => {}
+                Event::OwnerChanged { name, new_owner } if self.started => {
+                    if name == UPOWER_SERVICE {
+                        if new_owner.is_empty() {
+                            self.pending_get_all = None;
+                            self.pending_get_all_since = None;
+                            self.refresh_needed = false;
+                            self.mark_unavailable();
+                        } else {
+                            self.refresh_needed = true;
+                        }
+                    }
+                }
             }
         }
         self.flush_refresh()?;
@@ -417,6 +448,21 @@ fn parse_message(message: &dbus::Message) -> Option<Event> {
             is_error: message.msg_type() == MessageType::Error,
             items: message.get_items(),
         });
+    }
+    if message.msg_type() == MessageType::Signal
+        && message.interface().as_deref() == Some("org.freedesktop.DBus")
+        && message.member().as_deref() == Some("NameOwnerChanged")
+    {
+        let items = message.get_items();
+        let name = match items.first() {
+            Some(MessageItem::Str(name)) => name.clone(),
+            _ => return None,
+        };
+        let new_owner = match items.get(2) {
+            Some(MessageItem::Str(owner)) => owner.clone(),
+            _ => return None,
+        };
+        return Some(Event::OwnerChanged { name, new_owner });
     }
     if message.msg_type() != MessageType::Signal
         || message.interface().as_deref() != Some(PROPERTIES_INTERFACE)
