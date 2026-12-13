@@ -8,7 +8,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
@@ -21,6 +21,12 @@ const BUFFER_BYTES: usize = 16 * 1024;
 /// so the window sees progress and the batch's memory stays bounded; unread events stay buffered
 /// in the kernel reader for the next step.
 pub const MAX_EVENTS_PER_STEP: usize = 4096;
+/// Minimum gap between two overflow rebuilds. A sustained burst can overflow the
+/// kernel queue again on the step right after a rebuild finishes; rebuilding on
+/// every such step would rescan the whole index per burst segment. Repeat
+/// overflows inside the window are coalesced into one rebuild on the first step
+/// after the window, instead of one full walk each.
+const OVERFLOW_REBUILD_COALESCE: Duration = Duration::from_secs(5);
 
 fn watch_flags() -> WatchFlags {
     WatchFlags::CREATE
@@ -82,6 +88,9 @@ fn depth(path: &Path, roots: &[PathBuf]) -> Option<usize> {
 struct Watcher {
     dirs: HashMap<i32, PathBuf>,
     warned: bool,
+    /// An overflow whose rebuild was deferred by the coalesce window.
+    overflow_pending: bool,
+    last_overflow_rebuild: Option<Instant>,
 }
 
 impl Watcher {
@@ -264,8 +273,21 @@ impl Watcher {
             }
             self.collect(&mut batch, next_event(reader)?);
         }
-        if batch.overflow {
-            // The kernel dropped events, so the index is rebuilt from a fresh walk.
+        self.overflow_pending |= batch.overflow;
+        // The kernel dropped events, so the index is rebuilt from a fresh walk.
+        // Within one read several overflows already coalesce via `batch.overflow`;
+        // across steps, a repeat overflow inside the coalesce window only marks
+        // the rebuild pending. The pending rebuild runs on the first step after
+        // the window, once the burst has had a chance to subside.
+        let window_elapsed = self
+            .last_overflow_rebuild
+            .is_none_or(|at| at.elapsed() >= OVERFLOW_REBUILD_COALESCE);
+        if self.overflow_pending && !window_elapsed {
+            return Ok(false);
+        }
+        if self.overflow_pending {
+            self.overflow_pending = false;
+            self.last_overflow_rebuild = Some(Instant::now());
             self.unwatch(fd, |_| true);
             let docs = shared.read().doc_paths.clone();
             let mut fresh = index::walk(
