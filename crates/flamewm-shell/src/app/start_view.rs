@@ -470,7 +470,7 @@ impl ShellLoop {
         self.start_scroll_rows() + slot
     }
 
-    /// Pointer over Start app row `slot` (0-based): hover replaces the keyboard highlight.
+    /// Pointer over Start app row `slot` (0-based): a changed hover replaces the keyboard highlight.
     /// Repaints only when the highlighted row actually changed.
     pub(crate) fn hover_start_slot(
         &mut self,
@@ -482,6 +482,14 @@ impl ShellLoop {
         if self.start_highlight == Some(slot)
             && self.start_highlight_in_rail == !self.start_query.trim().is_empty()
         {
+            return Ok(());
+        }
+        // Arrow movement can move the painted highlight without moving the pointer. Repeated
+        // hover events for that same row must not take selection ownership back from the keyboard.
+        if matches!(
+            self.start_selection.highlight(),
+            Some(flamewm_shell_core::selection::Highlight::Keyboard(index)) if index == slot
+        ) {
             return Ok(());
         }
         // One count per pointer motion. Every Start row is an application row (selectable),
