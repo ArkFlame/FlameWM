@@ -103,6 +103,7 @@ PUSH 257-263: succeeded through `fc6da89` (zone offset sampling + settle cap, si
 PUSH 264-271: succeeded through `8baa94d` (BT invisible bump suppression + shared predicate, usage stale-drop respawn, tick resample pair, publish_wake clamp audit).
 DEFERRED FIXTURES (tests untouched per source-only): NM tests.rs SecretContext literal needs sent_at field; power test_provider pending_get_all_since/subsequent generation fields; shell-core clock delay tests fine. E316 usage doc edit was lost to a concurrent-file race (doc-only, superseded by E319/E326/E328 logic).
 PUSH 272-276: succeeded through `f8c7221` (sample-pair bracket, clock_next_at clamp, icon prune, BT invisible-creation bump).
+PUSH 277-282: succeeded through `95f0925` (finder absolute paths, failed-sync icon prune, sample-pair epoch audit, midnight straddle doc).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
