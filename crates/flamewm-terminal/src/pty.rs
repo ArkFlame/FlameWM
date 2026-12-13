@@ -126,11 +126,25 @@ fn write_chunk(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     sink.flush()
 }
 
+/// Clones the master read side and starts the writer thread. Split out so [`PtyProcess::spawn`]
+/// can clean up the already-spawned child when fd or thread limits make it fail.
+fn start_writer(master: &File) -> io::Result<(File, WriteQueue)> {
+    let reader = master.try_clone()?;
+    let mut writable = master.try_clone()?;
+    let (writer, drain) = WriteQueue::new(WRITE_QUEUE_CHUNKS);
+    std::thread::Builder::new()
+        .name("flamewm-terminal-write".into())
+        .spawn(move || drain.run(&mut writable))?;
+    Ok((reader, writer))
+}
+
 pub struct PtyProcess {
     /// `None` once the child has been handed to a teardown thread by [`PtyProcess::kill`] or `Drop`.
     child: Option<Child>,
     pid: u32,
-    master: File,
+    /// `None` once the teardown thread owns it: moving the real fd (not a clone that can fail
+    /// under fd pressure) keeps the terminal alive until the child has exited.
+    master: Option<File>,
     writer: WriteQueue,
     reader: Option<File>,
 }
@@ -182,19 +196,24 @@ impl PtyProcess {
             .write(true)
             .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .open(slave_path)?;
-        let child = spawn_child(launch, &slave)?;
+        let mut child = spawn_child(launch, &slave)?;
         let pid = child.id();
         drop(slave);
-        let reader = master.try_clone()?;
-        let mut writable = master.try_clone()?;
-        let (writer, drain) = WriteQueue::new(WRITE_QUEUE_CHUNKS);
-        std::thread::Builder::new()
-            .name("flamewm-terminal-write".into())
-            .spawn(move || drain.run(&mut writable))?;
+        // Everything after the spawn can still fail (fd or thread limits). The child already
+        // owns the slave, so a bare `?` here would leave it running with no writer and
+        // unreaped: kill and reap it before reporting the failure.
+        let (reader, writer) = match start_writer(&master) {
+            Ok(setup) => setup,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(Self {
             child: Some(child),
             pid,
-            master,
+            master: Some(master),
             writer,
             reader: Some(reader),
         })
@@ -208,15 +227,17 @@ impl PtyProcess {
     /// frame.
     #[must_use]
     pub fn line_modes(&self) -> (bool, bool) {
-        rustix::termios::tcgetattr(&self.master).map_or((true, true), |attrs| {
-            (
-                attrs
-                    .local_modes
-                    .contains(rustix::termios::LocalModes::ICANON),
-                attrs
-                    .local_modes
-                    .contains(rustix::termios::LocalModes::ECHO),
-            )
+        self.master.as_ref().map_or((true, true), |master| {
+            rustix::termios::tcgetattr(master).map_or((true, true), |attrs| {
+                (
+                    attrs
+                        .local_modes
+                        .contains(rustix::termios::LocalModes::ICANON),
+                    attrs
+                        .local_modes
+                        .contains(rustix::termios::LocalModes::ECHO),
+                )
+            })
         })
     }
 
@@ -232,17 +253,25 @@ impl PtyProcess {
     }
 
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
-        tcsetwinsize(&self.master, winsize(size)).map_err(io::Error::from)
+        let master = self.master()?;
+        tcsetwinsize(master, winsize(size)).map_err(io::Error::from)
     }
 
     /// The kernel's window size for this terminal, which is what the child sees.
     pub fn winsize(&self) -> io::Result<PtySize> {
-        let size = rustix::termios::tcgetwinsize(&self.master)?;
+        let size = rustix::termios::tcgetwinsize(self.master()?)?;
         Ok(PtySize {
             cols: size.ws_col,
             rows: size.ws_row,
             pixel_width: size.ws_xpixel,
             pixel_height: size.ws_ypixel,
+        })
+    }
+
+    /// The master fd while this process still owns it; the teardown thread takes it on close.
+    fn master(&self) -> io::Result<&File> {
+        self.master.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "pty master handed to teardown")
         })
     }
 
@@ -266,8 +295,8 @@ impl PtyProcess {
     }
 
     /// Moves the child into a detached teardown thread, which hangs it up, waits out the grace, kills
-    /// it if it stays, and reaps it. The thread also owns a clone of the master, so the master does
-    /// not hang up before the child has exited. The UI thread (tab and pane close, `Drop`) never waits
+    /// it if it stays, and reaps it. The thread also owns the master, so it does not hang up before
+    /// the child has exited. The UI thread (tab and pane close, `Drop`) never waits
     /// on a child: a child stuck in uninterruptible I/O (a package installer) used to freeze the
     /// whole window manager on the final unbounded `wait`.
     fn retire(&mut self) {
@@ -275,7 +304,10 @@ impl PtyProcess {
             return;
         };
         let pid = self.pid;
-        let keep_master = self.master.try_clone().ok();
+        // The teardown thread must hold a master fd until the child exits: closing the last
+        // one delivers the SIGHUP burst this path exists to avoid. Move the real fd instead
+        // of a clone that can fail under fd pressure.
+        let keep_master = self.master.take();
         let spawned = std::thread::Builder::new()
             .name("flamewm-terminal-hangup".into())
             .spawn(move || {
@@ -325,12 +357,16 @@ fn hangup_then_reap(child: &mut Child) -> io::Result<std::process::ExitStatus> {
 fn wait_for_exit(pid: rustix::process::Pid, grace: Duration) -> Option<bool> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
-    let timeout = Timespec {
-        tv_sec: grace.as_secs() as _,
-        tv_nsec: grace.subsec_nanos().into(),
-    };
+    let deadline = Instant::now() + grace;
     let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
     loop {
+        // A signal (SIGCHLD, SIGWINCH) returns EINTR; re-arming the full grace would let a
+        // signal storm extend the hangup wait without bound. Poll only what is left.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec {
+            tv_sec: remaining.as_secs() as _,
+            tv_nsec: remaining.subsec_nanos().into(),
+        };
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) => return Some(false),
             Ok(_) => return Some(true),
@@ -458,9 +494,19 @@ fn default_signals_prefix() -> &'static [&'static str] {
     }
 }
 
-/// Reads one chunk; `Ok(0)` or EIO means the child closed the terminal.
+/// Reads one chunk; `Ok(0)` means the child closed the terminal. A signal that interrupts the
+/// read is retried, and the kernel's EIO close signal is reported as `Ok(0)`, so callers have
+/// one close condition instead of two.
 pub fn read_chunk(reader: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
-    reader.read(buffer)
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
+                return Ok(0);
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
