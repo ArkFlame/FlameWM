@@ -466,7 +466,7 @@ impl Watcher {
             };
             let entry = change.reload.then(|| index::stat(&path)).flatten();
             if change.tree || entry.is_none() {
-                removals.push((text.as_str(), change.tree));
+                removals.push((path.to_string_lossy().into_owned(), change.tree));
             }
             if change.tree
                 && depth < index::MAX_DEPTH
