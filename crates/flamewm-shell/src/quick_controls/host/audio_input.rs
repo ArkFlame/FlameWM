@@ -106,6 +106,18 @@ pub(crate) fn audio_key_request(
         return None;
     }
     let row = rows.into_iter().nth(slot)?;
+    if matches!(key, "m" | "M")
+        && modifiers
+            .split('+')
+            .all(|modifier| modifier.is_empty() || modifier == "Shift")
+    {
+        return crate::taskbar::status::audio::system_action_for_row(
+            &snapshot.system,
+            &row.id,
+            None,
+            Some(!row.muted),
+        );
+    }
     let base = key_base(
         snapshot.audio_key_base.as_ref(),
         &row.id,
