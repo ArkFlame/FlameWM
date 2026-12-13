@@ -187,7 +187,11 @@ pub(super) fn drag_to(
                     .and_then(|w| w.grid.map(|g| (w.kind, g)))
                 {
                     let want = widget_grid::edge_resize(kind, current, edges, rect, metrics);
-                    state.widgets.store.place_nearest(id, want, metrics);
+                    if !state.widgets.store.place_nearest(id, want, metrics)
+                        && let Some(current) = state.widgets.store.get(id).and_then(|w| w.grid)
+                    {
+                        state.widgets.store.place_on_grid(id, current, metrics);
+                    }
                 }
             }
         }
