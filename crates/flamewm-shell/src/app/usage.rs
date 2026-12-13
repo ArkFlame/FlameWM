@@ -362,6 +362,13 @@ impl ShellLoop {
             match rx.try_recv() {
                 Ok(visible) => {
                     self.usage_probe_inflight = None;
+                    // Measure the period from completion, not spawn: a probe that took most
+                    // of the period would otherwise retrigger at once and run back-to-back.
+                    // A forced change during the probe cleared the stamp to request an
+                    // immediate re-probe, so only restamp while it is still set.
+                    if self.usage_probed_at.is_some() {
+                        self.usage_probed_at = Some(now);
+                    }
                     self.apply_usage_widget_visible(runtime, visible);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -371,7 +378,13 @@ impl ShellLoop {
                     // Clearing inflight is enough: the spawn-time `usage_probed_at` stamp
                     // arms the next deadline in `usage_probe_wake`, so the retry waits one
                     // probe period instead of spinning or freezing on the last visibility.
+                    // Restamp a long-running failure too, for the same completion-to-next
+                    // spacing as a successful probe; skipped when a forced change cleared
+                    // the stamp and wants an immediate retry.
                     self.usage_probe_inflight = None;
+                    if self.usage_probed_at.is_some() {
+                        self.usage_probed_at = Some(now);
+                    }
                 }
             }
         }
