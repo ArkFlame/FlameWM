@@ -211,6 +211,7 @@ pub(crate) fn apply_system_snapshot(
         if snapshot.system.network.generation != system.network.generation {
             snapshot.network_forget_confirmation = None;
         }
+        snapshot.bluetooth_forget_confirmation = None;
         snapshot.system = std::rc::Rc::new(system);
         return true;
     }
@@ -220,6 +221,7 @@ pub(crate) fn apply_system_snapshot(
     if snapshot.system.network.generation != system.network.generation {
         snapshot.network_forget_confirmation = None;
     }
+    snapshot.bluetooth_forget_confirmation = None;
     snapshot.system = std::rc::Rc::new(system);
     true
 }

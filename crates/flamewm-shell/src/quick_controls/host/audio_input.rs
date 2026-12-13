@@ -211,6 +211,42 @@ pub(crate) fn helper_control_request(
             }
         });
     }
+    if let Some((operation, slot)) = action
+        .strip_prefix("bluetooth.device.")
+        .and_then(|value| value.split_once('.'))
+        .and_then(|(operation, slot)| slot.parse::<usize>().ok().map(|slot| (operation, slot)))
+    {
+        if !(1..=5).contains(&slot) {
+            return None;
+        }
+        let op = match operation {
+            "trust" => flamewm_api::system::BluetoothDeviceOp::SetTrusted(false),
+            "forget" => {
+                let device = system
+                    .bluetooth
+                    .devices
+                    .iter()
+                    .filter(|device| device.paired)
+                    .nth(slot.checked_sub(1)?)?;
+                let confirmed = snapshot
+                    .bluetooth_forget_confirmation
+                    .as_ref()
+                    .is_some_and(|(address, revision)| {
+                        address == &device.address && *revision == system.revision
+                    });
+                if !confirmed {
+                    return None;
+                }
+                flamewm_api::system::BluetoothDeviceOp::Remove
+            }
+            _ => return None,
+        };
+        return crate::projection::bluetooth_row_action(&system.bluetooth, slot, op)
+            .map(|action| ControlRequest::SystemAction {
+                action,
+                expected_revision: system.revision,
+            });
+    }
     if action == "bluetooth.trust.toggle" {
         return crate::projection::bluetooth_trust_action(&system.bluetooth).map(|action| {
             ControlRequest::SystemAction {
@@ -238,6 +274,9 @@ pub(crate) fn helper_control_request(
         });
     }
     if action == "network.wifi.toggle" {
+        if !system.network.wifi_hardware_enabled {
+            return None;
+        }
         // Toggle against the requested target while a write is unconfirmed, so a second click
         // reverses the pending change instead of being swallowed as a duplicate request.
         let enabled = !system
@@ -250,6 +289,9 @@ pub(crate) fn helper_control_request(
         });
     }
     if action == "bluetooth.power.toggle" {
+        if !system.bluetooth.available {
+            return None;
+        }
         return Some(ControlRequest::SystemAction {
             action: flamewm_api::system::SystemAction::SetBluetoothPowered {
                 powered: !system.bluetooth.powered,

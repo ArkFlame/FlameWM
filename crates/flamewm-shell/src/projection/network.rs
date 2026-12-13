@@ -47,10 +47,7 @@ pub fn connection_sentence(system: &flamewm_api::system::SystemSnapshot) -> Cow<
     }
 }
 
-/// True when the session-local airplane policy is engaged: both radios are off and the
-/// restore record written by `SetAirplaneMode(true)` exists. The popup switch and its
-/// click target share this predicate, so the control never asks for a restore that has
-/// nothing saved to restore.
+/// True when the session-local airplane policy has a restore record and its radios are off.
 #[must_use]
 pub fn airplane_active(system: &flamewm_api::system::SystemSnapshot) -> bool {
     if system.network.wifi_enabled || system.bluetooth.powered {
@@ -60,6 +57,13 @@ pub fn airplane_active(system: &flamewm_api::system::SystemSnapshot) -> bool {
         .runtime_dir()
         .map(|path| path.join("flamewm-airplane-radios"))
         .is_some_and(|path| path.is_file())
+}
+
+/// Confirmed radio state shown by the switch; unavailable Bluetooth is not treated as enabled.
+#[must_use]
+pub fn airplane_radios_disabled(system: &flamewm_api::system::SystemSnapshot) -> bool {
+    (!system.network.wifi_enabled || !system.network.wifi_hardware_enabled)
+        && (!system.bluetooth.available || !system.bluetooth.powered)
 }
 
 /// Keyboard focus ring: the focused network row gets the live accent outline; the others clear it.
@@ -193,8 +197,13 @@ pub fn project_network_full(
         )?;
         document.visible("network-filter-placeholder", filter_empty)?;
         document.visible("network-wifi-toggle", true)?;
-        let airplane_on = airplane_active(&snapshot.system);
+        let airplane_on = airplane_radios_disabled(&snapshot.system);
         document.visible("network-airplane-toggle", true)?;
+        document.attribute(
+            "network-airplane-toggle",
+            "aria-pressed",
+            if airplane_on { "true" } else { "false" },
+        )?;
         document.toggle(
             "network-airplane-track",
             "network-airplane-knob",
@@ -204,6 +213,21 @@ pub fn project_network_full(
             "network-wifi-track",
             "network-wifi-knob",
             snapshot.system.network.wifi_enabled,
+        )?;
+        let wifi_hard_blocked = !snapshot.system.network.wifi_hardware_enabled;
+        document.attribute(
+            "network-wifi-toggle",
+            "disabled",
+            if wifi_hard_blocked { "true" } else { "false" },
+        )?;
+        document.attribute(
+            "network-wifi-toggle",
+            "title",
+            if wifi_hard_blocked {
+                "Wi-Fi is blocked by a hardware switch"
+            } else {
+                "Toggle Wi-Fi"
+            },
         )?;
         if snapshot.system.network.wifi_enabled {
             // The shared toggle recipe paints a fixed skin red; the on-track follows the live accent.
@@ -983,34 +1007,48 @@ pub fn bluetooth_row_status(bluetooth: &flamewm_api::system::BluetoothSnapshot) 
     Some("On, no paired devices".to_owned())
 }
 
-/// The device a click on the Bluetooth row acts on: first connected, else first paired, else first.
-#[must_use]
-pub fn bluetooth_primary_device(
+fn bluetooth_paired_device(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    slot: usize,
 ) -> Option<&flamewm_api::system::BluetoothDevice> {
+    if !bluetooth.available || !bluetooth.powered || !(1..=5).contains(&slot) {
+        return None;
+    }
     bluetooth
         .devices
         .iter()
-        .find(|device| device.connected)
-        .or_else(|| bluetooth.devices.iter().find(|device| device.paired))
-        .or_else(|| bluetooth.devices.first())
+        .filter(|device| device.paired)
+        .nth(slot - 1)
 }
 
-/// Typed trust toggle for the primary device, built through the validated device action. `None`
-/// while the adapter is absent or powered off, or when no device is known: the click does nothing.
+/// Builds a validated trust toggle or remove action for one paired row.
+#[must_use]
+pub fn bluetooth_row_action(
+    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    slot: usize,
+    op: flamewm_api::system::BluetoothDeviceOp,
+) -> Option<flamewm_api::system::SystemAction> {
+    let device = bluetooth_paired_device(bluetooth, slot)?;
+    let op = match op {
+        flamewm_api::system::BluetoothDeviceOp::SetTrusted(_) => {
+            flamewm_api::system::BluetoothDeviceOp::SetTrusted(!device.trusted)
+        }
+        other => other,
+    };
+    let action = flamewm_api::system::BluetoothDeviceAction::new(op, &device.address)?;
+    Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
+}
+
+/// Compatibility route for the former single-device control and its callers.
 #[must_use]
 pub fn bluetooth_trust_action(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Option<flamewm_api::system::SystemAction> {
-    if !bluetooth.available || !bluetooth.powered {
-        return None;
-    }
-    let device = bluetooth_primary_device(bluetooth)?;
-    let action = flamewm_api::system::BluetoothDeviceAction::new(
-        flamewm_api::system::BluetoothDeviceOp::SetTrusted(!device.trusted),
-        &device.address,
-    )?;
-    Some(flamewm_api::system::SystemAction::BluetoothDevice(action))
+    bluetooth_row_action(
+        bluetooth,
+        1,
+        flamewm_api::system::BluetoothDeviceOp::SetTrusted(false),
+    )
 }
 
 /// VPN rows the network popup shows. Profiles past this count stay out of the popup.
@@ -1076,6 +1114,11 @@ pub fn project_bluetooth_power(
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Result<(), String> {
     document.visible("network-bluetooth-power", bluetooth.available)?;
+    document.attribute(
+        "network-bluetooth-power",
+        "disabled",
+        if bluetooth.available { "false" } else { "true" },
+    )?;
     document.toggle(
         "network-bluetooth-track",
         "network-bluetooth-knob",
@@ -1096,18 +1139,101 @@ pub fn project_bluetooth_row(
     document.text_ref(
         "network-bluetooth-status",
         status.as_deref().unwrap_or_default(),
-    )?;
-    let device = bluetooth.devices.iter().find(|device| device.paired);
-    document.visible(
-        "network-bluetooth-trust",
-        bluetooth.available && bluetooth.powered && device.is_some(),
-    )?;
-    document.text_ref(
-        "network-bluetooth-trust",
-        device.map_or("Trust", |device| {
-            if device.trusted { "Untrust" } else { "Trust" }
-        }),
     )
+}
+
+/// Projects a bounded set of paired devices with identity-resolved trust and forget actions.
+pub fn project_bluetooth_devices(
+    document: &mut impl UiDocumentAccess,
+    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+    forget_confirmation: Option<&(String, u64)>,
+    revision: u64,
+) -> Result<(), String> {
+    let mut row_id = String::with_capacity(28);
+    let mut name_id = String::with_capacity(28);
+    let mut status_id = String::with_capacity(30);
+    let mut trust_id = String::with_capacity(30);
+    let mut forget_id = String::with_capacity(31);
+    let mut paired = bluetooth.devices.iter().filter(|device| device.paired);
+    for slot in 1..=5 {
+        let device = paired.next();
+        row_id.clear();
+        let _ = write!(row_id, "network-bluetooth-device-{slot}");
+        name_id.clear();
+        let _ = write!(name_id, "{row_id}-name");
+        status_id.clear();
+        let _ = write!(status_id, "{row_id}-status");
+        trust_id.clear();
+        let _ = write!(trust_id, "{row_id}-trust");
+        forget_id.clear();
+        let _ = write!(forget_id, "{row_id}-forget");
+        document.visible(&row_id, device.is_some())?;
+        document.text_ref(
+            &name_id,
+            device.map_or("", |device| {
+                if device.name.is_empty() {
+                    &device.address
+                } else {
+                    &device.name
+                }
+            }),
+        )?;
+        document.text_ref(
+            &status_id,
+            device.map_or("", |device| {
+                if device.connected {
+                    "Connected"
+                } else {
+                    "Paired"
+                }
+            }),
+        )?;
+        document.text_ref(
+            &trust_id,
+            device.map_or("Trust", |device| {
+                if device.trusted {
+                    "Untrust"
+                } else {
+                    "Trust"
+                }
+            }),
+        )?;
+        let confirmed = device.is_some_and(|device| {
+            forget_confirmation.is_some_and(|(address, confirmed_revision)| {
+                address == &device.address && *confirmed_revision == revision
+            })
+        });
+        document.text_ref(&forget_id, if confirmed { "Confirm" } else { "Forget" })?;
+        document.attribute(
+            &trust_id,
+            "disabled",
+            if bluetooth.available && bluetooth.powered && device.is_some() {
+                "false"
+            } else {
+                "true"
+            },
+        )?;
+        document.attribute(
+            &forget_id,
+            "disabled",
+            if bluetooth.available && bluetooth.powered && device.is_some() {
+                "false"
+            } else {
+                "true"
+            },
+        )?;
+    }
+    let overflow = paired.next().is_some();
+    document.visible("network-bluetooth-overflow", overflow)?;
+    document.text_ref(
+        "network-bluetooth-overflow",
+        if overflow {
+            "Additional paired devices not shown"
+        } else {
+            ""
+        },
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

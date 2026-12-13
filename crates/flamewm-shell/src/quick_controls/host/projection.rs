@@ -95,6 +95,12 @@ pub(crate) fn project_snapshot(
                         &snapshot.system.bluetooth,
                     )?;
                     crate::projection::project_bluetooth_row(document, &snapshot.system.bluetooth)?;
+                    crate::projection::project_bluetooth_devices(
+                        document,
+                        &snapshot.system.bluetooth,
+                        snapshot.bluetooth_forget_confirmation.as_ref(),
+                        snapshot.system.revision,
+                    )?;
                     crate::projection::project_vpn_rows(document, &snapshot.system.network)?;
                     crate::projection::project_network_status(
                         document,

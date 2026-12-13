@@ -365,6 +365,40 @@ pub fn route_helper_event(
                 *reprojection = true;
                 return true;
             }
+            value if value.starts_with("bluetooth.device.forget.") => {
+                let slot = value["bluetooth.device.forget.".len()..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|slot| slot.checked_sub(1))
+                    .filter(|slot| *slot < 5);
+                if let Some(device) = slot
+                    .filter(|_| {
+                        snapshot.system.bluetooth.available
+                            && snapshot.system.bluetooth.powered
+                    })
+                    .and_then(|slot| {
+                        snapshot
+                            .system
+                            .bluetooth
+                            .devices
+                            .iter()
+                            .filter(|device| device.paired)
+                            .nth(slot)
+                    })
+                {
+                    let identity = (device.address.clone(), snapshot.system.revision);
+                    if snapshot.bluetooth_forget_confirmation.as_ref() == Some(&identity) {
+                        if let Some(request) = helper_control_request(action, snapshot) {
+                            crate::control_actions::enqueue_action(dispatcher, request);
+                        }
+                        snapshot.bluetooth_forget_confirmation = None;
+                    } else {
+                        snapshot.bluetooth_forget_confirmation = Some(identity);
+                    }
+                }
+                *reprojection = true;
+                return true;
+            }
             "network.secret.submit" => {
                 *reprojection = true;
                 return submit_network_secret(snapshot, dispatcher);

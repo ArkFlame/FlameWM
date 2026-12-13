@@ -225,7 +225,46 @@ impl SystemService {
                     ));
                 }
             }
-            SystemAction::BluetoothDevice(_) => {}
+            SystemAction::BluetoothDevice(action) => {
+                if flamewm_api::system::BluetoothDeviceAction::new(action.op, &action.address)
+                    .is_none()
+                {
+                    return Err(FlameError::new(
+                        ErrorCode::InvalidArgument,
+                        "invalid Bluetooth device address",
+                    ));
+                }
+                if !matches!(action.op, flamewm_api::system::BluetoothDeviceOp::Pair) {
+                    let bluetooth = &self.snapshot.bluetooth;
+                    if !bluetooth.available || !bluetooth.powered {
+                        return Err(FlameError::new(
+                            ErrorCode::Unavailable,
+                            "Bluetooth adapter is unavailable or powered off",
+                        ));
+                    }
+                    let Some(device) = bluetooth
+                        .devices
+                        .iter()
+                        .find(|device| device.address.eq_ignore_ascii_case(&action.address))
+                    else {
+                        return Err(FlameError::new(
+                            ErrorCode::NotFound,
+                            "Bluetooth device is not present",
+                        ));
+                    };
+                    if matches!(
+                        action.op,
+                        flamewm_api::system::BluetoothDeviceOp::SetTrusted(_)
+                            | flamewm_api::system::BluetoothDeviceOp::Remove
+                    ) && !device.paired
+                    {
+                        return Err(FlameError::new(
+                            ErrorCode::Unsupported,
+                            "only a paired Bluetooth device can be trusted or forgotten",
+                        ));
+                    }
+                }
+            }
             SystemAction::SetBrightness(action) => {
                 if action.percent > MAX_BRIGHTNESS_PERCENT {
                     return Err(FlameError::new(

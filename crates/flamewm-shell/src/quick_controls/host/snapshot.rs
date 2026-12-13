@@ -47,6 +47,8 @@ pub struct QuickControlSnapshot {
     pub network_action_error: Option<String>,
     /// Saved profile awaiting the user's second Forget activation.
     pub network_forget_confirmation: Option<(String, u64)>,
+    /// Paired device address and system revision awaiting the second Forget activation.
+    pub bluetooth_forget_confirmation: Option<(String, u64)>,
     /// Access point whose ">" details row is expanded (AP path identity).
     pub network_details_path: Option<String>,
     /// Presentation settings for the shared menu background and popup backdrop.
@@ -91,6 +93,7 @@ impl QuickControlSnapshot {
             network_secret_submit_id: None,
             network_action_error: None,
             network_forget_confirmation: None,
+            bluetooth_forget_confirmation: None,
             network_details_path: None,
             settings: SettingsSnapshot::new(0),
         }

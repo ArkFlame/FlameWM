@@ -624,6 +624,9 @@ impl ShellLoop {
             };
         }
         if action == "network.wifi.toggle" {
+            if !snapshot.system.network.wifi_hardware_enabled {
+                return None;
+            }
             return Some(ControlRequest::SystemAction {
                 action: flamewm_api::system::SystemAction::SetWifiEnabled(
                     !snapshot.system.network.wifi_enabled,
@@ -632,6 +635,9 @@ impl ShellLoop {
             });
         }
         if action == "bluetooth.power.toggle" {
+            if !snapshot.system.bluetooth.available {
+                return None;
+            }
             return Some(ControlRequest::SystemAction {
                 action: flamewm_api::system::SystemAction::SetBluetoothPowered {
                     powered: !snapshot.system.bluetooth.powered,
