@@ -82,6 +82,11 @@ fn beneath(path: &Path, roots: &HashSet<&str>, include_self: bool) -> bool {
 }
 
 fn file_id(path: &Path) -> Option<(u64, u64)> {
+    // `symlink_metadata` never follows the final component, matching the
+    // `DONT_FOLLOW | ONLYDIR` watch: a symlink-to-dir records the link's own
+    // id, `add_watch` refuses it as ENOTDIR, and the walk marks it non-dir,
+    // so a dir replaced by a symlink-to-dir loses its watch instead of
+    // following the link.
     std::fs::symlink_metadata(path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()))
@@ -110,6 +115,18 @@ struct Watcher {
 impl Watcher {
     /// Watches `dir` unless the budget is spent or the kernel refuses. Returns whether it is watched.
     fn watch(&mut self, fd: &OwnedFd, dir: &Path) -> bool {
+        // Stat before adding: an id recorded after `add_watch` could name a
+        // replacement inode the descriptor does not watch, hiding the change
+        // from the next diff. Stat-first can only over-report a change, which
+        // the diff then repairs by re-adding (the kernel merges by inode).
+        let id = file_id(dir);
+        // One descriptor per inode: an alias path (bind mount; dirs cannot be
+        // hardlinked) to an already-watched inode is covered by that watch.
+        // Returning here keeps the first path's attribution stable instead of
+        // `dirs.insert` overwriting it on every rebuild.
+        if id.is_some() && self.ids.values().any(|known| Some(*known) == id) {
+            return true;
+        }
         if self.dirs.len() >= MAX_WATCHES {
             if !self.warned {
                 self.warned = true;
@@ -119,8 +136,13 @@ impl Watcher {
         }
         match inotify::add_watch(fd.as_fd(), dir, watch_flags()) {
             Ok(wd) => {
+                // Same-wd alias whose id was never recorded: keep the
+                // existing path rather than flipping attribution.
+                if self.dirs.contains_key(&wd) {
+                    return true;
+                }
                 self.dirs.insert(wd, dir.to_path_buf());
-                if let Some(id) = file_id(dir) {
+                if let Some(id) = id {
                     self.ids.insert(wd, id);
                 }
                 true
@@ -165,6 +187,17 @@ impl Watcher {
             .collect();
         for (wd, path) in kept {
             let id = file_id(&path);
+            if id.is_none() {
+                // Stat failed (e.g. permissions revoked): that is not proof
+                // the inode changed. The kernel watch stays live and queues
+                // events regardless of userspace stat permission, so keep
+                // it; dropping it would lose those events and, while the
+                // stat keeps failing, `add_watch` below cannot re-add it.
+                // A truly deleted dir reports IGNORED/DELETE_SELF, which
+                // `collect` removes; a replacement is caught by the next
+                // successful stat mismatching the stored id.
+                continue;
+            }
             if id.is_some() && id == self.ids.get(&wd).copied() {
                 continue;
             }
