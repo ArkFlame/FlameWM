@@ -483,6 +483,15 @@ impl ShellLoop {
         // are excluded: they already forced this tick (the reactor saturates
         // an overdue deadline to a zero timeout), their owners progress on it,
         // and preserving one would spin the loop on a stale wake.
+        // A fellow owner that clears early cannot retract its value here: one
+        // shared slot carries no owner identity, so a live early deadline and a
+        // retired one read identically. Retaining it costs one spurious wake at
+        // that instant, where the filter above drops it and the next publish
+        // recomputes from live owners only; dropping the shared candidate
+        // instead would let a later shell deadline clobber a live fellow one
+        // and miss its wake. Per-owner reactor slots would separate these, but
+        // `attach_wake` is handed the shared clone, so that split belongs to
+        // the attach site, not this publish.
         let shared_deadline = wake.get().filter(|at| *at > now);
         wake.set(earliest_wake([
             shared_deadline,
