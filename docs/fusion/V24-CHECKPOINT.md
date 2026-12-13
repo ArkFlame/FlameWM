@@ -40,6 +40,7 @@ PUSH 52-55: succeeded through `32f1efa` (finder narrows, NM path pins).
 PUSH 56-59: succeeded through `efa1b27` (watch deadline, UPower owner recovery).
 PUSH 60-63: succeeded through `4b9c044` (watch poll/batch/rebuild convergence).
 PUSH 64-67: succeeded through `28d1fdb` (watch sort/rewatch diff, power cap).
+PUSH 68-78: succeeded through `90116eb` (battery visibility/time, watch wd/ENOSPC).
 PUSH 68-73: succeeded through `327c24c` (battery visibility, watch wd retire).
 PUSH 74-76: succeeded through `f00ec06` (time passthrough/gating, retire errnos).
 PUSH 68-69: succeeded through `aae1c99` (battery visibility doc, watch stat/bind).
