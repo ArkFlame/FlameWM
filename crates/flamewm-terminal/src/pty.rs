@@ -311,6 +311,12 @@ impl PtyProcess {
         let Some(child) = self.child.take() else {
             return;
         };
+        // Stop the writer first: clear coalesced backlog and drop its sender
+        // (and the fresh replacement's receiver) so no input is written to
+        // the master once the hangup sequence begins.
+        lock_backlog(&self.writer.backlog).clear();
+        let (fresh_writer, _fresh_drain) = WriteQueue::new(WRITE_QUEUE_CHUNKS);
+        self.writer = fresh_writer;
         // The teardown thread must hold a master fd until the child exits: closing the last
         // one delivers the SIGHUP burst this path exists to avoid. Move the real fd instead
         // of a clone that can fail under fd pressure. Both sit behind an `Arc<Mutex<_>>` so a
@@ -374,6 +380,15 @@ fn hangup_then_reap_with_master(
 ) -> io::Result<std::process::ExitStatus> {
     if let Ok(None) = child.try_wait() {
         let pid = rustix::process::Pid::from_child(&*child);
+        // Snapshot group leadership now, while the child is verified alive.
+        // Re-querying after the grace wait would miss the leader's group when
+        // the leader exits during or just after that wait: `getpgid(pid)`
+        // then fails even though the group survives its leader, and the
+        // `fg == pid` skip below never signalled it. Direct spawns (no
+        // `setsid`) snapshot false: they share this process's group, so
+        // `killpg(pid)` must never be attempted for them.
+        let leads_group = rustix::process::getpgid(Some(pid))
+            .is_ok_and(|pgid| pgid.as_raw_nonzero() == pid.as_raw_nonzero());
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
         // A shell may handle HUP without exiting while its foreground pipeline
         // keeps the slave open. Hang up that distinct foreground group too.
@@ -421,16 +436,12 @@ fn hangup_then_reap_with_master(
                     }
                 }
             }
-            // Signal the group only when this child leads it (pgid == pid after
-            // `setsid -c`). The direct-spawn fallback when `setsid` is missing
-            // leaves the child in this terminal's group, so its pid is not a
-            // pgid at all: killpg(pid) would usually miss harmlessly (ESRCH),
-            // but a pid reused from a dead leader whose group survives it
-            // would make the group of unrelated processes the target instead.
-            // A failed getpgid (the child exited after the wait) also skips
-            // the group kill; the direct kill below is then a harmless error.
-            let leads_group = rustix::process::getpgid(Some(pid))
-                .is_ok_and(|pgid| pgid.as_raw_nonzero() == pid.as_raw_nonzero());
+            // Signal the group only when this child led it, per the snapshot
+            // taken above while it was alive (pgid == pid after `setsid -c`).
+            // killpg on the snapshot hits the leader's surviving group even
+            // if the leader has since exited; a recycled-pgid collision would
+            // need the pid space to wrap within this kill, and an empty group
+            // just returns ESRCH.
             if leads_group {
                 let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             }
