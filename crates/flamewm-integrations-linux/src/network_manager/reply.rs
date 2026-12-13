@@ -847,8 +847,14 @@ impl NetworkManagerProvider {
                     eprintln!("flamewm: NetworkManager VPN request failed: {items:?}");
                     return Ok(());
                 }
+                PendingRequest::RegisterSecretAgent => {
+                    // Registration did not take effect; clear the
+                    // per-generation mark so the next appearance retries
+                    // instead of being suppressed as a duplicate.
+                    self.secret_agent_registration = None;
+                    return Ok(());
+                }
                 PendingRequest::Action
-                | PendingRequest::RegisterSecretAgent
                 | PendingRequest::ForgetProfile { .. }
                 | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
                 PendingRequest::ReadAutoconnect { .. } => return Ok(()),

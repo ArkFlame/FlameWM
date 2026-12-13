@@ -285,6 +285,12 @@ pub struct NetworkManagerProvider {
     vpn_active: BTreeSet<String>,
     /// The `NetworkManager` daemon's unique name. Only it may call the `SecretAgent` object.
     secret_agent_owner: crate::sender_pin::OwnerPin,
+    /// Generation for which a secret-agent registration is in flight or has
+    /// succeeded. `ServiceOwner` replies and `NameOwnerChanged` signals can
+    /// both race to register on one appearance; this suppresses the second
+    /// `RegisterWithCapabilities` call. Cleared on daemon teardown and on a
+    /// registration error reply so a later appearance can retry.
+    secret_agent_registration: Option<u64>,
     /// Generation and un-normalised status of the last successful controller injection. Equal
     /// state re-injected by a reply that changed nothing is skipped (see `publish_status`).
     last_injected: Option<(u64, NetworkStatus)>,
@@ -326,6 +332,7 @@ impl NetworkManagerProvider {
             vpn_profiles: BTreeMap::new(),
             vpn_active: BTreeSet::new(),
             secret_agent_owner: crate::sender_pin::OwnerPin::default(),
+            secret_agent_registration: None,
             last_injected: None,
             snapshot_cache: NetworkSnapshot::default(),
             revision: 0,
@@ -406,6 +413,7 @@ impl NetworkManagerProvider {
         self.attempts.clear();
         self.last_injected = None;
         self.ap_props_epoch = None;
+        self.secret_agent_registration = None;
     }
 
     #[must_use]
@@ -442,10 +450,10 @@ impl NetworkManagerProvider {
         if !self.reconcile_pending {
             return Ok(false);
         }
-        self.reconcile_pending = false;
         if !self.controller.is_available() {
             return Ok(false);
         }
+        self.reconcile_pending = false;
         let generation = self.controller.generation();
         let message = get_all_message(
             NETWORK_MANAGER_SERVICE,

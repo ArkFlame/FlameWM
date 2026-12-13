@@ -320,8 +320,18 @@ impl NetworkManagerProvider {
     }
 
     pub(super) fn queue_register_secret_agent(&mut self) -> FlameResult<()> {
+        // One registration per daemon generation: the `ServiceOwner` reply
+        // and a `NameOwnerChanged` appearance signal race, and neither path
+        // may re-register an agent this generation already queued or
+        // completed. The flag is set only after the call is queued, so a
+        // send failure leaves registration retryable.
+        if self.secret_agent_registration == Some(self.generation()) {
+            return Ok(());
+        }
         let message = secret_agent_registration_message()?;
-        self.queue(message, PendingRequest::RegisterSecretAgent)
+        self.queue(message, PendingRequest::RegisterSecretAgent)?;
+        self.secret_agent_registration = Some(self.generation());
+        Ok(())
     }
 
     pub(super) fn queue_devices(&mut self, generation: u64) -> FlameResult<()> {
