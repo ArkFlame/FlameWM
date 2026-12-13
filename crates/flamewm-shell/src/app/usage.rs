@@ -393,7 +393,10 @@ impl ShellLoop {
                     // probe period instead of spinning or freezing on the last visibility.
                     // Restamp a long-running failure too, for the same completion-to-next
                     // spacing as a successful probe; skipped when a forced change cleared
-                    // the stamp and wants an immediate retry.
+                    // the stamp and wants an immediate retry. That retry is a dropped
+                    // result like a stale one: bypass the applied-result gate once below
+                    // (via `forced` now or the cleared stamp), never on later ticks.
+                    dropped_stale = forced || self.usage_probed_at.is_none();
                     self.usage_probe_inflight = None;
                     if self.usage_probed_at.is_some() {
                         self.usage_probed_at = Some(now);
@@ -412,7 +415,8 @@ impl ShellLoop {
         }
         // Hidden item: nothing to show, so no credential read. Visibility is re-probed when the item
         // is turned on (forced), so the cached result never serves a stale on-screen state. A
-        // dropped stale result is the exception: `item_on` is the last applied probe result, so
+        // dropped stale result (or a forced probe lost to a disconnect) is the exception:
+        // `item_on` is the last applied probe result, so
         // gating the respawn on it would strand the widget off forever after a forced change
         // (its stamp was cleared, yet no later tick is forced or armed). Respawn once with the
         // new settings; an empty provider list simply applies visibility off.
