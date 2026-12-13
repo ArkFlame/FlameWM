@@ -288,7 +288,11 @@ impl Session {
         if !stat_is_pty_child(&stat, pid, std::process::id(), self.pty.tty_dev()) {
             return None;
         }
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        // Recheck identity after resolving cwd: the pid can exit and be
+        // reused between the first stat read and the cwd lookup.
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat_is_pty_child(&stat, pid, std::process::id(), self.pty.tty_dev()).then_some(cwd)
     }
 }
 
