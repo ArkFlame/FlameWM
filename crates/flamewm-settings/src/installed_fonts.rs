@@ -98,7 +98,12 @@ pub(crate) enum PickerRow {
     Family(String),
 }
 
+/// System-wide font directories, seeded first in `font_directories`.
+const SYSTEM_FONT_DIRECTORIES: [&str; 2] = ["/usr/share/fonts", "/usr/local/share/fonts"];
+
 /// Group of a font file: `~/.fonts`, `~/.local/share/fonts` (or `XDG_DATA_HOME/fonts`), otherwise System.
+/// A user root that aliases a system seed (e.g. `XDG_DATA_HOME=/usr/share`) is dropped by the canonical
+/// dedup in `font_directories` in favour of the seed, so its files stay System rather than LocalShare.
 pub(crate) fn group_for_path(
     path: &Path,
     home: Option<&Path>,
@@ -114,7 +119,14 @@ pub(crate) fn group_for_path(
         None => home.map(|home| home.join(".local/share/fonts")),
     };
     match local {
-        Some(local) if path.starts_with(&local) => FontGroup::LocalShare,
+        Some(local)
+            if path.starts_with(&local)
+                && !SYSTEM_FONT_DIRECTORIES
+                    .iter()
+                    .any(|directory| local.as_path() == Path::new(directory)) =>
+        {
+            FontGroup::LocalShare
+        }
         _ => FontGroup::System,
     }
 }
@@ -251,10 +263,7 @@ fn canonical_any(path: &Path) -> PathBuf {
 
 /// Font directories fontconfig would use by default, resolved from the given environment values.
 pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut directories = vec![
-        PathBuf::from("/usr/share/fonts"),
-        PathBuf::from("/usr/local/share/fonts"),
-    ];
+    let mut directories: Vec<PathBuf> = SYSTEM_FONT_DIRECTORIES.iter().map(PathBuf::from).collect();
     // An unset, empty or relative `XDG_DATA_HOME` is ignored (the spec
     // requires an absolute path), so the `~/.local/share` fallback applies.
     // Selecting one user root here also keeps it present exactly once when
