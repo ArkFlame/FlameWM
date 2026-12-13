@@ -1,5 +1,22 @@
 use super::*;
 
+fn cancel_network_secret(
+    snapshot: &mut QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+) {
+    if let Some((request_id, generation)) = snapshot.network_secret_request {
+        let request = ControlRequest::SystemAction {
+            action: flamewm_api::system::SystemAction::CancelNetworkSecret {
+                request_id,
+                generation,
+            },
+            expected_revision: snapshot.system.revision,
+        };
+        crate::control_actions::enqueue_action(dispatcher, request);
+    }
+    clear_network_secret(snapshot);
+}
+
 /// Flips raise-maximum and sends the settings change; shared by the switch click and the keyboard
 /// stop so both paths apply the same transaction once per activation.
 fn toggle_audio_raise(
@@ -154,6 +171,7 @@ pub fn route_helper_event(
                 // Escape ends the popup mid-drag too: send the held value now, not on some later event.
                 audio_drag_flush(snapshot, dispatcher);
                 snapshot.audio_drag_slot = None;
+                cancel_network_secret(snapshot, dispatcher);
                 stop_bluetooth_discovery(snapshot, dispatcher);
                 surfaces.close(runtime);
                 return true;
@@ -255,6 +273,7 @@ pub fn route_helper_event(
     if outside {
         audio_drag_flush(snapshot, dispatcher);
         snapshot.audio_drag_slot = None;
+        cancel_network_secret(snapshot, dispatcher);
         stop_bluetooth_discovery(snapshot, dispatcher);
         surfaces.close(runtime);
         return true;
@@ -305,6 +324,7 @@ pub fn route_helper_event(
                     _ => None,
                 };
                 if let Some(next) = next {
+                    cancel_network_secret(snapshot, dispatcher);
                     snapshot.network_tab = next;
                     snapshot.network_focus = None;
                     set_bluetooth_discovery(snapshot, dispatcher, next == NetworkTab::Bluetooth);
@@ -391,7 +411,10 @@ pub fn route_helper_event(
                     *reprojection = true;
                 }
             }
-            "audio.back" => surfaces.close(runtime),
+            "audio.back" => {
+                cancel_network_secret(snapshot, dispatcher);
+                surfaces.close(runtime);
+            }
             "audio.tab.devices" | "audio.tab.apps" => {
                 if select_audio_tab(snapshot, action) {
                     *reprojection = true;
@@ -407,17 +430,7 @@ pub fn route_helper_event(
                 *reprojection = true;
             }
             "network.secret.cancel" => {
-                if let Some((request_id, generation)) = snapshot.network_secret_request {
-                    let request = ControlRequest::SystemAction {
-                        action: flamewm_api::system::SystemAction::CancelNetworkSecret {
-                            request_id,
-                            generation,
-                        },
-                        expected_revision: snapshot.system.revision,
-                    };
-                    crate::control_actions::enqueue_action(dispatcher, request);
-                }
-                clear_network_secret(snapshot);
+                cancel_network_secret(snapshot, dispatcher);
                 return true;
             }
             "network.disconnect" => {
