@@ -1541,23 +1541,19 @@ fn register_signal_source(
     wake_writer: &BusRetryWakeWriter,
 ) -> Result<(), String> {
     // The source's closure owns the client through `slot`. The reactor never owns the fd, so the
-    // client must outlive the registration. On failure the client is retired, not leaked: it
-    // moves out of the slot before the source is removed and a zero-delay timer drops it after
-    // calloop has deregistered the fd. A bus re-attach therefore no longer leaks one connection
-    // per failure.
+    // client must outlive the registration. On failure the client stays in the slot through the
+    // callback, so it is not dropped while the source is still registered; calloop drops the
+    // closure (and with it the client, exactly once) after processing the `FdAction::Remove`
+    // returned below and deregistering the fd. A bus re-attach therefore no longer leaks one
+    // connection per failure. If the loop instead exits with the source still registered, the
+    // reactor teardown drops the source and closure the same way, so the client is bounded by
+    // loop exit rather than by a further dispatch.
     let watch = client.watch();
     let slot: Rc<RefCell<Option<ControlSignalClient>>> = Rc::new(RefCell::new(Some(client)));
     let signal_state = Rc::clone(state);
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(state);
     let retry_wake = Rc::clone(wake_writer);
-    // Shared with the zero-delay cleanup timer. If arming that timer fails, its
-    // closure is dropped with the client still inside, which would close the fd
-    // while its source is still registered. Keeping the retired client in a
-    // slot also held by the fd callback defers the drop until calloop removes
-    // that source (the `FdAction::Remove` returned below), whichever arms first.
-    let retired_slot: Rc<RefCell<Option<ControlSignalClient>>> = Rc::new(RefCell::new(None));
-    let retired_slot_cb = Rc::clone(&retired_slot);
     reactor
         .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
             let outcome = {
@@ -1578,7 +1574,6 @@ fn register_signal_source(
                 Ok(_) => flamewm_reactor::FdAction::Continue,
                 Err(error) => {
                     eprintln!("flamewm-shell: control signal source failed: {error}");
-                    let retired = slot.borrow_mut().take();
                     // The fd is level-triggered: a dead bus would keep it readable and spin the
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
                     // which opens a fresh client and re-registers this source on success.
@@ -1589,22 +1584,10 @@ fn register_signal_source(
                         &retry_wake,
                         0,
                     );
-                    *retired_slot_cb.borrow_mut() = retired;
-                    let retired_slot_timer = Rc::clone(&retired_slot_cb);
-                    if let Err(error) =
-                        retry_reactor.register_timer(std::time::Duration::ZERO, move || {
-                            let dead = retired_slot_timer.borrow_mut().take();
-                            drop(dead);
-                        })
-                    {
-                        // The failed registration dropped only the timer closure's
-                        // Rc clone. The client stays in `retired_slot_cb`, owned by
-                        // this fd callback, and drops when calloop removes this
-                        // source after `FdAction::Remove` below is processed.
-                        eprintln!(
-                            "flamewm-shell: retired control client cleanup not armed: {error}"
-                        );
-                    }
+                    // The retired client stays in `slot`, owned by this closure: it drops
+                    // exactly once when calloop removes this source after the `Remove` below
+                    // is processed, with no separate cleanup timer left to fire (or, if the
+                    // loop exits first, to be dropped with the reactor).
                     flamewm_reactor::FdAction::Remove
                 }
             }
