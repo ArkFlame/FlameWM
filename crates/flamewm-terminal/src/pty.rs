@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 /// Chunks the UI may queue ahead of the child's reads. Past this, input coalesces into a byte backlog instead of
 /// growing an unbounded channel or blocking the UI thread.
 const WRITE_QUEUE_CHUNKS: usize = 256;
+/// Caps queued paste/input memory at 1 MiB while retaining room beyond the channel's 256 small chunks.
+const MAX_WRITE_BACKLOG_BYTES: usize = 1024 * 1024;
 
 /// Grace period for a hung-up child to flush its own state before the hard kill. An interactive
 /// shell writes `$HISTFILE` from its SIGHUP handler; the wait is the same one Terminator uses
@@ -71,12 +73,24 @@ impl WriteQueue {
         // Held across the non-blocking send so the writer's backlog take and this check cannot interleave.
         let mut backlog = lock_backlog(&self.backlog);
         if !backlog.is_empty() {
+            if bytes.len() > MAX_WRITE_BACKLOG_BYTES.saturating_sub(backlog.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "terminal input backlog full",
+                ));
+            }
             backlog.extend_from_slice(&bytes);
             return Ok(());
         }
         match self.tx.try_send(bytes) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(bytes)) => {
+                if bytes.len() > MAX_WRITE_BACKLOG_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "terminal input backlog full",
+                    ));
+                }
                 backlog.extend_from_slice(&bytes);
                 Ok(())
             }
@@ -261,7 +275,8 @@ impl PtyProcess {
     }
 
     /// Queues bytes for the child. Never blocks the UI thread: the writer thread performs the blocking write, and
-    /// when its bounded queue is full the bytes coalesce into a backlog rather than being dropped.
+    /// when its bounded queue is full the bytes coalesce into a backlog (capped at
+    /// [`MAX_WRITE_BACKLOG_BYTES`]; past the cap the whole chunk is rejected with `WouldBlock`).
     pub fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.writer.push(bytes)
     }
