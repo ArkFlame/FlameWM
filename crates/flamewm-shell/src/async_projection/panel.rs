@@ -88,12 +88,63 @@ pub fn project_panel_for_changed(
 /// `WorkspacesChanged` also refreshes tasks via `PanelScope`; this projection
 /// itself owns only pager nodes. Projects the same pager cells, columns and
 /// fills as the sync panel pass (`crate::projection::project_pager`).
-pub fn project_pager_async(
+/// `retained` holds the cells key this document last received, mirroring
+/// the tray state below: an equal key writes nothing, and the key is dropped
+/// before the writes so a failed pass is never trusted.
+pub(crate) fn project_pager_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
+    retained: &mut Option<PagerCellsKey>,
 ) -> Result<(), String> {
     let _span = crate::runtime::shell_span("shell.pager.project").start();
-    crate::projection::project_pager(document, snapshot.workspaces.as_ref())
+    let key = pager_cells_key(snapshot.workspaces.as_ref());
+    if retained.as_ref() == Some(&key) {
+        return Ok(());
+    }
+    *retained = None;
+    crate::projection::project_pager(document, snapshot.workspaces.as_ref())?;
+    *retained = Some(key);
+    Ok(())
+}
+
+/// Everything one pager pass writes, derived from the workspace snapshot:
+/// topology (`count`), the active cell, the occupied-cell mask, and the
+/// shared scale/accent the cell sizes and active fill follow. Names,
+/// revision and `last_index` never reach a pager node, so they are absent.
+/// An equal key means every pager node already holds its value. Occupancy
+/// is reduced to a mask because only `> 0` changes a fill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PagerCellsKey {
+    count: usize,
+    active_index: usize,
+    occupied_mask: u64,
+    factor_bits: u32,
+    active_fill: UiColor,
+}
+
+fn pager_cells_key(
+    workspaces: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
+) -> PagerCellsKey {
+    let (count, active_index, occupied_mask) = match workspaces {
+        Some(workspaces) => {
+            let mut mask = 0u64;
+            for (index, count) in workspaces.occupancy.iter().enumerate().take(workspaces.count)
+            {
+                if *count > 0 && index < 64 {
+                    mask |= 1u64 << index;
+                }
+            }
+            (workspaces.count, workspaces.active_index, mask)
+        }
+        None => (0, 0, 0),
+    };
+    PagerCellsKey {
+        count,
+        active_index,
+        occupied_mask,
+        factor_bits: crate::taskbar_scale::factor().to_bits(),
+        active_fill: crate::projection::pager_active_fill(),
+    }
 }
 
 /// `SystemChanged` -> status tray visibility only. The open popup content
@@ -230,11 +281,13 @@ pub(super) fn project_panel_scoped(
     if scope == PanelScope::full() {
         icon_cache.geometry = None;
         icon_cache.tray = None;
+        icon_cache.pager = None;
     }
     // A geometry pass is the panel resync path (`changed.panels`), which can rebuild a panel
     // document from the template while its handle stays the same. The tray key never spans it.
     if scope.geometry {
         icon_cache.tray = None;
+        icon_cache.pager = None;
     }
     if scope.task_slots {
         project_task_slots_async(document, view, loader, icon_cache)?;
@@ -243,7 +296,7 @@ pub(super) fn project_panel_scoped(
         project_panel_geometry(document, view, &mut icon_cache.geometry)?;
     }
     if scope.pager {
-        project_pager_async(document, view.snapshot)?;
+        project_pager_async(document, view.snapshot, &mut icon_cache.pager)?;
         document.visible(
             "workspace-pager",
             crate::projection::workspace_pager_visible(
@@ -390,7 +443,7 @@ mod tests {
             ..ShellSnapshot::default()
         };
         let mut doc = FakeDoc::default();
-        project_pager_async(&mut doc, &snapshot).expect("pager projects");
+        project_pager_async(&mut doc, &snapshot, &mut None).expect("pager projects");
         // Labels follow the cell each workspace sits in.
         assert_eq!(doc.texts.get("workspace-1").map(String::as_str), Some("1"));
         assert_eq!(doc.texts.get("workspace-3").map(String::as_str), Some("2"));
