@@ -75,6 +75,7 @@ PUSH 155-158: succeeded through `00e3b12` (fc-list bound, XDG roots).
 PUSH 159-161: succeeded through `94ab3e1` (root dedup, canonical-any parity).
 PUSH 159-160: succeeded through `7cedd34` (root dedup, canonical-any).
 PUSH 161-164: succeeded through `ed8ea65` (canonical parity, picker needle).
+PUSH 165-166: succeeded through `a2b3297` (picker paging, font grouping).
 PUSH 161-163: succeeded through `427e47c` (canonical parity, picker ASCII).
 PUSH 159: succeeded through `46c4224` (canonical root dedup).
 PUSH 155-156: succeeded through `2b08e2d` (fc-list bound, fallback visited-set).
