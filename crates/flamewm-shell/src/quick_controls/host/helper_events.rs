@@ -401,9 +401,13 @@ pub fn route_helper_event(
                 *reprojection = true;
             }
             value if value.starts_with("calendar.") => {
+                let before = snapshot.calendar;
                 snapshot
                     .calendar
                     .apply(value, crate::projection::local_date());
+                if snapshot.calendar != before {
+                    *reprojection = true;
+                }
             }
             _ => {}
         }
