@@ -51,7 +51,10 @@ fn save_recents_durably(stored: &crate::recents::Recents, path: &Path) -> std::i
                 .write(true)
                 .open(&temporary)?;
             for id in stored.items.iter().take(crate::recents::RECENT_LIMIT) {
-                std::io::Write::write_all(&mut file, id.as_bytes())?;
+                if id.is_empty() {
+                    continue;
+                }
+                std::io::Write::write_all(&mut file, crate::recents::escape_id(id).as_bytes())?;
                 std::io::Write::write_all(&mut file, b"\n")?;
             }
             std::io::Write::flush(&mut file)?;
