@@ -26,6 +26,7 @@ const CORES: usize = 32;
 const CORES_PER_COLUMN: usize = 8;
 const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
 const ROW_HEIGHT: u32 = 30;
+const ROW_OVERSCAN: usize = 2;
 /// At most `ROWS` row slots exist, so a taller viewport can never paint more rows than this.
 const MAX_VIEWPORT_HEIGHT: u32 = ROWS as u32 * ROW_HEIGHT;
 /// Rows per wheel notch: a notch always moves a whole number of rows.
@@ -215,7 +216,9 @@ impl Application {
             selected: None,
             hovered: None,
             rows: Vec::new(),
-            row_text: (0..visible_rows(HEIGHT)).map(|_| RowText::default()).collect(),
+            row_text: (0..visible_rows(HEIGHT))
+                .map(|_| RowText::default())
+                .collect(),
             hits: Vec::new(),
             hits_dirty: true,
             cpu_sort_keys: HashMap::new(),
@@ -311,7 +314,8 @@ impl Application {
         for process in processes {
             let cpu = match self.cpu_sort_keys.get(&process.pid) {
                 Some(&(start, cpu))
-                    if start == process.start && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
+                    if start == process.start
+                        && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
                 {
                     cpu
                 }
@@ -458,11 +462,8 @@ impl Application {
             UiActionPhase::Motion => {
                 if let (Some(grab), Some(geometry)) = (self.scroll_drag, self.scrollbar_geometry())
                 {
-                    let first = geometry.first_at(
-                        event.y - LIST_TOP as f32,
-                        grab,
-                        self.visible_model(),
-                    );
+                    let first =
+                        geometry.first_at(event.y - LIST_TOP as f32, grab, self.visible_model());
                     self.first = first.min(self.max_first());
                     return self.paint(doc);
                 }
@@ -522,7 +523,9 @@ impl Application {
     fn ask(&mut self, action: ConfirmAction) {
         self.context = false;
         self.confirm = None;
-        let Some((pid, start)) = self.selected_process().map(|process| (process.pid, process.start))
+        let Some((pid, start)) = self
+            .selected_process()
+            .map(|process| (process.pid, process.start))
         else {
             return;
         };
@@ -855,7 +858,11 @@ impl Application {
         // empty at the default window size) cost a document call per slot on every paint.
         let model = self.list_model();
         let visible_rows = model.visible_rows();
-        let shown_slots = visible_slots(self.first, visible_rows.len(), self.hits.len());
+        let shown_slots = visible_slots(
+            self.first,
+            (visible_rows.len() + ROW_OVERSCAN).min(ROWS),
+            self.hits.len(),
+        );
         let shown = shown_slots.end;
         self.grow_row_text(shown);
         if shown != self.painted_rows {
@@ -998,7 +1005,10 @@ impl Application {
                 doc.text("confirm-text", format!("Terminate {name} (PID {pid})?"))?;
             }
             Some(ConfirmAction::Kill) => {
-                doc.text("confirm-kill-text", format!("Force kill {name} (PID {pid})?"))?;
+                doc.text(
+                    "confirm-kill-text",
+                    format!("Force kill {name} (PID {pid})?"),
+                )?;
             }
             None => {}
         }
@@ -1049,8 +1059,7 @@ impl Application {
                 .and_then(|v| v.split_once(','))
                 .and_then(|(_, dy)| dy.parse::<f32>().ok())
                 .unwrap_or(0.0);
-            let list_bottom = LIST_TOP as f32
-                + self.list_height().min(MAX_VIEWPORT_HEIGHT as f32);
+            let list_bottom = LIST_TOP as f32 + self.list_height().min(MAX_VIEWPORT_HEIGHT as f32);
             if dy != 0.0 && (LIST_TOP as f32..list_bottom).contains(&event.y) {
                 self.ensure_hits();
                 self.clamp_first();
@@ -1202,9 +1211,7 @@ impl Application {
             }
         } else {
             match name.as_str() {
-                "menu" | "context_menu" | "apps"
-                    if self.selected.is_some() =>
-                {
+                "menu" | "context_menu" | "apps" if self.selected.is_some() => {
                     self.open_selected_context_menu(doc)?;
                     return self.paint(doc);
                 }

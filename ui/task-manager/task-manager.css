@@ -55,7 +55,7 @@ button.head:active { background:var(--pressed-fill); }
 .scroll-track { position:absolute; top:4px; right:2px; bottom:0; width:8px; border-radius:4px; background:transparent; }
 .scroll-thumb { position:absolute; left:0; top:0; width:8px; min-height:24px; border-radius:4px; background:var(--rim); }
 .scroll-thumb:hover { background:var(--muted); }
-.row { width:100%; height:30px; flex-grow:0; flex-shrink:0; display:flex; flex-direction:row; align-items:center; white-space:nowrap; overflow:hidden; border-radius:4px; }
+.row { width:100%; height:30px; flex-grow:0; flex-shrink:0; display:none; flex-direction:row; align-items:center; white-space:nowrap; overflow:hidden; border-radius:4px; }
 .row:hover { background:var(--accent-soft); }
 .cell { height:30px; flex-grow:0; display:flex; flex-direction:row; align-items:center; padding:0 10px; overflow:hidden; white-space:nowrap; font-size:12px; }
 .num { justify-content:flex-end; font-variant-numeric:tabular-nums; }
