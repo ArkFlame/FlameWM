@@ -117,8 +117,10 @@ pub fn card_size(rows: usize) -> (i32, i32) {
 pub fn placement(output: Rect, width: i32, height: i32) -> Rect {
     let width = width.clamp(1, output.width.max(1));
     let height = height.clamp(1, output.height.max(1));
-    let x = output.x + (output.width - width) / 2;
-    let y = output.y + (output.height - height) / 2;
+    let x = (i64::from(output.x) + (i64::from(output.width) - i64::from(width)) / 2)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let y = (i64::from(output.y) + (i64::from(output.height) - i64::from(height)) / 2)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     Rect::new(x, y, width, height)
 }
 
@@ -322,8 +324,10 @@ impl SwitcherPreview {
 fn take_preview(thumb: &mut SwitcherThumb) -> Option<SwitcherPreview> {
     // The WM's buffer moves into the preview without a copy; the entry keeps an empty buffer.
     let pixels = std::mem::take(&mut thumb.rgba);
-    let expected = u64::from(thumb.width) * u64::from(thumb.height) * 4;
-    (thumb.width > 0 && thumb.height > 0 && pixels.len() as u64 == expected).then_some({
+    let expected = u64::from(thumb.width)
+        .checked_mul(u64::from(thumb.height))
+        .and_then(|pixels| pixels.checked_mul(4));
+    (thumb.width > 0 && thumb.height > 0 && expected == Some(pixels.len() as u64)).then_some({
         SwitcherPreview {
             width: thumb.width,
             height: thumb.height,
@@ -656,7 +660,10 @@ fn paint_highlight(
     frame: &SwitcherFrame,
 ) -> Result<(), String> {
     let window = visible_window(frame.entries.len(), frame.selected);
-    let highlight = frame.selected.saturating_sub(window.start);
+    let highlight = frame
+        .selected
+        .min(frame.entries.len().saturating_sub(1))
+        .saturating_sub(window.start);
     document.position(
         "switcher-highlight",
         0.0,
