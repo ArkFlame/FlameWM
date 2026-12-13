@@ -7,7 +7,7 @@
 //! name instead. The built-in defaults and the current value are always part of the picker list, so the page never
 //! shows an empty picker and never loses the family that is in use.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -192,7 +192,11 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
 }
 
 /// Recursive file-name scan of `directories`, bounded in depth and file count. Each family is grouped by the
-/// location of the file it came from.
+/// location of the file it came from. Directories are visited by canonical path, so a symlinked alias of an
+/// already-scanned directory (including a loop back to an ancestor) is not read again; symlinked subdirectories
+/// are followed only under that guard. Hidden subdirectories are not descended into, so a hidden subtree cannot
+/// consume the whole file-count budget ahead of real font files. This is a file-name scan only: no font file is
+/// opened or parsed, so per-file cost stays proportional to the bounded entry count.
 pub(crate) fn scan_font_directories(
     directories: &[PathBuf],
     home: Option<&Path>,
@@ -202,7 +206,13 @@ pub(crate) fn scan_font_directories(
     let mut seen = 0usize;
     let mut pending: Vec<(PathBuf, usize)> =
         directories.iter().map(|path| (path.clone(), 0)).collect();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
     while let Some((directory, depth)) = pending.pop() {
+        if let Ok(canonical) = directory.canonicalize()
+            && !visited.insert(canonical)
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
@@ -215,14 +225,19 @@ pub(crate) fn scan_font_directories(
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            if kind.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
-                    pending.push((path, depth + 1));
-                }
-            } else if let Some(family) = path
+            let hidden = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .and_then(family_from_file_name)
+                .is_some_and(|name| name.starts_with('.'));
+            if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+                if depth < MAX_SCAN_DEPTH && !hidden {
+                    pending.push((path, depth + 1));
+                }
+            } else if !hidden
+                && let Some(family) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(family_from_file_name)
             {
                 let group = group_for_path(&path, home, xdg_data_home);
                 fonts.push(InstalledFont { family, group });
