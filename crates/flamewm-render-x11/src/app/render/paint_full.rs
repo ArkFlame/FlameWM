@@ -45,6 +45,29 @@ impl X11App {
         }
     }
 
+    /// Whole-frame repaint and the only caller of the full-copy `present_scene` (phases at
+    /// lines 82 and 113). Entry here means `redraw` already decided against the region path;
+    /// this function receives no region or strips and the previous command list was consumed
+    /// by the planner, so it cannot narrow the copy itself. Proven triggers, from `redraw`
+    /// (`render.rs`) and `plan_region_paint`/`plan_damage_paint` (`damage_plan.rs`):
+    ///
+    /// - Plan is `Full`: viewport or scale changed, backdrop/clip or surface-backdrop change,
+    ///   a latched Full (`region_force_full`: Expose, resize, region-paint error, scrub),
+    ///   invalid base, no previous commands, or a diff with no bounded region
+    ///   (`Changed(None)`: unbounded or unsupported command). A hover-only frame with a
+    ///   bounded diff and a valid base does not take this path.
+    /// - Plan is `Region` but the paint plan chose `Full`: exact changed area over half the
+    ///   viewport or the cost strategy chose `Full`. Interaction-only frames with non-empty
+    ///   exact strips bypass the cost model, so this needs empty strips (diff unbounded at
+    ///   strip level) plus a large or costly bounding region.
+    /// - Region paint failed: the fallback here repaints the whole frame.
+    /// - Paranoid damage mode (`FLAMEWM_PARANOID_DAMAGE=1`): region frame kept, then this
+    ///   full repaint is presented for comparison. Debug-only.
+    /// - The hover-retest second paint in `redraw_if_dirty` runs with `skip_eligible`
+    ///   cleared, so it is not interaction-only; without the region-paint opt-in its plan
+    ///   is `Full` (`region_disabled`). That frame intentionally cannot skip.
+    ///
+    /// Expose recovery enters through the latched-Full trigger above and is unchanged.
     pub(super) unsafe fn paint_full(
         &mut self,
         document: &RuntimeDocument,
