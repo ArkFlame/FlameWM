@@ -300,6 +300,11 @@ impl ParallelIconService {
         icon_override: Option<&str>,
         scale: u16,
     ) -> Result<IconKey, String> {
+        if index >= SLOT_COUNT {
+            return Err(format!(
+                "desktop slot index {index} exceeds slot count {SLOT_COUNT}"
+            ));
+        }
         let ids = slot_ids(index);
         let item_id = ids.item.as_str();
         document.visible(item_id, true)?;
@@ -357,6 +362,11 @@ impl ParallelIconService {
     ) -> Result<bool, String> {
         if expected != actual {
             return Ok(false);
+        }
+        if index >= SLOT_COUNT {
+            return Err(format!(
+                "desktop slot index {index} exceeds slot count {SLOT_COUNT}"
+            ));
         }
         apply_raster(document, index, kind, raster)?;
         Ok(true)
@@ -445,6 +455,11 @@ pub fn project_item(
 }
 
 pub fn clear_item(document: &mut impl UiDocumentAccess, index: usize) -> Result<(), String> {
+    if index >= SLOT_COUNT {
+        return Err(format!(
+            "desktop slot index {index} exceeds slot count {SLOT_COUNT}"
+        ));
+    }
     document.visible(item_slot_id(index), false)?;
     set_glyph_visibility(document, index, None)?;
     project_item_label(document, index, "", 100)

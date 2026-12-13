@@ -87,11 +87,19 @@ impl App {
                 out.push('\n');
             }
             first = false;
-            let from = if index == span.start.0 {
+            let mut from = if index == span.start.0 {
                 span.start.1
             } else {
                 0
             };
+            // A selection beginning on a wide glyph's spacer still includes that glyph.
+            if from > 0
+                && line
+                    .get(from)
+                    .is_some_and(|cell| cell.attrs & crate::screen::attr::SPACER != 0)
+            {
+                from -= 1;
+            }
             let to = if index == span.end.0 {
                 span.end.1
             } else {
@@ -243,6 +251,9 @@ impl App {
         }
         let Some(id) = self.focused_id() else { return };
         let text = sanitize_paste(&text);
+        if text.is_empty() {
+            return;
+        }
         let bracketed = self
             .pane(id)
             .is_some_and(|pane| pane.session.screen.bracketed_paste);
@@ -254,12 +265,11 @@ impl App {
     }
 }
 
-/// Pasted text without control introducers. ESC and the C1 CSI byte (U+009B) start escape sequences, so they
-/// are dropped; a pasted `ESC[201~` therefore cannot end a bracketed paste early.
+/// Pasted text without ESC or C1 controls, which can introduce terminal control sequences.
 #[must_use]
 pub fn sanitize_paste(text: &str) -> String {
     text.chars()
-        .filter(|&c| c != '\x1b' && c != '\u{9b}')
+        .filter(|&c| c != '\x1b' && !('\u{80}'..='\u{9f}').contains(&c))
         .collect()
 }
 
