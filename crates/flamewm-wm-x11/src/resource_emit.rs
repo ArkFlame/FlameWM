@@ -7,6 +7,7 @@ use std::sync::Arc;
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, Rect, SessionId, UnitId, WindowResourceSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
 use flamewm_integrations_linux::resource_facts::LinuxFactSource;
@@ -66,6 +67,7 @@ pub struct ResourceEmitter {
     locked: Rc<Cell<bool>>,
     /// User game-mode exclusions, applied per app on every emit.
     exclusions: Vec<String>,
+    settings_revision: Option<u64>,
 }
 
 impl ResourceEmitter {
@@ -98,6 +100,26 @@ impl ResourceEmitter {
             status,
             locked: Rc::new(Cell::new(true)),
             exclusions: prefs.exclusions.0.clone(),
+            settings_revision: None,
+        }
+    }
+
+    /// Applies exclusions from a newer committed settings snapshot.
+    pub(crate) fn update_settings(&mut self, snapshot: &SettingsSnapshot) {
+        if self
+            .settings_revision
+            .is_some_and(|revision| snapshot.revision <= revision)
+        {
+            return;
+        }
+        self.settings_revision = Some(snapshot.revision);
+        if let Some(SettingValue::Text(value)) = snapshot.values.get("gameModeExclusions") {
+            self.exclusions = value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
         }
     }
 

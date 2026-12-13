@@ -38,7 +38,7 @@ pub enum SweepDecision {
     Restore(RestoreStep),
     /// Retire a verified destroyed or already restored lease.
     Drop(AppliedLease),
-    /// Preserve an external change and retain the record until its conflict is recorded.
+    /// Preserve an external change and retire the stale lease record.
     Yield(AppliedLease),
     /// Leave an unresolved or live session lease untouched.
     Retain(AppliedLease),
@@ -137,6 +137,8 @@ pub struct SweepReport {
     pub conflicts: usize,
     /// Number of failed or unsuccessful conditional restores.
     pub restore_failures: usize,
+    /// Number of unparsable journal records skipped during the sweep.
+    pub skipped_records: usize,
     /// Journal read, validation, or atomic replacement failure.
     pub journal_error: Option<io::Error>,
 }
@@ -154,10 +156,17 @@ pub fn run_sweep(
         remaining: 0,
         conflicts: 0,
         restore_failures: 0,
+        skipped_records: 0,
         journal_error: None,
     };
     let result = (|| -> io::Result<()> {
         let journal = guard.read()?;
+        report.skipped_records = journal.skipped_record_lines.len();
+        for line_index in &journal.skipped_record_lines {
+            eprintln!(
+                "flamewm: skipped invalid resource journal record at line {line_index}"
+            );
+        }
         report.remaining = journal.records.len();
         let journal_boot = journal.boot_id;
         let lines = journal.records;
@@ -200,7 +209,7 @@ pub fn run_sweep(
                 SweepDecision::Drop(_) => false,
                 SweepDecision::Yield(_) => {
                     report.conflicts += 1;
-                    true
+                    false
                 }
                 SweepDecision::Retain(_) => true,
                 SweepDecision::Restore(step) => match io.restore(&step) {
@@ -215,7 +224,7 @@ pub fn run_sweep(
                 remaining.push(line);
             }
         }
-        if remaining.len() != report.remaining {
+        if remaining.len() != report.remaining || report.skipped_records != 0 {
             let stamp = journal_boot
                 .as_deref()
                 .filter(|stored| *stored == boot_id)

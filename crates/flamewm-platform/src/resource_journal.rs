@@ -40,6 +40,8 @@ pub struct Snapshot {
     pub boot_id: Option<String>,
     /// Validated, bounded lease records in journal order.
     pub records: Vec<String>,
+    /// One-based physical line numbers of unparsable records.
+    pub skipped_record_lines: Vec<usize>,
 }
 
 fn validate_records(lines: &[String], kind: io::ErrorKind) -> io::Result<()> {
@@ -343,6 +345,7 @@ impl LockGuard<'_> {
             ));
         }
         let mut lines = data.split_terminator('\n');
+        let mut line_index = 1;
         let boot_id = match lines.next() {
             Some(LEGACY_HEADER) => None,
             Some(HEADER) => {
@@ -359,6 +362,7 @@ impl LockGuard<'_> {
                             ));
                         }
                         lines.next();
+                        line_index += 1;
                         Some(boot_id.to_owned())
                     }
                     None => None,
@@ -371,9 +375,28 @@ impl LockGuard<'_> {
                 ));
             }
         };
-        let records: Vec<String> = lines.map(str::to_owned).collect();
+        let mut records = Vec::new();
+        let mut skipped_record_lines = Vec::new();
+        for line in lines {
+            line_index += 1;
+            if records.len() + skipped_record_lines.len() >= MAX_LEASES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many journal records",
+                ));
+            }
+            if resource_lease::decode_lease(line).is_some() {
+                records.push(line.to_owned());
+            } else {
+                skipped_record_lines.push(line_index);
+            }
+        }
         validate_records(&records, io::ErrorKind::InvalidData)?;
-        Ok(Snapshot { boot_id, records })
+        Ok(Snapshot {
+            boot_id,
+            records,
+            skipped_record_lines,
+        })
     }
 
     /// Removes the snapshot and persists the directory update.

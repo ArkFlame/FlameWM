@@ -281,6 +281,16 @@ fn run_session(
     };
     let host = Rc::new(RefCell::new(None::<PlatformHost<X11Desktop>>));
     let settings_observer: SharedSettingsObserver = Rc::new(RefCell::new(settings_observer));
+    let resource_emitter_for_settings = Rc::clone(&resource_emitter);
+    let mut external_settings_observer = settings_observer.borrow_mut().take();
+    *settings_observer.borrow_mut() = Some(Box::new(move |snapshot| {
+        resource_emitter_for_settings
+            .borrow_mut()
+            .update_settings(snapshot);
+        if let Some(observer) = external_settings_observer.as_mut() {
+            observer(snapshot);
+        }
+    }));
     let control_now_ms = Rc::new(Cell::new(0_u64));
     let control_error = Rc::new(RefCell::new(None::<AnyError>));
     let initial_control = control.borrow().clone();

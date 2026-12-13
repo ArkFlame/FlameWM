@@ -240,7 +240,7 @@ pub fn restore_stale<I: SweepIo>(
     let pid = i32::try_from(std::process::id()).map_err(|_| Refusal::SessionIdentity)?;
     let guard = journal.try_lock().map_err(|_| Refusal::JournalLocked)?;
     let pending = guard.read().map_err(|_| Refusal::Io)?;
-    if pending.records.is_empty() {
+    if pending.records.is_empty() && pending.skipped_record_lines.is_empty() {
         return Ok(None);
     }
     let boot_id = read_boot_id(uid)?;
