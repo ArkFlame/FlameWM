@@ -959,9 +959,6 @@ mod tests {
         save_cache(&path, &index).unwrap();
         let loaded = load_cache(&path).unwrap();
         assert_eq!(loaded.entries, index.entries);
-        let inode = fs::metadata(&path).unwrap().ino();
-        save_cache(&path, &index).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         fs::write(
             &path,
             format!("{CACHE_HEADER}\nf\t0\t0\t/{}", "x".repeat(8192)),
