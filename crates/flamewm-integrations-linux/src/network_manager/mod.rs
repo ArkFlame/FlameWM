@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use std::ffi::CString;
+use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::MessageItem;
 use dbus::strings::ErrorName;
@@ -80,6 +81,9 @@ const DEVICE_REASON_SUPPLICANT_DISCONNECT: u32 = 8;
 const DEVICE_REASON_SUPPLICANT_CONFIG_FAILED: u32 = 9;
 const DEVICE_REASON_SUPPLICANT_FAILED: u32 = 10;
 const DEVICE_REASON_SUPPLICANT_TIMEOUT: u32 = 11;
+/// Minimum interval between `RequestScan` calls on one adapter. `NetworkManager` rate-limits
+/// scans, so a request inside this window only earns a daemon error; the cached scan is reused.
+const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Values from a `NetworkManager` root `PropertiesChanged` signal or `GetAll` reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,6 +235,8 @@ pub struct NetworkManagerProvider {
     state: NetworkManagerProviderState,
     reconcile_pending: bool,
     wifi_devices: BTreeMap<String, WifiDevice>,
+    /// Last `RequestScan` sent per wireless device path; bounds repeated scans per adapter.
+    scan_requested: BTreeMap<String, Instant>,
     access_points: BTreeMap<String, AccessPointProperties>,
     /// Saved wireless profiles by settings path: raw SSID bytes plus security identity.
     wireless_profiles: BTreeMap<String, WirelessProfile>,
@@ -273,6 +279,7 @@ impl NetworkManagerProvider {
             state: NetworkManagerProviderState::Disconnected,
             reconcile_pending: false,
             wifi_devices: BTreeMap::new(),
+            scan_requested: BTreeMap::new(),
             access_points: BTreeMap::new(),
             wireless_profiles: BTreeMap::new(),
             wifi_pending: None,
@@ -332,6 +339,7 @@ impl NetworkManagerProvider {
         self.controller.service_vanished();
         self.status = NetworkStatus::default();
         self.wifi_devices.clear();
+        self.scan_requested.clear();
         self.access_points.clear();
         self.wireless_profiles.clear();
         self.wifi_pending = None;

@@ -47,6 +47,21 @@ pub fn connection_sentence(system: &flamewm_api::system::SystemSnapshot) -> Cow<
     }
 }
 
+/// True when the session-local airplane policy is engaged: both radios are off and the
+/// restore record written by `SetAirplaneMode(true)` exists. The popup switch and its
+/// click target share this predicate, so the control never asks for a restore that has
+/// nothing saved to restore.
+#[must_use]
+pub fn airplane_active(system: &flamewm_api::system::SystemSnapshot) -> bool {
+    if system.network.wifi_enabled || system.bluetooth.powered {
+        return false;
+    }
+    flamewm_api::paths::XdgDirs::from_env()
+        .runtime_dir()
+        .map(|path| path.join("flamewm-airplane-radios"))
+        .is_some_and(|path| path.is_file())
+}
+
 /// Keyboard focus ring: the focused network row gets the live accent outline; the others clear it.
 pub fn project_network_focus(
     document: &mut impl UiDocumentAccess,
@@ -178,17 +193,12 @@ pub fn project_network_full(
         )?;
         document.visible("network-filter-placeholder", filter_empty)?;
         document.visible("network-wifi-toggle", true)?;
-        let airplane_state_path = flamewm_api::paths::XdgDirs::from_env()
-            .runtime_dir()
-            .map(|path| path.join("flamewm-airplane-radios"));
-        let airplane_active = !snapshot.system.network.wifi_enabled
-            && !snapshot.system.bluetooth.powered
-            && airplane_state_path.is_some_and(|path| path.is_file());
+        let airplane_on = airplane_active(&snapshot.system);
         document.visible("network-airplane-toggle", true)?;
         document.toggle(
             "network-airplane-track",
             "network-airplane-knob",
-            airplane_active,
+            airplane_on,
         )?;
         document.toggle(
             "network-wifi-track",
@@ -1020,6 +1030,24 @@ pub fn project_vpn_rows(
                 }
             }),
         )?;
+    }
+    Ok(())
+}
+
+/// Adapter power switch for the Connections Bluetooth tab. Hidden without an adapter;
+/// the knob follows the confirmed `BlueZ` Powered property, never a click target.
+pub fn project_bluetooth_power(
+    document: &mut impl UiDocumentAccess,
+    bluetooth: &flamewm_api::system::BluetoothSnapshot,
+) -> Result<(), String> {
+    document.visible("network-bluetooth-power", bluetooth.available)?;
+    document.toggle(
+        "network-bluetooth-track",
+        "network-bluetooth-knob",
+        bluetooth.powered,
+    )?;
+    if bluetooth.powered {
+        document.background("network-bluetooth-track", crate::projection::task_accent())?;
     }
     Ok(())
 }

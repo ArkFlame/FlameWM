@@ -117,7 +117,12 @@ pub fn route_helper_event(
                 return true;
             }
             let network_typing = snapshot.network_secret_focused || snapshot.network_filter_focused;
-            if surfaces.open == Some(QuickControlKind::Network) && !network_typing {
+            // The row ring addresses the visible Wi-Fi list only: on the Bluetooth tab those
+            // rows are hidden, so Enter would otherwise act on an invisible target.
+            if surfaces.open == Some(QuickControlKind::Network)
+                && snapshot.network_tab == NetworkTab::Wifi
+                && !network_typing
+            {
                 let rows = network_row_count(snapshot);
                 if let Some(index) =
                     network_row_activation(Some(text), snapshot.network_focus, rows)
@@ -251,11 +256,14 @@ pub fn route_helper_event(
                     return true;
                 }
             }
-            let rows = network_row_count(snapshot);
-            if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
-                snapshot.network_focus = Some(next);
-                *reprojection = true;
-                return true;
+            // The row ring exists only on the Wi-Fi tab; Left/Right above switch tabs.
+            if snapshot.network_tab == NetworkTab::Wifi {
+                let rows = network_row_count(snapshot);
+                if let Some(next) = network_focus_after_key(payload, snapshot.network_focus, rows) {
+                    snapshot.network_focus = Some(next);
+                    *reprojection = true;
+                    return true;
+                }
             }
         }
     }

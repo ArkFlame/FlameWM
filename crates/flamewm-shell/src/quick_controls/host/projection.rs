@@ -77,6 +77,11 @@ pub(crate) fn project_snapshot(
                         query,
                         snapshot.network_scroll_offset,
                     )?;
+                    // The header scan action is a Wi-Fi scan; the Bluetooth tab has no
+                    // discovery action to offer, so it must not stay visible there.
+                    if snapshot.network_tab == NetworkTab::Bluetooth {
+                        document.visible("network-scan", false)?;
+                    }
                     crate::projection::project_network_details(
                         document,
                         &shell,
@@ -85,6 +90,10 @@ pub(crate) fn project_snapshot(
                         snapshot.network_details_path.as_deref(),
                     )?;
                     crate::projection::project_network_focus(document, snapshot.network_focus)?;
+                    crate::projection::project_bluetooth_power(
+                        document,
+                        &snapshot.system.bluetooth,
+                    )?;
                     crate::projection::project_bluetooth_row(document, &snapshot.system.bluetooth)?;
                     crate::projection::project_vpn_rows(document, &snapshot.system.network)?;
                     crate::projection::project_network_status(
@@ -171,5 +180,8 @@ pub(crate) fn select_network_tab(snapshot: &mut QuickControlSnapshot, action: &s
     let changed = snapshot.network_tab != tab;
     snapshot.network_tab = tab;
     snapshot.network_focus = None;
+    // The filter field lives in the Wi-Fi pane: leaving that pane must end its
+    // focus, or keystrokes keep editing an invisible field on the Bluetooth tab.
+    snapshot.network_filter_focused = false;
     changed
 }

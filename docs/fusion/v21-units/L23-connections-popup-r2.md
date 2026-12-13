@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L23-connections-popup-r2
 
 ## Ownership
@@ -87,3 +87,75 @@ partial
 - Shared compact controls provide meaningful names/tooltips, keyboard
   navigation/focus, and consistent pending/disabled states, with bounded
   content on small screens.
+
+## Round 2 outcome (source-only)
+
+Status: landed useful code. Nothing was compiled, formatted by cargo or tested;
+the source-only restriction allowed only reads and edits.
+
+Files changed (this round):
+
+- `crates/flamewm-shell/src/quick_controls/host/helper_events.rs` — gate the
+  Wi-Fi row ring and Enter activation to the Wi-Fi tab, so a hidden row can no
+  longer be focused or connected from the Bluetooth tab.
+- `crates/flamewm-shell/src/quick_controls/host/projection.rs` — clear filter
+  focus when a tab is selected; hide the Wi-Fi-only Scan action on the
+  Bluetooth tab; project the Bluetooth power switch.
+- `crates/flamewm-shell/src/quick_controls/host/audio_input.rs` — airplane
+  click toggles the displayed intent instead of "any radio on", which sent
+  `SetAirplaneMode(false)` with no restore record and surfaced a backend error.
+- `crates/flamewm-shell/src/projection/network.rs` — one `airplane_active`
+  predicate shared by the switch and its click target; new
+  `project_bluetooth_power` for the confirmed `BlueZ` Powered property.
+- `crates/flamewm-shell/src/projection.rs` — re-export the two new projection
+  entry points.
+- `ui/shell/network.html` — removed `#network-bluetooth-content{display:none}`,
+  which kept the Bluetooth tab permanently unlaid-out because runtime
+  visibility cannot override a compiled `display:none`; gave the selected tab
+  indicator the accent color it never had; added the real Bluetooth power
+  switch wired to `bluetooth.power.toggle`.
+- `docs/fusion/v21-units/L23-connections-popup-r2.md` — this record.
+
+Notes on ownership: `ui/shell/network.html` and
+`crates/flamewm-shell/src/projection/network.rs` are also named by the open
+L116 unit. The edits above are disjoint from L116's device-row mission (tab
+chrome, airplane predicate, Bluetooth power switch) and must be re-read and
+reconciled by the parent if both land.
+
+Blockers and residual risk:
+
+- No build, check, clippy or test ran; syntax, selector support and layout are
+  unverified by execution.
+- Bluetooth per-device connect/disconnect/battery and explicit device targets
+  remain L116/L02/L03 work; `bluetooth_trust_action` still targets an implicit
+  primary device.
+- `BluetoothSnapshot` has no pending target/generation, so a second power or
+  trust click before confirmation repeats the same request.
+- The popup's fixed layout budget already exceeds the 453px root (header 32 +
+  tabs 32 + content 350 + error 16 + three 12px gaps + 28px padding = 470), so
+  the bottom controls can clip at the design size; changing it needs runtime
+  measurement.
+- Bounded `.vendor/**` search (plasma-workspace, plasma-desktop, kwin-master)
+  found no airplane/Bluetooth-power QML precedent to cite; nothing was copied.
+
+Next worst problems found:
+
+1. `network-bluetooth-trust` is nested in a `role=status` row and acts on the
+   first paired device; L116's hub already records the explicit-row contract.
+2. The Bluetooth tab has no keyboard focus ring; power and trust are
+   pointer-only until L116's row set is stable.
+3. `project_bluetooth_row` hides the whole row when no adapter exists, leaving
+   an empty tab without an unavailable explanation.
+4. No Bluetooth discovery action exists, so the shared header Scan action is
+   hidden on that tab rather than repurposed.
+
+Future acceptance observations (not tests):
+
+- The Bluetooth tab is visible and the selected tab shows an accent underline.
+- With both radios off and no restore record, one airplane click engages the
+  policy and a second disengages it, with no backend error.
+- On the Bluetooth tab, Tab/Up/Down/Enter never focus or connect a hidden Wi-Fi
+  network; Left/Right still switch tabs.
+- Typing after leaving Wi-Fi no longer edits the hidden filter field.
+- The Bluetooth power switch follows the confirmed Powered property and sends
+  `SetBluetoothPowered` with the opposite target.

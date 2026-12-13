@@ -210,8 +210,14 @@ pub(crate) fn helper_control_request(
         });
     }
     if action == "network.wifi.toggle" {
+        // Toggle against the requested target while a write is unconfirmed, so a second click
+        // reverses the pending change instead of being swallowed as a duplicate request.
+        let enabled = !system
+            .network
+            .wifi_pending
+            .unwrap_or(system.network.wifi_enabled);
         return Some(ControlRequest::SystemAction {
-            action: flamewm_api::system::SystemAction::SetWifiEnabled(!system.network.wifi_enabled),
+            action: flamewm_api::system::SystemAction::SetWifiEnabled(enabled),
             expected_revision: system.revision,
         });
     }
@@ -224,7 +230,10 @@ pub(crate) fn helper_control_request(
         });
     }
     if action == "network.airplane.toggle" {
-        let enabled = system.network.wifi_enabled || system.bluetooth.powered;
+        // Toggle the intent shown by the switch. Deriving the target from "any radio on"
+        // disabled airplane mode when both radios were already off, asking the backend to
+        // restore a record that may not exist.
+        let enabled = !crate::projection::airplane_active(system);
         return Some(ControlRequest::SystemAction {
             action: flamewm_api::system::SystemAction::SetAirplaneMode(enabled),
             expected_revision: system.revision,

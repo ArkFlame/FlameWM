@@ -209,17 +209,33 @@ impl NetworkManagerProvider {
                 };
                 // Scans are only legal once a device can scan: NMDeviceState DISCONNECTED (30)
                 // or later. Unavailable (20) and unmanaged devices are skipped, not failed.
+                // An adapter asked recently is skipped too: the daemon rate-limits scans and
+                // the cached results are still fresh.
+                let now = Instant::now();
+                let scan_capable = self
+                    .wifi_devices
+                    .values()
+                    .any(|wifi| wifi.state >= DEVICE_STATE_DISCONNECTED);
                 let devices = self
                     .wifi_devices
                     .iter()
-                    .filter(|(_, wifi)| wifi.state >= DEVICE_STATE_DISCONNECTED)
+                    .filter(|(path, wifi)| {
+                        wifi.state >= DEVICE_STATE_DISCONNECTED
+                            && self.scan_requested.get(*path).is_none_or(|at| {
+                                now.saturating_duration_since(*at) >= MIN_SCAN_INTERVAL
+                            })
+                    })
                     .map(|(path, _)| path.clone())
                     .collect::<Vec<_>>();
                 if devices.is_empty() {
                     let _ = self.controller.complete_scan(self.controller.generation());
-                    return Err(FlameError::unsupported(
-                        "NetworkManager has no scan-capable wireless device",
-                    ));
+                    return if scan_capable {
+                        Ok(())
+                    } else {
+                        Err(FlameError::unsupported(
+                            "NetworkManager has no scan-capable wireless device",
+                        ))
+                    };
                 }
                 let controller = &mut self.controller;
                 let pump = &mut self.pump;
@@ -236,7 +252,11 @@ impl NetworkManagerProvider {
                     let serial = pump.send(message)?;
                     pending.insert(serial, PendingRequest::Scan { generation });
                     Ok(())
-                })
+                })?;
+                for device in &devices {
+                    self.scan_requested.insert(device.clone(), now);
+                }
+                Ok(())
             }
             _ => Err(FlameError::unsupported(
                 "system action is not a NetworkManager action",

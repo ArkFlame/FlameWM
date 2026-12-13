@@ -613,6 +613,7 @@ impl NetworkManagerProvider {
                     self.controller.service_vanished();
                     self.status = NetworkStatus::default();
                     self.wifi_devices.clear();
+                    self.scan_requested.clear();
                     self.access_points.clear();
                     self.wireless_profiles.clear();
                     self.wifi_pending = None;
@@ -623,6 +624,7 @@ impl NetworkManagerProvider {
                 } else if old_owner != new_owner {
                     self.controller.service_appeared();
                     self.ap_props_epoch = None;
+                    self.scan_requested.clear();
                     self.wifi_pending = None;
                     self.status = NetworkStatus {
                         snapshot: NetworkSnapshot {
@@ -743,6 +745,9 @@ impl NetworkManagerProvider {
                 PendingRequest::SetWifiEnabled { generation, .. } => {
                     if generation == self.controller.generation() {
                         self.settle_wifi_pending();
+                        // The failed write must leave the controller snapshot too, or the UI
+                        // keeps showing a pending toggle that no property change will settle.
+                        self.publish_status();
                     }
                     return Ok(());
                 }
@@ -824,9 +829,20 @@ impl NetworkManagerProvider {
             }
             PendingRequest::AddMatch
             | PendingRequest::Action
-            | PendingRequest::SetWifiEnabled { .. }
             | PendingRequest::ActivateConnection { .. }
             | PendingRequest::RegisterSecretAgent => Ok(()),
+            PendingRequest::SetWifiEnabled { target, generation } => {
+                // The property signal normally settles the pending target. A confirmed value
+                // that already equals it settles here, so a missed signal cannot leave the UI
+                // pending forever.
+                if generation == self.controller.generation()
+                    && self.status.snapshot.wifi_enabled == target
+                {
+                    self.settle_wifi_pending();
+                    self.publish_status();
+                }
+                Ok(())
+            }
             PendingRequest::SavedSettings {
                 attempt,
                 profile,
@@ -911,6 +927,9 @@ impl NetworkManagerProvider {
                 // A removed adapter must not stay addressable: drop it and every AP it reported.
                 let before = (self.wifi_devices.len(), self.access_points.len());
                 self.wifi_devices.retain(|path, _| current.contains(path));
+                // A removed adapter's scan throttle entry would otherwise leak and reappear
+                // if the path is reused.
+                self.scan_requested.retain(|path, _| current.contains(path));
                 let live_devices = self.wifi_devices.keys().cloned().collect::<BTreeSet<_>>();
                 self.access_points
                     .retain(|_, properties| live_devices.contains(&properties.device));
