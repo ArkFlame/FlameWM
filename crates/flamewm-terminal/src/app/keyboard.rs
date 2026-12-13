@@ -59,6 +59,32 @@ impl App {
             self.settings_command(command);
             return;
         }
+        let key = event.key.to_ascii_lowercase();
+        if mods.shift
+            && !mods.ctrl
+            && !mods.alt
+            && matches!(
+                key.as_str(),
+                "prior" | "page_up" | "pageup" | "next" | "page_down" | "pagedown"
+            )
+            && self
+                .focused_pane()
+                .is_some_and(|pane| !pane.session.screen.alt_active())
+        {
+            let page_up = matches!(key.as_str(), "prior" | "page_up" | "pageup");
+            if let Some(pane) = self.focused_pane_mut() {
+                let max = pane.session.screen.scrollback_len();
+                let offset = pane.view_offset.min(max);
+                let page = pane.session.screen.rows();
+                pane.view_offset = if page_up {
+                    offset.saturating_add(page).min(max)
+                } else {
+                    offset.saturating_sub(page)
+                };
+            }
+            self.scroll.cancel();
+            return;
+        }
         if let Some(bytes) = keys::encode(event, self.app_cursor()) {
             if let Some(pane) = self.focused_pane_mut() {
                 pane.view_offset = 0;
