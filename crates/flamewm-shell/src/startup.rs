@@ -1551,6 +1551,13 @@ fn register_signal_source(
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(state);
     let retry_wake = Rc::clone(wake_writer);
+    // Shared with the zero-delay cleanup timer. If arming that timer fails, its
+    // closure is dropped with the client still inside, which would close the fd
+    // while its source is still registered. Keeping the retired client in a
+    // slot also held by the fd callback defers the drop until calloop removes
+    // that source (the `FdAction::Remove` returned below), whichever arms first.
+    let retired_slot: Rc<RefCell<Option<ControlSignalClient>>> = Rc::new(RefCell::new(None));
+    let retired_slot_cb = Rc::clone(&retired_slot);
     reactor
         .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
             let outcome = {
@@ -1582,12 +1589,18 @@ fn register_signal_source(
                         &retry_wake,
                         0,
                     );
-                    let mut retired = retired;
+                    *retired_slot_cb.borrow_mut() = retired;
+                    let retired_slot_timer = Rc::clone(&retired_slot_cb);
                     if let Err(error) =
                         retry_reactor.register_timer(std::time::Duration::ZERO, move || {
-                            retired.take();
+                            let dead = retired_slot_timer.borrow_mut().take();
+                            drop(dead);
                         })
                     {
+                        // The failed registration dropped only the timer closure's
+                        // Rc clone. The client stays in `retired_slot_cb`, owned by
+                        // this fd callback, and drops when calloop removes this
+                        // source after `FdAction::Remove` below is processed.
                         eprintln!(
                             "flamewm-shell: retired control client cleanup not armed: {error}"
                         );
