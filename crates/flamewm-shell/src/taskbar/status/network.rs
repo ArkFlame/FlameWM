@@ -71,6 +71,24 @@ fn row_label(access_point: &NetworkAccessPointSnapshot) -> &str {
     }
 }
 
+fn visible_row(
+    slot: usize,
+    network: &NetworkSnapshot,
+    access_point: &NetworkAccessPointSnapshot,
+) -> NetworkRowView {
+    NetworkRowView {
+        slot,
+        path: access_point.path.clone(),
+        interface: network.interface.clone(),
+        label: row_label(access_point).to_owned(),
+        strength_percent: access_point.strength_percent.min(100),
+        secured: access_point.secured,
+        security: access_point.security,
+        known: access_point.known,
+        connected: false,
+    }
+}
+
 /// Project the filtered Available AP list (connected AP excluded) into the
 /// exact row slots shown by the network surface. `slot` is the visible slot (not a provider
 /// list index); `path` remains the stable `NetworkManager` object identity.
@@ -84,28 +102,35 @@ pub fn project_visible_rows(
     // Filter by reference and clone only the visible window: the list can hold far more
     // access points than the slots shown.
     let needle = query.needle();
-    let row_count = network
-        .access_points
-        .iter()
-        .filter(|access_point| !is_connected_path(network, &access_point.path))
-        .filter(|access_point| {
-            flamewm_shell_core::status::NetworkQuery::matches_needle(
-                &needle,
-                row_label(access_point),
-            )
-        })
-        .count();
-
-    let model = flamewm_ui_core::virtual_list::VirtualListModel {
-        row_count,
-        row_height: 44,
-        viewport_height: 180,
-        scroll_offset,
+    let range_for = |row_count: usize| {
+        flamewm_ui_core::virtual_list::VirtualListModel {
+            row_count,
+            row_height: 44,
+            viewport_height: 180,
+            scroll_offset,
+        }
+        .visible_rows()
     };
-    let range = model.visible_rows();
-    let first = range.start;
-    let last = range.end;
-    network
+    if needle.is_empty() {
+        // `matches_needle` short-circuits an empty needle, so streaming the
+        // connected-filtered list twice allocates nothing and needs no Vec.
+        let range = range_for(available_access_points(network).count());
+        return available_access_points(network)
+            .skip(range.start)
+            .take(
+                range
+                    .end
+                    .saturating_sub(range.start)
+                    .min(NETWORK_SLOT_COUNT),
+            )
+            .enumerate()
+            .map(|(slot, access_point)| visible_row(slot, network, access_point))
+            .collect();
+    }
+    // A non-empty needle makes `matches_needle` lowercase (allocate) every
+    // label it tests, so filter once and slice the window out of the matched
+    // references instead of paying that allocation in a second full pass.
+    let matched: Vec<&NetworkAccessPointSnapshot> = network
         .access_points
         .iter()
         .filter(|access_point| !is_connected_path(network, &access_point.path))
@@ -115,20 +140,19 @@ pub fn project_visible_rows(
                 row_label(access_point),
             )
         })
-        .skip(first)
-        .take(last.saturating_sub(first).min(NETWORK_SLOT_COUNT))
+        .collect();
+    let range = range_for(matched.len());
+    matched
+        .iter()
+        .skip(range.start)
+        .take(
+            range
+                .end
+                .saturating_sub(range.start)
+                .min(NETWORK_SLOT_COUNT),
+        )
         .enumerate()
-        .map(|(slot, access_point)| NetworkRowView {
-            slot,
-            path: access_point.path.clone(),
-            interface: network.interface.clone(),
-            label: row_label(access_point).to_owned(),
-            strength_percent: access_point.strength_percent.min(100),
-            secured: access_point.secured,
-            security: access_point.security,
-            known: access_point.known,
-            connected: false,
-        })
+        .map(|(slot, access_point)| visible_row(slot, network, access_point))
         .collect()
 }
 
