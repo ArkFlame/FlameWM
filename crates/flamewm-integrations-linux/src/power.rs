@@ -38,13 +38,16 @@ fn is_flow_state(state: PowerState) -> bool {
 }
 
 /// Battery energy flow in integer milliwatts. Only a finite, positive `EnergyRate` while charging or
-/// discharging is reported; zero, negative, non-finite, or other states yield `None`.
+/// discharging is reported; zero, negative, non-finite, or other states yield `None`. Rates above
+/// 1000 W are treated as unknown rather than saturated: no battery approaches that, so a larger
+/// value is a daemon bug and would otherwise render as an absurd watts figure.
 #[must_use]
 pub fn power_rate_mw(state: PowerState, watts: f64) -> Option<u32> {
     if !is_flow_state(state) || !watts.is_finite() || watts <= 0.0 {
         return None;
     }
-    Some((watts * 1000.0).round() as u32)
+    let mw = (watts * 1000.0).round();
+    (mw <= 1_000_000.0).then_some(mw as u32)
 }
 
 /// Rounds a `UPower` percentage to 0..=100; NaN is treated as 0.
