@@ -206,7 +206,7 @@ pub(crate) struct ShellLoop {
     /// A verbatim duplicate of the applied snapshot already triggered its one
     /// reprojection; further identical rebroadcasts are no-ops until a differing
     /// snapshot is applied.
-    pub(crate) settings_duplicate_reprojected: bool,
+    pub(crate) settings_duplicate_reprojected: std::cell::Cell<bool>,
     pub(crate) icon_loader: Option<IconLoader>,
     pub(crate) task_icon_caches:
         std::collections::HashMap<flamewm_ui_x11::SurfaceHandle, async_projection::TaskIconCache>,
@@ -380,7 +380,7 @@ impl ShellLoop {
             dock_menu_items: Vec::new(),
             settings_projection_pending: false,
             settings_full_reprojection: false,
-            settings_duplicate_reprojected: false,
+            settings_duplicate_reprojected: std::cell::Cell::new(false),
             icon_loader: None,
             task_icon_caches: Default::default(),
             loader_root,

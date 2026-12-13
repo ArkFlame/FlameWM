@@ -167,6 +167,11 @@ impl ShellLoop {
     /// J07 nonblocking submit: enqueue onto the mutation queue and return
     /// immediately. Full/closed queue is a nonfatal diagnostic.
     pub(crate) fn submit(&self, request: ControlRequest) {
+        // Any settings write re-arms the one-shot duplicate reprojection, so a
+        // rejected write's echo reprojects even at an unchanged cached value.
+        if matches!(request, ControlRequest::ApplySettings(_)) {
+            self.settings_duplicate_reprojected.set(false);
+        }
         flamewm_shell::control_actions::enqueue_action(self.dispatcher.as_ref(), request);
     }
 

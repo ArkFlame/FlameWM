@@ -42,9 +42,9 @@ impl ShellLoop {
             // reprojects: frequent verbatim rebroadcasts must not each trigger a full
             // reprojection. A rejected-write ack echo still gets its single reproject.
             if snapshot_is_duplicate(self.settings_cache.as_ref(), snapshot)
-                && !self.settings_duplicate_reprojected
+                && !self.settings_duplicate_reprojected.get()
             {
-                self.settings_duplicate_reprojected = true;
+                self.settings_duplicate_reprojected.set(true);
                 self.settings_projection_pending = true;
                 self.settings_full_reprojection = true;
                 self.request_tick();
@@ -105,7 +105,7 @@ impl ShellLoop {
         self.leave_empty_favorites_category();
         self.settings_cache = Some(snapshot.clone());
         // A differing snapshot re-arms the one-shot duplicate reprojection.
-        self.settings_duplicate_reprojected = false;
+        self.settings_duplicate_reprojected.set(false);
         self.settings_projection_pending = true;
         self.settings_full_reprojection = true;
         self.set_auto_time_zone(desired_zone);
@@ -205,7 +205,7 @@ impl ShellLoop {
         if !changes.is_empty() {
             // As in control.rs: a rejected write's unchanged-snapshot echo must
             // reproject even if an earlier duplicate already consumed the one-shot.
-            self.settings_duplicate_reprojected = false;
+            self.settings_duplicate_reprojected.set(false);
             self.submit(ControlRequest::ApplySettings(SettingsTransaction {
                 expected_revision: self.settings_revision,
                 changes,
