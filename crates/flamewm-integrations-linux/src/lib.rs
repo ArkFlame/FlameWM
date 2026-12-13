@@ -154,6 +154,7 @@ impl LinuxIntegrationRuntime {
         self.power.stop();
         self.mpris.stop();
         self.network_manager.stop();
+        let _ = self.bluetooth.shutdown();
         self.started = false;
     }
 
@@ -360,6 +361,9 @@ impl LinuxIntegrationRuntime {
             SystemAction::BluetoothDevice(action) => self.bluetooth.perform_action(&action),
             SystemAction::SetBluetoothPowered { powered } => {
                 self.bluetooth.set_powered(powered)
+            }
+            SystemAction::SetBluetoothDiscovering { discovering } => {
+                self.bluetooth.set_discovering(discovering).map(|_| ())
             }
             SystemAction::BatteryMenuClosed => {
                 self.power.set_battery_menu_open(false);

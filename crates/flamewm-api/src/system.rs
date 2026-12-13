@@ -471,6 +471,7 @@ pub struct SystemSnapshot {
 pub enum SystemAction {
     SetWifiEnabled(bool),
     SetBluetoothPowered { powered: bool },
+    SetBluetoothDiscovering { discovering: bool },
     SetAirplaneMode(bool),
     ConnectKnown {
         access_point_path: String,
@@ -571,6 +572,10 @@ impl core::fmt::Debug for SystemAction {
             Self::SetBluetoothPowered { powered } => f
                 .debug_struct("SetBluetoothPowered")
                 .field("powered", powered)
+                .finish(),
+            Self::SetBluetoothDiscovering { discovering } => f
+                .debug_struct("SetBluetoothDiscovering")
+                .field("discovering", discovering)
                 .finish(),
             Self::SetAirplaneMode(enabled) => f
                 .debug_tuple("SetAirplaneMode")
