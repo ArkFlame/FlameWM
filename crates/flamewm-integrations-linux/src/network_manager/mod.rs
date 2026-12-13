@@ -596,29 +596,6 @@ impl NetworkManagerProvider {
                         self.secret_agent_registration = None;
                     }
                 }
-                PendingRequest::ProfileSettings {
-                    generation,
-                    refresh_id,
-                    ..
-                } => {
-                    let completed = generation == self.controller.generation()
-                        && self
-                            .profile_refresh
-                            .as_mut()
-                            .filter(|refresh| {
-                                refresh.generation == generation && refresh.id == refresh_id
-                            })
-                            .is_some_and(|refresh| {
-                                refresh.remaining = refresh.remaining.saturating_sub(1);
-                                refresh.remaining == 0
-                            });
-                    if completed && let Some(refresh) = self.profile_refresh.take() {
-                        self.wireless_profiles = refresh.wireless;
-                        self.wifi_profile_metadata = refresh.metadata;
-                        self.publish_wifi_profiles();
-                        self.publish_access_points();
-                    }
-                }
                 PendingRequest::ServiceOwner => degraded = true,
                 PendingRequest::RootProperties { generation }
                 | PendingRequest::Devices { generation }
@@ -626,7 +603,8 @@ impl NetworkManagerProvider {
                 | PendingRequest::WirelessProperties { generation, .. }
                 | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
-                | PendingRequest::Profiles { generation, .. } => {
+                | PendingRequest::Profiles { generation, .. }
+                | PendingRequest::ProfileSettings { generation, .. } => {
                     degraded |= generation == self.controller.generation();
                 }
                 PendingRequest::VpnLookup
