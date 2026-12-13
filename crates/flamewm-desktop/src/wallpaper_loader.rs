@@ -74,6 +74,7 @@ pub struct WallpaperState {
 struct WallpaperRequest {
     generation: u64,
     path: PathBuf,
+    modified: Option<std::time::SystemTime>,
     fit: WallpaperFit,
     monitors: Vec<Rect>,
     share: bool,
@@ -84,6 +85,7 @@ impl WallpaperRequest {
     /// deliberately excluded so a repeat of the current layout can reuse its decoded raster.
     fn same_inputs(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.modified == other.modified
             && self.fit == other.fit
             && self.share == other.share
             && (self.share || self.monitors == other.monitors)
@@ -198,9 +200,14 @@ impl WallpaperLoader {
         monitors: &[Rect],
         share: bool,
     ) -> Result<u64, LoaderClosed> {
+        let path = path.into();
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let request = WallpaperRequest {
             generation: self.next_generation.saturating_add(1),
-            path: path.into(),
+            path,
+            modified,
             fit,
             monitors: monitors.to_vec(),
             share,
