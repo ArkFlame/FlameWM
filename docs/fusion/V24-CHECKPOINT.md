@@ -60,6 +60,7 @@ Deferred fixture: power.rs mapping tests raw 5/6 (see above) + NM tests.rs:212 W
 PUSH 122-124: succeeded through `dc6a0bd` (sweep completions, lane topology).
 PUSH 125-130: succeeded through `2fbf574` (shutdown, timeout mapping, callers).
 PUSH 125-128: succeeded through `0b911f7` (shutdown condvar, timeout mapping).
+PUSH 129-133: succeeded through `6c82976` (error token, NUL reply, defaults audit).
 PUSH 129-132: succeeded through `c70bb16` (error token anchoring/suffix).
 Deferred fixture: timed_out_call_maps_to_timeout_not_unavailable test removed; bare Unavailable/InternalFailure name cases.
 PUSH 122-123: succeeded through `33b773d` (sweep completions, disconnect cancel).
