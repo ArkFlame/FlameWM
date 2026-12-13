@@ -480,8 +480,14 @@ pub(super) fn execute() -> Result<(), String> {
         current_exe_program(),
     )?));
     // StatusNotifier host: shares this reactor's bus source, no thread or timer.
+    let bus_retry_wake = register_bus_retry_wake(&mut reactor, &state)?;
     if let Some(timed_out) = bus_offline {
-        arm_bus_retry(&reactor.handle(), Rc::clone(&state), timed_out)?;
+        arm_bus_retry(
+            &reactor.handle(),
+            Rc::clone(&state),
+            &bus_retry_wake,
+            timed_out,
+        )?;
     }
     let tray_host =
         flamewm_shell::tray_host::TrayHost::connect().map(|host| Rc::new(RefCell::new(host)));
@@ -647,7 +653,7 @@ pub(super) fn execute() -> Result<(), String> {
     // drains applied domains once per turn.
     // The client was subscribed before the bootstrap load (see `load_panels_bootstrap`).
     if let Some(signal_client) = signal_client {
-        register_signal_source(&reactor.handle(), &state, signal_client)?;
+        register_signal_source(&reactor.handle(), &state, signal_client, &bus_retry_wake)?;
     }
     badge_attach(&badge_link, &reactor.handle());
     // Volume OSD and weather: the tick publishes their deadlines to the reactor wake slot.
@@ -1232,9 +1238,90 @@ mod bus_retry_link_tests {
 fn arm_bus_retry(
     reactor: &flamewm_reactor::ReactorHandle,
     state: Rc<RefCell<ShellLoop>>,
+    wake_writer: &BusRetryWakeWriter,
     timed_out: bool,
 ) -> Result<(), String> {
-    arm_bus_retry_attempt(reactor, state, 0, timed_out)
+    arm_bus_retry_attempt(reactor, state, 0, timed_out, wake_writer)
+}
+
+/// Write end of the persistent bus-retry wake pipe. The read end is registered once at startup
+/// and never removed, so a fallback thread can always wake the reactor even when no timer or
+/// signal source survives.
+type BusRetryWakeWriter = Rc<RefCell<std::os::unix::net::UnixStream>>;
+
+/// Registers the fallback wake source. Its callback is the only re-arm trigger left after a
+/// one-shot registration failure terminates the timer chain: no signal source exists while the
+/// bus is down, and the minute/profile wakes are not guaranteed. An idle pipe never wakes.
+fn register_bus_retry_wake(
+    reactor: &mut flamewm_reactor::Reactor,
+    state: &Rc<RefCell<ShellLoop>>,
+) -> Result<BusRetryWakeWriter, String> {
+    let (mut ready, done) = std::os::unix::net::UnixStream::pair()
+        .map_err(|error| format!("create bus retry wake: {error}"))?;
+    let ready_fd = {
+        use std::os::unix::io::AsRawFd;
+        ready.as_raw_fd()
+    };
+    ready
+        .set_nonblocking(true)
+        .map_err(|error| format!("bus retry wake nonblocking: {error}"))?;
+    let writer = Rc::new(RefCell::new(done));
+    let wake_state = Rc::clone(state);
+    let wake_reactor = reactor.handle();
+    let wake_writer = Rc::clone(&writer);
+    reactor
+        .register_raw_fd_with_action(ready_fd, calloop::Interest::READ, move |_, _| {
+            let mut buffer = [0_u8; 8];
+            loop {
+                match ready.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) if n < buffer.len() => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            arm_or_spawn_bus_retry_fallback(&wake_reactor, Rc::clone(&wake_state), &wake_writer, 0);
+            flamewm_reactor::FdAction::Continue
+        })
+        .map(|_| writer)
+        .map_err(|error| format!("register bus retry wake: {error}"))
+}
+
+/// Arms one retry link, or spawns the sleeping fallback thread when timer registration fails.
+/// Without the fallback that failure was terminal: the chain only logged, and no wake source
+/// remained to ever re-arm it before a restart.
+fn arm_or_spawn_bus_retry_fallback(
+    reactor: &flamewm_reactor::ReactorHandle,
+    state: Rc<RefCell<ShellLoop>>,
+    wake_writer: &BusRetryWakeWriter,
+    attempt: u32,
+) {
+    if let Err(error) = arm_bus_retry_attempt(reactor, state, attempt, false, wake_writer) {
+        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+        spawn_bus_retry_fallback(wake_writer, attempt);
+    }
+}
+
+/// Sleeps out this link's backoff off-reactor, then writes the persistent wake pipe once. The
+/// wake callback re-arms the one-shot chain (or spawns the next fallback), so at most one
+/// fallback thread exists per dead chain and none survives a successful re-arm.
+fn spawn_bus_retry_fallback(wake_writer: &BusRetryWakeWriter, attempt: u32) {
+    let mut writer = match wake_writer.borrow().try_clone() {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
+            return;
+        }
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("flamewm-shell-bus-retry".into())
+        .spawn(move || {
+            std::thread::sleep(bus_retry_link_delay(attempt, false));
+            let _ = writer.write_all(&[1]);
+        })
+    {
+        eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
+    }
 }
 
 /// One link of the retry chain. `attempt` counts consecutive failures so far and sets this link's
@@ -1245,24 +1332,28 @@ fn arm_bus_retry_attempt(
     state: Rc<RefCell<ShellLoop>>,
     attempt: u32,
     fast: bool,
+    wake_writer: &BusRetryWakeWriter,
 ) -> Result<(), String> {
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(&state);
+    let retry_wake = Rc::clone(wake_writer);
     reactor
         .register_timer(bus_retry_link_delay(attempt, fast), move || {
             // Only the cheap subscribe and worker spawn happen here; both blocking bootstrap
             // calls run on a worker and land through the wake FD. A failed spawn re-arms the
             // chain; a failed load re-arms it from the wake callback.
-            if attach_control_bus_async(&retry_state, &retry_reactor, attempt).is_err() {
+            if attach_control_bus_async(&retry_state, &retry_reactor, attempt, &retry_wake).is_err()
+            {
                 // Inserting a fresh one-shot from inside this callback is supported; the source
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
                 let next = if fast { 0 } else { attempt.saturating_add(1) };
-                if let Err(error) =
-                    arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false)
-                {
-                    eprintln!("flamewm-shell: control bus retry not armed: {error}");
-                }
+                arm_or_spawn_bus_retry_fallback(
+                    &retry_reactor,
+                    Rc::clone(&retry_state),
+                    &retry_wake,
+                    next,
+                );
             }
         })
         .map(|_| ())
@@ -1285,6 +1376,7 @@ fn attach_control_bus_async(
     state: &Rc<RefCell<ShellLoop>>,
     reactor: &flamewm_reactor::ReactorHandle,
     attempt: u32,
+    wake_writer: &BusRetryWakeWriter,
 ) -> Result<(), String> {
     let signal_client = ControlSignalClient::connect(BusKind::Session)
         .map_err(|error| format!("subscribe control signals: {error}"))?;
@@ -1317,6 +1409,7 @@ fn attach_control_bus_async(
         .map_err(|error| format!("spawn bus recovery worker: {error}"))?;
     let wake_state = Rc::clone(state);
     let wake_reactor = reactor.clone();
+    let wake_retry = Rc::clone(wake_writer);
     let client_slot = Rc::new(RefCell::new(Some(signal_client)));
     let applied = std::cell::Cell::new(false);
     reactor
@@ -1338,9 +1431,18 @@ fn attach_control_bus_async(
                         .apply_bus_bootstrap(snapshot, settings);
                     if let Some(client) = client_slot.borrow_mut().take() {
                         if let Err(error) =
-                            register_signal_source(&wake_reactor, &wake_state, client)
+                            register_signal_source(&wake_reactor, &wake_state, client, &wake_retry)
                         {
                             eprintln!("flamewm-shell: recovery signal source failed: {error}");
+                            // The bootstrap landed but no signal source survives this wake, so
+                            // ending the chain here would stop recovery until restart. Re-arm:
+                            // the next attach retries the registration on the live bus.
+                            arm_or_spawn_bus_retry_fallback(
+                                &wake_reactor,
+                                Rc::clone(&wake_state),
+                                &wake_retry,
+                                attempt.saturating_add(1),
+                            );
                         }
                     }
                     eprintln!("flamewm-shell: session control bus attached");
@@ -1348,14 +1450,12 @@ fn attach_control_bus_async(
                 Ok(Err(error)) => {
                     applied.set(true);
                     eprintln!("flamewm-shell: session control bus attach failed: {error}");
-                    if let Err(error) = arm_bus_retry_attempt(
+                    arm_or_spawn_bus_retry_fallback(
                         &wake_reactor,
                         Rc::clone(&wake_state),
+                        &wake_retry,
                         attempt.saturating_add(1),
-                        false,
-                    ) {
-                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
-                    }
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     return flamewm_reactor::FdAction::Continue;
@@ -1367,14 +1467,12 @@ fn attach_control_bus_async(
                     eprintln!(
                         "flamewm-shell: session control bus recovery worker ended without a result"
                     );
-                    if let Err(error) = arm_bus_retry_attempt(
+                    arm_or_spawn_bus_retry_fallback(
                         &wake_reactor,
                         Rc::clone(&wake_state),
+                        &wake_retry,
                         attempt.saturating_add(1),
-                        false,
-                    ) {
-                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
-                    }
+                    );
                 }
             }
             flamewm_reactor::FdAction::Remove
@@ -1388,6 +1486,7 @@ fn register_signal_source(
     reactor: &flamewm_reactor::ReactorHandle,
     state: &Rc<RefCell<ShellLoop>>,
     client: ControlSignalClient,
+    wake_writer: &BusRetryWakeWriter,
 ) -> Result<(), String> {
     // The source's closure owns the client through `slot`. The reactor never owns the fd, so the
     // client must outlive the registration. On failure the client is retired, not leaked: it
@@ -1399,6 +1498,7 @@ fn register_signal_source(
     let signal_state = Rc::clone(state);
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(state);
+    let retry_wake = Rc::clone(wake_writer);
     reactor
         .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
             let outcome = {
@@ -1424,11 +1524,12 @@ fn register_signal_source(
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
                     // which opens a fresh client and re-registers this source on success.
                     // A dropped control source is a live bus that failed: no fast probe.
-                    if let Err(error) =
-                        arm_bus_retry(&retry_reactor, Rc::clone(&retry_state), false)
-                    {
-                        eprintln!("flamewm-shell: control bus re-attach not armed: {error}");
-                    }
+                    arm_or_spawn_bus_retry_fallback(
+                        &retry_reactor,
+                        Rc::clone(&retry_state),
+                        &retry_wake,
+                        0,
+                    );
                     let mut retired = retired;
                     if let Err(error) =
                         retry_reactor.register_timer(std::time::Duration::ZERO, move || {
