@@ -563,6 +563,9 @@ impl ShellLoop {
             self.audio_settings.raise_maximum = !self.audio_settings.raise_maximum;
             let raise = self.audio_settings.raise_maximum;
             let revision = self.settings_revision;
+            // A rejected write is answered with the unchanged snapshot: re-arm the
+            // one-shot duplicate reprojection so that echo reprojects this value.
+            self.settings_duplicate_reprojected = false;
             self.submit(ControlRequest::ApplySettings(SettingsTransaction {
                 expected_revision: revision,
                 changes: vec![flamewm_api::settings::SettingsChange {

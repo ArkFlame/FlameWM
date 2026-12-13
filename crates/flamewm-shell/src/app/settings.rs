@@ -203,6 +203,9 @@ impl ShellLoop {
             (changes, zone_to_apply)
         };
         if !changes.is_empty() {
+            // As in control.rs: a rejected write's unchanged-snapshot echo must
+            // reproject even if an earlier duplicate already consumed the one-shot.
+            self.settings_duplicate_reprojected = false;
             self.submit(ControlRequest::ApplySettings(SettingsTransaction {
                 expected_revision: self.settings_revision,
                 changes,
