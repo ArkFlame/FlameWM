@@ -29,6 +29,7 @@ impl Finder {
             placeholder: 0,
             overlay: Overlay::None,
             preview: None,
+            preview_offset: 0,
             preview_loader: preview::Loader::default(),
             grid: false,
             groups: Vec::new(),
@@ -333,6 +334,7 @@ impl Finder {
             None => {
                 self.preview_loader.request(None);
                 self.preview = None;
+                self.preview_offset = 0;
             }
             Some(entry) => {
                 if self
@@ -344,6 +346,7 @@ impl Finder {
                 }
                 if self.preview_loader.request(Some(&entry)) {
                     self.preview = None;
+                    self.preview_offset = 0;
                 }
             }
         }
@@ -353,7 +356,19 @@ impl Finder {
     pub(super) fn accept_preview(&mut self, generation: u64, entry: Entry, content: Preview) {
         if self.preview_loader.accept(generation, &entry) {
             self.preview = Some((entry, content));
+            self.preview_offset = 0;
         }
+    }
+
+    pub(super) fn scroll_preview(&mut self, delta: isize) {
+        let line_count = match &self.preview {
+            Some((_, Preview::Text(lines))) => lines.len(),
+            _ => return,
+        };
+        self.preview_offset = self
+            .preview_offset
+            .saturating_add_signed(delta)
+            .min(line_count.saturating_sub(PREVIEW_SLOTS));
     }
 
     pub(super) fn select(&mut self, position: usize) {

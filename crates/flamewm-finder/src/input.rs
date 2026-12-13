@@ -23,7 +23,20 @@ impl Finder {
         };
         let allowed = match self.overlay {
             Overlay::None => true,
-            Overlay::Preview | Overlay::Details => matches!(
+            Overlay::Preview => matches!(
+                command,
+                Command::Escape
+                    | Command::Open
+                    | Command::Reveal
+                    | Command::Preview
+                    | Command::Details
+                    | Command::Help
+                    | Command::PageDown
+                    | Command::PageUp
+                    | Command::First
+                    | Command::Last
+            ),
+            Overlay::Details => matches!(
                 command,
                 Command::Escape
                     | Command::Open
@@ -99,6 +112,18 @@ impl Finder {
             }
             Command::Left | Command::Right => {}
             Command::ToggleView => self.grid = !self.grid,
+            Command::PageDown if self.overlay == Overlay::Preview => {
+                self.scroll_preview(isize::try_from(PREVIEW_SLOTS).unwrap_or(24));
+            }
+            Command::PageUp if self.overlay == Overlay::Preview => {
+                self.scroll_preview(-isize::try_from(PREVIEW_SLOTS).unwrap_or(24));
+            }
+            Command::First if self.overlay == Overlay::Preview => {
+                self.scroll_preview(isize::MIN);
+            }
+            Command::Last if self.overlay == Overlay::Preview => {
+                self.scroll_preview(isize::MAX);
+            }
             Command::PageDown => {
                 self.navigating = true;
                 self.step(isize::try_from(ROW_SLOTS).unwrap_or(8));

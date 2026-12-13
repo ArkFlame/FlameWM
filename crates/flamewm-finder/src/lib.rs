@@ -183,6 +183,7 @@ struct Finder {
     placeholder: usize,
     overlay: Overlay,
     preview: Option<(Entry, Preview)>,
+    preview_offset: usize,
     /// Asks the preview worker for the selected entry's content, off the UI thread.
     preview_loader: preview::Loader,
     /// The user's list or grid choice for search results. The home view is always tiles.

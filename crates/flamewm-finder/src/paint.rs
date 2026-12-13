@@ -678,13 +678,18 @@ impl Finder {
             _ => &[],
         };
         doc.visible("preview-empty", lines.is_empty())?;
-        // One reused buffer: the preview has 24 line ids, formatted fresh on every repaint before.
+        // One reused buffer: the preview has 24 fixed line ids.
         let mut id = String::with_capacity(18);
         for slot in 0..PREVIEW_SLOTS {
             id.clear();
             id.push_str("preview-line-");
             write_slot(&mut id, slot, None);
-            doc.text_ref(&id, lines.get(slot).map_or("", String::as_str))?;
+            doc.text_ref(
+                &id,
+                lines
+                    .get(self.preview_offset.saturating_add(slot))
+                    .map_or("", String::as_str),
+            )?;
         }
         Ok(())
     }
