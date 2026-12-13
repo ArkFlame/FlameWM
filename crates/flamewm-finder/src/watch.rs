@@ -324,9 +324,12 @@ impl Watcher {
         // Within one read several overflows already coalesce via `batch.overflow`;
         // across steps, a repeat overflow inside the coalesce window only marks
         // the rebuild pending. The pending rebuild runs on the first step after
-        // the window, once the burst has had a chance to subside.
+        // the window, once the burst has had a chance to subside. Events already
+        // read in this batch are still committed now: the read consumed them, so
+        // discarding the batch would ACK events no path applied (the deferred
+        // walk does not watch folders created in the window until it runs).
         if self.overflow_pending && !self.overflow_ready() {
-            return Ok(false);
+            return Ok(self.commit(fd, shared, roots, batch));
         }
         if self.overflow_pending {
             return Ok(self.rebuild(fd, shared, roots));
