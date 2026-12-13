@@ -58,6 +58,7 @@ PUSH 122-127: succeeded through `0ac23f5` (sweep completions, shutdown condvar).
 PUSH 122-125: succeeded through `6c0452d` (sweep completions, dispatcher topology).
 Deferred fixture: power.rs mapping tests raw 5/6 (see above) + NM tests.rs:212 WifiDevice literal.
 PUSH 122-124: succeeded through `dc6a0bd` (sweep completions, lane topology).
+PUSH 125-130: succeeded through `2fbf574` (shutdown, timeout mapping, callers).
 PUSH 125-128: succeeded through `0b911f7` (shutdown condvar, timeout mapping).
 Deferred fixture: timed_out_call_maps_to_timeout_not_unavailable test removed.
 PUSH 122-123: succeeded through `33b773d` (sweep completions, disconnect cancel).
