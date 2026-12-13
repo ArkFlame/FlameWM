@@ -112,8 +112,15 @@ fn stat_ppid(stat: &str) -> Option<u32> {
 
 /// Whether `ancestor` is on this process's parent chain, the only possible
 /// subreaper targets for an orphan of our `setsid` launcher. `prctl` cannot
-/// query another process's subreaper flag, so the bound is generous.
+/// query another process's subreaper flag, so the bound is generous. The
+/// equality check runs before the `ppid <= 1` stop, so ancestor 1 (init) is
+/// admitted when some node is parented by it; ancestor 0 is the kernel
+/// swapper, never a subreaper target, and is rejected up front instead of
+/// matching pid 1's own `ppid`.
 fn stat_is_own_ancestor(ancestor: u32, own_pid: u32) -> bool {
+    if ancestor == 0 {
+        return false;
+    }
     let mut pid = own_pid;
     for _ in 0..64 {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
