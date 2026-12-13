@@ -100,6 +100,9 @@ pub struct NetworkManagerProperties {
     pub active_connection: Option<String>,
     /// Device-level `ActiveAccessPoint` (present on wireless device signals).
     pub active_access_point: Option<String>,
+    /// Device `Interface` name (for example `wlan0`); snapshot-visible, so a
+    /// change must reach `WifiDevice`, the AP rows and the snapshot header.
+    pub interface: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

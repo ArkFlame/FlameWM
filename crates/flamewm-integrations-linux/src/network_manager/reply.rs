@@ -463,6 +463,7 @@ pub(super) fn parse_property_dict(
                 properties.active_access_point = Some(item_object_path(&value, &key)?);
             }
             "LastScan" => properties.last_scan = Some(item_i64(&value, &key)?),
+            "Interface" => properties.interface = Some(item_string(&value, &key)?),
             _ => {}
         }
     }
@@ -705,6 +706,7 @@ impl NetworkManagerProvider {
                     let generation = self.controller.generation();
                     let refresh = device_signal_refresh(self.wifi_devices.get(&path), &properties);
                     let mut scan_advanced = false;
+                    let mut interface_changed = false;
                     if let Some(device) = self.wifi_devices.get_mut(&path) {
                         if let Some(state) = properties.state {
                             device.state = state;
@@ -715,6 +717,19 @@ impl NetworkManagerProvider {
                             device.last_scan = Some(scan);
                             scan_advanced = true;
                         }
+                        if let Some(interface) = &properties.interface
+                            && device.interface != *interface
+                        {
+                            device.interface = interface.clone();
+                            interface_changed = true;
+                        }
+                    }
+                    if interface_changed {
+                        // Rebuild AP rows and the header `interface` now, then
+                        // publish: the status differs, so `publish_status`
+                        // injects and `refresh_snapshot_cache` bumps revision.
+                        // The queued device read below re-confirms it.
+                        self.publish_access_points();
                     }
                     if scan_advanced {
                         self.scan_epoch = self.scan_epoch.wrapping_add(1);
