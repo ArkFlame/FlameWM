@@ -672,7 +672,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     /// Starts the font scan off the UI thread when none is held or in flight. The page shows
-    /// "Scanning installed fonts" until `poll_font_scan` installs the result.
+    /// "Scanning installed fonts" until `poll_font_scan` installs the result. The early return only
+    /// suppresses a duplicate worker: explicit rescan clears any in-flight job first (see
+    /// `rescan_fonts`), so a hung worker cannot block a rescan. The scan itself is bounded --
+    /// `fc-list` runs under a deadline that kills the child, and the directory fallback is bounded
+    /// in depth and file count (`installed_fonts`) -- so a live worker ends on its own; only a
+    /// hung filesystem syscall can stall it, and rescan abandons that receiver.
     pub(crate) fn prepare_font_scan(&mut self) {
         if self.font_scan.is_some() || self.font_scan_job.is_some() {
             return;
@@ -698,6 +703,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     /// Installs a finished background font scan. Returns true when the picker must be projected.
+    /// The `Ok(Some)` arm runs once: it clears the job before installing, so a later poll sees no
+    /// job and returns false instead of reinstalling. A result from a job abandoned by rescan is
+    /// sent on a channel whose receiver was dropped, so it is discarded, never installed here.
     pub(crate) fn poll_font_scan(&mut self) -> bool {
         let Some(job) = self.font_scan_job.as_ref() else {
             return false;
@@ -721,6 +729,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     /// Runs a fresh bounded scan now (fontconfig, then the font folders) and returns to the first page.
+    /// Clearing the in-flight job here (rather than relying on `prepare_font_scan`'s duplicate
+    /// guard) is the escape hatch for a hung worker: its result channel loses its receiver, so its
+    /// eventual result is discarded even if it finishes after the replacement job starts.
     pub(crate) fn rescan_fonts(&mut self) -> Result<(), String> {
         self.text_setting("fontFamily")?;
         self.font_scan = None;
