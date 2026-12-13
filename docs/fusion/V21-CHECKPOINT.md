@@ -11,3 +11,6 @@
 ## Checkpoint 2026-12-12T23:58:21Z
 Landed (local, UNBUILT/UNTESTED): audio popup pitch, finder paint keys, bluetooth path/ids, notification stale actions, reactor EINTR/deadline/timeline, rubber comment. Reverted: NM reply.rs hunks (multi-hint reject, strength error, state map).
 Pool d9a78f64ee: briefs through L246; L236-L246 hunts queued/running. Open: V20 resource_facts/runner quota-lease diff (needs review), L167, L192/L199 r2 results.
+
+## Provider state 2026-12-13T00:24:26Z
+All worker providers exhausted: openai/gpt-6-luna (ChatGPT usage limit, backoff until ~00:47Z), opencode free lanes (free-limit), commandcode (insufficient credits), open-design and opencode-go (limit hits). Native Claude subagents barred by standing user rule. Pool d9a78f64ee limit-stopped with 7 queued: L268-L274 hunts + L167 retired. Resume: run_pool with luna lane after cooldown, brief template /tmp/claude-1000/s/675843781594/scratchpad/v21-brief.md (copy of pool briefTemplate).
