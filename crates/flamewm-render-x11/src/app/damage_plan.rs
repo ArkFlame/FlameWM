@@ -1389,27 +1389,50 @@ fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option
 /// left and right pieces beside it. Returns `a` unchanged when the two do not intersect.
 #[allow(dead_code)]
 fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
-    if !a.intersects(b) {
+    if a.area() == 0 {
+        return Vec::new();
+    }
+    // An empty `b` strictly inside `a` satisfies `intersects` (its ends are its
+    // origin) yet removes nothing; without this guard the bands below overlap.
+    if b.area() == 0 || !a.intersects(b) {
         return vec![a];
     }
-    let (ax1, ay1) = (a.x + a.width as i32, a.y + a.height as i32);
-    let (bx1, by1) = (b.x + b.width as i32, b.y + b.height as i32);
-    let (ix0, iy0) = (a.x.max(b.x), a.y.max(b.y));
+    // i64 ends: `a.x + a.width as i32` overflows for width > i32::MAX (panic in
+    // debug, wrapped bands/widths in release), unlike `intersects` above.
+    let (ax1, ay1) = (
+        i64::from(a.x) + i64::from(a.width),
+        i64::from(a.y) + i64::from(a.height),
+    );
+    let (bx1, by1) = (
+        i64::from(b.x) + i64::from(b.width),
+        i64::from(b.y) + i64::from(b.height),
+    );
+    let (ax0, ay0) = (i64::from(a.x), i64::from(a.y));
+    let (ix0, iy0) = (ax0.max(i64::from(b.x)), ay0.max(i64::from(b.y)));
     let (ix1, iy1) = (ax1.min(bx1), ay1.min(by1));
     let mut out = Vec::with_capacity(4);
     for (x0, y0, x1, y1) in [
-        (a.x, a.y, ax1, iy0),
-        (a.x, iy1, ax1, ay1),
-        (a.x, iy0, ix0, iy1),
+        (ax0, ay0, ax1, iy0),
+        (ax0, iy1, ax1, ay1),
+        (ax0, iy0, ix0, iy1),
         (ix1, iy0, ax1, iy1),
     ] {
+        // `disjoint_union` passes through rects whose ends exceed i32, so these
+        // conversions hold on that path; the guards keep a direct call safe.
         if x1 > x0 && y1 > y0 {
-            out.push(PixelRegion {
-                x: x0,
-                y: y0,
-                width: (x1 - x0) as u32,
-                height: (y1 - y0) as u32,
-            });
+            if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+                i32::try_from(x0),
+                i32::try_from(y0),
+                u32::try_from(x1 - x0),
+                u32::try_from(y1 - y0),
+            ) {
+                out.push(PixelRegion {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
         }
     }
     out
@@ -1425,6 +1448,15 @@ pub(crate) fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
     // `TILE_EXACT_MAX_STRIPS`). Bound subtraction work here too: callers must
     // fall back to their existing full/approximate plan rather than quadratic work.
     if rects.len() > TILE_EXACT_MAX_STRIPS {
+        return rects;
+    }
+    // A rect ending past i32::MAX cannot be represented exactly as strips;
+    // pass through like the over-cap case so callers fall back instead of
+    // painting bands from wrapped coordinates.
+    if rects.iter().any(|rect| {
+        i64::from(rect.x) + i64::from(rect.width) > i64::from(i32::MAX)
+            || i64::from(rect.y) + i64::from(rect.height) > i64::from(i32::MAX)
+    }) {
         return rects;
     }
     let mut out: Vec<PixelRegion> = Vec::with_capacity(rects.len());
