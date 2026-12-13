@@ -350,6 +350,9 @@ impl PowerProvider {
     }
 
     fn apply_change(&mut self, items: &[MessageItem]) {
+        if self.snapshot.available == ServiceAvailability::Unavailable {
+            return;
+        }
         self.apply_properties(items.get(1));
         if let Some(MessageItem::Array(names)) = items.get(2) {
             self.refresh_needed |= names.iter().any(|name| {
