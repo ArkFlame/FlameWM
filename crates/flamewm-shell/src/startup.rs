@@ -508,6 +508,7 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                     Ok(n) if n < buffer.len() => break,
                     Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
