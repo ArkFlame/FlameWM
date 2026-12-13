@@ -387,7 +387,7 @@ impl PowerProvider {
 
     /// One read per drained burst, with at most one read in flight.
     fn flush_refresh(&mut self) -> FlameResult<()> {
-        if self.pending_get_all.is_some() || !std::mem::take(&mut self.refresh_needed) {
+        if self.pending_get_all.is_some() || !self.refresh_needed {
             return Ok(());
         }
         let Some(pump) = self.pump.as_ref() else {
@@ -404,6 +404,9 @@ impl PowerProvider {
         self.pending_get_all = Some(pump.send(message)?);
         self.pending_get_all_generation = Some(self.generation);
         self.pending_get_all_since = Some(std::time::Instant::now());
+        // Only a successfully sent read consumes the flag; construction/send
+        // failures above retain it so the next turn retries.
+        self.refresh_needed = false;
         Ok(())
     }
 
