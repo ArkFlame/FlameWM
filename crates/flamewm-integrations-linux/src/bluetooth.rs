@@ -416,7 +416,11 @@ impl BluetoothState {
 
     fn apply_interface(&mut self, path: &str, interface: &str, changed: &Dict) {
         if interface == ADAPTER_INTERFACE && path == self.adapter_path {
-            let before = (self.available, self.powered);
+            let before = (
+                self.available,
+                self.powered,
+                self.discovering.get(path).copied(),
+            );
             self.available = true;
             for (key, value) in named_values(changed) {
                 if let ("Powered", MessageItem::Bool(on)) = (key, value) {
@@ -428,7 +432,12 @@ impl BluetoothState {
                     self.discovering.insert(self.adapter_path.clone(), *on);
                 }
             }
-            if (self.available, self.powered) != before {
+            if (
+                self.available,
+                self.powered,
+                self.discovering.get(path).copied(),
+            ) != before
+            {
                 self.bump();
             }
         } else if interface == DEVICE_INTERFACE && self.is_device(path) {
@@ -460,10 +469,12 @@ impl BluetoothState {
                         self.bump();
                     }
                 } else if interface == ADAPTER_INTERFACE && path == self.adapter_path {
-                    let changed = self.available || self.powered || !self.devices.is_empty();
+                    let changed = self.available
+                        || self.powered
+                        || self.discovering.remove(path).is_some()
+                        || !self.devices.is_empty();
                     self.available = false;
                     self.powered = false;
-                    self.discovering.remove(path);
                     self.devices.clear();
                     if changed {
                         self.bump();
@@ -523,7 +534,10 @@ impl BluetoothState {
                     self.discovery_pending.clear();
                     if new.is_empty() {
                         // The daemon is gone: its objects are stale.
-                        let changed = self.available || self.powered || !self.devices.is_empty();
+                        let changed = self.available
+                            || self.powered
+                            || !self.discovering.is_empty()
+                            || !self.devices.is_empty();
                         self.available = false;
                         self.powered = false;
                         self.discovering.clear();
@@ -589,7 +603,9 @@ impl BluetoothState {
             // Only a success reply starts/stops a session; the `Discovering` property
             // signal remains the final authority. An error leaves state untouched.
             if message.msg_type() == MessageType::MethodReturn {
-                self.discovering.insert(adapter, want);
+                if self.discovering.insert(adapter, want) != Some(want) {
+                    self.bump();
+                }
             }
             return Ok(true);
         }
