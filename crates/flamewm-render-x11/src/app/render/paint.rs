@@ -434,10 +434,12 @@ impl X11App {
                     let string = if text.is_ascii() {
                         CString::new(text.as_bytes())
                     } else {
+                        // One buffer: mapping straight to bytes avoids the
+                        // intermediate String that CString::new would copy again.
                         CString::new(
                             text.chars()
-                                .map(|ch| if ch.is_ascii() { ch } else { '?' })
-                                .collect::<String>(),
+                                .map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' })
+                                .collect::<Vec<u8>>(),
                         )
                     }
                     .map_err(|_| "text contains NUL".to_string())?;
