@@ -567,3 +567,10 @@ capability = "j11-g08-prefixed-env"
 reason = "The AI usage card reads the third-party tools' own settings: `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `COMMAND_CODE_API_KEY` are those tools' names, not FlameWM settings."
 canonical_target = "crates/flamewm-shell/src/app/usage.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-settings/src/app_impl_2.rs"
+capability = "renderer-symbol"
+reason = "`document.set_focus_node` is the typed `UiDocumentAccess` focus API on the settings document parameter, not a `RuntimeDocument` mutation; the regex matches the method prefix only."
+canonical_target = "crates/flamewm-settings/src/app_impl_2.rs"
+remove_by = "0.3.0"
