@@ -77,19 +77,23 @@ impl SwitcherFrame {
     /// previews in the same visible window. A selection move inside that window only changes the
     /// highlight, so the row nodes are left alone.
     fn same_rows(&self, other: &Self) -> bool {
-        self.entries == other.entries
-            && self.previews.len() == other.previews.len()
-            && visible_window(self.entries.len(), self.selected)
-                == visible_window(other.entries.len(), other.selected)
-            && self
-                .previews
-                .iter()
-                .zip(&other.previews)
-                .all(|(left, right)| match (left, right) {
-                    (None, None) => true,
-                    (Some(left), Some(right)) => left.same_content(right),
-                    _ => false,
-                })
+        let window = visible_window(self.entries.len(), self.selected);
+        // Compare only the rows on screen (at most `ROWS`): churn in a window
+        // outside the visible window — a closed window dropping out, or a
+        // background thumbnail updating — must not rewrite every visible row.
+        // The painted copy still describes the screen, so a later scroll to
+        // the changed row compares against a different window and repaints.
+        window == visible_window(other.entries.len(), other.selected)
+            && window.clone().all(|index| {
+                let (left, right) = (self.previews.get(index), other.previews.get(index));
+                self.entries.get(index) == other.entries.get(index)
+                    && left.is_some() == right.is_some()
+                    && match (left.and_then(Option::as_ref), right.and_then(Option::as_ref)) {
+                        (None, None) => true,
+                        (Some(left), Some(right)) => left.same_content(right),
+                        _ => false,
+                    }
+            })
     }
 }
 
