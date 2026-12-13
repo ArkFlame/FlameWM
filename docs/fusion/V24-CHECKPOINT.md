@@ -34,8 +34,8 @@ PUSH 36-37: succeeded through `6a31c65` (bounded recents load, escaped ids).
 PUSH 38-39: succeeded through `c56ad8d` (recents save sync, load cap).
 PUSH 40-43: succeeded through `2661bcc` (recents load/bounds, UPower idempotent).
 PUSH 44-45: succeeded through `2ef721f` (GetAll timeout, trimmed cache key).
+PUSH 46-47: succeeded through `e6b3cff` (trim equivalence, finder trim reuse).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
-PUSH 40-41: succeeded through `5c6c8c3` (recents load cut, saver id bound).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
