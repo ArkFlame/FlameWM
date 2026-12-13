@@ -778,6 +778,11 @@ impl NetworkManagerProvider {
                 reason,
             } => {
                 if !self.controller.is_available() {
+                    // Appearance reconciliation rebuilds the device registry
+                    // from GetAll, so retain a pending rebuild rather than
+                    // silently losing this signal if it precedes the owner
+                    // reply.
+                    self.reconcile_pending = true;
                     return Ok(());
                 }
                 if let Some(wifi) = self.wifi_devices.get_mut(&path) {
@@ -1052,8 +1057,13 @@ impl NetworkManagerProvider {
                         self.status.snapshot.availability =
                             flamewm_api::system::ServiceAvailability::Available;
                         self.publish_status();
+                        self.reconcile_pending = true;
                     }
-                    self.reconcile_pending = true;
+                    // Already available: a root signal or NameOwnerChanged
+                    // already confirmed this generation and armed (or, in an
+                    // earlier turn, issued) its reconcile burst. Re-arming
+                    // here would queue a second identical burst, so only the
+                    // secret-agent registration the signal path lacks remains.
                     self.queue_register_secret_agent()?;
                 }
                 Ok(())
