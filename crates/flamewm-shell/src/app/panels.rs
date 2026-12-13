@@ -258,6 +258,8 @@ impl ShellLoop {
         // Redraw only needs the handles; keep them instead of cloning the whole
         // (handle, output id) list so the projection can consume the original.
         let redraw_handles: Vec<_> = panel_outputs.iter().map(|(handle, _)| *handle).collect();
+        // Runs before the skip checks below, so the cache stays bounded by
+        // the current panels even on a skipped walk, which creates no entry.
         icon_caches.retain(|handle, _| redraw_handles.contains(handle));
         // `project_panel_for_changed` is scoped but not separable from this
         // caller: task slots share its `ChangedDomains` with pager/geometry/
