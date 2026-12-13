@@ -26,12 +26,16 @@ impl Recents {
         self.items.truncate(RECENT_LIMIT);
     }
 
-    /// Load newline-separated identifiers. Only `path` itself is read, so a
-    /// stale `.tmp` sibling left by an interrupted save is ignored. Missing
-    /// or unreadable files produce an empty store. Bytes are decoded lossily
-    /// and lines containing invalid UTF-8 are skipped, so one corrupt line
-    /// cannot discard the valid entries around it; reads are capped at
+    /// Load newline-separated identifiers, unescaping each line with
+    /// `unescape_id`. Only `path` itself is read, so a stale `.tmp`
+    /// sibling left by an interrupted save is ignored. Missing or unreadable
+    /// files produce an empty store. Bytes are decoded lossily and lines
+    /// containing invalid UTF-8 are skipped, so one corrupt line cannot
+    /// discard the valid entries around it; reads are capped at
     /// [`MAX_RECENTS_BYTES`], and a final line cut off by that cap is dropped.
+    /// Entries naming apps that no longer exist are kept here and filtered
+    /// where they are used: consumers intersect recents with the live app
+    /// catalog, so a stale identifier never surfaces as a phantom entry.
     #[must_use]
     pub fn load(path: impl AsRef<Path>) -> Self {
         let Ok(mut file) = fs::File::open(path) else {
@@ -51,21 +55,30 @@ impl Recents {
             bytes.truncate(MAX_RECENTS_BYTES as usize);
         }
         let contents = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<&str> = contents
+        let mut lines: Vec<String> = contents
             .lines()
             .filter(|id| !id.is_empty() && !id.contains('\u{fffd}'))
+            .map(unescape_id)
+            .filter(|id| !id.is_empty())
             .collect();
         if truncated {
             lines.pop();
         }
         let mut recents = Self::default();
         for id in lines.into_iter().rev() {
-            recents.push(id);
+            recents.push(&id);
         }
         recents
     }
 
-    /// Atomically replace the newline-separated store using a sibling temporary file.
+    /// Atomically replace the newline-separated store using a sibling
+    /// temporary file. Each identifier is escaped with `escape_id`, so an
+    /// identifier containing a newline, carriage return, tab, backslash, or
+    /// the replacement character stays on its own line instead of splitting
+    /// into phantom entries or being dropped on load. Identifiers without
+    /// those characters are written unchanged, keeping the format identical
+    /// for ordinary ids; an older reader still loads them, and a newer
+    /// reader leaves unknown escape sequences untouched.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         let mut temporary = path.as_os_str().to_os_string();
@@ -84,7 +97,9 @@ impl Recents {
                 .write(true)
                 .open(&temporary)?;
             for id in self.items.iter().take(RECENT_LIMIT) {
-                writeln!(file, "{id}")?;
+                if !id.is_empty() {
+                    writeln!(file, "{}", escape_id(id))?;
+                }
             }
             file.flush()?;
             fs::rename(&temporary, path)
@@ -94,6 +109,75 @@ impl Recents {
         }
         result
     }
+}
+
+/// Escape one identifier for a single line of the recents file: backslash,
+/// newline, carriage return, and tab get a backslash escape, and the
+/// replacement character (which [`Recents::load`] treats as corrupt) is
+/// written as its `\uXXXX` form. Everything else is written verbatim.
+pub(crate) fn escape_id(id: &str) -> String {
+    if !id
+        .chars()
+        .any(|ch| matches!(ch, '\\' | '\n' | '\r' | '\t' | '\u{fffd}'))
+    {
+        return id.to_owned();
+    }
+    let mut escaped = String::with_capacity(id.len());
+    for ch in id.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\u{fffd}' => escaped.push_str("\\uFFFD"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Reverse [`escape_id`]. Recognized escapes decode to their character, a
+/// `\uXXXX` escape decodes when it names a valid char, and anything else
+/// after a backslash is kept literal, so files written before escaping
+/// existed load unchanged unless they contain a recognized escape sequence.
+fn unescape_id(line: &str) -> String {
+    if !line.contains('\\') {
+        return line.to_owned();
+    }
+    let mut id = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            id.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => id.push('\\'),
+            Some('n') => id.push('\n'),
+            Some('r') => id.push('\r'),
+            Some('t') => id.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let decoded = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|_| hex.len() == 4);
+                match decoded {
+                    Some(decoded) => id.push(decoded),
+                    None => {
+                        id.push_str("\\u");
+                        id.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                id.push('\\');
+                id.push(other);
+            }
+            None => id.push('\\'),
+        }
+    }
+    id
 }
 
 /// Resolve the shell recents path from XDG state storage or the home-directory fallback.
