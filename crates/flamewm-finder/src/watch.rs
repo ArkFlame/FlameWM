@@ -342,6 +342,15 @@ impl Watcher {
                 }
                 return;
             }
+            // `IGNORED` identifies the inode watch, not a pathname. If an
+            // alias path is removed, its event must not invalidate the
+            // descriptor still attributed to another live alias.
+            if let Some(id) = self.ids.get(&event.wd).copied() {
+                let path = self.dirs.get(&event.wd);
+                if path.is_some_and(|path| file_id(path) == Some(id)) {
+                    return;
+                }
+            }
             self.dirs.remove(&event.wd);
             self.ids.remove(&event.wd);
             return;
