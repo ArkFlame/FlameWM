@@ -1172,6 +1172,8 @@ pub fn project_bluetooth_devices(
     let mut status_id = String::with_capacity(30);
     let mut trust_id = String::with_capacity(30);
     let mut forget_id = String::with_capacity(31);
+    let adapter_count = bluetooth.devices.iter().filter(|device| device.paired)
+        .map(|device| device.adapter_path.as_str()).collect::<std::collections::BTreeSet<_>>().len();
     let mut paired = bluetooth.devices.iter().filter(|device| device.paired);
     for slot in 1..=5 {
         let device = paired.next();
@@ -1196,16 +1198,15 @@ pub fn project_bluetooth_devices(
                 }
             }),
         )?;
-        document.text_ref(
-            &status_id,
-            device.map_or("", |device| {
-                if device.connected {
-                    "Connected"
-                } else {
-                    "Paired"
-                }
-            }),
-        )?;
+        let status = device.map_or("", |device| {
+            if device.connected { "Connected" } else { "Paired" }
+        });
+        if adapter_count > 1 {
+            let adapter = device.map_or("", |device| device.adapter_path.as_str());
+            document.text_ref(&status_id, &format!("{status} · {adapter}"))?;
+        } else {
+            document.text_ref(&status_id, status)?;
+        }
         document.text_ref(
             &trust_id,
             device.map_or("Trust", |device| {
