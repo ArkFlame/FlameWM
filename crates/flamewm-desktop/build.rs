@@ -143,21 +143,21 @@ fn main() {
 fn compile_drop_confirm(manifest: &Path, staged_ui: &Path, out: &Path) {
     let drop_html = manifest.join("../../ui/desktop/drop-confirm.html");
     println!("cargo:rerun-if-changed={}", drop_html.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest.join("../../ui/desktop/drop-confirm.css").display()
-    );
     fs::copy(&drop_html, staged_ui.join("drop-confirm.html")).expect("stage drop confirmation");
     let css = |relative: &str| manifest.join(relative);
+    let stylesheets = [
+        css("../../ui/base/tokens.css"),
+        css("../../ui/desktop/desktop.css"),
+        css("../../ui/shared/menu.css"),
+        css("../../ui/base/components.css"),
+        css("../../ui/desktop/drop-confirm.css"),
+    ];
+    for stylesheet in &stylesheets {
+        println!("cargo:rerun-if-changed={}", stylesheet.display());
+    }
     let output = compile_file(
         &staged_ui.join("drop-confirm.html"),
-        &[
-            css("../../ui/base/tokens.css"),
-            css("../../ui/desktop/desktop.css"),
-            css("../../ui/shared/menu.css"),
-            css("../../ui/base/components.css"),
-            css("../../ui/desktop/drop-confirm.css"),
-        ],
+        &stylesheets,
         CompileOptions::default(),
     )
     .expect("compile drop confirmation UI");
@@ -182,15 +182,19 @@ fn compile_menu_popup(manifest: &Path, staged_ui: &Path, out: &Path) {
     println!("cargo:rerun-if-changed={}", popup_html.display());
     fs::copy(&popup_html, staged_ui.join("menu-popup.html")).expect("stage desktop menu popup");
     let css = |relative: &str| manifest.join(relative);
+    let stylesheets = [
+        css("../../ui/base/tokens.css"),
+        css("../../ui/desktop/desktop.css"),
+        css("../../ui/shared/menu.css"),
+        css("../../ui/base/components.css"),
+        css("../../ui/desktop/widgets.css"),
+    ];
+    for stylesheet in &stylesheets {
+        println!("cargo:rerun-if-changed={}", stylesheet.display());
+    }
     let output = compile_file(
         &staged_ui.join("menu-popup.html"),
-        &[
-            css("../../ui/base/tokens.css"),
-            css("../../ui/desktop/desktop.css"),
-            css("../../ui/shared/menu.css"),
-            css("../../ui/base/components.css"),
-            css("../../ui/desktop/widgets.css"),
-        ],
+        &stylesheets,
         CompileOptions::default(),
     )
     .expect("compile desktop menu popup UI");
