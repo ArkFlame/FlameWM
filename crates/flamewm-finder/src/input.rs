@@ -62,7 +62,13 @@ impl Finder {
             Command::Reveal => self.open_selected(true),
             Command::Preview => self.toggle(Overlay::Preview),
             Command::Details => self.toggle(Overlay::Details),
-            Command::Actions => self.toggle_verbs(),
+            Command::Actions => {
+                if matches!(self.selected_item(), Some(Item::Scope(_))) {
+                    self.activate_selected();
+                } else {
+                    self.toggle_verbs();
+                }
+            }
             Command::Up if self.sheet_open() => self.move_verb(-1),
             Command::Down if self.sheet_open() => self.move_verb(1),
             Command::Previous => {

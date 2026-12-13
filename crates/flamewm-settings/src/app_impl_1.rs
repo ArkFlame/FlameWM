@@ -792,6 +792,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.font_page = 0;
             return self.settle(document);
         }
+        if event.phase == UiKeyPhase::Press
+            && !self.keyboard_captured()
+            && event.key.eq_ignore_ascii_case("f")
+            && event
+                .modifiers
+                .iter()
+                .any(|modifier| modifier.eq_ignore_ascii_case("ctrl"))
+        {
+            self.execute(SettingsAction::SearchFocus)?;
+            return self.settle(document);
+        }
         let focused = document.focused_action();
         // Derive every focused-control fact before any branch mutates the document: the branches
         // below need `&mut document` while the `focused` borrow would otherwise still be live.

@@ -92,6 +92,26 @@ impl App {
             self.scroll.cancel();
             return;
         }
+        if mods.ctrl
+            && mods.shift
+            && !mods.alt
+            && matches!(key.as_str(), "up" | "down")
+            && self
+                .focused_pane()
+                .is_some_and(|pane| !pane.session.screen.alt_active())
+        {
+            if let Some(pane) = self.focused_pane_mut() {
+                let max = pane.session.screen.scrollback_len();
+                let offset = pane.view_offset.min(max);
+                pane.view_offset = if key == "up" {
+                    offset.saturating_add(1).min(max)
+                } else {
+                    offset.saturating_sub(1)
+                };
+            }
+            self.scroll.cancel();
+            return;
+        }
         if mods.shift
             && !mods.ctrl
             && !mods.alt

@@ -457,6 +457,28 @@ impl Tab {
         self.selected=self.entries.iter().find(|e|self.selected_paths.contains(&e.path)).map(|e|e.path.clone());
         self.anchor=self.selected.clone();
     }
+    /// Invert selection among the current filtered rows, preserving selections outside the filter.
+    pub fn invert_selection_filtered(&mut self) {
+        if self.search.is_empty() {
+            for entry in &self.entries {
+                if !self.selected_paths.insert(entry.path.clone()) {
+                    self.selected_paths.remove(&entry.path);
+                }
+            }
+        } else {
+            let paths=self.with_matches(|rows| rows.iter().filter_map(|&row|self.entries.get(row))
+                .map(|entry|entry.path.clone()).collect::<Vec<_>>());
+            for path in paths {
+                if !self.selected_paths.insert(path.clone()) {
+                    self.selected_paths.remove(&path);
+                }
+            }
+        }
+        self.selected=self.entries.iter().find(|entry|self.selected_paths.contains(&entry.path))
+            .map(|entry|entry.path.clone())
+            .or_else(||self.selected_paths.iter().min().cloned());
+        self.anchor=self.selected.clone();
+    }
     pub fn ordered_selection(&self) -> Vec<PathBuf> {
         // Never depend on HashSet iteration order for transfer job ordering.
         let mut paths=self.selected_paths.iter().cloned().collect::<Vec<_>>();
