@@ -543,10 +543,16 @@ impl NetworkManagerProvider {
             .inject_status(self.status.clone(), generation);
     }
 
-    /// Drops pending entries whose reply never arrived within `PENDING_TIMEOUT`.
-    /// A late reply for a swept serial finds no entry in `apply_reply` and is
-    /// discarded, so no stale generation can apply afterwards.
-    fn sweep_expired_pending(&mut self) {
+    /// Drops pending entries whose reply never arrived within `PENDING_TIMEOUT`
+    /// and completes each expired request exactly as an error reply would in
+    /// `apply_reply`: connect attempts are failed (not left busy forever),
+    /// scans and Wi-Fi toggles are settled, a secret-agent registration mark
+    /// is cleared for retry, and generation reads degrade the status. A late
+    /// reply for a swept serial finds no entry in `apply_reply` and is
+    /// discarded, so no stale generation can apply afterwards. Variants whose
+    /// error reply is a no-op (`Action`, `ForgetProfile`, `ReadAutoconnect`,
+    /// `UpdateAutoconnect`) hold no completion state and simply expire.
+    fn sweep_expired_pending(&mut self) -> FlameResult<()> {
         let now = Instant::now();
         let expired: Vec<u32> = self
             .pending_sent_at
@@ -557,17 +563,97 @@ impl NetworkManagerProvider {
             })
             .map(|(serial, _)| *serial)
             .collect();
+        let mut degraded = false;
         for serial in expired {
-            self.pending.remove(&serial);
+            let Some(request) = self.pending.remove(&serial) else {
+                continue;
+            };
             self.pending_sent_at.remove(&serial);
+            match request {
+                PendingRequest::AddMatch => {
+                    return Err(FlameError::unavailable(
+                        "NetworkManager D-Bus match subscription failed",
+                    ));
+                }
+                PendingRequest::ActivateConnection { attempt }
+                | PendingRequest::AddAndActivateSecure { attempt }
+                | PendingRequest::SavedSettings { attempt, .. }
+                | PendingRequest::UpdateSavedProfile { attempt, .. } => {
+                    let effect = self.attempts.on_request_failed(attempt);
+                    let _ = self.apply_attempt_effect(effect);
+                }
+                PendingRequest::Scan { generation } => {
+                    let _ = self.controller.complete_scan(generation);
+                }
+                PendingRequest::SetWifiEnabled { generation, .. } => {
+                    if generation == self.controller.generation() {
+                        self.settle_wifi_pending();
+                        self.publish_status();
+                    }
+                }
+                PendingRequest::RegisterSecretAgent { generation } => {
+                    if self.secret_agent_registration == Some(generation) {
+                        self.secret_agent_registration = None;
+                    }
+                }
+                PendingRequest::ProfileSettings {
+                    generation,
+                    refresh_id,
+                    ..
+                } => {
+                    let completed = generation == self.controller.generation()
+                        && self
+                            .profile_refresh
+                            .as_mut()
+                            .filter(|refresh| {
+                                refresh.generation == generation && refresh.id == refresh_id
+                            })
+                            .is_some_and(|refresh| {
+                                refresh.remaining = refresh.remaining.saturating_sub(1);
+                                refresh.remaining == 0
+                            });
+                    if completed && let Some(refresh) = self.profile_refresh.take() {
+                        self.wireless_profiles = refresh.wireless;
+                        self.wifi_profile_metadata = refresh.metadata;
+                        self.publish_wifi_profiles();
+                        self.publish_access_points();
+                    }
+                }
+                PendingRequest::ServiceOwner => degraded = true,
+                PendingRequest::RootProperties { generation }
+                | PendingRequest::Devices { generation }
+                | PendingRequest::DeviceProperties { generation, .. }
+                | PendingRequest::WirelessProperties { generation, .. }
+                | PendingRequest::AccessPoints { generation, .. }
+                | PendingRequest::AccessPointProperties { generation, .. }
+                | PendingRequest::Profiles { generation, .. } => {
+                    degraded |= generation == self.controller.generation();
+                }
+                PendingRequest::VpnLookup
+                | PendingRequest::VpnAction
+                | PendingRequest::VpnActiveList { .. }
+                | PendingRequest::VpnActiveUuid { .. }
+                | PendingRequest::VpnRowsActiveList { .. }
+                | PendingRequest::VpnRowsActiveUuid { .. } => {
+                    eprintln!("flamewm: NetworkManager VPN request timed out");
+                }
+                PendingRequest::Action
+                | PendingRequest::ForgetProfile { .. }
+                | PendingRequest::ReadAutoconnect { .. }
+                | PendingRequest::UpdateAutoconnect { .. } => {}
+            }
+        }
+        if degraded {
+            self.mark_degraded();
         }
         self.pending_sent_at
             .retain(|serial, _| self.pending.contains_key(serial));
+        Ok(())
     }
 
     /// Drain one reactor turn and apply only native owner/property events and their replies.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
-        self.sweep_expired_pending();
+        self.sweep_expired_pending()?;
         let incoming = RefCell::new(Vec::new());
         let parse_error = RefCell::new(None);
         let owner = &mut self.secret_agent_owner;
