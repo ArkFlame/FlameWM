@@ -595,16 +595,19 @@ impl ShellLoop {
                 return None;
             }
             let slot = slot.parse::<usize>().ok()?.checked_sub(1)?;
-            flamewm_shell::taskbar::status::audio::popover_view(&snapshot.system)
-                .and_then(|popover| popover.visible_rows.get(slot).cloned())
-                .map(|row| flamewm_shell::taskbar::status::audio::RowSource {
-                    kind: row.kind,
-                    id: row.id,
-                    label: row.label,
-                    volume_percent: row.volume_percent,
-                    muted: row.muted,
-                    selected: row.selected,
-                })
+            // Resolve the slot through the same tab-filtered, ranked
+            // `visible_rows` window the projection paints, against the
+            // dispatch-time snapshot, and forward that row's stable id.
+            // `popover_view` instead paged endpoints+streams together in
+            // provider order, so a slot could name a different endpoint
+            // than the one displayed (e.g. a microphone above the sink).
+            flamewm_shell::taskbar::status::audio::visible_rows(
+                &snapshot.system.audio,
+                self.audio_tab,
+                0,
+            )
+            .into_iter()
+            .nth(slot)
         } else {
             None
         };
