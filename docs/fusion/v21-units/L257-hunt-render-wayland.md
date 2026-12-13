@@ -25,5 +25,3 @@ Defect hunt in Wayland WM input/focus paths. Read the whole file first. Find THR
 - Blockers: none for source edits; compilation and runtime behavior remain unverified under the handoff ban.
 - Next worst problems: statically inspect pointer implicit-grab and capture teardown transitions, then investigate blocked stationary-cursor refocus work.
 - Future acceptance observations (not tests): changing a focused exclusive layer out of Top/Overlay returns keyboard focus to the prior eligible owner; focus-hover departure restores any mode lease; lost releases do not make a future fresh key press disappear. Validate later in the explicitly authorized runtime phase.
-
-## Evidence

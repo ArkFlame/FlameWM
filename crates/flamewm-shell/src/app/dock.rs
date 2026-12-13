@@ -1098,7 +1098,11 @@ impl ShellLoop {
     /// Hover on the reveal strip: the dock slides in while the pointer is over it.
     pub(crate) fn route_dock_reveal(&mut self, runtime: &mut SurfaceRuntime, event: &SurfaceEvent) {
         if event.action.phase == ActionPhase::Hover {
-            if event.action.inside {
+            // Hover events repeat while the pointer remains inside. Re-read the Trash directory
+            // only when entering the reveal strip, not once per pointer-motion event.
+            if event.action.inside
+                && self.dock_stage.pointer_last != Some((PointerSurface::Reveal, true))
+            {
                 // Revealing is the only time the Trash folder is re-read; a change forces a rebuild.
                 self.refresh_dock_trash();
             }

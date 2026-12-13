@@ -45,7 +45,11 @@ pub(crate) fn layer_keyboard_on_commit(
             LayerKeyboard::Grant
         };
     }
-    if holds_focus && interactivity == KeyboardInteractivity::None {
+    if holds_focus
+        && (interactivity == KeyboardInteractivity::None
+            || (interactivity == KeyboardInteractivity::Exclusive
+                && !grabs_keyboard(interactivity, layer)))
+    {
         return LayerKeyboard::Release;
     }
     LayerKeyboard::Keep
@@ -363,6 +367,10 @@ impl State {
         }
         let previous = self.focused;
         self.focused = Some(id);
+        self.forget_swallowed_keys();
+        if let Some(left) = previous {
+            self.release_mode_lease(left, crate::mode_lease_queue::EndReason::FocusLost);
+        }
         self.end_keyboard_move_on_focus(Some(id));
         let keyboard = self.seat.get_keyboard();
         let surface = self.window_wl_surface(id);
