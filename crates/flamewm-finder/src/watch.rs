@@ -18,6 +18,15 @@ use crate::index::{self, Entry, Shared};
 
 /// Watches kept at once. Folders beyond this stay unwatched until the next full walk.
 pub const MAX_WATCHES: usize = 4096;
+/// Read buffer for the inotify reader. The kernel returns only complete
+/// events per `read(2)`: an event that does not fit stays queued, and a buffer
+/// too small for the first pending event fails with `EINVAL` instead of a
+/// split event (inotify(7), since Linux 2.6.21). The rustix reader refills this
+/// whole buffer once drained and parses events contiguously within one read,
+/// so no event is ever split across reads as long as the buffer can hold the
+/// largest event, `sizeof(struct inotify_event) + NAME_MAX + 1` (272 bytes).
+/// Shrinking this below that bound would turn reads of long-named events into
+/// errors rather than partial parses.
 const BUFFER_BYTES: usize = 16 * 1024;
 /// Events applied per commit. A burst (an unpacked archive, a build) is split into bounded batches
 /// so the window sees progress and the batch's memory stays bounded; unread events stay buffered
