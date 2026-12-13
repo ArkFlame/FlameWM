@@ -322,6 +322,20 @@ impl ShellLoop {
             local_now = bracket;
             now_instant = Instant::now();
         }
+        // Midnight audit (E345): a bracket crossing 23:59:59.999 -> day2
+        // 00:00:00.000 differs by a full day of milliseconds, never aliases
+        // to equal, so the resample pair carries day2 consistently into the
+        // zone check, projection and rearm. At the loop cap (preemption in
+        // both resamples) the final local sample is still day1 while
+        // `now_instant` is post-midnight: this tick projects day1 (correct
+        // for its sample) and `clock_boundary_delay` floors the deadline
+        // to `now_instant` + >= 1 ms, which `publish_wake` keeps as an
+        // earliest candidate. That following tick resamples day2,
+        // `date_tracker` (unchanged by the day1 sample) fires once, and
+        // the date and time correct together — one stale tick, never a
+        // stuck date. A hidden or game-mode clock stores no deadline and
+        // projects nothing; becoming visible forces a projection that
+        // re-reads the date the same way.
         let now_epoch_ms = u64::try_from(local_now.timestamp_millis()).unwrap_or(0);
         // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
         // the suspend duration after a resume; a wall clock step does the same. Sampling both
