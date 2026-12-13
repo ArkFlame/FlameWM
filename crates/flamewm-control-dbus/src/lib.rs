@@ -746,8 +746,8 @@ impl ControlClient {
         append_wire_values(&mut message, std::mem::take(&mut call.args))?;
         let reply = self
             .pump
-            .send_with_reply(message, timeout)
-            .map_err(control_error_from_transport)?;
+            .call(message, timeout)
+            .map_err(control_error_from_dbus)?;
         let values = read_args(&reply)?;
         decode_reply(&call, &WireReply { values })
     }
@@ -1094,6 +1094,28 @@ fn control_error(code: ErrorCode, message: impl Into<String>) -> ControlError {
         code,
         message: message.into(),
     }
+}
+
+/// Map a blocking-call failure by its D-Bus error name, which `BusPump::call`
+/// preserves but `send_with_reply` discards (its Display is only the message).
+/// A timeout means no reply arrived before the deadline; libdbus drops the
+/// pending call, so the connection stays usable and the caller must not treat
+/// it as a dead transport (the mutation worker discards only on Unavailable).
+fn control_error_from_dbus(error: dbus::Error) -> ControlError {
+    const DBUS_TIMEOUT_NAME: &str = "org.freedesktop.DBus.Error.Timeout";
+    let name = error.name().map(str::to_owned);
+    let message = error.to_string();
+    let code = match name.as_deref() {
+        Some(DBUS_TIMEOUT_NAME) => ErrorCode::Timeout,
+        Some(name) => error_code_for_name(name).unwrap_or(ErrorCode::Unavailable),
+        None => ErrorCode::Unavailable,
+    };
+    let message = if message.is_empty() {
+        name.unwrap_or_else(|| flamewm_control_core::error_name(code).to_owned())
+    } else {
+        message
+    };
+    control_error(code, message)
 }
 
 fn control_error_from_transport(error: FlameError) -> ControlError {
