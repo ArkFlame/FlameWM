@@ -52,10 +52,23 @@ impl RuntimeDocument {
             .style_overrides
             .get_mut(&index)
             .is_some_and(|style| field(style).take().is_some());
+        self.prune_style_override(index);
         if changed {
             self.touch_node(index, DirtyReason::Paint, false);
         }
         Ok(())
+    }
+
+    /// Drops a per-node override entry once every field is back to default,
+    /// so clear-after-set cycles do not retain empty map entries per node.
+    fn prune_style_override(&mut self, index: u32) {
+        if self
+            .style_overrides
+            .get(&index)
+            .is_some_and(RuntimeStyleOverride::is_empty)
+        {
+            self.style_overrides.remove(&index);
+        }
     }
 
     pub fn set_background_color(&mut self, id: &str, color: Color) -> Result<(), String> {
@@ -150,10 +163,14 @@ impl RuntimeDocument {
                 let entry = self.style_overrides.entry(index).or_default();
                 set_slot(&mut entry.padding, Some(edges))
             }
-            None => self
-                .style_overrides
-                .get_mut(&index)
-                .is_some_and(|style| style.padding.take().is_some()),
+            None => {
+                let cleared = self
+                    .style_overrides
+                    .get_mut(&index)
+                    .is_some_and(|style| style.padding.take().is_some());
+                self.prune_style_override(index);
+                cleared
+            }
         };
         if changed {
             self.touch();
@@ -240,6 +257,7 @@ impl RuntimeDocument {
             .style_overrides
             .get_mut(&index)
             .is_some_and(|style| style.color.take().is_some());
+        self.prune_style_override(index);
         if changed {
             self.touch_paint();
         }

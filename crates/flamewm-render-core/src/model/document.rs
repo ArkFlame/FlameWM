@@ -147,6 +147,25 @@ pub struct RuntimeStyleOverride {
     pub overflow_y: Option<Overflow>,
 }
 
+impl RuntimeStyleOverride {
+    /// True when no field carries an override; such entries are pruned so the
+    /// per-node override map only holds nodes that actually differ.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.background.is_none()
+            && self.color.is_none()
+            && self.border_color.is_none()
+            && self.border_radius.is_none()
+            && self.padding.is_none()
+            && self.opacity.is_none()
+            && self.flex_direction.is_none()
+            && self.font_size.is_none()
+            && self.font_weight.is_none()
+            && self.overflow_x.is_none()
+            && self.overflow_y.is_none()
+    }
+}
+
 /// Family chosen for one element's text. `requested` is what the caller last asked for, so a repeat
 /// request is a no-op and never runs `fc-match` again; `family` is `None` when fontconfig did not
 /// resolve the request, and the text then keeps the document family.
