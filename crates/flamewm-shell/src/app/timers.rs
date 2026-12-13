@@ -278,6 +278,22 @@ impl ShellLoop {
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;
             flamewm_ui_x11::set_live_backdrop_paused(self.game_mode.active());
+            // Close an already-open tray menu here, on the edge tick itself (E354):
+            // a `?` return below (or the startup tick's `?`) would otherwise skip
+            // `tick_tray`'s gated close, and the edge also gates off the clock,
+            // weather and usage wake candidates, so no later tick is guaranteed
+            // to retry it. A failed close leaves the kind `TrayItem`, so
+            // `tick_tray` still retries on the next tick that runs.
+            let stale_open = self.game_mode.active()
+                && matches!(
+                    self.context_menu.as_ref().map(|state| &state.kind),
+                    Some(flamewm_shell::ContextMenuKind::TrayItem { .. })
+                );
+            if stale_open {
+                if let Err(error) = self.close_transients(runtime) {
+                    eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                }
+            }
         }
         // Auto-location is weather polling: pause it while game mode is active so no lookup
         // worker, zone-file write or clock repaint runs behind a fullscreen game. Its deadline
