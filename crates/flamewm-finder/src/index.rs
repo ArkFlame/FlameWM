@@ -119,7 +119,10 @@ pub struct Index {
     /// Cached rankings and their positions are valid only for this revision.
     pub revision: u64,
     positions: BTreeMap<Arc<str>, usize>,
+    /// Only the `RECENT_LIMIT` newest files; [`Index::recent_stale`] marks a rebuild after one
+    /// of them leaves, instead of keeping every file in a sorted set on every build.
     newest: BTreeSet<RecentKey>,
+    recent_stale: bool,
     aliases: BTreeSet<(FileId, usize)>,
 }
 
@@ -145,16 +148,17 @@ impl Index {
                 index.entries.swap_remove(pos);
                 continue;
             };
-            {
+            let recent = {
                 let entry = &index.entries[pos];
-                if !entry.is_dir {
-                    index
-                        .newest
-                        .insert((Reverse(entry.modified), Arc::clone(&entry.path)));
-                }
+                let recent =
+                    (!entry.is_dir).then(|| (Reverse(entry.modified), Arc::clone(&entry.path)));
                 if let Some(id) = entry.file_id() {
                     index.aliases.insert((id, pos));
                 }
+                recent
+            };
+            if let Some(key) = recent {
+                index.offer_recent(key);
             }
             slot.insert(pos);
             pos += 1;
@@ -170,8 +174,34 @@ impl Index {
         self.publish();
     }
 
+    fn offer_recent(&mut self, key: RecentKey) {
+        self.newest.insert(key);
+        if self.newest.len() > RECENT_LIMIT {
+            self.newest.pop_last();
+        }
+    }
+
+    fn rebuild_recent(&mut self) {
+        self.newest.clear();
+        self.recent_stale = false;
+        for pos in 0..self.entries.len() {
+            let key = (!self.entries[pos].is_dir).then(|| {
+                (
+                    Reverse(self.entries[pos].modified),
+                    Arc::clone(&self.entries[pos].path),
+                )
+            });
+            if let Some(key) = key {
+                self.offer_recent(key);
+            }
+        }
+    }
+
     /// Publishes the bounded views after all mutations in a batch.
     pub(super) fn publish(&mut self) {
+        if self.recent_stale {
+            self.rebuild_recent();
+        }
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         self.recent.clear();
         self.recent.extend(
@@ -191,9 +221,12 @@ impl Index {
 
     fn forget(&mut self, pos: usize) {
         let entry = &self.entries[pos];
-        if !entry.is_dir {
-            self.newest
-                .remove(&(Reverse(entry.modified), Arc::clone(&entry.path)));
+        if !entry.is_dir
+            && self
+                .newest
+                .remove(&(Reverse(entry.modified), Arc::clone(&entry.path)))
+        {
+            self.recent_stale = true;
         }
         if let Some(id) = entry.file_id() {
             self.aliases.remove(&(id, pos));
@@ -225,13 +258,20 @@ impl Index {
                         continue;
                     }
                     let other = &mut self.entries[alias];
+                    let mut pending = None;
                     if other.modified != entry.modified {
-                        self.newest
-                            .remove(&(Reverse(other.modified), Arc::clone(&other.path)));
-                        self.newest
-                            .insert((Reverse(entry.modified), Arc::clone(&other.path)));
+                        if self
+                            .newest
+                            .remove(&(Reverse(other.modified), Arc::clone(&other.path)))
+                        {
+                            self.recent_stale = true;
+                        }
+                        pending = Some((Reverse(entry.modified), Arc::clone(&other.path)));
                     }
                     (other.version, other.size, other.modified) = entry.file_values();
+                    if let Some(key) = pending {
+                        self.offer_recent(key);
+                    }
                     changed = true;
                 }
             }
@@ -243,8 +283,7 @@ impl Index {
             self.forget(pos);
         }
         if !entry.is_dir {
-            self.newest
-                .insert((Reverse(entry.modified), Arc::clone(&entry.path)));
+            self.offer_recent((Reverse(entry.modified), Arc::clone(&entry.path)));
         }
         if let Some(id) = entry.file_id() {
             self.aliases.insert((id, pos));
