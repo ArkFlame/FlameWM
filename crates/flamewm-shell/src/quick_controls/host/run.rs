@@ -114,7 +114,12 @@ fn arm_calendar_midnight(
             // firing before the date moves (a fall-back at midnight repeats the
             // previous evening after the first 00:00, and a sub-millisecond delay
             // can fire just early) must not reproject: re-arming below records the
-            // still-current day and arms the real (second) midnight.
+            // still-current day and arms the real (second) midnight. That re-arm
+            // is not this timer's original delay replayed: it re-reads the clock
+            // and recomputes the delay to a strictly future boundary (the second
+            // ambiguous occurrence, or the genuine midnight after an early fire),
+            // clamped to at least 1ms, so repeated early fires advance toward
+            // that boundary instead of spinning on a zero delay.
             let now = chrono::Local::now();
             let today = (now.year(), now.month() as u8, now.day() as u8);
             if host.calendar_day != Some(today) {
