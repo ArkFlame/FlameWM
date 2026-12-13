@@ -139,7 +139,22 @@ pub fn audio_available(snapshot: &SystemSnapshot) -> bool {
     snapshot.audio.availability != ServiceAvailability::Unavailable
 }
 
+/// Deprecated duplicate of the core gated audio view: no production
+/// callers (grep: no `audio::project(` outside this file; the in-file
+/// availability test is the only remaining caller).
+///
+/// Parity verified field-by-field against
+/// `StatusViews::from_snapshot_gated` in `flamewm-shell-core/src/status.rs`,
+/// which `status::views` in `mod.rs` uses as the single source:
+/// `visible` (`availability != Unavailable`, also set by `apply` via
+/// `audio_available`), `enabled` (`== Available`), gated `muted`, the
+/// volume-bucket icon, the visibility-gated `sink_name` label, and
+/// `volume_percent.min(100)` all match exactly, with no intentional
+/// divergence. `StatusViews::from_snapshot` itself delegates to the
+/// gated constructor, so `apply` re-setting `visible` is idempotent.
+/// Use `StatusViews::from_snapshot_gated(snapshot).audio` instead.
 #[must_use]
+#[deprecated = "use StatusViews::from_snapshot_gated(snapshot).audio"]
 pub fn project(snapshot: &SystemSnapshot) -> AudioView {
     apply(
         flamewm_shell_core::StatusViews::from_snapshot(snapshot).audio,
@@ -795,6 +810,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn availability_predicate_is_shared_by_visibility_popover_actions_and_intent() {
         for availability in [
             ServiceAvailability::Unknown,
