@@ -1,11 +1,15 @@
 //! Small persistent store for most-recently-used shell identifiers.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Maximum number of identifiers retained by [`Recents`].
 pub const RECENT_LIMIT: usize = 8;
+
+/// Maximum bytes read by [`Recents::load`]: eight generous identifiers. A
+/// corrupt or bloated file cannot force an unbounded allocation.
+const MAX_RECENTS_BYTES: u64 = 32 * 1024;
 
 /// Most-recently-used identifiers, newest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,14 +26,40 @@ impl Recents {
         self.items.truncate(RECENT_LIMIT);
     }
 
-    /// Load newline-separated identifiers. Missing or unreadable files produce an empty store.
+    /// Load newline-separated identifiers. Only `path` itself is read, so a
+    /// stale `.tmp` sibling left by an interrupted save is ignored. Missing
+    /// or unreadable files produce an empty store. Bytes are decoded lossily
+    /// and lines containing invalid UTF-8 are skipped, so one corrupt line
+    /// cannot discard the valid entries around it; reads are capped at
+    /// [`MAX_RECENTS_BYTES`], and a final line cut off by that cap is dropped.
     #[must_use]
     pub fn load(path: impl AsRef<Path>) -> Self {
-        let Ok(contents) = fs::read_to_string(path) else {
+        let Ok(mut file) = fs::File::open(path) else {
             return Self::default();
         };
+        let mut bytes = Vec::new();
+        if file
+            .by_ref()
+            .take(MAX_RECENTS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Self::default();
+        }
+        let truncated = bytes.len() as u64 > MAX_RECENTS_BYTES;
+        if truncated {
+            bytes.truncate(MAX_RECENTS_BYTES as usize);
+        }
+        let contents = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = contents
+            .lines()
+            .filter(|id| !id.is_empty() && !id.contains('\u{fffd}'))
+            .collect();
+        if truncated {
+            lines.pop();
+        }
         let mut recents = Self::default();
-        for id in contents.lines().rev().filter(|id| !id.is_empty()) {
+        for id in lines.into_iter().rev() {
             recents.push(id);
         }
         recents
