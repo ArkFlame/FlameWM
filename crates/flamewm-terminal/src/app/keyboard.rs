@@ -74,6 +74,24 @@ impl App {
             return;
         }
         let key = event.key.to_ascii_lowercase();
+        if mods.ctrl
+            && mods.shift
+            && !mods.alt
+            && matches!(key.as_str(), "home" | "end")
+            && self
+                .focused_pane()
+                .is_some_and(|pane| !pane.session.screen.alt_active())
+        {
+            if let Some(pane) = self.focused_pane_mut() {
+                pane.view_offset = if key == "home" {
+                    pane.session.screen.scrollback_len()
+                } else {
+                    0
+                };
+            }
+            self.scroll.cancel();
+            return;
+        }
         if mods.shift
             && !mods.ctrl
             && !mods.alt

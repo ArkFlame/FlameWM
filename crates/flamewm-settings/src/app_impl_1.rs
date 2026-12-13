@@ -776,8 +776,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 return self.settle(document);
             }
         }
-        // Escape clears the sidebar search and leaves the field, as the search field promises.
-        if event.phase == UiKeyPhase::Release && event.key == "Escape" && self.nav_search_focused {
+        // Escape clears the sidebar search after following a filtered page as well as while typing.
+        if event.phase == UiKeyPhase::Release
+            && event.key == "Escape"
+            && (self.nav_search_focused
+                || (!self.keyboard_captured() && !self.nav_query.is_empty()))
+        {
             self.nav_query.clear();
             self.nav_search_focused = false;
             return self.settle(document);
