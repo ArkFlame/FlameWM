@@ -354,7 +354,15 @@ impl PowerProvider {
         if let Some(MessageItem::Array(names)) = items.get(2) {
             self.refresh_needed |= names.iter().any(|name| {
                 matches!(name, MessageItem::Str(name)
-                    if matches!(name.as_str(), "Percentage" | "State" | "IsPresent" | "EnergyRate"))
+                if matches!(
+                    name.as_str(),
+                    "Percentage"
+                        | "State"
+                        | "IsPresent"
+                        | "EnergyRate"
+                        | "TimeToEmpty"
+                        | "TimeToFull"
+                ))
             });
         }
     }
