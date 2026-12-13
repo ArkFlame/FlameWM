@@ -50,7 +50,17 @@ pub struct Session {
 /// describes our PTY child: either it is our direct child, or it is the
 /// session leader `setsid` made it (the `setsid` launcher can fork when it is
 /// already a process-group leader, which would reparent the shell away from
-/// us while keeping it a session leader with `session == pid`).
+/// us while keeping it a session leader with `session == pid`). The forked
+/// branch also requires `ppid == 1`: an orphan is reparented to init (the
+/// namespace's pid 1), whereas a reused pid belonging to an unrelated session
+/// leader is normally still parented by its own launcher. This narrows, but
+/// cannot eliminate, that race: an init-reparented session leader could
+/// still reuse the pid. The slave's tty number cannot tighten it from here:
+/// `PtyProcess` retains only the master fd, not the slave device number, and
+/// exposes no device identity to `Session`. The direct-child check has the
+/// same pid-reuse limitation; a pidfd-backed identity would eliminate it.
+/// Failing closed only loses cwd inheritance for a new tab (`None`), never
+/// the running pane, and a subreaper other than init likewise yields `None`.
 ///
 /// The comm in parentheses may contain `)` or a newline, while the fields after it contain
 /// no parenthesis, so the last `)` is the delimiter. Requiring it matters: `rsplit(')')`
@@ -69,6 +79,9 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
     };
     if ppid == own_pid {
         return true;
+    }
+    if ppid != 1 {
+        return false;
     }
     let _pgrp = fields.next();
     fields
@@ -185,7 +198,7 @@ impl Session {
     pub fn working_directory(&self) -> Option<std::path::PathBuf> {
         let pid = self.pty.id();
         // A dead child's pid can be reused by an unrelated process before the
-        // pane closes; only trust /proc when the process is still our child.
+        // pane closes; only trust /proc when it still matches our PTY child (see `stat_is_pty_child`).
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         if !stat_is_pty_child(&stat, pid, std::process::id()) {
             return None;
