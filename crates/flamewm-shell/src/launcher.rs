@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use flamewm_api::applications::DesktopApplication;
@@ -29,11 +29,53 @@ const ICON_SIZE: u32 = 20;
 /// Separator the typed-key payload uses between modifiers, key name and character.
 const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
 
+/// Durably replace the recents file in the `Recents` on-disk format: write the
+/// `.tmp` sibling, sync it, rename over the target, then sync the parent
+/// directory so the rename itself survives power loss. The single saver worker
+/// owns the `.tmp` name, so no concurrent writer can race it.
+fn save_recents_durably(stored: &crate::recents::Recents, path: &Path) -> std::io::Result<()> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)?;
+    }
+    let result = (|| {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temporary)?;
+            for id in stored.items.iter().take(crate::recents::RECENT_LIMIT) {
+                std::io::Write::write_all(&mut file, id.as_bytes())?;
+                std::io::Write::write_all(&mut file, b"\n")?;
+            }
+            std::io::Write::flush(&mut file)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, path)?;
+        let directory = parent.unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(directory)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 /// Single saver for the one launcher-recents file. A thread per launch raced on
-/// `Recents::save`'s shared `.tmp` sibling and could rename a stale snapshot over a
-/// newer one. Here one worker saves snapshots in generation order and coalesces a
-/// burst to the latest pending snapshot, so a stale save can never overwrite newer
-/// state and saves never run concurrently.
+/// the shared `.tmp` sibling and could rename a stale snapshot over a newer one.
+/// Here one worker saves snapshots in generation order and coalesces a burst to
+/// the latest pending snapshot, so a stale save can never overwrite newer state
+/// and saves never run concurrently. Writes go through
+/// [`save_recents_durably`]: the `.tmp` sibling is synced before rename and the
+/// parent directory after, so even power loss cannot publish an unsynced file
+/// (a process crash mid-write already left the old file, and any orphan `.tmp`,
+/// untouched because load reads only the target path).
 ///
 /// Lifecycle: the worker is spawned lazily once per process by `recents_saver`
 /// (a `OnceLock` static), never per `LauncherState`, so recreating launcher
@@ -101,8 +143,9 @@ impl RecentsSaver {
             };
             // A panicking save must not kill the worker: `flush_pending`
             // waits on `completed`, so a dead worker would hang teardown.
-            let attempt =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stored.save(path)));
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                save_recents_durably(&stored, &path)
+            }));
             match attempt {
                 Ok(Err(error)) => {
                     eprintln!("flamewm-shell: launcher recents save failed: {error}");
