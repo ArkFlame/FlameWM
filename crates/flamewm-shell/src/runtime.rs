@@ -441,11 +441,12 @@ fn panel_context_is_current(placement: &PanelPlacementContext, snapshot: &ShellS
 
 /// A popup may stay open across topology revisions when its own output and
 /// panel placement are unchanged. Sequence identity is preserved separately.
+/// The generation/revision counters are deliberately not consulted (they
+/// may both be zero), so equality is over the full output and panel
+/// content: a rotation or mode change at an unchanged counter still
+/// invalidates the popup instead of being skipped as an equal-counter hit.
 fn popup_context_unchanged(current: &PanelPlacementContext, next: &PanelPlacementContext) -> bool {
-    current.output.id == next.output.id
-        && current.output.geometry == next.output.geometry
-        && current.output.shell_scale_percent == next.output.shell_scale_percent
-        && current.panel == next.panel
+    current.output == next.output && current.panel == next.panel
 }
 
 /// A12-1: native context-menu rect clamped inside the PANEL-AWARE work area,
