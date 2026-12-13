@@ -266,9 +266,19 @@ fn handle_call<E: EnginePorts>(
             .authorize_update(sender.as_deref().unwrap_or(""))
             .map_err(to_flame_error)?;
     }
-    let sender = sender_name(message);
+    // The sender is compared as a borrowed bus name and only copied when a new staged entry or
+    // an owner record actually needs to own it, so pointer-move updates that restage the same
+    // sender's rect (and every read with nothing staged) allocate no `String`.
+    let sender_bus_name = message.sender();
+    let sender_key = sender_bus_name.as_deref().unwrap_or("");
     if let ControlRequest::DesktopMarqueeUpdate { rect } = &request {
-        pending_marquee.borrow_mut().insert(sender, *rect);
+        let mut pending = pending_marquee.borrow_mut();
+        if let Some(staged) = pending.get_mut(sender_key) {
+            *staged = *rect;
+        } else {
+            pending.insert(sender_key.to_owned(), *rect);
+        }
+        drop(pending);
         let reply = if message.get_no_reply() {
             None
         } else {
@@ -280,13 +290,13 @@ fn handle_call<E: EnginePorts>(
         };
         return Ok((reply, Vec::new()));
     }
-    if let Some(rect) = pending_marquee.borrow_mut().remove(&sender) {
+    if let Some(rect) = pending_marquee.borrow_mut().remove(sender_key) {
         dispatcher
             .dispatch(host, ControlRequest::DesktopMarqueeUpdate { rect }, None)
             .map_err(to_flame_error)?;
     }
     let marquee_begin_sender =
-        matches!(&request, ControlRequest::DesktopMarqueeBegin { .. }).then_some(sender);
+        matches!(&request, ControlRequest::DesktopMarqueeBegin { .. }).then_some(sender_key);
     let marquee_end = matches!(&request, ControlRequest::DesktopMarqueeEnd);
     let settings_keys = settings_signal_keys(&request);
     // Only the request *kind* is needed after dispatch; cloning the whole request (settings
@@ -310,10 +320,10 @@ fn handle_call<E: EnginePorts>(
     if let ControlResponse::CaptureLease(lease) = &response {
         capture_owner
             .borrow_mut()
-            .record_begin(&sender_name(message), *lease);
+            .record_begin(sender_key, *lease);
     }
     if let Some(sender) = marquee_begin_sender {
-        marquee_owner.borrow_mut().record_begin(&sender);
+        marquee_owner.borrow_mut().record_begin(sender);
     }
     if marquee_end {
         marquee_owner.borrow_mut().record_end();
