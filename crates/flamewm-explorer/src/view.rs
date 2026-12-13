@@ -83,9 +83,17 @@ pub(crate) fn column_order(a: &Entry, b: &Entry, sort: ColumnSort) -> std::cmp::
 
 /// Compare digit runs by numeric value without parsing into a bounded integer.
 pub(crate) fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
-    if !a.is_ascii() || !b.is_ascii() {
-        return a.to_lowercase().cmp(&b.to_lowercase());
-    }
+    // Normalize both sides before comparing so mixed Unicode/ASCII comparisons use the
+    // same natural-number rule as ASCII/ASCII comparisons (otherwise the comparator can cycle).
+    let a_lower;
+    let b_lower;
+    let (a, b) = if a.is_ascii() && b.is_ascii() {
+        (a, b)
+    } else {
+        a_lower = a.to_lowercase();
+        b_lower = b.to_lowercase();
+        (a_lower.as_str(), b_lower.as_str())
+    };
     let (mut a, mut b) = (a.bytes().peekable(), b.bytes().peekable());
     loop {
         match (a.peek().copied(), b.peek().copied()) {

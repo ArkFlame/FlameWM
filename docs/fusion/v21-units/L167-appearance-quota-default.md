@@ -265,3 +265,39 @@ Next worst problem found: resolve that percentage contract across settings, samp
 
 Future acceptance observations (not tests): default/absent preference cannot create quota authority; explicit opt-in still requires capability and isolated-scope proof; a defined percentage must agree across persisted setting, admission budget, and applied lease; unreadable scope enumeration remains ineligible. Nothing was compiled or tested.
 
+## V21 current-source rerun
+
+Status: partial — default-off behavior reconfirmed; no additional useful production change was
+justified within the owned integration paths.
+
+Route evidence: consulted `AGENTS.md`, `docs/fusion/V21-HANDOFF.md` sections 3–12,
+`docs/ARCHITECTURE.md`, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`,
+`.agents/README.md`, `.agents/CONTRACTS.md`, and `.agents/JOBS.md`. Loaded `lean-code`,
+`no-adhoc-scripts`, `flamewm-source-first`, and `flamewm-rust-systems`.
+
+Current source confirmation:
+- `settings/product.rs:24-26,368-377` keeps `hard_quota_opt_in` false by default and only
+  exposes the configured percentage through `then_some` when explicitly opted in.
+- `settings/stable.rs:171-181` keeps the legacy setting default false and persists the separate
+  percentage. `settings/types.rs:78-82` derives runner quota opt-in only from the optional setting.
+- `resource_supervisor.rs:207-213` requires explicit opt-in and capability before minting quota
+  authority; `resource_backend.rs:120-130` refuses a false opt-in; `resource_runner.rs:614-625`
+  intersects preference, authority, and capacity before sampling.
+- The persisted percentage still does not reach the fixed sampler policy; changing that contract
+  requires API/design ownership outside this unit. The redundant `QuotaGate.enabled` remains
+  unreachable as false after construction and is cosmetic, not a default-on path.
+- `.vendor` search found no applicable quota policy precedent; hits were unrelated cgroup
+  documentation and other-platform code. No vendor code was used.
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records this fresh source-only
+  confirmation.
+
+Blockers: percentage semantics require an API/design decision beyond the owned integration files.
+Next worst problem: settle and assign that cross-crate percentage contract before wiring it to
+admission and applied quota.
+
+Future acceptance observations (not tests): absent/default preference cannot mint quota authority;
+explicit opt-in remains subject to capability and isolated-scope proof; percentage, admission budget,
+and applied lease use one defined contract. Nothing was compiled or tested.
+
