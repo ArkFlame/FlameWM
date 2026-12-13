@@ -696,6 +696,20 @@ impl NetworkManagerProvider {
             }
             Incoming::PropertiesChanged { path, properties } => {
                 if !self.controller.is_available() {
+                    // A matched root signal proves its sender owns the
+                    // NetworkManager name, so confirm appearance exactly as
+                    // the owner reply does instead of losing the update when
+                    // the signal wins the race against that reply or the
+                    // `NameOwnerChanged` appear signal. The reconcile below
+                    // re-reads the full root state with `GetAll`, superseding
+                    // this partial signal. Device/AP/profile signals stay
+                    // dropped: their registries are rebuilt by that reconcile.
+                    if path != NETWORK_MANAGER_ROOT {
+                        return Ok(());
+                    }
+                    self.controller.service_appeared();
+                    self.reconcile_pending = true;
+                    self.apply_properties(properties);
                     return Ok(());
                 }
                 if path == NETWORK_MANAGER_ROOT {
