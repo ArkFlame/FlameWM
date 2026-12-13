@@ -16,8 +16,10 @@ pub const NETWORK_SLOT_COUNT: usize = 8;
 pub struct NetworkRowView {
     pub slot: usize,
     pub path: String,
-    /// `NetworkManager` interface owning the scan (`NetworkSnapshot::interface`); empty when
-    /// unknown. Identity only — selection stays keyed by AP `path`, never by this or the SSID.
+    /// `NetworkManager` interface owning this AP (`NetworkAccessPointSnapshot::interface`);
+    /// empty when unknown. The absent-AP fallback row in `connected_row` has no AP to read,
+    /// so it uses `NetworkSnapshot::interface`. Identity only — selection stays keyed by AP
+    /// `path`, never by this or the SSID.
     pub interface: String,
     pub label: String,
     pub strength_percent: u8,
@@ -156,7 +158,23 @@ pub fn project_visible_rows(
         .collect()
 }
 
+/// Deprecated duplicate of the core gated network view: no production
+/// callers (grep: no `network::project(` outside this file; the in-file
+/// availability-matrix test is the only remaining caller).
+///
+/// Parity verified field-by-field against
+/// `StatusViews::from_snapshot_gated` in `flamewm-shell-core/src/status.rs`:
+/// `visible` (`availability != Unavailable`), `enabled` (`== Available`),
+/// the kind/wifi-strength icon, the visibility-gated `label`,
+/// `strength_percent.min(100)`, and `wifi_enabled`/`networking_enabled`
+/// all match exactly. `StatusViews::from_snapshot` delegates to the gated
+/// constructor, so `apply` re-setting `visible`/`enabled` is idempotent,
+/// with no intentional divergence. Unlike `project_visible_rows`,
+/// `popover_view`, and `connected_row`, this carries no shell-only fields
+/// (paged rows, per-AP `interface`, pending-secret state).
+/// Use `StatusViews::from_snapshot_gated(snapshot).network` instead.
 #[must_use]
+#[deprecated = "use StatusViews::from_snapshot_gated(snapshot).network"]
 pub fn project(snapshot: &SystemSnapshot) -> NetworkView {
     apply(
         flamewm_shell_core::StatusViews::from_snapshot(snapshot).network,
@@ -227,7 +245,7 @@ pub fn connected_row(snapshot: &SystemSnapshot) -> Option<NetworkRowView> {
         Some(access_point) => NetworkRowView {
             slot: 0,
             path: access_point.path.clone(),
-            interface: network.interface.clone(),
+            interface: access_point.interface.clone(),
             label: label_for(&access_point.ssid),
             strength_percent: access_point.strength_percent.min(100),
             secured: access_point.secured,
@@ -267,6 +285,12 @@ pub fn popover(snapshot: &SystemSnapshot) -> Option<NetworkPopoverModel> {
     NetworkPopoverModel::from_snapshot(snapshot)
 }
 
+/// Intentional shell-only projection, not a core duplicate: the gated core
+/// network view and `NetworkPopoverModel` carry no paged AP rows, per-AP
+/// `interface`, or pending-secret state. Rows are the first page of
+/// `available_access_points` (connected AP excluded, keyed by AP `path`),
+/// matching `project_visible_rows`/`visible_row`; the connected AP is
+/// rendered separately by `connected_row`.
 #[must_use]
 pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
     let popover = popover(snapshot)?;
@@ -280,7 +304,7 @@ pub fn popover_view(snapshot: &SystemSnapshot) -> Option<NetworkPopoverView> {
         .map(|(slot, access_point)| NetworkRowView {
             slot,
             path: access_point.path.clone(),
-            interface: network.interface.clone(),
+            interface: access_point.interface.clone(),
             label: if access_point.ssid.is_empty() {
                 "Hidden network".to_owned()
             } else {
