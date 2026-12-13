@@ -286,12 +286,15 @@ impl ShellLoop {
         if !self.game_mode.active() {
             self.tick_auto_location();
         }
-        let now_instant = Instant::now();
-        // One local sample per tick, taken here at tick entry: the zone-offset check
-        // below and the clock projection further down reuse it instead of each
-        // sampling `Local::now()` again. `publish_wake` clamps against the
-        // later of this sample and its own, taken at publish time.
+        // One sample pair per tick, taken here at tick entry: the zone-offset check
+        // below, the clock projection and `rearm_clock`'s deadline all reuse it instead
+        // of each sampling again, so they cannot straddle a boundary. The local sample
+        // comes first and the instant second, so the rearm deadline never lands before
+        // the boundary it targets. `publish_wake` clamps against the later of this
+        // sample and its own, taken at publish time.
         let local_now = Local::now();
+        let now_instant = Instant::now();
+        let now_epoch_ms = u64::try_from(local_now.timestamp_millis()).unwrap_or(0);
         // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
         // the suspend duration after a resume; a wall clock step does the same. Sampling both
         // clocks here turns either into one forced rearm and projection on this tick.
@@ -347,7 +350,7 @@ impl ShellLoop {
         let clock_settings_changed = self.clock_settings_key != Some(clock_key);
         if clock_settings_changed {
             self.clock_settings_key = Some(clock_key);
-            self.rearm_clock(now_instant);
+            self.rearm_clock(now_instant, now_epoch_ms);
         }
         // The minute chain covers minute boundaries and realigns after a suspend once it fires;
         // the shell deadline covers seconds mode and a hidden clock (it is `None` then). A
@@ -370,7 +373,7 @@ impl ShellLoop {
         let minute_fresh = minute_flag && self.clock_projected_sec != Some(local_now.timestamp());
         let clock_fired = minute_fresh | clock_boundary_due | clock_forced;
         if clock_fired {
-            self.rearm_clock(now_instant);
+            self.rearm_clock(now_instant, now_epoch_ms);
             // A hidden clock consumes the tick without formatting or repainting a panel.
             if self.clock_next_at.is_some() {
                 let now = local_now;
@@ -536,7 +539,7 @@ impl ShellLoop {
     /// Re-arms the panel clock cadence from the current settings: every second when
     /// `taskbarShowSeconds` is on, otherwise every minute. A hidden taskbar clock re-arms to
     /// `None`, so it costs neither wakeups nor panel repaints.
-    pub(super) fn rearm_clock(&mut self, _now: Instant) {
+    pub(super) fn rearm_clock(&mut self, now: Instant, now_epoch_ms: u64) {
         let display = self.clock_display_cached();
         // A disabled taskbar hides every panel surface (`apply_taskbar_enabled`), so no clock
         // deadline or panel repaint is armed while the panel is hidden. `taskbar.enabled` is a
@@ -544,19 +547,16 @@ impl ShellLoop {
         let taskbar_on = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
         let shown = taskbar_on
             && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).clock;
-        // Anchor the monotonic deadline after the wall-clock read below. Reading it first can
-        // land the deadline microseconds before the displayed boundary, so the tick paints the
-        // previous value and stays stale until the following minute/second. A hidden clock still
-        // re-arms to `None`: no epoch read, wakeup or panel repaint.
+        // Anchor the monotonic deadline on the tick-entry sample pair: `now` was taken
+        // after `now_epoch_ms`, so the deadline never lands before the boundary the
+        // same tick's projection displays. A hidden clock still re-arms to `None`:
+        // no wakeup or panel repaint.
         // Game mode has no visible shell clock updates; entering and leaving it forces a
         // settings-key rearm, so exit immediately projects the current time.
         let clock_active = shown && !self.game_mode.active();
         let with_seconds = display.show_seconds;
-        self.clock_next_at = clock_active.then(|| {
-            use flamewm_reactor::{SystemWallClock, WallClockSource};
-            let now_ms = SystemWallClock.now_epoch_ms();
-            Instant::now() + clock_boundary_delay(now_ms, with_seconds)
-        });
+        self.clock_next_at =
+            clock_active.then(|| now + clock_boundary_delay(now_epoch_ms, with_seconds));
     }
 
     /// Publishes one shared reactor deadline for every shell-owned wake. `attach_wake`, the
@@ -632,6 +632,21 @@ impl ShellLoop {
         // sync), so clamp against publish time too, never backwards: a stale
         // sample would let `now`-derived candidates land in the past and
         // force a spurious immediate wake. One resample per publish.
+        //
+        // Fresh-sample cost audit (E330): this resample stays unconditional.
+        // `publish_wake` has exactly three call sites, none on the global
+        // pointer-motion path: `tick` (once per reactor turn, and its caller
+        // already resampled at the subtick boundary above), `dock_pointer`
+        // (Hover phase only, routed solely while the pointer is over the
+        // dock bar or its reveal strip), and `arm_drag_hover` (only when the
+        // hovered slot or output actually changes). A vDSO
+        // `clock_gettime(CLOCK_MONOTONIC)` costs ~20 ns, so even a burst of
+        // hover repeats inside the dock is ~20 us/s, against the
+        // `snapshot()` this publish already takes above. Reusing the caller
+        // sample when it looks fresh (<1 ms) cannot save the call: testing
+        // freshness itself requires a fresh `Instant::now`, and trusting the
+        // caller sample unconditionally would drop the clamp that keeps a
+        // sample taken before a long `sync_dock` from landing in the past.
         let now = now.max(std::time::Instant::now());
         let shared_deadline = wake.get().map(|at| at.max(now));
         wake.set(earliest_wake([
@@ -809,7 +824,7 @@ fn clock_boundary_delay(now_epoch_ms: u64, with_seconds: bool) -> std::time::Dur
     // interval - remainder), and `now_epoch_ms` is floored by `as_millis()`,
     // so sub-millisecond time past a boundary still yields the full interval
     // rather than 0. The floor and cap keep `rearm_clock`'s
-    // `Instant::now() + delay` within 1..=interval even if that rule changes,
+    // `now + delay` within 1..=interval even if that rule changes,
     // so a rearm can neither arm a past deadline and busy-refire on the next
     // tick nor skip a boundary by arming past the following one.
     let interval_ms = if with_seconds { 1_000 } else { 60_000 };
