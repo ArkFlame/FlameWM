@@ -289,7 +289,8 @@ impl ShellLoop {
         let now_instant = Instant::now();
         // One local sample per tick, taken here at tick entry: the zone-offset check
         // below and the clock projection further down reuse it instead of each
-        // sampling `Local::now()` again. `publish_wake` never resamples.
+        // sampling `Local::now()` again. `publish_wake` clamps against the
+        // later of this sample and its own, taken at publish time.
         let local_now = Local::now();
         // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
         // the suspend duration after a resume; a wall clock step does the same. Sampling both
@@ -620,6 +621,11 @@ impl ShellLoop {
         //   publish excludes it. Bounded to one extra wake, never a spin.
         // Game-mode-filtered candidates above stay excluded while their
         // ticks are suspended, so none sits past-due behind a game.
+        // Callers sample `now` before their turn's work (tick entry, pointer
+        // sync), so clamp against publish time too, never backwards: a stale
+        // sample would let `now`-derived candidates land in the past and
+        // force a spurious immediate wake. One resample per publish.
+        let now = now.max(std::time::Instant::now());
         let shared_deadline = wake.get().map(|at| at.max(now));
         wake.set(earliest_wake([
             shared_deadline,
