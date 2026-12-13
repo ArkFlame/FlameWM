@@ -679,7 +679,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// in depth and file count (`installed_fonts`) -- so a live worker ends on its own; only a
     /// hung filesystem syscall can stall it, and rescan abandons that receiver.
     pub(crate) fn prepare_font_scan(&mut self) {
-        if self.font_scan.is_some() || self.font_scan_job.is_some() {
+        self.prepare_font_scan_inner(false);
+    }
+
+    fn prepare_font_scan_inner(&mut self, force: bool) {
+        if self.font_scan_job.is_some() || (!force && self.font_scan.is_some()) {
             return;
         }
         let current = self.configured_font_family();
@@ -734,10 +738,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// eventual result is discarded even if it finishes after the replacement job starts.
     pub(crate) fn rescan_fonts(&mut self) -> Result<(), String> {
         self.text_setting("fontFamily")?;
-        self.font_scan = None;
+        // Keep the current scan visible until the replacement installs:
+        // clearing it here flashed an empty picker for the whole scan.
         self.font_scan_job = None;
         self.font_page = 0;
-        self.prepare_font_scan();
+        self.prepare_font_scan_inner(true);
         Ok(())
     }
 
