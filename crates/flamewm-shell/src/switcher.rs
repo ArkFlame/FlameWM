@@ -494,6 +494,27 @@ impl SwitcherController {
             .painted
             .as_ref()
             .is_none_or(|painted| !painted.same_rows(&frame));
+        // A dirty cycle whose visible rows, selection and projected settings are all
+        // unchanged (off-window churn) would only re-project nothing and reposition
+        // the highlight in place. Skip it; the painted copy still describes the
+        // screen, so a later scroll or selection move still repaints. First show
+        // has no painted copy and a selection move changes `selected`, so both paint.
+        let settings_unchanged = match (settings, self.projected_settings.as_ref()) {
+            (None, None) => true,
+            (Some(settings), Some(projected)) => settings == projected,
+            _ => false,
+        };
+        if !rows_changed
+            && settings_unchanged
+            && self.surface.is_some()
+            && self
+                .painted
+                .as_ref()
+                .is_some_and(|painted| painted.selected == frame.selected)
+        {
+            self.frame = Some(frame);
+            return Ok(());
+        }
         // Taken out so the paint can read the rows already on screen while `self` is borrowed.
         let painted = self.painted.take();
         let result = self.paint_and_show(
@@ -507,7 +528,12 @@ impl SwitcherController {
         );
         self.painted = match result {
             Ok(()) if rows_changed => Some(frame.clone()),
-            Ok(()) => painted,
+            // Highlight-only: rows are unchanged, but record the selection just
+            // painted so the no-op gate above compares against it, not a stale one.
+            Ok(()) => painted.map(|mut painted| {
+                painted.selected = frame.selected;
+                painted
+            }),
             Err(_) => None,
         };
         self.frame = Some(frame);
