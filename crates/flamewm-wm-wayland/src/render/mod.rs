@@ -203,9 +203,8 @@ fn stable_solid(
             }
             (slot.id.clone(), slot.commit)
         };
-        // Evict one least-recently-used slot per insertion past the bound. Re-creating an evicted
-        // key takes the same fresh-element path as its first use (new Id, default commit), with the
-        // same geometry and colour, so pixels - including the opaque lock cover - are unchanged.
+        // Evict only after a new key crosses the bound. Hits refresh `last_used` above, preserving
+        // hot identities under churn; an evicted key is recreated with the same pixels next time.
         if slots.len() > MAX_SOLID_SLOTS {
             let lru = slots
                 .iter()
