@@ -20,6 +20,41 @@ fn toggle_audio_raise(
     }
 }
 
+/// Bluetooth discovery for a visible-tab episode: start once the Bluetooth tab is
+/// showing (skipped while the snapshot already reports discovering), stop when the
+/// episode ends. The backend dedups a repeated start or stop, so a stale snapshot
+/// cannot double-start a session; no pending state is invented here beyond the
+/// confirmed `discovering` flag.
+fn set_bluetooth_discovery(
+    snapshot: &QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+    discovering: bool,
+) {
+    if discovering
+        && (!snapshot.system.bluetooth.available
+            || !snapshot.system.bluetooth.powered
+            || snapshot.system.bluetooth.blocked
+            || snapshot.system.bluetooth.discovering)
+    {
+        return;
+    }
+    let request = ControlRequest::SystemAction {
+        action: flamewm_api::system::SystemAction::SetBluetoothDiscovering { discovering },
+        expected_revision: snapshot.system.revision,
+    };
+    crate::control_actions::enqueue_action(dispatcher, request);
+}
+
+/// Ends a Bluetooth-tab visibility episode with a discovery stop.
+fn stop_bluetooth_discovery(
+    snapshot: &QuickControlSnapshot,
+    dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
+) {
+    if snapshot.network_tab == NetworkTab::Bluetooth {
+        set_bluetooth_discovery(snapshot, dispatcher, false);
+    }
+}
+
 /// Audio drag write gate: sends the pointer value when the last write is at least
 /// [`AUDIO_DRAG_WRITE_INTERVAL`] old, otherwise holds it as the newest pending value. The
 /// mutation queue never sees more than one drag write per interval.
@@ -80,6 +115,14 @@ pub fn route_helper_event(
     if surfaces.open != Some(QuickControlKind::Network) {
         snapshot.network_focus = None;
     }
+    // The Bluetooth tab is visible: discovery runs for this visibility episode.
+    // A popup opened straight onto the tab reaches this sync on its first event;
+    // tab switches below start it on the switch event itself.
+    if surfaces.open == Some(QuickControlKind::Network)
+        && snapshot.network_tab == NetworkTab::Bluetooth
+    {
+        set_bluetooth_discovery(snapshot, dispatcher, true);
+    }
     let action = event.action.action.as_str();
     if action == "network.secret.focus" {
         snapshot.network_secret_focused = true;
@@ -102,6 +145,7 @@ pub fn route_helper_event(
                 // Escape ends the popup mid-drag too: send the held value now, not on some later event.
                 audio_drag_flush(snapshot, dispatcher);
                 snapshot.audio_drag_slot = None;
+                stop_bluetooth_discovery(snapshot, dispatcher);
                 surfaces.close(runtime);
                 return true;
             }
@@ -202,6 +246,7 @@ pub fn route_helper_event(
     if outside {
         audio_drag_flush(snapshot, dispatcher);
         snapshot.audio_drag_slot = None;
+        stop_bluetooth_discovery(snapshot, dispatcher);
         surfaces.close(runtime);
         return true;
     }
@@ -253,6 +298,7 @@ pub fn route_helper_event(
                 if let Some(next) = next {
                     snapshot.network_tab = next;
                     snapshot.network_focus = None;
+                    set_bluetooth_discovery(snapshot, dispatcher, next == NetworkTab::Bluetooth);
                     *reprojection = true;
                     return true;
                 }
@@ -328,6 +374,11 @@ pub fn route_helper_event(
         match action {
             "network.tab.wifi" | "network.tab.bluetooth" => {
                 if select_network_tab(snapshot, action) {
+                    set_bluetooth_discovery(
+                        snapshot,
+                        dispatcher,
+                        snapshot.network_tab == NetworkTab::Bluetooth,
+                    );
                     *reprojection = true;
                 }
             }
@@ -369,15 +420,21 @@ pub fn route_helper_event(
             }
             value if value.starts_with("network.saved.forget.") => {
                 let slot = value["network.saved.forget.".len()..]
-                    .parse::<usize>().ok().and_then(|slot| slot.checked_sub(1));
-                if let Some(profile) = slot.and_then(|slot| snapshot.system.network.wifi_profiles.get(slot)) {
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|slot| slot.checked_sub(1));
+                if let Some(profile) =
+                    slot.and_then(|slot| snapshot.system.network.wifi_profiles.get(slot))
+                {
                     if profile.active {
                         snapshot.network_action_error = Some("Disconnect first".to_owned());
                     } else {
                         let identity = (profile.path.clone(), snapshot.system.network.generation);
                         if snapshot.network_forget_confirmation.as_ref() == Some(&identity) {
                             if let Some(request) = helper_control_request(action, snapshot) {
-                                crate::control_actions::enqueue_network_action(dispatcher, "Forget", request);
+                                crate::control_actions::enqueue_network_action(
+                                    dispatcher, "Forget", request,
+                                );
                             }
                             snapshot.network_forget_confirmation = None;
                         } else {
@@ -396,8 +453,7 @@ pub fn route_helper_event(
                     .filter(|slot| *slot < 5);
                 if let Some(device) = slot
                     .filter(|_| {
-                        snapshot.system.bluetooth.available
-                            && snapshot.system.bluetooth.powered
+                        snapshot.system.bluetooth.available && snapshot.system.bluetooth.powered
                     })
                     .and_then(|slot| {
                         snapshot

@@ -81,7 +81,11 @@ pub(crate) fn project_snapshot(
                         "aria-selected",
                         if wifi_selected { "true" } else { "false" },
                     )?;
-                    document.attribute("network-tab-wifi", "aria-controls", "network-wifi-content")?;
+                    document.attribute(
+                        "network-tab-wifi",
+                        "aria-controls",
+                        "network-wifi-content",
+                    )?;
                     document.attribute(
                         "network-tab-wifi",
                         "tabindex",
@@ -104,7 +108,11 @@ pub(crate) fn project_snapshot(
                         if wifi_selected { "-1" } else { "0" },
                     )?;
                     document.attribute("network-wifi-content", "role", "tabpanel")?;
-                    document.attribute("network-wifi-content", "aria-labelledby", "network-tab-wifi")?;
+                    document.attribute(
+                        "network-wifi-content",
+                        "aria-labelledby",
+                        "network-tab-wifi",
+                    )?;
                     document.attribute("network-bluetooth-content", "role", "tabpanel")?;
                     document.attribute(
                         "network-bluetooth-content",
@@ -117,8 +125,9 @@ pub(crate) fn project_snapshot(
                         query,
                         snapshot.network_scroll_offset,
                     )?;
-                    // The header scan action is a Wi-Fi scan; the Bluetooth tab has no
-                    // discovery action to offer, so it must not stay visible there.
+                    // The header scan action is a Wi-Fi scan; Bluetooth discovery
+                    // starts automatically with the tab instead, so the Wi-Fi scan
+                    // button must not stay visible on the Bluetooth pane.
                     // The password prompt is Wi-Fi-only too: it sits outside the Wi-Fi
                     // pane in the template, so hide it with the pane it belongs to.
                     if snapshot.network_tab == NetworkTab::Bluetooth {
@@ -138,6 +147,17 @@ pub(crate) fn project_snapshot(
                         &snapshot.system.bluetooth,
                     )?;
                     crate::projection::project_bluetooth_row(document, &snapshot.system.bluetooth)?;
+                    // Discovery state comes only from the confirmed snapshot: while the
+                    // adapter is searching, the status line says so instead of the
+                    // no-paired-devices fallback. A connected device still leads.
+                    let bluetooth = &snapshot.system.bluetooth;
+                    if bluetooth.discovering
+                        && bluetooth.available
+                        && !bluetooth.devices.iter().any(|device| device.connected)
+                    {
+                        document.visible("network-bluetooth-row", true)?;
+                        document.text_ref("network-bluetooth-status", "Searching for devices…")?;
+                    }
                     crate::projection::project_bluetooth_devices(
                         document,
                         &snapshot.system.bluetooth,
@@ -156,11 +176,19 @@ pub(crate) fn project_snapshot(
                     document.attribute(
                         "network-secret-input",
                         "type",
-                        if snapshot.network_secret_visible { "text" } else { "password" },
+                        if snapshot.network_secret_visible {
+                            "text"
+                        } else {
+                            "password"
+                        },
                     )?;
                     document.text_ref(
                         "network-secret-visibility",
-                        if snapshot.network_secret_visible { "Hide" } else { "Show" },
+                        if snapshot.network_secret_visible {
+                            "Hide"
+                        } else {
+                            "Show"
+                        },
                     )?;
                     document.text_ref(
                         "network-secret-error",
