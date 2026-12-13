@@ -21,6 +21,12 @@ impl ShellLoop {
         let Some(target) = self.select_control_target(requested, interaction) else {
             return Ok(());
         };
+        // F10: read current context generation; refuse when
+        // edge/geometry is inconsistent.
+        self.note_popup_generation("clipboard");
+        if self.refuse_popup_on_inconsistent_geometry().is_some() {
+            return Ok(());
+        }
         self.close_transients(runtime)?;
         self.close_quick_control_nonfatal();
         let Ok(transition) = self
