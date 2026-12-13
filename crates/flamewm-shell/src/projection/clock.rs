@@ -47,15 +47,19 @@ pub fn project_clock_at(
     now: DateTime<Local>,
     display: ClockDisplay,
 ) -> Result<(), String> {
-    document.text_ref("clock-time", &clock_time_text(display, now))?;
-    document.text_ref("clock-date", &now.format("%-d/%-m/%y").to_string())?;
-    document.visible("clock-date", display.show_date)?;
-    Ok(())
+    project_clock_time_at(document, now, display)?;
+    // A hidden date node is never read: skip its format and text mutation and
+    // only re-apply visibility. The next visible projection rewrites the text.
+    if display.show_date {
+        document.text_ref("clock-date", &now.format("%-d/%-m/%y").to_string())?;
+    }
+    document.visible("clock-date", display.show_date)
 }
 
 /// Time text only, for a tick that did not cross midnight and did not change the
 /// clock settings. The date string then stays in the document, so a seconds-mode
-/// clock does not format and rewrite the unchanged date once per second.
+/// clock does not format and rewrite the unchanged date once per second. Also the
+/// time half of [`project_clock_at`].
 pub fn project_clock_time_at(
     document: &mut impl UiDocumentAccess,
     now: DateTime<Local>,

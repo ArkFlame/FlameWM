@@ -149,7 +149,6 @@ pub(crate) struct ShellLoop {
             std::cell::RefCell<flamewm_integrations_linux::bluetooth_agent::BluetoothAgent>,
         >,
     >,
-    pub(crate) local_date: (i32, u8, u8),
     pub(crate) date_tracker: ClockDateTracker,
     /// True once the pager cell rects were published on the X panels. Later
     /// publishes happen only when panels or workspaces change, so a tray- or
@@ -342,7 +341,6 @@ impl ShellLoop {
             polkit_reactor: None,
             bluetooth_dialog: Default::default(),
             bluetooth_agent: None,
-            local_date: projection::local_date(),
             date_tracker: ClockDateTracker::new(projection::local_date()),
             pager_cells_published: false,
             clock_next_at: None,
