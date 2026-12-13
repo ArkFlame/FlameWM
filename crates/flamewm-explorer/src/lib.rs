@@ -302,6 +302,7 @@ impl Tab {
         self.apply_facts_for_sort(facts, view::ColumnSort::default())
     }
     fn apply_facts_for_sort(&mut self, facts: Vec<(usize, Entry)>, sort: view::ColumnSort) -> bool {
+        let mut applied = false;
         let mut sort_key_changed = false;
         let mut moved = std::collections::HashMap::new();
         let changes_sort_key = |row: &Entry, fact: &Entry| {
@@ -316,6 +317,7 @@ impl Tab {
         for (index, fact) in facts {
             match self.entries.get_mut(index) {
                 Some(row) if row.path == fact.path => {
+                    applied = true;
                     sort_key_changed |= changes_sort_key(row, &fact);
                     *row = fact;
                 }
@@ -325,12 +327,15 @@ impl Tab {
         if !moved.is_empty() {
             for row in &mut self.entries {
                 if let Some(fact) = moved.remove(&row.path) {
+                    applied = true;
                     sort_key_changed |= changes_sort_key(row, &fact);
                     *row = fact;
                 }
             }
         }
-        self.revision+=1;
+        if applied {
+            self.revision+=1;
+        }
         sort_key_changed
     }
     pub fn clear_entries(&mut self) { self.entries.clear(); self.revision+=1; }
@@ -604,7 +609,7 @@ impl Tab {
     /// Scroll the minimum amount that keeps filtered row `index` inside the window. `rows >= 1`.
     pub fn reveal(&mut self, index: usize, rows: usize) {
         let start=self.window_start(rows);
-        self.scroll=if index<start {index} else if index>=start+rows {index+1-rows} else {start};
+        self.scroll=if index<start {index} else if index-start>=rows {index.saturating_add(1).saturating_sub(rows)} else {start};
     }
     pub fn visible_nth(&self, index:usize) -> Option<&Entry> {
         // Without a query every row is visible, so the nth filtered row is the nth entry.
@@ -895,7 +900,7 @@ impl Explorer {
     }
     /// Appends one streamed remote chunk when the listing is still the current one.
     pub fn append_listing(&mut self, generation:u64, dir:&Path, items:Vec<Entry>) -> bool {
-        if generation!=self.generation || self.tab().path()!=dir { return false; }
+        if generation!=self.generation || self.tab().path()!=dir || !self.tab().loading { return false; }
         self.tab_mut().extend_entries(items);
         true
     }

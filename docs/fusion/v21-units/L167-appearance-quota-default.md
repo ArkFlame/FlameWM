@@ -223,3 +223,30 @@ Future acceptance observations (not tests): absent/default preference cannot min
 authority; explicit opt-in still requires verified capability; persisted percentage, admission
 budget, and applied lease share defined semantics. Nothing was compiled or tested.
 
+## V21 rerun (L167 fail-closed scope check)
+
+Status: UNVERIFIED — production repair landed; source-only constraints prohibit validation.
+
+Route evidence: consulted the required repository/contract/handoff/architecture files and loaded
+`lean-code`, `no-adhoc-scripts`, `flamewm-source-first`, and `flamewm-rust-systems`. No relevant
+vendor precedent was found; this is a fail-closed check in FlameWM's owned cgroup path.
+
+Fresh source trace found `isolated_member` (`resource_facts.rs:155-170`) suppressed individual
+`read_dir` entry errors and `file_type` errors while checking for child cgroups. That could mistake
+an unreadable scope entry for an empty childless scope, allowing a scope that was not proven
+isolated to become a quota candidate.
+
+Change:
+- `crates/flamewm-integrations-linux/src/resource_facts.rs`: propagate directory-entry and
+  file-type errors as `None`; only return the sole process identity after every entry is inspected
+  and no child group is found. This preserves the existing fail-closed contract.
+
+Blockers: no implementation blocker. Verification is forbidden.
+
+Next worst problems found: `backgroundQuotaPercent` is still disconnected from the fixed sampler
+policy and requires the already-recorded API/design decision beyond this unit's owned paths.
+
+Future acceptance observations (not tests): unreadable cgroup directory entries or entry types
+must disqualify a scope; an accessible child cgroup must disqualify it; a readable childless scope
+with exactly one member remains eligible. Nothing was compiled or tested.
+
