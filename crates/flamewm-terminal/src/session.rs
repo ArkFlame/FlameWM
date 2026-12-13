@@ -136,10 +136,14 @@ fn stat_ppid(stat: &str) -> Option<u32> {
 /// equality check runs before the `ppid <= 1` stop, so ancestor 1 (init) is
 /// admitted when some node is parented by it; ancestor 0 is the kernel
 /// swapper, never a subreaper target, and is rejected up front instead of
-/// matching pid 1's own `ppid`.
+/// matching pid 1's own `ppid`. Pid 1 itself has no parent chain to walk
+/// (its `ppid` is 0), so as container init it is its own only match.
 fn stat_is_own_ancestor(ancestor: u32, own_pid: u32) -> bool {
     if ancestor == 0 {
         return false;
+    }
+    if own_pid <= 1 {
+        return ancestor == own_pid;
     }
     let mut pid = own_pid;
     for _ in 0..64 {
