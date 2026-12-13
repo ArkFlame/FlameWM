@@ -14,9 +14,12 @@ pub(crate) fn note_state_change() {
 }
 fn state_epoch()->u64 {STATE_EPOCH.with(std::cell::Cell::get)}
 
-/// Identity of the last full chrome projection: the revision, the app it belongs to, and the theme
-/// colours the literal fills were written with. Equal means nothing outside the row pane changed.
-type ChromeKey=(u64,usize,[flamewm_ui_x11::UiColor;4]);
+/// Identity of the last full chrome projection: the revision, the app it belongs to, the window it
+/// was laid out for, and the theme colours the literal fills were written with. Equal means nothing
+/// outside the row pane changed. The window size is part of the key because a resize applies
+/// without advancing the revision (`apply_size` has no `note_state_change`), while it moves every
+/// piece of chrome the projection positions.
+type ChromeKey=(u64,usize,(u32,u32),[flamewm_ui_x11::UiColor;4]);
 thread_local! {
     static CHROME_KEY:std::cell::Cell<Option<ChromeKey>>=const { std::cell::Cell::new(None) };
 }
@@ -228,21 +231,27 @@ thread_local! {
     static SIDEBAR_ROWS:RefCell<Vec<SidebarRow>>=const { RefCell::new(Vec::new()) };
 }
 
-/// Identity of the thumbnail requests one full pass makes: the listing generation and the first
-/// visible row. A projection that shows the same window re-requests exactly the rows that are already
-/// queued, so the queue is left alone instead of cloning and re-hashing every waiting key.
-struct ThumbPassKey { path:PathBuf, revision:u64, first:usize, rows:usize }
+/// Identity of the thumbnail requests one full pass makes: the listing generation, the window
+/// origin, the visible-row count and the exact visible slot mask. A projection that shows the same
+/// window re-requests exactly the rows that are already queued, so the queue is left alone instead of
+/// cloning and re-hashing every waiting key. `origin` (not `first`, which saturates to zero for both
+/// origin 0 and 1) and the mask are part of it because a one-row scroll or a settling glide moves
+/// rows out of view while the window origin and count can stay equal.
+struct ThumbPassKey { path:PathBuf, revision:u64, origin:usize, rows:usize, visible:[bool;ROW_SLOTS] }
 thread_local! {
     static THUMB_PASS:RefCell<Option<ThumbPassKey>>=const { RefCell::new(None) };
 }
 /// `true` when this pass shows a different window than the last one and must restart the queue.
-fn thumb_pass_changed(tab:&flamewm_explorer::Tab,first:usize,rows:usize)->bool {
+fn thumb_pass_changed(tab:&flamewm_explorer::Tab,origin:usize,rows:usize,visible:&[bool;ROW_SLOTS])->bool {
     THUMB_PASS.with(|cell|{
         let mut cell=cell.borrow_mut();
         if let Some(key)=cell.as_ref()
-            && key.path==tab.path() && key.revision==tab.revision() && key.first==first && key.rows==rows
+            && key.path==tab.path() && key.revision==tab.revision()
+            && key.origin==origin && key.rows==rows && key.visible==*visible
         {return false;}
-        *cell=Some(ThumbPassKey{path:tab.path().to_path_buf(),revision:tab.revision(),first,rows});
+        *cell=Some(ThumbPassKey{
+            path:tab.path().to_path_buf(),revision:tab.revision(),origin,rows,visible:*visible,
+        });
         true
     })
 }
@@ -484,10 +493,14 @@ impl ExplorerApp {
     }
 
     pub(crate) fn project(&self, doc:&mut impl UiDocumentAccess)->Result<(),String>{
-        let chrome=(state_epoch(),std::ptr::from_ref(self) as usize,self.chrome_colors());
-        // Only a running glide projects the same window from a scroll-derived wake; every other
-        // projection may carry a state change the revision already records, so keep it complete.
-        if self.glide.is_animating(Instant::now()) && CHROME_KEY.with(std::cell::Cell::get)==Some(chrome) {
+        let window_bits=(self.window.0.to_bits(),self.window.1.to_bits());
+        let chrome=(state_epoch(),std::ptr::from_ref(self) as usize,window_bits,self.chrome_colors());
+        // Only a running glide or a thumb drag projects the same window from a scroll-derived wake;
+        // every other projection may carry a state change the revision already records, so keep it
+        // complete. A thumb drag resets the glide (`set_origin`), so the drag itself must admit the
+        // fast path or every pointer motion of the drag would re-project the whole chrome.
+        let scrolling=self.glide.is_animating(Instant::now()) || self.scroll_drag.is_some();
+        if scrolling && CHROME_KEY.with(std::cell::Cell::get)==Some(chrome) {
             // A wheel notch, a scrollbar drag or a glide frame only moves the row window. Repaint the
             // rows and the thumb; the sides, toolbar, tabs, status strip and popups are already right.
             self.theme.project(doc)?;
@@ -497,8 +510,13 @@ impl ExplorerApp {
         self.theme.project(doc)?;
         let ids=IdTables::get();
         let tab=self.model.tab();
-        // The metadata fill starts with the rows on screen; the window is the listing index range shown.
-        super::super::workers::set_fact_window(tab.scroll,tab.scroll+ROW_SLOTS);
+        // The metadata fill starts with the rows on screen; the window is the listing index range
+        // shown. `tab.scroll` is the raw offset, not that range: it can exceed the listing after a
+        // resize or a filter change (the display clamps it in `window_start`), and while search
+        // results are shown it is a search-result offset. Publish the clamped folder window so the
+        // fill prioritizes rows the user actually sees.
+        let fact_start=tab.window_start(self.visible_rows());
+        super::super::workers::set_fact_window(fact_start,fact_start+ROW_SLOTS);
         // The path bar always shows the folder; search text belongs to the search field only.
         match self.edit {
             Some(EditMode::Path)=>doc.text_ref("address-text",&self.field.display())?,
@@ -893,7 +911,7 @@ impl ExplorerApp {
             *shown=y>=top-0.5&&y+ROW_HEIGHT<=bottom+0.5;
         }
         if let Some(queue)=self.thumb_queue.as_ref()
-            && (self.search_rows.is_some() || thumb_pass_changed(tab,first,rows)) {
+            && (self.search_rows.is_some() || thumb_pass_changed(tab,origin,rows,&visible)) {
             self.thumbs.borrow_mut().start_pass_keeping(queue,|key|{
                 // Window position `pos` holds the entry of absolute row `first + pos`, shown by slot
                 // `first + pos - origin + 1`; a listing at its first row shifts by one because `first`
