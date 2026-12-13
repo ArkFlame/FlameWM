@@ -1183,14 +1183,27 @@ fn error_code_for_name(name: &str) -> Option<ErrorCode> {
 }
 
 /// Recover the exact code from a `Code: message` error text when that code's
-/// canonical name matches `name` (or `name` is already its Debug spelling).
+/// canonical name matches `name` (or `name` is already its Debug spelling,
+/// or the Debug spelling the canonical name ends in, which covers the
+/// canonical owners `Unavailable` and `InternalFailure`).
 /// This makes code -> (name, text) -> code round-trip for every variant,
 /// including the ones sharing a canonical wire name.
+///
+/// The token must be anchored at the start of `text`: `FlameError`'s Display
+/// is `{code:?}: {message}`, so the code precedes any remote-controlled
+/// message content and a later `Code: ...` inside that message cannot spoof
+/// the mapping. The name must also agree with the anchored code, so a bare
+/// Debug spelling of a *different* code sharing the canonical name (for
+/// example `EngineRejected` with `IoFailure: ...`) is rejected rather than
+/// silently remapped. Text reaching this parser is server-generated along
+/// with its D-Bus error name, which is the trust boundary: a sender that
+/// can set both fields can already pick its canonical error name directly.
 fn code_from_error_text(name: &str, text: &str) -> Option<ErrorCode> {
-    let token = text.split_once(": ")?.0;
     ERROR_CODES.into_iter().find(|code| {
-        token == format!("{code:?}")
-            && (name == token || name == flamewm_control_core::error_name(*code))
+        let canonical = flamewm_control_core::error_name(*code);
+        let canonical_debug = canonical.rsplit('.').next().unwrap_or(canonical);
+        text.starts_with(&format!("{code:?}: "))
+            && (name == format!("{code:?}") || name == canonical || name == canonical_debug)
     })
 }
 
