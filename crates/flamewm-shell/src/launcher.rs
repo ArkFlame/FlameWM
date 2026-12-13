@@ -46,11 +46,13 @@ pub struct LauncherState {
     activation_armed: bool,
 }
 
-/// Application indices in result order for one query, valid for one model generation.
+/// Application indices in result order for one query, valid for one model generation
+/// and one recents snapshot (the empty-query order leads with recents).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderCache {
     generation: u64,
     query: String,
+    recent: Vec<DesktopAppId>,
     indices: Vec<usize>,
 }
 
@@ -207,6 +209,7 @@ impl LauncherState {
         self.order = Some(OrderCache {
             generation: model.generation(),
             query: self.query.clone(),
+            recent: self.recent.clone(),
             indices,
         });
     }
@@ -248,7 +251,11 @@ impl LauncherState {
     /// query and model generation still match; otherwise filters again without caching.
     fn order<'c>(&'c self, model: &StartModel) -> Cow<'c, [usize]> {
         match &self.order {
-            Some(cache) if cache.generation == model.generation() && cache.query == self.query => {
+            Some(cache)
+                if cache.generation == model.generation()
+                    && cache.query == self.query
+                    && cache.recent == self.recent =>
+            {
                 Cow::Borrowed(cache.indices.as_slice())
             }
             _ => Cow::Owned(ordered_indices(model, &self.query, &self.recent)),
@@ -268,7 +275,9 @@ impl LauncherState {
         // index vector. Keeping the epoch also keeps in-flight launcher icon requests valid.
         let cached = self.order.take();
         if cached.as_ref().is_some_and(|cache| {
-            cache.generation == model.generation() && cache.query == self.query
+            cache.generation == model.generation()
+                && cache.query == self.query
+                && cache.recent == self.recent
         }) {
             if let Some(cache) = &cached {
                 self.count = cache.indices.len();
@@ -287,6 +296,7 @@ impl LauncherState {
         self.order = Some(OrderCache {
             generation: model.generation(),
             query: self.query.clone(),
+            recent: self.recent.clone(),
             indices,
         });
         // The launcher owns its own epoch, so typing here never stales the Start submenu's icons.
@@ -397,23 +407,25 @@ fn ordered_indices(model: &StartModel, query: &str, recent: &[DesktopAppId]) -> 
     }
     let applications = model.applications();
     let all = model.sorted_order();
-    // One pass over the sorted order: remember the first index of each recent app and
-    // collect everything else. The old shape scanned the whole list once per recent id
-    // and then scanned it again to drop those ids.
+    // One pass over the sorted order remembers the first index of each recent app;
+    // a second pass appends everything else. `recent` holds at most RECENT_LIMIT
+    // ids, so membership in the found indices stays a short integer scan, and the
+    // result needs a single allocation instead of a rest list plus a copy of it.
     let mut recent_slots: Vec<Option<usize>> = vec![None; recent.len()];
-    let mut rest = Vec::with_capacity(all.len());
     for index in all.iter().copied() {
-        match recent.iter().position(|id| &applications[index].id == id) {
-            Some(slot) => {
-                if recent_slots[slot].is_none() {
-                    recent_slots[slot] = Some(index);
-                }
+        if let Some(slot) = recent.iter().position(|id| &applications[index].id == id) {
+            if recent_slots[slot].is_none() {
+                recent_slots[slot] = Some(index);
             }
-            None => rest.push(index),
         }
     }
-    let mut ordered: Vec<usize> = recent_slots.into_iter().flatten().collect();
-    ordered.extend(rest);
+    let mut ordered: Vec<usize> = Vec::with_capacity(all.len());
+    ordered.extend(recent_slots.iter().flatten().copied());
+    ordered.extend(
+        all.iter()
+            .copied()
+            .filter(|index| !recent_slots.contains(&Some(*index))),
+    );
     ordered
 }
 
