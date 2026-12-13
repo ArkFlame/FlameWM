@@ -535,12 +535,21 @@ impl ShellLoop {
         // only a pair-preserved panel matches, so a recreated panel whose
         // handle was recycled onto a different output keeps the fresh
         // (dropped-by-geometry) cache the template start requires.
+        // Restore into the existing entry only: the projection walk above
+        // creates/reuses an entry for every current panel, and a skipped
+        // walk leaves the retained entry in place, so a pair-preserved
+        // panel always has one. `entry(..).or_default()` here would instead
+        // fabricate a fresh cache whose `tray` key claims tray nodes were
+        // painted when its icon state was never projected; with no entry,
+        // the next tray pass rewrites them.
         for (handle, output) in &panels_after {
             if let Some((_, _, Some(state))) = retained_tray
                 .iter()
                 .find(|(h, o, _)| h == handle && o == output)
             {
-                self.task_icon_caches.entry(*handle).or_default().tray = Some(*state);
+                if let Some(cache) = self.task_icon_caches.get_mut(handle) {
+                    cache.tray = Some(*state);
+                }
             }
         }
         // Only a panel created above starts from the template with default
