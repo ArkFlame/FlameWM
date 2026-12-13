@@ -998,6 +998,15 @@ pub(super) fn execute() -> Result<(), String> {
                 });
                 match badge_result {
                     Some(Ok(Some(next))) => {
+                        // Ordering (E356): this tick runs after the reactor dispatch that
+                        // woke the loop, never during its wait, so the badge deadline cannot
+                        // be missed by the timeout already spent. `set` marks the slot dirty
+                        // when the merged value moves earlier, and the next loop step's
+                        // dispatch recomputes the earliest wake before it sleeps; between
+                        // this tick returning and that dispatch nothing parks. The next
+                        // turn is safe too: `publish_wake` keeps the slot's current value as
+                        // a candidate and the badge tick re-reports its live deadline every
+                        // turn, so an earlier badge wake survives the timers publish.
                         shared_wake.set(Some(shared_wake.get().map_or(next, |old| old.min(next))));
                     }
                     Some(Err(error)) => {
