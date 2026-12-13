@@ -10,6 +10,12 @@ thread_local! {
     /// empty and therefore gets one full write.
     static LAST_AUDIO_PROJECTION: std::cell::RefCell<Option<u64>> =
         const { std::cell::RefCell::new(None) };
+    /// Last focus ring painted by [`project_audio_focus`]: (focus, rows,
+    /// accent). Lets a focus move touch only the previous and current
+    /// targets instead of repainting every slot; same process-lifetime
+    /// document assumption as `LAST_AUDIO_PROJECTION`.
+    static LAST_AUDIO_FOCUS: std::cell::RefCell<Option<(Option<usize>, usize, [u8; 4])>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Allocation-free digest of everything [`project_audio_full`] paints: tab,
@@ -45,6 +51,7 @@ fn audio_projection_digest(
 #[cfg(test)]
 fn reset_audio_projection_cache() {
     LAST_AUDIO_PROJECTION.with(|last| *last.borrow_mut() = None);
+    LAST_AUDIO_FOCUS.with(|last| *last.borrow_mut() = None);
 }
 
 /// Full audio projection: Devices/Applications tabs, `RangeSpec` slider state,
@@ -181,24 +188,71 @@ pub fn project_audio_full(
 
 /// Keyboard focus ring: the focused slider row gets the live accent outline; the raise-maximum
 /// switch is the stop after the `rows` visible rows. The others clear it.
+/// The caller runs this after every [`project_audio_full`], even when that
+/// early-returns on an unchanged digest, so a repeat paint with the same
+/// focus writes nothing and a focus move touches only the previous and
+/// current targets. A rows/accent change or first paint repaints all.
 pub fn project_audio_focus(
     document: &mut impl UiDocumentAccess,
     focus: Option<usize>,
     rows: usize,
 ) -> Result<(), String> {
-    for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
-        let row = format!("audio-slot-{}", slot + 1);
-        if focus == Some(slot) {
-            document.border(&row, crate::projection::task_accent())?;
-        } else {
-            document.border_clear(&row)?;
+    let accent = crate::projection::task_accent();
+    let accent_key = [accent.r, accent.g, accent.b, accent.a];
+    let key = (focus, rows, accent_key);
+    let prev = LAST_AUDIO_FOCUS.with(|last| *last.borrow());
+    if prev == Some(key) {
+        return Ok(());
+    }
+    // One target with the original semantics: a slot stop paints its row
+    // border, and a stop at `rows` also paints the raise track.
+    fn paint(
+        document: &mut impl UiDocumentAccess,
+        target: Option<usize>,
+        rows: usize,
+        accent: UiColor,
+        active: bool,
+    ) -> Result<(), String> {
+        let Some(slot) = target else {
+            return Ok(());
+        };
+        if slot < crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+            let row = format!("audio-slot-{}", slot + 1);
+            if active {
+                document.border(&row, accent)?;
+            } else {
+                document.border_clear(&row)?;
+            }
+        }
+        if slot == rows {
+            if active {
+                document.border("audio-raise-track", accent)?;
+            } else {
+                document.border_clear("audio-raise-track")?;
+            }
+        }
+        Ok(())
+    }
+    match prev
+        .filter(|(_, prev_rows, prev_accent)| *prev_rows == rows && *prev_accent == accent_key)
+    {
+        Some((prev_focus, _, _)) => {
+            paint(document, prev_focus, rows, accent, false)?;
+            paint(document, focus, rows, accent, true)?;
+        }
+        None => {
+            for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+                paint(document, Some(slot), rows, accent, focus == Some(slot))?;
+            }
+            if focus != Some(rows) {
+                document.border_clear("audio-raise-track")?;
+            } else if rows >= crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+                paint(document, focus, rows, accent, true)?;
+            }
         }
     }
-    if focus == Some(rows) {
-        document.border("audio-raise-track", crate::projection::task_accent())
-    } else {
-        document.border_clear("audio-raise-track")
-    }
+    LAST_AUDIO_FOCUS.with(|last| *last.borrow_mut() = Some(key));
+    Ok(())
 }
 
 /// Lane x of the track's left edge (the `.audio-lane` starts 6px left of the track in audio.html).
