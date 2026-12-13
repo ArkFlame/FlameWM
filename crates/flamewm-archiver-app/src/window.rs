@@ -649,6 +649,8 @@ impl App {
             }
             "up" | "pageup" => self.turn(false),
             "down" | "pagedown" => self.turn(true),
+            "home" => self.page = 0,
+            "end" => self.page = self.pages().saturating_sub(1),
             _ => {}
         }
         self.paint(doc)
