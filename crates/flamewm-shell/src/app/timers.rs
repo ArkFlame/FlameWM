@@ -540,6 +540,14 @@ impl ShellLoop {
             self.bluetooth_agent
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),
+            // A tray right-click waiting on a silent item's `GetLayout` reply expires
+            // only via `take_menu_ready` in the tick, and no D-Bus event follows a
+            // silent item, so without this candidate the fallback wakes at the next
+            // unrelated event instead of just after `MENU_LAYOUT_DEADLINE`. Menu
+            // opens are not game-mode gated in `tick_tray`, so neither is this wake.
+            self.tray
+                .as_ref()
+                .and_then(|tray| tray.borrow().next_deadline()),
             self.usage
                 .next_deadline()
                 .filter(|_| !self.game_mode.active()),
