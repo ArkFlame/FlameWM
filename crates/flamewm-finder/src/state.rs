@@ -6,6 +6,31 @@ use super::*;
 /// most one position per indexed entry, so this bounds the retained positions.
 const HITS_HISTORY_LIMIT: usize = 8;
 
+/// Canonical cache key for a parsed query: length-prefixed terms, types and scope in order.
+///
+/// `Query::parse` collapses whitespace runs, lowercases terms and `type:` values, drops empty
+/// filters and keeps only the last `in:` scope, so spelling edits that parse alike (`a  b` vs
+/// `a b`, `FOO` vs `foo`) share a key, while token order (`b a`) stays distinct.
+fn query_cache_key(query: &Query) -> String {
+    let mut key = String::new();
+    let mut push = |tag: u8, value: &str| {
+        key.push(tag as char);
+        key.push_str(&value.len().to_string());
+        key.push(':');
+        key.push_str(value);
+    };
+    for term in &query.terms {
+        push(b't', term);
+    }
+    for ext in &query.types {
+        push(b'y', ext);
+    }
+    if let Some(scope) = &query.scope {
+        push(b's', scope);
+    }
+    key
+}
+
 impl Finder {
     pub(super) fn new(
         home: String,
@@ -98,15 +123,15 @@ impl Finder {
             // matches survives a second boundary. Only a new index revision or edited terms rescan.
             let same_index = view.revision == self.hits_revision;
             // Key on the parsed query, not the raw text: `Query::parse` splits on whitespace
-            // and lowercases terms, so a trim-only edit (`foo` -> ` foo `, or `` -> `   ` for
-            // the recent view) parses identically and `rank_pool` would return the same hits.
-            // Keying on raw text forced a full rescan for that edit. `hits_query` holds the
-            // trimmed text of the cached ranking; requiring both keeps the trim-only reuse
-            // without claiming reuse across different trimmed texts that parse alike.
+            // runs and lowercases terms, so edits that only change internal whitespace
+            // (`a  b` vs `a b`), surrounding trim, case or filter spelling parse identically
+            // and `rank_pool` returns the same hits. Keying on trimmed text missed that
+            // reuse (perf only, never wrong hits). `hits_query` holds the canonical key of
+            // the cached parsed query; token order stays in the key, so `b a` still rescans.
             let reused = same_index
                 && now == self.hits_now
                 && self.hits_parsed == self.parsed
-                && self.hits_query == self.query.trim();
+                && self.hits_query == query_cache_key(&self.parsed);
             if reused {
                 None
             } else {
@@ -165,8 +190,7 @@ impl Finder {
             self.hits_parsed.clone_from(&self.parsed);
             self.hits_revision = revision;
             self.hits_now = now;
-            self.hits_query.clear();
-            self.hits_query.push_str(self.query.trim());
+            self.hits_query.clone_from(&query_cache_key(&self.parsed));
         }
         let quick = files && !self.query.trim().is_empty();
         let inputs = QuickInputs {
