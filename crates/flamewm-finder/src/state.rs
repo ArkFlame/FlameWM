@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// How many superseded match pools `hits_history` keeps for widening edits. Each pool holds at
+/// most one position per indexed entry, so this bounds the retained positions.
+const HITS_HISTORY_LIMIT: usize = 8;
+
 impl Finder {
     pub(super) fn new(
         home: String,
@@ -20,6 +24,7 @@ impl Finder {
             hits_query: String::new(),
             hits_parsed: Query::default(),
             hits_matches: Vec::new(),
+            hits_history: Vec::new(),
             hits_revision: 0,
             // No real index predates the epoch, so the first rerank always ranks.
             hits_now: -1,
@@ -96,10 +101,21 @@ impl Finder {
             if reused {
                 None
             } else {
-                // Typing only appends terms, so the previous matches are the candidate pool. Any
-                // other change (new index, edited filters, removed terms) scans the whole index.
-                let pool = (same_index && search::narrows(&self.hits_parsed, &self.parsed))
-                    .then_some(self.hits_matches.as_slice());
+                // Typing only appends terms, so the previous matches are the candidate pool. A
+                // widening edit (Backspace, deleted word) instead reuses the newest superseded
+                // pool that still narrows to the current query. Only a new index or a change no
+                // retained pool covers scans the whole index.
+                let pool = if same_index && search::narrows(&self.hits_parsed, &self.parsed) {
+                    Some(self.hits_matches.as_slice())
+                } else if same_index {
+                    self.hits_history
+                        .iter()
+                        .rev()
+                        .find(|(past, _)| search::narrows(past, &self.parsed))
+                        .map(|(_, matches)| matches.as_slice())
+                } else {
+                    None
+                };
                 Some((
                     search::rank_pool(&view, &self.parsed, now, pool),
                     view.revision,
@@ -112,6 +128,7 @@ impl Finder {
             list_changed |= self.hits != Hits::default();
             self.hits = Hits::default();
             self.hits_matches.clear();
+            self.hits_history.clear();
             // The cached ranking was dropped above; a later return to files mode must not
             // reuse it, even for the same text in the same second.
             self.hits_revision = u64::MAX;
@@ -119,6 +136,21 @@ impl Finder {
             self.hits_parsed = Query::default();
         } else if let Some((ranked, revision)) = fresh {
             list_changed |= self.hits != ranked.hits;
+            if revision == self.hits_revision {
+                // Retire the outgoing pool for widening edits, unless this pass only rescored
+                // the same query (a new second), which would store a duplicate pool.
+                if !self.hits_parsed.is_empty() && self.hits_parsed != self.parsed {
+                    let past = self.hits_parsed.clone();
+                    let matches = std::mem::take(&mut self.hits_matches);
+                    self.hits_history.push((past, matches));
+                    if self.hits_history.len() > HITS_HISTORY_LIMIT {
+                        self.hits_history.remove(0);
+                    }
+                }
+            } else {
+                // Pools name positions in the old index; a new revision invalidates them all.
+                self.hits_history.clear();
+            }
             self.hits = ranked.hits;
             self.hits_matches = ranked.matches;
             self.hits_parsed.clone_from(&self.parsed);

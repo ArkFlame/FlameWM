@@ -177,6 +177,11 @@ struct Finder {
     /// terms rescans those matches instead of the whole index (see `search::narrows`).
     hits_parsed: Query,
     hits_matches: Vec<usize>,
+    /// Recent superseded pools, newest last, capped by `HITS_HISTORY_LIMIT`. Backspace (or any
+    /// edit that widens the query) is not a narrowing of the current pool, so without these it
+    /// rescanned the whole index on the UI thread; any entry whose query narrows to the current
+    /// one is a valid superset pool instead. Cleared whenever the index revision moves.
+    hits_history: Vec<(Query, Vec<usize>)>,
     selected: usize,
     first: usize,
     navigating: bool,
