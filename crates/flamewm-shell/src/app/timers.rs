@@ -482,10 +482,10 @@ impl ShellLoop {
         // badge tick in `startup.rs` does the same (`old.min(next)`), and its
         // retry timer arms `register_timer` rather than writing this slot, so
         // neither badge path can clobber an earlier shell deadline. A
-        // still-future slot value is therefore a candidate below. Past values
-        // are excluded: they already forced this tick (the reactor saturates
-        // an overdue deadline to a zero timeout), their owners progress on it,
-        // and preserving one would spin the loop on a stale wake.
+        // slot value is therefore a candidate below. A past value is clamped to
+        // now, so its owner still receives a wake even if it missed the tick
+        // that made the value overdue; the owner progresses and clears or
+        // advances its slot on that wake (toast/badge owners do).
         // A fellow owner that clears early cannot retract its value here: one
         // shared slot carries no owner identity, so a live early deadline and a
         // retired one read identically. Retaining it costs one spurious wake at
@@ -495,7 +495,7 @@ impl ShellLoop {
         // and miss its wake. Per-owner reactor slots would separate these, but
         // `attach_wake` is handed the shared clone, so that split belongs to
         // the attach site, not this publish.
-        let shared_deadline = wake.get().filter(|at| *at > now);
+        let shared_deadline = wake.get().map(|at| at.max(now));
         wake.set(earliest_wake([
             shared_deadline,
             self.osd.deadline(),
