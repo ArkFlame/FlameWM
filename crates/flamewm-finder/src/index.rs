@@ -642,8 +642,64 @@ pub fn load_cache(path: &Path) -> Option<Index> {
     Some(Index::new(entries, truncated))
 }
 
+/// Whether the cache at `path` already holds exactly the records `index` would write, compared
+/// line by line so a restart with no filesystem changes skips the temporary write and rename.
+fn cache_matches(path: &Path, index: &Index) -> bool {
+    use std::fmt::Write as FmtWrite;
+
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut existing = String::new();
+    let mut rendered = String::new();
+    let same_line =
+        |reader: &mut io::BufReader<fs::File>, existing: &mut String, rendered: &mut String| {
+            existing.clear();
+            let read = (&mut *reader).take(MAX_CACHE_RECORD_BYTES + 1);
+            let mut read = read;
+            let Ok(read) = read.read_line(existing) else {
+                return false;
+            };
+            read <= MAX_CACHE_RECORD_BYTES as usize && *existing == *rendered
+        };
+    let header = if index.truncated {
+        CACHE_HEADER_TRUNCATED
+    } else {
+        CACHE_HEADER_COMPLETE
+    };
+    if write!(rendered, "{header}\n").is_err()
+        || !same_line(&mut reader, &mut existing, &mut rendered)
+    {
+        return false;
+    }
+    for entry in &index.entries {
+        rendered.clear();
+        if writeln!(
+            rendered,
+            "{}\t{}\t{}\t{}",
+            if entry.is_dir { "d" } else { "f" },
+            entry.modified,
+            entry.size,
+            entry.path
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if !same_line(&mut reader, &mut existing, &mut rendered) {
+            return false;
+        }
+    }
+    existing.clear();
+    (&mut reader).take(1).read_line(&mut existing).ok() == Some(0)
+}
+
 /// Writes the index through a temporary file so a reader never sees a half-written cache.
 pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
+    if cache_matches(path, index) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -903,6 +959,9 @@ mod tests {
         save_cache(&path, &index).unwrap();
         let loaded = load_cache(&path).unwrap();
         assert_eq!(loaded.entries, index.entries);
+        let inode = fs::metadata(&path).unwrap().ino();
+        save_cache(&path, &index).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         fs::write(
             &path,
             format!("{CACHE_HEADER}\nf\t0\t0\t/{}", "x".repeat(8192)),
