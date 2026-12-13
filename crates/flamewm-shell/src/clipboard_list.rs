@@ -1,7 +1,6 @@
 //! Pure state for the clipboard history popup: the listed entries, the selected row and the
 //! visible window. Entries arrive from the control bus as ids and single-line previews only.
 
-use std::fmt::Write as _;
 use std::ops::Range;
 
 use flamewm_api::clipboard::ClipboardHistoryEntry;
@@ -11,6 +10,28 @@ use flamewm_ui_x11::UiDocumentAccess;
 pub const CLIPBOARD_ROWS: usize = 8;
 /// Row pitch, shared with the Launcher's list styling (`ui/shell/flamewm.css`).
 const CLIPBOARD_ROW_HEIGHT: i32 = 36;
+/// Fixed node ids per visible slot; `project` reuses these instead of formatting ids per row
+/// on every projection.
+const ROW_IDS: [&str; CLIPBOARD_ROWS] = [
+    "clipboard-row-1",
+    "clipboard-row-2",
+    "clipboard-row-3",
+    "clipboard-row-4",
+    "clipboard-row-5",
+    "clipboard-row-6",
+    "clipboard-row-7",
+    "clipboard-row-8",
+];
+const LABEL_IDS: [&str; CLIPBOARD_ROWS] = [
+    "clipboard-row-1-label",
+    "clipboard-row-2-label",
+    "clipboard-row-3-label",
+    "clipboard-row-4-label",
+    "clipboard-row-5-label",
+    "clipboard-row-6-label",
+    "clipboard-row-7-label",
+    "clipboard-row-8-label",
+];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ClipboardList {
@@ -22,6 +43,12 @@ pub struct ClipboardList {
 impl ClipboardList {
     /// Replaces the listed entries (newest first) and selects the first row.
     pub fn replace(&mut self, entries: Vec<ClipboardHistoryEntry>) {
+        // A re-delivered unchanged list (the open-time query can land after the user has
+        // navigated, and captures can drain in batches) keeps the current row instead of
+        // snapping selection back to the first entry. Bounded by the core's 20 entries.
+        if entries == self.entries {
+            return;
+        }
         self.entries = entries;
         self.selected = 0;
         self.first = 0;
@@ -71,28 +98,24 @@ impl ClipboardList {
             (self.selected - self.first.min(self.selected)) as i32 * CLIPBOARD_ROW_HEIGHT;
         document.position("clipboard-highlight", 0.0, highlight_y as f32)?;
         document.attribute("clipboard-list", "role", "listbox")?;
-        // Node ids are fixed per row: reuse two buffers instead of two `format!` strings per row.
-        let (mut row, mut label) = (String::new(), String::new());
         for slot in 0..CLIPBOARD_ROWS {
-            row.clear();
-            let _ = write!(row, "clipboard-row-{}", slot + 1);
-            label.clear();
-            let _ = write!(label, "{row}-label");
+            let row = ROW_IDS[slot];
+            let label = LABEL_IDS[slot];
             let index = window.start + slot;
             let entry = (index < window.end).then(|| &self.entries[index]);
             let selected = entry.is_some() && index == self.selected;
-            document.attribute(&row, "role", "option")?;
+            document.attribute(row, "role", "option")?;
             document.attribute(
-                &row,
+                row,
                 "aria-selected",
                 if selected { "true" } else { "false" },
             )?;
             if let Some(entry) = entry {
-                document.text_ref(&label, &entry.preview)?;
-                document.visible(&row, true)?;
+                document.text_ref(label, &entry.preview)?;
+                document.visible(row, true)?;
             } else {
-                document.text(&label, String::new())?;
-                document.visible(&row, false)?;
+                document.text_ref(label, "")?;
+                document.visible(row, false)?;
             }
         }
         Ok(())
