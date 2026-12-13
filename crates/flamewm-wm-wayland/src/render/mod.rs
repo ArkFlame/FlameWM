@@ -2096,6 +2096,15 @@ fn render_into(
     // capture, so both refreshes run only when the scene will be rebuilt, exactly as the tty
     // path does. Each refresh already requests its own redraw when a capture becomes due.
     let cached = WINIT_SCENE.with(|slot| slot.borrow_mut().take());
+    if scene_dirty {
+        // A full scene rebuild may outlive the renderer that created its cached solid identities.
+        SOLID_SLOTS.with(|cache| {
+            *cache.borrow_mut() = SolidSlotCache {
+                slots: HashMap::new(),
+                seq: 0,
+            }
+        });
+    }
     if scene_dirty || cached.is_none() {
         refresh_desktop_backdrop(state, backend.renderer(), size)?;
         if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
