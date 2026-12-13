@@ -555,16 +555,9 @@ pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
 pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow> {
     let needle = query.trim();
     let folded_needle = (!needle.is_ascii()).then(|| needle.to_lowercase());
-    // Bucket in one pass: the per-group scan lowercased every family once per group, so each
-    // keystroke allocated three folded copies of every font name.
-    let mut grouped: Vec<(FontGroup, Vec<&str>)> = FontGroup::ALL
-        .into_iter()
-        .map(|group| (group, Vec::new()))
-        .collect();
+    // Keep matches in one buffer; separate per-group vectors allocate on every keystroke.
+    let mut matched_fonts = Vec::new();
     for font in fonts {
-        let Some((_, members)) = grouped.iter_mut().find(|(group, _)| *group == font.group) else {
-            continue;
-        };
         // ASCII names and needles compare bytewise (no allocation); the
         // Unicode path keeps whole-string folding for both sides.
         let matches = if needle.is_empty() {
@@ -580,22 +573,24 @@ pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow
                 .contains(folded_needle.as_deref().unwrap_or(needle))
         };
         if matches {
-            members.push(font.family.as_str());
+            matched_fonts.push((font.group, font.family.as_str()));
         }
     }
     let mut rows = Vec::new();
-    for (group, members) in grouped {
-        if members.is_empty() {
+    for group in FontGroup::ALL {
+        let count = matched_fonts
+            .iter()
+            .filter(|(found_group, _)| *found_group == group)
+            .count();
+        if count == 0 {
             continue;
         }
-        rows.push(PickerRow::Heading {
-            group,
-            count: members.len(),
-        });
+        rows.push(PickerRow::Heading { group, count });
         rows.extend(
-            members
-                .into_iter()
-                .map(|name| PickerRow::Family(name.to_owned())),
+            matched_fonts
+                .iter()
+                .filter(|(found_group, _)| *found_group == group)
+                .map(|(_, name)| PickerRow::Family((*name).to_owned())),
         );
     }
     rows
@@ -613,8 +608,8 @@ pub(crate) fn clamp_page(page: usize, row_count: usize) -> usize {
 
 /// The rows shown on `page`, at most [`FONT_ROW_SLOTS`].
 pub(crate) fn page_slice(rows: &[PickerRow], page: usize) -> &[PickerRow] {
-    let start = clamp_page(page, rows.len()) * FONT_ROW_SLOTS;
-    let end = (start + FONT_ROW_SLOTS).min(rows.len());
+    let start = clamp_page(page, rows.len()).saturating_mul(FONT_ROW_SLOTS);
+    let end = start.saturating_add(FONT_ROW_SLOTS).min(rows.len());
     &rows[start.min(rows.len())..end]
 }
 
