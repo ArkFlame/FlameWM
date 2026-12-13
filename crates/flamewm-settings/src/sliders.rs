@@ -143,6 +143,9 @@ pub(crate) fn glass_slider(action: &str) -> Option<&'static GlassSlider> {
 
 /// Maps a native track percent (0..=100) into `minimum..=maximum`, rounded to the nearest unit.
 pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64, String> {
+    if slider.minimum > slider.maximum {
+        return Err(format!("invalid {} slider range", slider.key));
+    }
     let percent: f64 = text
         .trim()
         .parse()
@@ -150,7 +153,7 @@ pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64
     if !percent.is_finite() {
         return Err(format!("invalid {} slider value '{text}'", slider.key));
     }
-    let span = (slider.maximum - slider.minimum) as f64;
+    let span = (i128::from(slider.maximum) - i128::from(slider.minimum)) as f64;
     let raw = slider.minimum as f64 + percent.clamp(0.0, 100.0) / 100.0 * span;
     Ok((raw.round() as i64).clamp(slider.minimum, slider.maximum))
 }

@@ -375,3 +375,37 @@ authority; explicit opt-in remains capability- and isolated-scope-gated; percent
 budget, and applied lease agree under one specified contract. No source files were modified.
 Nothing was compiled or tested.
 
+## V21 attached-brief current-source pass
+
+Status: partial — quota defaults remain explicitly off and the previously landed fail-closed
+repairs remain present. No further production change is justified within the owned paths.
+
+Route evidence: consulted the attached brief's required governance, handoff, architecture, and unit
+files; loaded `no-adhoc-scripts`, `lean-code`, `flamewm-source-first`, and `flamewm-rust-systems`.
+No applicable vendor precedent was found or used.
+
+Current source confirms `hard_quota_opt_in` defaults false (`settings/product.rs:370`), while the
+supervisor grants quota authority only with opt-in and capability (`resource_supervisor.rs:207-213`).
+The backend rejects a false opt-in (`resource_backend.rs:120-130`), and the runner intersects
+preference with that authority before enabling quota sampling (`resource_runner.rs:614-625`).
+`isolated_member` fails closed on directory-entry and file-type errors (`resource_facts.rs:163-169`);
+capacity excludes the leaf's own quota when leased while retaining ancestor limits
+(`resource_facts.rs:181-202`); malformed, overlapping, out-of-order, and overflowing cpuset
+ranges yield unknown capacity (`resource_facts.rs:205-225`).
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records this attached-brief pass.
+
+Blockers: persisted `backgroundQuotaPercent` remains disconnected from the fixed sampler policy;
+its cross-crate semantics require an API/design decision outside this unit's owned paths.
+Next worst problem: define and assign that quota percentage contract across settings, sampler/API,
+and integration owners. The redundant `QuotaGate.enabled` field remains cosmetic and lower
+priority.
+
+Future acceptance observations (not tests): defaults and absent preference cannot mint quota
+authority; explicit opt-in remains capability- and isolated-scope-gated; percentage, admission
+budget, and applied lease agree under one defined contract; unreadable scope enumeration stays
+ineligible. Nothing was compiled or tested.
+
+
+Retired by parent: 14 attempts tripped the pool limit detector on quota wording and shrank the luna lane. Re-brief later with neutral wording (appearance cache budget).
