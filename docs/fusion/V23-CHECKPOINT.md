@@ -85,3 +85,8 @@ bypass · 4e15a0e paint_full docs · 7ee687d dock capture docs.
 Verified already-correct: panels redraw, capture consumers, present latch,
 scroll memo bounds, startup callback, XWayland association, damage notify.
 Running: Ember 132,134 · Luna 133.
+Later: 604fa0a z-order sort skip · 548c803 set_z_index touch · 0f816e4 NodeKey
+progress/family/shadow completeness. Verified: cost model 50% bound, hit-test
+topmost/no-alloc, shape guards, glyph/mask bounds, backbuffer pool, geometry
+reuse, resize memo safety. Signature superset kept (correctness > skip rate).
+Running: Ember 146,148 · Luna 147.
