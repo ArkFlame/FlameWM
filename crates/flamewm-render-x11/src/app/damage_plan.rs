@@ -1185,6 +1185,14 @@ pub(crate) fn plan_damage_paint(
     cursor_only: bool,
     final_frame: bool,
 ) -> DamagePaintPlan {
+    // Clip every strip to the viewport before any area math or strategy choice: a strip that
+    // reaches past the window must paint only its inside part, and a fully outside strip covers
+    // no pixels. If clipping empties the set, the empty-strips path below still returns the
+    // bounded region, so a committed frame is never dropped by clipping.
+    let strips: Vec<PixelRegion> = strips
+        .into_iter()
+        .filter_map(|strip| bounded_region(strip, viewport))
+        .collect();
     let rects: Vec<Rect> = if strips.is_empty() {
         vec![Rect {
             x: region.x as f32,
@@ -1237,9 +1245,12 @@ pub(crate) fn plan_damage_paint(
         DamageStrategy::Full => return DamagePaintPlan::Full,
         // The caller already committed to painting this frame; NoRender is only meaningful at a
         // whole-frame decision point, so keep the bounded region rather than dropping damage.
-        DamageStrategy::NoRender => vec![region],
+        DamageStrategy::NoRender => vec![bounded_region(region, viewport).unwrap_or(region)],
         DamageStrategy::CursorOnly(rect) | DamageStrategy::MergedRegion(rect) => {
-            pixel_region(rect, viewport).map_or_else(|| vec![region], |rect| vec![rect])
+            pixel_region(rect, viewport).map_or_else(
+                || vec![bounded_region(region, viewport).unwrap_or(region)],
+                |rect| vec![rect],
+            )
         }
         DamageStrategy::PreciseRegions | DamageStrategy::Batched => {
             if strips.is_empty() {
@@ -1477,6 +1488,12 @@ pub(crate) fn plan_tile_damage(
     if strips.is_empty() {
         return TileDamage::Full;
     }
+    // Cap overflow (including `disjoint_union` output grown past the cap by subtraction, and its
+    // over-cap pass-through of overlapping rects) falls back to Full: never hand the painter
+    // overlapping strips that would blend translucent pixels twice, and never drop the damage.
+    if strips.len() > TILE_EXACT_MAX_STRIPS {
+        return TileDamage::Full;
+    }
     let viewport_area = u64::from(viewport.0) * u64::from(viewport.1);
     let area: u64 = strips.iter().map(|strip| strip.area()).sum();
     if area * 100 > viewport_area * max_percent {
@@ -1544,7 +1561,14 @@ pub(crate) fn tile_damage_strips_into(
     };
     let mut all = tile;
     all.extend_from_slice(stroke);
-    out.extend(disjoint_union(all));
+    let merged = disjoint_union(all);
+    // Over the exact-strip cap the merge above is the overlapping pass-through, not a disjoint
+    // union: report failure (leaving `out` empty) so the caller keeps its bounding-box path
+    // instead of painting overlapping strips.
+    if merged.len() > TILE_EXACT_MAX_STRIPS {
+        return false;
+    }
+    out.extend(merged);
     true
 }
 
@@ -1567,6 +1591,25 @@ pub(crate) fn plan_exact_strip_paint(
     // `damage_buffer_from_base` yields only `Valid` (fresh) or `Invalid`, so `Valid` is the fresh test.
     let fresh = matches!(buffer, DamageBuffer::Valid { .. });
     if final_frame || !fresh || strips.is_empty() || strips.len() > TILE_EXACT_MAX_STRIPS {
+        return plan_damage_paint(
+            region,
+            strips,
+            viewport,
+            buffer,
+            draw_cost,
+            cursor_only,
+            final_frame,
+        );
+    }
+    // Clip to the viewport before the area gate and the return: strips are painted as-is on
+    // this path, so an out-of-window part must not reach the painter (and must not inflate
+    // the exact-area gate). Fully outside strips cover no pixels; if none survive, delegate
+    // so the committed frame falls back to the bounded region instead of dropping damage.
+    let strips: Vec<PixelRegion> = strips
+        .into_iter()
+        .filter_map(|strip| bounded_region(strip, viewport))
+        .collect();
+    if strips.is_empty() {
         return plan_damage_paint(
             region,
             strips,
