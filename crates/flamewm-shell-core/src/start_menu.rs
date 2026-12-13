@@ -191,19 +191,19 @@ struct StartEntry {
 impl StartEntry {
     fn build(application: &DesktopApplication) -> Self {
         Self {
-            name: application.name.to_lowercase(),
-            id: application.id.as_str().to_lowercase(),
-            generic_name: application.generic_name.to_lowercase(),
-            comment: application.comment.to_lowercase(),
+            name: fold_lowercase(&application.name),
+            id: fold_lowercase(application.id.as_str()),
+            generic_name: fold_lowercase(&application.generic_name),
+            comment: fold_lowercase(&application.comment),
             keywords: application
                 .keywords
                 .iter()
-                .map(|keyword| keyword.to_lowercase())
+                .map(|keyword| fold_lowercase(keyword))
                 .collect(),
             categories: application
                 .categories
                 .iter()
-                .map(|value| value.to_lowercase())
+                .map(|value| fold_lowercase(value))
                 .collect(),
             category: StartCategory::from_application(application),
             bucket: bucket_for_application(application),
@@ -270,10 +270,33 @@ fn sorted_indices(entries: &[StartEntry]) -> Vec<usize> {
     order
 }
 
-/// Writes the exact bytes `str::to_lowercase()` would produce for the trimmed
-/// query into a reusable buffer. ASCII (the common keystroke) writes in place
-/// with no allocation; other scripts fall back to std's full Unicode mapping,
-/// so the result stays byte-identical to the one-shot path.
+/// Context-free per-character lowercase fold used for both entry fields (at
+/// set time) and the query needle (at query time). Whole-string
+/// `str::to_lowercase()` is context-sensitive: word-final `Σ` becomes `ς`,
+/// so a needle ending in `Σ` would fold to `…ς` while the same `Σ` medial in
+/// a longer entry folds to `…σ`, breaking prefix/substring matching.
+/// Folding each `char` independently maps `Σ` to `σ` regardless of position;
+/// an input `ς` is folded to `σ` too, so both sigma forms share one canonical
+/// representation on both paths. Length-changing folds (e.g. `İ`) are kept.
+fn fold_lowercase(value: &str) -> String {
+    let mut folded = String::with_capacity(value.len());
+    fold_into(&mut folded, value);
+    folded
+}
+
+fn fold_into(buf: &mut String, value: &str) {
+    for ch in value.chars() {
+        if ch == 'ς' {
+            buf.push('σ');
+        } else {
+            buf.extend(ch.to_lowercase());
+        }
+    }
+}
+
+/// Writes the folded form of the trimmed query (see `fold_lowercase`) into a
+/// reusable buffer. ASCII (the common keystroke) writes in place with no
+/// allocation; other scripts use the per-character fold.
 fn normalize_into(buf: &mut String, query: &str) {
     let trimmed = query.trim();
     buf.clear();
@@ -284,7 +307,7 @@ fn normalize_into(buf: &mut String, query: &str) {
                 .map(|byte| byte.to_ascii_lowercase() as char),
         );
     } else {
-        buf.push_str(&trimmed.to_lowercase());
+        fold_into(buf, trimmed);
     }
 }
 
@@ -568,8 +591,9 @@ impl StartModel {
         }
         // Superset invariant: both needles are `normalize_into` outputs, so
         // case folding (including length-changing folds such as `İ` ->
-        // `i̇`, and context-sensitive folds such as final sigma) is already
-        // applied before this comparison. If a fold changes an earlier
+        // `i̇`) is already applied before this comparison; the fold is
+        // per-character context-free, so growing the query cannot rewrite an
+        // earlier character (no final-sigma flip). If a fold changes an earlier
         // character when the query grows, `starts_with` fails and the full
         // sorted set is rescanned. When it holds, the cached chars are the
         // leading chars of `needle`, and every `score` branch is monotone
@@ -709,7 +733,7 @@ impl StartModel {
         category: StartCategory,
         query: &str,
     ) -> Vec<&'a DesktopApplication> {
-        let needle = query.trim().to_lowercase();
+        let needle = fold_lowercase(query.trim());
         let entries: Vec<StartEntry> = applications.iter().map(StartEntry::build).collect();
         let mut ranked: Vec<(usize, (u8, usize))> = sorted_indices(&entries)
             .into_iter()
