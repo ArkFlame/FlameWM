@@ -51,16 +51,18 @@ pub struct Session {
 /// session leader `setsid` made it (the `setsid` launcher can fork when it is
 /// already a process-group leader, which would reparent the shell away from
 /// us while keeping it a session leader with `session == pid`). The forked
-/// branch also requires `ppid == 1`: an orphan is reparented to init (the
-/// namespace's pid 1), whereas a reused pid belonging to an unrelated session
-/// leader is normally still parented by its own launcher. This narrows, but
-/// cannot eliminate, that race: an init-reparented session leader could
-/// still reuse the pid. The slave's tty number cannot tighten it from here:
+/// branch also requires `ppid == 1` or an ancestor of this process: an orphan is
+/// reparented to init (the namespace's pid 1) or to the nearest ancestor that set
+/// `PR_SET_CHILD_SUBREAPER` (FlameWM sets none, but a launching shell may), whereas
+/// a reused pid belonging to an unrelated session leader is normally still
+/// parented by its own launcher. This narrows, but cannot eliminate, that race: an
+/// init- or subreaper-reparented session leader could still reuse the pid. The
+/// slave's tty number cannot tighten it from here:
 /// `PtyProcess` retains only the master fd, not the slave device number, and
 /// exposes no device identity to `Session`. The direct-child check has the
 /// same pid-reuse limitation; a pidfd-backed identity would eliminate it.
 /// Failing closed only loses cwd inheritance for a new tab (`None`), never
-/// the running pane, and a subreaper other than init likewise yields `None`.
+/// the running pane.
 ///
 /// The comm in parentheses may contain `)` or a newline, while the fields after it contain
 /// no parenthesis, so the last `)` is the delimiter. Requiring it matters: `rsplit(')')`
@@ -80,7 +82,7 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
     if ppid == own_pid {
         return true;
     }
-    if ppid != 1 {
+    if ppid != 1 && !stat_is_own_ancestor(ppid, own_pid) {
         return false;
     }
     let _pgrp = fields.next();
@@ -88,6 +90,34 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
         .next()
         .and_then(|field| field.parse::<u32>().ok())
         .is_some_and(|session| session == pid)
+}
+
+fn stat_ppid(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether `ancestor` is on this process's parent chain, the only possible
+/// subreaper targets for an orphan of our `setsid` launcher. `prctl` cannot
+/// query another process's subreaper flag, so the bound is generous.
+fn stat_is_own_ancestor(ancestor: u32, own_pid: u32) -> bool {
+    let mut pid = own_pid;
+    for _ in 0..64 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(ppid) = stat_ppid(&stat) else {
+            return false;
+        };
+        if ppid == ancestor {
+            return true;
+        }
+        if ppid <= 1 {
+            return false;
+        }
+        pid = ppid;
+    }
+    false
 }
 
 impl Session {
