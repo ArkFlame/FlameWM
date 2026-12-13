@@ -31,8 +31,66 @@ pub const AUDIO_TRACK_HEIGHT: f32 = 16.0;
 /// its centre travels from `AUDIO_THUMB_SIZE / 2` to `AUDIO_TRACK_WIDTH - AUDIO_THUMB_SIZE / 2`.
 pub const AUDIO_THUMB_SIZE: f32 = 16.0;
 
+/// Identity of one visible-row projection.
+///
+/// `revision` is the audio helper's status revision; `generation` and
+/// `server_generation` fence a restarted helper or PulseAudio server; `content`
+/// hashes every snapshot field a row is built from. The content hash is the
+/// safety net for snapshot paths that carry a default revision (the control-wire
+/// decoder, the unavailable reset) and for a helper whose revision restarts:
+/// the memo can never serve rows for a different model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisibleRowsKey {
+    revision: u64,
+    generation: u64,
+    server_generation: u64,
+    content: u64,
+}
+
+impl VisibleRowsKey {
+    fn of(snapshot: &AudioSnapshot, tab: flamewm_shell_core::status::AudioTab) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        // Exhaustive matches, not `matches!`: a future variant must not collide
+        // with an existing one in the memo key.
+        match tab {
+            flamewm_shell_core::status::AudioTab::Devices => 0_u8,
+            flamewm_shell_core::status::AudioTab::Applications => 1,
+        }
+        .hash(&mut hasher);
+        for endpoint in snapshot.endpoints() {
+            endpoint.id.hash(&mut hasher);
+            match endpoint.kind {
+                AudioEndpointKind::Sink => 0_u8,
+                AudioEndpointKind::Source => 1,
+            }
+            .hash(&mut hasher);
+            endpoint.description.hash(&mut hasher);
+            endpoint.volume_percent.hash(&mut hasher);
+            endpoint.muted.hash(&mut hasher);
+            endpoint.is_default.hash(&mut hasher);
+        }
+        for stream in snapshot.streams() {
+            stream.id.hash(&mut hasher);
+            stream.app_name.hash(&mut hasher);
+            stream.app_id.hash(&mut hasher);
+            stream.process_binary.hash(&mut hasher);
+            stream.media_name.hash(&mut hasher);
+            stream.name.hash(&mut hasher);
+            stream.volume_percent.hash(&mut hasher);
+            stream.muted.hash(&mut hasher);
+        }
+        Self {
+            revision: snapshot.revision,
+            generation: snapshot.generation,
+            server_generation: snapshot.server_generation,
+            content: hasher.finish(),
+        }
+    }
+}
+
 thread_local! {
-    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<((u64, u64), flamewm_shell_core::status::AudioTab, u32, Vec<RowSource>)>> =
+    static VISIBLE_ROWS_CACHE: std::cell::RefCell<Option<(VisibleRowsKey, u32, Vec<RowSource>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -240,15 +298,13 @@ pub fn visible_rows(
     tab: flamewm_shell_core::status::AudioTab,
     scroll_offset: u32,
 ) -> Vec<RowSource> {
+    let key = VisibleRowsKey::of(snapshot, tab);
     if let Some(rows) = VISIBLE_ROWS_CACHE.with(|cache| {
         cache
             .borrow()
             .as_ref()
-            .and_then(|(revision, cached_tab, cached_offset, rows)| {
-                (*revision == (snapshot.revision, snapshot.server_generation)
-                    && *cached_tab == tab
-                    && *cached_offset == scroll_offset)
-                    .then(|| rows.clone())
+            .and_then(|(cached_key, cached_offset, rows)| {
+                (*cached_key == key && *cached_offset == scroll_offset).then(|| rows.clone())
             })
     }) {
         return rows;
@@ -280,12 +336,7 @@ pub fn visible_rows(
             .collect(),
     };
     VISIBLE_ROWS_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((
-            (snapshot.revision, snapshot.server_generation),
-            tab,
-            scroll_offset,
-            rows.clone(),
-        ));
+        *cache.borrow_mut() = Some((key, scroll_offset, rows.clone()));
     });
     rows
 }
@@ -433,6 +484,11 @@ pub fn wheel_volume_request(
     // the id back into the same target was two allocations per wheel tick.
     let endpoint = default_endpoint_of_kind(&snapshot.audio, AudioEndpointKind::Sink)?;
     let current = endpoint.volume_percent;
+    // An upward tick must never lower the level: when the live level is above the cap
+    // (raise-maximum was just turned off at 140%), clamping to the cap is a decrease.
+    if up && current >= cap {
+        return None;
+    }
     let percent = flamewm_platform::system::stepped_volume(current, up, cap);
     if percent == current {
         return None;
@@ -569,17 +625,18 @@ pub fn row_slider_spec(
 }
 
 /// One explicit boost press: raise the row by [`AUDIO_BOOST_STEP`], capped at
-/// [`MAX_VOLUME_PERCENT`]. `None` when the row is already at the cap or audio is
-/// unavailable, so a clamped press sends nothing.
+/// [`MAX_VOLUME_PERCENT`]. `None` when the row is already at or above the
+/// accepted maximum or audio is unavailable, so a clamped press sends nothing
+/// (and a boost can never turn into a decrease).
 #[must_use]
 pub fn boost_request(snapshot: &SystemSnapshot, row: &RowSource) -> Option<ControlRequest> {
+    if row.volume_percent >= MAX_VOLUME_PERCENT {
+        return None;
+    }
     let percent = row
         .volume_percent
         .saturating_add(AUDIO_BOOST_STEP)
         .min(MAX_VOLUME_PERCENT);
-    if percent == row.volume_percent {
-        return None;
-    }
     system_action_for_row(snapshot, &row.id, Some(percent), None)
 }
 
