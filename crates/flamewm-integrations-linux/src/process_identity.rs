@@ -288,6 +288,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 /// an id the user listed in game-mode exclusions. An empty id is excluded, so it fails closed.
 #[must_use]
 pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
+    let app_id = app_id.trim();
     app_id.is_empty()
         || PROTECTED_APP_IDS
             .iter()
@@ -297,7 +298,10 @@ pub fn app_excluded(app_id: &str, user_exclusions: &[String]) -> bool {
             .any(|family| starts_with_ignore_case(app_id, family))
         || user_exclusions
             .iter()
-            .any(|entry| entry.eq_ignore_ascii_case(app_id))
+            .any(|entry| {
+                let entry = entry.trim();
+                !entry.is_empty() && entry.eq_ignore_ascii_case(app_id)
+            })
 }
 
 /// Walk at most sixteen same-user ancestors for a new association, stopping on uncertainty.
