@@ -451,6 +451,7 @@ impl ShellLoop {
             self.dock_entries.clear();
             self.dock_last = None;
             self.close_dock_menu(runtime);
+            self.dock_settings_key = None;
             if let Some(surface) = self.dock_surface.take() {
                 let _ = runtime.destroy(surface);
             }
@@ -488,6 +489,11 @@ impl ShellLoop {
             }
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
+            // Not stamped, and the cached frame is dropped: with settings unchanged the
+            // retained key and frame would satisfy `dock_idle`, so no later sync would
+            // rebuild after the panel returns and the menu would refuse on the stale rect.
+            self.dock_last = None;
+            self.dock_settings_key = None;
             return;
         };
         let Some(output) = snapshot
@@ -507,6 +513,10 @@ impl ShellLoop {
             }
             self.dock_stage.mapped = Some((false, false));
             self.dock_stage.label_shown = None;
+            // As in the no-panel branch: drop the cached frame/key so the next sync
+            // after this output returns rebuilds and restamps instead of idling.
+            self.dock_last = None;
+            self.dock_settings_key = None;
             return;
         };
         // Pinned apps missing from the shell snapshot fall back to the shared launcher catalog. It is
