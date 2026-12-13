@@ -23,6 +23,19 @@ pub(crate) enum RegionFailure {
     Commands(usize),
 }
 
+/// Whether any two non-empty regions share a pixel. Producers already emit disjoint strips
+/// (`disjoint_union` in the span, tile and command-diff paths), so this is normally false; it
+/// guards the dispatch boundary, where overlapping strips would clear, repaint and copy the
+/// shared pixels twice — double-blending translucent commands, not just wasting the copy.
+fn regions_overlap(regions: &[PixelRegion]) -> bool {
+    regions.iter().enumerate().any(|(index, region)| {
+        region.area() > 0
+            && regions[..index]
+                .iter()
+                .any(|other| other.area() > 0 && region.intersects(*other))
+    })
+}
+
 fn with_cleanup(mut ops: Vec<RegionOp>) -> Vec<RegionOp> {
     ops.push(RegionOp::ResetDestinationClip);
     ops.push(RegionOp::ResetGcClip);
@@ -85,6 +98,18 @@ impl X11App {
         if regions.is_empty() {
             return Ok(0);
         }
+        // Normalise only on proven overlap: the pairwise check is cheap next to the per-strip
+        // full command replay below, and disjoint input (every current producer) borrows as-is.
+        let disjoint;
+        let regions = if regions_overlap(regions) {
+            disjoint = super::damage_plan::disjoint_union(regions.to_vec());
+            if disjoint.is_empty() {
+                return Ok(0);
+            }
+            &disjoint
+        } else {
+            regions
+        };
         // Defence in depth: the planner already refuses these, but a scaled region must never run on
         // the GPU whole-frame path or the tile plan, whose bounds are not device-exact.
         if scale != 1.0 && super::damage_plan::scaled_paint_path_active() {
