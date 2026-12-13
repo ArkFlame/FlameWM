@@ -271,8 +271,8 @@ impl App {
     pub fn refresh_metrics(&mut self) {
         // Whole pixels: the text backend hints advances to integer pixels, so a fractional pitch drifts across a row.
         let size = f32::from(self.config.font_size);
-        self.cell_w = (size * CELL_WIDTH_RATIO).round();
-        self.cell_h = (size * CELL_HEIGHT_RATIO).round();
+        self.cell_w = (size * CELL_WIDTH_RATIO).round().max(1.0);
+        self.cell_h = (size * CELL_HEIGHT_RATIO).round().max(1.0);
     }
 
     pub fn reload_themes(&mut self) {
