@@ -96,10 +96,26 @@ pub fn rerun_tree(dir: &Path) {
 }
 
 fn collect_tracked_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read tracked asset dir") {
-        let entry = entry.expect("read tracked asset entry");
+    let read_dir = fs::read_dir(dir).unwrap_or_else(|error| {
+        panic!(
+            "collect_tracked_files: read tracked asset dir {}: {error}",
+            dir.display()
+        )
+    });
+    for entry in read_dir {
+        let entry = entry.unwrap_or_else(|error| {
+            panic!(
+                "collect_tracked_files: read tracked asset entry in {}: {error}",
+                dir.display()
+            )
+        });
         let path = entry.path();
-        let file_type = entry.file_type().expect("read tracked asset entry type");
+        let file_type = entry.file_type().unwrap_or_else(|error| {
+            panic!(
+                "collect_tracked_files: read tracked asset entry type {}: {error}",
+                path.display()
+            )
+        });
         if file_type.is_dir() {
             println!("cargo:rerun-if-changed={}", path.display());
             collect_tracked_files(&path, files);
