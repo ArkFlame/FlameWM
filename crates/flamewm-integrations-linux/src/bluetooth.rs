@@ -482,9 +482,10 @@ impl BluetoothState {
                 self.devices.remove(path);
                 return;
             }
-            if !existed || device_visible(entry) != device_visible(&before) || {
-                device_visible(entry) && *entry != before
-            } {
+            if (!existed && device_visible(entry))
+                || device_visible(entry) != device_visible(&before)
+                || { device_visible(entry) && *entry != before }
+            {
                 self.bump();
             }
         }
