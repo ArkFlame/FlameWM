@@ -622,8 +622,23 @@ fn project_start_power(
 
 type StartHighlight = flamewm_shell_core::selection::Highlight;
 
-/// Paints one slot from the projection-owned style: hover wash, keyboard
+/// Paints one row from the projection-owned style: hover wash, keyboard
 /// fill plus ring, or a full clear (fill and ring) when `highlight` is `None`.
+fn paint_start_row(
+    document: &mut impl UiDocumentAccess,
+    node_id: &str,
+    highlight: Option<StartHighlight>,
+) -> Result<(), String> {
+    let fill = crate::projection::start_row_fill(highlight)
+        .unwrap_or(UiColor { a: 0, ..crate::projection::task_accent() });
+    document.background(node_id, fill)?;
+    match crate::projection::start_row_ring(highlight) {
+        Some(ring) => document.border(node_id, ring),
+        None => document.border_clear(node_id),
+    }
+}
+
+/// Paints one app slot; see `paint_start_row`.
 fn paint_start_slot(
     document: &mut impl UiDocumentAccess,
     index: usize,
@@ -632,13 +647,7 @@ fn paint_start_slot(
 ) -> Result<(), String> {
     slot_id.clear();
     let _ = write!(slot_id, "start-app-slot-{}", index + 1);
-    let fill = crate::projection::start_row_fill(highlight)
-        .unwrap_or(UiColor { a: 0, ..crate::projection::task_accent() });
-    document.background(slot_id, fill)?;
-    match crate::projection::start_row_ring(highlight) {
-        Some(ring) => document.border(slot_id, ring),
-        None => document.border_clear(slot_id),
-    }
+    paint_start_row(document, slot_id, highlight)
 }
 
 /// Paints the highlighted Start row (keyboard or hover); every other row is cleared.
@@ -709,6 +718,60 @@ pub fn project_start_highlight_delta(
     }
     if let Some(index) = next_index {
         paint_start_slot(document, index, &mut slot_id, next)?;
+    }
+    Ok(())
+}
+
+/// Session-row node ids in `SessionRow` order (lock, logout, suspend, hibernate,
+/// reboot, shutdown); the index into this array is `SessionRow::index()`, which is
+/// what the caller passes, since the row type stays private to the app module.
+const START_SESSION_ROWS: [&str; 6] = [
+    "start-session-lock",
+    "start-session-logout",
+    "start-session-suspend",
+    "start-session-hibernate",
+    "start-session-reboot",
+    "start-session-shutdown",
+];
+
+/// Paints the highlighted session row with the keyboard fill plus ring and clears
+/// (transparent fill, no ring) every other session row. `highlighted` is
+/// `SessionRow::index()` of the row in `ShellLoop::start_session_row()`, or `None`
+/// when no session row holds the highlight. Visibility is untouched: it stays with
+/// `project_start_power`.
+pub fn project_start_session_highlight(
+    document: &mut impl UiDocumentAccess,
+    highlighted: Option<usize>,
+) -> Result<(), String> {
+    for (index, node_id) in START_SESSION_ROWS.iter().enumerate() {
+        let row = (Some(index) == highlighted).then(|| StartHighlight::Keyboard(index));
+        paint_start_row(document, node_id, row)?;
+    }
+    Ok(())
+}
+
+/// Repaints only the session rows whose highlight changed, mirroring
+/// `project_start_highlight_delta`: the previous row is cleared and the next one
+/// painted with fill plus ring. The next row is repainted even when its index is
+/// unchanged, so a re-projection cannot strand the old style. `previous` is the
+/// index last painted by the caller; `None`/`None` writes nothing.
+pub fn project_start_session_delta(
+    document: &mut impl UiDocumentAccess,
+    previous: Option<usize>,
+    next: Option<usize>,
+) -> Result<(), String> {
+    if previous.is_none() && next.is_none() {
+        return Ok(());
+    }
+    if let Some(previous) = previous.filter(|index| Some(*index) != next) {
+        if let Some(node_id) = START_SESSION_ROWS.get(previous) {
+            paint_start_row(document, node_id, None)?;
+        }
+    }
+    if let Some(index) = next {
+        if let Some(node_id) = START_SESSION_ROWS.get(index) {
+            paint_start_row(document, node_id, Some(StartHighlight::Keyboard(index)))?;
+        }
     }
     Ok(())
 }
