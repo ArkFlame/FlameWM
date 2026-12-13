@@ -6,6 +6,85 @@ pub use flamewm_ui_core::range::RangeSpec;
 pub use flamewm_ui_core::scroll::ScrollStore;
 pub use flamewm_ui_core::virtual_list::VirtualListModel;
 
+use flamewm_api::system::{NetworkKind, PlaybackState, ServiceAvailability, SystemSnapshot};
+use flamewm_ui_core::IconRole;
+
+use crate::{AudioView, MediaView, NetworkView, StatusViews};
+
+impl StatusViews {
+    /// Visibility-gated [`StatusViews::from_snapshot`]: identical formulas,
+    /// but label/metadata strings are cloned only while their view is
+    /// visible (the shell's per-widget builders already follow this rule;
+    /// `from_snapshot` in the crate root still clones hidden text).
+    /// Prefer this constructor on per-tick paths.
+    #[must_use]
+    pub fn from_snapshot_gated(system: &SystemSnapshot) -> Self {
+        let network_visible = system.network.availability != ServiceAvailability::Unavailable;
+        // A missing backend has no mute state: its fallback snapshot must not read as muted.
+        let audio_visible = system.audio.availability != ServiceAvailability::Unavailable;
+        let audio_muted = audio_visible && system.audio.muted;
+        let media_visible = system.media.availability != ServiceAvailability::Unavailable;
+        let text = |visible: bool, value: &String| {
+            if visible {
+                value.clone()
+            } else {
+                String::new()
+            }
+        };
+        Self {
+            network: NetworkView {
+                visible: network_visible,
+                enabled: system.network.availability == ServiceAvailability::Available,
+                icon: match system.network.kind {
+                    NetworkKind::Wired => IconRole::NetworkWired,
+                    NetworkKind::Wireless => super::wifi_icon(system.network.strength_percent),
+                    NetworkKind::Disconnected
+                    | NetworkKind::Connecting
+                    | NetworkKind::Unavailable => IconRole::NetworkOffline,
+                },
+                label: text(network_visible, &system.network.label),
+                strength_percent: system.network.strength_percent.min(100),
+                wifi_enabled: system.network.wifi_enabled,
+                networking_enabled: system.network.networking_enabled,
+            },
+            audio: AudioView {
+                visible: audio_visible,
+                enabled: system.audio.availability == ServiceAvailability::Available,
+                icon: if audio_muted {
+                    IconRole::AudioMuted
+                } else {
+                    match system.audio.volume_percent {
+                        0..=32 => IconRole::AudioLow,
+                        33..=66 => IconRole::AudioMedium,
+                        _ => IconRole::AudioHigh,
+                    }
+                },
+                label: text(audio_visible, &system.audio.sink_name),
+                volume_percent: system.audio.volume_percent.min(100),
+                muted: audio_muted,
+            },
+            media: MediaView {
+                visible: media_visible,
+                enabled: system.media.availability == ServiceAvailability::Available
+                    && system.media.playback != PlaybackState::Unavailable,
+                // Shows the action the control performs: Playing -> Pause glyph, Paused -> Play glyph.
+                play_pause_icon: match system.media.playback {
+                    PlaybackState::Playing => Some(IconRole::MediaPause),
+                    PlaybackState::Paused => Some(IconRole::MediaPlay),
+                    PlaybackState::Stopped | PlaybackState::Unavailable => None,
+                },
+                identity: text(media_visible, &system.media.identity),
+                title: text(media_visible, &system.media.title),
+                artist: text(media_visible, &system.media.artist),
+                can_play: system.media.can_play,
+                can_pause: system.media.can_pause,
+                can_next: system.media.can_next,
+                can_previous: system.media.can_previous,
+            },
+        }
+    }
+}
+
 /// Audio Devices/Applications tab selection. Pure view state owned by shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AudioTab {
