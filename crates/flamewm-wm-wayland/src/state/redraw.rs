@@ -348,24 +348,15 @@ impl State {
             | InvalidationTarget::Cursor
             | InvalidationTarget::Scene => None,
         };
+        // Only a managed window may scope. Its producer (`handlers` pixel_window) is a root-surface
+        // content-only commit: no children, state, resize, hidden or cursor, so its pixels stay in the
+        // model rect plus halo. Unmanaged surfaces (popup/layer/dock) must not scope: a mixed
+        // content+children/state commit reaches `SurfaceLocalPixels` too, and subsurface positions or
+        // buffer offsets can move pixels arbitrarily far past `visible_rect` plus 64px (tooltip/popover
+        // overflow). With no managed window the rect stays `None` and the damage is `Full`.
         let rect = window
             .and_then(|id| self.model.get(id))
             .map(|managed| managed.rect)
-            .or_else(|| {
-                let surface = match target {
-                    InvalidationTarget::Surface(surface) => Some(surface),
-                    _ => None,
-                }?;
-                let mut matches = self.unmanaged.iter().filter(|entry| {
-                    entry
-                        .surface
-                        .wl_surface()
-                        .as_ref()
-                        .is_some_and(|wl| wl.id() == *surface)
-                });
-                let rect = matches.next()?.visible_rect();
-                matches.next().is_none().then_some(rect)
-            })
             .map(|rect| (rect.x, rect.y, rect.w, rect.h));
         scoped_pixel_damage(true, kind, rect, self.output_scale())
     }
@@ -1093,9 +1084,12 @@ pub(crate) fn wake_overlaps(output: (i32, i32, i32, i32), bounds: &[(i32, i32, i
     })
 }
 
-/// Client pixels may reach past the model rect (shadows, blur halos, hanging subsurfaces). A pixel
+/// Client pixels may reach past the model rect (CSD shadows, blur halos at the buffer edge). A pixel
 /// paint of a window must wake every output that its overflow can reach. No shadow bound is defined
-/// in this crate, so the margin is a safe fixed 64 px.
+/// in this crate, so the margin is a safe fixed 64 physical px. Halo audit per producer reaching
+/// `scoped_pixel_damage`: managed root content-only commits stay inside rect+halo; resized and pure
+/// children/state commits are `Geometry` and never scope; `Decoration` refreshes the mirror and takes
+/// `FullRedraw` regardless; unmanaged surfaces never scope (see `scoped_scene_damage`).
 pub(crate) const CLIENT_OVERFLOW_MARGIN: i32 = 64;
 
 /// A window's wake bounds `(x, y, w, h)` grown by [`CLIENT_OVERFLOW_MARGIN`] on every side. A rect
