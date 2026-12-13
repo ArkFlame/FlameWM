@@ -15,6 +15,14 @@ fn snapshot_needs_apply(current: Option<&SettingsSnapshot>, incoming: &SettingsS
     current.is_none_or(|cached| incoming.revision >= cached.revision) && current != Some(incoming)
 }
 
+/// True when `incoming` is byte-for-byte the snapshot already applied. A rejected settings
+/// write is answered by re-delivering the unchanged snapshot, so this is not a no-op: a
+/// slider may still show its optimistic (unaccepted) value, and only a reprojection from
+/// the authoritative cache overwrites it. A stale, different snapshot is not a duplicate.
+fn snapshot_is_duplicate(current: Option<&SettingsSnapshot>, incoming: &SettingsSnapshot) -> bool {
+    current == Some(incoming)
+}
+
 /// Only a real revision bump advances the key other subsystems use to gate their caches.
 fn next_revision(current: u64, incoming: u64) -> u64 {
     current.max(incoming)
@@ -25,6 +33,14 @@ impl ShellLoop {
     /// before the equality guard rejects it.
     pub(crate) fn apply_settings_snapshot(&mut self, snapshot: &SettingsSnapshot) {
         if !snapshot_needs_apply(self.settings_cache.as_ref(), snapshot) {
+            // Exact duplicate (a rejected write's re-delivered snapshot, or an ack echo):
+            // values did not change, but optimistic display state may have. Reproject
+            // fully from the cache so the accepted value wins; stale revisions just return.
+            if snapshot_is_duplicate(self.settings_cache.as_ref(), snapshot) {
+                self.settings_projection_pending = true;
+                self.settings_full_reprojection = true;
+                self.request_tick();
+            }
             return;
         }
         // Derived-only snapshots keep the revision; other subsystems key their cache on it.
