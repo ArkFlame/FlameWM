@@ -787,7 +787,7 @@ pub fn assign_depths(parents: &mut HashMap<u32, u32>, processes: &mut [Process])
             let Some(&next) = parents.get(&parent) else {
                 break;
             };
-            if parent == process.pid {
+            if parent == process.pid || next == parent {
                 break;
             }
             depth += 1;

@@ -342,3 +342,36 @@ Future acceptance observations (not tests): absent/default preference cannot min
 explicit opt-in still requires capability and isolated-scope proof; percentage, admission budget,
 and applied lease must follow one defined contract. Nothing was compiled or tested.
 
+## V21 attached-worker rerun
+
+Status: partial — the established opt-in/default-off chain remains intact; no useful production
+change was safe within the owned integration files.
+
+Route evidence: read `AGENTS.md`, `scripts/version`, `.opencode/HARNESS.md`,
+`.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, `.agents/JOBS.md`,
+`docs/ARCHITECTURE.md`, and `docs/fusion/V21-HANDOFF.md` sections 3–12. Loaded
+`flamewm-source-first`, `flamewm-rust-systems`, and `lean-code`. No applicable `.vendor` quota
+precedent was identified; no vendor source was used.
+
+Current-source review: `isolated_member` rejects unreadable cgroup entries and child groups
+(`resource_facts.rs:155-169`); effective capacity excludes the leased leaf cap but preserves
+ancestor limits (`resource_facts.rs:181-202`). Quota authority still requires explicit opt-in
+and verified capability (`resource_supervisor.rs:207-213`, `resource_backend.rs:120-130`), then
+is intersected in the runner (`resource_runner.rs:614-625`). `backgroundQuotaPercent` remains
+disconnected from the sampler's fixed policy. Wiring it would cross the permitted integration
+ownership boundary and alter admission semantics without an approved contract.
+
+Files changed:
+- `docs/fusion/v21-units/L167-appearance-quota-default.md`: records this constrained source review.
+
+Blockers: define and assign quota percentage semantics across settings, sampler/API, and
+integration owners before changing admission or applied caps.
+
+Next worst problem found: the disconnected persisted quota percentage, contingent on that
+cross-owner contract; the redundant `QuotaGate.enabled` field remains cosmetic and lower priority.
+
+Future acceptance observations (not tests): defaults and absent preference cannot mint quota
+authority; explicit opt-in remains capability- and isolated-scope-gated; percentage, admission
+budget, and applied lease agree under one specified contract. No source files were modified.
+Nothing was compiled or tested.
+

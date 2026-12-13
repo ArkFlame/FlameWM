@@ -440,13 +440,14 @@ pub(super) fn walk_entries(
         }
         visit_dir(&dir);
         let Ok(read) = fs::read_dir(&dir) else {
+            truncated = true;
             continue;
         };
         // One path prefix per directory instead of one `DirEntry::path()` `PathBuf` per file.
         let Some(parent) = dir.to_str() else {
             continue;
         };
-        for item in read.flatten() {
+        for item in read {
             let now = Instant::now();
             if now >= deadline || entries.len() >= max_entries {
                 truncated = true;
@@ -461,6 +462,10 @@ pub(super) fn walk_entries(
                 }
                 yield_at = resumed + WALK_YIELD_BUDGET;
             }
+            let Ok(item) = item else {
+                truncated = true;
+                continue;
+            };
             let name = item.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -469,6 +474,7 @@ pub(super) fn walk_entries(
                 continue;
             }
             let Ok(meta) = item.metadata() else {
+                truncated = true;
                 continue;
             };
             if meta.is_symlink() {
