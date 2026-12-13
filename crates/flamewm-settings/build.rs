@@ -34,6 +34,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         root.join("ui/base/components.css").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("ui/base/tokens.css").display()
+    );
     rerun_tree(&breeze);
     rerun_tree(&branding);
     for name in [
