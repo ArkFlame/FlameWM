@@ -41,7 +41,11 @@ fn task_icon_name(
         desktop_icon_for_wm_class(applications, &state.icon_name)
             .unwrap_or_else(|| state.icon_name.clone())
     };
-    resolved.retain(|entry| entry.app_id != state.app_id);
+    // Get-or-insert on the full `(app_id, icon_in)` key: keep other variants
+    // of this app instead of evicting them, so alternating icon names hit the
+    // cache instead of re-resolving and re-allocating on every projection.
+    // `sync_applications` clears the cache whenever the application list
+    // changes, which bounds stale entries.
     resolved.push(ResolvedTaskIcon {
         app_id: state.app_id.clone(),
         icon_in: state.icon_name.clone(),
