@@ -109,7 +109,7 @@ impl LauncherState {
     /// Window of result indices currently shown.
     #[must_use]
     pub fn window(&self) -> Range<usize> {
-        self.first..(self.first + LAUNCHER_ROWS).min(self.count)
+        self.first..self.first.saturating_add(LAUNCHER_ROWS).min(self.count)
     }
 
     /// Appends typed text. Returns false (no re-filter) for empty input.
@@ -154,8 +154,8 @@ impl LauncherState {
         let target = self.selected();
         if target < self.first {
             self.first = target;
-        } else if target >= self.first + LAUNCHER_ROWS {
-            self.first = target + 1 - LAUNCHER_ROWS;
+        } else if target >= self.first.saturating_add(LAUNCHER_ROWS) {
+            self.first = target.saturating_add(1).saturating_sub(LAUNCHER_ROWS);
         }
         if self.first != previous_first {
             self.hovered_slot = None;
@@ -181,9 +181,12 @@ impl LauncherState {
         index: usize,
     ) -> Option<&'a DesktopApplication> {
         let applications = model.applications();
+        if !self.window().contains(&index) {
+            return None;
+        }
         self.order(model)
             .get(index)
-            .map(|&application| &applications[application])
+            .and_then(|&application| applications.get(application))
     }
 
     /// Records a launch so it leads the empty-query list. The order is rebuilt here, once, so the

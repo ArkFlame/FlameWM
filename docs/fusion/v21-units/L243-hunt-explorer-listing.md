@@ -11,15 +11,16 @@ Defect hunt in explorer listing/metadata/selection. Read the whole file first. F
 
 - Route evidence: loaded `flamewm-source-first`, `flamewm-semantic-modularization`, and
   `flamewm-rust-systems` from `.opencode/ROUTES.md`; `lean-code` also loaded. Workspace version:
-  `0.2.48` (`Cargo.toml`). Read `AGENTS.md`, V21 handoff sections 3–12, architecture, exceptions,
-  harness, routes, and `.agents` contracts. `.vendor` scan returned no files; no upstream precedent used.
+  `0.2.48` (`Cargo.toml`). Read `AGENTS.md`, V21 handoff sections 3–12, architecture, harness,
+  routes, and `.agents` contracts; searched architecture exceptions for explorer entries. `.vendor`
+  scan returned no files; no upstream precedent used.
 - `crates/flamewm-explorer/src/lib.rs:304-338`: empty or stale metadata batches previously bumped
   listing revision and invalidated caches although no row accepted the facts. Empty input and a
   `(wrong_index, unrelated_path)` batch now leave revision unchanged; revision changes only when a
   fact lands on a matching row.
 - `crates/flamewm-explorer/src/lib.rs:609-613`: `reveal(usize::MAX, 1)` previously overflowed at
   `index + 1`, and `start + rows` could overflow for extreme row counts. Difference-based visibility
-  comparison and saturating end arithmetic prevent both overflows.
+  comparison and saturating row-end adjustment prevent both overflows.
 - `crates/flamewm-explorer/src/lib.rs:901-905`: a remote chunk arriving after `finish_listing`
   with the same generation and path was previously appended to a completed listing. A chunk now
   requires the tab to still be loading.

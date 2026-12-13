@@ -81,7 +81,7 @@ pub fn project_visible_rows(
     // Filter by reference and clone only the visible window: the list can hold far more
     // access points than the slots shown.
     let needle = query.needle();
-    let rows: Vec<&NetworkAccessPointSnapshot> = network
+    let row_count = network
         .access_points
         .iter()
         .filter(|access_point| !is_connected_path(network, &access_point.path))
@@ -91,10 +91,10 @@ pub fn project_visible_rows(
                 row_label(access_point),
             )
         })
-        .collect();
+        .count();
 
     let model = flamewm_ui_core::virtual_list::VirtualListModel {
-        row_count: rows.len(),
+        row_count,
         row_height: 44,
         viewport_height: 180,
         scroll_offset,
@@ -102,7 +102,16 @@ pub fn project_visible_rows(
     let range = model.visible_rows();
     let first = range.start;
     let last = range.end;
-    rows.into_iter()
+    network
+        .access_points
+        .iter()
+        .filter(|access_point| !is_connected_path(network, &access_point.path))
+        .filter(|access_point| {
+            flamewm_shell_core::status::NetworkQuery::matches_needle(
+                &needle,
+                row_label(access_point),
+            )
+        })
         .skip(first)
         .take(last.saturating_sub(first).min(NETWORK_SLOT_COUNT))
         .enumerate()
@@ -281,6 +290,12 @@ pub fn system_action_for_path(
     if snapshot.network.availability != ServiceAvailability::Available {
         return None;
     }
+    if scan && disconnect {
+        return None;
+    }
+    if scan && (!snapshot.network.wifi_enabled || !snapshot.network.wifi_hardware_enabled) {
+        return None;
+    }
     let action = if scan {
         SystemAction::Scan
     } else if disconnect {
@@ -289,6 +304,9 @@ pub fn system_action_for_path(
         }
         SystemAction::Disconnect
     } else {
+        if !snapshot.network.wifi_enabled || !snapshot.network.wifi_hardware_enabled {
+            return None;
+        }
         let access_point = snapshot
             .network
             .access_points

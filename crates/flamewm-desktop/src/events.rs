@@ -313,7 +313,11 @@ pub(crate) fn handle_surface(
                 // `apply_rubber_hits` sets the rect and rescans only when it actually changes.
                 let moved = rect.width > 0 || rect.height > 0;
                 if !blank_release_keeps_selection(action.ctrl_down(), action.shift_down(), moved) {
-                    apply_rubber_hits(document, state, rect)?;
+                    if let Err(error) = apply_rubber_hits(document, state, rect) {
+                        end_rubber_gesture(state);
+                        let _ = set_selection_overlay(document, state, None);
+                        return Err(error);
+                    }
                 }
             }
             end_rubber_gesture(state);
@@ -375,6 +379,10 @@ pub(crate) fn handle_item(
     }
     match action.phase {
         UiActionPhase::Press => {
+            let Some(item) = state.model.items().nth(index) else {
+                return Ok(());
+            };
+            let item_id = item.id.clone();
             // Dismiss both the presentation and its semantic owner. Otherwise
             // a later document re-projection can resurrect an invisible menu.
             state.menu = None;
@@ -382,10 +390,6 @@ pub(crate) fn handle_item(
             hide_confirm(document, &mut state.menu_rects)?;
             state.pending_delete = None;
             sticky::commit_edit(state);
-            let Some(item) = state.model.items().nth(index) else {
-                return Ok(());
-            };
-            let item_id = item.id.clone();
             if !state.selection.selected().contains(&item_id) {
                 state.selection.clear();
                 state.selection.select(item_id.clone());
@@ -604,8 +608,8 @@ pub(crate) fn apply_pending_rubber(
 }
 
 pub(crate) fn pointer_point(action: &UiActionEvent, bounds: Rect) -> Point {
-    let max_x = bounds.right().saturating_sub(1);
-    let max_y = bounds.bottom().saturating_sub(1);
+    let max_x = bounds.right().saturating_sub(1).max(bounds.x);
+    let max_y = bounds.bottom().saturating_sub(1).max(bounds.y);
     Point::new(
         (action.x.round() as i32).clamp(bounds.x, max_x),
         (action.y.round() as i32).clamp(bounds.y, max_y),

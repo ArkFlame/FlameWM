@@ -45,6 +45,7 @@ impl CalendarState {
                 self.year = today.0;
                 self.month = today.1;
                 self.selected = Some(today);
+                self.view = CalendarView::Days;
             }
             _ => {
                 if let Some(index) = action.strip_prefix("calendar.day.") {
@@ -77,12 +78,25 @@ impl CalendarState {
     fn step(&mut self, delta: i32) {
         match self.view {
             CalendarView::Days => {
+                if (self.year == i32::MAX && self.month == 12 && delta > 0)
+                    || (self.year == i32::MIN && self.month == 1 && delta < 0)
+                {
+                    return;
+                }
                 let (year, month) = shift_month(self.year, self.month, delta);
                 self.year = year;
                 self.month = month;
             }
-            CalendarView::Months => self.year += delta,
-            CalendarView::Years => self.year += delta * 12,
+            CalendarView::Months => {
+                if let Some(year) = self.year.checked_add(delta) {
+                    self.year = year;
+                }
+            }
+            CalendarView::Years => {
+                if let Some(year) = self.year.checked_add(delta * 12) {
+                    self.year = year;
+                }
+            }
         }
     }
 
@@ -98,6 +112,10 @@ impl CalendarState {
         };
         let cell = &grid.cells[index - 1];
         self.selected = Some((cell.year, cell.month, cell.day));
+        if cell.month_kind != flamewm_shell_core::CalendarMonth::Current {
+            self.year = cell.year;
+            self.month = cell.month;
+        }
     }
 }
 
