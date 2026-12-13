@@ -135,8 +135,12 @@ impl CpuSampler {
 /// Reads the aggregate CPU counters from `/proc/stat`.
 #[must_use]
 pub fn read_cpu_ticks() -> Option<CpuTicks> {
-    let text = std::fs::read_to_string(PROC_STAT).ok()?;
-    parse_cpu_ticks(text.lines().next()?)
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(PROC_STAT).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    parse_cpu_ticks(&line)
 }
 
 enum Event {
