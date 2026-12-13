@@ -40,25 +40,60 @@ impl ListSelection {
         }
         let next = match self.cursor {
             None => 0,
-            Some(cursor) => cursor.saturating_add_signed(delta).min(count - 1),
+            // Clamp a cursor left beyond the end by a shrink/filter first, so a
+            // step still moves one row from the last valid row.
+            Some(cursor) => cursor
+                .min(count - 1)
+                .saturating_add_signed(delta)
+                .min(count - 1),
         };
         self.select(Highlight::Keyboard(next))
     }
 
     /// Keyboard jump to row `index` of `count` (Home/End). Returns true when the highlight changed.
     pub fn jump(&mut self, index: usize, count: usize) -> bool {
-        index < count && self.select(Highlight::Keyboard(index))
+        if index >= count {
+            return self.reconcile(count);
+        }
+        self.select(Highlight::Keyboard(index))
     }
 
     /// Pointer over row `index` of `count`. Replaces any keyboard highlight.
     pub fn hover(&mut self, index: usize, count: usize) -> bool {
-        index < count && self.select(Highlight::Hover(index))
+        if index >= count {
+            return self.reconcile(count);
+        }
+        self.select(Highlight::Hover(index))
     }
 
     /// Clears the selection and cursor (pointer left the list, or the list content changed).
     pub fn reset(&mut self) -> bool {
         self.cursor = None;
         self.highlight.take().is_some()
+    }
+
+    /// Reconciles a highlight left beyond `count` by a shrink/filter (or an empty
+    /// list): resets when empty, otherwise clamps to the last row, kind preserved.
+    /// A still-valid highlight is untouched, so an out-of-range jump/hover over an
+    /// empty slot remains a no-op.
+    fn reconcile(&mut self, count: usize) -> bool {
+        if count == 0 {
+            return self.reset();
+        }
+        let Some(highlight) = self.highlight else {
+            return false;
+        };
+        let index = match highlight {
+            Highlight::Keyboard(index) | Highlight::Hover(index) => index,
+        };
+        if index < count {
+            return false;
+        }
+        let clamped = match highlight {
+            Highlight::Keyboard(_) => Highlight::Keyboard(count - 1),
+            Highlight::Hover(_) => Highlight::Hover(count - 1),
+        };
+        self.select(clamped)
     }
 
     fn select(&mut self, next: Highlight) -> bool {
