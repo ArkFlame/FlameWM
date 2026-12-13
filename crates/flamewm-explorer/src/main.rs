@@ -556,6 +556,7 @@ fn run()->Result<(),String>{
                 UiControllerEvent::Drag(_)=>"explorer.event.other",
                 UiControllerEvent::Visibility{..}=>"explorer.event.other",
                 UiControllerEvent::FocusLost=>"explorer.event.other",
+                UiControllerEvent::FocusGained=>"explorer.event.other",
             });
             match event {
                 UiControllerEvent::Action(action)=>{
@@ -602,6 +603,7 @@ fn run()->Result<(),String>{
                 UiControllerEvent::Drag(_)=>{},
                 UiControllerEvent::Visibility{obscured}=>app.visibility(*obscured),
                 UiControllerEvent::FocusLost=>app.focus_lost(),
+                UiControllerEvent::FocusGained=>{},
             }
             // A row dragged out of the window starts the XDND drag here, once the event is handled.
             if let Some(paths)=app.file_drag_out.take()

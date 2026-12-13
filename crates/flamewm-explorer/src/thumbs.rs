@@ -10,7 +10,7 @@
 //! failure so the UI keeps the type icon in the slot.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Take};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -229,7 +229,10 @@ pub fn fit_canvas(source: &RgbaImage) -> Vec<u8> {
         return centre_on_canvas(source);
     }
     let Some(scaled) = scale_rgba(source, width, height, ScaleFilter::Area) else {
-        return centre_on_canvas(source);
+        // A failed scale must never centre a source that does not fit: `centre_on_canvas` requires
+        // that, so an oversized source would underflow its offsets. An empty canvas keeps the type
+        // icon in the slot instead.
+        return vec![0; THUMB_SIZE as usize * THUMB_SIZE as usize * 4];
     };
     // A square source (the common photo) fits exactly: the scaled buffer already is the cached
     // canvas, so it is moved instead of allocating a second one and copying row by row.
@@ -358,17 +361,19 @@ fn decode_canvas(
 }
 
 /// Opens a source that is a regular file within the byte cap. The type and size check runs before the
-/// open so a FIFO or device in the listing can never block the worker on a read.
-fn open_source(path: &Path) -> Option<fs::File> {
+/// open so a FIFO or device in the listing can never block the worker on a read. The handle is
+/// capped at `MAX_SOURCE_BYTES` too: a file that grows after the metadata check cannot make the
+/// worker read (and hold) more than the documented cap.
+fn open_source(path: &Path) -> Option<Take<fs::File>> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    fs::File::open(path).ok()
+    Some(fs::File::open(path).ok()?.take(MAX_SOURCE_BYTES))
 }
 
 /// Reads at most `limit` bytes from the front of `file`, stopping early at end of file.
-fn read_prefix(file: &mut fs::File, limit: usize) -> Option<Vec<u8>> {
+fn read_prefix(file: &mut impl Read, limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut *file)
         .take(limit as u64)
@@ -378,7 +383,7 @@ fn read_prefix(file: &mut fs::File, limit: usize) -> Option<Vec<u8>> {
 }
 
 /// Reads the rest of `file` into `bytes`.
-fn read_rest(file: &mut fs::File, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+fn read_rest(file: &mut impl Read, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
@@ -387,7 +392,7 @@ fn read_rest(file: &mut fs::File, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// alone proves an oversized canvas, and a source already fully in the prefix is decoded from it.
 /// `wanted` is re-checked before the rest of the file is read and before it is decoded.
 fn thumbnail_from_file(
-    mut file: fs::File,
+    mut file: Take<fs::File>,
     format: ThumbFormat,
     wanted: &mut impl FnMut() -> bool,
 ) -> ThumbRender {
@@ -517,8 +522,8 @@ pub struct ThumbQueue {
 }
 
 impl ThumbQueue {
-    /// Enqueues a unique request unless the bounded queue is full.
-    /// `false` lets the UI avoid marking a request pending when it cannot be serviced.
+    /// Enqueues a unique request unless the bounded queue is full or the same key is already
+    /// decoding. `false` lets the UI avoid marking a request pending when it cannot be serviced.
     pub fn push(&self, key: ThumbKey) -> bool {
         let mut jobs = self
             .jobs
@@ -527,10 +532,36 @@ impl ThumbQueue {
         if jobs.contains(&key) || jobs.len() >= QUEUE_CAPACITY {
             return false;
         }
+        // A decode already running for this key caches its own result, so queueing it again would
+        // decode the same file twice. A cancelled decode is the exception: the worker is about to
+        // abandon it, and the row that scrolled back needs its replacement queued (see `retain`).
+        let running = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|job| job.key == key && !job.cancelled);
+        if running {
+            return false;
+        }
         jobs.push_back(key);
         drop(jobs);
         self.ready.notify_one();
         true
+    }
+
+    /// Takes the oldest queued job and records it as the decode in flight. The caller holds the
+    /// jobs lock, so a pass cannot cancel the job between the pop and the in-flight mark.
+    fn take_next(&self, jobs: &mut VecDeque<ThumbKey>) -> Option<ThumbKey> {
+        let key = jobs.pop_front()?;
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InFlight {
+            key: key.clone(),
+            cancelled: false,
+        });
+        Some(key)
     }
 
     /// Blocks until a job is queued, then takes the oldest one and marks it in flight.
@@ -540,14 +571,7 @@ impl ThumbQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(key) = jobs.pop_front() {
-                *self
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InFlight {
-                    key: key.clone(),
-                    cancelled: false,
-                });
+            if let Some(key) = self.take_next(&mut jobs) {
                 return key;
             }
             jobs = self
@@ -567,14 +591,7 @@ impl ThumbQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(key) = jobs.pop_front() {
-                *self
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InFlight {
-                    key: key.clone(),
-                    cancelled: false,
-                });
+            if let Some(key) = self.take_next(&mut jobs) {
                 return Some(key);
             }
             let remaining = deadline.checked_duration_since(Instant::now())?;
