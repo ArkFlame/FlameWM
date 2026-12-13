@@ -563,6 +563,10 @@ impl WatcherState {
     }
 
     fn cancel_layout(&mut self, key: &ItemKey) {
+        // Removing the pending entry discards the late reply: `method_return` finds no
+        // entry for its serial and `method_error` matches no `Layout`. Serials are
+        // assigned monotonically per connection and this state never outlives its pump,
+        // so the cancelled serial cannot be reused by a later request before wrapping.
         self.layouts.remove(key);
         self.pending
             .retain(|_, pending| !matches!(pending, Pending::Layout(existing) if existing == key));
