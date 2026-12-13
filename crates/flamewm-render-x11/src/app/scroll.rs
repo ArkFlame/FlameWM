@@ -432,6 +432,10 @@ pub(crate) struct PaintNodeCache {
     /// active or focused nodes can resolve a different style.
     revision: Option<u64>,
     interaction: Interaction,
+    /// Monotonic generation allocator. Never reset when `nodes` is cleared (document-size or
+    /// colour-variable change), so a re-emitted node can never reuse the generation a retained
+    /// span still carries; 0 and `u64::MAX` (the unmemoised-image marker) are skipped.
+    next_generation: u64,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
@@ -575,9 +579,15 @@ fn paint_memo(
                 document.scroll_offset(i)
             });
             out.extend_from_slice(&commands);
-            let generation = slot
-                .as_ref()
-                .map_or(1, |entry| entry.generation.wrapping_add(1));
+            // Allocate from the cache-wide counter, not the slot: the slot is cleared on
+            // document-size/colour-variable changes and on hidden frames, and restarting at 1
+            // could collide with the generation in the retained span for this node.
+            let generation = loop {
+                cache.next_generation = cache.next_generation.wrapping_add(1);
+                if cache.next_generation != 0 && cache.next_generation != u64::MAX {
+                    break cache.next_generation;
+                }
+            };
             *slot = Some(Box::new(NodeEntry {
                 key,
                 style,

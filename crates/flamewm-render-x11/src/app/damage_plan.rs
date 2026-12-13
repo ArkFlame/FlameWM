@@ -1398,7 +1398,7 @@ fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
 /// translucent region paint must not blend twice). Unlike a bounding-box merge, two thin outline
 /// edges that touch at a corner stay two edges, not the solid box between them.
 #[allow(dead_code)]
-fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
+pub(crate) fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
     let mut out: Vec<PixelRegion> = Vec::with_capacity(rects.len());
     for rect in rects {
         if rect.area() == 0 {

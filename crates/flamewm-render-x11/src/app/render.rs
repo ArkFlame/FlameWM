@@ -332,13 +332,21 @@ impl X11App {
                     paint_nodes,
                 )
             });
+            let unfiltered_len = fresh.len();
             let fresh = paint_commands_for_surface(
                 fresh,
                 self.role,
                 self.compositor_backdrop,
                 self.surface_backdrop.is_some() || self.window_backdrop_pixmap.is_some(),
             );
-            let spans = super::scroll::take_paint_spans(&mut self.paint_nodes);
+            let mut spans = super::scroll::take_paint_spans(&mut self.paint_nodes);
+            // Filtering (compositor-owned popup backdrops) drops commands, so the span ranges
+            // no longer index `fresh`: pairing them would diff the wrong slices and could read
+            // as identical. Empty spans disable the span path for this surface; the global
+            // command diff below still bounds the damage.
+            if fresh.len() != unfiltered_len {
+                spans.clear();
+            }
             let previous = self.cached_paint.take();
             let span_diff = previous.as_ref().and_then(|old| {
                 if !interaction_only
@@ -358,16 +366,49 @@ impl X11App {
                     return None;
                 }
                 let mut region = None;
+                // Exact old/new bounds from the changed spans only, collected in the same walk
+                // as the bounding region: the caller must not re-diff both full command lists
+                // on every hover just to recover these strips. `exact` falls back to that
+                // global diff when a changed span cannot be bounded region-wise.
+                let mut exact_regions: Vec<PixelRegion> = Vec::new();
+                let mut exact = true;
+                // Commands between spans are the clip wrappers `build_clipped` puts around
+                // runs; spans cannot see them. A changed gap (clip rect moved) invalidates
+                // the span path entirely, as a clip change does in `diff_region_any_at`.
+                let (mut prev_old_end, mut prev_new_end) = (0usize, 0usize);
                 for (before, after) in old.spans.iter().zip(&spans) {
+                    let gap = super::damage_plan::diff_command_regions_at(
+                        &old.commands[prev_old_end..before.start as usize],
+                        &fresh[prev_new_end..after.start as usize],
+                        (self.width, self.height),
+                        scale,
+                    );
+                    match gap {
+                        Some(regions) => exact_regions.extend(regions),
+                        None => return None,
+                    }
+                    prev_old_end = before.end as usize;
+                    prev_new_end = after.end as usize;
                     if before.generation == after.generation && before.generation != u64::MAX {
                         continue;
                     }
                     if before.end - before.start != after.end - after.start {
                         return None;
                     }
+                    let old_span = &old.commands[before.start as usize..before.end as usize];
+                    let new_span = &fresh[after.start as usize..after.end as usize];
+                    match super::damage_plan::diff_command_regions_at(
+                        old_span,
+                        new_span,
+                        (self.width, self.height),
+                        scale,
+                    ) {
+                        Some(regions) => exact_regions.extend(regions),
+                        None => exact = false,
+                    }
                     match super::damage_plan::diff_commands_at(
-                        &old.commands[before.start as usize..before.end as usize],
-                        &fresh[after.start as usize..after.end as usize],
+                        old_span,
+                        new_span,
                         (self.width, self.height),
                         scale,
                     ) {
@@ -394,7 +435,20 @@ impl X11App {
                         CommandDiff::Changed(None) => return None,
                     }
                 }
-                Some(region)
+                match super::damage_plan::diff_command_regions_at(
+                    &old.commands[prev_old_end..],
+                    &fresh[prev_new_end..],
+                    (self.width, self.height),
+                    scale,
+                ) {
+                    Some(regions) => exact_regions.extend(regions),
+                    None => return None,
+                }
+                Some((
+                    region,
+                    super::damage_plan::disjoint_union(exact_regions),
+                    exact,
+                ))
             });
             // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
             // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
@@ -432,35 +486,35 @@ impl X11App {
             };
             self.render_counters.note_plan_input(&plan_input);
             let translucent = plan_input.translucent;
-            let interaction_regions = interaction_only
-                .then(|| {
-                    previous.as_ref().and_then(|old| {
+            // Exact strips from the span walk when it proved them; the full-list diff is the
+            // fallback for frames the span path declined (shape/clip change, filtered spans).
+            let interaction_regions = if interaction_only {
+                match &span_diff {
+                    Some((_, regions, true)) => Some(regions.clone()),
+                    _ => previous.as_ref().and_then(|old| {
                         super::damage_plan::diff_command_regions_at(
                             &old.commands,
                             &fresh,
                             (self.width, self.height),
                             scale,
                         )
-                    })
-                })
-                .flatten();
-            plan = if let Some(region) = span_diff {
-                match region {
-                    None => plan_region_paint(plan_input),
-                    Some(region)
-                        if plan_input.viewport_unchanged
-                            && !plan_input.backdrops
-                            && plan_input.surface_backdrop_unchanged
-                            && !plan_input.full_latched
-                            && plan_input.base_valid
-                            && (self.region_paint || interaction_only) =>
-                    {
-                        RedrawPlan::Region(region)
-                    }
-                    _ => plan_region_paint(plan_input),
+                    }),
                 }
             } else {
-                plan_region_paint(plan_input)
+                None
+            };
+            plan = match &span_diff {
+                Some((Some(region), _, _))
+                    if plan_input.viewport_unchanged
+                        && !plan_input.backdrops
+                        && plan_input.surface_backdrop_unchanged
+                        && !plan_input.full_latched
+                        && plan_input.base_valid
+                        && (self.region_paint || interaction_only) =>
+                {
+                    RedrawPlan::Region(*region)
+                }
+                _ => plan_region_paint(plan_input),
             };
             // An identical interaction-only command stream has nothing to repaint, but only when
             // the backbuffer is still a valid base: a latched full redraw, a viewport change, a
