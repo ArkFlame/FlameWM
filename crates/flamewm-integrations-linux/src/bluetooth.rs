@@ -733,6 +733,13 @@ impl BluetoothState {
             devices: self
                 .devices
                 .iter()
+                .filter(|(_, entry)| {
+                    entry.alias.is_some()
+                        || entry.name.is_some()
+                        || entry.paired
+                        || entry.trusted
+                        || entry.connected
+                })
                 .map(|(path, entry)| Device {
                     path: path.clone(),
                     adapter: path
