@@ -17,6 +17,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Drops the revision-keyed clock presentation. A same-revision non-derived settings
+/// change (for example `clockFormat` or `taskbarShowSeconds`) keeps `settings_revision`,
+/// so without this the cache would keep serving the pre-change display.
+pub(crate) fn clear_clock_display_cache() {
+    CLOCK_DISPLAY_CACHE.with(|cache| cache.set(None));
+}
+
 /// Wall/monotonic divergence that counts as a clock jump rather than drift. Reactor timers run
 /// on the monotonic clock, which excludes suspend, so a resume or an NTP step leaves a pending
 /// clock deadline stale by the jump size. Over one clock cadence the drift between the two

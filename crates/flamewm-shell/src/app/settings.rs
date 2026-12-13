@@ -77,8 +77,8 @@ impl ShellLoop {
         }
         // Derived-only snapshots keep the revision; other subsystems key their cache on it.
         // A same-revision change outside the derived whitelist is real: the revision
-        // does not move, so drop the revision-keyed caches here or the dock (and the
-        // auto-location flag) would keep serving the pre-change settings forever.
+        // does not move, so drop the revision-keyed caches here or the dock, the clock
+        // (and the auto-location flag) would keep serving the pre-change settings forever.
         // The authoritative revision stays untouched, so write expectations hold.
         let non_derived = self
             .settings_cache
@@ -87,6 +87,8 @@ impl ShellLoop {
         if non_derived {
             self.dock_settings_key = None;
             self.auto_location_key = None;
+            self.clock_settings_key = None;
+            super::timers::clear_clock_display_cache();
         }
         self.settings_revision = next_revision(self.settings_revision, snapshot.revision);
         flamewm_ui_x11::apply_render_acceleration(snapshot);
