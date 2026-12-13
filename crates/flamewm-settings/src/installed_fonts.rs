@@ -180,13 +180,25 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
         PathBuf::from("/usr/share/fonts"),
         PathBuf::from("/usr/local/share/fonts"),
     ];
-    if let Some(data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
-        directories.push(data_home.join("fonts"));
-    } else if let Some(home) = home {
-        directories.push(home.join(".local/share/fonts"));
+    // An unset, empty or relative `XDG_DATA_HOME` is ignored (the spec
+    // requires an absolute path), so the `~/.local/share` fallback applies.
+    // Selecting one user root here also keeps it present exactly once when
+    // `XDG_DATA_HOME` equals `~/.local/share`; the contains check covers an
+    // `XDG_DATA_HOME` that aliases a system seed such as `/usr/share`.
+    let user_fonts = match xdg_data_home.filter(|path| path.is_absolute()) {
+        Some(data_home) => Some(data_home.join("fonts")),
+        None => home.map(|home| home.join(".local/share/fonts")),
+    };
+    if let Some(user_fonts) = user_fonts
+        && !directories.contains(&user_fonts)
+    {
+        directories.push(user_fonts);
     }
     if let Some(home) = home {
-        directories.push(home.join(".fonts"));
+        let dot_fonts = home.join(".fonts");
+        if !directories.contains(&dot_fonts) {
+            directories.push(dot_fonts);
+        }
     }
     directories
 }
