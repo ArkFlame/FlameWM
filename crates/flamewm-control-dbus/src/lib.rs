@@ -1183,11 +1183,15 @@ fn error_code_for_name(name: &str) -> Option<ErrorCode> {
 }
 
 /// Recover the exact code from a `Code: message` error text when that code's
-/// canonical name matches `name` (or `name` is already its Debug spelling,
-/// or the Debug spelling the canonical name ends in, which covers the
-/// canonical owners `Unavailable` and `InternalFailure`).
+/// canonical name matches `name` (or `name` is already its Debug spelling).
 /// This makes code -> (name, text) -> code round-trip for every variant,
 /// including the ones sharing a canonical wire name.
+///
+/// A bare canonical suffix is not agreement: `error_name()` always yields
+/// the full `com.arkflame.FlameWM1.Error.<Owner>` wire name, so a remote
+/// `name` of just `Unavailable` (or `InternalFailure`) must not agree with
+/// an anchored `Timeout:` (or `IoFailure:`/`EngineRejected:`) token merely
+/// because that suffix is the canonical owner's Debug spelling.
 ///
 /// The token must be anchored at the start of `text`: `FlameError`'s Display
 /// is `{code:?}: {message}`, so the code precedes any remote-controlled
@@ -1201,9 +1205,8 @@ fn error_code_for_name(name: &str) -> Option<ErrorCode> {
 fn code_from_error_text(name: &str, text: &str) -> Option<ErrorCode> {
     ERROR_CODES.into_iter().find(|code| {
         let canonical = flamewm_control_core::error_name(*code);
-        let canonical_debug = canonical.rsplit('.').next().unwrap_or(canonical);
         text.starts_with(&format!("{code:?}: "))
-            && (name == format!("{code:?}") || name == canonical || name == canonical_debug)
+            && (name == format!("{code:?}") || name == canonical)
     })
 }
 
