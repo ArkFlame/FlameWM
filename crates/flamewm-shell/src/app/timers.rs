@@ -476,6 +476,13 @@ impl ShellLoop {
             self.apply_controls(runtime)?;
             runtime.redraw_dirty()?;
         }
+        // The subticks below compare against stored deadlines, so the tick-entry
+        // sample goes stale across the settings projection and scheduler work
+        // above: a deadline that passed during that work would be missed until
+        // the clamped publish below forced one spurious immediate wake. Resample
+        // once here (`max` keeps the sample monotonic); `publish_wake` then
+        // receives this same fresh sample.
+        let now_instant = now_instant.max(Instant::now());
         self.tick_osd(runtime, changed, now_instant);
         self.tick_switcher(runtime, now_instant);
         self.tick_dock_bounce(runtime, now_instant);
