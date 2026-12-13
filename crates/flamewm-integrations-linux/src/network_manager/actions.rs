@@ -19,6 +19,7 @@ pub(super) enum SecretAgentCall {
 
 pub(super) struct SecretContext {
     pub(super) request_id: u64,
+    pub(super) sent_at: Instant,
     pub(super) setting_name: String,
     pub(super) secret_key: String,
     pub(super) reply: Option<Message>,

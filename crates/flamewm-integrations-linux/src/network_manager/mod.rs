@@ -554,6 +554,11 @@ impl NetworkManagerProvider {
     /// `UpdateAutoconnect`) hold no completion state and simply expire.
     fn sweep_expired_pending(&mut self) -> FlameResult<()> {
         let now = Instant::now();
+        if self.secret_context.as_ref().is_some_and(|context| {
+            now.saturating_duration_since(context.sent_at) >= PENDING_TIMEOUT
+        }) {
+            self.cancel_secret_context()?;
+        }
         let expired: Vec<u32> = self
             .pending_sent_at
             .iter()

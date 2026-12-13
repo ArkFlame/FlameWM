@@ -1368,6 +1368,7 @@ impl NetworkManagerProvider {
                     .request_secret_from_agent(access_point_path)?;
                 self.secret_context = Some(SecretContext {
                     request_id: request.request_id,
+                    sent_at: Instant::now(),
                     setting_name,
                     secret_key,
                     reply,
