@@ -504,6 +504,18 @@ impl BluetoothState {
                 ) = (object, items.first(), items.get(1))
                 {
                     self.apply_interface(path, iface, changed);
+                    // An invalidated Discovering property no longer reports
+                    // true; clear the mirror like a power-off stop does.
+                    if iface == ADAPTER_INTERFACE && path == self.adapter_path {
+                        if let Some(MessageItem::Array(invalidated)) = items.get(2) {
+                            if invalidated.iter().any(|item| {
+                                matches!(item, MessageItem::Str(name) if name == "Discovering")
+                            }) && self.discovering.remove(path).is_some()
+                            {
+                                self.bump();
+                            }
+                        }
+                    }
                     return true;
                 }
                 false
