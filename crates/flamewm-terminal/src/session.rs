@@ -152,7 +152,17 @@ impl Session {
     /// Working directory of the child, read from `/proc`; used to start new tabs in the same place.
     #[must_use]
     pub fn working_directory(&self) -> Option<std::path::PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.pty.id())).ok()
+        let pid = self.pty.id();
+        // A dead child's pid can be reused by an unrelated process before the
+        // pane closes; only trust /proc when the process is still our child.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields = stat.rsplit(')').next()?.split_whitespace();
+        let mut fields = fields;
+        let _state = fields.next()?;
+        if fields.next().parse::<u32>().ok()? != std::process::id() {
+            return None;
+        }
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 }
 
