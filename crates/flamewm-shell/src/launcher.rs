@@ -229,13 +229,12 @@ struct OrderCache {
 }
 
 impl OrderCache {
-    /// Key match on (generation, query, recents). Two whitespace-only queries
-    /// share the empty-query order, so they match even when the raw strings
-    /// differ; otherwise the exact query must match.
+    /// Key match on (generation, query, recents). Queries differing only in
+    /// leading/trailing whitespace share one order: `ordered_indices` branches
+    /// on the trimmed query and `filter_indices` trims its needle, so such
+    /// queries (including two whitespace-only ones) always rank identically.
     fn matches(&self, generation: u64, query: &str, recent: &[DesktopAppId]) -> bool {
-        self.generation == generation
-            && self.recent == recent
-            && (self.query == query || (self.query.trim().is_empty() && query.trim().is_empty()))
+        self.generation == generation && self.recent == recent && self.query.trim() == query.trim()
     }
 }
 
