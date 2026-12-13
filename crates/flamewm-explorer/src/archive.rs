@@ -2,6 +2,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -185,6 +186,8 @@ pub fn extract_here(
     // The archiver polls its own token, so a watcher forwards the job's cancel intent to it.
     let token = flamewm_archiver::CancelToken::new();
     let finished = AtomicBool::new(false);
+    let wake = Mutex::new(());
+    let changed = std::sync::Condvar::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !finished.load(Ordering::SeqCst) {
@@ -192,11 +195,18 @@ pub fn extract_here(
                     token.cancel();
                     break;
                 }
-                std::thread::sleep(CANCEL_WATCH);
+                let guard = wake.lock().expect("archive cancel watcher mutex poisoned");
+                if finished.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = changed
+                    .wait_timeout(guard, CANCEL_WATCH)
+                    .expect("archive cancel watcher mutex poisoned");
             }
         });
         let result = flamewm_archiver::extract(archive, &dest, &[], &token, progress);
         finished.store(true, Ordering::SeqCst);
+        changed.notify_one();
         match result {
             Ok(_) => Ok(dest.clone()),
             Err(error) => {
