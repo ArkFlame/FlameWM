@@ -208,15 +208,24 @@ pub fn typeahead_match_iter<'a, I>(names: I, len: usize, prefix: &str, from: usi
 where
     I: Iterator<Item = &'a str>,
 {
-    let prefix = prefix.to_lowercase();
     if prefix.is_empty() || len == 0 {
         return None;
     }
+    // ASCII keystrokes cover the common path without allocating a lowercase prefix; the
+    // case-insensitive byte comparison also avoids folding each candidate name.
+    let ascii_prefix = prefix.is_ascii();
+    let unicode_prefix = (!ascii_prefix).then(|| prefix.to_lowercase());
     let from = from.min(len);
     // A match before `from` is only used when the wrapped scan finds nothing at or after it.
     let mut wrap = None;
     for (index, name) in names.enumerate() {
-        if starts_with_lowercase(name, &prefix) {
+        let matches = if ascii_prefix {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        } else {
+            starts_with_lowercase(name, unicode_prefix.as_deref().unwrap_or_default())
+        };
+        if matches {
             if index >= from {
                 return Some(index);
             }
