@@ -344,6 +344,13 @@ impl ExternalDecorationRenderer {
     /// re-defines a destroyed window. Call when the frame window is destroyed.
     pub fn forget_cursor(&mut self, frame_xid: u64) {
         self.defined_cursors.retain(|(seen, _)| *seen != frame_xid);
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.drawable() == frame_xid as super::xlib::Drawable)
+        {
+            self.target = None;
+        }
     }
 
     /// Measure `text` at `size`: live Xft advance when the backend is up,
