@@ -163,9 +163,6 @@ impl ShellLoop {
                     );
                 }
                 let projection_ok = result.is_ok();
-                eprintln!(
-                    "flamewm-shell: task icon prime ran (stage=task-slots, states={task_state_count}, ok={projection_ok})"
-                );
                 self.task_icon_prime_armed = async_projection::task_icon_prime_still_armed(
                     self.task_icon_prime_armed,
                     task_state_count,
