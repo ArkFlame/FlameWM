@@ -207,6 +207,10 @@ pub struct ExternalDrawableTarget {
     xrender_bound: Drawable,
     image_cache: HashMap<ExternalImageKey, ExternalCachedImage>,
     image_lru: VecDeque<ExternalImageKey>,
+    /// Core-path solid colors already allocated in the session colormap, keyed
+    /// by RGB. `XAllocColor` is a server round trip and a colormap cell; a
+    /// per-frame fill must not repeat either for a color it already owns.
+    core_pixels: HashMap<[u8; 3], u64>,
     allocator: X11ResourceAllocator,
 }
 
@@ -306,6 +310,7 @@ impl ExternalDrawableTarget {
             xrender_bound: drawable,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
+            core_pixels: HashMap::new(),
             allocator: X11ResourceAllocator::new(),
         })
     }
@@ -478,14 +483,25 @@ impl ExternalDrawableTarget {
         if color.a < 255 {
             return Err("external translucent fill requires XRender (unavailable)".to_string());
         }
-        let view = self.session_view()?;
-        let pixel = alloc_pixel(view.display, view.colormap, color)?;
-        unsafe { XSetForeground(view.display, view.gc, pixel) };
+        let (display, colormap, gc) = {
+            let view = self.session_view()?;
+            (view.display, view.colormap, view.gc)
+        };
+        let rgb = [color.r, color.g, color.b];
+        let pixel = match self.core_pixels.get(&rgb).copied() {
+            Some(pixel) => pixel,
+            None => {
+                let pixel = alloc_pixel(display, colormap, color)?;
+                self.core_pixels.insert(rgb, pixel);
+                pixel
+            }
+        };
+        unsafe { XSetForeground(display, gc, pixel) };
         unsafe {
             XFillRectangle(
-                view.display,
+                display,
                 self.drawable,
-                view.gc,
+                gc,
                 rect.x.round() as i32,
                 rect.y.round() as i32,
                 rect.width.round().max(1.0) as u32,

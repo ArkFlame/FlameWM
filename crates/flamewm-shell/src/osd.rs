@@ -121,12 +121,14 @@ pub fn target_output(panel: Option<OsdOutput>, outputs: &[OsdOutput]) -> Option<
         .or_else(|| outputs.first().copied())
 }
 
-/// Device-px size of the card at one output scale (rounded per axis).
+/// Device-px size of the card at one output scale (rounded per axis, at least one pixel).
 #[must_use]
 pub fn device_size(scale: f32) -> (u32, u32) {
+    // A zero extent is an X protocol error (BadValue) at `move_resize`, so a scale small enough
+    // to round an axis down to zero (or a non-finite one) still yields a one-pixel window.
     (
-        (OSD_WIDTH as f32 * scale).round() as u32,
-        (OSD_HEIGHT as f32 * scale).round() as u32,
+        ((OSD_WIDTH as f32 * scale).round() as u32).max(1),
+        ((OSD_HEIGHT as f32 * scale).round() as u32).max(1),
     )
 }
 
@@ -307,6 +309,12 @@ impl OsdController {
         self.state.deadline()
     }
 
+    /// Whether the card on screen is a level card: the last paint was one and its deadline has
+    /// not hidden it yet. A workspace paint clears `painted`, and a hide clears the deadline.
+    fn level_card_visible(&self) -> bool {
+        self.painted.is_some() && self.state.deadline().is_some()
+    }
+
     /// Feeds one snapshot level per kind, hides at the deadline, then re-arms the timer.
     /// `None` means the kind has no state to show (no default endpoint, no backlight).
     /// `settings` styles the card (accent, surface fill, backdrop) on every show; `None`
@@ -345,9 +353,21 @@ impl OsdController {
         }
         let volume_changed = volume.is_some_and(|level| self.state.observe(level, now));
         let brightness_changed = brightness.is_some_and(|level| self.state.observe(level, now));
+        // A cap change keeps the sink reading, so `observe` reports nothing, yet a visible card's
+        // track was scaled against the old cap. Repaint it in place; a hidden card stays hidden.
+        let volume_rescaled = !volume_changed
+            && self.level_card_visible()
+            && volume.is_some_and(|level| {
+                self.painted.is_some_and(|painted| {
+                    painted.kind == level.kind
+                        && painted.volume == level.volume
+                        && painted.muted == level.muted
+                        && painted.max != level.max
+                })
+            });
         let Some(level) = brightness
             .filter(|_| brightness_changed)
-            .or_else(|| volume.filter(|_| volume_changed))
+            .or_else(|| volume.filter(|_| volume_changed || volume_rescaled))
         else {
             return Ok(());
         };
@@ -559,7 +579,8 @@ pub fn workspace_label(index: usize, names: &[String]) -> String {
 }
 
 fn workspace_label_from_name(index: usize, name: &str) -> String {
-    let number = index + 1;
+    // The index comes from the WM snapshot; a corrupt value must not overflow the display number.
+    let number = index.saturating_add(1);
     let name = name.trim();
     match (!name.is_empty()).then_some(name) {
         Some(name) => format!("{number}  {name}"),
