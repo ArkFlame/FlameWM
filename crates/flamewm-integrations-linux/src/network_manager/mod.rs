@@ -580,7 +580,9 @@ impl NetworkManagerProvider {
                 | PendingRequest::SavedSettings { attempt, .. }
                 | PendingRequest::UpdateSavedProfile { attempt, .. } => {
                     let effect = self.attempts.on_request_failed(attempt);
-                    let _ = self.apply_attempt_effect(effect);
+                    if let Err(error) = self.apply_attempt_effect(effect) {
+                        eprintln!("flamewm: NetworkManager connect attempt timed out: {error}");
+                    }
                 }
                 PendingRequest::Scan { generation } => {
                     let _ = self.controller.complete_scan(generation);
