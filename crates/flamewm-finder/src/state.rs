@@ -182,7 +182,10 @@ impl Finder {
             list_changed |= self.hits != ranked.hits;
             if revision == self.hits_revision {
                 // Retire the outgoing pool for widening edits, unless this pass only rescored
-                // the same query (a new second), which would store a duplicate pool.
+                // the same query (a new second), which would store a duplicate pool. Both
+                // sides are canonical keys (`query_cache_key` sorts terms and de-duplicates
+                // types), so a reordered or type-repeated query compares equal here: its
+                // pool is rescored in place above and must not be retired as a duplicate.
                 if !self.hits_parsed.is_empty() && self.hits_query != parsed_key {
                     let past = self.hits_parsed.clone();
                     let matches = std::mem::take(&mut self.hits_matches);
