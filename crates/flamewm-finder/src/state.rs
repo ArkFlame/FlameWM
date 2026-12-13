@@ -2,9 +2,16 @@
 
 use super::*;
 
-/// How many superseded match pools `hits_history` keeps for widening edits. Each pool holds at
-/// most one position per indexed entry, so this bounds the retained positions.
+/// How many superseded match pools `hits_history` keeps for widening edits.
 const HITS_HISTORY_LIMIT: usize = 8;
+
+/// Total positions retained across `hits_history`, on top of the pool count above. Each pool
+/// holds at most one position per indexed entry, so eight near-maximal pools would otherwise
+/// retain roughly eight index-sized pools (~16 MiB of `usize`) beside the current pool. Capping
+/// the total at one maximal pool bounds history to about one pool while keeping typical smaller
+/// pools: the newest pool always fits alone and is never evicted, so widening reuse for recent
+/// edits survives; only the oldest pools, least likely to cover a widened query, are dropped.
+const HITS_HISTORY_TOTAL_LIMIT: usize = index::MAX_ENTRIES;
 
 /// Canonical cache key for a parsed query: length-prefixed terms, types and scope.
 ///
@@ -190,8 +197,13 @@ impl Finder {
                     let past = self.hits_parsed.clone();
                     let matches = std::mem::take(&mut self.hits_matches);
                     self.hits_history.push((past, matches));
-                    if self.hits_history.len() > HITS_HISTORY_LIMIT {
+                    while self.hits_history.len() > HITS_HISTORY_LIMIT {
                         self.hits_history.remove(0);
+                    }
+                    let mut total: usize =
+                        self.hits_history.iter().map(|(_, pool)| pool.len()).sum();
+                    while total > HITS_HISTORY_TOTAL_LIMIT && self.hits_history.len() > 1 {
+                        total -= self.hits_history.remove(0).1.len();
                     }
                 }
             } else {
