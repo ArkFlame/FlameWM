@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use flamewm_api::applications::DesktopApplication;
 use flamewm_api::DesktopAppId;
@@ -27,6 +28,72 @@ const ICON_SIZE: u32 = 20;
 
 /// Separator the typed-key payload uses between modifiers, key name and character.
 const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
+
+/// Single saver for the one launcher-recents file. A thread per launch raced on
+/// `Recents::save`'s shared `.tmp` sibling and could rename a stale snapshot over a
+/// newer one. Here one worker saves snapshots in generation order and coalesces a
+/// burst to the latest pending snapshot, so a stale save can never overwrite newer
+/// state and saves never run concurrently.
+struct RecentsSaver {
+    inner: Mutex<RecentsSaverInner>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct RecentsSaverInner {
+    generation: u64,
+    pending: Option<(u64, PathBuf, crate::recents::Recents)>,
+}
+
+impl RecentsSaver {
+    fn lock_inner(&self) -> MutexGuard<'_, RecentsSaverInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            eprintln!("flamewm-shell: launcher recents saver lock poisoned");
+            poisoned.into_inner()
+        })
+    }
+
+    fn enqueue(&self, path: PathBuf, stored: crate::recents::Recents) {
+        let mut inner = self.lock_inner();
+        inner.generation = inner.generation.saturating_add(1);
+        let generation = inner.generation;
+        inner.pending = Some((generation, path, stored));
+        self.ready.notify_one();
+    }
+
+    fn run(&self) {
+        loop {
+            let (_generation, path, stored) = {
+                let mut inner = self.lock_inner();
+                loop {
+                    if let Some(job) = inner.pending.take() {
+                        break job;
+                    }
+                    inner = self
+                        .ready
+                        .wait(inner)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            if let Err(error) = stored.save(path) {
+                eprintln!("flamewm-shell: launcher recents save failed: {error}");
+            }
+        }
+    }
+}
+
+fn recents_saver() -> &'static Arc<RecentsSaver> {
+    static SAVER: OnceLock<Arc<RecentsSaver>> = OnceLock::new();
+    SAVER.get_or_init(|| {
+        let saver = Arc::new(RecentsSaver {
+            inner: Mutex::new(RecentsSaverInner::default()),
+            ready: Condvar::default(),
+        });
+        let worker = Arc::clone(&saver);
+        std::thread::spawn(move || worker.run());
+        saver
+    })
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LauncherState {
@@ -243,11 +310,7 @@ impl LauncherState {
         for id in self.recent.iter().take(RECENT_LIMIT).rev() {
             stored.push(id.as_str());
         }
-        std::thread::spawn(move || {
-            if let Err(error) = stored.save(path) {
-                eprintln!("flamewm-shell: launcher recents save failed: {error}");
-            }
-        });
+        recents_saver().enqueue(path, stored);
     }
 
     /// Result order for the current query. Uses the cache filled by `refresh` while the
