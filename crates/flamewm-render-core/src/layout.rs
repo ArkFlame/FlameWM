@@ -272,9 +272,16 @@ impl LayoutEngine {
         }
         let mut z_order: Vec<u32> = (0..document.document.nodes.len() as u32).collect();
         if let Some(z_indices) = document.effective_z_indices() {
-            // Keys are unique (index tiebreak), so unstable sort yields the same
-            // order as the stable sort without its scratch allocation.
-            z_order.sort_unstable_by_key(|&index| (z_indices[index as usize], index));
+            // Identity is already ascending by (z, index) when effective z never
+            // decreases in document order (e.g. overrides set in document order,
+            // or every node inheriting one equal z); skip the sort then. The
+            // check short-circuits at the first descent.
+            let monotonic = z_indices.windows(2).all(|pair| pair[0] <= pair[1]);
+            if !monotonic {
+                // Keys are unique (index tiebreak), so unstable sort yields the same
+                // order as the stable sort without its scratch allocation.
+                z_order.sort_unstable_by_key(|&index| (z_indices[index as usize], index));
+            }
         }
         LayoutResult {
             boxes,
