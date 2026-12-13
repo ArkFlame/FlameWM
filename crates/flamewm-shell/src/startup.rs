@@ -461,6 +461,8 @@ pub(super) fn execute() -> Result<(), String> {
     // is shown (app/timers.rs `minute_chain_arm`); the flag it sets is `clock_due`.
     let clock_due = Arc::new(AtomicBool::new(false));
     let minute_handle = reactor.handle();
+    // One-shot (`repeat=false` drops after firing): frees the post-startup heap once,
+    // 10s in. Not re-armed per tick — the recurring trim is the gated clock path.
     reactor
         .register_timer(
             STARTUP_HEAP_TRIM_DELAY,
