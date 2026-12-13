@@ -1292,22 +1292,40 @@ fn register_bus_retry_wake(
     reactor
         .register_raw_fd_with_action(ready_fd, calloop::Interest::READ, move |_, _| {
             let mut buffer = [0_u8; 8];
+            let mut eof = false;
+            let mut saw_data = false;
             loop {
                 match ready.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) if n < buffer.len() => break,
-                    Ok(_) => {}
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) if n < buffer.len() => {
+                        saw_data = true;
+                        break;
+                    }
+                    Ok(_) => saw_data = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
-            let attempt = wake_writer.next_attempt.get();
-            arm_or_spawn_bus_retry_fallback(
-                &wake_reactor,
-                Rc::clone(&wake_state),
-                &wake_writer,
-                attempt,
-            );
-            flamewm_reactor::FdAction::Continue
+            // A delivered wake byte re-arms once even when the write end is already gone; a
+            // bare EOF carries no wake, so re-arming it would only spin: the reactor source is
+            // level-triggered, so a closed write end stays readable on every loop turn.
+            if saw_data || !eof {
+                let attempt = wake_writer.next_attempt.get();
+                arm_or_spawn_bus_retry_fallback(
+                    &wake_reactor,
+                    Rc::clone(&wake_state),
+                    &wake_writer,
+                    attempt,
+                );
+            }
+            if eof {
+                flamewm_reactor::FdAction::Remove
+            } else {
+                flamewm_reactor::FdAction::Continue
+            }
         })
         .map(|_| writer)
         .map_err(|error| format!("register bus retry wake: {error}"))
