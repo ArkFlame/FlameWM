@@ -174,6 +174,47 @@ pub(crate) fn family_from_file_name(file_name: &str) -> Option<String> {
     (!base.is_empty()).then(|| base.to_owned())
 }
 
+/// Canonicalizes the longest existing ancestor of `path` and reapplies the
+/// missing tail lexically (`..` pops, `.` is dropped). A fully missing path
+/// has no canonical form, so the lexical clone fallback it replaces let two
+/// spellings of one missing root (e.g. differing by a `.` component or a
+/// symlinked parent prefix) escape dedup in `font_directories`. Never
+/// panics: with no existing ancestor the path is returned unchanged.
+fn canonical_any(path: &Path) -> PathBuf {
+    // Suffix components in walk-up order; `None` marks a `..` component.
+    let mut suffix: Vec<Option<std::ffi::OsString>> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut resolved) = cursor.canonicalize() {
+            for component in suffix.iter().rev() {
+                match component {
+                    Some(name) => resolved.push(name),
+                    None => {
+                        resolved.pop();
+                    }
+                }
+            }
+            return resolved;
+        }
+        let Some(component) = cursor.components().next_back() else {
+            break;
+        };
+        match component {
+            std::path::Component::Normal(name) => suffix.push(Some(name.to_owned())),
+            std::path::Component::ParentDir => suffix.push(None),
+            std::path::Component::CurDir => {}
+            // Root/prefix components only occur at the head, already tried
+            // above as `cursor` itself; nothing remains to walk up to.
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => break,
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    path.to_owned()
+}
+
 /// Font directories fontconfig would use by default, resolved from the given environment values.
 pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Vec<PathBuf> {
     let mut directories = vec![
@@ -208,9 +249,7 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
     // path was already seen is the same directory under an alias.
     let mut seen: Vec<PathBuf> = Vec::with_capacity(directories.len());
     directories.retain(|directory| {
-        let key = directory
-            .canonicalize()
-            .unwrap_or_else(|_| directory.clone());
+        let key = canonical_any(directory);
         !seen.contains(&key) && {
             seen.push(key);
             true
