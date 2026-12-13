@@ -259,6 +259,36 @@ impl Drop for CategoryCacheProbe {
     }
 }
 
+/// The single semantic owner of Start row fills: pointer hover is a faint
+/// accent wash, keyboard selection is the stronger fill plus the ring below.
+/// No CSS rule fills a Start row; this pair is the only row-background style.
+pub fn start_row_fill(
+    highlight: Option<flamewm_shell_core::selection::Highlight>,
+) -> Option<UiColor> {
+    let accent = task_accent();
+    match highlight {
+        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
+            Some(UiColor { a: 0x38, ..accent })
+        }
+        Some(flamewm_shell_core::selection::Highlight::Hover(_)) => {
+            Some(UiColor { a: 0x20, ..accent })
+        }
+        None => None,
+    }
+}
+
+/// Keyboard focus ring for a Start row; hover never paints it.
+pub fn start_row_ring(
+    highlight: Option<flamewm_shell_core::selection::Highlight>,
+) -> Option<UiColor> {
+    match highlight {
+        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
+            Some(UiColor { a: 0x99, ..task_accent() })
+        }
+        _ => None,
+    }
+}
+
 /// Rail, search field and flyout chrome. Runs after the app window, so it never filters the
 /// application list a second time.
 #[allow(clippy::too_many_arguments)]

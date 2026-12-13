@@ -620,24 +620,41 @@ fn project_start_power(
     Ok(())
 }
 
+type StartHighlight = flamewm_shell_core::selection::Highlight;
+
+/// Paints one slot from the projection-owned style: hover wash, keyboard
+/// fill plus ring, or a full clear (fill and ring) when `highlight` is `None`.
+fn paint_start_slot(
+    document: &mut impl UiDocumentAccess,
+    index: usize,
+    slot_id: &mut String,
+    highlight: Option<StartHighlight>,
+) -> Result<(), String> {
+    slot_id.clear();
+    let _ = write!(slot_id, "start-app-slot-{}", index + 1);
+    let fill = crate::projection::start_row_fill(highlight)
+        .unwrap_or(UiColor { a: 0, ..crate::projection::task_accent() });
+    document.background(slot_id, fill)?;
+    match crate::projection::start_row_ring(highlight) {
+        Some(ring) => document.border(slot_id, ring),
+        None => document.border_clear(slot_id),
+    }
+}
+
 /// Paints the highlighted Start row (keyboard or hover); every other row is cleared.
 /// `None` means no selection, so all rows are cleared.
 pub fn project_start_highlight(
     document: &mut impl UiDocumentAccess,
-    highlighted: Option<usize>,
+    highlighted: Option<StartHighlight>,
 ) -> Result<(), String> {
-    let accent = crate::projection::task_accent();
+    let highlighted_index = match highlighted {
+        Some(StartHighlight::Keyboard(index) | StartHighlight::Hover(index)) => Some(index),
+        None => None,
+    };
     let mut slot_id = String::with_capacity("start-app-slot-".len() + 2);
     for index in 0..START_APP_SLOT_COUNT {
-        let selected = Some(index) == highlighted;
-        let color = if selected {
-            UiColor { a: 0x38, ..accent }
-        } else {
-            UiColor { a: 0, ..accent }
-        };
-        slot_id.clear();
-        let _ = write!(&mut slot_id, "start-app-slot-{}", index + 1);
-        document.background(&slot_id, color)?;
+        let row = (Some(index) == highlighted_index).then_some(highlighted).flatten();
+        paint_start_slot(document, index, &mut slot_id, row)?;
     }
     Ok(())
 }
@@ -670,30 +687,28 @@ pub fn project_open_category_fill(
 
 /// Repaints only the rows whose highlight changed: the previous row is cleared and
 /// the next one painted. Pointer hover used to rewrite all eight backgrounds per move.
+/// The next row is repainted even when its index is unchanged, because ownership
+/// may have changed (hover over the keyboard row is a no-op in the caller, but an
+/// arrow step landing on the hovered row must swap the hover wash for the
+/// keyboard fill and ring instead of stranding the old hover style).
 pub fn project_start_highlight_delta(
     document: &mut impl UiDocumentAccess,
     previous: Option<usize>,
-    next: Option<usize>,
+    next: Option<StartHighlight>,
 ) -> Result<(), String> {
-    if previous == next {
+    let next_index = match next {
+        Some(StartHighlight::Keyboard(index) | StartHighlight::Hover(index)) => Some(index),
+        None => None,
+    };
+    if previous.is_none() && next.is_none() {
         return Ok(());
     }
-    if previous.is_none() {
-        // Nothing is painted yet: the full pass is the same eight clears plus the paint.
-        return project_start_highlight(document, next);
-    }
-    let accent = crate::projection::task_accent();
     let mut slot_id = String::with_capacity("start-app-slot-".len() + 2);
-    for (index, selected) in [(previous, false), (next, true)] {
-        let Some(index) = index else { continue };
-        slot_id.clear();
-        let _ = write!(&mut slot_id, "start-app-slot-{}", index + 1);
-        let color = if selected {
-            UiColor { a: 0x38, ..accent }
-        } else {
-            UiColor { a: 0, ..accent }
-        };
-        document.background(&slot_id, color)?;
+    if let Some(previous) = previous.filter(|index| Some(*index) != next_index) {
+        paint_start_slot(document, previous, &mut slot_id, None)?;
+    }
+    if let Some(index) = next_index {
+        paint_start_slot(document, index, &mut slot_id, next)?;
     }
     Ok(())
 }

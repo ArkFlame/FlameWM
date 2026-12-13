@@ -582,8 +582,22 @@ impl ShellLoop {
             }
             None
         };
+        // Ownership kind rides along so the delta paints the hover wash or the
+        // keyboard fill/ring; a same-index change of kind must repaint that row.
+        let highlighted_kind = highlighted.map(|index| {
+            match self.start_selection.highlight() {
+                Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
+                    flamewm_shell_core::selection::Highlight::Keyboard(index)
+                }
+                _ => flamewm_shell_core::selection::Highlight::Hover(index),
+            }
+        });
         runtime.with_document(new_surface, |document| {
-            async_projection::project_start_highlight_delta(document, previous_on_new, highlighted)
+            async_projection::project_start_highlight_delta(
+                document,
+                previous_on_new,
+                highlighted_kind,
+            )
         })?;
         // One selection visual at a time: the open category's rail fill steps aside while an app
         // row owns the highlight (keyboard or pointer) and returns once the highlight clears.
