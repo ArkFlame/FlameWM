@@ -115,6 +115,11 @@ struct Watcher {
     /// Device/inode per descriptor, recorded at watch time so a rebuild can tell a
     /// kept pathname whose inode changed (moved away and recreated) from a live watch.
     ids: HashMap<i32, (u64, u64)>,
+    /// Descriptors removed with `remove_watch` whose `IGNORED` event is still
+    /// queued, per descriptor. The kernel may reuse a freed descriptor for a
+    /// new folder before that `IGNORED` is read, so events for a retired
+    /// descriptor are dropped and its `IGNORED` must not drop the new mapping.
+    retired: HashMap<i32, usize>,
     warned: bool,
     /// An overflow whose rebuild was deferred by the coalesce window.
     overflow_pending: bool,
@@ -214,7 +219,7 @@ impl Watcher {
             match id.zip(inotify::add_watch(fd.as_fd(), &path, watch_flags()).ok()) {
                 Some((id, new_wd)) => {
                     if stale && new_wd != wd {
-                        let _ = inotify::remove_watch(fd.as_fd(), wd);
+                        self.retire(fd, wd);
                         self.dirs.remove(&wd);
                         self.ids.remove(&wd);
                     }
@@ -222,7 +227,7 @@ impl Watcher {
                     self.ids.insert(new_wd, id);
                 }
                 _ if stale => {
-                    let _ = inotify::remove_watch(fd.as_fd(), wd);
+                    self.retire(fd, wd);
                     self.dirs.remove(&wd);
                     self.ids.remove(&wd);
                 }
@@ -237,25 +242,54 @@ impl Watcher {
         }
     }
 
+    /// Removes a watch and marks its descriptor retired until the queued
+    /// `IGNORED` is consumed (see `retired`).
+    fn retire(&mut self, fd: &OwnedFd, wd: i32) {
+        if inotify::remove_watch(fd.as_fd(), wd).is_ok() {
+            *self.retired.entry(wd).or_default() += 1;
+        }
+    }
+
     fn unwatch(&mut self, fd: &OwnedFd, mut remove: impl FnMut(&Path) -> bool) {
+        let mut stale = Vec::new();
         self.dirs.retain(|&wd, path| {
             if !remove(path) {
                 return true;
             }
-            let _ = inotify::remove_watch(fd.as_fd(), wd);
+            stale.push(wd);
             false
         });
+        for wd in stale {
+            self.retire(fd, wd);
+        }
         self.ids.retain(|wd, _| self.dirs.contains_key(wd));
     }
 
     fn collect(&mut self, batch: &mut Batch, event: Event) {
         if event.flags.contains(ReadFlags::QUEUE_OVERFLOW) {
             batch.overflow = true;
+            // The overflow may have dropped a queued `IGNORED`; the rebuild it
+            // triggers resyncs the watches, so no retired descriptor is awaited.
+            self.retired.clear();
             return;
         }
         if event.flags.contains(ReadFlags::IGNORED) {
+            if self.retired.contains_key(&event.wd) {
+                let drained = {
+                    let pending = self.retired.get_mut(&event.wd).unwrap();
+                    *pending -= 1;
+                    *pending == 0
+                };
+                if drained {
+                    self.retired.remove(&event.wd);
+                }
+                return;
+            }
             self.dirs.remove(&event.wd);
             self.ids.remove(&event.wd);
+            return;
+        }
+        if self.retired.contains_key(&event.wd) {
             return;
         }
         let Some(dir) = self.dirs.get(&event.wd) else {
