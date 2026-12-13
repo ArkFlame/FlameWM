@@ -181,6 +181,10 @@ struct MenuRequest {
 struct PressedSlot {
     slot: usize,
     key: ItemKey,
+    /// Button that pressed. The backend emits a press only for the primary button, so a
+    /// remembered press must never gate a middle/secondary release, which has no press of
+    /// its own and may arrive after a lost primary release left this entry stale.
+    button: PointerButton,
 }
 
 /// Converts one `ARGB32` (network order) pixmap to straight RGBA8 for the UI document.
@@ -523,6 +527,7 @@ impl TrayHost {
                         self.item_for_slot(slot).map(|(key, _)| PressedSlot {
                             slot,
                             key: key.clone(),
+                            button: PointerButton::from_raw_x(event.action.button),
                         })
                     })
             } else {
@@ -561,10 +566,13 @@ impl TrayHost {
         };
         // The registry can change while the button is held: an item may exit or reorder, so the
         // slot now holds a different item than the one pressed. Consume the release without
-        // acting on the replacement.
+        // acting on the replacement. Only a release of the button that pressed counts: a
+        // middle/secondary release has no press of its own, so a stale primary press (its
+        // release lost) must not suppress it, and a press on another slot must not retarget
+        // this release onto that slot's replacement.
         if let Some(pressed) = pressed
-            && pressed.slot == slot
-            && &pressed.key != key
+            && pressed.button == button
+            && (pressed.slot != slot || &pressed.key != key)
         {
             return true;
         }
