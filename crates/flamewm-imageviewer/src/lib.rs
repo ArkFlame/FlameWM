@@ -229,7 +229,18 @@ impl App {
         if self.images.len() <= 1 {
             return Ok(());
         }
-        self.index = view::step_index(self.images.len(), self.index, forward);
+        let index = view::step_index(self.images.len(), self.index, forward);
+        self.navigate_to(index, doc)
+    }
+
+    fn navigate_to(&mut self, index: usize, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        if self.images.len() <= 1 {
+            return Ok(());
+        }
+        if self.index == index {
+            return Ok(());
+        }
+        self.index = index;
         self.load();
         self.paint(doc)
     }
@@ -434,6 +445,8 @@ impl App {
             "escape" | "esc" => quit(),
             "left" | "up" | "pageup" => return self.navigate(false, doc),
             "right" | "down" | "pagedown" | "space" => return self.navigate(true, doc),
+            "home" => return self.navigate_to(0, doc),
+            "end" => return self.navigate_to(self.images.len().saturating_sub(1), doc),
             _ => match key.text.as_deref() {
                 Some("+" | "=") => self.zoom_to(self.zoom * view::ZOOM_STEP, center)?,
                 Some("-" | "_") => self.zoom_to(self.zoom / view::ZOOM_STEP, center)?,
