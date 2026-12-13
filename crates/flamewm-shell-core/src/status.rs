@@ -167,7 +167,21 @@ impl NetworkQuery {
 
     #[must_use]
     pub fn matches_needle(needle: &str, label: &str) -> bool {
-        needle.is_empty() || label.to_lowercase().contains(needle)
+        if needle.is_empty() {
+            return true;
+        }
+        // ASCII fast path: case-insensitive byte compare, no allocation.
+        // Non-ASCII keeps the Unicode `to_lowercase` path unchanged.
+        if needle.is_ascii() && label.is_ascii() {
+            if needle.len() > label.len() {
+                return false;
+            }
+            return label
+                .as_bytes()
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+        }
+        label.to_lowercase().contains(needle)
     }
 }
 
