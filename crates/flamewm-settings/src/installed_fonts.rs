@@ -101,9 +101,25 @@ pub(crate) enum PickerRow {
 /// System-wide font directories, seeded first in `font_directories`.
 const SYSTEM_FONT_DIRECTORIES: [&str; 2] = ["/usr/share/fonts", "/usr/local/share/fonts"];
 
+/// Canonical spellings of the system seeds, computed once: the seed
+/// directories are constants, so their canonical forms never change.
+fn canonical_system_font_directories() -> &'static [PathBuf; 2] {
+    static SEEDS: std::sync::OnceLock<[PathBuf; 2]> = std::sync::OnceLock::new();
+    SEEDS.get_or_init(|| {
+        [
+            canonical_any(Path::new(SYSTEM_FONT_DIRECTORIES[0])),
+            canonical_any(Path::new(SYSTEM_FONT_DIRECTORIES[1])),
+        ]
+    })
+}
+
 /// Group of a font file: `~/.fonts`, `~/.local/share/fonts` (or `XDG_DATA_HOME/fonts`), otherwise System.
 /// A user root that aliases a system seed (e.g. `XDG_DATA_HOME=/usr/share`) is dropped by the canonical
 /// dedup in `font_directories` in favour of the seed, so its files stay System rather than LocalShare.
+/// The lexical seed check alone missed aliases spelled through a symlink or `..`: the local root then
+/// grouped system faces as LocalShare, and an `fc-list` path spelled canonically missed a local root
+/// spelled through a symlinked prefix. Folder-scan paths keep the retained seed spelling and already
+/// matched lexically, so only the alias spellings need the canonical comparison below.
 pub(crate) fn group_for_path(
     path: &Path,
     home: Option<&Path>,
@@ -118,13 +134,24 @@ pub(crate) fn group_for_path(
         Some(data_home) => Some(data_home.join("fonts")),
         None => home.map(|home| home.join(".local/share/fonts")),
     };
-    match local {
-        Some(local)
-            if path.starts_with(&local)
-                && !SYSTEM_FONT_DIRECTORIES
-                    .iter()
-                    .any(|directory| local.as_path() == Path::new(directory)) =>
-        {
+    let seeds = canonical_system_font_directories();
+    if let Some(local) = &local
+        && path.starts_with(local)
+    {
+        return if seeds.contains(&canonical_any(local)) {
+            FontGroup::System
+        } else {
+            FontGroup::LocalShare
+        };
+    }
+    let canonical_path = canonical_any(path);
+    if let Some(home) = home
+        && canonical_path.starts_with(canonical_any(&home.join(".fonts")))
+    {
+        return FontGroup::DotFonts;
+    }
+    match local.as_ref().map(|local| canonical_any(local)) {
+        Some(local) if canonical_path.starts_with(&local) && !seeds.contains(&local) => {
             FontGroup::LocalShare
         }
         _ => FontGroup::System,
