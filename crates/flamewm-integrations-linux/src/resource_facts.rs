@@ -31,6 +31,9 @@ pub struct TrackedUnit {
     pub visibility_known: bool,
     /// Whether the supervisor has applied and acknowledged the weight policy.
     pub weight_applied: bool,
+    /// Whether this unit carries one of our quota leases. Until a confirmed clear removes the
+    /// lease, the leaf's own `cpu.max` may be our cap, not shared capacity.
+    pub quota_leased: bool,
 }
 
 /// Produces unit facts only for tracked units whose identity is re-proven at query time.
@@ -88,7 +91,7 @@ impl LinuxFactSource {
         }
         let mut capacity: Option<f64> = None;
         for item in &self.tracked {
-            let cores = cgroup_capacity(&item.unit.cgroup_identity)?;
+            let cores = cgroup_capacity(&item.unit.cgroup_identity, item.quota_leased)?;
             capacity = Some(capacity.map_or(cores, |current| current.min(cores)));
         }
         capacity
@@ -157,12 +160,11 @@ pub fn isolated_member(unit: &UnitId) -> Option<ProcessIdentity> {
     if members.next().is_some() {
         return None;
     }
-    let has_child_group = fs::read_dir(&dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
-    if has_child_group {
-        return None;
+    for entry in fs::read_dir(&dir).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_dir() {
+            return None;
+        }
     }
     read_identity(pid).ok()
 }
@@ -177,13 +179,19 @@ pub fn read_usage(identity: &str) -> Option<u64> {
 }
 
 /// Effective capacity of one cgroup in logical cores: its cpuset, bounded by every finite
-/// `cpu.max` from the cgroup up to, but excluding, the root. Any unreadable level yields `None`.
-fn cgroup_capacity(identity: &str) -> Option<f64> {
+/// `cpu.max` from the cgroup up to, but excluding, the root. `own_quota` excludes the leaf's own
+/// limit, which is this sampler's cap once it holds a lease: counting it back would shrink the
+/// budget below the floor that admitted the cap and release it. Any unreadable level yields
+/// `None`.
+fn cgroup_capacity(identity: &str, own_quota: bool) -> Option<f64> {
     let leaf = cgroup_dir(identity)?;
     let cpus = cpu_count(&fs::read_to_string(leaf.join("cpuset.cpus.effective")).ok()?)?;
     let root = Path::new(CGROUP_ROOT);
     let mut capacity = f64::from(cpus);
     let mut dir = leaf.as_path();
+    if own_quota && dir != root {
+        dir = dir.parent()?;
+    }
     while dir != root {
         let text = fs::read_to_string(dir.join("cpu.max")).ok()?;
         if let Some(cores) = parse_cpu_max(&text)? {
@@ -197,6 +205,7 @@ fn cgroup_capacity(identity: &str) -> Option<f64> {
 /// Counts the CPUs in a cpuset list such as `0-3,8`. Malformed or empty lists yield `None`.
 fn cpu_count(text: &str) -> Option<u32> {
     let mut total: u32 = 0;
+    let mut previous_high = None;
     for part in text.trim().split(',') {
         let (low, high) = match part.split_once('-') {
             Some((low, high)) => (low.parse::<u32>().ok()?, high.parse::<u32>().ok()?),
@@ -205,10 +214,12 @@ fn cpu_count(text: &str) -> Option<u32> {
                 (single, single)
             }
         };
-        if high < low {
+        if previous_high.is_some_and(|previous| low <= previous) {
             return None;
         }
-        total = total.checked_add(high - low + 1)?;
+        let span = high.checked_sub(low)?.checked_add(1)?;
+        total = total.checked_add(span)?;
+        previous_high = Some(high);
     }
     (total > 0).then_some(total)
 }

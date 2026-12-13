@@ -461,6 +461,9 @@ impl Runner {
             .is_none_or(|stamp| stamp.session != snapshot.session);
         if new_session {
             // A replaced coordinator cannot hold leases: no lease is ever created without a gate.
+            // Quota leases outlive their sampler unless released here, so no cap stays applied
+            // with no owner to clear it.
+            self.release_quotas();
             self.coordinator = Some(Coordinator::new(
                 snapshot.session.clone(),
                 DEMOTION_MS,
@@ -660,6 +663,7 @@ impl Runner {
                 lease.confirmed == Some(lease.target)
                     && self.targets.get(&id) == Some(&lease.target)
             });
+            let quota_leased = self.quotas.contains_key(&id);
             let accepted = self.facts.track(TrackedUnit {
                 unit: id.clone(),
                 member,
@@ -667,6 +671,7 @@ impl Runner {
                 exclusive: true,
                 visibility_known: true,
                 weight_applied,
+                quota_leased,
             });
             if accepted {
                 self.tracked.insert(id);
@@ -1279,11 +1284,9 @@ impl Runner {
         actions
     }
 
-    /// Restores every lease and waits, bounded, for the restorations to complete.
-    fn settle_restores(&mut self) {
-        self.targets.clear();
-        // Shutdown must not start new caps: a requested or applied quota is moved to releasing, so
-        // a read or write still in flight completes into a clear rather than a new cap.
+    /// Moves every requested or applied quota to releasing, so no cap outlives the sampler that
+    /// admitted it. The sampler is dropped at shutdown and replaced on a new session.
+    fn release_quotas(&mut self) {
         for entry in self
             .quotas
             .values_mut()
@@ -1292,6 +1295,14 @@ impl Runner {
             entry.phase = QuotaPhase::Releasing;
             entry.retry_after_ms = 0;
         }
+    }
+
+    /// Restores every lease and waits, bounded, for the restorations to complete.
+    fn settle_restores(&mut self) {
+        self.targets.clear();
+        // Shutdown must not start new caps: a requested or applied quota is moved to releasing, so
+        // a read or write still in flight completes into a clear rather than a new cap.
+        self.release_quotas();
         let deadline = self
             .now_us()
             .saturating_add(u64::try_from(RESTORE_DEADLINE.as_micros()).unwrap_or(u64::MAX));
