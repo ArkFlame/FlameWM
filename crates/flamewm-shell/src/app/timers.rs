@@ -91,8 +91,19 @@ fn minute_chain_schedule(
             minute_chain_schedule(&next_handle, &next_due, id);
         },
     );
-    if registered.is_err() {
-        minute_chain_disarm();
+    if let Err(error) = registered {
+        eprintln!(
+            "flamewm-shell: minute clock chain registration failed (nonfatal, retries next tick): {error:?}"
+        );
+        // Disarm only this chain (a newer one must survive), so the next tick's
+        // `minute_chain_arm` retries; the shell `clock_next_at` deadline guarantees
+        // that tick even while registration keeps failing.
+        MINUTE_CHAIN.with(|chain| {
+            let (live, last) = chain.get();
+            if live == id {
+                chain.set((0, last));
+            }
+        });
     }
 }
 
