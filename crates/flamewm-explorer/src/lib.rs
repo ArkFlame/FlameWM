@@ -1028,23 +1028,35 @@ pub fn fill_sidebar_rows(rows:&mut Vec<SidebarRow>, places:&[Place]) {
         }
     }
 }
+/// The real home directory when `$HOME` is absolute, non-empty and an existing directory.
 #[must_use]
-pub fn home_dir() -> PathBuf {
+pub fn home_dir_opt() -> Option<PathBuf> {
     // The home directory of a session does not change, so the `is_dir` probe runs once instead
     // of on every sidebar rebuild and path edit. A home that is currently absent (an unmounted
     // network home) is not cached, so a later call after the mount appears still resolves it.
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Some(home) = HOME.get() { return home.clone(); }
-    if let Some(home) = flamewm_api::paths::home_dir()
-        && home.is_dir() {
-            let _ = HOME.set(home.clone());
-            return home;
-        }
-    PathBuf::from("/")
+    if let Some(home) = HOME.get() { return Some(home.clone()); }
+    let home = flamewm_api::paths::home_dir().filter(|home|home.is_dir())?;
+    let _ = HOME.set(home.clone());
+    Some(home)
 }
-/// XDG config root (`XDG_CONFIG_HOME`, else `~/.config`).
-fn config_base(home:&Path) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map_or_else(||home.join(".config"), PathBuf::from)
+#[must_use]
+pub fn home_dir() -> PathBuf {
+    // Navigation fallback only: callers that write or relativize paths must use
+    // `home_dir_opt`, or the synthetic `/` joins `/.config` and labels every path `~`.
+    home_dir_opt().unwrap_or_else(||PathBuf::from("/"))
+}
+/// True for the synthetic `/` from `home_dir` when no real home directory exists.
+fn synthetic_home(home:&Path) -> bool {
+    home==Path::new("/") && home_dir_opt().is_none()
+}
+/// XDG config root: absolute `$XDG_CONFIG_HOME`, else `~/.config` of a real home.
+fn config_base(home:&Path) -> Option<PathBuf> {
+    if let Some(value)=std::env::var_os("XDG_CONFIG_HOME").filter(|value|!value.is_empty()) {
+        let path=PathBuf::from(value);
+        if path.is_absolute() {return Some(path);}
+    }
+    if synthetic_home(home) {None} else {Some(home.join(".config"))}
 }
 /// One read of `user-dirs.dirs`; the sidebar resolves every user directory from the same text.
 fn user_dirs_text(config:&Path) -> String {fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default()}
@@ -1065,7 +1077,7 @@ fn user_dir_from(content:&str,name:&str,fallback:&str,home:&Path) -> PathBuf {
 pub fn add_bookmark(path:&Path,home:&Path)->io::Result<()> {
     use std::fs::OpenOptions;
     use std::os::unix::ffi::OsStrExt;
-    let base=config_base(home);
+    let base=config_base(home).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"no home directory or absolute XDG_CONFIG_HOME"))?;
     let dest=base.join("gtk-3.0/bookmarks");
     let escaped=path.as_os_str().as_bytes().iter().copied().map(|b|if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
     let uri=format!("file://{escaped}");
@@ -1105,14 +1117,18 @@ fn base_places(home:&Path) -> Vec<Place> {
     // One config-root and one `user-dirs.dirs` read for the whole sidebar build; each user
     // directory used to open and parse the same file again.
     let config=config_base(home);
-    let user_dirs=user_dirs_text(&config);
+    let user_dirs=config.as_deref().map_or_else(String::new,user_dirs_text);
     let mut places=Vec::with_capacity(16);
-    places.push(favorite("Home",home.to_path_buf(),"home"));
-    for (id,name,dir,icon) in [("DESKTOP","Desktop","Desktop","desktop"),("DOCUMENTS","Documents","Documents","documents"),("DOWNLOAD","Downloads","Downloads","downloads"),("MUSIC","Music","Music","music"),("PICTURES","Pictures","Pictures","pictures"),("VIDEOS","Videos","Videos","videos")] {
-        places.push(favorite(name,user_dir_from(&user_dirs,id,dir,home),icon));
+    // No real home: skip Home and the `<home>/Desktop`-style fallbacks (which would be
+    // `/Desktop` etc.); Local Disk below still gives an absolute starting point.
+    if !synthetic_home(home) {
+        places.push(favorite("Home",home.to_path_buf(),"home"));
+        for (id,name,dir,icon) in [("DESKTOP","Desktop","Desktop","desktop"),("DOCUMENTS","Documents","Documents","documents"),("DOWNLOAD","Downloads","Downloads","downloads"),("MUSIC","Music","Music","music"),("PICTURES","Pictures","Pictures","pictures"),("VIDEOS","Videos","Videos","videos")] {
+            places.push(favorite(name,user_dir_from(&user_dirs,id,dir,home),icon));
+        }
     }
     places.push(Place{name:"Local Disk".into(),path:PathBuf::from("/"),removable:false,group:PlaceGroup::Devices,icon:"drive",device:None});
-    if let Ok(source)=fs::read_to_string(config.join("gtk-3.0/bookmarks")) {
+    if let Some(config)=config && let Ok(source)=fs::read_to_string(config.join("gtk-3.0/bookmarks")) {
         for line in source.lines().take(128) {
             let mut words=line.splitn(2,' ');
             if let Some(path)=words.next().and_then(unescape_uri).filter(|p|probe::is_dir(p)) {
@@ -1302,6 +1318,7 @@ pub fn move_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
 }
 #[must_use] pub fn display_location(path:&Path, home:&Path)->String {
     if let Some(url)=remote::url_of(path) {return remote::display_text(&url);}
+    if synthetic_home(home) {return path.display().to_string();}
     if path==home {return "~".into();}
     if let Ok(rest)=path.strip_prefix(home) {return format!("~/{}",rest.display());}
     path.display().to_string()
@@ -1309,8 +1326,11 @@ pub fn move_entry(from: &Path, to: &Path, cancel: &jobs::CancellationToken,
 pub enum AddressTarget { Local(PathBuf), Remote(flamewm_remote_fs::Url), ExternalUri(String) }
 pub fn parse_address(text:&str, home:&Path)->Result<AddressTarget,String> {
     let trimmed=text.trim();
-    if trimmed=="~" {return Ok(AddressTarget::Local(home.to_path_buf()));}
-    if let Some(rest)=trimmed.strip_prefix("~/") {return Ok(AddressTarget::Local(home.join(rest)));}
+    if trimmed=="~" || trimmed.starts_with("~/") {
+        if synthetic_home(home) {return Err("Home directory is not available".to_owned());}
+        if trimmed=="~" {return Ok(AddressTarget::Local(home.to_path_buf()));}
+        return Ok(AddressTarget::Local(home.join(trimmed.strip_prefix("~/").unwrap_or_default())));
+    }
     if trimmed.starts_with("file://") {
         return unescape_uri(trimmed).filter(|p|p.is_absolute())
             .map(AddressTarget::Local).ok_or_else(||"Invalid file URI".to_owned());

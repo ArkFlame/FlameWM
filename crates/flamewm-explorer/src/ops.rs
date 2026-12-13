@@ -87,6 +87,10 @@ pub fn validate(
 /// Shortens a directory for display: the home directory becomes `~`.
 #[must_use]
 pub fn display_location(dir: &Path, home: &Path) -> String {
+    // A synthetic `/` home (no real `$HOME`) would label every absolute path `~`.
+    if home == Path::new("/") && crate::home_dir_opt().is_none() {
+        return dir.display().to_string();
+    }
     match dir.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Ok(rest) => format!("~/{}", rest.display()),

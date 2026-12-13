@@ -410,9 +410,14 @@ pub(crate) fn scan_worker(
 }
 /// Moves one path to the user's Trash and returns the restorable journal entry.
 pub(crate) fn trash_one(path: &Path) -> std::io::Result<Undo> {
-    let home = home_dir();
-    let data =
-        std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+    let home = home_dir_opt()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home directory"))?;
+    // Relative or empty `XDG_DATA_HOME` is ignored (XDG spec); never join it under the cwd.
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
     let uid = fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| flamewm_desktop_core::trash::current_uid_from_proc(&s))
