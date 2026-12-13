@@ -139,16 +139,36 @@ impl<C: Connection> Wm<'_, C> {
                             continue;
                         };
                         let border = u32::from(self.effective_frame_border(client));
-                        let result = self.conn.configure_window(
-                            frame,
-                            &ConfigureWindowAux::new()
-                                .x(x)
-                                .y(y)
-                                .border_width(border)
-                                .width(w.max(1) as u32)
-                                .height(h.max(1) as u32),
-                        );
-                        if let Some(probe) = self.resize_probe.as_mut()
+                        // Same dedup `apply_frame_geometry` owns: a toggle (Alt+Enter included)
+                        // whose frame rect+border are already on the window repeats only the
+                        // ConfigureNotify churn, so skip the native configure. The commit and
+                        // extents publish below still run. A resize probe keeps its entries.
+                        let frame_payload = (x, y, w.max(1) as u32, h.max(1) as u32, border);
+                        let probe_active = self
+                            .resize_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.client == client);
+                        let unchanged = !probe_active
+                            && self.frame_payload_unchanged(client, frame_payload);
+                        let result = if unchanged {
+                            Ok(())
+                        } else {
+                            let result = self.conn.configure_window(
+                                frame,
+                                &ConfigureWindowAux::new()
+                                    .x(x)
+                                    .y(y)
+                                    .border_width(border)
+                                    .width(w.max(1) as u32)
+                                    .height(h.max(1) as u32),
+                            );
+                            if result.is_ok() {
+                                self.note_frame_payload(client, Some(frame_payload), None);
+                            }
+                            result
+                        };
+                        if !unchanged
+                            && let Some(probe) = self.resize_probe.as_mut()
                             && probe.client == client
                         {
                             let outcome = match &result {
@@ -162,13 +182,15 @@ impl<C: Connection> Wm<'_, C> {
                             }
                             probe.native_last = Some(detail);
                         }
-                        emit_native_configure(
-                            flamewm_debug::WM_FRAME_GEOMETRY_RESIZE_NATIVE,
-                            client,
-                            frame,
-                            || format!("effect=ConfigureFrameRoot rect=({x},{y},{w},{h})"),
-                            &result,
-                        );
+                        if !unchanged {
+                            emit_native_configure(
+                                flamewm_debug::WM_FRAME_GEOMETRY_RESIZE_NATIVE,
+                                client,
+                                frame,
+                                || format!("effect=ConfigureFrameRoot rect=({x},{y},{w},{h})"),
+                                &result,
+                            );
+                        }
                         result?;
                         if live_resize {
                             self.resize_configure_at = Some(now);
@@ -198,6 +220,12 @@ impl<C: Connection> Wm<'_, C> {
                         move_counters().record_committed(1);
                     }
                     FrameEffect::ConfigureClientLocal { x, y, w, h } => {
+                        // Mirror of the frame dedup above: skip only an exact repeat of the
+                        // client rect the shared cache last confirmed on the window.
+                        let client_payload = (x, y, w.max(1), h.max(1));
+                        if self.client_payload_unchanged(client, client_payload) {
+                            continue;
+                        }
                         let result = self.conn.configure_window(
                             client,
                             &ConfigureWindowAux::new()
@@ -214,6 +242,7 @@ impl<C: Connection> Wm<'_, C> {
                             &result,
                         );
                         result?;
+                        self.note_frame_payload(client, None, Some(client_payload));
                     }
                     FrameEffect::LayoutInput => {
                         self.layout_input_children(client)?;
@@ -326,7 +355,62 @@ impl<C: Connection> Wm<'_, C> {
                 RootRect::new(x, y, restore.w.max(1), restore.h.max(1));
         }
         state.outer = crate::client::root_to_rect(next);
+        // The move just put the frame at (x, y): refresh the cached payload's origin so a
+        // later identical ConfigureFrameRoot cannot skip back to the pre-move position.
+        if let Some((frame_payload, _)) = state.frame_configured.as_mut() {
+            frame_payload.0 = x;
+            frame_payload.1 = y;
+        }
         session.placement.current = next;
+    }
+
+    /// Whether the shared frame-configure cache last confirmed this exact frame payload
+    /// (x, y, w, h, border) on the client's frame window.
+    fn frame_payload_unchanged(
+        &self,
+        client: Window,
+        payload: (i32, i32, u32, u32, u32),
+    ) -> bool {
+        self.clients.get(&client).is_some_and(|state| {
+            state
+                .frame_configured
+                .is_some_and(|(frame, _)| frame == payload)
+        })
+    }
+
+    /// Whether the shared frame-configure cache last confirmed this exact client-local
+    /// payload (x, y, w, h) on the client window.
+    fn client_payload_unchanged(
+        &self,
+        client: Window,
+        payload: (i32, i32, u32, u32),
+    ) -> bool {
+        self.clients.get(&client).is_some_and(|state| {
+            state
+                .frame_configured
+                .is_some_and(|(_, client_payload)| client_payload == payload)
+        })
+    }
+
+    /// Records one confirmed configure half in the cache `apply_frame_geometry` owns, so
+    /// the effects path and that path dedup against the same last-sent geometry. An
+    /// unknown half keeps a zero sentinel that no real payload (w/h >= 1) can match.
+    fn note_frame_payload(
+        &mut self,
+        client: Window,
+        frame: Option<(i32, i32, u32, u32, u32)>,
+        client_payload: Option<(i32, i32, u32, u32)>,
+    ) {
+        let Some(state) = self.clients.get_mut(&client) else {
+            return;
+        };
+        let (frame_part, client_part) = state
+            .frame_configured
+            .unwrap_or(((0, 0, 0, 0, 0), (0, 0, 0, 0)));
+        state.frame_configured = Some((
+            frame.unwrap_or(frame_part),
+            client_payload.unwrap_or(client_part),
+        ));
     }
 
     pub(super) fn commit_frame_rect(&mut self, client: Window, x: i32, y: i32, w: i32, h: i32) {
