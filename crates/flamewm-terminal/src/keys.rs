@@ -89,7 +89,7 @@ pub fn shortcut(key: &str, mods: Mods) -> Option<Shortcut> {
         (true, false, "tab") => Some(Shortcut::NextTab),
         (true, true, "tab" | "iso_left_tab") => Some(Shortcut::PreviousTab),
         (true, false, ",") => Some(Shortcut::Settings),
-        (true, false, "=" | "+") => Some(Shortcut::FontLarger),
+        (true, _, "=" | "+") => Some(Shortcut::FontLarger),
         (true, false, "-") => Some(Shortcut::FontSmaller),
         (true, false, "0") => Some(Shortcut::FontReset),
         // Plain F2/F3/F4 are tabs; every other F-key (and any modified one) reaches the child.

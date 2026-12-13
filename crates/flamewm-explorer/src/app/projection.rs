@@ -683,6 +683,8 @@ impl ExplorerApp {
                 drag_status=format!("Drop into {} · Move (Ctrl to copy)",folder.file_name().unwrap_or_default().to_string_lossy());
                 &drag_status
             } else {"Drag onto a folder to move · Hold Ctrl to copy"}
+        } else if self.activity.is_none() && self.model.status.is_empty() && self.search_rows.is_none() && tab.search.is_empty() && tab.entries.is_empty() {
+            "This folder is empty"
         } else {self.activity.as_deref().unwrap_or(self.model.status.as_str())};
         doc.text_ref("status-message",status)?;
         let count=cached_count(tab.entries.len(),tab.selected_paths.len());
