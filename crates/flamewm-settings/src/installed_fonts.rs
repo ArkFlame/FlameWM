@@ -113,6 +113,53 @@ fn canonical_system_font_directories() -> &'static [PathBuf; 2] {
     })
 }
 
+/// Canonical spellings of the user roots for one `(home, xdg_data_home)` pair.
+///
+/// `group_for_path` runs per font file (the folder scan is capped by entry
+/// count, `fc-list` by face count), and most files are system faces that miss
+/// both lexical user roots. Without this cache every such file re-canonicalized
+/// the same two roots — two extra `canonicalize` walks per file on top of its
+/// own path canonicalization. The roots are fixed for one enumeration (the
+/// seeds above are cached the same way), so they are resolved once per pair;
+/// a different pair recomputes. Only the per-file path still canonicalizes,
+/// which the alias check needs for that file's own spelling.
+#[derive(Clone)]
+struct CanonicalRoots {
+    dot_fonts: Option<PathBuf>,
+    local: Option<PathBuf>,
+    canonical_dot_fonts: Option<PathBuf>,
+    canonical_local: Option<PathBuf>,
+    local_is_seed: bool,
+}
+
+fn canonical_roots(dot_fonts: Option<PathBuf>, local: Option<PathBuf>) -> CanonicalRoots {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<Option<CanonicalRoots>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(roots) = cached.as_ref()
+        && roots.dot_fonts == dot_fonts
+        && roots.local == local
+    {
+        return roots.clone();
+    }
+    let canonical_local = local.as_deref().map(canonical_any);
+    let roots = CanonicalRoots {
+        local_is_seed: canonical_local
+            .as_ref()
+            .is_some_and(|canonical| canonical_system_font_directories().contains(canonical)),
+        canonical_dot_fonts: dot_fonts.as_deref().map(canonical_any),
+        canonical_local,
+        dot_fonts,
+        local,
+    };
+    *cached = Some(roots.clone());
+    roots
+}
+
 /// Group of a font file: `~/.fonts`, `~/.local/share/fonts` (or `XDG_DATA_HOME/fonts`), otherwise System.
 /// A user root that aliases a system seed (e.g. `XDG_DATA_HOME=/usr/share`) is dropped by the canonical
 /// dedup in `font_directories` in favour of the seed, so its files stay System rather than LocalShare.
@@ -134,24 +181,26 @@ pub(crate) fn group_for_path(
         Some(data_home) => Some(data_home.join("fonts")),
         None => home.map(|home| home.join(".local/share/fonts")),
     };
-    let seeds = canonical_system_font_directories();
+    let roots = canonical_roots(home.map(|home| home.join(".fonts")), local.clone());
     if let Some(local) = &local
         && path.starts_with(local)
     {
-        return if seeds.contains(&canonical_any(local)) {
+        return if roots.local_is_seed {
             FontGroup::System
         } else {
             FontGroup::LocalShare
         };
     }
     let canonical_path = canonical_any(path);
-    if let Some(home) = home
-        && canonical_path.starts_with(canonical_any(&home.join(".fonts")))
+    if let Some(canonical_dot_fonts) = &roots.canonical_dot_fonts
+        && canonical_path.starts_with(canonical_dot_fonts)
     {
         return FontGroup::DotFonts;
     }
-    match local.as_ref().map(|local| canonical_any(local)) {
-        Some(local) if canonical_path.starts_with(&local) && !seeds.contains(&local) => {
+    match &roots.canonical_local {
+        Some(canonical_local)
+            if canonical_path.starts_with(canonical_local) && !roots.local_is_seed =>
+        {
             FontGroup::LocalShare
         }
         _ => FontGroup::System,
