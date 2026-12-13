@@ -445,7 +445,32 @@ fn panel_context_is_current(placement: &PanelPlacementContext, snapshot: &ShellS
 /// may both be zero), so equality is over the full output and panel
 /// content: a rotation or mode change at an unchanged counter still
 /// invalidates the popup instead of being skipped as an equal-counter hit.
+///
+/// Callers invoke this only from the drift-gated `resync_panel_geometry`
+/// path with an active popup, never per frame. Cheap placement scalars are
+/// still compared first so ordinary move/rotate/mode/edge drift rejects
+/// without walking `OutputSnapshot` strings and the `modes` vector; the
+/// full derived equality below remains the fallback that catches any
+/// identity or mode-list change behind otherwise-equal scalars.
 fn popup_context_unchanged(current: &PanelPlacementContext, next: &PanelPlacementContext) -> bool {
+    let (out, next_out) = (&current.output, &next.output);
+    let (panel, next_panel) = (&current.panel, &next.panel);
+    if out.id != next_out.id
+        || out.connected != next_out.connected
+        || out.primary != next_out.primary
+        || out.geometry != next_out.geometry
+        || out.current_mode != next_out.current_mode
+        || out.shell_scale_percent != next_out.shell_scale_percent
+        || out.rotation != next_out.rotation
+        || panel.output != next_panel.output
+        || panel.edge != next_panel.edge
+        || panel.logical_size != next_panel.logical_size
+        || panel.visible != next_panel.visible
+        || panel.geometry != next_panel.geometry
+        || panel.window != next_panel.window
+    {
+        return false;
+    }
     current.output == next.output && current.panel == next.panel
 }
 
