@@ -36,6 +36,7 @@ PUSH 40-43: succeeded through `2661bcc` (recents load/bounds, UPower idempotent)
 PUSH 44-45: succeeded through `2ef721f` (GetAll timeout, trimmed cache key).
 PUSH 46-47: succeeded through `e6b3cff` (trim equivalence, finder trim reuse).
 PUSH 48-51: succeeded through `9e83139` (match-rule pinning, finder keys).
+PUSH 52-55: succeeded through `32f1efa` (finder narrows, NM path pins).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 
 ## V24 active lanes (first pool)
