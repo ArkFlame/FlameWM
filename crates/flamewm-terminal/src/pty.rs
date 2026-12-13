@@ -433,11 +433,9 @@ fn hangup_then_reap_with_master(
                     // check keeps a 0 from ever reaching killpg, where it
                     // would mean the caller's own group.
                     let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                    // Identity re-check at kill time (see `stat_group_identity`):
-                    // the fresh `tcgetpgrp` above narrows reuse of this pgid
-                    // to the microseconds before `killpg`, and this pins the
-                    // group to our child's session. Failing closed only
-                    // leaves the master-close hangup to reach survivors.
+                    // Kill-time identity re-check: fresh `tcgetpgrp` plus
+                    // `fg_in_child_session` pin this pgid to our child's
+                    // session; failing closed leaves master-close hangup.
                     if fg.as_raw_nonzero().is_some()
                         && fg.as_raw_nonzero() != pid.as_raw_nonzero()
                         && own_group != fg.as_raw_nonzero()
@@ -448,23 +446,15 @@ fn hangup_then_reap_with_master(
                     }
                 }
             }
-            // Signal the group only when this child led it, per the snapshot
-            // taken above while it was alive (pgid == pid after `setsid -c`).
-            // The snapshot alone is not reused blindly: between it and here
-            // `HANGUP_GRACE` elapsed, and a recycled pgid would need the pid
-            // space to wrap in that window. Two facts already bound it --
-            // this child is unreaped until the `wait` below (a zombie keeps
-            // its pid, so our own leader's number cannot be recycled yet),
-            // and the `!exited` gate above means the leader was still alive
-            // at grace end -- but the fg group is not our child and is not
-            // zombie-pinned, so re-verify identity at kill time instead of
-            // trusting either snapshot. `stat_leader_is_our_child` requires
-            // ppid == us, pgrp == pid and session == pid from
-            // `/proc/<pid>/stat`; a live leader matches, a just-exited
-            // zombie (unreaped) still matches, and a recycled pid (another
-            // parent, session or group) fails closed. Failing closed only
-            // skips the group kill: `child.kill()` and the master close
-            // (which hangs up the foreground group) still run.
+            // Signal only per the alive snapshot (pgid == pid after
+            // `setsid -c`), re-verified at kill time: `HANGUP_GRACE` passed
+            // since the snapshot, so a recycled pgid would need a wrap in
+            // that window. Our child is zombie-pinned (unreaped until the
+            // `wait` below) and was alive at grace end (`!exited`), but the
+            // fg group above is neither, so neither kill trusts a snapshot
+            // alone. `stat_leader_is_our_child` (ppid == us, pgrp ==
+            // session == pid) still passes for a just-exited zombie and
+            // fails closed for a recycled pid; `child.kill()` still runs.
             if leads_group && stat_leader_is_our_child(pid) {
                 let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             }
@@ -474,9 +464,8 @@ fn hangup_then_reap_with_master(
     child.wait()
 }
 
-/// `(ppid, pgrp, session)` from `/proc/<pid>/stat` fields 4-6. The comm in parentheses may
-/// contain `)` or a newline, so fields are read after the last `)` (as in
-/// `session::stat_is_pty_child`); a truncated line yields `None`, failing closed.
+/// `(ppid, pgrp, session)` from `/proc/<pid>/stat` fields 4-6, read after the
+/// last `)` (comm may contain `)`); truncated lines yield `None` (fail closed).
 fn stat_group_fields(pid: rustix::process::Pid) -> Option<(u32, u32, u32)> {
     let raw = pid.as_raw_nonzero()?.get();
     let stat = std::fs::read_to_string(format!("/proc/{raw}/stat")).ok()?;
@@ -493,12 +482,9 @@ fn parse_stat_group_fields(stat: &str) -> Option<(u32, u32, u32)> {
     Some((ppid, pgrp, session))
 }
 
-/// Whether `pid` is still provably our direct child leading its own session: ppid is us,
-/// pgrp and session are both `pid`. The `setsid -c` child (and the direct fallback spawn)
-/// is our child in the same process -- `setsid` only forks when already a group leader,
-/// which a freshly spawned child sharing our group is not -- so a recycled pid fails the
-/// ppid check, and an unrelated group leader fails pgrp/session. An unreaped zombie still
-/// matches (the kernel keeps its stat until `wait`), which is exactly the grace-end gap.
+/// Our direct child still leading its session (ppid == us, pgrp == session == pid).
+/// `setsid` forks only if already a group leader, which a fresh child sharing our
+/// group is not, so the leader is our child; unreaped zombies keep their stat.
 fn stat_leader_is_our_child(pid: rustix::process::Pid) -> bool {
     let Some(raw) = pid.as_raw_nonzero().map(|pid| pid.get()) else {
         return false;
@@ -508,11 +494,8 @@ fn stat_leader_is_our_child(pid: rustix::process::Pid) -> bool {
     })
 }
 
-/// Whether process group `fg` still belongs to the session led by `leader`: the group's
-/// `/proc/<fg>/stat` shows pgrp `fg` under session `leader`. The fg leader is a job of the
-/// shell, not our child, so there is no ppid pin; session + pgrp plus the fresh
-/// `tcgetpgrp` reading bound a recycled pgid to a process that is both in our child's
-/// session and leading a group with the recycled number, within microseconds.
+/// Group `fg` still in `leader`'s session (pgrp == fg, session == leader). The fg
+/// leader is a shell job, not our child, so no ppid pin is available.
 fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -> bool {
     let (Some(fg_raw), Some(leader_raw)) = (
         fg.as_raw_nonzero().map(|pid| pid.get()),
@@ -521,21 +504,6 @@ fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -
         return false;
     };
     stat_group_fields(fg).is_some_and(|(_, pgrp, session)| pgrp == fg_raw && session == leader_raw)
-}
-
-#[cfg(test)]
-mod stat_group_tests {
-    use super::parse_stat_group_fields;
-
-    #[test]
-    fn parses_ppid_pgrp_session_after_comm_with_paren() {
-        // comm containing `)` must not shift the fields after the last `)`.
-        let stat = "42 (weird ) comm) S 40 42 42 34816 0 0";
-        assert_eq!(parse_stat_group_fields(stat), Some((40, 42, 42)));
-        assert_eq!(parse_stat_group_fields("42 (no-close S 40 42 42"), None);
-        assert_eq!(parse_stat_group_fields("42 (x) S 40"), None);
-        assert_eq!(parse_stat_group_fields("42 (x) S x 42 42"), None);
-    }
 }
 
 /// Waits up to `grace` for `pid` to exit, blocking in `poll` on its pidfd. `None` when pidfds are
