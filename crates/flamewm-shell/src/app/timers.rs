@@ -622,14 +622,20 @@ fn clock_boundary_delay(now_epoch_ms: u64, with_seconds: bool) -> std::time::Dur
     // Epoch milliseconds, not local fields: a DST spring-forward skipped local
     // minute simply never displays, and a fall-back repeated minute occurs
     // twice at distinct epoch seconds. The core rule already returns
-    // 1..=interval ms; the floor keeps `rearm_clock`'s
-    // `Instant::now() + delay` strictly future even if that rule changes, so
-    // a rearm can never arm a past deadline and busy-refire on the next tick.
+    // 1..=interval ms (remainder 0 yields the full interval, otherwise
+    // interval - remainder), and `now_epoch_ms` is floored by `as_millis()`,
+    // so sub-millisecond time past a boundary still yields the full interval
+    // rather than 0. The floor and cap keep `rearm_clock`'s
+    // `Instant::now() + delay` within 1..=interval even if that rule changes,
+    // so a rearm can neither arm a past deadline and busy-refire on the next
+    // tick nor skip a boundary by arming past the following one.
+    let interval_ms = if with_seconds { 1_000 } else { 60_000 };
     std::time::Duration::from_millis(flamewm_shell_core::clock::wall_clock_delay_ms(
         now_epoch_ms,
         with_seconds,
     ))
     .max(std::time::Duration::from_millis(1))
+    .min(std::time::Duration::from_millis(interval_ms))
 }
 
 /// Animation gate for a pending launch hop. `tick_dock_bounce` writes no icon position while the
