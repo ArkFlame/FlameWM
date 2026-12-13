@@ -758,6 +758,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
         }
         if let Some(service) = state.control.clone() {
             service.after_dispatch(state);
+            if let (Some(emitter), Some(snapshot)) =
+                (resource.as_mut(), service.resource_settings_update())
+            {
+                emitter.update_settings(&snapshot);
+            }
         }
         if let Some(emitter) = resource.as_mut() {
             emitter.emit(state);

@@ -205,6 +205,8 @@ pub struct Service {
     /// `PlatformHost::settings_generation` the settings-derived chrome was last applied for. `None`
     /// until the first sync, so the first sync applies everything.
     settings_sync_key: std::cell::Cell<Option<u64>>,
+    /// Settings generation last delivered to the resource emitter.
+    resource_settings_generation: std::cell::Cell<Option<u64>>,
     /// Blue-light config resolved from the settings the last applied sync read. The time of day is
     /// still resolved on every turn from this copy, so the schedule moves without a settings read.
     blue_light_config: std::cell::Cell<Option<flamewm_api::blue_light::BlueLightConfig>>,

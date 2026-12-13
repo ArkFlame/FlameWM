@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::resource_mailbox::Mailbox;
 use flamewm_api::resource_policy::{Fact, Rect, UnitId, WindowKind, WindowResourceSnapshot};
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::resource_status::{StatusCell, StatusPublisher, StatusSlot};
 use flamewm_integrations_linux::process_identity::{app_excluded, classify_scope, window_unit};
 use flamewm_integrations_linux::resource_conflicts::ResourceConflicts;
@@ -44,6 +45,8 @@ pub(crate) struct ResourceEmitter {
     scopes: ClientScopes,
     /// User game-mode exclusions, applied per window on every emit.
     exclusions: Vec<String>,
+    /// Last committed settings revision used for exclusions.
+    settings_revision: Option<u64>,
     /// Written by the runner, read by the control server through `status_publisher`.
     status: StatusSlot,
     /// Latest session lock fact from `emit`; the control server treats it as the lock source.
@@ -80,6 +83,7 @@ impl ResourceEmitter {
             runner,
             scopes: ClientScopes::default(),
             exclusions: prefs.exclusions.0.clone(),
+            settings_revision: None,
             status,
             // Unknown lock state counts as locked until the first emit reports it.
             locked: Rc::new(Cell::new(true)),
@@ -91,6 +95,25 @@ impl ResourceEmitter {
     pub(crate) fn status_publisher(&self) -> StatusPublisher {
         let locked = Rc::clone(&self.locked);
         StatusPublisher::new(Arc::clone(&self.status), Rc::new(move || locked.get()))
+    }
+
+    /// Applies exclusions only from a strictly newer committed settings snapshot.
+    pub(crate) fn update_settings(&mut self, snapshot: &SettingsSnapshot) {
+        if self
+            .settings_revision
+            .is_some_and(|revision| snapshot.revision <= revision)
+        {
+            return;
+        }
+        self.settings_revision = Some(snapshot.revision);
+        if let Some(SettingValue::Text(value)) = snapshot.values.get("gameModeExclusions") {
+            self.exclusions = value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
     }
 
     /// Builds the snapshot of the current state and posts it as the latest value. A build failure

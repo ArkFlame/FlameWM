@@ -236,6 +236,7 @@ impl Service {
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
             settings_sync_key: std::cell::Cell::new(None),
+            resource_settings_generation: std::cell::Cell::new(None),
             blue_light_config: std::cell::Cell::new(None),
         })
     }
@@ -411,6 +412,20 @@ impl Service {
         crate::debug_outputs::poll_removal(state);
         self.sync_output_scale(state);
         self.sync_write_watch(state);
+    }
+
+    /// Returns the committed settings snapshot only when its generation advances.
+    pub(crate) fn resource_settings_update(
+        &self,
+    ) -> Option<flamewm_api::settings::SettingsSnapshot> {
+        let host = self.host.borrow();
+        let generation = host.settings_generation();
+        if self.resource_settings_generation.get() == Some(generation) {
+            return None;
+        }
+        let snapshot = host.settings_snapshot();
+        self.resource_settings_generation.set(Some(generation));
+        Some(snapshot)
     }
 
     /// Arms write-readiness on the bus only while libdbus holds bytes it could not send, so an idle
