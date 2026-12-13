@@ -129,6 +129,7 @@ pub fn route_helper_event(
                 {
                     let action = network_row_action(index);
                     if let Some(request) = helper_control_request(&action, snapshot) {
+                        snapshot.network_action_error = None;
                         crate::control_actions::enqueue_network_action(
                             dispatcher, "Connect", request,
                         );
@@ -447,6 +448,7 @@ pub fn route_helper_event(
         }
         if let Some(request) = helper_control_request(action, snapshot) {
             if let Some(label) = network_action_label(action) {
+                snapshot.network_action_error = None;
                 crate::control_actions::enqueue_network_action(dispatcher, label, request);
             } else {
                 crate::control_actions::enqueue_action(dispatcher, request);

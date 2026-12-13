@@ -967,7 +967,7 @@ impl Application {
         }
         match action {
             Some(ConfirmAction::Terminate) => {
-                doc.text("confirm-text", format!("End {name} (PID {pid})?"))?;
+                doc.text("confirm-text", format!("Terminate {name} (PID {pid})?"))?;
             }
             Some(ConfirmAction::Kill) => {
                 doc.text("confirm-kill-text", format!("Force kill {name} (PID {pid})?"))?;

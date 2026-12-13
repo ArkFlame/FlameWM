@@ -304,6 +304,7 @@ struct ItemIds {
 /// of formatting one `String` per node (about two hundred allocations per reprojection).
 struct CenterIds {
     dnd_state: &'static str,
+    clear: &'static str,
     empty: &'static str,
     groups: [GroupIds; MAX_GROUP_SLOTS],
     items: [[ItemIds; MAX_ITEM_SLOTS]; MAX_GROUP_SLOTS],
@@ -313,6 +314,7 @@ fn center_ids() -> &'static CenterIds {
     static IDS: std::sync::OnceLock<CenterIds> = std::sync::OnceLock::new();
     IDS.get_or_init(|| CenterIds {
         dnd_state: "nc-dnd-state",
+        clear: "nc-clear",
         empty: "nc-empty",
         groups: std::array::from_fn(|group| {
             let g = format!("nc-group-{}", group + 1);
@@ -348,8 +350,9 @@ fn center_ids() -> &'static CenterIds {
 #[must_use]
 pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
     let ids = center_ids();
-    let mut out = Vec::with_capacity(2 + MAX_GROUP_SLOTS * (4 + MAX_ITEM_SLOTS * 12 + 2));
+    let mut out = Vec::with_capacity(3 + MAX_GROUP_SLOTS * (4 + MAX_ITEM_SLOTS * 12 + 2));
     out.push(text(ids.dnd_state, if view.dnd { "On" } else { "Off" }));
+    out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
     // Tab-order index of the first row of the current group.
     let mut base = 0;

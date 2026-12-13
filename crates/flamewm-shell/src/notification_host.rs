@@ -744,8 +744,26 @@ impl NotificationHost {
         runtime: &mut SurfaceRuntime,
     ) {
         use notification_center::Command;
+        if command == Command::Clear {
+            for notification in self.provider.active() {
+                if let Err(error) = self.provider.dismiss(notification.id) {
+                    eprintln!(
+                        "flamewm-shell: dismiss notification {} during clear all failed: {}",
+                        notification.id, error.message
+                    );
+                }
+            }
+            self.provider.clear_history();
+            self.center_focus = None;
+            self.center_revision = None;
+            // Drain the batch of close updates and reproject both surfaces once.
+            if let Err(error) = self.tick(runtime, None) {
+                eprintln!("flamewm-shell: notification clear all update failed: {error}");
+            }
+            return;
+        }
         match command {
-            Command::Clear => self.provider.clear_history(),
+            Command::Clear => {}
             Command::ToggleDnd => {
                 let enabled = !self.provider.history().dnd();
                 self.provider.set_dnd(enabled);
