@@ -104,6 +104,16 @@ fn normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize(path)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| normalize(&cwd.join(path)))
+            .unwrap_or_else(|_| normalize(path))
+    }
+}
+
 fn beneath(path: &Path, roots: &HashSet<PathBuf>, include_self: bool) -> bool {
     !roots.is_empty()
         && path
@@ -437,7 +447,7 @@ impl Watcher {
             .paths
             .iter()
             .filter(|(_, change)| change.tree)
-            .map(|(path, _)| normalize(Path::new(path)))
+            .map(|(path, _)| absolute(Path::new(path)))
             .collect();
         if !trees.is_empty() {
             self.unwatch(fd, |path| beneath(path, &trees, true));
@@ -447,14 +457,14 @@ impl Watcher {
         let mut scans = Vec::new();
         let deadline = Instant::now() + index::WALK_BUDGET;
         for (text, change) in &batch.paths {
-            let path = Path::new(text);
+            let path = absolute(Path::new(text));
             if beneath(path, &trees, false) {
                 continue;
             }
-            let Some(depth) = depth(path, roots).filter(|&depth| depth <= index::MAX_DEPTH) else {
+            let Some(depth) = depth(&path, roots).filter(|&depth| depth <= index::MAX_DEPTH) else {
                 continue;
             };
-            let entry = change.reload.then(|| index::stat(path)).flatten();
+            let entry = change.reload.then(|| index::stat(&path)).flatten();
             if change.tree || entry.is_none() {
                 removals.push((text.as_str(), change.tree));
             }
@@ -462,7 +472,7 @@ impl Watcher {
                 && depth < index::MAX_DEPTH
                 && entry.as_ref().is_some_and(|entry| entry.is_dir)
             {
-                scans.push((path.to_path_buf(), index::MAX_DEPTH - depth));
+                scans.push((path.clone(), index::MAX_DEPTH - depth));
             }
             if let Some(entry) = entry.filter(|_| depth != 0) {
                 upserts.push(entry);
