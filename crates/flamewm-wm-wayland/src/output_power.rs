@@ -305,7 +305,8 @@ impl PowerRegistry {
                 PowerMode::On => None,
             };
         } else {
-            // The hardware is still in `applied`, so the target and its reason revert with it.
+            // Restore the confirmed state. Idle wake requests remain retryable on the next
+            // activity event; client requests still fail without silently retrying.
             state.target = state.applied;
             state.off_reason = state.applied_reason;
         }
