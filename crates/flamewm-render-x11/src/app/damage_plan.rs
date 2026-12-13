@@ -1399,6 +1399,12 @@ fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
 /// edges that touch at a corner stay two edges, not the solid box between them.
 #[allow(dead_code)]
 pub(crate) fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
+    // More than 64 pieces cannot be painted by the exact-strip path (see
+    // `TILE_EXACT_MAX_STRIPS`). Bound subtraction work here too: callers must
+    // fall back to their existing full/approximate plan rather than quadratic work.
+    if rects.len() > TILE_EXACT_MAX_STRIPS {
+        return rects;
+    }
     let mut out: Vec<PixelRegion> = Vec::with_capacity(rects.len());
     for rect in rects {
         if rect.area() == 0 {

@@ -106,6 +106,11 @@ impl X11App {
             if disjoint.is_empty() {
                 return Ok(0);
             }
+            // disjoint_union bounds its work above the exact-strip cap and may
+            // return overlapping input unchanged; never strip-paint overlaps.
+            if regions_overlap(&disjoint) {
+                return Err("region paint refused: overlapping regions above strip cap".to_string());
+            }
             &disjoint
         } else {
             regions
