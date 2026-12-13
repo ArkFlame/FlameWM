@@ -71,8 +71,9 @@ impl ProcessRequest {
 enum WorkerMsg {
     Action(ProcessRequest),
     VisibilityChanged,
-    /// The window received user input again after losing focus: sample now, then return to the
-    /// focused cadence.
+    /// Focus or input returned after a focus loss: sample now, then return to the focused
+    /// cadence. Sent on a real `FocusGained` and, as a fallback, on the first `Action`/`Key`
+    /// after a loss (a grab can filter the focus notification out).
     FocusRegained,
 }
 
@@ -340,6 +341,18 @@ pub fn run() -> Result<(), String> {
                 UiControllerEvent::FocusLost => {
                     // Visible but not in use: the sampler slows to UNFOCUSED_INTERVAL.
                     event_unfocused.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+                UiControllerEvent::FocusGained => {
+                    // Focus is back: re-arm the focused cadence and sample now instead of waiting
+                    // out the slow unfocused interval. The swap keeps it at most once per loss,
+                    // and the atomic alone already restores 1 s even if the nudge is dropped.
+                    let regained = event_unfocused.swap(false, Ordering::Relaxed);
+                    // While obscured the sampler is parked and the uncover nudge samples anyway,
+                    // so a queued nudge here would only add a duplicate zero-span sample.
+                    if regained && !hidden.load(Ordering::Relaxed) {
+                        let _ = visibility_tx.try_send(WorkerMsg::FocusRegained);
+                    }
                     Ok(())
                 }
                 UiControllerEvent::Visibility { obscured } => {
