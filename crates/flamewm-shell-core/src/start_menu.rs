@@ -351,7 +351,7 @@ pub struct StartModel {
     favorites: Vec<String>,
     search_cache: RefCell<Option<(String, StartCategory, Vec<usize>)>>,
     query: String,
-    /// Fresh on every application-set or favorites change so callers can key caches on it.
+    /// Fresh on every application-set, favorites or stored-query change so callers can key caches on it.
     generation: u64,
     /// Current list presentation; changed by the start view events.
     pub view: StartView,
@@ -420,8 +420,15 @@ impl StartModel {
         &self.applications
     }
 
+    /// Replaces the stored query and bumps the generation when it changes, so
+    /// generation-keyed caches of the stored-query views refresh. The internal
+    /// `search_cache` key already includes the normalized needle, so it is kept.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        self.query = query.into();
+        let query = query.into();
+        if query != self.query {
+            self.query = query;
+            self.generation = fresh_generation();
+        }
     }
 
     /// Replaces the Favorites list by application id and bumps the generation so caches refresh.
@@ -646,7 +653,7 @@ impl StartModel {
         self.generation = fresh_generation();
     }
 
-    /// Changes whenever the application set is replaced; equal values mean equal indices.
+    /// Changes whenever the application set, favorites, or stored query changes; equal values mean equal indices for the same category and query inputs.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
