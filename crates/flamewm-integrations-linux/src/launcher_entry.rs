@@ -66,7 +66,7 @@ impl LauncherEntryProvider {
         }
         for rule in [
             format!(
-                "type='signal',interface='{LAUNCHER_ENTRY_INTERFACE}',member='{LAUNCHER_ENTRY_UPDATE}'"
+                "type='signal',sender='com.canonical.Unity',interface='{LAUNCHER_ENTRY_INTERFACE}',member='{LAUNCHER_ENTRY_UPDATE}'"
             ),
             format!(
                 "type='signal',sender='{DBUS_SERVICE}',path='{DBUS_PATH}',interface='{DBUS_INTERFACE}',member='{NAME_OWNER_CHANGED}'"
