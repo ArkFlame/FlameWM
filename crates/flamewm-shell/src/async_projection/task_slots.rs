@@ -70,6 +70,101 @@ pub struct TaskIconCache {
     pub(super) tray: Option<TrayState>,
     /// Last applied pager cells for this document; `None` forces the next pager pass to write.
     pub(super) pager: Option<super::panel::PagerCellsKey>,
+    /// Task-cell inputs this document last received; `None` forces the next task pass to write.
+    /// Committed only after a successful projection and dropped on document replace/resync.
+    pub(crate) cells: Option<TaskCellsKey>,
+}
+
+/// Exact retained key of everything one task-cell pass reads: window
+/// reference/generation, state, sticky, focused, workspace index, output,
+/// unresponsive, skip-taskbar and attention; task id/app/kind/order; pinned
+/// apps; task progress; and the pressed slot. Borrowed comparison allocates
+/// nothing; the owned copy is built only when a changed pass commits.
+#[derive(Clone, PartialEq)]
+pub(crate) struct TaskCellsKey {
+    windows: Vec<TaskWindowKey>,
+    tasks: Vec<TaskEntry>,
+    pinned_apps: Vec<flamewm_api::DesktopAppId>,
+    progress: Vec<TaskProgressEntry>,
+    pressed_slot: Option<usize>,
+}
+
+#[derive(Clone, PartialEq)]
+struct TaskWindowKey {
+    reference: WindowRef,
+    state_generation: u64,
+    state: flamewm_api::window::WindowState,
+    sticky: bool,
+    focused: bool,
+    workspace_index: i32,
+    output: OutputId,
+    unresponsive: bool,
+    skip_taskbar: bool,
+    attention: bool,
+}
+
+impl TaskWindowKey {
+    fn of(window: &WindowSnapshot) -> Self {
+        Self {
+            reference: window.reference,
+            state_generation: window.state_generation,
+            state: window.state,
+            sticky: window.sticky,
+            focused: window.focused,
+            workspace_index: window.workspace.index,
+            output: window.output.clone(),
+            unresponsive: window.unresponsive,
+            skip_taskbar: window.skip_taskbar,
+            attention: window.attention,
+        }
+    }
+
+    fn matches(&self, window: &WindowSnapshot) -> bool {
+        self.reference == window.reference
+            && self.state_generation == window.state_generation
+            && self.state == window.state
+            && self.sticky == window.sticky
+            && self.focused == window.focused
+            && self.workspace_index == window.workspace.index
+            && self.output == window.output
+            && self.unresponsive == window.unresponsive
+            && self.skip_taskbar == window.skip_taskbar
+            && self.attention == window.attention
+    }
+}
+
+impl TaskCellsKey {
+    pub(crate) fn matches(
+        &self,
+        snapshot: &ShellSnapshot,
+        progress: &[TaskProgressEntry],
+        pressed_slot: Option<usize>,
+    ) -> bool {
+        self.pressed_slot == pressed_slot
+            && self.tasks == snapshot.panels.tasks
+            && self.pinned_apps == snapshot.panels.pinned_apps
+            && self.progress == progress
+            && self.windows.len() == snapshot.windows.len()
+            && self
+                .windows
+                .iter()
+                .zip(&snapshot.windows)
+                .all(|(key, window)| key.matches(window))
+    }
+
+    pub(crate) fn capture(
+        snapshot: &ShellSnapshot,
+        progress: &[TaskProgressEntry],
+        pressed_slot: Option<usize>,
+    ) -> Self {
+        Self {
+            windows: snapshot.windows.iter().map(TaskWindowKey::of).collect(),
+            tasks: snapshot.panels.tasks.clone(),
+            pinned_apps: snapshot.panels.pinned_apps.clone(),
+            progress: progress.to_vec(),
+            pressed_slot,
+        }
+    }
 }
 
 impl TaskIconCache {

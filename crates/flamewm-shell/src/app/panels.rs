@@ -229,63 +229,6 @@ impl ShellLoop {
         changed
     }
 
-    /// Cheap signature of everything the task-cell projection reads at the
-    /// `project_panels_partial` call site: snapshot windows (reference, title,
-    /// app id, state, sticky/focused, workspace, output, state generation,
-    /// unresponsive/skip-taskbar/attention), panel task entries and pinned
-    /// apps, `self.task_progress`, and the pressed task slot
-    /// (`self.task_press_target.0`). No hovered task slot is available at this
-    /// call site (`dock_hover` is the dock, hover styling is backend `:hover`),
-    /// so none is hashed. Equal signature therefore proves no window,
-    /// progress, app-id or title input moved since the last task projection.
-    fn task_cells_signature_of(&self, snapshot: &ShellSnapshot) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        snapshot.windows.len().hash(&mut hasher);
-        for window in &snapshot.windows {
-            window.reference.id.hash(&mut hasher);
-            window.reference.generation.hash(&mut hasher);
-            window.title.hash(&mut hasher);
-            window.app_id.hash(&mut hasher);
-            (window.state as u8).hash(&mut hasher);
-            window.sticky.hash(&mut hasher);
-            window.focused.hash(&mut hasher);
-            window.workspace.index.hash(&mut hasher);
-            window.workspace.revision.hash(&mut hasher);
-            window.output.hash(&mut hasher);
-            window.state_generation.hash(&mut hasher);
-            window.unresponsive.hash(&mut hasher);
-            window.skip_taskbar.hash(&mut hasher);
-            window.attention.hash(&mut hasher);
-        }
-        snapshot.panels.tasks.len().hash(&mut hasher);
-        for task in &snapshot.panels.tasks {
-            task.id.hash(&mut hasher);
-            task.app_id.hash(&mut hasher);
-            match task.kind {
-                flamewm_api::panels::TaskEntryKind::PinnedSlot { window } => {
-                    0u8.hash(&mut hasher);
-                    window.hash(&mut hasher);
-                }
-                flamewm_api::panels::TaskEntryKind::Window { window } => {
-                    1u8.hash(&mut hasher);
-                    window.hash(&mut hasher);
-                }
-            }
-            task.order_index.hash(&mut hasher);
-        }
-        for pinned in &snapshot.panels.pinned_apps {
-            pinned.hash(&mut hasher);
-        }
-        self.task_progress.len().hash(&mut hasher);
-        for entry in &self.task_progress {
-            entry.task_id.hash(&mut hasher);
-            entry.progress.percent().hash(&mut hasher);
-        }
-        self.task_press_target.map(|(slot, _)| slot).hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// Projects the changed domains into every panel, redraws them and republishes pager cells.
     /// Returns `false` when projection failed; `stage` names the caller in the diagnostic.
     pub(super) fn project_panels_partial(
@@ -295,9 +238,7 @@ impl ShellLoop {
         changed: flamewm_shell::runtime::ChangedDomains,
         stage: &str,
     ) -> bool {
-        // Computed before the disjoint `icon_loader`/`task_icon_caches`
-        // field borrows below: the signature helper takes `&self`.
-        let signature = self.task_cells_signature_of(snapshot);
+        let pressed_slot = self.task_press_target.map(|(slot, _)| slot);
         let scope = async_projection::PanelScope::for_changed(changed);
         let loader = &mut self.icon_loader;
         let icon_caches = &mut self.task_icon_caches;
@@ -311,17 +252,31 @@ impl ShellLoop {
         // caller: task slots share its `ChangedDomains` with pager/geometry/
         // tray, so the task-cell block can only be skipped by skipping the
         // whole call, and only when task slots are the sole subsystem in
-        // scope. The signature covers the window/progress/title/app inputs
-        // `projection_changed.windows` cannot isolate (it is also forced for
-        // progress/panel/app ticks in `refresh_dynamic`); an applications or
-        // forced full-settings reprojection still goes through.
+        // scope. Each panel document's retained `TaskCellsKey` covers the
+        // window/progress/app inputs `projection_changed.windows` cannot
+        // isolate (it is also forced for progress/panel/app ticks in
+        // `refresh_dynamic`); the borrowed comparison allocates nothing, and
+        // an applications or forced full-settings reprojection still goes
+        // through. Every panel must match: a new or reset document has no
+        // key and forces the walk.
         let skip_task_cells = scope.task_slots
             && !scope.pager
             && !scope.geometry
             && !scope.tray
             && !changed.applications
             && !self.settings_full_reprojection
-            && self.task_cells_signature == Some(signature);
+            && !redraw_handles.is_empty()
+            && redraw_handles.iter().all(|handle| {
+                icon_caches
+                    .get(handle)
+                    .and_then(|cache| cache.cells.as_ref())
+                    .is_some_and(|key| key.matches(snapshot, &self.task_progress, pressed_slot))
+            });
+        // Owned key, built only on the change path; committed per document
+        // only after the projection below succeeds.
+        let committed_key = (!skip_task_cells && scope.task_slots).then(|| {
+            async_projection::TaskCellsKey::capture(snapshot, &self.task_progress, pressed_slot)
+        });
         let projected: Result<(), String> = if skip_task_cells {
             Ok(())
         } else {
@@ -350,10 +305,18 @@ impl ShellLoop {
             )
             .increment();
             // Only a pass that actually projected task slots may record the
-            // signature; a tray/pager/geometry-only pass must not mark
-            // unprojected task inputs as painted.
-            if scope.task_slots && !skip_task_cells {
-                self.task_cells_signature = Some(signature);
+            // key, and only on success; a tray/pager/geometry-only pass must
+            // not mark unprojected task inputs as painted. `icon_caches` was
+            // retained to `redraw_handles` above, so its entries are exactly
+            // the projected documents. Committed after the projection, never
+            // before it.
+            if let Some(key) = &committed_key {
+                for cache in icon_caches.values_mut() {
+                    match cache.cells.as_ref() {
+                        Some(retained) if *retained == *key => {}
+                        _ => cache.cells = Some(key.clone()),
+                    }
+                }
             }
             // `project_panel_for_changed` is a no-op when the scope is
             // `none` (no windows/workspaces/system/panels domain), so a
@@ -482,9 +445,10 @@ impl ShellLoop {
             windows: true,
             ..Default::default()
         };
-        // Newly created panels start with fresh template documents.
+        // Newly created panels start with fresh template documents. The
+        // geometry scope of the pass below drops each document's retained
+        // task-cells key before projecting, so no stale key survives a resync.
         self.clock_text_cache.clear();
-        self.task_cells_signature = None;
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.
         if let Some(tray) = self.tray.as_ref() {

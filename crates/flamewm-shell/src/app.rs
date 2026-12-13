@@ -110,10 +110,6 @@ pub(crate) struct ShellLoop {
     /// Slot count of the armed task drag, resolved once on the first dragging motion.
     /// Every later motion and the release reuse it instead of rebuilding the task states.
     pub(crate) task_drag_slot_count: Option<usize>,
-    /// Signature of the task-cell inputs last projected by `project_panels_partial`
-    /// (windows, task entries, task progress, pressed slot). An equal signature on a
-    /// task-only tick skips the panel walk; cleared when panel documents are rebuilt.
-    pub(crate) task_cells_signature: Option<u64>,
     /// File drag held over a taskbar entry: the hold timer, the taskbar output it lives on, and
     /// the instant the armed hold fires (feeds the shared wake).
     pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<usize>,
@@ -334,7 +330,6 @@ impl ShellLoop {
             task_press_target: None,
             task_insert_marker: None,
             task_drag_slot_count: None,
-            task_cells_signature: None,
             start_drag: None,
             shortcut_results: std::sync::mpsc::channel(),
             start_open: false,

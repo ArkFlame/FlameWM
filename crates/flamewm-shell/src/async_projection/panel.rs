@@ -286,12 +286,14 @@ pub(super) fn project_panel_scoped(
         icon_cache.geometry = None;
         icon_cache.tray = None;
         icon_cache.pager = None;
+        icon_cache.cells = None;
     }
     // A geometry pass is the panel resync path (`changed.panels`), which can rebuild a panel
     // document from the template while its handle stays the same. The tray key never spans it.
     if scope.geometry {
         icon_cache.tray = None;
         icon_cache.pager = None;
+        icon_cache.cells = None;
     }
     if scope.task_slots {
         project_task_slots_async(document, view, loader, icon_cache)?;
