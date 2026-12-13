@@ -257,6 +257,37 @@ pub fn project_network_full(
             document.text_ref(&name_id, row.map_or("", |row| row.label.as_str()))?;
             document.text_ref(&status_id, &status)?;
         }
+        let profiles = &network.wifi_profiles;
+        document.visible("network-saved-empty", profiles.is_empty())?;
+        for index in 0..8 {
+            let row_id = format!("network-saved-row-{}", index + 1);
+            let name_id = format!("network-saved-name-{}", index + 1);
+            let status_id = format!("network-saved-status-{}", index + 1);
+            let forget_id = format!("network-saved-forget-{}", index + 1);
+            let auto_id = format!("network-saved-autoconnect-{}", index + 1);
+            if let Some(profile) = profiles.get(index) {
+                document.visible(&row_id, true)?;
+                document.text_ref(&name_id, &profile.id)?;
+                document.text_ref(
+                    &status_id,
+                    if profile.autoconnect { "Autoconnect on" } else { "Autoconnect off" },
+                )?;
+                document.text_ref(
+                    &forget_id,
+                    if snapshot.network_forget_confirmation.as_ref()
+                        == Some(&(profile.path.clone(), network.generation))
+                    { "Confirm" } else { "Forget" },
+                )?;
+                document.attribute(&forget_id, "disabled", if profile.active { "true" } else { "false" })?;
+                document.attribute(&forget_id, "title", if profile.active { "Disconnect first" } else { "Forget saved network" })?;
+                document.attribute(&auto_id, "aria-pressed", if profile.autoconnect { "true" } else { "false" })?;
+            } else {
+                document.visible(&row_id, false)?;
+                document.text_ref(&name_id, "")?;
+                document.text_ref(&status_id, "")?;
+                document.text_ref(&forget_id, "Forget")?;
+            }
+        }
     } else {
         let sentence = connection_sentence(&snapshot.system);
         document.text_ref("wifi-connected-name", &sentence)?;
@@ -275,6 +306,10 @@ pub fn project_network_full(
         document.visible("network-scan", false)?;
         document.visible("network-disconnect", false)?;
         document.visible("network-secret", false)?;
+        document.visible("network-saved-empty", false)?;
+        for index in 0..8 {
+            document.visible(&format!("network-saved-row-{}", index + 1), false)?;
+        }
     }
     // `NetworkView::visible` is the availability matrix: hidden only when Unavailable.
     document.visible(

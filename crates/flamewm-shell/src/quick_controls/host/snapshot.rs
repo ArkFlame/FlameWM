@@ -45,6 +45,8 @@ pub struct QuickControlSnapshot {
     pub network_secret_submit_id: Option<u64>,
     /// Last failed popup network action, shown in the popup until the next success.
     pub network_action_error: Option<String>,
+    /// Saved profile awaiting the user's second Forget activation.
+    pub network_forget_confirmation: Option<(String, u64)>,
     /// Access point whose ">" details row is expanded (AP path identity).
     pub network_details_path: Option<String>,
     /// Presentation settings for the shared menu background and popup backdrop.
@@ -88,6 +90,7 @@ impl QuickControlSnapshot {
             network_secret_error: false,
             network_secret_submit_id: None,
             network_action_error: None,
+            network_forget_confirmation: None,
             network_details_path: None,
             settings: SettingsSnapshot::new(0),
         }

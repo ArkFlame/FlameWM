@@ -172,6 +172,34 @@ pub(crate) fn helper_control_request(
     snapshot: &QuickControlSnapshot,
 ) -> Option<ControlRequest> {
     let system = &snapshot.system;
+    if let Some((operation, slot)) = action
+        .strip_prefix("network.saved.")
+        .and_then(|value| value.split_once('.'))
+        .and_then(|(operation, slot)| slot.parse::<usize>().ok().and_then(|slot| slot.checked_sub(1).map(|slot| (operation, slot))))
+    {
+        let profile = system.network.wifi_profiles.get(slot)?;
+        let action = match operation {
+            "autoconnect" => flamewm_api::system::SystemAction::SetWifiProfileAutoconnect {
+                profile_path: profile.path.clone(),
+                autoconnect: !profile.autoconnect,
+                generation: system.network.generation,
+            },
+            "forget" if !profile.active
+                && snapshot.network_forget_confirmation.as_ref()
+                    == Some(&(profile.path.clone(), system.network.generation)) =>
+            {
+                flamewm_api::system::SystemAction::ForgetWifiProfile {
+                    profile_path: profile.path.clone(),
+                    generation: system.network.generation,
+                }
+            }
+            _ => return None,
+        };
+        return Some(ControlRequest::SystemAction {
+            action,
+            expected_revision: system.revision,
+        });
+    }
     if let Some(slot) = action
         .strip_prefix("vpn.toggle.")
         .and_then(|text| text.parse::<usize>().ok())

@@ -208,11 +208,17 @@ pub(crate) fn apply_system_snapshot(
     // A bump of the provider revision already says the content changed: skip the deep compare
     // of every audio/network/media field. Only an unbumped push pays for the equality check.
     if snapshot.system.revision != system.revision {
+        if snapshot.system.network.generation != system.network.generation {
+            snapshot.network_forget_confirmation = None;
+        }
         snapshot.system = std::rc::Rc::new(system);
         return true;
     }
     if *snapshot.system == system {
         return false;
+    }
+    if snapshot.system.network.generation != system.network.generation {
+        snapshot.network_forget_confirmation = None;
     }
     snapshot.system = std::rc::Rc::new(system);
     true

@@ -344,6 +344,27 @@ pub fn route_helper_event(
                 }
                 return true;
             }
+            value if value.starts_with("network.saved.forget.") => {
+                let slot = value["network.saved.forget.".len()..]
+                    .parse::<usize>().ok().and_then(|slot| slot.checked_sub(1));
+                if let Some(profile) = slot.and_then(|slot| snapshot.system.network.wifi_profiles.get(slot)) {
+                    if profile.active {
+                        snapshot.network_action_error = Some("Disconnect first".to_owned());
+                    } else {
+                        let identity = (profile.path.clone(), snapshot.system.network.generation);
+                        if snapshot.network_forget_confirmation.as_ref() == Some(&identity) {
+                            if let Some(request) = helper_control_request(action, snapshot) {
+                                crate::control_actions::enqueue_network_action(dispatcher, "Forget", request);
+                            }
+                            snapshot.network_forget_confirmation = None;
+                        } else {
+                            snapshot.network_forget_confirmation = Some(identity);
+                        }
+                    }
+                }
+                *reprojection = true;
+                return true;
+            }
             "network.secret.submit" => {
                 *reprojection = true;
                 return submit_network_secret(snapshot, dispatcher);
@@ -415,6 +436,8 @@ fn network_action_label(action: &str) -> Option<&'static str> {
         Some("Wi-Fi change")
     } else if action.starts_with("network.connect.") {
         Some("Connect")
+    } else if action.starts_with("network.saved.autoconnect.") {
+        Some("Autoconnect change")
     } else {
         None
     }
