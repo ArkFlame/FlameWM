@@ -1258,7 +1258,11 @@ fn arm_bus_retry_attempt(
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
                 let next = if fast { 0 } else { attempt.saturating_add(1) };
-                let _ = arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false);
+                if let Err(error) =
+                    arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false)
+                {
+                    eprintln!("flamewm-shell: control bus retry not armed: {error}");
+                }
             }
         })
         .map(|_| ())
@@ -1344,12 +1348,14 @@ fn attach_control_bus_async(
                 Ok(Err(error)) => {
                     applied.set(true);
                     eprintln!("flamewm-shell: session control bus attach failed: {error}");
-                    let _ = arm_bus_retry_attempt(
+                    if let Err(error) = arm_bus_retry_attempt(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         attempt.saturating_add(1),
                         false,
-                    );
+                    ) {
+                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     return flamewm_reactor::FdAction::Continue;
@@ -1361,12 +1367,14 @@ fn attach_control_bus_async(
                     eprintln!(
                         "flamewm-shell: session control bus recovery worker ended without a result"
                     );
-                    let _ = arm_bus_retry_attempt(
+                    if let Err(error) = arm_bus_retry_attempt(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         attempt.saturating_add(1),
                         false,
-                    );
+                    ) {
+                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+                    }
                 }
             }
             flamewm_reactor::FdAction::Remove
@@ -1422,9 +1430,15 @@ fn register_signal_source(
                         eprintln!("flamewm-shell: control bus re-attach not armed: {error}");
                     }
                     let mut retired = retired;
-                    let _ = retry_reactor.register_timer(std::time::Duration::ZERO, move || {
-                        retired.take();
-                    });
+                    if let Err(error) =
+                        retry_reactor.register_timer(std::time::Duration::ZERO, move || {
+                            retired.take();
+                        })
+                    {
+                        eprintln!(
+                            "flamewm-shell: retired control client cleanup not armed: {error}"
+                        );
+                    }
                     flamewm_reactor::FdAction::Remove
                 }
             }
