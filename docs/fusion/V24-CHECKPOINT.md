@@ -1,0 +1,37 @@
+# V24 Checkpoint
+
+BASE bac1497a3 (0.2.48) · V23 start 8661a7774 · HEAD at V24 recovery 3895f5fda, now ce0409f82+
+MODELS: Luna openai/gpt-6-luna + Ember opencode-go/muse-ember-1.1-free only; 5+5 target.
+Rules: ABSOLUTE SOURCE ONLY. All commits UNBUILT/UNTESTED.
+
+## Push blockers fixed (source)
+1b438a3: tray_host.rs let-chain rewritten nested-if (shell crate edition 2021);
+rustfmt system.rs + control-dbus lib.rs (2024). Guard attempt NOT repeated yet.
+
+## V24 active lanes (first pool)
+Ember: A retained task cells typed per-document key (replaces 443e281 global u64
+hash in app/panels.rs), G07 2021 let-chain sweep in shell crate, C02/C06 network
+adapter per-row (projection/network.rs + network.html), I Explorer marquee
+(crates/flamewm-explorer app/marquee+input), E tray/menu lifecycle (shell app/tray.rs + startup tooltip section read-only others).
+Luna: F DRM pipeline (wm-wayland/src/drm/**), H Task Manager row pool
+(task-manager app/lib + ui/task-manager), J Terminal dirty rows
+(flamewm-terminal app/screen), D XWayland scoped damage contract
+(wm-wayland state/redraw.rs + scene.rs), C03 BT discovery lease popup lifecycle
+(shell quick_controls bluetooth projection/host files).
+
+## Reconciled V23 outstanding
+119 landed 025d029 · 120 landed 443e281 (hash — V24-A reworks to typed key) ·
+126 landed 4e15a0e docs · 127 no-gap · 128 landed 582853b bound.
+
+## Deferred fixtures (do not edit tests)
+TM app/tests.rs:164,175 · NM tests.rs:212 · network projection tests :521,:1287,:1298 (historical lines).
+
+## Ready queue (20+)
+H01 typed task key · H02 same-target no-op proof · H04 disjoint dedup planner→painter ·
+C01 NM teardown unify vanish/replacement · C04 BT pairing cancel · C05 airplane ack ·
+C07 mixer final ack shell side · A01 TM overscan pool · A02 PID identity audit ·
+A04 marquee outline damage · A08 terminal selection offsets · A11 imageviewer thumb
+identity · G01 DRM fence/flip · G02 scanout eligibility · G05 GameMode leases ·
+G08 DTO/wire completeness for SetBluetoothDiscovering · G09 push guard re-attempt
+once after format fixes · Explorer metadata generation · Finder async index ·
+Settings percent ack · Start session keyboard focus ring distinction.
