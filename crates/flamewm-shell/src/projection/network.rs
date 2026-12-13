@@ -94,27 +94,42 @@ pub fn project_network_status(
 }
 
 /// Adapter label for one AP row, shown only when the scan spans more than one wireless
-/// device. The identity is the originating device's NetworkManager object path
-/// (`NetworkAccessPointSnapshot::device_path`, from the AP's `Device` property) — never the
-/// snapshot-global `interface`, which names only the scan-owning device and would mislabel
-/// rows reported by another adapter. `Bluetooth` rows set the precedent: the real adapter
-/// path is appended to the status node when several adapters are present.
-fn ap_adapter_label(network: &flamewm_api::system::NetworkSnapshot, ap_path: &str) -> Option<String> {
+/// device. The identity is the originating device's interface name
+/// (`NetworkAccessPointSnapshot::interface`, from that device's `Device.Interface`) —
+/// never the snapshot-global `interface`, which names only the scan-owning device and
+/// would mislabel rows reported by another adapter. Falls back to the device object
+/// path tail when an interface was not reported. `Bluetooth` rows set the precedent:
+/// the real adapter path is appended to the status node when several adapters are present.
+fn ap_adapter_label(
+    network: &flamewm_api::system::NetworkSnapshot,
+    ap_path: &str,
+) -> Option<String> {
+    fn label_of(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> String {
+        if !ap.interface.is_empty() {
+            ap.interface.clone()
+        } else {
+            ap.device_path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    }
     let devices = network
         .access_points
         .iter()
-        .map(|ap| ap.device_path.as_str())
-        .filter(|path| !path.is_empty())
+        .map(label_of)
+        .filter(|label| !label.is_empty())
         .collect::<std::collections::BTreeSet<_>>();
     if devices.len() <= 1 {
         return None;
     }
-    let tail = network
+    let label = network
         .access_points
         .iter()
         .find(|ap| ap.path == ap_path)
-        .map_or("", |ap| ap.device_path.rsplit('/').next().unwrap_or_default());
-    (!tail.is_empty()).then(|| format!("device {tail}"))
+        .map_or_else(String::new, label_of);
+    (!label.is_empty()).then(|| format!("device {label}"))
 }
 
 /// Expands the `>` details of the visible row whose AP path is `expanded`: its status line lists
