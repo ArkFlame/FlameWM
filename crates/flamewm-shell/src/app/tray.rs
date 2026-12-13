@@ -25,6 +25,9 @@ impl ShellLoop {
         if stale_open {
             if let Err(error) = self.close_transients(runtime) {
                 eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                // Do not retry a close whose transaction failed on every gated tick.
+                // The renderer may still own it, but this menu is no longer actionable.
+                self.context_menu = None;
             }
         }
         if let Some(menu) = opened {
