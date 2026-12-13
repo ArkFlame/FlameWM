@@ -1014,7 +1014,9 @@ impl Application {
                 .and_then(|v| v.split_once(','))
                 .and_then(|(_, dy)| dy.parse::<f32>().ok())
                 .unwrap_or(0.0);
-            if dy != 0.0 && event.y >= LIST_TOP as f32 {
+            let list_bottom = LIST_TOP as f32
+                + self.list_height().min(MAX_VIEWPORT_HEIGHT as f32);
+            if dy != 0.0 && (LIST_TOP as f32..list_bottom).contains(&event.y) {
                 self.ensure_hits();
                 self.clamp_first();
                 let max = self.max_first();
@@ -1108,8 +1110,12 @@ impl Application {
                         .and_then(|s| s.parse::<i32>().ok())
                     {
                         self.context = false;
-                        if let Some((pid, start)) = self.selected {
-                            self.enqueue(ProcessRequest::Nice { pid, start, nice });
+                        if NICE_LEVELS.iter().any(|(level, _)| *level == nice) {
+                            if let Some((pid, start)) = self.selected {
+                                self.enqueue(ProcessRequest::Nice { pid, start, nice });
+                            }
+                        } else {
+                            self.message = "Unsupported priority level".into();
                         }
                     }
                 }

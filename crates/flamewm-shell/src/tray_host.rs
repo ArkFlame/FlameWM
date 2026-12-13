@@ -58,7 +58,8 @@ pub struct TrayWindow {
 /// Next page after `page`, wrapping to page 0 after the last of `pages` pages.
 #[must_use]
 pub const fn next_page(page: usize, pages: usize) -> usize {
-    (page + 1) % if pages == 0 { 1 } else { pages }
+    let pages = if pages == 0 { 1 } else { pages };
+    (page % pages + 1) % pages
 }
 
 /// Pure paging policy: everything fits in `SLOT_COUNT`, or one slot goes to the chevron and
@@ -438,6 +439,12 @@ impl TrayHost {
     /// `GetLayout`, or a layout still missing after `MENU_LAYOUT_DEADLINE` falls back to the
     /// item's own `ContextMenu` call.
     pub fn take_menu_ready(&mut self) -> Option<TrayMenuOpen> {
+        let key = self.menu_request.as_ref()?.key.clone();
+        if !self.entries.iter().any(|(item, _)| item == &key) {
+            self.menu_request.take();
+            self.watcher.cancel_layout(&key);
+            return None;
+        }
         let request = self.menu_request.as_ref()?;
         let reply = match self.watcher.take_layout(&request.key) {
             Some(reply) => reply,
@@ -523,8 +530,8 @@ impl TrayHost {
         let Ok(origin) = runtime.surface_device_rect(event.surface) else {
             return true;
         };
-        let x = origin.x as i32 + event.action.x as i32;
-        let y = origin.y as i32 + event.action.y as i32;
+        let x = (origin.x as i32).saturating_add(event.action.x as i32);
+        let y = (origin.y as i32).saturating_add(event.action.y as i32);
         // An item with a dbusmenu object shows its entries in the panel popup; its own
         // ContextMenu call is the fallback when the layout is unavailable.
         if let (PointerButton::Secondary, Some(path)) = (button, menu_path) {
