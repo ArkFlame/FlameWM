@@ -53,9 +53,12 @@ pub(super) fn device_signal_refresh(
         .is_some_and(|scan| Some(scan) != cached.last_scan);
     // `Interface` is snapshot-visible (header plus every AP row); a rename
     // alone requests no other refresh, so it must request the device read.
+    // An empty value means "not reported" (see the reply merge): it neither
+    // overwrites the cache nor warrants a re-read.
     let interface_changed = signal
         .interface
         .as_deref()
+        .filter(|interface| !interface.is_empty())
         .is_some_and(|interface| interface != cached.interface);
     DeviceRefresh {
         device: access_point_changed || connection_changed || interface_changed,
