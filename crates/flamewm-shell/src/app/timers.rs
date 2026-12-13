@@ -315,8 +315,24 @@ impl ShellLoop {
         let mut local_now = Local::now();
         let mut now_instant = Instant::now();
         for _ in 0..2 {
+            use chrono::Offset as _;
+
             let bracket = Local::now();
-            if bracket.timestamp_millis() == local_now.timestamp_millis() {
+            // DST audit (E347): `timestamp_millis` is the absolute epoch and is
+            // offset-independent, so a spring-forward/fall-back between the two
+            // reads does NOT move it by the offset delta — both reads in the
+            // same epoch millisecond compare equal even though the local fields
+            // and offset jumped by an hour. Comparing only millis would keep
+            // the pre-transition local (stale projection, missed
+            // `zone_offset_changed`) paired with a post-transition instant;
+            // the epoch-derived delay stays correct, but the correction would
+            // wait for the next deadline. The offset comparison makes the
+            // bracket resample across the transition instead. At the loop cap
+            // (preemption in both resamples) the midnight audit's bounded
+            // one-stale-tick behaviour applies unchanged.
+            if bracket.timestamp_millis() == local_now.timestamp_millis()
+                && bracket.offset().local_minus_utc() == local_now.offset().local_minus_utc()
+            {
                 break;
             }
             local_now = bracket;
