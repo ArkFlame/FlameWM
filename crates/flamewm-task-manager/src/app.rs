@@ -145,6 +145,7 @@ pub(super) struct Application {
     painted_rows: usize,
     sort: Sort,
     descending: bool,
+    painted_header_sort: Option<(Sort, bool)>,
     search_active: bool,
     query: String,
     first: usize,
@@ -201,6 +202,7 @@ impl Application {
             painted_rows: 0,
             sort: Sort::Cpu,
             descending: true,
+            painted_header_sort: None,
             search_active: false,
             query: String::new(),
             first: 0,
@@ -775,6 +777,7 @@ impl Application {
         }
         // The thumb overrides are re-emitted after a resize or uncover for the same reason.
         self.scrollbar = None;
+        self.painted_header_sort = None;
     }
     fn paint_table(&mut self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
         self.ensure_hits();
@@ -806,20 +809,24 @@ impl Application {
             self.message.as_str()
         };
         doc.text_ref("status", status)?;
-        for (sort, id, label) in [
-            (Sort::Name, "head-name-label", "Name"),
-            (Sort::Pid, "head-pid-label", "PID"),
-            (Sort::Cpu, "head-cpu-label", "CPU"),
-            (Sort::Memory, "head-mem-label", "Memory"),
-        ] {
-            let arrow = match (self.sort == sort, self.descending) {
-                (false, _) => "",
-                (true, true) => " ↓",
-                (true, false) => " ↑",
-            };
-            value.clear();
-            let _ = write!(value, "{label}{arrow}");
-            doc.text_ref(id, &value)?;
+        let header_sort = (self.sort, self.descending);
+        if self.painted_header_sort != Some(header_sort) {
+            for (sort, id, label) in [
+                (Sort::Name, "head-name-label", "Name"),
+                (Sort::Pid, "head-pid-label", "PID"),
+                (Sort::Cpu, "head-cpu-label", "CPU"),
+                (Sort::Memory, "head-mem-label", "Memory"),
+            ] {
+                let arrow = match (self.sort == sort, self.descending) {
+                    (false, _) => "",
+                    (true, true) => " ↓",
+                    (true, false) => " ↑",
+                };
+                value.clear();
+                let _ = write!(value, "{label}{arrow}");
+                doc.text_ref(id, &value)?;
+            }
+            self.painted_header_sort = Some(header_sort);
         }
         self.rows.clear();
         let total = self.snapshot.mem_total.max(1);

@@ -200,6 +200,22 @@ fn cached_free(free:Option<u64>)->Rc<String> {
         text
     })
 }
+// Drop-target status changes only when the target folder changes, not on each pointer projection.
+thread_local! {
+    static DROP_STATUS:RefCell<Option<(PathBuf,Rc<String>)>>=const { RefCell::new(None) };
+}
+fn cached_drop_status(folder:&Path)->Rc<String> {
+    DROP_STATUS.with(|cell|{
+        let mut cell=cell.borrow_mut();
+        if let Some((cached,text))=cell.as_ref() && cached.as_path()==folder {return Rc::clone(text);}
+        let text=Rc::new(format!(
+            "Drop into {} · Move (Ctrl to copy)",
+            folder.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        *cell=Some((folder.to_path_buf(),Rc::clone(&text)));
+        text
+    })
+}
 
 /// Progress rows depend on one snapshot. The snapshot is compared, not copied, so a transfer that is
 /// not advancing costs no string formatting on the exploration window's frames.
@@ -677,12 +693,10 @@ impl ExplorerApp {
             doc.visible("drag-ghost-file",!folder)?;
             doc.position("drag-ghost",drag.pointer.0-12.0,drag.pointer.1+16.0)?;
         }
-        let drag_status;
-        let status:&str=if self.row_drag.as_ref().is_some_and(|drag|drag.dragging) {
-            if let Some(folder)=self.drop_folder.as_deref() {
-                drag_status=format!("Drop into {} · Move (Ctrl to copy)",folder.file_name().unwrap_or_default().to_string_lossy());
-                &drag_status
-            } else {"Drag onto a folder to move · Hold Ctrl to copy"}
+        let dragging=self.row_drag.as_ref().is_some_and(|drag|drag.dragging);
+        let drag_status=if dragging {self.drop_folder.as_deref().map(cached_drop_status)} else {None};
+        let status:&str=if dragging {
+            drag_status.as_deref().map_or("Drag onto a folder to move · Hold Ctrl to copy",String::as_str)
         } else if self.activity.is_none() && self.model.status.is_empty() && self.search_rows.is_none() && tab.search.is_empty() && tab.entries.is_empty() {
             "This folder is empty"
         } else {self.activity.as_deref().unwrap_or(self.model.status.as_str())};
