@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flamewm_render_compiler::{CompileOptions, compile_file, encode};
+use flamewm_render_compiler::{CompileOptions, compile_file, encode, rerun_tree};
 
 const LOCK_ICONS: [&str; 5] = [
     "system-suspend.svg",
@@ -23,25 +23,14 @@ fn main() {
         "cargo:rerun-if-changed={}",
         manifest.join("build.rs").display()
     );
-    println!("cargo:rerun-if-changed={}", ui.display());
-    println!("cargo:rerun-if-changed={}", ui.join("lock.html").display());
-    println!("cargo:rerun-if-changed={}", ui.join("lock.css").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        ui.join("assets/blank.svg").display()
-    );
+    // Per-file recursion: a directory directive alone does not track
+    // content edits to nested files (ui/lock/assets/, breeze/lock/).
+    rerun_tree(&ui);
     let web = root.join("assets/web");
     let lock_icon_src = web.join("breeze/lock");
-    println!("cargo:rerun-if-changed={}", lock_icon_src.display());
-    println!("cargo:rerun-if-changed={}", web.join("lock").display());
-    for icon in LOCK_ICONS {
-        println!(
-            "cargo:rerun-if-changed={}",
-            lock_icon_src.join(icon).display()
-        );
-    }
+    rerun_tree(&lock_icon_src);
+    rerun_tree(&web.join("lock"));
     let avatar_src = web.join("lock/avatar-outline.svg");
-    println!("cargo:rerun-if-changed={}", avatar_src.display());
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let staged = out_dir.join("lock");
