@@ -206,16 +206,17 @@ impl ShellLoop {
         // Borrowed, not cloned: the snapshot is last used before any `&mut self` call below.
         // Every monitor has an independent native panel document. Project the same
         // surfaceOpacity/surfaceColor settings into all of them.
-        for panel in self.surfaces.panel_handles() {
-            runtime.with_document(panel, |document| {
-                crate::entry::settings_projection::project(
-                    document,
-                    snapshot,
-                    crate::entry::settings_projection::SurfaceKind::Panel,
-                )
-            })?;
-        }
-        for (surface, kind) in [
+        if full_reprojection {
+            for panel in self.surfaces.panel_handles() {
+                runtime.with_document(panel, |document| {
+                    crate::entry::settings_projection::project(
+                        document,
+                        snapshot,
+                        crate::entry::settings_projection::SurfaceKind::Panel,
+                    )
+                })?;
+            }
+            for (surface, kind) in [
             (
                 self.surfaces.launcher,
                 crate::entry::settings_projection::SurfaceKind::Launcher,
@@ -240,20 +241,21 @@ impl ShellLoop {
                 self.surfaces.usage,
                 crate::entry::settings_projection::SurfaceKind::Usage,
             ),
-        ] {
-            runtime.with_document(surface, |document| {
-                crate::entry::settings_projection::project(document, snapshot, kind)
-            })?;
-        }
-        // The Dock follows the taskbar material and outline: a settings change re-projects it too.
-        if let Some(dock) = self.dock_surface {
-            runtime.with_document(dock, |document| {
-                crate::entry::settings_projection::project(
-                    document,
-                    snapshot,
-                    crate::entry::settings_projection::SurfaceKind::Dock,
-                )
-            })?;
+            ] {
+                runtime.with_document(surface, |document| {
+                    crate::entry::settings_projection::project(document, snapshot, kind)
+                })?;
+            }
+            // The Dock follows the taskbar material and outline: a settings change re-projects it too.
+            if let Some(dock) = self.dock_surface {
+                runtime.with_document(dock, |document| {
+                    crate::entry::settings_projection::project(
+                        document,
+                        snapshot,
+                        crate::entry::settings_projection::SurfaceKind::Dock,
+                    )
+                })?;
+            }
         }
         // The focused task underline takes its colour from the settings accent; re-project the task slots
         // now so a settings change (or a first settings arrival after the last task update) cannot leave it stale.
