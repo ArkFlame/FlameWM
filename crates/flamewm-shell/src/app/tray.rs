@@ -13,6 +13,20 @@ impl ShellLoop {
         let opened = tray
             .borrow_mut()
             .take_menu_ready_gated(self.game_mode.active());
+        // The gate above drops only a pending open. A tray popup opened before game mode
+        // began would otherwise stay composited over the fullscreen game at its stale
+        // pre-game layout, so close it on the first gated tick; a failed close retries
+        // on the next tick while the kind remains `TrayItem`.
+        let stale_open = self.game_mode.active()
+            && matches!(
+                self.context_menu.as_ref().map(|state| &state.kind),
+                Some(flamewm_shell::ContextMenuKind::TrayItem { .. })
+            );
+        if stale_open {
+            if let Err(error) = self.close_transients(runtime) {
+                eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+            }
+        }
         if let Some(menu) = opened {
             // A second right-click on the item whose popup is already open toggles it
             // closed instead of re-projecting the same rows over the stale hover state
