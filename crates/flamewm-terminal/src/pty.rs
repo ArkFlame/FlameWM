@@ -494,8 +494,8 @@ fn stat_leader_is_our_child(pid: rustix::process::Pid) -> bool {
     })
 }
 
-/// Group `fg` still in `leader`'s session (pgrp == fg, session == leader). The fg
-/// leader is a shell job, not our child, so no ppid pin is available.
+/// Group `fg` still in `leader`'s session. Resolve a live member of the group:
+/// the pgid itself is not necessarily a live PID after its leader exits.
 fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -> bool {
     let (Some(fg_raw), Some(leader_raw)) = (
         fg.as_raw_nonzero().map(|pid| pid.get()),
@@ -503,7 +503,20 @@ fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -
     ) else {
         return false;
     };
-    stat_group_fields(fg).is_some_and(|(_, pgrp, session)| pgrp == fg_raw && session == leader_raw)
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Some(raw) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        stat_group_fields(rustix::process::Pid::from_raw(raw as _))
+            .is_some_and(|(_, pgrp, session)| pgrp == fg_raw && session == leader_raw)
+    })
 }
 
 /// Waits up to `grace` for `pid` to exit, blocking in `poll` on its pidfd. `None` when pidfds are
