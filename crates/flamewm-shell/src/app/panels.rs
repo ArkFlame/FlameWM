@@ -117,9 +117,20 @@ impl ShellLoop {
         self.ensure_loader();
         // Windows or panels or workspaces own the visible panel document.
         if panel_projection_needed(projection_changed, resynced) {
-            // A panel pass can rewrite the clock node with its own default text;
-            // the cached value must not suppress the next real settings tick.
-            self.clock_text_cache.clear();
+            // Only a full-scope pass rewrites the clock node with its own
+            // default text (the snapshot-replace path in
+            // `project_panel_scoped_reporting`, which drops every retained
+            // key first); the cached value must then not suppress the next
+            // real settings tick. Partial passes never touch `clock-time`
+            // or drop its document, so clearing on them would force the
+            // next timer tick to rewrite and redraw every panel even when
+            // the displayed time is unchanged. A resync that rebuilds a
+            // panel document clears through `resync_panel_geometry`.
+            if async_projection::PanelScope::for_changed(projection_changed)
+                == async_projection::PanelScope::full()
+            {
+                self.clock_text_cache.clear();
+            }
             // C04: workspace/output/panel geometry changes invalidate the
             // helper anchor. F10: when the pre-projection resync above did
             // not fire but panels changed, resync now.
@@ -473,6 +484,9 @@ impl ShellLoop {
         // Newly created panels start with fresh template documents. The
         // geometry scope of the pass below drops each document's retained
         // task-cells key before projecting, so no stale key survives a resync.
+        // The retained keys really are dropped on this path (and documents
+        // may have been rebuilt from the template above), so the cached
+        // clock text must not suppress the next tick's rewrite.
         self.clock_text_cache.clear();
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.
