@@ -109,6 +109,10 @@ impl Finder {
                 query.pop();
                 self.set_query(query);
             }
+            Command::ClearQuery => {
+                self.navigating = false;
+                self.set_query(String::new());
+            }
             Command::DeleteWord => {
                 self.navigating = false;
                 let mut query = self.query.clone();
