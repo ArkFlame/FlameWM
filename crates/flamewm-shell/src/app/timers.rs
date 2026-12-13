@@ -475,7 +475,17 @@ impl ShellLoop {
     pub(crate) fn publish_wake(&self, now: std::time::Instant) {
         let Some(wake) = &self.wake else { return };
         let windows_now = self.shell.snapshot().windows.len();
+        // Fellow shared-slot writers (toast, tray, image) min-merge against the
+        // slot instead of overwriting it, so an earlier deadline they published
+        // since the last tick must survive this publish too; a plain set here
+        // would clobber it with a later shell deadline and miss that wake. A
+        // still-future slot value is therefore a candidate below. Past values
+        // are excluded: they already forced this tick (the reactor saturates
+        // an overdue deadline to a zero timeout), their owners progress on it,
+        // and preserving one would spin the loop on a stale wake.
+        let shared_deadline = wake.get().filter(|at| *at > now);
         wake.set(earliest_wake([
+            shared_deadline,
             self.osd.deadline(),
             self.switcher.deadline(),
             self.zone_settle_at,
