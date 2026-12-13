@@ -31,6 +31,8 @@ pub fn project_bluetooth(
         }
         return Ok(());
     }
+    // A terminal snapshot can be rendered once while the card closes or refreshes. Do not leave
+    // the preceding prompt's device, entry label, or masked typed value visible on that card.
     let kind = match shown {
         Shown::Prompt { kind, .. } | Shown::Notice(kind) => kind,
         Shown::Cancelled | Shown::Failed(_) => unreachable!(),
