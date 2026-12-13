@@ -20,13 +20,13 @@ const GET_ALL: &str = "GetAll";
 const GET_ALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const PROC_STAT: &str = "/proc/stat";
 
-/// Maps `UPower` `State`: 1 charging, 2 discharging, 3 empty, 4 fully charged. Pending states (5, 6)
-/// and unknown values are reported as `Unknown` rather than guessed.
+/// Maps `UPower` `State`: 1/5 charging, 2/6 discharging, 3 empty, 4 fully charged.
+/// Pending charge/discharge states retain their expected energy-flow direction.
 #[must_use]
 pub fn power_state_from_upower(value: u32) -> PowerState {
     match value {
-        1 => PowerState::Charging,
-        2 => PowerState::Discharging,
+        1 | 5 => PowerState::Charging,
+        2 | 6 => PowerState::Discharging,
         3 => PowerState::Empty,
         4 => PowerState::Full,
         _ => PowerState::Unknown,
