@@ -227,7 +227,9 @@ pub struct Ranked {
 #[must_use]
 pub fn narrows(prev: &Query, next: &Query) -> bool {
     !prev.is_empty()
-        && prev.types == next.types
+        // Type filters match by set membership, so order and duplicates do not change the pool.
+        && prev.types.iter().all(|t| next.types.contains(t))
+        && next.types.iter().all(|t| prev.types.contains(t))
         && prev.scope == next.scope
         && prev.terms.len() <= next.terms.len()
         && prev.terms.iter().zip(&next.terms).all(|(term, next_term)| {
