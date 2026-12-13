@@ -815,7 +815,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         document.text("font-preview-name", format!("Selected: {selected}"))?;
         // The preview line is drawn in the chosen family only when it is installed; a fallback keeps
-        // the document family so the sample never shows a face the user did not pick.
+        // the document family so the sample never shows a face the user did not pick. `active` comes
+        // only from the configured `fontFamily` setting (set on picker selection/step and resolved
+        // against the installed scan above), never from `font_query`: typing in the search
+        // field only filters picker rows, so `preview_family` cannot take a new value per keystroke and
+        // the downstream resolve cache sees only repeat values between actual selections.
         let preview_family = match &active {
             installed_fonts::ActiveFamily::Installed(name) => Some(name.as_str()),
             installed_fonts::ActiveFamily::Fallback { .. } => None,
