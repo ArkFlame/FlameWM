@@ -495,6 +495,45 @@ impl ShellLoop {
         // and miss its wake. Per-owner reactor slots would separate these, but
         // `attach_wake` is handed the shared clone, so that split belongs to
         // the attach site, not this publish.
+        //
+        // Per-candidate clamp audit (E301): the reactor saturates any past
+        // deadline to a zero timeout, so a past candidate is harmless only
+        // when the owner's tick clears or advances it on that wake; otherwise
+        // every wake would republish the same past value and spin. Checked
+        // against each owner tick, which runs before this publish in `tick`
+        // unless noted:
+        // - `switcher`: `tick_switcher` runs `advance_show`, clearing
+        //   `show_at` when due (or `apply` resets on close). Cannot stay past.
+        // - `zone_settle_at`: cleared above when due.
+        // - `task_progress_deadline`: `refresh_dynamic` calls
+        //   `take_task_progress_due`; the gate returns `Now` (clears) once
+        //   due, else `Wait(last + MIN_INTERVAL)` in the future.
+        // - `drag_hover_at`: `tick_drag_hover` polls when due; a fired hold
+        //   reports no wait, so the deadline clears instead of re-arming past.
+        // - `clock_next_at`: a due boundary rearms to the next boundary
+        //   (>= 1 ms ahead) earlier in this tick.
+        // - `weather` / `auto_lookup` / `usage`: a past deadline makes the
+        //   scheduler due, and its tick starts a fetch (in-flight => no
+        //   deadline) or drops the arm while offline/hidden/disabled.
+        // - `usage_probe_wake`: a due probe spawns in `tick_usage`
+        //   (in-flight => `None`); hidden => `None`.
+        // - `usage_projected_at`: `tick_usage` stamps `now` when the minute
+        //   reprojection is due, fails, or the card closes.
+        // - `weather_feed_retry_at`: due retries re-arm in the future on
+        //   refusal and clear on success/failure; the arm implies pending.
+        // - `weather_tray_retry`: due retries reset on success/new data or
+        //   re-arm a bounded future backoff, disarming when spent.
+        // - `autohide` / `dock_bounce_deadline`: constructors only return
+        //   `now + frame` or `None`, never a past instant; an arrived bounce
+        //   returns `now` once and `tick_dock_bounce` clears it.
+        // - `bluetooth_agent`: when due, `sync_bluetooth` runs before this
+        //   publish and `expire_due` removes expired prompts before flushing.
+        // - `tray`: `tick_tray` runs after `tick` in `startup.rs`, so a due
+        //   layout request can be republished once; `take_menu_ready` then
+        //   clears it on reply, expiry, or a vanished entry, so the next
+        //   publish excludes it. Bounded to one extra wake, never a spin.
+        // Game-mode-filtered candidates above stay excluded while their
+        // ticks are suspended, so none sits past-due behind a game.
         let shared_deadline = wake.get().map(|at| at.max(now));
         wake.set(earliest_wake([
             shared_deadline,
