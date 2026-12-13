@@ -179,8 +179,10 @@ impl RuntimeDocument {
     }
 
     /// Font family for the text of element `id` (the Settings Fonts preview). `None`, an empty name
-    /// or a name fontconfig does not resolve keeps the document family. A repeat of the same request
-    /// is a no-op and never runs `fc-match` again.
+    /// or a name fontconfig does not resolve keeps the document family: an explicit request (clear
+    /// included) records a slot that shadows any parent element's family for this element's text,
+    /// unlike a never-set node, which inherits its parent's slot in `text_family_for`. A repeat of
+    /// the same request is a no-op and never runs `fc-match` again.
     pub fn set_text_family(&mut self, id: &str, family: Option<&str>) -> Result<(), String> {
         let index = self.require_node(id)?;
         let requested = family.map_or("", str::trim).to_string();
@@ -197,21 +199,19 @@ impl RuntimeDocument {
             .get(&index)
             .is_some_and(|slot| slot.family.is_some());
         let changed = had_family || resolved.is_some();
-        // An empty request resolves to `None` without running `fc-match`, so
-        // dropping the slot is a cheap repeat-clear and does not retain an
-        // empty map entry per touched node. Non-empty slots stay so a repeat
-        // of an unresolved name remains free.
-        if requested.is_empty() && resolved.is_none() {
-            self.text_families.remove(&index);
-        } else {
-            self.text_families.insert(
-                index,
-                TextFamilySlot {
-                    requested,
-                    family: resolved,
-                },
-            );
-        }
+        // Always retain the slot, empty clears included: an explicit clear must shadow a parent
+        // element's family (document family above), exactly as an unresolved name already does.
+        // Pruning it would let `text_family_for` fall through to the parent, and a parent set
+        // afterwards would leak in too. Only never-set nodes lack a slot and so inherit. An empty
+        // request resolves to `None` without running `fc-match`, and the retained `requested`
+        // keeps a repeat clear a free no-op.
+        self.text_families.insert(
+            index,
+            TextFamilySlot {
+                requested,
+                family: resolved,
+            },
+        );
         if changed {
             self.touch_paint();
         }
@@ -219,7 +219,8 @@ impl RuntimeDocument {
     }
 
     /// Chosen family for the text under node `index`: the node's own slot, else its parent's, since
-    /// the preview sets the family on the element that holds the text node.
+    /// the preview sets the family on the element that holds the text node. An own slot with no
+    /// resolved family (explicit clear or unresolved name) shadows the parent: document family.
     pub fn text_family_for(&self, index: u32) -> Option<&crate::glyphs::FamilyId> {
         if self.text_families.is_empty() {
             return None;
