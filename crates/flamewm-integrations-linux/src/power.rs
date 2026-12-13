@@ -15,6 +15,9 @@ pub const UPOWER_DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
+/// A `GetAll` reply that takes longer than this is treated as lost: the pending
+/// serial is dropped so the next refresh burst can re-read instead of wedging.
+const GET_ALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const PROC_STAT: &str = "/proc/stat";
 
 /// Maps `UPower` `State`: 1 charging, 2 discharging, 3 empty, 4 fully charged. Pending states (5, 6)
@@ -152,6 +155,9 @@ pub struct PowerProvider {
     pump: Option<BusPump>,
     dormant: DormantWatch,
     pending_get_all: Option<u32>,
+    /// When the in-flight `GetAll` was sent; a reply that never arrives must
+    /// not wedge `flush_refresh` forever (see `GET_ALL_TIMEOUT`).
+    pending_get_all_since: Option<std::time::Instant>,
     refresh_needed: bool,
     snapshot: PowerSnapshot,
     cpu: CpuSampler,
@@ -179,6 +185,7 @@ impl PowerProvider {
             pump,
             dormant,
             pending_get_all: None,
+            pending_get_all_since: None,
             refresh_needed: false,
             snapshot,
             cpu: CpuSampler::default(),
@@ -234,6 +241,7 @@ impl PowerProvider {
     pub fn stop(&mut self) {
         self.started = false;
         self.pending_get_all = None;
+        self.pending_get_all_since = None;
         self.refresh_needed = false;
         self.clear_cpu();
     }
@@ -253,6 +261,16 @@ impl PowerProvider {
         let Some(pump) = self.pump.as_ref() else {
             return Ok(0);
         };
+        // A GetAll reply that never arrives must not wedge later refreshes:
+        // drop the stale serial and let flush_refresh re-read below.
+        if self
+            .pending_get_all_since
+            .is_some_and(|since| since.elapsed() >= GET_ALL_TIMEOUT)
+        {
+            self.pending_get_all = None;
+            self.pending_get_all_since = None;
+            self.refresh_needed = true;
+        }
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
@@ -272,6 +290,7 @@ impl PowerProvider {
                         continue;
                     }
                     self.pending_get_all = None;
+                    self.pending_get_all_since = None;
                     if is_error {
                         self.mark_unavailable();
                     } else {
@@ -313,6 +332,7 @@ impl PowerProvider {
         .map_err(|_| FlameError::invalid("UPower message construction failed"))?
         .append1(UPOWER_DEVICE_INTERFACE.to_owned());
         self.pending_get_all = Some(pump.send(message)?);
+        self.pending_get_all_since = Some(std::time::Instant::now());
         Ok(())
     }
 
