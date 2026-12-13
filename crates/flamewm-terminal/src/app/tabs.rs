@@ -177,10 +177,12 @@ enum BarShape {
 }
 
 /// Tab bar row and hit areas on row 0, kept with the inputs they were built from. Rebuilt only when the shape, the
-/// active tab, the colours the bar uses or a displayed title changed.
+/// active tab, the window width, the colours the bar uses or a displayed title changed.
 pub(super) struct TabBarCache {
     shape: BarShape,
     active: usize,
+    /// Window columns the strip window was fitted to; a resize re-fits which tabs show.
+    cols: usize,
     /// Foreground, muted text and selection colours the labels were drawn with.
     colours: (u32, u32, u32),
     /// Title each tab showed when built, rename text and cursor included.
@@ -202,6 +204,7 @@ impl TabBarCache {
         Self {
             shape: BarShape::Unbuilt,
             active: 0,
+            cols: 0,
             colours: (0, 0, 0),
             titles: Vec::new(),
             row: Row::from(Vec::<Run>::new()),
@@ -259,44 +262,47 @@ impl TabBarCache {
     }
 
     /// Cell column the drop marker for insertion index `drop` is painted at: the slot's first cell, or the last
-    /// tab's last cell for the slot after every tab.
+    /// shown tab's last cell for the slot after it.
     fn drop_column(&self, drop: usize) -> Option<usize> {
-        let mut index = 0;
+        let mut last = None;
         let mut last_end = 0;
         for (start, end, hit) in &self.hits {
             match hit {
-                Hit::Tab(_) => {
-                    if index == drop {
+                Hit::Tab(index) => {
+                    if *index == drop {
                         return Some(*start);
                     }
-                    index += 1;
+                    last = Some(*index);
                 }
                 Hit::Close(_) => last_end = *end,
                 _ => {}
             }
         }
-        last_end.checked_sub(1).filter(|_| index == drop)
+        last_end
+            .checked_sub(1)
+            .filter(|_| last.is_some_and(|last| drop == last + 1))
     }
 
-    /// Insertion index for a pointer at column `col`: before the first tab whose midpoint is past it.
+    /// Insertion index for a pointer at column `col`: before the first shown tab whose midpoint is past it, else
+    /// after the last shown tab.
     fn drop_index(&self, col: usize) -> usize {
-        let mut index = 0;
         let mut start = None;
+        let mut after = 0;
         for (from, to, hit) in &self.hits {
             match hit {
-                Hit::Tab(_) => start = Some(*from),
-                Hit::Close(_) => {
-                    if let Some(from) = start.take() {
+                Hit::Tab(index) => start = Some((*index, *from)),
+                Hit::Close(index) => {
+                    after = *index + 1;
+                    if let Some((index, from)) = start.take() {
                         if col < from + (*to - from) / 2 {
                             return index;
                         }
-                        index += 1;
                     }
                 }
                 _ => {}
             }
         }
-        index
+        after
     }
 }
 
@@ -377,7 +383,11 @@ impl App {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }
-        if self.rename.as_ref().is_some_and(|rename| rename.tab == index) {
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.tab == index)
+        {
             self.rename = None;
         } else if let Some(rename) = &mut self.rename {
             if rename.tab > index {
@@ -443,6 +453,7 @@ impl App {
         let cache = &self.bar_cache;
         cache.shape == shape
             && cache.active == self.active
+            && cache.cols == self.cols
             && cache.colours == colours
             && (shape != BarShape::Strip || self.titles_match(&cache.titles))
     }
@@ -484,7 +495,8 @@ impl App {
                     .map(|(_, label_width, _, _)| *label_width + CLOSE_CELLS)
                     .collect();
                 let first = strip_window(&widths, self.active, budget);
-                for (offset, (label, label_width, _, active)) in entries[first..].iter().enumerate() {
+                for (offset, (label, label_width, _, active)) in entries[first..].iter().enumerate()
+                {
                     let index = first + offset;
                     let width = *label_width + CLOSE_CELLS;
                     // The active tab is always painted, even in a window too narrow for it.
@@ -509,6 +521,7 @@ impl App {
         let mut cache = TabBarCache {
             shape,
             active: self.active,
+            cols: self.cols,
             colours,
             titles,
             row: row.clone(),
