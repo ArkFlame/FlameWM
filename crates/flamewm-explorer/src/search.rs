@@ -71,7 +71,7 @@ fn ci_starts_with(text: &str, prefix: &str) -> bool {
 /// Whether `query` extends the prior query under the same case-insensitive matching rules.
 #[must_use]
 pub(crate) fn extends_query(query: &str, previous: &str) -> bool {
-    ci_starts_with(query.trim(), previous.trim())
+    ci_starts_with(bounded_query(query), bounded_query(previous))
 }
 
 /// ASCII-only substring test that skips starts whose first byte cannot match, instead of folding every
@@ -103,6 +103,16 @@ fn ascii_contains_ci(text: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// The query prefix every matcher uses. The walk bounds its per-entry matching cost, and the result
+/// ranking must apply the same bound or a long query shows hits it considers non-matches.
+fn bounded_query(query: &str) -> &str {
+    let query = query.trim();
+    match query.char_indices().nth(MAX_QUERY_CHARS) {
+        Some((end, _)) => &query[..end],
+        None => query,
+    }
+}
+
 fn ci_contains(text: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -110,15 +120,19 @@ fn ci_contains(text: &str, needle: &str) -> bool {
     if text.is_ascii() && needle.is_ascii() {
         return ascii_contains_ci(text.as_bytes(), needle.as_bytes());
     }
-    // Non-ASCII names are rare; lowercasing both sides once keeps the same semantics as before.
-    text.to_lowercase().contains(&needle.to_lowercase())
+    // Fold with the same `char::to_lowercase` mapping as `ci_eq`/`ci_starts_with`. `str::to_lowercase`
+    // is context-sensitive (Greek final sigma), so "ΟΣ" ranked as an exact match for "οσ" while this
+    // walker filter dropped it.
+    let folded_text: String = lower_chars(text).collect();
+    let folded_needle: String = lower_chars(needle).collect();
+    folded_text.contains(folded_needle.as_str())
 }
 
 /// Match tier of `name` for `query`, case-insensitive: 0 exact, 1 prefix, 2 substring. `None` when no match.
 /// Empty or whitespace-only queries match nothing. Allocation-free for ASCII names and queries.
 #[must_use]
 pub fn rank_match(query: &str, name: &str) -> Option<u8> {
-    let query = query.trim();
+    let query = bounded_query(query);
     if query.is_empty() {
         return None;
     }
@@ -160,7 +174,7 @@ pub fn cap_notice() -> String {
 /// separate exact and prefix compares `rank_match` needs for the result ordering.
 #[must_use]
 pub fn name_matches(name: &str, query: &str) -> bool {
-    let query = query.trim();
+    let query = bounded_query(query);
     !query.is_empty() && ci_contains(name, query)
 }
 
@@ -180,7 +194,7 @@ fn walk(
     threads: usize,
     sink: &(dyn Fn(Vec<SearchHit>) + Sync),
 ) -> (bool, bool) {
-    let query: String = query.trim().chars().take(MAX_QUERY_CHARS).collect();
+    let query = bounded_query(query);
     if query.is_empty() {
         return (false, false);
     }
@@ -250,7 +264,7 @@ fn walk(
                                 continue;
                             };
                             let directory = file_type.is_dir();
-                            let matched = name_matches(&name, &query);
+                            let matched = name_matches(&name, query);
                             if !matched && !directory {
                                 continue;
                             }
@@ -263,11 +277,17 @@ fn walk(
                                     truncated.store(true, Ordering::Relaxed);
                                     break;
                                 }
+                                // Traversal stays keyed to the non-following type, but the row should
+                                // look like what it opens: the lister shows a link to a folder as a
+                                // folder (`Entry::directory` uses `path.is_dir()` for symlinks).
+                                let target_is_dir = file_type.is_symlink()
+                                    && fs::metadata(&path).is_ok_and(|target| target.is_dir());
+                                let hit_directory = directory || target_is_dir;
                                 batch.push(SearchHit {
                                     parent: dir.clone(),
                                     path: path.clone(),
                                     name: name.into_owned(),
-                                    directory,
+                                    directory: hit_directory,
                                     size: meta.len(),
                                     modified: meta.modified().ok(),
                                 });
@@ -471,6 +491,14 @@ impl SearchWorker {
                 SearchEvent::Batch { id, .. } | SearchEvent::Done { id, .. } => *id == active,
             })
             .collect()
+    }
+}
+
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        // The walk runs on a detached thread holding the job gate: without this, dropping the
+        // worker leaves it reading the tree after the UI and its event receiver are gone.
+        self.cancel();
     }
 }
 
