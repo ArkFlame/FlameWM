@@ -7,9 +7,20 @@ use std::path::{Path, PathBuf};
 /// Maximum number of identifiers retained by [`Recents`].
 pub const RECENT_LIMIT: usize = 8;
 
-/// Maximum bytes read by [`Recents::load`]: eight generous identifiers. A
-/// corrupt or bloated file cannot force an unbounded allocation.
-const MAX_RECENTS_BYTES: u64 = 32 * 1024;
+/// Maximum bytes of one identifier retained by [`Recents`]. Desktop-entry
+/// identifiers are filename-like and far shorter; this generous bound only
+/// rejects pathological strings that [`Recents::push`] would otherwise
+/// store (and [`Recents::save`] would otherwise write) without limit.
+const MAX_RECENT_ID_BYTES: usize = 4 * 1024;
+
+/// Maximum bytes read by [`Recents::load`]. Escaping at most doubles an
+/// identifier's length (1-byte `\` -> 2 bytes; 3-byte U+FFFD -> 6-byte
+/// `\uFFFD`), so a file written by [`Recents::save`] holds at most
+/// `RECENT_LIMIT` escaped identifiers plus one newline each. Deriving the
+/// cap from that bound, rather than a flat size, means every legitimately
+/// saved file fits whole and is never cut mid-line, while a corrupt or
+/// bloated file still cannot force an unbounded allocation.
+const MAX_RECENTS_BYTES: u64 = RECENT_LIMIT as u64 * (2 * MAX_RECENT_ID_BYTES as u64 + 1);
 
 /// Most-recently-used identifiers, newest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,6 +32,9 @@ pub struct Recents {
 impl Recents {
     /// Move `id` to the front, removing any previous copy and enforcing the size limit.
     pub fn push(&mut self, id: &str) {
+        if id.len() > MAX_RECENT_ID_BYTES {
+            return;
+        }
         self.items.retain(|item| item != id);
         self.items.insert(0, id.to_owned());
         self.items.truncate(RECENT_LIMIT);
@@ -61,7 +75,7 @@ impl Recents {
             .map(unescape_id)
             .filter(|id| !id.is_empty())
             .collect();
-        if truncated {
+        if truncated && !contents.ends_with('\n') {
             lines.pop();
         }
         let mut recents = Self::default();
@@ -101,7 +115,7 @@ impl Recents {
                 .write(true)
                 .open(&temporary)?;
             for id in self.items.iter().take(RECENT_LIMIT) {
-                if !id.is_empty() {
+                if !id.is_empty() && id.len() <= MAX_RECENT_ID_BYTES {
                     writeln!(file, "{}", escape_id(id))?;
                 }
             }
