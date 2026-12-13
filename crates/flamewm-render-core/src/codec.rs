@@ -119,7 +119,8 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         return Err("compiled document node count is unreasonable".to_string());
     }
 
-    let mut variables = Vec::with_capacity(variable_count);
+    // Each variable is at least a string length (4) plus a color (4).
+    let mut variables = Vec::with_capacity(reader.bounded_capacity(variable_count, 8));
     for _ in 0..variable_count {
         variables.push(ColorVariable {
             name: reader.string(borrow)?,
@@ -127,7 +128,8 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         });
     }
 
-    let mut assets = Vec::with_capacity(asset_count);
+    // Each asset is at least a string length (4) plus width/height/byte count (12).
+    let mut assets = Vec::with_capacity(reader.bounded_capacity(asset_count, 16));
     for _ in 0..asset_count {
         let source = reader.string(borrow)?;
         let width = reader.u32()?;
@@ -165,7 +167,9 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     }
 
     let mut styles = crate::hash::FastMap::default();
-    let mut nodes = Vec::with_capacity(node_count);
+    // Each node is at least 128 wire bytes (fixed header, strings, styles);
+    // 128 stays below the true minimum for every accepted format version.
+    let mut nodes = Vec::with_capacity(reader.bounded_capacity(node_count, 128));
     for _ in 0..node_count {
         let kind = reader.tag()?;
         let parent = reader.opt_u32()?;

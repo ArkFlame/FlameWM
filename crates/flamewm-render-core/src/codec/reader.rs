@@ -22,6 +22,13 @@ impl<'a> Reader<'a> {
         self.cursor = end;
         Ok(slice)
     }
+    /// Initial capacity for a header-declared count: each decoded item
+    /// consumes at least `min_wire_bytes` input bytes, so a corrupt count
+    /// cannot reserve more elements than the remaining input could contain.
+    pub(super) fn bounded_capacity(&self, count: usize, min_wire_bytes: usize) -> usize {
+        let remaining = self.bytes.len().saturating_sub(self.cursor);
+        count.min(remaining / min_wire_bytes.max(1))
+    }
     pub(super) fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
