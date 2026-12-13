@@ -504,9 +504,18 @@ impl ShellLoop {
             self.clock_text_cache.clear();
         }
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
-        // A panel created or resynced here starts from the template: project the tray again.
-        if let Some(tray) = self.tray.as_ref() {
-            tray.borrow().forget_panel_documents();
+        // Only a panel created above starts from the template with default
+        // tray slots. A pure geometry update keeps every (output, handle)
+        // pair and its document, so the tray host's applied-state records
+        // stay valid and an unchanged tray paints nothing; forgetting them
+        // unconditionally would rewrite every slot. A scale change needs
+        // no forget either: `project_panel` resets a record whose scale
+        // differs. The geometry scope above already dropped the panel's
+        // retained tray-state key, which is separate from these records.
+        if created {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.borrow().forget_panel_documents();
+            }
         }
         self.project_tray_panels(runtime);
         flamewm_debug::emit(
