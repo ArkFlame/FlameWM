@@ -1374,12 +1374,20 @@ fn unmatched_command_flags(
 /// Grows `region` by `margin` on every side and clips it to the viewport.
 #[allow(dead_code)]
 fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option<PixelRegion> {
+    let margin = i64::from(margin);
+    let width = i64::from(region.width) + 2 * margin;
+    let height = i64::from(region.height) + 2 * margin;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
     bounded_region(
         PixelRegion {
-            x: region.x - margin,
-            y: region.y - margin,
-            width: (region.width as i32 + 2 * margin).max(0) as u32,
-            height: (region.height as i32 + 2 * margin).max(0) as u32,
+            x: (i64::from(region.x) - margin).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32,
+            y: (i64::from(region.y) - margin).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32,
+            width: width.min(i64::from(u32::MAX)) as u32,
+            height: height.min(i64::from(u32::MAX)) as u32,
         },
         viewport,
     )
