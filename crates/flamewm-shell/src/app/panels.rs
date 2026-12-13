@@ -437,6 +437,7 @@ impl ShellLoop {
             }
         }
         // Sync BEFORE next open/projection; refusal keeps old context.
+        let handles_before = self.surfaces.panel_handles();
         match self.surfaces.sync_panel_context(runtime, snapshot) {
             Ok(true) => (),
             Ok(false) => {
@@ -481,13 +482,23 @@ impl ShellLoop {
             windows: true,
             ..Default::default()
         };
-        // Newly created panels start with fresh template documents. The
-        // geometry scope of the pass below drops each document's retained
+        // The geometry scope of the pass below drops each document's retained
         // task-cells key before projecting, so no stale key survives a resync.
-        // The retained keys really are dropped on this path (and documents
-        // may have been rebuilt from the template above), so the cached
-        // clock text must not suppress the next tick's rewrite.
-        self.clock_text_cache.clear();
+        // The clock node, though, is only rewritten by a full-scope pass or
+        // the timer tick: a pure geometry update keeps the retained document
+        // (and its clock text), so clearing the cache there would force the
+        // next tick to rewrite and redraw every panel even when the
+        // displayed time is unchanged. Only a panel created by the context
+        // sync above starts from the template with default clock text, so
+        // only then must the cached value not suppress the next tick.
+        if self
+            .surfaces
+            .panel_handles()
+            .iter()
+            .any(|handle| !handles_before.contains(handle))
+        {
+            self.clock_text_cache.clear();
+        }
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.
         if let Some(tray) = self.tray.as_ref() {
