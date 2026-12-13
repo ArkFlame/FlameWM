@@ -96,6 +96,7 @@ PUSH 212: succeeded through `af37d8a` (bus-retry fallback wake pipe).
 PUSH 214-218: succeeded through `0083d6d` (fc-list bounds, UPower stale slot, bus-retry attempt threading, BT invalidated Discovering, finder wd retire, damage strip caps).
 PUSH 219-225: succeeded through `46e1d28` (PTY backlog cap, NodeKind memo key, clock jump 250ms, power invalidated times, taskdrag marker skips/cleanup).
 PUSH 226-231: succeeded through `e4c2316` (power estimate freshness, BT invalidated Powered, bus wake EOF retire, tray scope skip, publish_wake min-merge, damage i64 math).
+PUSH 232-240: succeeded through `2ee2ce0` (BT device invalidated/defaults/one-bump, weak ReactorHandle, NM secret expiry, clock cache scope gates, PTY cell clamp, finder IGNORED stat-race).
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
