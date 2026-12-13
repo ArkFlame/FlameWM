@@ -1,0 +1,48 @@
+# V23 Checkpoint
+
+BASE: bac1497a3 (v0.2.48 release) · HEAD at recovery: 8661a7774 · branch main
+Provider mix (user supersession 2026-12-13): half Muse Ember 1.1 Free
+(`opencode-go/muse-ember-1.1-free`), half GPT-6 Luna (`openai/gpt-6-luna`,
+verified via opencode models). No other models. Refills alternate to keep ~half.
+Rules: ABSOLUTE SOURCE ONLY — no build/check/test/run/launch/package. All
+commits UNBUILT/UNTESTED. Push only via authorized source-only route; record
+blocker once if guard blocks.
+
+## Recovery reconciliation (L861-L866)
+- L861 calendar PageUp/PageDown/Home: LANDED as dirty hunk in
+  quick_controls/host/helper_events.rs:283-304 (parent-verified: parse_typed_key
+  launcher.rs:422, calendar.apply calendar.rs:37 handles prev/next/today,
+  local_date projection/clock.rs:77; returns true only for handled keys).
+- L862 explorer free-space: already non-blocking (SpaceCache+worker statvfs);
+  V23-09 fixed label 'left'->'free' projection.rs:198.
+- L863 terminal scrollback: assigned V23-10 (running).
+- L864 finder history: assigned V23-11 Luna (running).
+- L865 settings search normalize: assigned V23-12 Luna (running).
+- L866 tm search fold: ALREADY PRESENT app.rs:285-327 (no edit).
+
+## Active lanes
+Ember: V23-01 shell hover route, V23-02 render-x11 damage, V23-03 start ghost,
+V23-06 BlueZ, V23-07 audio-helper, V23-08 task-manager, V23-10 terminal.
+Luna: V23-11 finder, V23-12 settings, V23-13 widgets-core.
+Returned/verified: V23-04 connections tabs (host/projection.rs), V23-05 NM
+owner-replacement teardown (network_manager/reply.rs:658-689), V23-09 explorer.
+
+## Next ready briefs (refill on terminal, disjoint paths)
+Adapter identity hub (api system.rs + NM/BlueZ snapshots + projection/network.rs
+row status) — parent-owned hub after V23-05/06 release. Bluetooth search filter
+(template+projection/network.rs). Duplicate connected subtitle removal
+(projection/network.rs:185,316). Vanish-branch teardown unify (reply.rs:643).
+GameMode resource_runner R01-R05. Wayland damage H05. Tray tooltip H07.
+Explorer metadata E03. Mixer shell-side A02/A03. Settings S02 hidden pages.
+
+Deferred validation: everything UNBUILT/UNTESTED; runtime hover/gaming/
+connectivity acceptance requires later authorized phase.
+
+## Landed (parent-verified diffs, by path)
+3771545 L861 calendar keys · 2bbbc09 V23-04 tabs · a109772 V23-05 NM teardown ·
+4f0c0ae V23-09 explorer label · f238925 V23-02 render-x11 spans/generation ·
+dd85861 V23-10 terminal scrollback · 1859242 V23-07 audio ack.
+Push blocker: one `git push origin main` attempt hit pre-push guard/format
+failures in unrelated files (tray_host.rs parse, system.rs/control-dbus fmt
+diffs); not retried, no bypass. Local commits retained.
+Running at checkpoint: Ember V23-01,03,06,08,15 · Luna V23-11,12,13,14,16.
