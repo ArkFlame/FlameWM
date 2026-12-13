@@ -2,14 +2,33 @@ use std::fs;
 use std::path::Path;
 
 pub fn stage_tree(source: &Path, dest: &Path) {
-    fs::create_dir_all(dest).expect("create staged asset dir");
+    fs::create_dir_all(dest).unwrap_or_else(|error| {
+        panic!(
+            "stage_tree: create staged asset dir {} (from {}): {error}",
+            dest.display(),
+            source.display()
+        )
+    });
     stage_entries(source, dest);
 }
 
 fn stage_entries(source: &Path, dest: &Path) {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(source).expect("read staged asset dir") {
-        entries.push(entry.expect("read staged asset entry"));
+    let read_dir = fs::read_dir(source).unwrap_or_else(|error| {
+        panic!(
+            "stage_tree: read staged asset dir {} (into {}): {error}",
+            source.display(),
+            dest.display()
+        )
+    });
+    for entry in read_dir {
+        entries.push(entry.unwrap_or_else(|error| {
+            panic!(
+                "stage_tree: read staged asset entry in {} (into {}): {error}",
+                source.display(),
+                dest.display()
+            )
+        }));
     }
     entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     for entry in entries {
@@ -23,18 +42,40 @@ fn stage_entries(source: &Path, dest: &Path) {
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(false);
         if is_symlink && !path.exists() {
-            panic!("broken symlink staged asset: {}", path.display());
+            panic!(
+                "stage_tree: broken symlink staged asset {} (tree {}, into {})",
+                path.display(),
+                source.display(),
+                dest.display()
+            );
         }
-        if entry
-            .file_type()
-            .expect("read staged asset entry type")
-            .is_dir()
-        {
+        let file_type = entry.file_type().unwrap_or_else(|error| {
+            panic!(
+                "stage_tree: read staged asset entry type {} (tree {}): {error}",
+                path.display(),
+                source.display()
+            )
+        });
+        if file_type.is_dir() {
             let target = dest.join(entry.file_name());
-            fs::create_dir_all(&target).expect("create staged asset subdir");
+            fs::create_dir_all(&target).unwrap_or_else(|error| {
+                panic!(
+                    "stage_tree: create staged asset subdir {} (from {}): {error}",
+                    target.display(),
+                    path.display()
+                )
+            });
             stage_entries(&path, &target);
         } else if path.is_file() {
-            fs::copy(&path, dest.join(entry.file_name())).expect("stage asset file");
+            let target = dest.join(entry.file_name());
+            fs::copy(&path, &target).unwrap_or_else(|error| {
+                panic!(
+                    "stage_tree: stage asset file {} -> {} (tree {}): {error}",
+                    path.display(),
+                    target.display(),
+                    source.display()
+                )
+            });
         }
     }
 }
