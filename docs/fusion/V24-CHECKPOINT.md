@@ -67,6 +67,7 @@ PUSH 133-139: succeeded through `ab54e8b` (snapshot defaults, popup gates).
 PUSH 133-136: succeeded through `5a2b3eb` (snapshot defaults, popup/panel scalars).
 PUSH 133-134: succeeded through `3c32dbe` (snapshot defaults, popup context).
 PUSH 135-140: succeeded through `c597f18` (panel scalars, dock menu gate).
+PUSH 141-143: succeeded through `d22a17e` (dock sync/refuse, clock caches).
 PUSH 141-142: succeeded through `020c30b` (dock sync-on-mismatch, refuse logs).
 Deferred fixture: timed_out_call_maps_to_timeout_not_unavailable test removed; bare Unavailable/InternalFailure name cases.
 PUSH 122-123: succeeded through `33b773d` (sweep completions, disconnect cancel).
