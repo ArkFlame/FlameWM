@@ -14,7 +14,7 @@ pub(crate) struct GlassSlider {
     pub(crate) slug: &'static str,
 }
 
-pub(crate) static GLASS_SLIDERS: [GlassSlider; 10] = [
+pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.glass-opacity",
         key: "glassOpacityPercent",
@@ -84,6 +84,55 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 10] = [
         minimum: 0,
         maximum: 100,
         slug: "blue-light",
+    },
+    GlassSlider {
+        action: "slider.window-outline-opacity",
+        key: "windowOutlineOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "window-outline-opacity",
+    },
+    GlassSlider {
+        action: "slider.widget-opacity",
+        key: "widgetOpacityPercent",
+        minimum: 20,
+        maximum: 100,
+        slug: "widget-opacity",
+    },
+    GlassSlider {
+        action: "slider.lock-bg-blur",
+        key: "lockBackgroundBlurPercent",
+        minimum: 0,
+        maximum: 100,
+        slug: "lock-bg-blur",
+    },
+    GlassSlider {
+        action: "slider.lock-bg-dim",
+        key: "lockBackgroundDimPercent",
+        minimum: 0,
+        maximum: 80,
+        slug: "lock-bg-dim",
+    },
+    GlassSlider {
+        action: "slider.selection-opacity",
+        key: "DesktopSelectionFillOpacity",
+        minimum: 0,
+        maximum: 60,
+        slug: "selection-opacity",
+    },
+    GlassSlider {
+        action: "slider.snap-opacity",
+        key: "WindowSnapPreviewFillOpacity",
+        minimum: 0,
+        maximum: 60,
+        slug: "snap-opacity",
+    },
+    GlassSlider {
+        action: "slider.dock-outline-opacity",
+        key: "dock.surfaceOutlineOpacity",
+        minimum: 0,
+        maximum: 100,
+        slug: "dock-outline-opacity",
     },
 ];
 

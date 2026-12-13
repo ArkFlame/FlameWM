@@ -362,7 +362,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.settle_slider_release(write, document)
     }
 
-    /// Live drag for the glass sliders: the native track reports 0..=100 on Motion and Release.
+    /// Live drag for settings sliders: the native track reports 0..=100 on Motion and Release.
     /// The taskbar opacity slider is inert while the taskbar inherits its material.
     pub(crate) fn handle_glass_slider_drag(
         &mut self,
@@ -395,12 +395,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         let changed = self.desired_number(slider.key) != Some(value);
         if event.phase == UiActionPhase::Motion {
-            // The three glass sliders redraw from the preview on every sample; the blocking
+            // The slider redraws from the preview on every sample; the blocking
             // control write is coalesced so a drag is not one round trip per pointer sample.
             self.error = None;
             self.drag_preview = Some((slider.key, value));
             if changed && self.drag_write_due(slider.key) {
-                let percent = u8::try_from(value).map_err(|_| "glass slider value out of range")?;
+                let percent =
+                    u8::try_from(value).map_err(|_| "settings slider value out of range")?;
                 self.write_drag_value(slider.key, SettingValue::Percent(percent))?;
             }
             return self.sync_glass_slider(document, slider, value);
@@ -412,7 +413,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 Ok(percent) => {
                     self.release_drag_write(slider.key, value, SettingValue::Percent(percent))
                 }
-                Err(_) => Err("glass slider value out of range".to_owned()),
+                Err(_) => Err("settings slider value out of range".to_owned()),
             }
         } else {
             Ok(())
@@ -849,7 +850,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             .apply_setting(slider.key, SettingValue::Percent(target))
                             .map_err(control_error)
                     }
-                    Err(_) => Err("glass slider value out of range".to_owned()),
+                    Err(_) => Err("settings slider value out of range".to_owned()),
                 }
             } else {
                 Ok(())

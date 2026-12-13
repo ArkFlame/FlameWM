@@ -168,7 +168,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        // Colour rows read only the settings snapshot; the picker and glass rows below read UI state.
+        // Colour rows read the settings snapshot; the picker and slider rows below read UI state.
         self.keyed_section(
             "color-rows",
             self.settings_revision(),
@@ -177,13 +177,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )?;
         self.sync_color_picker(document)?;
         self.sync_glass_rows(document)?;
-        for (key, id) in [
-            ("surfaceSaturationPercent", "surface-saturation-value"),
-            ("dock.surfaceOutlineOpacity", "dock-outline-opacity-value"),
-        ] {
-            if let Ok(value) = self.percent_setting(key) {
-                document.text(id, format!("{value}%"))?;
-            }
+        if let Ok(value) = self.percent_setting("surfaceSaturationPercent") {
+            document.text("surface-saturation-value", format!("{value}%"))?;
         }
         self.sync_animation_speed(document)?;
         Ok(())
@@ -219,8 +214,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
-    /// Projects one glass slider's value pill, fill and thumb. A drag calls this per pointer
-    /// sample, so it touches only the row being dragged.
+    /// Projects one setting slider's value pill, fill, thumb and accessibility value. A drag calls
+    /// this per pointer sample, so it touches only the row being dragged.
     pub(crate) fn sync_glass_slider(
         &self,
         document: &mut impl UiDocumentAccess,
@@ -236,6 +231,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
             format!("{value}%")
         };
         document.text(&format!("{}-value", slider.slug), label)?;
+        let track = format!("{}-track", slider.slug);
+        document.attribute(&track, "aria-valuemin", &slider.minimum.to_string())?;
+        document.attribute(&track, "aria-valuemax", &slider.maximum.to_string())?;
+        document.attribute(&track, "aria-valuenow", &value.to_string())?;
+        document.attribute(
+            &track,
+            "aria-valuetext",
+            &if slider.key == "glassBlurPx" {
+                format!("{value} px")
+            } else {
+                format!("{value}%")
+            },
+        )?;
         document.size(
             &format!("{}-fill", slider.slug),
             fill_width as f32,
@@ -248,7 +256,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
-    /// Projects the glass sliders, the taskbar material segments and the twins that show
+    /// Projects setting sliders, taskbar material segments and the twins that show
     /// the unavailable state (inherit mode hides the opacity slider, blur-only and inherit hide the tint).
     pub(crate) fn sync_glass_rows(
         &self,
