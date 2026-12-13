@@ -54,6 +54,7 @@ PUSH 104-109: succeeded through `954612d` (codec bounds, BT same_view fix).
 PUSH 110-112: succeeded through `e278dce` (discovering bumps, NM interface).
 PUSH 113-118: succeeded through `e1be31e` (interface guards, NM appearance races).
 PUSH 119-121: succeeded through `53735fd` (secret-agent dedup, pending sweep).
+PUSH 122-123: succeeded through `33b773d` (sweep completions, disconnect cancel).
 PUSH 122: succeeded through `ccb31a5` (sweep expiry completions).
 PUSH 119-120: succeeded through `84574e2` (secret-agent dedup lifecycle).
 PUSH 113-117: succeeded through `97f40d2` (interface guards, tooltip, NM root race).
