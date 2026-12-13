@@ -77,6 +77,13 @@ pub fn rate_text(rate_mw: Option<u32>) -> String {
         .unwrap_or_default()
 }
 
+#[must_use]
+pub fn time_text(seconds: Option<u32>) -> String {
+    seconds
+        .map(|seconds| format!("{}:{:02}", seconds / 3600, seconds / 60 % 60))
+        .unwrap_or_default()
+}
+
 /// Bucket rule: 0..=10 is Caution; above that the level rounds UP to the next
 /// 10% step, so 11..=20 -> 020, 21..=30 -> 030, ..., 91..=100 -> 100.
 #[must_use]

@@ -253,6 +253,10 @@ pub struct PowerSnapshot {
     pub cpu_percent: Option<u8>,
     /// Battery energy flow in integer milliwatts; `None` unless charging or discharging with a positive rate.
     pub power_rate_mw: Option<u32>,
+    /// Seconds until empty while discharging, when reported by UPower.
+    pub time_to_empty_secs: Option<u32>,
+    /// Seconds until full while charging, when reported by UPower.
+    pub time_to_full_secs: Option<u32>,
 }
 
 /// Power profile names from `net.hadess.PowerProfiles`. Unknown names are never guessed.

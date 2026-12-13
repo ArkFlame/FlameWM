@@ -437,6 +437,12 @@ impl PowerProvider {
                 }
                 ("IsPresent", MessageItem::Bool(value)) => snapshot.present = *value,
                 ("EnergyRate", MessageItem::Double(value)) => energy_rate = Some(*value),
+                ("TimeToEmpty", MessageItem::Int64(value)) => {
+                    snapshot.time_to_empty_secs = positive_seconds(*value);
+                }
+                ("TimeToFull", MessageItem::Int64(value)) => {
+                    snapshot.time_to_full_secs = positive_seconds(*value);
+                }
                 _ => {}
             }
         }
@@ -448,6 +454,10 @@ impl PowerProvider {
         snapshot.available = ServiceAvailability::Available;
         self.publish(snapshot);
     }
+}
+
+fn positive_seconds(value: i64) -> Option<u32> {
+    (value > 0).then(|| value.min(i64::from(u32::MAX)) as u32)
 }
 
 fn parse_message(message: &dbus::Message) -> Option<Event> {
