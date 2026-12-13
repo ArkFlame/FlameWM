@@ -554,6 +554,12 @@ impl App {
 /// needs no file descriptor, so a process at its descriptor limit does not spuriously reject a usable directory, as the
 /// previous `read_dir` probe did. One traversal is saved too: `read_dir` plus `stat` on `dir/.` needed three path
 /// walks (including `is_dir`) where `is_dir` plus this check needs two.
+///
+/// Per-UID audit: the child's pre-exec `chdir` (see `current_dir` in the PTY spawn) runs with the IDs inherited here,
+/// and the spawned program is not setuid, so exec preserves them. When real and effective IDs differ (a setuid-launched
+/// terminal, not an install form of this binary) `AT_EACCESS` is still the identity that `chdir`/`open` test, which is
+/// the spawn decision this predicate guards. When the effective UID is root, `CAP_DAC_OVERRIDE` makes both bits pass
+/// on a directory regardless of mode bits, and a root child inherits that same bypass, so a root-owned new tab matches.
 fn usable_dir(dir: &std::path::Path) -> bool {
     use rustix::fs::{Access, AtFlags, CWD, accessat};
     dir.is_dir()
