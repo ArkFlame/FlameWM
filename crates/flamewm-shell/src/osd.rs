@@ -369,7 +369,9 @@ impl OsdController {
             .filter(|_| brightness_changed)
             .or_else(|| volume.filter(|_| volume_changed || volume_rescaled))
         else {
-            return Ok(());
+            // No level moved this tick. A settings change still restyles a card that
+            // is on screen; a hidden card (or unchanged settings) projects nothing.
+            return self.refresh_visible_projection(runtime, settings, now);
         };
         // The output lookup runs only when the card shows, so idle ticks allocate nothing.
         let (work, scale) = target();
@@ -430,7 +432,8 @@ impl OsdController {
         // The active index repeats on every shell wake. Recording the same index is a no-op, so
         // skip the settings lookup that decides whether a change would show the card.
         if self.state.last_workspace == Some(index) {
-            return Ok(());
+            // Same index: nothing shows, but a settings change restyles a visible card.
+            return self.refresh_visible_projection(runtime, settings, now);
         }
         if !self
             .state
@@ -504,6 +507,61 @@ impl OsdController {
         runtime.redraw(surface)?;
         self.workspace_label = Some(label);
         Ok(())
+    }
+
+    /// Reprojects `settings` onto a card that is already on screen when no level or
+    /// workspace change is showing this tick. Bounded gate: hidden cards (no surface,
+    /// or the deadline has elapsed this tick) and settings equal to the last projected
+    /// snapshot skip the projection entirely; the next show projects either way. A
+    /// visible card in its fade stage still repaints here, and the shared deadline is
+    /// never moved, so fade/hide timing is unchanged.
+    fn refresh_visible_projection(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        settings: Option<&SettingsSnapshot>,
+        now: Instant,
+    ) -> Result<(), UiBackendError> {
+        enum VisibleCard {
+            Level(Level),
+            Workspace(String),
+        }
+
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        if self.projected_settings.as_ref() == Some(settings) {
+            return Ok(());
+        }
+        let Some(surface) = self.surface else {
+            return Ok(());
+        };
+        if !self.state.deadline().is_some_and(|at| now < at) {
+            return Ok(());
+        }
+        let card = if self.workspace_card {
+            match &self.workspace_label {
+                Some(label) => VisibleCard::Workspace(label.clone()),
+                None => return Ok(()),
+            }
+        } else {
+            match self.painted {
+                Some(level) => VisibleCard::Level(level),
+                None => return Ok(()),
+            }
+        };
+        runtime.with_document(surface, |document| {
+            settings_projection::project(document, settings, SurfaceKind::Osd)?;
+            match &card {
+                // `None` previous: rewrite every visibility, so a part-way failure
+                // above cannot leave the card half restyled on the retry tick.
+                VisibleCard::Level(level) => paint(document, *level, None),
+                VisibleCard::Workspace(label) => paint_workspace(document, label),
+            }
+        })?;
+        self.projected_settings = Some(settings.clone());
+        let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
+        runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
+        runtime.redraw(surface)
     }
 
     fn ensure_surface(
