@@ -57,7 +57,13 @@ impl ExplorerApp {
                     }else{self.model.status="File worker unavailable".into();}
                 }
             },
-            Err(e)=>self.model.status=e.to_string(),
+            Err(e)=>{
+                self.model.status=if e.message=="invalid rename name" {
+                    "Invalid file name: choose a name other than empty, '.', '..', '/', or NUL".into()
+                } else {
+                    e.to_string()
+                };
+            },
         }
     }
 }
