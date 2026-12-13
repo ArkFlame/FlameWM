@@ -32,6 +32,10 @@ thread_local! {
     static MANAGED_POSITIONS: RefCell<HashMap<WindowId, usize>> = RefCell::new(HashMap::new());
     /// Cheap scene stamp, refilled per site and reused so a steady frame allocates nothing.
     static CHEAP_STAMP: RefCell<Vec<CheapProbe>> = const { RefCell::new(Vec::new()) };
+    /// Pooled front-to-back scene order for one refresh. Taken out while in use (a nested refresh
+    /// finds it empty and allocates its own) and cleared on both take and give, so a resize or
+    /// restack is always seen from a freshly walked order, never a stale one.
+    static SCENE_ORDER: RefCell<Vec<crate::scene::SceneItem>> = const { RefCell::new(Vec::new()) };
     /// Dock capture damage tracker, kept across captures and rebuilt when the target size changes.
     /// Each capture renders at age 0, so no damage state carries over; only its buffers are reused.
     static DOCK_TRACKER: RefCell<Option<((usize, usize), OutputDamageTracker)>> =
@@ -900,6 +904,34 @@ fn site_parameters(
     }
 }
 
+/// Takes the pooled scene order, empty but with its retained capacity, and refills it from the
+/// same walk [`crate::scene::front_to_back`] collects. Pair with [`give_scene_order`].
+fn pooled_front_to_back(state: &State) -> Vec<crate::scene::SceneItem> {
+    let mut order = SCENE_ORDER.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    order.clear();
+    crate::scene::walk_front_to_back::<()>(state, |item| {
+        order.push(item);
+        None
+    });
+    order
+}
+
+/// Returns a buffer taken by [`pooled_front_to_back`]. Cleared before pooling, and dropped rather
+/// than pooled past the same 256-item cap as the position maps, so a one-off dense scene does not
+/// pin its allocation for the rest of the session.
+fn give_scene_order(mut order: Vec<crate::scene::SceneItem>) {
+    order.clear();
+    if order.capacity() > MAX_POSITION_CAPACITY {
+        return;
+    }
+    SCENE_ORDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if order.capacity() > slot.capacity() {
+            *slot = order;
+        }
+    });
+}
+
 /// Refreshes the cached backdrop of every translucent Dock for this frame. Called before the frame
 /// elements are built, by the winit and DRM paths. While nothing beneath a Dock changes it costs
 /// one element build and an allocation-free stamp comparison: no stamp vector, render, readback or
@@ -931,7 +963,7 @@ pub(crate) fn refresh_dock_backdrops(
     let scene_order = if glass_flat() {
         Vec::new()
     } else {
-        crate::scene::front_to_back(state)
+        pooled_front_to_back(state)
     };
     // Position of each scene item, built on first use: the scans below otherwise walked the
     // whole scene once per site and once per translucent window (O(sites * scene)).
@@ -1035,6 +1067,7 @@ pub(crate) fn refresh_dock_backdrops(
     }
     // Flat (`reduceTransparency`) material is opaque and an opaque Dock hides the scene beneath it.
     if glass_flat() {
+        give_scene_order(scene_order);
         decorations.drop_docks();
         return Ok(());
     }
@@ -1166,8 +1199,13 @@ pub(crate) fn refresh_dock_backdrops(
                 .docks
                 .remove(&site.site)
                 .map(|old| (old.buffer, old.reduced));
-            let mut backing =
-                capture_dock(renderer, &mut decorations, elements, key, region, spare)?;
+            let mut backing = match capture_dock(renderer, &mut decorations, elements, key, region, spare) {
+                Ok(backing) => backing,
+                Err(error) => {
+                    give_scene_order(scene_order);
+                    return Err(error);
+                }
+            };
             backing.cheap = cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect());
             decorations.docks.insert(site.site, backing);
         } else {
@@ -1177,6 +1215,7 @@ pub(crate) fn refresh_dock_backdrops(
         live.push(site.site);
     }
     decorations.docks.retain(|site, _| live.contains(site));
+    give_scene_order(scene_order);
     Ok(())
 }
 
