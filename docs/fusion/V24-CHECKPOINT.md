@@ -30,6 +30,7 @@ PUSH 28-29: succeeded through `842dd1f` (sigma folds, power lifecycle).
 PUSH 30-32: succeeded through `0ab48d9` (launcher recents saver, idle rearm).
 PUSH 33-35: succeeded through `3a7220a` (saver drain, idle deadline origin,
 durable recents save).
+PUSH 36-37: succeeded through `6a31c65` (bounded recents load, escaped ids).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
