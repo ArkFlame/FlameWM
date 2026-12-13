@@ -57,6 +57,10 @@ impl From<Readiness> for FdReadiness {
 }
 
 /// The process-local event loop owner.
+///
+/// Dropping the reactor is loop exit: the calloop loop drops first, unregistering and
+/// dropping every registered source, closure, and owned descriptor. [`ReactorHandle`]s
+/// are weak, so handles captured by those closures cannot keep the loop alive past exit.
 pub struct Reactor {
     event_loop: EventLoop<'static, ()>,
     wake: WakeDeadline,
@@ -271,7 +275,7 @@ impl Reactor {
     /// `&mut Reactor` is not reachable (for example a bus attached after startup).
     #[must_use]
     pub fn handle(&self) -> ReactorHandle {
-        ReactorHandle(self.event_loop.handle())
+        ReactorHandle(self.event_loop.handle().downgrade())
     }
 
     /// Registers a descriptor without taking ownership. The caller must keep it open until the
@@ -336,10 +340,28 @@ impl Reactor {
 }
 
 /// Insertion handle onto the reactor's event loop. Clones share the same loop.
+///
+/// The handle is weak: it never keeps the loop alive. A callback that captures a handle is
+/// stored inside that same loop, so a strong handle would form an `Rc` cycle
+/// (loop -> source -> closure -> handle -> loop) and leak every source and descriptor when
+/// the [`Reactor`] is dropped. With the weak handle, dropping the reactor drops the loop,
+/// which unregisters and drops all registered sources, closures, and owned descriptors,
+/// even when a retired callback still holds a handle. Registering through an expired
+/// handle returns [`calloop::Error::InvalidToken`] and drops the passed source.
 #[derive(Clone)]
-pub struct ReactorHandle(calloop::LoopHandle<'static, ()>);
+pub struct ReactorHandle(calloop::WeakLoopHandle<'static, ()>);
 
 impl ReactorHandle {
+    /// Whether the owning [`Reactor`] has been dropped and this handle can no longer register.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.0.expired()
+    }
+
+    fn loop_handle(&self) -> calloop::Result<calloop::LoopHandle<'static, ()>> {
+        self.0.upgrade().ok_or(calloop::Error::InvalidToken)
+    }
+
     /// Same contract as [`Reactor::register_raw_fd_with_action`].
     pub fn register_raw_fd_with_action<C>(
         &self,
@@ -351,7 +373,7 @@ impl ReactorHandle {
         C: FnMut(i32, FdReadiness) -> FdAction + 'static,
     {
         insert_fd_source(
-            &self.0,
+            &self.loop_handle()?,
             BorrowedRawFd(fd),
             interest,
             move |fd, _, readiness| callback(fd, readiness),
@@ -368,7 +390,7 @@ impl ReactorHandle {
     where
         C: FnMut(i32, &mut ChildPipe, FdReadiness) -> FdAction + 'static,
     {
-        insert_fd_source(&self.0, pipe, Interest::READ, callback)
+        insert_fd_source(&self.loop_handle()?, pipe, Interest::READ, callback)
     }
 
     /// One-shot timer for registration from a dispatch callback. `callback` runs once after
@@ -381,7 +403,7 @@ impl ReactorHandle {
     where
         C: FnMut() + 'static,
     {
-        self.0
+        self.loop_handle()?
             .insert_source(Timer::from_duration(delay), move |_, _, _| {
                 callback();
                 TimeoutAction::Drop
