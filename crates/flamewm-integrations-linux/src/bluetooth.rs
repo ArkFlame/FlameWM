@@ -300,8 +300,15 @@ struct DeviceEntry {
 impl DeviceEntry {
     fn apply(&mut self, key: &str, value: &MessageItem) {
         match (key, value) {
-            ("Alias", MessageItem::Str(text)) => self.alias = Some(text.clone()),
-            ("Name", MessageItem::Str(text)) => self.name = Some(text.clone()),
+            // An empty string is a reset to the invalidated default (`None`),
+            // matching `device_name`; storing `Some("")` would mask a real
+            // `Name` behind an empty `Alias` in snapshots.
+            ("Alias", MessageItem::Str(text)) => {
+                self.alias = (!text.is_empty()).then(|| text.clone())
+            }
+            ("Name", MessageItem::Str(text)) => {
+                self.name = (!text.is_empty()).then(|| text.clone())
+            }
             ("Paired", MessageItem::Bool(on)) => self.paired = *on,
             ("Trusted", MessageItem::Bool(on)) => self.trusted = *on,
             ("Connected", MessageItem::Bool(on)) => self.connected = *on,
@@ -414,7 +421,16 @@ impl BluetoothState {
             })
     }
 
-    fn apply_interface(&mut self, path: &str, interface: &str, changed: &Dict) {
+    /// `create_default` is true when the caller proves the object exists
+    /// (`InterfacesAdded` / `GetManagedObjects`); a `PropertiesChanged`
+    /// carrying only reset or untracked values must not conjure a device.
+    fn apply_interface(
+        &mut self,
+        path: &str,
+        interface: &str,
+        changed: &Dict,
+        create_default: bool,
+    ) {
         if interface == ADAPTER_INTERFACE && path == self.adapter_path {
             let before = (
                 self.available,
@@ -447,6 +463,10 @@ impl BluetoothState {
             for (key, value) in named_values(changed) {
                 entry.apply(key, value);
             }
+            if !existed && !create_default && *entry == before {
+                self.devices.remove(path);
+                return;
+            }
             if !existed || *entry != before {
                 self.bump();
             }
@@ -456,7 +476,7 @@ impl BluetoothState {
     fn apply_interfaces(&mut self, path: &str, interfaces: &Dict) {
         for (interface, props) in interfaces {
             if let (MessageItem::Str(interface), Some(props)) = (interface, dict_slice(props)) {
-                self.apply_interface(path, interface, props);
+                self.apply_interface(path, interface, props, true);
             }
         }
     }
@@ -503,7 +523,7 @@ impl BluetoothState {
                     Some(MessageItem::Dict(changed)),
                 ) = (object, items.first(), items.get(1))
                 {
-                    self.apply_interface(path, iface, changed);
+                    self.apply_interface(path, iface, changed, false);
                     // Invalidated adapter properties revert to their BlueZ defaults.
                     if iface == ADAPTER_INTERFACE && path == self.adapter_path {
                         if let Some(MessageItem::Array(invalidated)) = items.get(2) {
