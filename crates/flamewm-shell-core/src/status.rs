@@ -162,7 +162,15 @@ impl NetworkQuery {
 
     #[must_use]
     pub fn matches(&self, label: &str) -> bool {
-        Self::matches_needle(&self.needle(), label)
+        // ASCII filters match case-insensitively in `matches_needle`, so
+        // the trimmed filter can be used directly without allocating a
+        // folded needle per call. Non-ASCII keeps the folded form.
+        let trimmed = self.filter.trim();
+        if trimmed.is_ascii() && label.is_ascii() {
+            Self::matches_needle(trimmed, label)
+        } else {
+            Self::matches_needle(&self.needle(), label)
+        }
     }
 
     #[must_use]
