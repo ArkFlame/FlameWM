@@ -5,6 +5,23 @@ use flamewm_ui_core::IconRole;
 use super::super::intent::StatusIntent;
 
 /// Single media visibility predicate for the view, popover and intent.
+///
+/// Intentional divergence from core `StatusViews::from_snapshot_gated`
+/// (verified field-by-field in `flamewm-shell-core/src/status.rs`):
+/// core marks media visible whenever availability is not `Unavailable`,
+/// while this shell rule also requires `Available` and Playing or Paused,
+/// so a stopped player and a non-available backend stay out of the tray
+/// and popover together. Every other field matches core exactly:
+/// `enabled` (`Available` and playback not `Unavailable`), the
+/// play/pause icon (action glyph, none when stopped or unavailable),
+/// and the `can_*` capabilities pass through unchanged. Only the
+/// metadata clone gate differs, following this narrower visibility:
+/// core clones identity/title/artist whenever its wider rule shows the
+/// view, while `project`/`apply` clone or retain them only when this
+/// rule shows the view, so hidden-when-stopped metadata never churns
+/// the tray. Therefore `status::views` in `mod.rs` must keep replacing
+/// the core media view with `project`; delegating to the gated
+/// constructor would resurrect the stopped-player indicator.
 fn is_visible(snapshot: &SystemSnapshot) -> bool {
     snapshot.media.availability == ServiceAvailability::Available
         && matches!(
