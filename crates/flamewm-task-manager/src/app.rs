@@ -165,6 +165,8 @@ pub(super) struct Application {
     hits_dirty: bool,
     /// Last CPU sort key per PID, paired with start time so PID reuse starts a fresh ranking.
     cpu_sort_keys: HashMap<u32, (u64, f64)>,
+    /// Alternate map retains the previous allocation while the current sample's keys are rebuilt.
+    cpu_sort_keys_next: HashMap<u32, (u64, f64)>,
     /// Lowercased copy of `query`, and the query text it was folded from. Refolded only when the
     /// query text changes, so a sample taken while a search is active copies no string.
     folded_query: String,
@@ -211,6 +213,7 @@ impl Application {
             hits: Vec::new(),
             hits_dirty: true,
             cpu_sort_keys: HashMap::new(),
+            cpu_sort_keys_next: HashMap::new(),
             folded_query: String::new(),
             folded_source: String::new(),
             graph_rasters: [
@@ -295,8 +298,10 @@ impl Application {
         let sort = self.sort;
         let descending = self.descending;
         let processes = &self.snapshot.processes;
-        // Rebuilt each pass so exited PIDs drop out; the snapshot is not PID-ordered.
-        let mut cpu_sort_keys = HashMap::with_capacity(processes.len());
+        // Ping-pong the maps: prior keys remain available for hysteresis, while the cleared
+        // alternate reuses its capacity. Exited PIDs drop out without allocating a map per sample.
+        let mut cpu_sort_keys = std::mem::take(&mut self.cpu_sort_keys_next);
+        cpu_sort_keys.clear();
         for process in processes {
             let cpu = match self.cpu_sort_keys.get(&process.pid) {
                 Some(&(start, cpu))
@@ -308,7 +313,7 @@ impl Application {
             };
             cpu_sort_keys.insert(process.pid, (process.start, cpu));
         }
-        self.cpu_sort_keys = cpu_sort_keys;
+        self.cpu_sort_keys_next = std::mem::replace(&mut self.cpu_sort_keys, cpu_sort_keys);
         let query = self.folded_query.as_str();
         self.hits.clear();
         self.hits.extend(
