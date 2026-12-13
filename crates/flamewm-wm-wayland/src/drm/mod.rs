@@ -2692,6 +2692,7 @@ impl Drm {
         for out in self.surfaces.iter_mut() {
             if out.blue_light.applied != Some(state.blue_light_intensity) {
                 out.blue_light.failed = false;
+                out.blue_light.applied = None;
             }
             out.blue_light_lut = outputs::sync_blue_light(
                 &self.device,
