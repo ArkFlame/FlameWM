@@ -566,6 +566,19 @@ impl StartModel {
                 return;
             }
         }
+        // Superset invariant: both needles are `normalize_into` outputs, so
+        // case folding (including length-changing folds such as `İ` ->
+        // `i̇`, and context-sensitive folds such as final sigma) is already
+        // applied before this comparison. If a fold changes an earlier
+        // character when the query grows, `starts_with` fails and the full
+        // sorted set is rescanned. When it holds, the cached chars are the
+        // leading chars of `needle`, and every `score` branch is monotone
+        // under taking a needle prefix (field/word `starts_with`,
+        // `contains`, and fuzzy subsequence), so any entry scoring for
+        // `needle` also scored for `cached_needle`. Same generation and
+        // category keep `entries` and `admits` unchanged, hence the cached
+        // indices are a superset of the new matches (empty cached needle
+        // included: it scores `Some` for every entry).
         let narrowed = cache.as_ref().and_then(
             |(cached_generation, cached_needle, cached_category, indices)| {
                 (*cached_generation == self.generation
