@@ -60,8 +60,14 @@ pub fn project_calendar(
             document.background_clear(id)?;
         }
     }
-    document.text("calendar-month", month_name(state.month).to_owned())?;
-    document.text("calendar-year", state.year.to_string())?;
+    // One reused id/label buffer for the month and year tiles: the projection runs per
+    // calendar action, and `format!`/`to_string` per tile allocated 24 Strings each time.
+    let mut id = String::new();
+    let mut label = String::new();
+    document.text_ref("calendar-month", month_name(state.month))?;
+    label.clear();
+    let _ = write!(label, "{}", state.year);
+    document.text_ref("calendar-year", &label)?;
     match view {
         CalendarView::Days => {
             let grid = state
@@ -88,7 +94,8 @@ pub fn project_calendar(
         }
         CalendarView::Months => {
             for month in 1..=12u8 {
-                let id = format!("calendar-pick-month-{month}");
+                id.clear();
+                let _ = write!(id, "calendar-pick-month-{month}");
                 document.text_ref(&id, month_name(month))?;
                 document.foreground(&id, CURRENT_FG)?;
                 paint_today(document, &id, state.year == today.0 && month == today.1)?;
@@ -98,8 +105,11 @@ pub fn project_calendar(
             let start = year_page_start(state.year);
             for offset in 0..12i32 {
                 let year = start + offset;
-                let id = format!("calendar-pick-year-{}", offset + 1);
-                document.text(&id, year.to_string())?;
+                id.clear();
+                let _ = write!(id, "calendar-pick-year-{}", offset + 1);
+                label.clear();
+                let _ = write!(label, "{year}");
+                document.text_ref(&id, &label)?;
                 document.foreground(&id, CURRENT_FG)?;
                 paint_today(document, &id, year == today.0)?;
             }
