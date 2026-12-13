@@ -88,6 +88,7 @@ PUSH 174-183: succeeded through `4834171` (tty identity, usable_dir accessat).
 PUSH 184-189: succeeded through `ad83080` (teardown fg HUP/KILL guards).
 PUSH 190-192: succeeded through `a979cc2` (writer stop, tty identity, kill reverify).
 PUSH 190: succeeded through `b9a8e57` (writer stop, leads_group snapshot).
+PUSH 191-197: succeeded through `1b60b9e` (fg kills, shared stat parser).
 PUSH 191-193: succeeded through `6b77e3f` (fg HUP/KILL, live-member verify).
 PUSH 194-196: succeeded through `3aff7b9` (spawn-failure reap, shared stat parser).
 PUSH 194-195: succeeded through `ab7e0e2` (fg scan parse, ancestor pid0 guard).
