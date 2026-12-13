@@ -182,7 +182,7 @@ pub fn fill_entry_facts(entry: &mut Entry, my_uid: u32) {
     entry.symlink = symlink;
     entry.size = meta.len();
     entry.modified = meta.modified().ok();
-    entry.directory = if symlink { entry.path.is_dir() } else { meta.is_dir() };
+    entry.directory = if symlink { probe::is_dir(&entry.path) } else { meta.is_dir() };
     entry.locked = entry.directory && !symlink && access::blocks_user(meta.mode(), meta.uid(), my_uid);
 }
 
@@ -206,6 +206,9 @@ pub fn fill_entry_facts_cancellable(entries: &mut [Entry], mut visible: impl FnM
         if picked.is_empty() { return true; }
         let mut filled = Vec::with_capacity(picked.len());
         for index in picked {
+            // Per-entry cancellation: a navigation retarget must not wait for a
+            // whole 512-entry batch of stats on a slow filesystem to notice.
+            if cancelled() { return false; }
             fill_entry_facts(&mut entries[index], my_uid);
             filled.push((index, entries[index].clone()));
         }
