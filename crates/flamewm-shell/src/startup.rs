@@ -797,13 +797,13 @@ pub(super) fn execute() -> Result<(), String> {
                 };
                 let volume_state = (volume_percent, volume_muted);
                 if volume_tooltip_projected != Some(volume_state) {
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
                     let tooltip = if volume_muted {
                         "Muted".to_owned()
                     } else {
                         format!("Volume {volume_percent}%")
                     };
-                    let panels = tick_state.borrow().surfaces.panel_handles();
-                    let mut projected = true;
                     for panel in panels {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-volume", "title", &tooltip)
@@ -827,13 +827,13 @@ pub(super) fn execute() -> Result<(), String> {
                     )
                 };
                 if battery_tooltip_projected != Some(battery_state) {
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
                     let tooltip = if battery_state.1 {
                         format!("Battery: {}% (charging)", battery_state.0)
                     } else {
                         format!("Battery: {}%", battery_state.0)
                     };
-                    let panels = tick_state.borrow().surfaces.panel_handles();
-                    let mut projected = true;
                     for panel in panels {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-battery", "title", &tooltip)
@@ -861,13 +861,13 @@ pub(super) fn execute() -> Result<(), String> {
                     )
                 };
                 if bluetooth_tooltip_projected != Some(bluetooth_state) {
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
                     let tooltip = format!(
                         "Bluetooth: {}, {} connected",
                         if bluetooth_state.0 { "on" } else { "off" },
                         bluetooth_state.1
                     );
-                    let panels = tick_state.borrow().surfaces.panel_handles();
-                    let mut projected = true;
                     for panel in panels {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-bluetooth", "title", &tooltip)
