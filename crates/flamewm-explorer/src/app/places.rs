@@ -16,7 +16,7 @@ impl ExplorerApp {
     /// True when `path` is the current Trash `files` folder. Compared by parent and file name so the
     /// projection (which asks on every full pass) does not build a `trash_base.join("files")` `PathBuf`.
     pub(crate) fn is_trash_files(&self, path: &Path) -> bool {
-        path.parent() == Some(self.trash_base.as_path())
+        path.parent() == self.trash_base.as_deref()
             && path
                 .file_name()
                 .is_some_and(|name| name.to_str() == Some("files"))
@@ -28,8 +28,15 @@ impl ExplorerApp {
         path: &Path,
         edit: impl FnOnce(&mut Vec<bookmarks::Bookmark>, usize) -> bool,
     ) {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map_or_else(|| home_dir().join(".config"), PathBuf::from);
+        let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home_dir_opt().map(|home| home.join(".config")))
+        else {
+            self.model.status = "Bookmark not saved: no config directory".into();
+            return;
+        };
         let file = bookmarks::bookmarks_file(&config);
         let mut items = bookmarks::load_bookmarks(&file);
         let Some(index) = items.iter().position(|b| b.path == path) else {

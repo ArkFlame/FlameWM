@@ -11,8 +11,11 @@ impl ExplorerApp {
     ) -> Self {
         let home = home_dir();
         let trash_base = std::env::var_os("XDG_DATA_HOME")
-            .map_or_else(|| home.join(".local/share"), PathBuf::from)
-            .join("Trash");
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home_dir_opt().map(|home| home.join(".local/share")))
+            .map(|data| data.join("Trash"));
         let mut app = Self {
             model: Explorer::new(initial),
             tx,
@@ -263,7 +266,7 @@ impl ExplorerApp {
 fn build_places(
     home: &Path,
     unmounted: &[bookmarks::BlockDevice],
-    trash_base: &Path,
+    trash_base: &Option<PathBuf>,
 ) -> Vec<Place> {
     with_trash(places(home, unmounted), trash_base)
 }
@@ -272,12 +275,15 @@ fn build_places(
 fn build_places_quick(
     home: &Path,
     unmounted: &[bookmarks::BlockDevice],
-    trash_base: &Path,
+    trash_base: &Option<PathBuf>,
 ) -> Vec<Place> {
     with_trash(places_quick(home, unmounted), trash_base)
 }
 
-fn with_trash(mut list: Vec<Place>, trash_base: &Path) -> Vec<Place> {
+fn with_trash(mut list: Vec<Place>, trash_base: &Option<PathBuf>) -> Vec<Place> {
+    let Some(trash_base) = trash_base else {
+        return list;
+    };
     // Trash sits at the end of the Places group, as in the mock.
     let trash = Place {
         name: "Trash".into(),

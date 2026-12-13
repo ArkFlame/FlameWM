@@ -359,8 +359,9 @@ impl ExplorerApp {
         }
         // Opening Trash creates the XDG layout (files/ and info/) when it is missing; it never errors on a fresh home.
         if self.is_trash_files(&path)
-            && let Err(e) = fs::create_dir_all(&path)
-                .and_then(|()| fs::create_dir_all(self.trash_base.join("info")))
+            && let Some(trash_base) = &self.trash_base
+            && let Err(e) =
+                fs::create_dir_all(&path).and_then(|()| fs::create_dir_all(trash_base.join("info")))
         {
             self.model.status = format!("Cannot create Trash: {e}");
             return;

@@ -498,10 +498,11 @@ impl ExplorerApp {
             }
             "restore" => {
                 if let Some(path) = selected
+                    && let Some(base) = &self.trash_base
                     && self
                         .tx
                         .send(WorkerJob::Restore {
-                            base: self.trash_base.clone(),
+                            base: base.clone(),
                             stored: path,
                         })
                         .is_ok()
@@ -511,11 +512,15 @@ impl ExplorerApp {
                 }
             }
             "emptytrash" => {
-                self.dialog = Some(Dialog::Confirm {
-                    title: "Empty Trash?".into(),
-                    lines: vec!["Permanently empty the Trash? This cannot be undone.".into()],
-                    pending: Pending::EmptyTrash(self.trash_base.clone()),
-                })
+                if let Some(base) = &self.trash_base {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Empty Trash?".into(),
+                        lines: vec!["Permanently empty the Trash? This cannot be undone.".into()],
+                        pending: Pending::EmptyTrash(base.clone()),
+                    });
+                } else {
+                    self.model.status = "Trash unavailable".into();
+                }
             }
             "placerename" => {
                 if let Some(place) = self.context_place.and_then(|i| self.places.get(i)).cloned() {

@@ -33,7 +33,8 @@ use flamewm_explorer::view::{self, Column, ColumnSort};
 use flamewm_explorer::{
     AddressTarget, BatchReport, Entry, Explorer, Place, PlaceGroup, ROW_SLOTS, SidebarRow,
     add_bookmark, display_location, fill_entry_facts_cancellable, fill_sidebar_rows, home_dir,
-    is_archive, list_directory_streamed_cancellable, parse_address, prefs, sidebar_rows,
+    home_dir_opt, is_archive, list_directory_streamed_cancellable, parse_address, prefs,
+    sidebar_rows,
 };
 use flamewm_explorer::{
     archive, places as bookmarks, properties,
@@ -667,7 +668,7 @@ struct ExplorerApp {
     watched: Option<PathBuf>,
     device_watch: Option<DeviceWatch>,
     context_place: Option<usize>,
-    trash_base: PathBuf,
+    trash_base: Option<PathBuf>,
     /// Latest sidebar rebuild requested; a worker result with an older id is ignored.
     places_gen: u64,
     /// Removable filesystems that are present but unmounted; merged into the sidebar's Devices group.
