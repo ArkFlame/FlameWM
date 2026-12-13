@@ -499,6 +499,18 @@ impl Frecency {
         let entry = self.uses.entry(id.to_owned()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now;
+        if self.uses.len() > FRECENCY_LIMIT {
+            if let Some(oldest) = self
+                .uses
+                .iter()
+                .min_by(|(left_id, left), (right_id, right)| {
+                    left.1.cmp(&right.1).then_with(|| left_id.cmp(right_id))
+                })
+                .map(|(id, _)| id.clone())
+            {
+                self.uses.remove(&oldest);
+            }
+        }
     }
 
     /// Ranking boost: frequent use adds a little, and use within the last day or week adds more.
