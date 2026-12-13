@@ -354,10 +354,10 @@ impl NetworkManagerProvider {
             self.add_match(&properties_changed_rule(interface))?;
         }
         self.add_match(
-            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Device',member='StateChanged'",
+            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Device',member='StateChanged',path_namespace='/org/freedesktop/NetworkManager'",
         )?;
         self.add_match(
-            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Settings.Connection',member='Removed'",
+            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Settings.Connection',member='Removed',path_namespace='/org/freedesktop/NetworkManager'",
         )?;
         self.queue_service_owner_request()?;
         self.state = NetworkManagerProviderState::Started;

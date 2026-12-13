@@ -12,7 +12,7 @@ pub(super) const NM_PROPERTY_INTERFACES: [&str; 3] = [
 /// so the bus only wakes the WM for interfaces it consumes.
 pub(super) fn properties_changed_rule(interface: &str) -> String {
     format!(
-        "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='{interface}'"
+        "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='{interface}',path_namespace='/org/freedesktop/NetworkManager'"
     )
 }
 
