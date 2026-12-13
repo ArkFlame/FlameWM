@@ -9,7 +9,7 @@ use crate::ffi::dynamic_library::DynamicLibrary;
 use crate::native::xresource::take_pixmap_invalidations;
 use crate::xlib::{Display, Drawable, Pixmap, Visual};
 
-/// Upper bound on retained ARGB32 source pictures; reaching it releases them all.
+/// Upper bound on retained ARGB32 source pictures; reaching it evicts one entry.
 const PIXMAP_PICTURE_CAP: usize = 64;
 
 /// Solid-fill colours come from settings, so their key space is not fixed either.
@@ -204,7 +204,19 @@ impl XRenderBackend {
             return Err("XRenderFindStandardFormat(ARGB32) returned NULL".to_string());
         }
         if self.pixmap_pictures.len() >= PIXMAP_PICTURE_CAP {
-            unsafe { self.release_pixmap_pictures() };
+            // Evict one entry, not all: freeing every picture meant a single new
+            // pixmap at the cap destroyed the hot set, so the next frame recreated
+            // every picture. The map still never exceeds the cap.
+            let evict = self
+                .pixmap_pictures
+                .iter()
+                .next()
+                .map(|(&pixmap, &picture)| (pixmap, picture));
+            if let Some((pixmap, picture)) = evict {
+                self.pixmap_pictures.remove(&pixmap);
+                // SAFETY: the display is live and the picture is backend-owned.
+                unsafe { (self.api.free_picture)(self.display, picture) };
+            }
         }
         // SAFETY: `source` is live per the caller contract; `format` was just validated.
         let picture =
