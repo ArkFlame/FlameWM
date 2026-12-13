@@ -80,6 +80,8 @@ pub fn command(
         "home" => return Some(Command::First),
         "end" => return Some(Command::Last),
         "backspace" => return Some(Command::Backspace),
+        "p" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::Up),
+        "n" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::Down),
         "u" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::ClearQuery),
         "w" if mods.ctrl && !mods.shift && !mods.alt => return Some(Command::DeleteWord),
         "space" if navigating && !mods.ctrl && !mods.alt => return Some(Command::Preview),

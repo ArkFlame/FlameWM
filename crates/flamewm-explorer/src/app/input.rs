@@ -471,7 +471,7 @@ impl ExplorerApp {
             "l" if ctrl=>self.begin_path_edit(),
             "n" if ctrl&&shift=>self.action_menu("newfolder"),
             "f6"=>self.begin_path_edit(),
-            "f" if ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
+            "f3"|"f" if name=="f3"||ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
             "tab" if ctrl=>{let count=self.model.tabs.len();if count>1{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}let index=if shift{(self.model.active+count-1)%count}else{(self.model.active+1)%count};if self.model.switch_tab(index){self.scan();}}},
             "t" if ctrl=>{if self.model.tabs.len()<5{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.new_tab();self.scan();}},
             "w" if ctrl=>{if self.rubber.take().is_some(){self.model.tab_mut().band_cancel();}self.model.close_tab();self.scan();},
