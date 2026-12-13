@@ -6,7 +6,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::colour_filter::{effective_matrix, ColourFilter};
+use crate::colour_filter::{ColourFilter, effective_matrix};
 use flamewm_api::settings::ZOOM_LEVEL_MIN;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -15,7 +15,7 @@ use smithay::backend::renderer::element::memory::{
 };
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
-    render_elements_from_surface_tree, WaylandSurfaceRenderElement,
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::{Element, Id, Kind};
 use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
@@ -24,7 +24,7 @@ use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserD
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{layer_map_for_output, PopupManager};
+use smithay::desktop::{PopupManager, layer_map_for_output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
@@ -68,10 +68,10 @@ pub use titlebar::*;
 
 use crate::chrome_buttons::Feedback;
 use crate::clip::RoundedSurfaceElement;
-use crate::model::{Button, Hit, Managed, Mode, Rect, WindowId, TITLEBAR_HEIGHT};
+use crate::model::{Button, Hit, Managed, Mode, Rect, TITLEBAR_HEIGHT, WindowId};
 use crate::session_lock::Screen;
 use crate::state::State;
-use flamewm_image_core::blur::{frosted_backdrop_with, BlurScratch};
+use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_with};
 use flamewm_image_core::{Rect as ImageRect, RgbaImage};
 use flamewm_render_core::outline;
 use flamewm_skin::recipes::decoration::DecorationStyle;
@@ -1058,7 +1058,7 @@ pub(crate) fn build_elements_recorded(
 
 #[cfg(test)]
 mod client_run_tests {
-    use super::{absolute_run, relative_run, ClientRun};
+    use super::{ClientRun, absolute_run, relative_run};
 
     #[test]
     fn a_relative_run_follows_a_cursor_slice_that_changed_length() {
@@ -1080,8 +1080,8 @@ mod client_run_tests {
 #[cfg(test)]
 mod ring_slice_tests {
     use super::{
-        absolute_run, note_ring, relative_span, ring_plan, splice_ring, ClientRun, RingKey,
-        RingPlan, SceneRing, SceneRuns, SCENE_RUNS,
+        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
+        relative_span, ring_plan, splice_ring,
     };
     use crate::model::Rect;
 
@@ -1227,7 +1227,7 @@ mod ring_slice_tests {
 
 #[cfg(test)]
 mod marquee_slot_tests {
-    use super::{marquee_in_scene, marquee_slot_starts, Layer};
+    use super::{Layer, marquee_in_scene, marquee_slot_starts};
 
     #[test]
     fn a_locked_session_draws_no_rubber_band() {
@@ -1531,7 +1531,7 @@ mod occluder_tests {
 
 #[cfg(test)]
 mod frame_reaches_output_tests {
-    use super::{frame_reaches_output, Rect};
+    use super::{Rect, frame_reaches_output};
     use smithay::utils::{Physical, Rectangle, Size};
 
     fn visible() -> Rectangle<i32, Physical> {
@@ -2692,8 +2692,8 @@ impl OcclusionCache {
 mod occlusion_cache_tests {
     use super::{OcclusionCache, WindowFrame};
     use crate::model::{
-        occlusion::{occluded, occluded_into},
         Rect, WindowId,
+        occlusion::{occluded, occluded_into},
     };
     use std::cell::Cell;
 
