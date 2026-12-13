@@ -48,6 +48,11 @@ pub fn project_clock_at(
     display: ClockDisplay,
 ) -> Result<(), String> {
     project_clock_time_at(document, now, display)?;
+    document.attribute(
+        "clock-button",
+        "title",
+        &now.format("%A, %-d %B %Y").to_string(),
+    )?;
     // A hidden date node is never read: skip its format and text mutation and
     // only re-apply visibility. The next visible projection rewrites the text.
     if display.show_date {

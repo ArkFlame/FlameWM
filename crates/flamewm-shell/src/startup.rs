@@ -734,6 +734,9 @@ pub(super) fn execute() -> Result<(), String> {
     let tray_wake_host = tray_host.clone();
     let mut notification_dnd_projected = None;
     let mut volume_tooltip_projected = None;
+    let mut battery_tooltip_projected = None;
+    let mut bluetooth_tooltip_projected = None;
+    let mut network_tooltip_projected = None;
     let run_result = run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
@@ -813,6 +816,111 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                     if projected {
                         volume_tooltip_projected = Some(volume_state);
+                    }
+                }
+                let battery_state = {
+                    let state = tick_state.borrow();
+                    let power = &state.shell.snapshot().system.power;
+                    (
+                        power.percent.min(100),
+                        power.state == flamewm_api::system::PowerState::Charging,
+                    )
+                };
+                if battery_tooltip_projected != Some(battery_state) {
+                    let tooltip = if battery_state.1 {
+                        format!("Battery: {}% (charging)", battery_state.0)
+                    } else {
+                        format!("Battery: {}%", battery_state.0)
+                    };
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
+                    for panel in panels {
+                        if let Err(error) = runtime.with_document(panel, |document| {
+                            document.attribute("tray-battery", "title", &tooltip)
+                        }) {
+                            eprintln!(
+                                "flamewm-shell: battery tooltip projection failed: {error:?}"
+                            );
+                            projected = false;
+                        }
+                    }
+                    if projected {
+                        battery_tooltip_projected = Some(battery_state);
+                    }
+                }
+                let bluetooth_state = {
+                    let state = tick_state.borrow();
+                    let bluetooth = &state.shell.snapshot().system.bluetooth;
+                    (
+                        bluetooth.powered,
+                        bluetooth
+                            .devices
+                            .iter()
+                            .filter(|device| device.connected)
+                            .count(),
+                    )
+                };
+                if bluetooth_tooltip_projected != Some(bluetooth_state) {
+                    let tooltip = format!(
+                        "Bluetooth: {}, {} connected",
+                        if bluetooth_state.0 { "on" } else { "off" },
+                        bluetooth_state.1
+                    );
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
+                    for panel in panels {
+                        if let Err(error) = runtime.with_document(panel, |document| {
+                            document.attribute("tray-bluetooth", "title", &tooltip)
+                        }) {
+                            eprintln!(
+                                "flamewm-shell: Bluetooth tooltip projection failed: {error:?}"
+                            );
+                            projected = false;
+                        }
+                    }
+                    if projected {
+                        bluetooth_tooltip_projected = Some(bluetooth_state);
+                    }
+                }
+                let network_update = {
+                    let state = tick_state.borrow();
+                    let network = &state.shell.snapshot().system.network;
+                    let label = if network.kind == flamewm_api::system::NetworkKind::Wireless {
+                        network.label.as_str()
+                    } else {
+                        ""
+                    };
+                    let changed = network_tooltip_projected
+                        .as_ref()
+                        .is_none_or(|(kind, projected_label)| {
+                            *kind != network.kind || projected_label.as_str() != label
+                        });
+                    changed.then(|| {
+                        let tooltip = match network.kind {
+                            flamewm_api::system::NetworkKind::Wireless => {
+                                format!("Wi-Fi: {}", network.label)
+                            }
+                            flamewm_api::system::NetworkKind::Wired => "Ethernet".to_owned(),
+                            _ => "Not connected".to_owned(),
+                        };
+                        ((network.kind, label.to_owned()), tooltip)
+                    })
+                };
+                if let Some((network_state, tooltip)) = network_update {
+                    let panels = tick_state.borrow().surfaces.panel_handles();
+                    let mut projected = true;
+                    for panel in panels {
+                        if let Err(error) = runtime.with_document(panel, |document| {
+                            document.attribute("tray-network", "title", &tooltip)
+                        }) {
+                            eprintln!(
+                                "flamewm-shell: network tooltip projection failed: {error:?}"
+                            );
+                            projected = false;
+                        }
+                    }
+                    if projected {
+                        network_tooltip_projected = Some(network_state);
                     }
                 }
                 if let Some(host) = notifications.as_ref() {
