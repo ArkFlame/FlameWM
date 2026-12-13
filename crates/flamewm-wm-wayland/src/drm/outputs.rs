@@ -317,8 +317,7 @@ impl State {
         self.arm_idle_timer();
     }
 
-    /// Starts the idle-off clock when it is enabled and not already running. Called at startup
-    /// and on input, so an untouched session still idles its outputs off.
+    /// Starts the idle-off clock when enabled and absent. Calls after commits preserve its deadline.
     pub(crate) fn arm_idle_timer(&mut self) {
         // No timer while inhibited, disabled, already armed, or without powerable outputs.
         if !crate::idle_notify::idle_timer_arm_allowed(
