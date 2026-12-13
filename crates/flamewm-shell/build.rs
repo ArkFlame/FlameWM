@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flamewm_render_compiler::{compile_file, encode, rerun_tree, stage_tree, CompileOptions};
+use flamewm_render_compiler::{CompileOptions, compile_file, encode, rerun_tree, stage_tree};
 
 fn main() {
     let manifest = if let Some(value) = env::var_os("CARGO_MANIFEST_DIR") {
@@ -88,21 +88,28 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let staged_ui = out_dir.join("shell");
     let staged_assets = staged_ui.join("assets");
-    fs::create_dir_all(&staged_assets).expect("create staged shell assets");
+    fs::create_dir_all(&staged_assets)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", staged_assets.display()));
     for source in sources {
         let path = root.join("ui/shell").join(source);
-        fs::copy(&path, staged_ui.join(source)).expect("stage shell UI source");
+        fs::copy(&path, staged_ui.join(source))
+            .unwrap_or_else(|error| panic!("failed to stage {}: {error}", path.display()));
     }
-    fs::copy(&css, staged_ui.join("flamewm.css")).expect("stage shell CSS");
+    fs::copy(&css, staged_ui.join("flamewm.css"))
+        .unwrap_or_else(|error| panic!("failed to stage {}: {error}", css.display()));
     // Shell pages and flamewm.css reference ../base/tokens.css relative to OUT_DIR/shell.
     let tokens = root.join("ui/base/tokens.css");
     println!("cargo:rerun-if-changed={}", tokens.display());
-    fs::create_dir_all(out_dir.join("base")).expect("create staged base dir");
-    fs::copy(&tokens, out_dir.join("base/tokens.css")).expect("stage token CSS");
+    let staged_base = out_dir.join("base");
+    fs::create_dir_all(&staged_base)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", staged_base.display()));
+    fs::copy(&tokens, staged_base.join("tokens.css"))
+        .unwrap_or_else(|error| panic!("failed to stage {}: {error}", tokens.display()));
     // Shared glass/chip/pill classes used by the launcher page (ui/base/components.css).
     let components = root.join("ui/base/components.css");
     println!("cargo:rerun-if-changed={}", components.display());
-    fs::copy(&components, out_dir.join("base/components.css")).expect("stage component CSS");
+    fs::copy(&components, staged_base.join("components.css"))
+        .unwrap_or_else(|error| panic!("failed to stage {}: {error}", components.display()));
     // Keyed PPM refs are retired: stage true-alpha SVG/Breeze + branding
     // paths so compiled templates resolve local build inputs only.
     stage_tree(
@@ -125,6 +132,16 @@ fn compile_to(source: &Path, shared_menu_css: &Path, output: &Path) {
         CompileOptions::default(),
     )
     .unwrap_or_else(|error| panic!("failed to compile {}: {error}", source.display()));
-    let bytes = encode(&compiled.document).expect("compiled FlameWM UI must encode");
-    fs::write(output, bytes).expect("write compiled FlameWM UI artifact");
+    let bytes = encode(&compiled.document)
+        .unwrap_or_else(|error| panic!("failed to encode {}: {error}", source.display()));
+    let temporary = output.with_extension("rwr.tmp");
+    fs::write(&temporary, bytes)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", temporary.display()));
+    fs::rename(&temporary, output).unwrap_or_else(|error| {
+        panic!(
+            "failed to publish {} as {}: {error}",
+            temporary.display(),
+            output.display()
+        )
+    });
 }
