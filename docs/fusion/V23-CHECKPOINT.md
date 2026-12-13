@@ -60,3 +60,9 @@ correct, V23-29 wayland render cadence already correct, V23-31 shell audio
 view has no slider mechanism in owned file. Blocked: V23-25 session-row paint
 needs session selection owner (parent hub, future); Bluetooth adapter_path
 population pending V23-30 lib.rs wiring.
+Later: cf372ec discovery action · daf25cc routing+adapter population ·
+610b57c finder frecency · 3bef23e x11 chrome cell deltas · 1dd6334 explorer
+probe slot (worker test removed) · b07ec9a archiver 1M-entry refusal.
+Evidence-correct no-code: settings search/core, GameMode pending+coordinator,
+notifications, clipboard, screenshot, widgets, wayland cadence, clock gating
+(V23-35 flawed edit reverted clean). Running: Ember 36,45,47 · Luna 46,48.
