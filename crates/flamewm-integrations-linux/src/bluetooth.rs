@@ -365,6 +365,14 @@ fn named_values(dict: &Dict) -> Vec<(&str, &MessageItem)> {
         .collect()
 }
 
+fn device_visible(entry: &DeviceEntry) -> bool {
+    entry.alias.is_some()
+        || entry.name.is_some()
+        || entry.paired
+        || entry.trusted
+        || entry.connected
+}
+
 impl BluetoothState {
     fn new(adapter_path: String) -> Self {
         Self {
@@ -492,13 +500,7 @@ impl BluetoothState {
                     let changed = self.available
                         || self.powered
                         || self.discovering.remove(path).is_some()
-                        || self.devices.values().any(|entry| {
-                            entry.alias.is_some()
-                                || entry.name.is_some()
-                                || entry.paired
-                                || entry.trusted
-                                || entry.connected
-                        });
+                        || self.devices.values().any(device_visible);
                     self.available = false;
                     self.powered = false;
                     self.devices.clear();
@@ -739,13 +741,7 @@ impl BluetoothState {
             devices: self
                 .devices
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.alias.is_some()
-                        || entry.name.is_some()
-                        || entry.paired
-                        || entry.trusted
-                        || entry.connected
-                })
+                .filter(|(_, entry)| device_visible(entry))
                 .map(|(path, entry)| Device {
                     path: path.clone(),
                     adapter: path
