@@ -565,14 +565,19 @@ impl FontScanJob {
 /// One bounded scan for the picker: fontconfig first, a file-name scan when it gives nothing. Used both for the
 /// first open and for the "Rescan fonts" action.
 pub(crate) fn scan_installed_fonts(current: &str) -> FontScan {
-    // An empty `HOME` is unset for font purposes, not a relative root: joining
-    // it would seed `.fonts`/`.local/share/fonts` under the current directory
-    // (and group `fc-list` files there as user fonts). No passwd fallback is
-    // attempted, matching `flamewm_api::paths::home_dir`; system roots (and an
-    // absolute `XDG_DATA_HOME`) still apply.
+    // An empty or relative `HOME` is unset for font purposes, not a relative
+    // root: joining it would seed `.fonts`/`.local/share/fonts` under the
+    // current directory (and group `fc-list` files there as user fonts). The
+    // downstream consumers (`group_for_path`, `font_directories`) already
+    // filter to absolute paths; filtering here too keeps the scan read
+    // consistent so no current or future consumer can join a relative home.
+    // No passwd fallback is attempted, matching
+    // `flamewm_api::paths::home_dir`; system roots (and an absolute
+    // `XDG_DATA_HOME`) still apply.
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let (home, data_home) = (home.as_deref(), data_home.as_deref());
     let mut source = ScanSource::Fontconfig;
