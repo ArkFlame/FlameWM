@@ -47,16 +47,8 @@ PUSH 74-76: succeeded through `f00ec06` (time passthrough/gating, retire errnos)
 PUSH 77-87: succeeded through `27c44df` (watch, build publish/staging).
 PUSH 77-84: succeeded through `f36d389` (watch, build tree recursion, publish).
 PUSH 85-94: succeeded through `b83274d` (build staging/publish, canonical overlap).
-PUSH 95-97: succeeded through `c498c87` (tokens.css, secondary css, lock rerun).
-PUSH 95-96: succeeded through `6576ef6` (settings tokens, desktop secondary css).
-PUSH 85-89: succeeded through `ab8b09c` (broken symlinks, build publish).
-PUSH 95: succeeded through `f97d57f` (settings tokens.css rerun tracking).
-PUSH 90-92: succeeded through `0748e64` (build errors, dest collision).
-PUSH 68-69: succeeded through `aae1c99` (battery visibility doc, watch stat/bind).
-PUSH 70: succeeded through `4c3f54f` (UPower pending-state mapping).
-PUSH 64-65: succeeded through `2db04c2` (watch sort, finder/power audits).
-PUSH 60: succeeded through `f5a6e32` (watch poll-until-deadline).
-PUSH 56-57: succeeded through `34cf1ae` (finder index bound).
+PUSH 95-100: succeeded through `0e40858` (settings tokens, secondary css,
+lock rerun_tree, artifact parity).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
 Deferred fixture: power.rs mapping tests expect raw 5/6 Unknown (now Charging/Discharging).
