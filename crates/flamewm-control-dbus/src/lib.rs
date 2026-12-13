@@ -1107,7 +1107,9 @@ fn control_error_from_dbus(error: dbus::Error) -> ControlError {
     let message = error.to_string();
     let code = match name.as_deref() {
         Some(DBUS_TIMEOUT_NAME) => ErrorCode::Timeout,
-        Some(name) => error_code_for_name(name).unwrap_or(ErrorCode::Unavailable),
+        Some(name) => code_from_error_text(name, &message)
+            .or_else(|| error_code_for_name(name))
+            .unwrap_or(ErrorCode::Unavailable),
         None => ErrorCode::Unavailable,
     };
     let message = if message.is_empty() {
@@ -1132,31 +1134,52 @@ fn decode_remote_method_error(message: &str) -> Option<(ErrorCode, &str)> {
     // FlameError::Display (`Code: message`), while canonical names are used
     // when a lower layer preserves the D-Bus error name.
     let payload = message.strip_prefix("D-Bus reply failed: ")?;
-    let (name, _) = payload.split_once(": ")?;
-    let code = error_code_for_name(name)?;
+    let (name, text) = payload.split_once(": ")?;
+    let code = code_from_error_text(name, text).or_else(|| error_code_for_name(name))?;
     Some((code, payload))
 }
 
+const ERROR_CODES: [ErrorCode; 12] = [
+    ErrorCode::InvalidArgument,
+    ErrorCode::NotFound,
+    ErrorCode::StaleRevision,
+    ErrorCode::Conflict,
+    ErrorCode::Busy,
+    ErrorCode::Unsupported,
+    ErrorCode::Unavailable,
+    ErrorCode::PermissionDenied,
+    ErrorCode::Timeout,
+    ErrorCode::IoFailure,
+    ErrorCode::EngineRejected,
+    ErrorCode::InternalFailure,
+];
+
 fn error_code_for_name(name: &str) -> Option<ErrorCode> {
-    const CODES: [ErrorCode; 12] = [
-        ErrorCode::InvalidArgument,
-        ErrorCode::NotFound,
-        ErrorCode::StaleRevision,
-        ErrorCode::Conflict,
-        ErrorCode::Busy,
-        ErrorCode::Unsupported,
-        ErrorCode::Unavailable,
-        ErrorCode::PermissionDenied,
-        ErrorCode::Timeout,
-        ErrorCode::IoFailure,
-        ErrorCode::EngineRejected,
-        ErrorCode::InternalFailure,
-    ];
-    // Canonical wire names win; the Debug spelling is only a fallback.
-    CODES
+    // Canonical wire names win; the Debug spelling is only a fallback. The
+    // canonical names are not injective (`Timeout` shares `Unavailable`;
+    // `IoFailure` and `EngineRejected` share `InternalFailure`), so a name
+    // alone cannot round-trip those codes; `code_from_error_text` resolves
+    // them from the `Code: message` text the server sends alongside.
+    ERROR_CODES
         .into_iter()
         .find(|code| name == flamewm_control_core::error_name(*code))
-        .or_else(|| CODES.into_iter().find(|code| name == format!("{code:?}")))
+        .or_else(|| {
+            ERROR_CODES
+                .into_iter()
+                .find(|code| name == format!("{code:?}"))
+        })
+}
+
+/// Recover the exact code from a `Code: message` error text when that code's
+/// canonical name matches `name` (or `name` is already its Debug spelling).
+/// This makes code -> (name, text) -> code round-trip for every variant,
+/// including the ones sharing a canonical wire name.
+fn code_from_error_text(name: &str, text: &str) -> Option<ErrorCode> {
+    let token = text.split_once(": ")?.0;
+    ERROR_CODES.into_iter().find(|code| {
+        token == format!("{code:?}")
+            && (name == token || name == flamewm_control_core::error_name(*code))
+    })
 }
 
 #[cfg(test)]
