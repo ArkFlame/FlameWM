@@ -149,6 +149,9 @@ impl ExplorerTheme {
             ..self.surface
         }
     }
+    pub(crate) const fn font_size_offset(&self) -> i32 {
+        self.font_size_offset
+    }
     /// Darker panels (sidebar, toolbar, status strip, list, dark zebra rows): no fill, the root shows through.
     pub fn clear(&self) -> UiColor {
         white(0)

@@ -281,10 +281,10 @@ fn breadcrumbs_cached(path:&Path)->Rc<Vec<(String,PathBuf)>> {
     })
 }
 
-// Leading-crumb fold for the address bar, keyed by path and window width. Measuring a candidate
-// fold lays the document out, and both key parts change only on navigation or resize.
+// Leading-crumb fold for the address bar, keyed by path, window width and font size. Measuring a
+// candidate fold lays the document out, so all three inputs can affect its result.
 thread_local! {
-    static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,usize)>>=const { RefCell::new(None) };
+    static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,i32,usize)>>=const { RefCell::new(None) };
 }
 /// Right inset of the address field's content box: 9px padding plus the 1px border
 /// (`ui/explorer/explorer.css` `.field`).
@@ -754,19 +754,18 @@ impl ExplorerApp {
     /// Leading crumbs folded into the "…" slot: 0 shows every crumb; `fold > 0` hides slots
     /// `0..fold-1`, shows "…" in slot `fold-1` and shows the rest. Slot `fold-1` keeps its own
     /// action, so the chevron navigates to the deepest folded ancestor and repeated clicks walk
-    /// up the path. The last crumb is never folded. Cached by path and window width: measuring a
-    /// candidate fold lays the document out, and those are the inputs that change on navigation
-    /// or resize. A font-setting change keeps the cached fold until the next navigation or
-    /// resize, so the bar can over- or under-fold for that one path until then.
+    /// up the path. The last crumb is never folded. Cached by path, window width and font size
+    /// because measuring a candidate fold lays the document out.
     fn crumb_fold(
         &self,doc:&mut impl UiDocumentAccess,crumbs:&[(String,PathBuf)],
         path:&Path,ids:&IdTables,
     )->Result<usize,String>{
         let width=self.window.0.to_bits();
+        let font_size=self.theme.font_size_offset();
         let cached=CRUMB_FOLD.with(|cell|{
             cell.borrow().as_ref()
-                .filter(|(cached,key,_)|cached.as_path()==path && *key==width)
-                .map(|(_,_,fold)|*fold)
+                .filter(|(cached,key,font,_)|cached.as_path()==path && *key==width && *font==font_size)
+                .map(|(_,_,_,fold)|*fold)
         });
         if let Some(fold)=cached {return Ok(fold);}
         // Keep the address visibility used for this measurement in step with the width checked
@@ -782,7 +781,7 @@ impl ExplorerApp {
             fold+=1;
             self.project_crumbs(&mut *doc,crumbs,fold,ids)?;
         }
-        CRUMB_FOLD.with(|cell|*cell.borrow_mut()=Some((path.to_path_buf(),width,fold)));
+        CRUMB_FOLD.with(|cell|*cell.borrow_mut()=Some((path.to_path_buf(),width,font_size,fold)));
         Ok(fold)
     }
 

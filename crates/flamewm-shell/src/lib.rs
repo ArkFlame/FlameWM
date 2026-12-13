@@ -25,6 +25,7 @@ pub mod popup_controller;
 pub mod popup_role;
 pub mod projection;
 pub mod quick_controls;
+pub mod recents;
 pub mod runtime;
 pub mod settings_projection;
 pub mod start;
