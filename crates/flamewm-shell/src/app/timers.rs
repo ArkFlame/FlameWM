@@ -12,6 +12,30 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Minute chain state `(live id, last id issued)`. Live is 0 while the clock is hidden.
     static MINUTE_CHAIN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Last `(monotonic instant, wall epoch ms)` tick sample. See `wall_clock_jumped`.
+    static CLOCK_WALL_SAMPLE: std::cell::Cell<Option<(Instant, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Wall/monotonic divergence that counts as a clock jump rather than drift. Reactor timers run
+/// on the monotonic clock, which excludes suspend, so a resume or an NTP step leaves a pending
+/// clock deadline stale by the jump size. Over one clock cadence the drift between the two
+/// clocks stays far below this.
+const CLOCK_JUMP_THRESHOLD_MS: u64 = 2_000;
+
+/// Samples `(now, now_epoch_ms)` for the next tick and reports whether the wall clock moved
+/// independently of the monotonic clock since the previous sample. A suspend/resume or a wall
+/// clock step shows up as a large divergence; ordinary ticks show only microseconds of skew.
+fn wall_clock_jumped(now: Instant, now_epoch_ms: u64) -> bool {
+    CLOCK_WALL_SAMPLE.with(|sample| {
+        let previous = sample.replace(Some((now, now_epoch_ms)));
+        let Some((last_now, last_epoch_ms)) = previous else {
+            return false;
+        };
+        let monotonic_ms =
+            u64::try_from(now.duration_since(last_now).as_millis()).unwrap_or(u64::MAX);
+        now_epoch_ms.abs_diff(last_epoch_ms).abs_diff(monotonic_ms) > CLOCK_JUMP_THRESHOLD_MS
+    })
 }
 
 /// Arms the taskbar minute wake when no chain is live. The chain is a one-shot reactor timer
@@ -202,6 +226,13 @@ impl ShellLoop {
             self.tick_auto_location();
         }
         let now_instant = Instant::now();
+        // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
+        // the suspend duration after a resume; a wall clock step does the same. Sampling both
+        // clocks here turns either into one forced rearm and projection on this tick.
+        let wall_jumped = {
+            use flamewm_reactor::{SystemWallClock, WallClockSource};
+            wall_clock_jumped(now_instant, SystemWallClock.now_epoch_ms())
+        };
         let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);
         if settled {
             self.zone_settle_at = None;
@@ -212,12 +243,15 @@ impl ShellLoop {
             self.clock_settings_key = Some(clock_key);
             self.rearm_clock(now_instant);
         }
-        // The minute chain covers minute boundaries and suspend realignment; the shell deadline
-        // covers seconds mode and a hidden clock (it is `None` then).
+        // The minute chain covers minute boundaries and realigns after a suspend once it fires;
+        // the shell deadline covers seconds mode and a hidden clock (it is `None` then). A
+        // detected wall jump also forces one rearm, so a resume is exact on this tick.
         let clock_visible = self.clock_next_at.is_some();
         let clock_boundary_due = self.clock_next_at.is_some_and(|at| now_instant >= at);
-        let clock_forced =
-            std::mem::take(&mut self.time_zone_changed) | settled | clock_settings_changed;
+        let clock_forced = wall_jumped
+            | std::mem::take(&mut self.time_zone_changed)
+            | settled
+            | clock_settings_changed;
         // A hidden clock has no visible text: a bare minute flag must not drive a rearm scan.
         // Forced content/settings changes still realign so becoming visible is exact.
         // The flag is consumed on every tick. At a minute edge the monotonic deadline and the
