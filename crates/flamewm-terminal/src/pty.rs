@@ -308,25 +308,47 @@ impl PtyProcess {
     /// on a child: a child stuck in uninterruptible I/O (a package installer) used to freeze the
     /// whole window manager on the final unbounded `wait`.
     fn retire(&mut self) {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.take() else {
             return;
         };
-        let pid = self.pid;
         // The teardown thread must hold a master fd until the child exits: closing the last
         // one delivers the SIGHUP burst this path exists to avoid. Move the real fd instead
-        // of a clone that can fail under fd pressure.
-        let keep_master = self.master.take();
+        // of a clone that can fail under fd pressure. Both sit behind an `Arc<Mutex<_>>` so a
+        // failed spawn hands them back instead of dropping them with the closure.
+        let keep_master = Arc::new(Mutex::new(self.master.take()));
+        let child = Arc::new(Mutex::new(Some(child)));
+        let thread_child = Arc::clone(&child);
+        let thread_master = Arc::clone(&keep_master);
+        // `Builder::spawn` reports OS thread failure as `Err` rather than panicking (unlike
+        // `thread::spawn`), so `retire` stays safe inside `Drop` during unwind.
         let spawned = std::thread::Builder::new()
             .name("flamewm-terminal-hangup".into())
             .spawn(move || {
-                let _keep_master = keep_master;
-                let _ = hangup_then_reap(&mut child);
+                let _keep_master = thread_master
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                let taken = thread_child
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(mut child) = taken {
+                    let _ = hangup_then_reap(&mut child);
+                }
             });
         if spawned.is_err() {
-            // No thread could be started: the child is dropped unreaped and stays a zombie until
-            // this process exits. Kill it so it cannot keep running without a terminal.
-            if let Some(child_pid) = rustix::process::Pid::from_raw(pid as i32) {
-                let _ = rustix::process::kill_process(child_pid, rustix::process::Signal::KILL);
+            // No thread could be started: recover the child and master, kill the child so it
+            // cannot keep running without a terminal, then reap it inline within the usual
+            // grace. Bounded, so a child stuck in uninterruptible I/O cannot freeze `Drop`;
+            // only then is it dropped unreaped, as a zombie until this process exits.
+            let _keep_master = keep_master
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let taken = child.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mut child) = taken {
+                let _ = child.kill();
+                let _reaped = sample_until_exit(&mut child, HANGUP_GRACE);
             }
         }
     }
@@ -352,8 +374,14 @@ fn hangup_then_reap(child: &mut Child) -> io::Result<std::process::ExitStatus> {
         let exited = wait_for_exit(pid, HANGUP_GRACE)
             .unwrap_or_else(|| sample_until_exit(child, HANGUP_GRACE));
         // A child that ignored the hangup (a foreground program with its own handler, or a
-        // stopped job) must still be gone before the master closes.
+        // stopped job) must still be gone before the master closes. The session
+        // leader's process group goes first: job-control shells put background
+        // jobs in groups under the leader, and killing only the leader would
+        // orphan them with the slave still open. Leader pid == pgid after
+        // setsid; when that group is already gone this errors and the direct
+        // kill below still applies.
         if !exited {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             let _ = child.kill();
         }
     }
