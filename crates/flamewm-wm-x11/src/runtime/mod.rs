@@ -516,6 +516,7 @@ fn run_session(
                         SystemAction::SetDefaultOutput(action) => pulse.set_default_output(action),
                         SystemAction::SetWifiEnabled(_)
                         | SystemAction::SetBluetoothPowered { .. }
+                        | SystemAction::SetBluetoothDiscovering { .. }
                         | SystemAction::SetAirplaneMode(_)
                         | SystemAction::ConnectKnown { .. }
                         | SystemAction::ConnectWifi { .. }

@@ -185,6 +185,9 @@ impl Service {
             SystemAction::SetBluetoothPowered { powered } => {
                 bluetooth_for_actions.borrow().set_powered(powered)
             }
+            SystemAction::SetBluetoothDiscovering { discovering } => {
+                bluetooth_for_actions.borrow().set_discovering(discovering).map(|_| ())
+            }
             _ => Err(FlameError::unsupported(
                 "the Wayland compositor does not integrate media providers yet",
             )),

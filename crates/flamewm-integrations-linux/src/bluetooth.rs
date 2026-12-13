@@ -623,11 +623,21 @@ impl BluetoothState {
             available: self.available,
             powered: self.powered,
             blocked: false,
+            adapter_path: if self.available {
+                self.adapter_path.clone()
+            } else {
+                String::new()
+            },
             devices: self
                 .devices
                 .iter()
                 .map(|(path, entry)| Device {
                     path: path.clone(),
+                    adapter: path
+                        .strip_prefix("/org/bluez/")
+                        .and_then(|rest| rest.split('/').next())
+                        .unwrap_or_default()
+                        .to_owned(),
                     address: address_from_path(path),
                     name: entry
                         .alias
