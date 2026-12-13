@@ -250,14 +250,23 @@ impl ExplorerApp {
         }
         if e.phase!=UiActionPhase::Release || !e.inside {return;}
         if let Some(slot)=action.strip_prefix("explorer.breadcrumb.").and_then(|v|v.parse::<usize>().ok()) {
-            if e.button==1 && self.edit.is_none()
-                && let Some((_,path))=breadcrumbs(self.model.tab().path()).get(slot) {self.navigate(path.clone());}
+            if self.edit.is_none()
+                && let Some((_,path))=breadcrumbs(self.model.tab().path()).get(slot) {
+                if e.button==1 {self.navigate(path.clone());}
+                else if e.button==2 && self.model.tabs.len()<5 {
+                    self.model.new_tab_at(path.clone());
+                    self.scan();
+                }
+            }
             return;
         }
         if let Some(slot)=action.strip_prefix("explorer.row.").and_then(|v|v.parse::<usize>().ok()) {
             if let Some(entry)=self.row_entry(slot).cloned() {
                 let path=entry.path;
-                if e.button == 1 && e.shift_down() {
+                if e.button==2 && entry.directory && self.model.tabs.len()<5 {
+                    self.model.new_tab_at(path);
+                    self.scan();
+                } else if e.button == 1 && e.shift_down() {
                     // Shift selects a contiguous range using the existing anchor.
                     // Ctrl+Shift adds that range to the current selection.
                     self.model.tab_mut().select_range_to_with_mode(path,e.ctrl_down());

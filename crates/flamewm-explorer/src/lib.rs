@@ -908,7 +908,8 @@ impl Explorer {
         true
     }
     pub fn close_tab(&mut self) { if self.tabs.len()>1 {self.tabs.remove(self.active);self.active=self.active.min(self.tabs.len()-1);} }
-    pub fn new_tab(&mut self) { let path=self.tab().path().to_path_buf(); self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
+    pub fn new_tab(&mut self) { let path=self.tab().path().to_path_buf(); self.new_tab_at(path); }
+    pub fn new_tab_at(&mut self,path:PathBuf) { self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
     pub fn next_generation(&mut self) -> u64 { self.begin_listing(true) }
     /// Bumps the generation for a live refresh: the rows stay on screen and the worker sends one
     /// complete listing to merge, instead of batches the UI would clear and repaint.

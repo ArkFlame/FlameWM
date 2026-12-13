@@ -1565,7 +1565,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     .get(slot)
                     .map(|item| item.id.clone())
                     .ok_or_else(|| format!("no theme at row {slot}; rescan the themes"))?;
-                self.apply_text(kind.setting_key(), id)?;
+                if let Err(error) = self.apply_text(kind.setting_key(), id) {
+                    self.theme_status = Some(error.clone());
+                    return Err(error);
+                }
                 self.theme_picker = None;
             }
             SettingsAction::ThemeInstallChoose { folder } => self.start_theme_install(folder)?,
