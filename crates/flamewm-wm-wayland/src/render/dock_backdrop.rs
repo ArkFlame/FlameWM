@@ -1106,7 +1106,13 @@ pub(crate) fn refresh_dock_backdrops(
             continue;
         }
         // The scene beneath, front to back: the site's own item is skipped, so only what lies
-        // beneath it is walked.
+        // beneath it is walked. A hover commit on the Dock/taskbar itself is therefore never in
+        // either stamp below, and a commit beneath whose exact damage misses `region` only
+        // advances the stored commit (both stamps check damage per rect against `region`): no
+        // recapture runs until a rect, material, scale or radius in `wanted` changes, or damage
+        // actually reaches the region. Ignored damage needs no `PendingDamage` set here: the
+        // region is fixed for a given key, so damage that missed it cannot reach a later
+        // consumer of this capture without a key change that recaptures anyway.
         let below = scene_order.get(site.index + 1..).unwrap_or_default();
         // Cheap stamp first: surface state alone proves a static scene unchanged, so the element
         // build, render, readback and blur are all skipped.
