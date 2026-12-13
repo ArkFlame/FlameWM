@@ -355,30 +355,6 @@ const PAGER_OCCUPIED_FILL: UiColor = UiColor {
     a: 40,
 };
 
-/// Projected workspaces paired with the pager cell each one occupies, using the
-/// count-dependent two-row topology (`cell = 2 * column + row + 1`).
-fn pager_cells(
-    snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
-) -> Vec<(usize, WorkspaceView)> {
-    let count = snapshot.map_or(0, |snapshot| snapshot.count);
-    project_workspaces(snapshot)
-        .into_iter()
-        .filter_map(|view| pager_cell(view.index, count).map(|cell| (cell, view)))
-        .collect()
-}
-
-/// Mark the pager cell each projected workspace occupies. One pass over the
-/// workspaces replaces an `any` scan of the same list for every cell.
-fn shown_cells(cells: &[(usize, WorkspaceView)]) -> [bool; PAGER_CELLS + 1] {
-    let mut shown = [false; PAGER_CELLS + 1];
-    for (cell, _) in cells {
-        if let Some(slot) = shown.get_mut(*cell) {
-            *slot = true;
-        }
-    }
-    shown
-}
-
 /// Pager columns, box and cell visibility for `shown`; no labels or fills.
 ///
 /// `workspace-column-j` is an absolutely positioned child of the pager, so
@@ -462,11 +438,32 @@ pub(crate) fn project_pager(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
 ) -> Result<(), String> {
-    let cells = pager_cells(snapshot);
-    let shown = shown_cells(&cells);
+    // Cells derive directly from snapshot indices, as in
+    // `project_pager_visibility`: building a `WorkspaceView` per workspace on
+    // every pass allocated a label `String`, a name `String` (cloned, or a
+    // fresh `vec![String::new(); count]`) and the views `Vec`, while this
+    // pass only ever read the index-derived label (`index + 1`), `active`
+    // and `occupied`. Two reused buffers replace all of that.
+    let mut shown = [false; PAGER_CELLS + 1];
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) {
+        for index in 0..snapshot.count {
+            if let Some(cell) = pager_cell(index, snapshot.count) {
+                if let Some(slot) = shown.get_mut(cell) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     project_pager_layout(document, snapshot, &shown)?;
+    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) else {
+        return Ok(());
+    };
     let mut cell_id = String::with_capacity(16);
-    for (cell, workspace) in cells {
+    let mut label = String::with_capacity(2);
+    for index in 0..snapshot.count {
+        let Some(cell) = pager_cell(index, snapshot.count) else {
+            continue;
+        };
         cell_id.clear();
         let _ = write!(cell_id, "workspace-{cell}");
         document.size(
@@ -475,10 +472,16 @@ pub(crate) fn project_pager(
             scaled(PAGER_CELL_HEIGHT),
         )?;
         document.font_size(&cell_id, scaled(PAGER_CELL_FONT))?;
-        document.text_ref(&cell_id, &workspace.label)?;
-        let fill = if workspace.active {
+        label.clear();
+        let _ = write!(label, "{}", index + 1);
+        document.text_ref(&cell_id, &label)?;
+        let fill = if index == snapshot.active_index {
             pager_active_fill()
-        } else if workspace.occupied {
+        } else if snapshot
+            .occupancy
+            .get(index)
+            .is_some_and(|count| *count > 0)
+        {
             PAGER_OCCUPIED_FILL
         } else {
             PAGER_IDLE_FILL

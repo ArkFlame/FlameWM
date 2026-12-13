@@ -10,8 +10,8 @@ use flamewm_ui_x11::{RuntimeImage, UiColor, UiDocumentAccess};
 
 use crate::start::{StartCategory, PRESENTATION_CATEGORIES};
 use crate::taskbar::workspaces::{
-    cell_left, pager_cell, pager_columns, pager_width, project as project_workspaces,
-    WorkspaceView, PAGER_CELLS, PAGER_CELL_GAP, PAGER_CELL_HEIGHT, PAGER_CELL_WIDTH, PAGER_COLUMNS,
+    cell_left, pager_cell, pager_columns, pager_width, PAGER_CELLS, PAGER_CELL_GAP,
+    PAGER_CELL_HEIGHT, PAGER_CELL_WIDTH, PAGER_COLUMNS,
 };
 use crate::taskbar_scale::{self, scaled};
 use crate::ShellSnapshot;
