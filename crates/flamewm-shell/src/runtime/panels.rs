@@ -495,6 +495,14 @@ impl ShellSurfaces {
     /// Detect changes in every output by stable ID, not the primary panel's
     /// position alone. `RandR` can change CRTC coordinates without a reliable
     /// panels revision/generation bump. This gate runs before every popup.
+    ///
+    /// Scalar-first: the length and primary-id checks here are scalar, and
+    /// `panel_context_is_current` compares id/geometry/mode/scale/rotation
+    /// (and panel edge/size/visibility/geometry/window) before its full
+    /// `OutputSnapshot`/`PanelSnapshot` equality fallback, so ordinary drift
+    /// rejects without walking mode lists or identity strings. The walk is
+    /// deliberately not generation-gated, preserving detection of `RandR`
+    /// changes that arrive without a revision/generation bump.
     #[must_use]
     pub fn panel_topology_drifted(&self, snapshot: &ShellSnapshot) -> bool {
         if self.panels.len() != snapshot.panels.panels.len() {
