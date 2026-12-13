@@ -28,6 +28,16 @@ pub(super) struct DeviceRefresh {
 /// Pure decision: the signal dict carries only changed properties, so a present value
 /// that differs from the cached one is a change. Unchanged data requests nothing.
 /// An undiscovered device (no cache) always requests a device read.
+/// Trigger table for properties a device signal can carry: `ActiveAccessPoint`
+/// changed requests a device read whose reply re-queues the AP list;
+/// `ActiveConnection` changed requests only the device read (same indirect AP
+/// refresh); `LastScan` changed requests only the AP list; a non-empty
+/// `Interface` rename requests a device read. `State` needs no refresh: the
+/// signal handler copies it into the cache directly, where it only gates scan
+/// requests, and the separate `DeviceStateChanged` signal drives activation
+/// handling. `WirelessEnabled`, `NetworkingEnabled`, `WirelessHardwareEnabled`
+/// and `PrimaryConnection` are root-only and never appear on a device signal;
+/// the root path applies them unconditionally.
 pub(super) fn device_signal_refresh(
     cached: Option<&WifiDevice>,
     signal: &NetworkManagerProperties,
