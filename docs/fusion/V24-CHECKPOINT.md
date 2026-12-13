@@ -47,6 +47,7 @@ PUSH 60: succeeded through `f5a6e32` (watch poll-until-deadline).
 PUSH 56-57: succeeded through `34cf1ae` (finder index bound).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
+Deferred fixture: power.rs mapping tests expect raw 5/6 Unknown (now Charging/Discharging).
 
 ## V24 active lanes (first pool)
 Ember: A retained task cells typed per-document key (replaces 443e281 global u64
