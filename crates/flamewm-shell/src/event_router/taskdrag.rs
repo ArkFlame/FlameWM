@@ -118,7 +118,19 @@ impl ShellLoop {
                         .task_drag
                         .as_ref()
                         .map_or(0, |drag| drag.target(pos, count));
-                    self.set_task_insert_marker(runtime, event_output, Some(target), vertical);
+                    // Same-index motion is the common case: the marker for this
+                    // target is already shown, so skip even the panel lookup in
+                    // `set_task_insert_marker`. The output cannot have changed
+                    // mid-drag (the origin check above cancels the drag first),
+                    // so the stored marker's panel is this drag's panel.
+                    let marker_shown = self.task_insert_marker.as_ref().is_some_and(
+                        |(_, shown, shown_vertical)| {
+                            *shown == Some(target) && *shown_vertical == vertical
+                        },
+                    );
+                    if !marker_shown {
+                        self.set_task_insert_marker(runtime, event_output, Some(target), vertical);
+                    }
                 }
                 true
             }
@@ -324,6 +336,9 @@ impl ShellLoop {
         match result {
             Ok(()) => self.task_insert_marker = Some(marker),
             Err(error) => {
+                // The document may be partly written; forget the shown marker
+                // so the next motion retries the write instead of trusting it.
+                self.task_insert_marker = None;
                 eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}");
             }
         }
