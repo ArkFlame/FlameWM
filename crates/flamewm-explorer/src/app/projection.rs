@@ -195,7 +195,7 @@ fn cached_free(free:Option<u64>)->Rc<String> {
     FREE_TEXT.with(|cell|{
         let mut cell=cell.borrow_mut();
         if let Some((cached,text))=cell.as_ref() && *cached==free {return Rc::clone(text);}
-        let text=Rc::new(free.map_or_else(String::new,|bytes|format!("{} left",flamewm_api::format::human_size(bytes))));
+        let text=Rc::new(free.map_or_else(String::new,|bytes|format!("{} free",flamewm_api::format::human_size(bytes))));
         *cell=Some((free,Rc::clone(&text)));
         text
     })
