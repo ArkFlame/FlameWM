@@ -66,6 +66,7 @@ PUSH 129-132: succeeded through `c70bb16` (error token anchoring/suffix).
 PUSH 133-139: succeeded through `ab54e8b` (snapshot defaults, popup gates).
 PUSH 133-136: succeeded through `5a2b3eb` (snapshot defaults, popup/panel scalars).
 PUSH 133-134: succeeded through `3c32dbe` (snapshot defaults, popup context).
+PUSH 135-140: succeeded through `c597f18` (panel scalars, dock menu gate).
 Deferred fixture: timed_out_call_maps_to_timeout_not_unavailable test removed; bare Unavailable/InternalFailure name cases.
 PUSH 122-123: succeeded through `33b773d` (sweep completions, disconnect cancel).
 PUSH 122: succeeded through `ccb31a5` (sweep expiry completions).
