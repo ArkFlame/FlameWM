@@ -8,12 +8,21 @@ thread_local! {
     /// event with an identical model would rewrite ~100 node properties to the
     /// values the document already holds. A fresh document starts with the cache
     /// empty and therefore gets one full write.
+    ///
+    /// Audit (E47): `UiDocumentAccess` exposes no document identity/generation,
+    /// and the production `UiDocumentView` is a per-call temporary, so keying
+    /// these caches by the access pointer would be unsound. Correctness rests
+    /// on the surface owner instead: `HelperSurfaces::ensure` decodes the audio
+    /// document once, close only unmaps it, and it is destroyed only at
+    /// shutdown (`quick_controls/host/surfaces.rs`). No in-process recreation
+    /// or `replace_document` path exists for this surface. If one is added, it
+    /// must call [`reset_audio_projection_cache`] before re-projecting.
     static LAST_AUDIO_PROJECTION: std::cell::RefCell<Option<u64>> =
         const { std::cell::RefCell::new(None) };
     /// Last focus ring painted by [`project_audio_focus`]: (focus, rows,
     /// accent). Lets a focus move touch only the previous and current
     /// targets instead of repainting every slot; same process-lifetime
-    /// document assumption as `LAST_AUDIO_PROJECTION`.
+    /// document assumption as `LAST_AUDIO_PROJECTION` (see its audit note).
     static LAST_AUDIO_FOCUS: std::cell::RefCell<Option<(Option<usize>, usize, [u8; 4])>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -45,10 +54,12 @@ fn audio_projection_digest(
     hasher.finish()
 }
 
-/// Clears the thread's last-projection digest. Test-only: each test decodes a
-/// fresh audio document, which must get one full write even when an earlier
-/// test in the same thread projected the same model.
-#[cfg(test)]
+/// Clears this thread's audio projection caches, forcing the next projection
+/// onto any document to write in full. Tests call it for each freshly decoded
+/// document (see `AudioRecorder::new`); a future production path that recreates
+/// or replaces the audio document in-process must call it at the recreation
+/// site (see the `LAST_AUDIO_PROJECTION` audit note).
+#[allow(dead_code)]
 fn reset_audio_projection_cache() {
     LAST_AUDIO_PROJECTION.with(|last| *last.borrow_mut() = None);
     LAST_AUDIO_FOCUS.with(|last| *last.borrow_mut() = None);
