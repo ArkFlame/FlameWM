@@ -369,8 +369,11 @@ impl PowerRegistry {
 
     /// Input arrived. Wakes outputs that went off because of idle. Client-off outputs stay off.
     pub fn input_activity(&mut self) -> Vec<Apply> {
-        // Runs on every input event: when no output is idle-off there is nothing to wake, so skip
-        // the name collection. Same predicate as `wakes_on_input`.
+        // Runs on every input event: avoid scanning outputs unless an idle timer could have
+        // turned one off. Wake retries remain handled by the predicate below.
+        if !self.idle_ever_fired {
+            return Vec::new();
+        }
         if !self.wakes_on_input() {
             return Vec::new();
         }
