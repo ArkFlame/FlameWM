@@ -37,6 +37,7 @@ PUSH 44-45: succeeded through `2ef721f` (GetAll timeout, trimmed cache key).
 PUSH 46-47: succeeded through `e6b3cff` (trim equivalence, finder trim reuse).
 PUSH 48-51: succeeded through `9e83139` (match-rule pinning, finder keys).
 PUSH 52-55: succeeded through `32f1efa` (finder narrows, NM path pins).
+PUSH 56-59: succeeded through `efa1b27` (watch deadline, UPower owner recovery).
 PUSH 56-57: succeeded through `34cf1ae` (finder index bound).
 Deferred fixture: power.rs test_provider needs pending_get_all_since.
 Deferred fixture: bluetooth.rs:1138-1153 asserts MATCH_OBJECTS payload (now path-pinned).
