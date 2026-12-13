@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,8 @@ impl<T> BusSlot<T> {
 pub struct MutationDispatcher {
     queue: Arc<ControlMutationQueue>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    shutdown_outcome: Mutex<Option<FlameResult<()>>>,
+    shutdown_cv: Condvar,
 }
 
 impl MutationDispatcher {
@@ -174,6 +176,8 @@ impl MutationDispatcher {
         Ok(Arc::new(Self {
             queue,
             worker: Mutex::new(Some(worker)),
+            shutdown_outcome: Mutex::new(None),
+            shutdown_cv: Condvar::new(),
         }))
     }
 
@@ -206,6 +210,15 @@ impl MutationDispatcher {
 
     /// Close the queue and join the worker. Idempotent; second call is a
     /// no-op. Returns an error only if the worker thread panicked.
+    ///
+    /// The worker drains every mutation queued before `close` (the core
+    /// `take_pending` pops pending work before honouring `closed`) and
+    /// `push_result` accepts results after `close`, so by the time the join
+    /// returns every accepted mutation has a result in the queue, still
+    /// drainable via `try_recv_result` after shutdown. A concurrent second
+    /// caller waits for the claiming caller's join instead of returning
+    /// while the drain is still running, which could lose those results if
+    /// it then exits the process.
     pub fn shutdown(&self) -> FlameResult<()> {
         self.queue.close();
         let handle = self
@@ -214,11 +227,28 @@ impl MutationDispatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(handle) = handle {
-            handle.join().map_err(|_| {
+            let outcome = handle.join().map_err(|_| {
                 FlameError::new(ErrorCode::InternalFailure, "mutation worker panicked")
-            })?;
+            });
+            let mut recorded = self
+                .shutdown_outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *recorded = Some(outcome.clone());
+            self.shutdown_cv.notify_all();
+            return outcome;
         }
-        Ok(())
+        let mut recorded = self
+            .shutdown_outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while recorded.is_none() {
+            recorded = self
+                .shutdown_cv
+                .wait(recorded)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        recorded.clone().unwrap_or(Ok(()))
     }
 }
 
