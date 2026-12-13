@@ -114,10 +114,11 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -
     session == pid && tty_dev.is_none_or(|dev| tty == dev)
 }
 
-/// Only field 4: the ancestor walk needs no other field, so a truncated or
-/// overflowing pgrp/session must not fail it (unlike the strict triple above).
+/// Field 4 via the strict triple: the ancestor walk is a fail-closed gate,
+/// so a line truncated after ppid or with an overflowing pgrp/session must
+/// not be trusted for ancestry either (genuine kernel stats are complete).
 fn stat_ppid(stat: &str) -> Option<u32> {
-    stat_fields_after_state(stat)?.next()?.parse().ok()
+    stat_ppid_pgrp_session(stat).map(|(ppid, _pgrp, _session)| ppid)
 }
 
 /// Whether `ancestor` is on this process's parent chain, the only possible
