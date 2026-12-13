@@ -17,7 +17,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Last sampled local UTC offset in seconds. See `zone_offset_changed`.
     static CLOCK_ZONE_OFFSET: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// First arm instant of the pending zone-settle episode. See `zone_settle_first`.
+    static ZONE_SETTLE_FIRST: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
 }
+
+/// Longest total deferral of the zone-settle re-read: five settle windows from
+/// the first arm of an episode. See the settle arm in `tick`.
+const ZONE_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(5_500);
 
 /// Drops the revision-keyed clock presentation. A same-revision non-derived settings
 /// change (for example `clockFormat` or `taskbarShowSeconds`) keeps `settings_revision`,
@@ -59,12 +66,28 @@ fn wall_clock_jumped(now: Instant, now_epoch_ms: u64) -> bool {
 /// sampled: no clock or date pattern formats `%Z`, so it cannot alter any displayed
 /// string, and the new zone's next offset change (for example its DST transition) is
 /// caught here. The first sample never reports a change, matching `wall_clock_jumped`.
-fn zone_offset_changed() -> bool {
+fn zone_offset_changed(now: &chrono::DateTime<Local>) -> bool {
     use chrono::Offset as _;
-    let offset = Local::now().offset().local_minus_utc();
+    let offset = now.offset().local_minus_utc();
     CLOCK_ZONE_OFFSET.with(|sample| {
         let previous = sample.replace(Some(offset));
         previous.is_some_and(|last| last != offset)
+    })
+}
+
+/// First arm instant of the pending settle episode, deriving it from a deadline
+/// armed outside this tick (`set_auto_time_zone`) when no episode is recorded.
+/// A stored arm is dropped once no deadline is pending, so a later change
+/// starts a fresh episode at `now`.
+fn zone_settle_first(now: Instant, pending: Option<Instant>) -> Instant {
+    ZONE_SETTLE_FIRST.with(|cell| {
+        let first = cell
+            .get()
+            .filter(|_| pending.is_some())
+            .or_else(|| pending.and_then(|at| at.checked_sub(ZONE_SETTLE)))
+            .unwrap_or(now);
+        cell.set(Some(first));
+        first
     })
 }
 
@@ -264,6 +287,10 @@ impl ShellLoop {
             self.tick_auto_location();
         }
         let now_instant = Instant::now();
+        // One local sample per tick, taken here at tick entry: the zone-offset check
+        // below and the clock projection further down reuse it instead of each
+        // sampling `Local::now()` again. `publish_wake` never resamples.
+        let local_now = Local::now();
         // Monotonic timers do not run during suspend, so a pending clock deadline is stale by
         // the suspend duration after a resume; a wall clock step does the same. Sampling both
         // clocks here turns either into one forced rearm and projection on this tick.
@@ -274,13 +301,24 @@ impl ShellLoop {
         let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);
         if settled {
             self.zone_settle_at = None;
+            ZONE_SETTLE_FIRST.with(|first| first.set(None));
         }
         // An externally changed system zone forces this tick and re-arms the settle
-        // re-read; repeated changes overwrite the deadline, mirroring
-        // `set_auto_time_zone`. `publish_wake` already carries `zone_settle_at`.
-        let zone_changed = zone_offset_changed();
+        // re-read; repeated changes extend the deadline, mirroring
+        // `set_auto_time_zone`, but never past `ZONE_SETTLE_CAP` from the first
+        // arm. An offset flapping on every tick (an NTP/tz race) would otherwise
+        // overwrite the deadline forever and the settle would never fire. Each
+        // change already forces the clock, so the cap only bounds deferral of
+        // this final re-read; at the cap it fires, clears, and samples the
+        // then-current offset. `publish_wake` already carries `zone_settle_at`.
+        let zone_changed = zone_offset_changed(&local_now);
         if zone_changed {
-            self.zone_settle_at = Some(now_instant + ZONE_SETTLE);
+            let first = zone_settle_first(now_instant, self.zone_settle_at);
+            self.zone_settle_at = Some((now_instant + ZONE_SETTLE).min(first + ZONE_SETTLE_CAP));
+        } else if let Some(at) = self.zone_settle_at {
+            // An arm from `set_auto_time_zone` between ticks obeys the same cap.
+            let first = zone_settle_first(now_instant, Some(at));
+            self.zone_settle_at = Some(at.min(first + ZONE_SETTLE_CAP));
         }
         let clock_key = (self.settings_revision, self.settings_cache.is_some());
         let clock_settings_changed = self.clock_settings_key != Some(clock_key);
@@ -306,14 +344,13 @@ impl ShellLoop {
         // adds nothing: the same boundary, no text write, no heap trim. It counts only for a
         // second not yet projected (a suspend jump or a late wake).
         let minute_flag = clock_due.swap(false, Ordering::Acquire) & clock_visible;
-        let minute_fresh =
-            minute_flag && self.clock_projected_sec != Some(Local::now().timestamp());
+        let minute_fresh = minute_flag && self.clock_projected_sec != Some(local_now.timestamp());
         let clock_fired = minute_fresh | clock_boundary_due | clock_forced;
         if clock_fired {
             self.rearm_clock(now_instant);
             // A hidden clock consumes the tick without formatting or repainting a panel.
             if self.clock_next_at.is_some() {
-                let now = Local::now();
+                let now = local_now;
                 let epoch_sec = now.timestamp();
                 if clock_forced || self.clock_projected_sec != Some(epoch_sec) {
                     self.clock_projected_sec = Some(epoch_sec);
