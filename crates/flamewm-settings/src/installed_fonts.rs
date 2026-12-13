@@ -175,44 +175,52 @@ pub(crate) fn family_from_file_name(file_name: &str) -> Option<String> {
 }
 
 /// Canonicalizes the longest existing ancestor of `path` and reapplies the
-/// missing tail lexically (`..` pops, `.` is dropped). A fully missing path
-/// has no canonical form, so the lexical clone fallback it replaces let two
-/// spellings of one missing root (e.g. differing by a `.` component or a
-/// symlinked parent prefix) escape dedup in `font_directories`. Never
-/// panics: with no existing ancestor the path is returned unchanged.
+/// missing tail lexically (`..` pops, never above the root; `.` is dropped).
+/// A fully missing path has no canonical form, so the lexical clone fallback
+/// it replaces let two spellings of one missing root (e.g. differing by a
+/// `.` component or a symlinked parent prefix) escape dedup in
+/// `font_directories`. Semantics mirror the identical helper in
+/// `flamewm-render-compiler`'s `build_tree`: symlinked ancestors resolve via
+/// `canonicalize`, and when no ancestor exists (only possible for a relative
+/// path, or an unreadable root) the path is absolutized against the current
+/// directory — `/` for absolute paths — and the tail applied lexically, so
+/// `./`/`../` spellings of a missing relative root still dedup together.
+/// `PathBuf::pop` on the root is a no-op, giving the `..` clamp. Never panics.
 fn canonical_any(path: &Path) -> PathBuf {
-    // Suffix components in walk-up order; `None` marks a `..` component.
-    let mut suffix: Vec<Option<std::ffi::OsString>> = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(mut resolved) = cursor.canonicalize() {
-            for component in suffix.iter().rev() {
-                match component {
-                    Some(name) => resolved.push(name),
-                    None => {
-                        resolved.pop();
-                    }
+    use std::path::Component;
+
+    fn apply(resolved: &mut PathBuf, tail: &Path) {
+        for component in tail.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
                 }
+                Component::Normal(name) => resolved.push(name),
+                Component::RootDir => *resolved = PathBuf::from("/"),
+                Component::Prefix(prefix) => {
+                    *resolved = PathBuf::from(prefix.as_os_str());
+                }
+            }
+        }
+    }
+
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut resolved = canonical;
+            if let Ok(tail) = path.strip_prefix(ancestor) {
+                apply(&mut resolved, tail);
             }
             return resolved;
         }
-        let Some(component) = cursor.components().next_back() else {
-            break;
-        };
-        match component {
-            std::path::Component::Normal(name) => suffix.push(Some(name.to_owned())),
-            std::path::Component::ParentDir => suffix.push(None),
-            std::path::Component::CurDir => {}
-            // Root/prefix components only occur at the head, already tried
-            // above as `cursor` itself; nothing remains to walk up to.
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => break,
-        }
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        cursor = parent;
     }
-    path.to_owned()
+    let mut resolved = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    apply(&mut resolved, path);
+    resolved
 }
 
 /// Font directories fontconfig would use by default, resolved from the given environment values.
