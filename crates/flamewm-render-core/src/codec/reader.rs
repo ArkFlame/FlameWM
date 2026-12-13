@@ -94,6 +94,18 @@ impl<'a> Reader<'a> {
         version: u16,
         styles: &mut FastMap<&'a [u8], Arc<Style>>,
     ) -> Result<Arc<Style>, String> {
+        // Every accepted version writes the same unconditional style body
+        // before any version-gated fields, which only add more bytes: six
+        // tags (6), ten lengths at a tag plus an f32 each (50), margin and
+        // padding edges (32), gap and flex-grow f32s (8), three color
+        // values at a tag, four color bytes, and a u16 index each (21),
+        // and border width, radius, font size, weight, and opacity (18).
+        // That is a 135-byte minimum in every version, so a shorter
+        // remainder can never be a valid style; fail before decoding it
+        // (or interning anything from it) instead of partway through.
+        if self.bytes.len().saturating_sub(self.cursor) < 135 {
+            return Err("compiled document is truncated".to_string());
+        }
         let start = self.cursor;
         let style = self.style_versioned(version)?;
         let bytes = self.bytes;
