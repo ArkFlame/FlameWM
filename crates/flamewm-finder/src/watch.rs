@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,12 @@ fn beneath(path: &Path, roots: &HashSet<&str>, include_self: bool) -> bool {
             .any(|ancestor| ancestor.to_str().is_some_and(|text| roots.contains(text)))
 }
 
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
 fn depth(path: &Path, roots: &[PathBuf]) -> Option<usize> {
     roots
         .iter()
@@ -91,6 +98,9 @@ fn depth(path: &Path, roots: &[PathBuf]) -> Option<usize> {
 #[derive(Default)]
 struct Watcher {
     dirs: HashMap<i32, PathBuf>,
+    /// Device/inode per descriptor, recorded at watch time so a rebuild can tell a
+    /// kept pathname whose inode changed (moved away and recreated) from a live watch.
+    ids: HashMap<i32, (u64, u64)>,
     warned: bool,
     /// An overflow whose rebuild was deferred by the coalesce window.
     overflow_pending: bool,
@@ -110,20 +120,76 @@ impl Watcher {
         match inotify::add_watch(fd.as_fd(), dir, watch_flags()) {
             Ok(wd) => {
                 self.dirs.insert(wd, dir.to_path_buf());
+                if let Some(id) = file_id(dir) {
+                    self.ids.insert(wd, id);
+                }
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// Adds every folder of `entries` (and the roots) to the watches.
+    /// Diffs the live watches against the folders of `entries` (and the roots): unwatches
+    /// only folders the fresh walk no longer has, re-adds only kept folders whose inode
+    /// changed under the same pathname, and watches only new folders. Kept watches stay
+    /// live across the walk, so their events queue instead of being lost.
     fn watch_all(&mut self, fd: &OwnedFd, roots: &[PathBuf], entries: &[Entry]) {
-        for root in roots {
-            self.watch(fd, root);
+        let mut desired: HashSet<PathBuf> = HashSet::new();
+        let mut ordered: Vec<PathBuf> = Vec::new();
+        for path in
+            roots
+                .iter()
+                .cloned()
+                .chain(
+                    entries
+                        .iter()
+                        .filter(|entry| entry.is_dir)
+                        .filter_map(|entry| {
+                            let path = Path::new(&*entry.path);
+                            depth(path, roots)
+                                .filter(|&depth| depth < index::MAX_DEPTH)
+                                .map(|_| path.to_path_buf())
+                        }),
+                )
+        {
+            if desired.insert(path.clone()) {
+                ordered.push(path.clone());
+            }
         }
-        for entry in entries.iter().filter(|entry| entry.is_dir) {
-            let path = Path::new(&*entry.path);
-            if depth(path, roots).is_some_and(|depth| depth < index::MAX_DEPTH) {
+        self.unwatch(fd, |path| !desired.contains(path));
+        let kept: Vec<(i32, PathBuf)> = self
+            .dirs
+            .iter()
+            .filter(|(_, path)| desired.contains(*path))
+            .map(|(&wd, path)| (wd, path.clone()))
+            .collect();
+        for (wd, path) in kept {
+            let id = file_id(&path);
+            if id.is_some() && id == self.ids.get(&wd).copied() {
+                continue;
+            }
+            let stale = self.dirs.get(&wd) == Some(&path);
+            match id.zip(inotify::add_watch(fd.as_fd(), &path, watch_flags()).ok()) {
+                Some((id, new_wd)) => {
+                    if stale && new_wd != wd {
+                        let _ = inotify::remove_watch(fd.as_fd(), wd);
+                        self.dirs.remove(&wd);
+                        self.ids.remove(&wd);
+                    }
+                    self.dirs.insert(new_wd, path);
+                    self.ids.insert(new_wd, id);
+                }
+                _ if stale => {
+                    let _ = inotify::remove_watch(fd.as_fd(), wd);
+                    self.dirs.remove(&wd);
+                    self.ids.remove(&wd);
+                }
+                _ => {}
+            }
+        }
+        let mut watched: HashSet<PathBuf> = self.dirs.values().cloned().collect();
+        for path in &ordered {
+            if watched.insert(path.clone()) {
                 self.watch(fd, path);
             }
         }
@@ -137,6 +203,7 @@ impl Watcher {
             let _ = inotify::remove_watch(fd.as_fd(), wd);
             false
         });
+        self.ids.retain(|wd, _| self.dirs.contains_key(wd));
     }
 
     fn collect(&mut self, batch: &mut Batch, event: Event) {
@@ -146,6 +213,7 @@ impl Watcher {
         }
         if event.flags.contains(ReadFlags::IGNORED) {
             self.dirs.remove(&event.wd);
+            self.ids.remove(&event.wd);
             return;
         }
         let Some(dir) = self.dirs.get(&event.wd) else {
@@ -281,11 +349,12 @@ impl Watcher {
             .map(|at| at + OVERFLOW_REBUILD_COALESCE)
     }
 
-    /// Rebuilds from a fresh walk; buffered events for removed watches are then ignored (`collect` drops unknown descriptors).
+    /// Rebuilds from a fresh walk. Watches stay live during the walk, so events
+    /// queue for the next step; watches the walk made obsolete are then dropped
+    /// and their buffered events ignored (`collect` drops unknown descriptors).
     fn rebuild(&mut self, fd: &OwnedFd, shared: &Shared, roots: &[PathBuf]) -> bool {
         self.overflow_pending = false;
         self.last_overflow_rebuild = Some(Instant::now());
-        self.unwatch(fd, |_| true);
         let docs = shared.read().doc_paths.clone();
         let mut fresh = index::walk(
             roots,
@@ -309,10 +378,10 @@ impl Watcher {
         // sort's auxiliary buffer. The cost is two sorts of at most
         // `MAX_ENTRIES` path references, paid only here — a deferred
         // overflow rebuild, coalesced by `OVERFLOW_REBUILD_COALESCE` and
-        // already dominated by the fresh walk and re-watch above.
+        // already dominated by the fresh walk and watch diff above.
         // Entries and watches need no such guard: `upsert` is
         // keyed by path, the rebuild replaces the whole index, and watches
-        // were cleared above before `watch_all` re-added them by descriptor.
+        // were synced above by pathname and inode.
         let unchanged = {
             let current = shared.read();
             current.truncated == fresh.truncated
