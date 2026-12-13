@@ -195,8 +195,10 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
 /// location of the file it came from. Directories are visited by canonical path, so a symlinked alias of an
 /// already-scanned directory (including a loop back to an ancestor) is not read again; symlinked subdirectories
 /// are followed only under that guard. Hidden subdirectories are not descended into, so a hidden subtree cannot
-/// consume the whole file-count budget ahead of real font files. This is a file-name scan only: no font file is
-/// opened or parsed, so per-file cost stays proportional to the bounded entry count.
+/// consume the whole file-count budget ahead of real font files. The hidden filter applies only to entries
+/// below a root, never to the roots seeded by the caller: `~/.fonts` is scanned despite its hidden basename,
+/// and `~/.local/share/fonts` despite its hidden `.local` ancestor. This is a file-name scan only: no font
+/// file is opened or parsed, so per-file cost stays proportional to the bounded entry count.
 pub(crate) fn scan_font_directories(
     directories: &[PathBuf],
     home: Option<&Path>,
