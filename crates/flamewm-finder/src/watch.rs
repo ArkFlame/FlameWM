@@ -353,6 +353,8 @@ impl Watcher {
                         None => {
                             if let Some(text) = path.to_str() {
                                 batch.record(text.to_owned(), true, true);
+                            } else {
+                                batch.overflow = true;
                             }
                             return;
                         }
