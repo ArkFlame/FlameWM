@@ -138,9 +138,13 @@ fn stat_ppid(stat: &str) -> Option<u32> {
 /// swapper, never a subreaper target, and is rejected up front instead of
 /// matching pid 1's own `ppid`. A process is likewise never its own
 /// ancestor, so `ancestor == own_pid` is rejected up front as well; the
-/// sole caller already excludes it, but the walk must not depend on that. Pid 1 itself has no parent chain to walk
-/// (its `ppid` is 0), so it is never its own ancestor, matching the strict
-/// parent chain for `own_pid > 1` below. `stat_is_pty_child` handles a
+/// sole caller already excludes it, but the walk must not depend on that. The
+/// walk reads `own_pid`'s stat first only to obtain its `ppid`: iteration one
+/// compares that immediate parent against `ancestor`, iteration two compares
+/// the grandparent, so the immediate parent is never skipped. Pid 1 itself
+/// has no parent chain to walk (its `ppid` is 0), so it is never its own
+/// ancestor, matching the strict parent chain for `own_pid > 1` below.
+/// `stat_is_pty_child` handles a
 /// pid-1 process's children before calling this: `ppid == own_pid` direct
 /// children return early, and `ppid == 1` orphans skip the walk entirely.
 fn stat_is_own_ancestor(ancestor: u32, own_pid: u32) -> bool {
