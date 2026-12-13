@@ -433,8 +433,11 @@ impl PowerProvider {
             return;
         };
         let mut snapshot = self.snapshot;
+        let previous_state = snapshot.state;
         let mut energy_rate = None;
         let mut state_changed = false;
+        let mut fresh_empty = false;
+        let mut fresh_full = false;
         for (key, value) in dict.iter() {
             let (MessageItem::Str(key), value) = (key, unwrap_variant(value)) else {
                 continue;
@@ -451,11 +454,27 @@ impl PowerProvider {
                 ("EnergyRate", MessageItem::Double(value)) => energy_rate = Some(*value),
                 ("TimeToEmpty", MessageItem::Int64(value)) => {
                     snapshot.time_to_empty_secs = positive_seconds(*value);
+                    fresh_empty = true;
                 }
                 ("TimeToFull", MessageItem::Int64(value)) => {
                     snapshot.time_to_full_secs = positive_seconds(*value);
+                    fresh_full = true;
                 }
                 _ => {}
+            }
+        }
+        // Estimates from an earlier state (or a non-flow state) are stale; an
+        // estimate carried by this same dictionary is fresh and survives.
+        let transitioned = snapshot.state != previous_state;
+        if !is_flow_state(snapshot.state) {
+            snapshot.time_to_empty_secs = None;
+            snapshot.time_to_full_secs = None;
+        } else {
+            if (transitioned && !fresh_empty) || snapshot.state == PowerState::Charging {
+                snapshot.time_to_empty_secs = None;
+            }
+            if (transitioned && !fresh_full) || snapshot.state == PowerState::Discharging {
+                snapshot.time_to_full_secs = None;
             }
         }
         if let Some(rate) = energy_rate {
