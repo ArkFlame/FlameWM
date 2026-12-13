@@ -1461,9 +1461,44 @@ impl ShellLoop {
 
     /// Shows the menu beside dock slot `index` on the dock's edge.
     pub(crate) fn open_dock_menu(&mut self, runtime: &mut SurfaceRuntime, index: usize) {
+        // E173: same refuse/fresh-read ordering as sibling popup opens (E172).
+        // `dock_last` is only refreshed by `sync_dock`; a RandR move/resize or
+        // panel-inset change that has not been synced yet would otherwise place
+        // the menu from the stale cached rect.
+        self.note_popup_generation("dock-menu");
+        if self.refuse_popup_on_inconsistent_geometry().is_some() {
+            return;
+        }
         let Some((frame, rect, ..)) = self.dock_last.as_ref() else {
             return;
         };
+        {
+            let snapshot = self.shell.snapshot();
+            let fresh = snapshot.panels.panels.first().and_then(|panel| {
+                let output = snapshot
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.id == panel.output)?;
+                let geometry = output.geometry;
+                let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
+                let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
+                let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
+                let inset = if taskbar_shown && dock_edge(panel.edge) == frame.edge {
+                    if frame.edge.is_vertical() {
+                        panel.geometry.width
+                    } else {
+                        panel.geometry.height
+                    }
+                } else {
+                    0
+                };
+                Some(dock::place(frame, output_rect, scale, inset))
+            });
+            if fresh != Some(*rect) {
+                return;
+            }
+        }
         let Some(entry) = self.dock_entries.get(index) else {
             return;
         };
