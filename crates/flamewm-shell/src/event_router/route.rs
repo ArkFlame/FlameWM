@@ -46,6 +46,27 @@ impl ShellLoop {
             InteractionOrigin::Ignore => return Ok(()),
             InteractionOrigin::Output(output) => output,
         };
+        let action = event.action.action.as_str();
+        // never activate on Secondary.
+        let button = PointerButton::from_raw_x(event.action.button);
+        // Hover over a task or tray item node is owned by the render layer's `:hover`
+        // style: the backend repaints the old and new node only when the hovered node
+        // changes, and this handler changes nothing on either side. Resolve it here,
+        // before the snapshot/selection/drain prelude, so the per-motion repeat over
+        // the same node costs no snapshot handle, output scans or press drain. A press
+        // observation cannot precede the press event that queued it, and that event
+        // still drains it below, so skipping the drain on hover drops no dismissal.
+        if event.action.phase == ActionPhase::Hover
+            && !matches!(button, PointerButton::WheelUp | PointerButton::WheelDown)
+            && self.task_drag.is_none()
+            && (slot_of(action, "task.slot.").is_some()
+                || action.starts_with(flamewm_shell::tray_host::SLOT_ACTION_PREFIX))
+        {
+            if !self.surfaces.is_media_open() && self.media_focus.is_some() {
+                self.media_focus = None;
+            }
+            return Ok(());
+        }
         // Pointer motion dominates this route. One snapshot borrow serves the connectivity check
         // and the interaction context; its last use precedes the `&mut` shell call below, so no
         // refcount bump is needed.
@@ -70,27 +91,6 @@ impl ShellLoop {
         self.shell.select_panel_output(output.clone());
         // Presses are queued during the same reactor step, ahead of this release.
         self.drain_raw_press_observations(runtime);
-        let action = event.action.action.as_str();
-        // never activate on Secondary.
-        let button = PointerButton::from_raw_x(event.action.button);
-        // Hover over a task or tray item node. Every later stage ignores it: the press-target
-        // clear keeps non-release phases, `route_start_app_drag` and `route_task_drag` only mutate
-        // for Motion/Press/Release (or a Hover while a task drag is armed, excluded here), wheel
-        // branches match on the button so a wheel tick is excluded, and the remaining handlers
-        // are release, key or prefix-specific. The media focus reset below still runs.
-        if event.action.phase == ActionPhase::Hover
-            && !matches!(button, PointerButton::WheelUp | PointerButton::WheelDown)
-            && self.task_drag.is_none()
-            && (slot_of(action, "task.slot.").is_some()
-                || action.starts_with(flamewm_shell::tray_host::SLOT_ACTION_PREFIX))
-        {
-            if !self.surfaces.is_media_open() {
-                if self.media_focus.is_some() {
-                    self.media_focus = None;
-                }
-            }
-            return Ok(());
-        }
         if event.action.phase == ActionPhase::Press {
             if let Some(slot) = slot_of(action, "task.slot.") {
                 self.capture_task_target_for_output(slot, &output);
