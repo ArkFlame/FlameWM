@@ -147,6 +147,7 @@ pub struct PtyProcess {
     master: Option<File>,
     writer: WriteQueue,
     reader: Option<File>,
+    tty_dev: Option<u64>,
 }
 
 /// What to run inside the terminal. `-e CMD...` supplies `program`/`args`; otherwise `$SHELL` runs with no args.
@@ -196,6 +197,7 @@ impl PtyProcess {
             .write(true)
             .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .open(slave_path)?;
+        let tty_dev = Some(slave.metadata()?.dev());
         let mut child = spawn_child(launch, &slave)?;
         let pid = child.id();
         drop(slave);
@@ -216,6 +218,7 @@ impl PtyProcess {
             master: Some(master),
             writer,
             reader: Some(reader),
+            tty_dev,
         })
     }
 
@@ -244,6 +247,11 @@ impl PtyProcess {
     /// The master read side, owned by the reader thread. Returns `None` after the first call.
     pub fn take_reader(&mut self) -> Option<File> {
         self.reader.take()
+    }
+
+    #[must_use]
+    pub fn tty_dev(&self) -> Option<u64> {
+        self.tty_dev
     }
 
     /// Queues bytes for the child. Never blocks the UI thread: the writer thread performs the blocking write, and

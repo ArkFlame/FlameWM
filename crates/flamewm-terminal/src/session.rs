@@ -56,11 +56,12 @@ pub struct Session {
 /// `PR_SET_CHILD_SUBREAPER` (FlameWM sets none, but a launching shell may), whereas
 /// a reused pid belonging to an unrelated session leader is normally still
 /// parented by its own launcher. This narrows, but cannot eliminate, that race: an
-/// init- or subreaper-reparented session leader could still reuse the pid. The
-/// slave's tty number cannot tighten it from here:
-/// `PtyProcess` retains only the master fd, not the slave device number, and
-/// exposes no device identity to `Session`. The direct-child check has the
-/// same pid-reuse limitation; a pidfd-backed identity would eliminate it.
+/// init- or subreaper-reparented session leader could still reuse the pid.
+/// The session branch additionally requires the controlling tty number
+/// (stat field 7) to match the slave device captured at spawn when one is
+/// known, which narrows reuse to a process holding our old PTY slave. The
+/// direct-child check has the same pid-reuse limitation; a pidfd-backed
+/// identity would eliminate it.
 /// Failing closed only loses cwd inheritance for a new tab (`None`), never
 /// the running pane.
 ///
@@ -68,7 +69,7 @@ pub struct Session {
 /// no parenthesis, so the last `)` is the delimiter. Requiring it matters: `rsplit(')')`
 /// yields the whole line when it is absent, which could align the pid token as the state.
 /// A truncated line or an overflowing field yields `false`, failing closed.
-fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
+fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32, tty_dev: Option<u64>) -> bool {
     let Some((_, rest)) = stat.rsplit_once(')') else {
         return false;
     };
@@ -85,11 +86,23 @@ fn stat_is_pty_child(stat: &str, pid: u32, own_pid: u32) -> bool {
     if ppid != 1 && !stat_is_own_ancestor(ppid, own_pid) {
         return false;
     }
-    let _pgrp = fields.next();
-    fields
+    let Some(_pgrp) = fields.next() else {
+        return false;
+    };
+    let Some(session) = fields
         .next()
         .and_then(|field| field.parse::<u32>().ok())
-        .is_some_and(|session| session == pid)
+        .filter(|session| *session == pid)
+    else {
+        return false;
+    };
+    // Next field is tty_nr (7th stat field overall): session was consumed
+    // above, so one more next() lands on it.
+    let tty_matches = fields
+        .next()
+        .and_then(|field| field.parse::<u64>().ok())
+        .is_some_and(|tty| tty_dev.is_none_or(|dev| tty == dev));
+    tty_matches && session == pid
 }
 
 fn stat_ppid(stat: &str) -> Option<u32> {
@@ -230,7 +243,7 @@ impl Session {
         // A dead child's pid can be reused by an unrelated process before the
         // pane closes; only trust /proc when it still matches our PTY child (see `stat_is_pty_child`).
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        if !stat_is_pty_child(&stat, pid, std::process::id()) {
+        if !stat_is_pty_child(&stat, pid, std::process::id(), self.pty.tty_dev()) {
             return None;
         }
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
