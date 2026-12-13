@@ -47,7 +47,7 @@ pub struct UiCache {
 /// take the first merged run's colours, the one visible limit of the pooled layout. A row that already fits is
 /// borrowed, not copied.
 fn fit(runs: &[Run], slots: usize) -> Cow<'_, [Run]> {
-    if runs.len() <= slots {
+    if runs.len() <= slots || slots == 0 {
         return Cow::Borrowed(runs);
     }
     let mut out = runs[..slots - 1].to_vec();
