@@ -215,6 +215,7 @@ enum WorkerResult {
     DefaultSaved(Result<(), String>),
     BatchCompleted {report:BatchReport,action:&'static str,cut_sources:Option<Vec<PathBuf>>},
     Completed(Result<String,String>),
+    RenameCompleted(Result<String,String>),
     /// Rebuilt sidebar places from the background loader; `generation` drops a stale result.
     Places {generation:u64,list:Vec<Place>},
     /// Metadata read for the Properties dialog on a worker (`stat/read_link` off the UI thread).

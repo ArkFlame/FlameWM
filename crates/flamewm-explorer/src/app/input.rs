@@ -124,8 +124,12 @@ impl ExplorerApp {
         // Inline renames commit when the pointer goes down elsewhere; the overflow button handles its own toggle.
         if e.phase==UiActionPhase::Press && !action.starts_with("explorer.menu") {
             if matches!(self.edit,Some(EditMode::Rename|EditMode::PlaceName)) {
-                let content=self.field.text.clone();self.field.set(String::new());
-                if let Some(edit)=self.edit.take() {self.commit_edit(edit,&content);}
+                let content=self.field.text.clone();
+                if matches!(self.edit,Some(EditMode::PlaceName)) {self.field.set(String::new());}
+                if let Some(edit)=self.edit.filter(|edit|matches!(edit,EditMode::PlaceName|EditMode::Rename)) {
+                    if matches!(edit,EditMode::PlaceName) {self.edit=None;}
+                    self.commit_edit(edit,&content);
+                }
             }
             // Pressing anywhere outside an open menu closes it.
             if self.context.is_some() {self.context=None;self.menu_overflow=false;self.context_place=None;}
@@ -413,7 +417,8 @@ impl ExplorerApp {
             if name=="escape" && self.context.is_some() {self.context=None;self.menu_overflow=false;self.context_place=None;return;}
             if name=="escape" {self.edit=None;self.rename_target=None;self.context_place=None;return;}
             if name=="return"||name=="enter" {
-                let content=std::mem::take(&mut self.field.text);self.field.set(String::new());self.edit=None;
+                let content=self.field.text.clone();
+                if !matches!(edit,EditMode::Rename) {self.field.set(String::new());self.edit=None;}
                 self.commit_edit(edit,&content);
                 return;
             }
@@ -755,6 +760,22 @@ impl ExplorerApp {
                     self.scan();
                 }
                 self.activity=Some(message);
+            }
+            WorkerResult::RenameCompleted(result)=>{
+                self.busy=false;
+                self.progress=None;
+                match result {
+                    Ok(message)=>{
+                        self.model.status=message.clone();
+                        self.activity=Some(message);
+                        self.edit=None;
+                        self.rename_target=None;
+                        self.scan();
+                    },
+                    Err(error)=>{
+                        self.model.status=format!("Rename failed: {error}");
+                    },
+                }
             }
         }
     }

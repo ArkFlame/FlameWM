@@ -365,7 +365,7 @@ pub(crate) fn worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wa
             WorkerJob::Rename{from,to}=>{
                 let done=flamewm_desktop_core::file_actions::rename_entry_no_replace(&from,&to);
                 if done.is_ok() {jobs::record([Undo::Moved{from:from.clone(),to:to.clone()}]);}
-                send_wake(&mut wake,&result,WorkerResult::Completed(done.map(|()|"Renamed".to_owned()).map_err(|e|e.to_string())));
+                send_wake(&mut wake,&result,WorkerResult::RenameCompleted(done.map(|()|"Renamed".to_owned()).map_err(|e|e.to_string())));
             }
             WorkerJob::Undo=>{
                 let done=history_step(true,&mut trash_one);

@@ -33,7 +33,7 @@ impl ExplorerApp {
                 if let Some(path)=self.rename_target.take() {self.mutate_bookmark(&path,|items,index|bookmarks::rename(items,index,content));}
             },
             EditMode::Rename=>{
-                if let Some(path)=self.rename_target.take() {self.commit_rename(path,content);}
+                if let Some(path)=self.rename_target.clone() {self.commit_rename(path,content);}
             },
         }
     }
