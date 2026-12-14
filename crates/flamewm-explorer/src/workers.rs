@@ -418,6 +418,10 @@ pub(crate) fn scan_worker(
                     // pending and the fill still fills them all; only the order of work changes.
                     if !stream && let Some(known) = cache.as_ref() {
                         known.carry_into(&path, &mut all, changed.as_deref());
+                        // Rows the carry left pending (window, named changes) keep their last-known
+                        // facts as placeholders flagged pending, so the UI never shows them as fresh
+                        // and the Facts batch below overwrites them on revalidation.
+                        known.carry_into_provisional(&path, &mut all);
                     }
                     if !send_wake(
                         &mut wake,

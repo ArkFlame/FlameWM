@@ -325,6 +325,35 @@ impl FactCache {
         carried
     }
 
+    /// Copies the last-known facts of `dir` onto rows that are still pending, keeping
+    /// `facts_pending` set so the UI can label them provisional rather than fresh. A pending row is
+    /// one the rotating window, a named change or an unusable cache entry left for the fill; when
+    /// this folder was listed before, its last facts beat a blank placeholder. The visible-first
+    /// fill re-stats every pending row and its Facts batch replaces these values by index, so a
+    /// provisional fact never outlives revalidation. New names (no cached row) and the first
+    /// listing of a folder stay placeholders. Returns how many rows were filled provisionally.
+    pub fn carry_into_provisional(&self, dir: &Path, listing: &mut [Entry]) -> usize {
+        if self.path != dir {
+            return 0;
+        }
+        let mut carried = 0;
+        for row in listing.iter_mut().filter(|row| row.facts_pending) {
+            let Some(known) = self.rows.get(&row.path) else {
+                continue;
+            };
+            // Same kind and a filled known row only: reuse the carry rule so a cached file's facts
+            // never paint a row that is now a folder or a symlink whose target changed.
+            if !reusable(row, known) {
+                continue;
+            }
+            row.size = known.size;
+            row.modified = known.modified;
+            row.locked = known.locked;
+            carried += 1;
+        }
+        carried
+    }
+
     /// Caches a fully filled `listing` of `dir`. The rotation of `previous` advances when it is the
     /// same folder; any other folder starts again at the top.
     #[must_use]
