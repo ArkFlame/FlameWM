@@ -379,8 +379,8 @@ impl ShellLoop {
     /// (Power category only, never while searching or in All Programs), filtered
     /// to the actions the session advertises, in projection order.
     /// Whether the session rows are shown at all: Power category only, never
-    /// while searching or in All Programs (the gate `visible_start_session_rows`
-    /// and `is_visible_start_session_row` share, so they cannot drift).
+    /// while searching or in All Programs (the one gate
+    /// `is_visible_start_session_row` and every session-row scan share).
     fn start_session_rows_shown(&self) -> bool {
         self.start_category == StartCategory::Power
             && self.start_query.trim().is_empty()
@@ -388,22 +388,11 @@ impl ShellLoop {
     }
 
     /// Allocation-free membership test for one session row: the row is shown
-    /// and the session advertises it. Hover, activation, and projection use
-    /// this instead of building `visible_start_session_rows` just to ask
-    /// about a single row.
+    /// and the session advertises it. Hover, activation, keyboard movement,
+    /// and projection use this instead of collecting the visible rows just
+    /// to ask about one row or step between them.
     pub(crate) fn is_visible_start_session_row(&self, row: SessionRow) -> bool {
         self.start_session_rows_shown() && row.available(self.shell.snapshot().session)
-    }
-
-    pub(crate) fn visible_start_session_rows(&self) -> Vec<SessionRow> {
-        if !self.start_session_rows_shown() {
-            return Vec::new();
-        }
-        let session = self.shell.snapshot().session;
-        SessionRow::ALL
-            .into_iter()
-            .filter(|row| row.available(session))
-            .collect()
     }
 
     /// Moves the keyboard selection through the visible Start rows (clamped, no wrap
@@ -420,21 +409,45 @@ impl ShellLoop {
             return Ok(());
         }
         let step = delta.signum();
-        let sessions = self.visible_start_session_rows();
+        // One allocation-free pass over the visible session rows (the shared
+        // search/Power gate in `is_visible_start_session_row`): the first and
+        // last visible rows for end entry below, and the highlighted row's
+        // predecessor/successor. A neighbour in the step direction exists iff
+        // the highlighted row is visible and stepping stays in bounds, which
+        // is exactly the old `Vec` position test; a hidden highlighted row
+        // finds no neighbour, clears below, and falls through unchanged.
+        let highlighted_row = self.start_session_highlight.map(|highlight| highlight.row);
+        let mut first_visible = None;
+        let mut last_visible = None;
+        let mut predecessor = None;
+        let mut successor = None;
+        let mut seen_highlighted = false;
+        for row in SessionRow::ALL {
+            if !self.is_visible_start_session_row(row) {
+                continue;
+            }
+            if first_visible.is_none() {
+                first_visible = Some(row);
+            }
+            if seen_highlighted && successor.is_none() {
+                successor = Some(row);
+            }
+            if highlighted_row == Some(row) {
+                seen_highlighted = true;
+            } else if !seen_highlighted {
+                predecessor = Some(row);
+            }
+            last_visible = Some(row);
+        }
         // A session row already owns the highlight (pointer hover, or an earlier
         // keyboard step): step within the session rows. Leaving either end wraps
         // back to the app rows below; the painted identity is kept so the next
         // selection pass clears the old session row's tint.
-        if let Some(highlight) = self.start_session_highlight {
-            let next = sessions
-                .iter()
-                .position(|candidate| *candidate == highlight.row)
-                .map(|pos| pos as isize + step)
-                .filter(|next| *next >= 0 && (*next as usize) < sessions.len());
-            if let Some(next) = next {
+        if highlighted_row.is_some() {
+            let target = if step > 0 { successor } else { predecessor };
+            if let Some(row) = target {
                 // Keyboard movement takes ownership: a hovered row swaps its
                 // wash for the keyboard fill plus ring on the same row.
-                let row = sessions[next as usize];
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
                 return self.project_start_selection(runtime);
             }
@@ -463,15 +476,17 @@ impl ShellLoop {
             Some(cursor) => delta > 0 && selectable.iter().skip(cursor + 1).all(|row| !*row),
             None => !selectable.iter().any(|row| *row),
         };
-        if past_last_app && !sessions.is_empty() {
-            let row = if delta > 0 {
-                sessions[0]
+        if past_last_app {
+            let entry = if delta > 0 {
+                first_visible
             } else {
-                sessions[sessions.len() - 1]
+                last_visible
             };
-            self.start_selection.reset();
-            self.start_session_highlight = Some(SessionHighlight::keyboard(row));
-            return self.project_start_selection(runtime);
+            if let Some(row) = entry {
+                self.start_selection.reset();
+                self.start_session_highlight = Some(SessionHighlight::keyboard(row));
+                return self.project_start_selection(runtime);
+            }
         }
         let mut changed = false;
         for _ in 0..count {
