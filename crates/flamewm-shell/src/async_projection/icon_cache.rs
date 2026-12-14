@@ -21,7 +21,7 @@ pub struct IconRaster {
     pub source: Arc<str>,
     pub width: u32,
     pub height: u32,
-    pub pixels: Arc<Vec<u8>>,
+    pub pixels: Arc<[u8]>,
 }
 
 impl From<RuntimeImage> for IconRaster {
@@ -30,7 +30,7 @@ impl From<RuntimeImage> for IconRaster {
             source: Arc::from(image.source),
             width: image.width,
             height: image.height,
-            pixels: Arc::new(image.pixels),
+            pixels: image.pixels.into(),
         }
     }
 }
@@ -46,7 +46,8 @@ impl From<flamewm_integrations_linux::icons::Rgba8Raster> for IconRaster {
             source: raster.source,
             width: raster.width,
             height: raster.height,
-            pixels: Arc::new(raster.pixels.to_vec()),
+            // The resolver already hands over `Arc<[u8]>`: move it, never copy.
+            pixels: raster.pixels,
         }
     }
 }

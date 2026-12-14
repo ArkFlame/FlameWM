@@ -229,7 +229,7 @@ pub(super) fn paint_raster(
     id: &str,
     raster: IconRaster,
 ) -> Result<(), String> {
-    document.image_rgba8_shared(
+    document.image_rgba8_shared_slice(
         id,
         raster.source.as_ref().to_owned(),
         raster.width,
