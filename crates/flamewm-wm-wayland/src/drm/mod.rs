@@ -2279,6 +2279,12 @@ fn allow_drm_rebuild(quiesced: &mut bool, epoch: &mut u64, attempted: &mut Optio
 /// Removes both timers of one surface from the loop. Calloop 0.14 tokens have no `Drop`, so a token
 /// left in a dropped or fenced surface would keep firing against a CRTC that may now be healthy.
 fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSurface) {
+    // Every caller is a teardown or rebuild of the surface set (output removal, `drop_outputs`
+    // before a rebuild, the device-reset repaint, a failed vblank's new generation, quiesce):
+    // the next retry debt is a fresh generation, so it may spend its own idle fallback if its
+    // timer insert fails. Without this, a flag spent on the dropped surfaces' debt survives the
+    // rebuild and suppresses the one fallback the new debt is owed.
+    RETRY_IDLE_FALLBACK_USED.set(false);
     if let Some(token) = out.stall_token.take() {
         handle.remove(token);
     }
@@ -2811,6 +2817,9 @@ impl Drm {
             other.vrr_exit_left = 0;
         }
         let out = &mut self.surfaces[index];
+        // The device reset above wakes every output into a fresh retry debt; like a surface
+        // teardown, it starts a new generation for the idle fallback (see `cancel_surface_timers`).
+        RETRY_IDLE_FALLBACK_USED.set(false);
         out.escalated_generation = Some(generation);
         out.retry_attempts = 0;
         out.vrr_exit_left = 0;
