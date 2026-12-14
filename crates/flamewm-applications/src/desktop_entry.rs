@@ -150,11 +150,10 @@ pub(crate) fn select_localized(
 
 impl DesktopEntry {
     pub fn from_file(path: &Path) -> FlameResult<Option<Self>> {
-        let file_name = path
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-            .ok_or_else(|| FlameError::invalid("desktop entry path has no file name"))?;
-        Self::from_file_with_id(path, DesktopAppId::new(file_name))
+        if path.file_name().is_none() {
+            return Err(FlameError::invalid("desktop entry path has no file name"));
+        }
+        Self::from_file_with_id(path, desktop_id_for_path(path))
     }
 
     pub fn from_file_with_id(path: &Path, id: DesktopAppId) -> FlameResult<Option<Self>> {
@@ -284,6 +283,26 @@ pub(super) fn desktop_id(root: &Path, path: &Path) -> DesktopAppId {
         .to_string_lossy()
         .replace('/', "-");
     DesktopAppId::new(rel)
+}
+
+/// Canonical id for a `.desktop` path: the same root-relative id the shared catalog keys
+/// installed entries by, so a launcher open and a WM/catalog launch name one application.
+/// A path under no cached applications root keeps the bare file-name fallback, matching
+/// entries the catalog could not have discovered. Root membership is a componentwise
+/// `Path::starts_with` over the already-cached directory list: no filesystem access.
+#[must_use]
+pub fn desktop_id_for_path(path: &Path) -> DesktopAppId {
+    for root in crate::app_catalog::cached_application_dirs() {
+        if path
+            .strip_prefix(root)
+            .is_ok_and(|rel| !rel.as_os_str().is_empty())
+        {
+            return desktop_id(root, path);
+        }
+    }
+    path.file_name()
+        .map(|value| DesktopAppId::new(value.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| DesktopAppId::new(path.to_string_lossy().into_owned()))
 }
 
 /// Splits a desktop file into its `[Section]` maps. Repeated headers merge; keys before the first header are ignored.
