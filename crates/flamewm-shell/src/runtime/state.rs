@@ -161,6 +161,19 @@ impl ShellRuntime {
     /// Reconcile already-applied snapshot domains into a change set without
     /// any fetch. Every steady-state domain is supplied by a snapshot signal;
     /// this method only consumes dirty flags and never owns a control client.
+    ///
+    /// Take semantics (E397 audit, all five domains): each flag is
+    /// `mem::take`n exactly once here, so a second reconcile in the same
+    /// turn reports no change for it, and the per-kind counter increments
+    /// only when that take observed `true`. `ChangedDomains::any` is the
+    /// OR of exactly these five taken values, so it is true iff any
+    /// domain was taken. Nothing clears `dirty` after this returns, so a
+    /// flag re-set by `mark_signal` after the take (a later signal batch)
+    /// survives untouched and is taken by the next turn's reconcile; a
+    /// flag still pending from before the take is the one consumed here.
+    /// Setters only set on an actual payload difference (`mark_signal`,
+    /// `apply_bootstrap`), so an equal repeat cannot re-dirty a domain
+    /// and leave a sticky flag behind.
     pub fn reconcile_dirty(&mut self) -> ChangedDomains {
         let take = |flag: &mut bool, kind: DomainKind| {
             let set = std::mem::take(flag);
