@@ -11,7 +11,11 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -81,10 +85,27 @@ fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken)
     run_capped(tool, args, cwd, cancel, 0).map(|_| ())
 }
 
+/// Sets a child pipe non-blocking (Unix) so its reader thread can poll a closed flag between
+/// reads instead of parking forever in `read` when a descendant of the child inherited the pipe
+/// and EOF never arrives after the child exits. A no-op elsewhere: there the blocking read ends
+/// at EOF once the child dies, as before.
+#[cfg(unix)]
+fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
+    let fd = fd.as_fd();
+    if let Ok(flags) = rustix::fs::fcntl_getfl(fd) {
+        let _ = rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_nonblocking<Fd>(_fd: &Fd) {}
+
 /// Runs the tool to completion, polling `cancel`. Keeps at most `stdout_cap` bytes of stdout and keeps
 /// draining the rest so the child can never block on a full pipe. A non-zero exit is an error.
 /// On cancel the child is killed and reaped without joining the drain threads first, so they
-/// cannot delay the kill; detached, they end when the killed child's pipes reach EOF.
+/// cannot delay the kill; detached, they end when the killed child's pipes reach EOF or when the
+/// closed flag below is set and a poll finds no data left, so a pipe inherited by a descendant
+/// cannot keep a detached drain alive (or delay a join after a natural exit) past that point.
 fn run_capped(
     tool: &Path,
     args: &[OsString],
@@ -101,11 +122,23 @@ fn run_capped(
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().map(|pipe| drain(pipe, stdout_cap));
-    let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
+    let pipes_closed = Arc::new(AtomicBool::new(false));
+    let stdout = child.stdout.take().map(|pipe| {
+        set_nonblocking(&pipe);
+        drain_closed(pipe, stdout_cap, Arc::clone(&pipes_closed))
+    });
+    let stderr = child.stderr.take().map(|pipe| {
+        set_nonblocking(&pipe);
+        drain_closed(pipe, STDERR_CAP, Arc::clone(&pipes_closed))
+    });
     let mut wait = POLL_FIRST;
     loop {
         if let Some(status) = child.try_wait()? {
+            // The child is gone, so everything it wrote is already in the pipes: flagging the
+            // drains closed lets a poll that finds the pipe empty (a descendant still holds the
+            // write end, so EOF never comes) end the join instead of waiting for that EOF. Data
+            // still buffered is drained first, because the flag is only consulted on `WouldBlock`.
+            pipes_closed.store(true, Ordering::Release);
             let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
             if status.success() {
                 return Ok(Output {
@@ -122,6 +155,7 @@ fn run_capped(
         if cancel.is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
+            pipes_closed.store(true, Ordering::Release);
             return Err(ArchiveError::Cancelled);
         }
         thread::sleep(wait);
@@ -138,7 +172,20 @@ pub(crate) struct Captured {
 
 /// Reads a child pipe on its own thread so a full pipe can never stall the child. Only the first `cap`
 /// bytes are kept; the rest is read and dropped, so memory is bounded by `cap`, not by the tool's output.
-pub(crate) fn drain<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> JoinHandle<Captured> {
+pub(crate) fn drain<R: Read + Send + 'static>(pipe: R, cap: usize) -> JoinHandle<Captured> {
+    drain_closed(pipe, cap, Arc::new(AtomicBool::new(false)))
+}
+
+/// Like [`drain`], but a pipe made non-blocking with [`set_nonblocking`] must not park this thread
+/// past the point where the owner has flagged `closed`: on `WouldBlock` (no data buffered right
+/// now) the thread re-checks the flag instead of blocking in `read` for an EOF that a descendant
+/// inheriting the write end may never deliver. Buffered data is read first, so flagging closed
+/// after the child exits never truncates what the child itself wrote.
+fn drain_closed<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+    closed: Arc<AtomicBool>,
+) -> JoinHandle<Captured> {
     thread::spawn(move || {
         let mut captured = Captured::default();
         let mut chunk = vec![0u8; PIPE_CHUNK];
@@ -153,6 +200,12 @@ pub(crate) fn drain<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> JoinHa
                     captured.bytes.extend_from_slice(&chunk[..room.min(n)]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(POLL_FIRST);
+                }
                 Err(_) => break,
             }
         }
@@ -190,8 +243,18 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
+    let stderr_closed = Arc::new(AtomicBool::new(false));
+    let stderr = child.stderr.take().map(|pipe| {
+        set_nonblocking(&pipe);
+        drain_closed(pipe, STDERR_CAP, Arc::clone(&stderr_closed))
+    });
     let stdout = child.stdout.take().expect("stdout was piped");
+    set_nonblocking(&stdout);
+    // Set by the collector once the child has exited and a grace poll has passed without `Done`
+    // (or on any abort), so the reader stops at the next empty poll instead of waiting for an EOF
+    // a descendant holding the write end may never deliver.
+    let reader_closed = Arc::new(AtomicBool::new(false));
+    let reader_flag = Arc::clone(&reader_closed);
     let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
     let reader_tx = tx.clone();
     let reader = thread::spawn(move || {
@@ -202,6 +265,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         // collector's disconnect-without-`Done` arm is the backstop either way. The collector
         // kills and joins the child on every failure path, this one included.
         let panicked = catch_unwind(AssertUnwindSafe(move || {
+            let closed = reader_flag;
             let tx = reader_tx;
             let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
             // `raw` is cleared and reused for every line; the parser consumes it by slice and copies
@@ -217,6 +281,10 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 EofClean,
                 EofError,
                 TooLarge,
+                /// The collector flagged closed while the (non-blocking) pipe was empty: the child
+                /// has exited but no EOF arrived, so a descendant holds the write end. The pending
+                /// partial line, if any, is the child's own tail and is fed like a clean EOF.
+                Abandoned,
             }
             loop {
                 raw.clear();
@@ -226,6 +294,12 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 let end = loop {
                     match reader.fill_buf() {
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            if closed.load(Ordering::Acquire) {
+                                break LineEnd::Abandoned;
+                            }
+                            thread::sleep(POLL_FIRST);
+                        }
                         Err(_) => break LineEnd::EofError,
                         Ok([]) => break LineEnd::EofClean,
                         Ok(buf) => {
@@ -260,7 +334,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         let _ = tx.send(ListingLine::Done);
                         break;
                     }
-                    LineEnd::EofClean | LineEnd::Complete => {
+                    LineEnd::EofClean | LineEnd::Complete | LineEnd::Abandoned => {
                         if !raw.is_empty() {
                             let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
                             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -270,7 +344,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                                 break;
                             }
                         }
-                        if matches!(end, LineEnd::EofClean) {
+                        if matches!(end, LineEnd::EofClean | LineEnd::Abandoned) {
                             if let Some(entry) = parser.finish()
                                 && tx.send(ListingLine::Entry(entry)).is_err()
                             {
@@ -291,6 +365,9 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     let mut entries: Vec<Entry> = Vec::new();
     let mut failure: Option<ArchiveError> = None;
     let mut wait = POLL_FIRST;
+    // First poll at which the child was seen exited; `Done` normally follows within one poll
+    // because exit closes its stdout. The grace matters only when `Done` never comes (below).
+    let mut exited_since: Option<Instant> = None;
     loop {
         // Check on every iteration, not only on timeout: a steady stream of entries makes
         // `recv_timeout` return at once, so the timeout arm alone could starve cancel
@@ -330,9 +407,25 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
             }
             Ok(ListingLine::Done) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Once the child has exited its pipe is at EOF, so just keep waiting for
-                // `Done`; the poll only bounds how long an idle cancel can go unnoticed.
-                let _ = child.try_wait();
+                // Once the child has exited its pipe is normally at EOF and `Done` follows at
+                // once; the poll bounds how long an idle cancel can go unnoticed, and one grace
+                // interval past the exit the same poll abandons the wait. A descendant that
+                // inherited the stdout write end keeps the pipe open with no EOF, and the reader
+                // (non-blocking, see its `WouldBlock` arm) then sees the closed flag at its next
+                // empty poll — having first drained everything the child itself wrote, which is
+                // already buffered in the pipe at exit. The entries collected so far and the
+                // reaped child status are the result; no thread is joined while it can still be
+                // parked in a read.
+                if child.try_wait().ok().flatten().is_some() {
+                    match exited_since {
+                        None => exited_since = Some(Instant::now()),
+                        Some(since) if since.elapsed() >= POLL_MAX => {
+                            reader_closed.store(true, Ordering::Release);
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 wait = (wait * 2).min(POLL_MAX);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -349,11 +442,14 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         }
     }
     // Every failure arm above killed the child before breaking, so no join below can wait on a
-    // live writer: dropping the receiver unblocks a reader parked in `send`, and killing the
-    // child closes its stdout write end so a reader parked in `fill_buf` sees EOF. Reaping with
-    // `wait()` before joining the reader therefore only waits for the kernel to report a death
-    // already requested (or a natural exit after `Done`), never for the child to produce output;
-    // a descendant inheriting the stdout pipe is outside the tool's own behaviour.
+    // live writer owned by the child: dropping the receiver unblocks a reader parked in `send`,
+    // and killing the child closes its stdout write end so a reader parked in `fill_buf` sees
+    // EOF. A descendant that inherited a pipe write end defeats both, so both reader threads are
+    // also flagged closed first: their pipes are non-blocking, and on `WouldBlock` they stop after
+    // draining what is buffered. Reaping with `wait()` before joining therefore only waits for
+    // the kernel to report a death already requested (or a natural exit), never for output.
+    reader_closed.store(true, Ordering::Release);
+    stderr_closed.store(true, Ordering::Release);
     drop(rx);
     let status = child.wait();
     let _ = reader.join();
