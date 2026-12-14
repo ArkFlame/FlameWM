@@ -408,10 +408,14 @@ impl SurfaceRuntime {
     }
 
     pub fn destroy(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
-        self.controller.destroy_surface(surface.0)?;
-        // The id is never queried again: drop its runtime mirrors.
+        let destroyed = self.controller.destroy_surface(surface.0);
+        // The id is never queried again: drop its runtime mirrors even when
+        // the controller reports the surface already gone (pump close path),
+        // so a failed destroy cannot strand the entries. Dropping a live
+        // surface's mirror is safe: the next request re-forwards/recomputes.
         self.requested_geometry.remove(&surface.0.get());
         self.layout_memos.remove(&surface.0.get());
+        destroyed?;
         Ok(())
     }
 
@@ -578,10 +582,20 @@ impl SurfaceRuntime {
     /// cell. An unknown (destroyed) surface propagates its error here, before
     /// any memo entry or layout use, so a stale cell can never produce a memo
     /// hit for a dead surface.
-    fn retained_device_size(&self, surface: SurfaceHandle) -> Result<(f32, f32), String> {
-        self.controller
-            .surface_device_rect(surface.0)
-            .map(|rect| (rect.width, rect.height))
+    fn retained_device_size(&mut self, surface: SurfaceHandle) -> Result<(f32, f32), String> {
+        match self.controller.surface_device_rect(surface.0) {
+            Ok(rect) => Ok((rect.width, rect.height)),
+            Err(error) => {
+                // Dead surface (e.g. controller-side pump close): its mirrors
+                // can never be read successfully again, so prune them here
+                // instead of stranding one entry per bypassed destroy. Ids
+                // are monotonic (never reused), so this bounds the leak
+                // rather than guarding a recycled-id read.
+                self.requested_geometry.remove(&surface.0.get());
+                self.layout_memos.remove(&surface.0.get());
+                Err(error)
+            }
+        }
     }
 
     /// Global rect of one node (layout box in surface coordinates).
