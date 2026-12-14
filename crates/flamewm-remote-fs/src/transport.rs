@@ -409,6 +409,18 @@ impl Proc {
     }
 }
 
+impl Drop for Proc {
+    /// A `Proc` dropped without `finish` (a caller's early `?` inside its read loop) would
+    /// otherwise leave the ssh child running and unreaped: dropping `Child` neither kills nor
+    /// waits. Kill and reap here so no path leaves a zombie or a live child. After `finish`
+    /// the child is already reaped, so `kill` returns `EINVAL` (ignored) and `wait` returns the
+    /// cached status; std guards `kill` on that status, so a recycled pid is never signalled.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Next reap-probe pause: doubles, capped at [`EXIT_POLL_MAX`].
 #[must_use]
 fn exit_backoff(pause: Duration) -> Duration {
