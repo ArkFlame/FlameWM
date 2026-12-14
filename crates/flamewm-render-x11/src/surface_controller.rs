@@ -566,6 +566,10 @@ impl SurfaceController {
         // would skip the tail clear and retain `slide_drawn` positions whose
         // queued moves never reached the server.
         let mut loop_error: Option<String> = None;
+        // A landed slide-out cleared its backdrop and dropped its backbuffer, so the
+        // shared live-composition key must not survive. Deferred to after the loop
+        // because `forget_live_composition` borrows the whole controller.
+        let mut forget_live = false;
         'slides: for (id, instance) in self.surfaces.iter_mut() {
             let key = id.get();
             let (Some(active), Some(progress)) =
@@ -698,6 +702,9 @@ impl SurfaceController {
                 // inside the release repaints every pixel on the next show.
                 // SAFETY: the app owns its backbuffer; the window stays alive (only unmapped).
                 let _ = unsafe { instance.app.release_backbuffer_on_unmap() };
+                // Same cleanup as `hide_now`: the next show must not get `Unchanged`
+                // back for pixels this surface no longer holds.
+                forget_live = true;
                 if landing_releases_grab(active.opening, instance.app.pointer_grabbed) {
                     drop_popup_grab(
                         display,
@@ -708,6 +715,9 @@ impl SurfaceController {
                     );
                 }
             }
+        }
+        if forget_live {
+            self.forget_live_composition();
         }
         if let Some(error) = loop_error {
             // Mirrors the tail-flush clear below: any `slide_drawn` recorded
