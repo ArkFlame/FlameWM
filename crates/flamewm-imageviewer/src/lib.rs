@@ -292,6 +292,7 @@ impl App {
         self.shown = Some((self.seq, placement.at, placement.size));
         let path = self.images[self.index].clone();
         self.send(Job::View {
+            generation: key.0,
             seq: self.seq,
             path,
             display,
@@ -361,19 +362,28 @@ impl App {
                 self.message = message;
                 true
             }
-            Reply::ViewFailed { seq, message }
-                if self.shown.is_some_and(|(shown, _, _)| shown == seq) =>
+            Reply::ViewFailed {
+                generation,
+                seq,
+                message,
+            } if generation == self.current_generation()
+                && self.shown.is_some_and(|(shown, _, _)| shown == seq) =>
             {
                 // Let the next request for this view try again instead of being skipped as a repeat.
                 self.last_request = None;
                 self.message = message;
                 true
             }
-            Reply::Frame { seq, size, pixels } => {
+            Reply::Frame {
+                generation,
+                seq,
+                size,
+                pixels,
+            } => {
                 let Some((shown, at, _)) = self.shown else {
                     return Ok(());
                 };
-                if shown != seq {
+                if shown != seq || generation != self.current_generation() {
                     return Ok(());
                 }
                 // A pan or zoom frame changes only the pixels and the box, which are set below; the

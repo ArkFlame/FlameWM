@@ -99,8 +99,10 @@ pub enum Job {
     Load { generation: u64, path: PathBuf },
     /// Decode `path` into the cache when there is room, without displacing the active image.
     Prefetch { path: PathBuf },
-    /// Produce the `rect` of the image shown at `display` size.
+    /// Produce the `rect` of the image shown at `display` size. `generation` is the active image
+    /// generation at request time, echoed in the reply so a frame for a superseded image is rejected.
     View {
+        generation: u64,
         seq: u64,
         path: PathBuf,
         display: (u32, u32),
@@ -120,10 +122,12 @@ pub enum Reply {
         message: String,
     },
     ViewFailed {
+        generation: u64,
         seq: u64,
         message: String,
     },
     Frame {
+        generation: u64,
         seq: u64,
         size: (u32, u32),
         pixels: Vec<u8>,
@@ -1017,6 +1021,7 @@ fn run_until(
             };
             send(replies, wake, reply);
         } else if let Some(Job::View {
+            generation,
             seq,
             path,
             display,
@@ -1025,11 +1030,16 @@ fn run_until(
         {
             let reply = match worker.view(&path, display, rect) {
                 Ok(pixels) => Reply::Frame {
+                    generation,
                     seq,
                     size: (rect.w, rect.h),
                     pixels,
                 },
-                Err(message) => Reply::ViewFailed { seq, message },
+                Err(message) => Reply::ViewFailed {
+                    generation,
+                    seq,
+                    message,
+                },
             };
             send(replies, wake, reply);
         } else if let Some(path) = listing.take() {
