@@ -450,11 +450,16 @@ pub fn run() -> Result<(), String> {
                     // rechecks PID+start-time, so an operation whose target exited meanwhile is
                     // rejected there exactly as it was from the post-sample wait.
                     loop {
-                        match action_rx
+                        // Bind the result so the receiver guard drops at this
+                        // statement: a `match` scrutinee temporary would stay
+                        // live across `execute`, the result `try_send` flush
+                        // and the wake-byte write below (V25-10ae scrutinee
+                        // class, as at the snapshot drain).
+                        let received = action_rx
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .try_recv()
-                        {
+                            .try_recv();
+                        match received {
                             Ok(WorkerMsg::VisiblePids(pids)) => {
                                 visible_pids = Some(pids.into_iter().collect());
                             }
