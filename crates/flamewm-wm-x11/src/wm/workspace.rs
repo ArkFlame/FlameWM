@@ -189,7 +189,7 @@ impl<C: Connection> Wm<'_, C> {
         let mut changed = false;
         for state in self.clients.values_mut() {
             let Some(should_map) =
-                frame_visibility_delta(state.frame_mapped, state.visible_on(target))
+                frame_visibility_delta(state.frame_map.is_mapped(), state.visible_on(target))
             else {
                 continue;
             };
@@ -254,7 +254,7 @@ impl<C: Connection> Wm<'_, C> {
         let current = self.current_workspace;
         for state in self.clients.values_mut() {
             let Some(should_map) =
-                frame_visibility_delta(state.frame_mapped, state.visible_on(current))
+                frame_visibility_delta(state.frame_map.is_mapped(), state.visible_on(current))
             else {
                 continue;
             };
@@ -278,7 +278,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         };
         let visible = state.visible_on(current);
-        let Some(should_map) = frame_visibility_delta(state.frame_mapped, visible) else {
+        let Some(should_map) = frame_visibility_delta(state.frame_map.is_mapped(), visible) else {
             return Ok(());
         };
         if should_map {
@@ -320,7 +320,10 @@ impl<C: Connection> Wm<'_, C> {
                 return Ok(());
             };
             state.workspace = target;
-            (state.frame_mapped, state.visible_on(self.current_workspace))
+            (
+                state.frame_map.is_mapped(),
+                state.visible_on(self.current_workspace),
+            )
         };
         self.set_client_workspace(client, target)?;
         // A window moved out of the active workspace cannot remain the

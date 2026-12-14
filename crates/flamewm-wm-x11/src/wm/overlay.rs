@@ -75,7 +75,7 @@ impl<C: Connection> Wm<'_, C> {
             && self
                 .clients
                 .get(&client)
-                .is_some_and(|state| state.frame_mapped);
+                .is_some_and(|state| state.frame_map.is_mapped());
         if hide {
             self.conn.unmap_window(frame).map_err(|e| e.to_string())?;
             if let Some(state) = self.clients.get_mut(&client) {

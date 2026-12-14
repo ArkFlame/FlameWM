@@ -1,5 +1,6 @@
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
+use crate::client::FrameMap;
 
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
@@ -603,7 +604,7 @@ impl<C: Connection> Wm<'_, C> {
             ignore_unmap: 1,
             // Initialized Unmapped; every later change goes through
             // `window_ops::set_frame_mapped`.
-            frame_mapped: false,
+            frame_map: FrameMap::Unmapped,
             kind,
             hover_control: None,
             decoration,

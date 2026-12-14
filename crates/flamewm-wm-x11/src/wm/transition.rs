@@ -120,7 +120,7 @@ impl<C: Connection> Wm<'_, C> {
         if effect == Effect::Minimize && !hidden {
             // The overlay now shows the window; hide the real frame (counted like minimize does).
             if let Some(state) = self.clients.get_mut(&client)
-                && state.frame_mapped
+                && state.frame_map.is_mapped()
             {
                 let frame = state.frame;
                 self.conn.unmap_window(frame)?;

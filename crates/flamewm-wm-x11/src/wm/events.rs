@@ -613,7 +613,7 @@ impl<C: Connection> Wm<'_, C> {
             // several remaps in one batch share one root QueryTree and the
             // property is never stale beyond the batch.
             let already_mapped_visible = self.clients.get(&event.window).is_some_and(|state| {
-                state.frame_mapped && state.visible_on(self.current_workspace)
+                state.frame_map.is_mapped() && state.visible_on(self.current_workspace)
             });
             self.conn.map_window(event.window)?;
             if let Some(client) = self.clients.get(&event.window) {
