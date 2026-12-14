@@ -363,10 +363,14 @@ fn send_next_chunk(
         return Ok(());
     };
     let transfer = &mut pending[i];
-    // Past the absolute lifetime the next loop-top reap aborts this transfer;
-    // send no further chunk meanwhile (a trickling requestor must not advance
-    // the offset past the cap one delete at a time).
-    if Instant::now() >= transfer.absolute_deadline {
+    // Past the effective deadline (`deadline()`: idle or absolute, whichever
+    // is sooner) the next loop-top reap aborts this transfer; send no
+    // further chunk meanwhile. The loop-top reap normally removes such a
+    // transfer before dispatch, but an event buffered just before the
+    // deadline can be handled in the same iteration after it passes, and a
+    // trickling requestor must not advance the offset past either cap one
+    // delete at a time.
+    if Instant::now() >= transfer.deadline() {
         return Ok(());
     }
     let start = transfer.offset;
