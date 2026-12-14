@@ -119,10 +119,10 @@ pub struct SurfaceRuntime {
     pub(crate) controller: SurfaceController,
     /// Last geometry forwarded per surface, so an unchanged move/resize request
     /// is not re-sent to the native owner.
-    requested_geometry: HashMap<u64, (i32, i32, u32, u32)>,
+    requested_geometry: HashMap<SurfaceHandle, (i32, i32, u32, u32)>,
     /// Last whole-document layout per surface, reused by the rect and
     /// intrinsic-size queries while its validity key still matches.
-    layout_memos: HashMap<u64, LayoutMemo>,
+    layout_memos: HashMap<SurfaceHandle, LayoutMemo>,
 }
 
 impl SurfaceRuntime {
@@ -151,10 +151,13 @@ impl SurfaceRuntime {
         template: UiTemplate,
         config: SurfaceConfig,
     ) -> Result<SurfaceHandle, UiBackendError> {
-        self.controller
+        let handle = self
+            .controller
             .create_surface(template.into_runtime_document(), config.into())
             .map(SurfaceHandle)
-            .map_err(UiBackendError::Renderer)
+            .map_err(UiBackendError::Renderer)?;
+        self.prune_dead_mirrors();
+        Ok(handle)
     }
 
     /// Creates a surface that opts in as a hover-only XDND target (the taskbar). Drags over it
@@ -167,10 +170,13 @@ impl SurfaceRuntime {
     ) -> Result<SurfaceHandle, UiBackendError> {
         let mut render: RenderSurfaceConfig = config.into();
         render.file_drop_hover = true;
-        self.controller
+        let handle = self
+            .controller
             .create_surface(template.into_runtime_document(), render)
             .map(SurfaceHandle)
-            .map_err(UiBackendError::Renderer)
+            .map_err(UiBackendError::Renderer)?;
+        self.prune_dead_mirrors();
+        Ok(handle)
     }
 
     /// Declare the root edge a dock surface reserves (strut), the bar thickness on that edge in
@@ -340,7 +346,7 @@ impl SurfaceRuntime {
         // A repeat of the last forwarded geometry is a native no-op, so skip the
         // dispatch. Traced requests still go through so the log keeps the
         // caller's correlated stages.
-        if trace.is_none() && self.requested_geometry.get(&surface.0.get()) == Some(&request) {
+        if trace.is_none() && self.requested_geometry.get(&surface) == Some(&request) {
             // The controller can destroy a surface without pruning this
             // runtime's mirrors (pump close path), so a repeat hit must
             // still prove the surface is live before reporting Ok.
@@ -367,7 +373,7 @@ impl SurfaceRuntime {
         }
         self.controller
             .move_resize_traced(surface.0, x, y, width, height, Some(span))?;
-        self.requested_geometry.insert(surface.0.get(), request);
+        self.requested_geometry.insert(surface, request);
         Ok(())
     }
 
@@ -413,8 +419,7 @@ impl SurfaceRuntime {
         // the controller reports the surface already gone (pump close path),
         // so a failed destroy cannot strand the entries. Dropping a live
         // surface's mirror is safe: the next request re-forwards/recomputes.
-        self.requested_geometry.remove(&surface.0.get());
-        self.layout_memos.remove(&surface.0.get());
+        self.prune_mirrors(surface);
         destroyed?;
         Ok(())
     }
@@ -568,9 +573,43 @@ impl SurfaceRuntime {
         &mut self,
         surface: SurfaceHandle,
     ) -> Result<&mut RuntimeDocument, UiBackendError> {
-        self.controller
-            .document_mut(surface.0)
-            .map_err(UiBackendError::Document)
+        // A missing instance proves the surface dead (ids are never reused),
+        // so its mirrors can be dropped on this error path too.
+        match self.controller.document_mut(surface.0) {
+            Ok(document) => Ok(document),
+            Err(error) => {
+                self.prune_mirrors(surface);
+                Err(UiBackendError::Document(error))
+            }
+        }
+    }
+
+    /// Drops both per-surface mirrors. Safe for a live surface too: the next
+    /// request re-forwards/recomputes.
+    fn prune_mirrors(&mut self, surface: SurfaceHandle) {
+        self.requested_geometry.remove(&surface);
+        self.layout_memos.remove(&surface);
+    }
+
+    /// Proactively drops mirrors of surfaces the controller no longer holds
+    /// (destroyed controller-side, e.g. the pump close path, and never queried
+    /// again through this runtime). The probe is a retained read with no X
+    /// roundtrip; runs only on surface creation, off every hot path. Without
+    /// a further creation the entries still leak until this runtime drops,
+    /// bounded by the surfaces created in the session.
+    fn prune_dead_mirrors(&mut self) {
+        let mut handles: Vec<SurfaceHandle> = self.requested_geometry.keys().copied().collect();
+        handles.extend(
+            self.layout_memos
+                .keys()
+                .copied()
+                .filter(|handle| !handles.contains(handle)),
+        );
+        for handle in handles {
+            if self.controller.surface_device_rect(handle.0).is_err() {
+                self.prune_mirrors(handle);
+            }
+        }
     }
 
     /// Retained-live device size from the native owner, if the surface exists.
@@ -591,8 +630,7 @@ impl SurfaceRuntime {
                 // instead of stranding one entry per bypassed destroy. Ids
                 // are monotonic (never reused), so this bounds the leak
                 // rather than guarding a recycled-id read.
-                self.requested_geometry.remove(&surface.0.get());
-                self.layout_memos.remove(&surface.0.get());
+                self.prune_mirrors(surface);
                 Err(error)
             }
         }
@@ -610,7 +648,7 @@ impl SurfaceRuntime {
         let retained = self
             .retained_device_size(surface)
             .map_err(UiBackendError::Renderer)?;
-        let memo = self.layout_memos.entry(surface.0.get()).or_default();
+        let memo = self.layout_memos.entry(surface).or_default();
         self.controller
             .with_document_text_measure(surface.0, |document| {
                 sync_live_viewport(document, retained);
@@ -809,7 +847,7 @@ impl SurfaceRuntime {
         let retained = self
             .retained_device_size(surface)
             .map_err(UiBackendError::Renderer)?;
-        let memo = self.layout_memos.entry(surface.0.get()).or_default();
+        let memo = self.layout_memos.entry(surface).or_default();
         let extent = self
             .controller
             .with_document_text_measure(surface.0, |document| {
