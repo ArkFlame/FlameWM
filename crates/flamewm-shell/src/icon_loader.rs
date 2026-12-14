@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
 
 use flamewm_integrations_linux::icon_service::ThemeRebuilder;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize, Rgb8Raster};
@@ -862,16 +862,15 @@ mod tests {
             height: 20,
         }))
         .expect("first send fits");
-        assert!(
-            tx.try_send(WorkerMsg::Icon(IconRequest {
+        assert!(tx
+            .try_send(WorkerMsg::Icon(IconRequest {
                 target: IconTarget::StartSlot(1),
                 generation: 1,
                 name: "b".to_owned(),
                 width: 20,
                 height: 20,
             }))
-            .is_err()
-        );
+            .is_err());
     }
 
     #[test]
