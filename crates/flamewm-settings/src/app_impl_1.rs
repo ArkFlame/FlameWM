@@ -1338,7 +1338,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     has_handler = current.is_some();
                     for choice_slot in 0..DEFAULTS_CHOICE_SLOTS {
                         let id = format!("defaults-choice-{slot}-{choice_slot}");
-                        if let Some(choice) = primary.and_then(|mime| mime.choices.get(choice_slot)) {
+                        if let Some(choice) = primary.and_then(|mime| mime.choices.get(choice_slot))
+                        {
                             document.visible(&id, true)?;
                             document.text(&id, choice.name.clone())?;
                             document.attribute(
@@ -1365,7 +1366,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         document.visible(&format!("defaults-type-{slot}-{mime_slot}"), false)?;
                     }
                     for choice_slot in 0..DEFAULTS_CHOICE_SLOTS {
-                        document.visible(&format!("defaults-choice-{slot}-{choice_slot}"), false)?;
+                        document
+                            .visible(&format!("defaults-choice-{slot}-{choice_slot}"), false)?;
                     }
                 }
             }
@@ -1987,7 +1989,8 @@ fn drag_release_writes(changed: bool, sent_during_drag: bool) -> bool {
 }
 
 /// Opens the XDG application facade for one Default Applications action.
-fn application_settings() -> Result<flamewm_settings_core::xdg_applications::ApplicationSettings, String> {
+fn application_settings()
+-> Result<flamewm_settings_core::xdg_applications::ApplicationSettings, String> {
     flamewm_settings_core::xdg_applications::ApplicationSettings::from_environment()
         .map_err(|error| error.to_string())
 }

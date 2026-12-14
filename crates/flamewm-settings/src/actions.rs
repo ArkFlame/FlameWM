@@ -57,7 +57,10 @@ pub(crate) enum SettingsAction {
     StartupCommandFocus,
     DefaultCycle(usize),
     /// Confirms choice `choice` for the group's primary MIME type (`slot`).
-    DefaultMimeConfirm { slot: usize, choice: usize },
+    DefaultMimeConfirm {
+        slot: usize,
+        choice: usize,
+    },
     /// Previews applying the current primary handler to every MIME type of `slot`.
     DefaultGroupScope(usize),
     /// Applies the current primary handler to every MIME type of `slot` that declares it.
