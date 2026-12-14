@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use flamewm_api::Rect;
@@ -15,7 +16,8 @@ use flamewm_image_core::wallpaper::{
     BACKGROUND, DEFAULT_WALLPAPER_PATH, compose_region_into_until,
 };
 
-/// Decoded wallpaper pixels. The buffer is shared with the UI document so only one copy is retained.
+/// Decoded wallpaper pixels. The buffer is shared with the UI document and with every repeat
+/// request for the same memoized frame, so only one copy of the raster is retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WallpaperRaster {
     pub source: String,
@@ -476,6 +478,51 @@ fn is_supported_wallpaper(path: &Path) -> bool {
         })
 }
 
+/// One shared byte view of a decode-memo raster. Both handles are weak so this table never keeps
+/// a wallpaper alive: the document or the presentation owns the pixels.
+struct MemoPixels {
+    image: Weak<RgbaImage>,
+    pixels: Weak<Vec<u8>>,
+}
+
+fn memo_pixel_table() -> &'static Mutex<HashMap<usize, MemoPixels>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, MemoPixels>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the single `Arc<Vec<u8>>` for `image`, copying the raster at most once per memo entry.
+/// A repeat request for the same memoized frame reuses the handle the document already holds, so
+/// a memo hit never copies the full raster.
+fn memo_pixels(image: &Arc<RgbaImage>) -> Arc<Vec<u8>> {
+    let key = Arc::as_ptr(image) as usize;
+    {
+        let table = memo_pixel_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = table.get(&key)
+            // A live memo raster at this address with our exact handle: the weak upgrade also
+            // rejects a stale entry whose allocation was freed and whose address was reused.
+            && entry.image.upgrade().is_some_and(|held| Arc::ptr_eq(&held, image))
+            && let Some(pixels) = entry.pixels.upgrade()
+        {
+            return pixels;
+        }
+    }
+    let pixels = Arc::new(image.pixels.clone());
+    let mut table = memo_pixel_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.retain(|_, entry| entry.image.strong_count() > 0);
+    table.insert(
+        key,
+        MemoPixels {
+            image: Arc::downgrade(image),
+            pixels: Arc::downgrade(&pixels),
+        },
+    );
+    pixels
+}
+
 /// Decodes once at output size and drops the full-resolution source: full-root placement
 /// goes through the decode-cache facade, so a repeat load returns the cached output-sized
 /// raster without materialising a natural-size buffer. Multi-output placement still needs
@@ -494,21 +541,21 @@ fn decode_bytes_at(
     } = request;
     let full_root = *share || monitors.is_empty() || single_full_root_output(monitors, target);
     let image = if full_root {
-        // The decode memo keeps its own handle to the frame, so the buffer is copied here once
-        // unless this is the only handle (memo declined to keep an over-budget frame). The copy
-        // replaces a disk read plus decode on every repeat request for an unchanged source.
-        let shared = decode_file_composed_shared_until(path, target.0, target.1, *fit, cancelled)?;
-        Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone())
+        // The decode memo owns the composed frame and hands out a shared handle. Keeping that
+        // handle as the memo identity lets a repeat request reuse the exact byte allocation
+        // instead of copying the full raster out of it.
+        decode_file_composed_shared_until(path, target.0, target.1, *fit, cancelled)?
     } else {
         let natural = decode_file_cached_until(path, cancelled)?;
-        compose_per_monitor(&natural, target, monitors, *fit, cancelled)
-            .ok_or_else(|| format!("wallpaper {} has no composable size", path.display()))?
+        let composed = compose_per_monitor(&natural, target, monitors, *fit, cancelled)
+            .ok_or_else(|| format!("wallpaper {} has no composable size", path.display()))?;
+        Arc::new(composed)
     };
     Ok(WallpaperRaster {
         source: path.to_string_lossy().into_owned(),
         width: image.width,
         height: image.height,
-        pixels: Arc::new(image.pixels),
+        pixels: memo_pixels(&image),
     })
 }
 
