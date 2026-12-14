@@ -4,6 +4,18 @@
 //! private staging directory inside the destination, removes symlinks and special nodes found there,
 //! and moves the wanted top-level items into place. Creation writes a `.partial` file and renames it
 //! on success. Cancel kills the child process through its handle.
+//!
+//! Kill granularity is deliberately the single child pid, and no process-group kill is used:
+//! every spawn here is a direct `exec` of the `7zz`/`7z` binary found on `PATH` (`Command::new`
+//! with `args`, no shell and no wrapper), and that tool does its work in threads, not helper
+//! processes, so there is no spawned tree to signal. The `rustix` dependency already enables its
+//! `process` feature, so `setsid`/`killpg` would be available, but adding a session to the child
+//! for a tree this code never creates would only trade the direct handle for a pgid race. A
+//! hypothetical descendant that nevertheless inherited a pipe write end cannot stall a cancel:
+//! the pipes are non-blocking, the drain readers abandon them once the owner flags them closed
+//! (`drain_closed`, and the listing reader's `WouldBlock` arm), dropping the read ends, so a
+//! descendant still writing to one dies by `SIGPIPE`. That bounds any pipe-inheriting descendant;
+//! work it might do elsewhere is outside a tree direct exec never spawns.
 
 use std::ffi::OsString;
 use std::fs;
