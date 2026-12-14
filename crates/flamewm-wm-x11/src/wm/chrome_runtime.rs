@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::chrome::IconImage;
 use crate::frame::chrome::{
-    ChromeScene, plan_scene_with_titlebar, render, titlebar_fill_pixels, with_icon,
+    ChromeScene, plan_scene_with_titlebar, render_inner, titlebar_fill_pixels, with_icon,
 };
 use crate::frame::model::FrameControl;
 use crate::frame::titlebar_backdrop;
@@ -191,7 +191,7 @@ impl ChromeRuntime {
     /// Like [`Self::paint_cached`] but the partial path skips its `flush`:
     /// the caller flushes the renderer once after the whole batch. Requests
     /// stay ordered on the renderer's connection, so per-client pixels are
-    /// unchanged. The full path still flushes inside `frame::chrome::render`.
+    /// unchanged. The full path gates its flush on the same flag.
     pub fn paint_cached_deferred(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
@@ -416,7 +416,7 @@ impl ChromeRuntime {
             }
             return result;
         }
-        let result = render(
+        let result = render_inner(
             renderer,
             frame_xid,
             scene,
@@ -425,6 +425,7 @@ impl ChromeRuntime {
             paint_ring,
             client_edges,
             fill,
+            !defer_flush,
         );
         if result.is_ok()
             && let Some(state) = self.state

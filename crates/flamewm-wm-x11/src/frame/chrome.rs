@@ -457,6 +457,34 @@ pub fn render(
     client_edges: Option<&ClientEdges>,
     fill: &[u8],
 ) -> Result<(), String> {
+    render_inner(
+        renderer,
+        frame_xid,
+        scene,
+        origin,
+        root,
+        paint_ring,
+        client_edges,
+        fill,
+        true,
+    )
+}
+
+/// [`render`] with explicit flush control: batch callers pass `flush: false`
+/// and flush the renderer once after the whole batch. Requests stay ordered
+/// on the renderer's connection, so per-client pixels are unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_inner(
+    renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
+    frame_xid: u64,
+    scene: &ChromeScene,
+    origin: (i32, i32),
+    root: (u32, u32),
+    paint_ring: bool,
+    client_edges: Option<&ClientEdges>,
+    fill: &[u8],
+    flush: bool,
+) -> Result<(), String> {
     use flamewm_render_core::{Color, Rect};
     // Order is the live paint contract: retarget, fill, icon blit, title
     // draw, control blits, outline ring, shape, flush.
@@ -595,8 +623,10 @@ pub fn render(
     let shape_guard = flamewm_profiler::start("wm.chrome.render.shape");
     let shape_result = renderer.apply_shape(u32::from(scene.radius));
     drop(shape_guard);
-    let _flush_guard = flamewm_profiler::start("wm.chrome.render.flush");
-    renderer.flush();
+    if flush {
+        let _flush_guard = flamewm_profiler::start("wm.chrome.render.flush");
+        renderer.flush();
+    }
     retarget_result?;
     fill_result?;
     icon_result?;
