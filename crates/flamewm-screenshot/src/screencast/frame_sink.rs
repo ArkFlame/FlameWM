@@ -16,6 +16,7 @@ use crate::record::FrameSource;
 use super::session::{LockState, Refusal, SessionTable};
 
 // The dmabuf seam types live in `flamewm-frame-source` so the compositor can implement them.
+use flamewm_frame_source::DmabufFrame;
 pub use flamewm_frame_source::{DmabufFrameSource, FrameFormat};
 
 /// Picks the first format the producer lists (in its preference order) that the sink also
@@ -381,6 +382,44 @@ fn offer_shm(image: &Image, sink: &mut dyn FrameSink) -> Result<(), FeedError> {
     sink.accept(frame).map_err(FeedError::Sink)
 }
 
+/// Releases one pulled dmabuf frame exactly once, even when `sink.accept` unwinds.
+///
+/// `feed_dmabuf` holds the frame here once `next_dmabuf` succeeds. The normal path calls
+/// [`Self::release`]; a panic or early return skips that, and `Drop` ends the lease instead, so a
+/// slot is never lost for the export ring's lifetime.
+struct FrameLease<'a, S: DmabufFrameSource + ?Sized> {
+    source: &'a mut S,
+    frame: Option<DmabufFrame>,
+}
+
+impl<'a, S: DmabufFrameSource + ?Sized> FrameLease<'a, S> {
+    fn new(source: &'a mut S, frame: DmabufFrame) -> Self {
+        Self {
+            source,
+            frame: Some(frame),
+        }
+    }
+
+    fn frame(&self) -> &DmabufFrame {
+        self.frame
+            .as_ref()
+            .expect("frame is live until the lease is released")
+    }
+
+    /// Ends the lease now. A later drop finds nothing left to release.
+    fn release(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            self.source.release(frame);
+        }
+    }
+}
+
+impl<S: DmabufFrameSource + ?Sized> Drop for FrameLease<'_, S> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Pulls one dmabuf frame from `source` and offers it to `sink` as a borrowed `FrameRef::Dmabuf`.
 /// The session is checked first, then negotiation, and the source is not touched unless both
 /// pass. Once `next_dmabuf` has succeeded the frame is always released, accepted or refused.
@@ -400,20 +439,24 @@ pub fn feed_dmabuf<S: DmabufFrameSource + ?Sized>(
         return Err(FeedError::Sink(SinkError::NoCommonFormat));
     };
     let frame = source.next_dmabuf().map_err(FeedError::Source)?;
-    let outcome = if frame.width == 0 || frame.height == 0 || frame.stride == 0 {
-        Err(SinkError::BadFrame("empty dmabuf"))
-    } else if frame.modifier != modifier {
-        Err(SinkError::BadFrame("modifier differs from negotiated"))
-    } else {
-        sink.accept(FrameRef::Dmabuf {
-            fd: frame.fd.as_fd(),
-            width: frame.width,
-            height: frame.height,
-            modifier: frame.modifier,
-            stride: frame.stride,
-        })
+    let mut lease = FrameLease::new(source, frame);
+    let outcome = {
+        let frame = lease.frame();
+        if frame.width == 0 || frame.height == 0 || frame.stride == 0 {
+            Err(SinkError::BadFrame("empty dmabuf"))
+        } else if frame.modifier != modifier {
+            Err(SinkError::BadFrame("modifier differs from negotiated"))
+        } else {
+            sink.accept(FrameRef::Dmabuf {
+                fd: frame.fd.as_fd(),
+                width: frame.width,
+                height: frame.height,
+                modifier: frame.modifier,
+                stride: frame.stride,
+            })
+        }
     };
-    source.release(frame);
+    lease.release();
     outcome.map_err(FeedError::Sink)
 }
 
