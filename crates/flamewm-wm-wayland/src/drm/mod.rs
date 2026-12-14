@@ -1990,7 +1990,36 @@ impl SceneCache {
                         && saved.4 == window.workspace
                         && saved.5 == window.titlebars
                 })
-            && self.docks == scene_docks_snapshot(state)
+            // Dock rows are compared in place (same filter/map as
+            // `scene_docks_snapshot`, which still builds the stamped rows at
+            // scene-build time): rebuilding that `Vec` here allocated on
+            // every per-paint gate check, unlike the allocation-free zips
+            // above. A short or long current row set mismatches, never a
+            // partial (short-zip) match.
+            && {
+                let mut rows = 0;
+                let mut matches = true;
+                for entry in
+                    state
+                        .unmanaged
+                        .iter()
+                        .filter(|entry| {
+                            !entry.below && entry.strut.is_some() && entry.surface.wl_surface().is_some()
+                        })
+                {
+                    let rect = entry.visible_rect();
+                    let current = (
+                        (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+                        entry.corner_radius,
+                    );
+                    if self.docks.get(rows) != Some(&current) {
+                        matches = false;
+                        break;
+                    }
+                    rows += 1;
+                }
+                matches && rows == self.docks.len()
+            }
             && self.flat == render::glass_flat()
     }
 }
