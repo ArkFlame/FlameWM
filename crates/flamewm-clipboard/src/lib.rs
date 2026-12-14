@@ -293,7 +293,16 @@ impl Requester {
                 self.release()?;
                 return Ok(None);
             }
-            let reply = self.take_property(AtomEnum::ANY, units)?;
+            // Ask only for what can still be kept: the bytes left under `limit` (none once
+            // refused, so a refused tail is drained a few bytes at a time instead of a full
+            // cap per chunk). `read_units` rounds up and asks one unit past, so a chunk past
+            // the remainder is still caught by `bytes_after`/`accumulate` and never kept.
+            let remaining = if refused {
+                0
+            } else {
+                limit.saturating_sub(data.len())
+            };
+            let reply = self.take_property(AtomEnum::ANY, read_units(remaining))?;
             if reply.bytes_after != 0 {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
