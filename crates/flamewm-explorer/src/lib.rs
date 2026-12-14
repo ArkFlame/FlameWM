@@ -259,6 +259,14 @@ struct FilterIndex { epoch: u64, query: String, scanned: usize, rows: Vec<usize>
 #[derive(Clone, Debug)]
 struct PathIndex { epoch: u64, scanned: usize, rows: HashMap<PathBuf, usize> }
 
+/// Filtered listing in list order. With a query it walks the cached match rows, so no entry is
+/// re-tested; without one every entry is a row.
+enum VisibleRows<'a> { All(std::slice::Iter<'a, Entry>), Matches(std::vec::IntoIter<&'a Entry>) }
+impl<'a> Iterator for VisibleRows<'a> {
+    type Item = &'a Entry;
+    fn next(&mut self) -> Option<&'a Entry> { match self { Self::All(rows)=>rows.next(), Self::Matches(rows)=>rows.next() } }
+}
+
 /// One rubber-band drag. `base` is the selection frozen at press; `applied` is the window band last
 /// written on top of it, with the state it was cut from (the basis that decides incremental or full).
 #[derive(Clone, Debug)]
@@ -629,9 +637,13 @@ impl Tab {
         self.selected = focus.clone();
         self.anchor = focus;
     }
-    /// Entries that pass the search filter, in list order.
+    /// Entries that pass the search filter, in list order. With a query the rows come from the
+    /// cached match index (`with_matches`), so consuming this never re-tests the listing.
     pub fn visible(&self) -> impl Iterator<Item=&Entry> + '_ {
-        self.entries.iter().filter(move |entry| entry_matches(entry, &self.search))
+        // No query (the normal case): every entry is a row, so read the listing directly without
+        // building an index that would cost O(listing) while a large folder is still streaming in.
+        if self.search.is_empty() { return VisibleRows::All(self.entries.iter()); }
+        VisibleRows::Matches(self.with_matches(|rows|rows.iter().filter_map(|&row|self.entries.get(row)).collect::<Vec<_>>()).into_iter())
     }
     /// Filtered rows starting at the scroll offset, at most `rows` of them.
     pub fn visible_window(&self, rows: usize) -> Vec<&Entry> {
@@ -669,8 +681,8 @@ impl Tab {
         self.entries.get(row)
     }
     /// Typeahead over the filtered listing: index of the first visible row, starting at `from` and
-    /// wrapping, whose name starts with `prefix` case-insensitively. Walks the filter in place, so a
-    /// filtered folder no longer collects every visible name into a `Vec` per typed character.
+    /// wrapping, whose name starts with `prefix` case-insensitively. Reads `visible()`, which is
+    /// backed by the cached match index, so a keystroke never re-tests the listing.
     #[must_use] pub fn typeahead_match(&self,prefix:&str,from:usize) -> Option<usize> {
         crate::view::typeahead_match_iter(self.visible().map(|entry|entry.name.as_str()),self.filtered_count(),prefix,from)
     }
