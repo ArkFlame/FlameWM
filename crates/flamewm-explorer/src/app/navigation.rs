@@ -323,6 +323,12 @@ impl ExplorerApp {
             .as_ref()
             .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
         else {
+            // `list_dir` already queued the listing job above: cancel its token (and clear
+            // the slot) so the worker stops at its next chunk check instead of running the
+            // whole remote `ls` into a receiver nobody forwards, until the next navigation
+            // happens to drain the slot.
+            cancel.cancel();
+            self.remote_cancel = None;
             self.model.status = "Remote listing needs the event loop".into();
             return;
         };
