@@ -352,13 +352,14 @@ impl IconLoader {
                         let msg = match req_rx.recv_timeout(WATCH_INTERVAL) {
                             Ok(msg) => msg,
                             Err(RecvTimeoutError::Timeout) => {
-                                if let Some(resolver) = resolver.as_mut()
-                                    && refresh_icon_index(resolver, &rebuilder)
-                                {
-                                    // Same swap contract as the request path: bump before the
-                                    // main thread can observe it, then wake its tick.
-                                    worker_epoch.fetch_add(1, Ordering::Release);
-                                    let _ = wake_writer.write_all(&[1]);
+                                // Nested form (no let-chain): flamewm-shell is edition 2021.
+                                if let Some(resolver) = resolver.as_mut() {
+                                    if refresh_icon_index(resolver, &rebuilder) {
+                                        // Same swap contract as the request path: bump before the
+                                        // main thread can observe it, then wake its tick.
+                                        worker_epoch.fetch_add(1, Ordering::Release);
+                                        let _ = wake_writer.write_all(&[1]);
+                                    }
                                 }
                                 continue;
                             }
