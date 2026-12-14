@@ -1053,6 +1053,19 @@ pub fn run() -> Result<(), String> {
                                 || app.message == SAMPLER_UNAVAILABLE)
                         {
                             app.message.clear();
+                        } else if app.message == SAMPLER_UNAVAILABLE
+                            && (accepted_this_wake || sampler_accepted_wake.get())
+                        {
+                            // The death/respawn branch above chose UNAVAILABLE
+                            // from painted evidence before this accept existed.
+                            // The queued pre-death sample just accepted makes
+                            // that wording false (the table now shows it), so
+                            // downgrade to the stopped notice — the same
+                            // accepted-this-wake choice as the disconnect
+                            // branch below and the result-lane downgrade.
+                            // The notice is kept, not cleared: no live
+                            // generation produced this sample.
+                            app.message = SAMPLER_STOPPED.into();
                         }
                         changed = true;
                     }
