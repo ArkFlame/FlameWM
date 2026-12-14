@@ -933,6 +933,15 @@ pub const PANEL_UI_SCALE_MAX: f32 = PANEL_UI_SCALE_PERCENT_MAX as f32 / 100.0;
 /// Document UI scale for the panel surface. Must match the physical thickness
 /// rule in `flamewm_platform::panel` (supported scales only; others fall back
 /// to 100%) so the CSS-sized bar fills the whole panel window.
+///
+/// The fallback is unreachable from in-product producers and is kept in
+/// lockstep with that thickness rule deliberately: `DisplayService::
+/// set_shell_scale` and the settings parser reject any scale outside
+/// 100..=200 in 5% steps, the X11 snapshot builders emit a literal 100, and
+/// the Wayland nested/DRM paths take saved scales through the same
+/// validation (defaulting to 100). Rounding a non-step value here alone
+/// would desynchronise the document scale from the platform thickness,
+/// which falls back to 100 for the same input.
 #[must_use]
 pub fn panel_ui_scale(scale_percent: u16) -> f32 {
     let percent = if (PANEL_UI_SCALE_PERCENT_MIN..=PANEL_UI_SCALE_PERCENT_MAX)
