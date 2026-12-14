@@ -478,6 +478,14 @@ fn discovery_cache_order() -> &'static Mutex<Vec<Vec<PathBuf>>> {
 /// rescans on its next refresh instead of reusing parsed entries that watcher
 /// invalidations routed through the map can no longer reach. Views are kept: the
 /// rebuild compares entries first, so an unchanged rescan still returns the same `Arc`.
+///
+/// Expiry cannot lose a concurrent invalidation: every holder runs `view` (and
+/// `SharedApplicationCatalog::refresh` also publishes) under this same mutex, so
+/// expiry only serializes immediately before a holder locks — `inputs = None`
+/// forces that holder to rescan — or immediately after it unlocks, leaving the
+/// just-published state expired for the next refresh. There is no interleaving
+/// between a holder's stamp check, scan, and publish, and the map/order locks are
+/// already dropped here, so the map -> order -> refresh ordering is never inverted.
 fn expire_evicted_refresh(refresh: &Mutex<CatalogRefresh>) {
     let mut refresh = refresh.lock().unwrap_or_else(PoisonError::into_inner);
     refresh.inputs = None;
