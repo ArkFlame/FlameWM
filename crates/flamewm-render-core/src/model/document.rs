@@ -283,7 +283,7 @@ pub struct RuntimeDocument {
     pub(super) hidden_nodes: FastSet<u32>,
     /// Keyboard focus node; the render path mirrors it into `InteractionState::focus`.
     pub(super) focus: Option<u32>,
-    /// Logical window extent of the last render-path layout (see `set_live_viewport`).
+    /// Logical window extent of the last layout (see `set_live_viewport`/`cached_layout`).
     live_viewport: std::cell::Cell<Option<(f32, f32)>>,
     /// Window backdrop change requested by the UI after window creation: `Some(None)` removes it,
     /// `Some(Some(spec))` installs or replaces it. The X11 loop takes it after the same reactor turn.
@@ -450,8 +450,11 @@ impl RuntimeDocument {
         self.focus = focus;
     }
 
-    /// Logical window extent the render path last laid this document out at. Read by UI routing
-    /// (keyboard reveal) so it measures the same boxes the user sees.
+    /// Logical window extent the document was last laid out at: recorded by the render path
+    /// (`set_live_viewport`, before a direct compute) and by `cached_layout` (its passed
+    /// viewport). Read by UI routing (keyboard reveal, `document_space_extent` fallback) so
+    /// it measures the same boxes the user sees; keeping `cached_layout` in sync prevents a
+    /// stale pre-resize extent from feeding that fallback after a layout at a new extent.
     #[must_use]
     pub fn live_viewport(&self) -> Option<(f32, f32)> {
         self.live_viewport.get()
@@ -635,6 +638,11 @@ impl RuntimeDocument {
                 *self.layout_font_state.borrow_mut() = Some(font_layout_state);
             }
         }
+        // The returned layout is at `viewport` on both paths (fresh compute or memo hit
+        // keyed by it), so record it: otherwise a layout at a new extent after a surface
+        // resize would leave the pre-resize cell value for `live_viewport` consumers
+        // (extent fallback) until the render path next calls `set_live_viewport`.
+        self.live_viewport.set(Some(viewport));
         std::cell::Ref::map(self.layout_memo.borrow(), |memo| {
             &memo.as_ref().expect("layout memo was just filled").layout
         })
