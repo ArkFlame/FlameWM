@@ -151,60 +151,23 @@ pub fn resolve_cursor_theme(requested: &str, search_path: &str) -> String {
 
 /// Resolves a request and returns it only when the applied theme would change. A steady request
 /// (the trimmed request equals the applied theme and resolves to itself) reuses its last
-/// resolution for `CURSOR_REVALIDATION_INTERVAL`, so repeated settings-visual syncs do not stat
+/// resolution for `PROBE_REVALIDATION_INTERVAL`, so repeated settings-visual syncs do not stat
 /// `XCURSOR_PATH`. A fallback is never cached, so its reload keeps retrying; revalidation is
-/// bounded, so an uninstalled confirmed theme is eventually noticed and falls back.
+/// bounded, so an uninstalled confirmed theme is eventually noticed and falls back. The entry
+/// lives in [`SessionProbeCache`], so [`invalidate_session_probes`] also drops it on reconnect.
 #[must_use]
 pub fn cursor_theme_reload(
     applied: Option<&str>,
     requested: &str,
     search_path: &str,
 ) -> Option<String> {
-    static CACHE: OnceLock<Mutex<CursorThemeCache>> = OnceLock::new();
     cursor_theme_reload_cached(
-        CACHE.get_or_init(Mutex::default),
+        session_probe_cache(),
         applied,
         requested,
         search_path,
         Instant::now(),
     )
-}
-
-/// How long a steady cursor request may reuse its last resolution before the search path is
-/// checked again. Bounded so an uninstalled theme is noticed without statting `XCURSOR_PATH` on
-/// every settings-visual sync.
-const CURSOR_REVALIDATION_INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Debug)]
-struct CursorThemeCheck {
-    requested: String,
-    search_path: String,
-    checked_at: Instant,
-}
-
-/// One cached resolution for the current steady request. A single entry bounds memory; a
-/// different request or search path is simply resolved again.
-#[derive(Debug, Default)]
-struct CursorThemeCache {
-    last: Option<CursorThemeCheck>,
-}
-
-impl CursorThemeCache {
-    fn fresh(&self, requested: &str, search_path: &str, now: Instant) -> bool {
-        self.last.as_ref().is_some_and(|last| {
-            last.requested == requested
-                && last.search_path == search_path
-                && now.saturating_duration_since(last.checked_at) < CURSOR_REVALIDATION_INTERVAL
-        })
-    }
-
-    fn note(&mut self, requested: &str, search_path: &str, checked_at: Instant) {
-        self.last = Some(CursorThemeCheck {
-            requested: requested.to_owned(),
-            search_path: search_path.to_owned(),
-            checked_at,
-        });
-    }
 }
 
 pub(crate) fn lock_or_recover<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -214,16 +177,10 @@ pub(crate) fn lock_or_recover<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn cursor_cache_lock(
-    cache: &Mutex<CursorThemeCache>,
-) -> std::sync::MutexGuard<'_, CursorThemeCache> {
-    lock_or_recover(cache)
-}
-
 /// How long an environment/file probe result may be reused before it is
-/// rechecked. Bounded (like [`CURSOR_REVALIDATION_INTERVAL`]) so a daemon or
-/// plugin installed after the first probe is noticed without statting/reading
-/// the same paths on every call within one session start.
+/// rechecked. Bounded so a daemon or plugin installed after the first probe is
+/// noticed without statting/reading the same paths on every call within one
+/// session start.
 const PROBE_REVALIDATION_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -271,12 +228,21 @@ pub(crate) struct SessionProbeCache {
     pub(crate) kde_plugin: Option<ProbeEntry<String, bool>>,
     pub(crate) breeze_scheme: Option<ProbeEntry<std::path::PathBuf, Option<String>>>,
     pub(crate) gtk3_theme: Option<ProbeEntry<appearance::Gtk3ThemeKey, Option<&'static str>>>,
+    /// Steady cursor request `(requested, search path)` already confirmed installed. A fallback
+    /// is never stored, so an uninstalled request keeps retrying.
+    pub(crate) cursor_theme: Option<ProbeEntry<(String, String), ()>>,
 }
 
 pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
     static CACHE: OnceLock<Mutex<SessionProbeCache>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
+
+// Kept so the cursor-cache unit tests can exercise the shared probe cache without edits.
+#[cfg(test)]
+type CursorThemeCache = SessionProbeCache;
+#[cfg(test)]
+const CURSOR_REVALIDATION_INTERVAL: Duration = PROBE_REVALIDATION_INTERVAL;
 
 /// Retire every cached probe result. Call on logout/lock/resume owner
 /// lifecycle transitions so a resumed or new owner reprobes instead of
@@ -296,7 +262,7 @@ pub fn invalidate_session_probes() {
 /// decision without any filesystem stats. An uninstalled steady request resolves to a fallback
 /// and is never cached, so callers keep retrying the fallback on every sync.
 fn cursor_theme_reload_cached(
-    cache: &Mutex<CursorThemeCache>,
+    cache: &Mutex<SessionProbeCache>,
     applied: Option<&str>,
     requested: &str,
     search_path: &str,
@@ -304,14 +270,15 @@ fn cursor_theme_reload_cached(
 ) -> Option<String> {
     let requested = requested.trim();
     let steady = applied == Some(requested);
-    if steady && cursor_cache_lock(cache).fresh(requested, search_path, now) {
+    let key = || (requested.to_owned(), search_path.to_owned());
+    if steady && probe_fresh(&lock_or_recover(cache).cursor_theme, &key(), now).is_some() {
         return None;
     }
     let resolved = resolve_cursor_theme(requested, search_path);
     // Only a request that resolved to itself is confirmed installed. A fallback is a pending
     // reload: caching it would cancel the retry that callers perform on the next settings sync.
     if steady && resolved == requested {
-        cursor_cache_lock(cache).note(requested, search_path, now);
+        note_probe(&mut lock_or_recover(cache).cursor_theme, key(), (), now);
     }
     (applied != Some(resolved.as_str())).then_some(resolved)
 }
