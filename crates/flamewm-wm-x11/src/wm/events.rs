@@ -545,14 +545,20 @@ impl<C: Connection> Wm<'_, C> {
             .value32()
             .map_or_else(Vec::new, Iterator::collect);
         let geometry = geometry_cookie.reply()?;
+        let kind = classify(&self.atoms, &types, override_redirect);
+        if kind == WindowKind::Popup {
+            self.popup_windows.insert(event.window);
+            // `centre_splash` consumes `types` by reference; it runs before
+            // the cache insert below moves the same Vec, so no clone or
+            // second read is needed. On error the cache stays absent, which
+            // the property handler treats as changed and re-reads afresh.
+            self.centre_splash(event.window, &types)?;
+        }
         self.net_wm_window_type_cache
             .borrow_mut()
-            .insert(event.window, types.clone());
-        let kind = classify(&self.atoms, &types, override_redirect);
+            .insert(event.window, types);
         match kind {
             WindowKind::Popup => {
-                self.popup_windows.insert(event.window);
-                self.centre_splash(event.window, &types)?;
                 self.map_unframed(event.window, StackMode::ABOVE)?;
                 return Ok(());
             }
