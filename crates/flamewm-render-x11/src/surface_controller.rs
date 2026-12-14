@@ -117,6 +117,12 @@ pub(crate) fn x_request_checked(status: i32, operation: &str) -> Result<(), Stri
 
 /// Raises `window` (a flyout or any shell surface) and then every taskbar window above it, so
 /// the taskbar covers whatever part of a flyout overlaps it. Returns the raise's X status.
+///
+/// Classification: fire-and-forget ordering request. The primary status is returned for
+/// callers that gate on it (`with_window`); the per-taskbar statuses are intentionally
+/// discarded because no retained marker, visibility, shape, or geometry state is ever
+/// recorded from a raise. A broken connection still surfaces through the callers'
+/// subsequent `flush_checked`, which inspects the IO-error latch.
 pub(crate) fn raise_above_taskbars(
     display: *mut Display,
     window: Window,
@@ -627,7 +633,10 @@ impl SurfaceController {
                 // earlier XFlush-only path could expose a final full-size composite
                 // between the mask reset and the next paint/compositor turn. The
                 // checked status only inspects the queued request, so the XSync
-                // below still orders the unmap before the shape restore.
+                // below still orders the unmap before the shape restore. Its status
+                // is intentionally discarded (ordering only, no state recorded from
+                // it); a broken connection latches and is surfaced by the final
+                // `flush_checked` at the end of this function.
                 let unmap_status = unsafe { XUnmapWindow(display, window) };
                 x_request_checked(unmap_status, "XUnmapWindow")?;
                 unsafe { XSync(display, 0) };
