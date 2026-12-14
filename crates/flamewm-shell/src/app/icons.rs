@@ -49,9 +49,20 @@ impl ShellLoop {
         }
         let mut dirty_panels = Vec::new();
         let mut need_submenu = false;
-        // Each panel projects its own task-icon edge; only panels at this result's edge may
+        // Each panel projects its own task-icon edges; only panels at this result's edge may
         // take it (no cross-scale paint). Tray slots use the tray edge.
-        let panel_edges: Vec<(flamewm_ui_x11::SurfaceHandle, u32)> = {
+        // Per-slot edges come from the retained post-layout device rects of
+        // the slot icon nodes (the same source `sync_icon_geometry` reads):
+        // snapped width `round(far) - round(origin)` in device px. A slot
+        // with no retained rect keeps its previously published edge, else
+        // the single output-scale fallback. Published edges are stored on
+        // the panel's task-icon cache so the next projection requests at
+        // the exact per-slot size.
+        let panel_edges: Vec<(
+            flamewm_ui_x11::SurfaceHandle,
+            u32,
+            [u32; crate::projection::PanelView::TASK_SLOT_IDS.len()],
+        )> = {
             let snapshot = self.shell.snapshot();
             self.surfaces
                 .panel_outputs()
@@ -62,7 +73,31 @@ impl ShellLoop {
                         .outputs
                         .iter()
                         .find(|output| output.id == output_id);
-                    (handle, projection::task_icon_device_px(output))
+                    let fallback = projection::task_icon_device_px(output);
+                    let mut edges = self.task_icon_caches.get(&handle).map_or(
+                        [0; crate::projection::PanelView::TASK_SLOT_IDS.len()],
+                        |cache| cache.icon_edges,
+                    );
+                    for (slot, root) in crate::projection::PanelView::TASK_SLOT_IDS
+                        .iter()
+                        .enumerate()
+                    {
+                        if let Some(rect) =
+                            runtime.node_device_rect_by_id(handle, &format!("{root}-icon"))
+                        {
+                            let snapped = (rect.x + rect.width).round() - rect.x.round();
+                            if snapped.is_finite() && snapped > 0.0 {
+                                edges[slot] = snapped as u32;
+                            }
+                        }
+                        if edges[slot] == 0 {
+                            edges[slot] = fallback;
+                        }
+                    }
+                    if let Some(cache) = self.task_icon_caches.get_mut(&handle) {
+                        cache.icon_edges = edges;
+                    }
+                    (handle, fallback, edges)
                 })
                 .collect()
         };
@@ -92,10 +127,15 @@ impl ShellLoop {
             };
             match surface {
                 DependentSurface::Panel => {
-                    for (handle, task_edge) in &panel_edges {
+                    for (handle, task_edge, slot_edges) in &panel_edges {
                         // Tray slots project at the tray edge, not the task-slot edge.
+                        // Task slots gate on their own snapped per-slot edge.
                         let edge = match res.target {
                             IconTarget::TraySlot(_) => flamewm_shell::tray_host::icon_device_px(),
+                            IconTarget::TaskSlot(slot) => slot_edges
+                                .get(usize::from(slot))
+                                .copied()
+                                .unwrap_or(*task_edge),
                             _ => *task_edge,
                         };
                         if edge != res.width {

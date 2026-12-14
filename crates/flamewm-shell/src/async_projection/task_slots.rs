@@ -78,6 +78,11 @@ pub struct TaskIconCache {
     /// Task-cell inputs this document last received; `None` forces the next task pass to write.
     /// Committed only after a successful projection and dropped on document replace/resync.
     pub(crate) cells: Option<TaskCellsKey>,
+    /// Per-slot snapped icon edges (device px) published by the icon drain
+    /// from retained post-layout rects (`app/icons.rs`), indexed by slot.
+    /// `0` means unpublished: the projection falls back to the single
+    /// output-scale edge. Bounded by the eight retained slots.
+    pub(crate) icon_edges: [u32; TASK_SLOT_COUNT],
 }
 
 /// Exact retained key of everything one task-cell pass reads: window
@@ -225,7 +230,11 @@ impl TaskIconCache {
             return Ok(false);
         };
         if applied.layout.loader_generation != Some(generation)
-            || size != (applied.layout.icon_px, applied.layout.icon_px)
+            || applied
+                .layout
+                .icon_px
+                .get(usize::from(slot))
+                .is_none_or(|&px| size != (px, px))
             || applied
                 .slots
                 .get(usize::from(slot))
@@ -496,7 +505,11 @@ struct TaskLayout {
     vertical: bool,
     scale: f32,
     accent: UiColor,
-    icon_px: u32,
+    /// Per-slot icon request edges (device px), indexed by slot: the
+    /// snapped laid-out width of each slot's icon node when the drain has
+    /// published one, else the single output-scale edge. Bounded by the
+    /// eight retained slots.
+    icon_px: [u32; TASK_SLOT_COUNT],
     loader_generation: Option<u64>,
 }
 
@@ -556,7 +569,14 @@ pub fn project_task_slots_async(
         vertical: crate::projection::taskbar_is_vertical(&view),
         scale: crate::taskbar_scale::factor(),
         accent: crate::projection::task_accent(),
-        icon_px: crate::projection::task_icon_device_px(view.output),
+        icon_px: std::array::from_fn(|slot| {
+            let published = icon_cache.icon_edges[slot];
+            if published > 0 {
+                published
+            } else {
+                crate::projection::task_icon_device_px(view.output)
+            }
+        }),
         loader_generation: loader.as_ref().map(|loader| loader.generation()),
     };
     // Layout and progress do not depend on the content sync, so when the content is unchanged
@@ -621,13 +641,14 @@ pub fn project_task_slots_async(
         let icon = current.map(|row| row.icon.as_str());
         let binding_changed = previous.map(|row| row.icon.as_str()) != icon
             || old_layout.is_none_or(|old| {
-                old.icon_px != layout.icon_px || old.loader_generation != layout.loader_generation
+                old.icon_px[index] != layout.icon_px[index]
+                    || old.loader_generation != layout.loader_generation
             });
         let mut request_dropped = false;
         if binding_changed || old_slot.is_some_and(|slot| slot.request_dropped) {
             let icon_id = format!("{slot_id}-icon");
             if let Some(name) = icon {
-                let px = layout.icon_px;
+                let px = layout.icon_px[index];
                 if let Some(hit) = cached_image(name, px, px) {
                     paint_raster(document, &icon_id, hit)?;
                 } else {
@@ -1159,7 +1180,7 @@ mod tests {
 
         let applied = cache.applied.as_mut().unwrap();
         applied.layout.loader_generation = Some(7);
-        let px = applied.layout.icon_px;
+        let px = applied.layout.icon_px[0];
         let image = IconRaster::from(sized_test_image("editor", px));
         assert!(!cache
             .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
