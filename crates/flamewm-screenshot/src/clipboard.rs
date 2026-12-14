@@ -202,7 +202,7 @@ pub fn spawn_owner(path: &Path, temporary: bool) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(err)?;
-    let result = wait_ready(
+    let mut result = wait_ready(
         &conn,
         selection,
         previous,
@@ -210,13 +210,33 @@ pub fn spawn_owner(path: &Path, temporary: bool) -> Result<(), String> {
         Instant::now() + READY_TIMEOUT,
         xfixes,
     );
-    if result.is_err() {
+    if result.is_err() && matches!(child.try_wait(), Ok(None)) {
         // The parent abandons this copy on error (its caller propagates), so a helper
         // that is still running must not outlive the failure and claim the selection
         // late. An already-exited helper was reaped by `try_wait` inside `wait_ready`:
         // signalling its (possibly recycled) pid would be wrong, so only a child
-        // confirmed still running here is killed and reaped.
-        if matches!(child.try_wait(), Ok(None)) {
+        // confirmed still running here reaches the kill below.
+        //
+        // Grace recheck before killing: the helper may have claimed CLIPBOARD after
+        // `wait_ready`'s last readiness check but before this cleanup, in which case
+        // killing it would undo a copy the selection briefly served while the caller
+        // was already told it failed. One authoritative owner read (not the queued
+        // XFixes events) reuses `wait_ready`'s own `ready_owner` heuristic — any new
+        // non-NONE owner counts, helper or racing third party, exactly as on the
+        // success path — and a hit converts the result to `Ok` and detaches below.
+        // This only narrows the race to the interval between this reply and the kill
+        // syscall; a claim landing inside that interval is still killed, matching
+        // the reported error. A failed recheck falls through to the kill.
+        let claimed = if let Ok(cookie) = conn.get_selection_owner(selection)
+            && let Ok(reply) = cookie.reply()
+        {
+            ready_owner(reply.owner, previous)
+        } else {
+            false
+        };
+        if claimed {
+            result = Ok(());
+        } else {
             let _ = child.kill();
             let _ = child.wait();
         }
