@@ -502,13 +502,13 @@ impl SurfaceController {
         let (w, h) = (instance.app.width, instance.app.height);
         let status = unsafe { XMoveResizeWindow(display, instance.app.window, x, y, w, h) };
         x_request_checked(status, "XMoveResizeWindow")?;
-        instance.origin = (x, y);
-        instance.slide_drawn = None;
-        span_trace.retained((x, y, w as i32, h as i32));
         if instance.role == SurfaceRole::Dock {
             sync_dock_geometry(display, instance, x, y, w, h);
         }
         flush_checked(display)?;
+        instance.origin = (x, y);
+        instance.slide_drawn = None;
+        span_trace.retained((x, y, w as i32, h as i32));
         Ok(())
     }
 
@@ -597,6 +597,7 @@ impl SurfaceController {
                     );
                     x_request_checked(raise_status, "XRaiseWindow")?;
                     unsafe { instance.app.present_scene().map_err(mark_x_error)? };
+                    flush_checked(display)?;
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
                         // SAFETY: the window was just mapped; display/root are live.
