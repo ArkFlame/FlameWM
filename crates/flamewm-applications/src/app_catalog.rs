@@ -1175,21 +1175,27 @@ pub fn launch_application_resolved(
     app: &DesktopAppId,
     options: &ApplicationLaunchOptions,
 ) -> FlameResult<()> {
-    // One process per activation: a duplicate activation for the same app while the first
-    // launch is still in flight (double click, Enter repeat, queued request) is coalesced.
-    shared_application_catalog()
-        .launch_coalesced(app, || {
-            with_application_entry(app, |entry| {
-                let argv = entry.argv(options)?;
-                launch_argv_for_app(
-                    &argv,
-                    &entry.application,
-                    entry.startup_notify,
-                    entry.working_dir.as_deref(),
-                )
-            })
+    let shared = shared_application_catalog();
+    let launch = || {
+        with_application_entry(app, |entry| {
+            let argv = entry.argv(options)?;
+            launch_argv_for_app(
+                &argv,
+                &entry.application,
+                entry.startup_notify,
+                entry.working_dir.as_deref(),
+            )
         })
-        .unwrap_or(Ok(()))
+    };
+    // One process per activation: a duplicate activation for the same app and target while
+    // the first launch is still in flight (double click, Enter repeat, queued request) is
+    // coalesced. A single URI names the exact target, so opening the same app on a different
+    // file is independent; without a target the key stays application-wide.
+    let outcome = match options.uris.as_slice() {
+        [uri] => shared.launch_coalesced_target(app, Path::new(uri.as_str()), launch),
+        _ => shared.launch_coalesced(app, launch),
+    };
+    outcome.unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
