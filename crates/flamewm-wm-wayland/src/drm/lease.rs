@@ -34,8 +34,10 @@ impl Drm {
                     owner,
                     want,
                     xwayland,
-                } => self.begin_mode_lease(&output, owner, want, xwayland),
-                LeaseRequest::Release { owner, reason } => self.end_mode_lease(owner, reason),
+                } => self.begin_mode_lease(&output, owner, want, xwayland, state),
+                LeaseRequest::Release { owner, reason } => {
+                    self.end_mode_lease(owner, reason, Some(state));
+                }
             }
         }
     }
@@ -49,11 +51,18 @@ impl Drm {
             .filter_map(|out| out.lease.holder())
             .collect();
         for owner in owners {
-            self.end_mode_lease(owner, reason);
+            self.end_mode_lease(owner, reason, None);
         }
     }
 
-    fn begin_mode_lease(&mut self, output: &str, owner: Owner, want: (u16, u16), xwayland: bool) {
+    fn begin_mode_lease(
+        &mut self,
+        output: &str,
+        owner: Owner,
+        want: (u16, u16),
+        xwayland: bool,
+        state: &mut State,
+    ) {
         // Default-off: no connector read, no probe, no commit until the opt-in is flipped.
         if !MODE_LEASE_OPT_IN {
             return;
@@ -94,6 +103,7 @@ impl Drm {
         let (ModePlan::Temporary, Some(target)) = (plan, target) else {
             return;
         };
+        let mut accepted = None;
         match out.lease.begin(owner, target, current) {
             Begin::Validate { target } => {
                 let vrr = out.rollback.last_good().is_some_and(|good| good.vrr);
@@ -107,6 +117,7 @@ impl Drm {
                 match out.compositor.use_mode(target) {
                     Ok(()) => {
                         out.lease.validated();
+                        accepted = Some(target);
                     }
                     Err(error) => {
                         out.rollback.test_failed();
@@ -120,26 +131,55 @@ impl Drm {
             }
             Begin::Held | Begin::AlreadyThere => {}
         }
+        // The mode is staged on the compositor: the next paint commits it. Move the Scene and the
+        // layout to the leased geometry now so the frame that commits it is built for the new mode.
+        if let Some(target) = accepted {
+            super::outputs::apply_mode_geometry(
+                self,
+                state,
+                index,
+                super::outputs::presentation_mode(target),
+            );
+        }
     }
 
-    fn end_mode_lease(&mut self, owner: Owner, reason: EndReason) {
-        for out in &mut self.surfaces {
-            // The mode the output will show: a staged but uncommitted lease counts as shown.
-            let current = out.compositor.surface().pending_mode();
-            if let Release::Restore { to, .. } = out.lease.release(owner, reason, &current) {
-                let vrr = out.rollback.last_good().is_some_and(|good| good.vrr);
-                let _attempt = out.rollback.begin(ConnectorState {
-                    mode: to,
-                    vrr,
-                    powered: true,
-                });
-                if let Err(error) = out.compositor.use_mode(to) {
-                    out.rollback.test_failed();
-                    eprintln!(
-                        "flamewm-wayland: mode restore failed on {}: {error}",
-                        out.output.name()
-                    );
+    fn end_mode_lease(&mut self, owner: Owner, reason: EndReason, mut state: Option<&mut State>) {
+        for index in 0..self.surfaces.len() {
+            let restored = {
+                let out = &mut self.surfaces[index];
+                // The mode the output will show: a staged but uncommitted lease counts as shown.
+                let current = out.compositor.surface().pending_mode();
+                if let Release::Restore { to, .. } = out.lease.release(owner, reason, &current) {
+                    let vrr = out.rollback.last_good().is_some_and(|good| good.vrr);
+                    let _attempt = out.rollback.begin(ConnectorState {
+                        mode: to,
+                        vrr,
+                        powered: true,
+                    });
+                    match out.compositor.use_mode(to) {
+                        Ok(()) => Some(to),
+                        Err(error) => {
+                            out.rollback.test_failed();
+                            eprintln!(
+                                "flamewm-wayland: mode restore failed on {}: {error}",
+                                out.output.name()
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(to) = restored
+                && let Some(state) = state.as_deref_mut()
+            {
+                super::outputs::apply_mode_geometry(
+                    self,
+                    state,
+                    index,
+                    super::outputs::presentation_mode(to),
+                );
             }
         }
     }

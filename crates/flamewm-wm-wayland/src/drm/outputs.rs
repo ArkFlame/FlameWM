@@ -444,6 +444,9 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                 .map(|info| info.state()),
         );
         if present {
+            // A connector that stays connected can still change: a new EDID or a mode set that
+            // dropped the stored mode. Reconcile it in place instead of waiting for a replug.
+            reconcile_present_output(d, state, index);
             index += 1;
             continue;
         }
@@ -629,6 +632,104 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
     Ok(())
 }
 
+/// Converts a kernel mode to the smithay [`Mode`] an `Output` advertises: physical pixels and
+/// millihertz refresh.
+pub(super) fn presentation_mode(mode: DrmMode) -> Mode {
+    let (width, height) = mode.size();
+    Mode {
+        size: (i32::from(width), i32::from(height)).into(),
+        refresh: i32::try_from(mode.vrefresh()).unwrap_or(60) * 1000,
+    }
+}
+
+/// Reconciles a still-connected connector whose EDID or mode set changed.
+///
+/// The stored output mode is kept when the connector still offers it: a mode that fell back after
+/// the kernel rejected the preferred one must not be retried on every hotplug settle. A changed
+/// EDID blob or a stored mode that disappeared triggers a fresh selection, staged on the compositor
+/// first so a rejected mode leaves the old geometry untouched. `use_mode` is smithay's TEST_ONLY
+/// probe; the next paint commits it.
+fn reconcile_present_output(d: &mut Drm, state: &mut State, index: usize) {
+    let connector = d.surfaces[index].connector;
+    let Ok(info) = d.device.get_connector(connector, false) else {
+        return;
+    };
+    if info.state() != connector::State::Connected {
+        return;
+    }
+    let edid = property_and_value(&d.device, connector, "EDID").map_or(0, |(_, blob)| blob);
+    let edid_changed = edid != d.surfaces[index].edid_blob;
+    let stored = d.surfaces[index].output.current_mode();
+    let stored_supported = stored.is_some_and(|mode| {
+        info.modes().iter().any(|candidate| {
+            let (width, height) = candidate.size();
+            i32::from(width) == mode.size.w
+                && i32::from(height) == mode.size.h
+                && i32::try_from(candidate.vrefresh()).unwrap_or(60) * 1000 == mode.refresh
+        })
+    });
+    if !edid_changed && stored_supported {
+        return;
+    }
+    let candidates: Vec<ModeCandidate> = info
+        .modes()
+        .iter()
+        .map(|mode| ModeCandidate {
+            width: i32::from(mode.size().0),
+            height: i32::from(mode.size().1),
+            refresh_mhz: i32::try_from(mode.vrefresh()).unwrap_or(60) * 1000,
+            preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+        })
+        .collect();
+    let Some(chosen) = select_mode(&candidates) else {
+        return;
+    };
+    let order = mode_attempt_order(&candidates, chosen);
+    let mut accepted = None;
+    for candidate in order {
+        let Some(drm_mode) = info.modes().get(candidate).copied() else {
+            continue;
+        };
+        if d.surfaces[index].compositor.use_mode(drm_mode).is_ok() {
+            accepted = Some(drm_mode);
+            break;
+        }
+    }
+    let Some(drm_mode) = accepted else {
+        eprintln!(
+            "flamewm-wayland: output {} mode reconcile rejected",
+            d.surfaces[index].output.name()
+        );
+        return;
+    };
+    d.surfaces[index].edid_blob = edid;
+    d.surfaces[index].edid_hz = connector_edid_hz(&d.device, connector);
+    let mode = presentation_mode(drm_mode);
+    d.surfaces[index].output.set_preferred(mode);
+    apply_mode_geometry(d, state, index, mode);
+}
+
+/// Applies an accepted in-place mode change to the `Output` and every `State` geometry row derived
+/// from it. The caller staged the mode on the compositor already; this is the minimal subset of
+/// [`build_output`]'s existing-output path plus the layout reflow a re-add gets from the scan.
+pub(super) fn apply_mode_geometry(d: &Drm, state: &mut State, index: usize, mode: Mode) {
+    let Some(out) = d.surfaces.get(index) else {
+        return;
+    };
+    out.output
+        .change_current_state(Some(mode), None, None, None);
+    if out.output.name() == state.output.name() {
+        let scale = out.output.current_scale().fractional_scale();
+        let (width, height) =
+            crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
+        state.output_size = Size::from((width, height));
+    }
+    // Rebuilds the layout/scales/pointer rows from the updated modes and bumps the stamp once.
+    sync_pointer_layout(d, state);
+    state.reflow_if_work_area_changed();
+    state.request_full_redraw();
+}
+
 /// True when the DRM driver identifies as NVIDIA; anvil disables overlay planes for that driver
 /// because using them breaks the atomic commit and the first frame never reaches the panel.
 pub(super) fn is_nvidia(device: &DrmDevice) -> bool {
@@ -800,11 +901,7 @@ pub(super) fn build_output(
     eprintln!("flamewm-wayland: init phase=create_surface");
     let surface = d.device.create_surface(crtc, mode, &[conn])?;
     let drm_mode = mode;
-    let (width, height) = mode.size();
-    let mode = Mode {
-        size: (i32::from(width), i32::from(height)).into(),
-        refresh: i32::try_from(mode.vrefresh()).unwrap_or(60) * 1000,
-    };
+    let mode = presentation_mode(mode);
     // Each output reads its own saved scale, keyed by its index; the mode stays physical, layout logical.
     let percent = crate::control::output_scale_percent(d.surfaces.len());
     let output_scale = crate::presentation_scale::output_scale(percent);
@@ -1027,6 +1124,7 @@ pub(super) fn build_output(
     }
     let generation = d.next_surface_generation();
     let edid_hz = connector_edid_hz(&d.device, conn);
+    let edid_blob = property_and_value(&d.device, conn, "EDID").map_or(0, |(_, blob)| blob);
     let frame_clock =
         super::frame_clock::FrameClock::new(super::clock_mode(&output, false, false, edid_hz));
     let render_budget = super::render_budget::RenderBudget::for_vblank(
@@ -1085,6 +1183,7 @@ pub(super) fn build_output(
         render_fence_guard: None,
         render_fence_deadline: None,
         edid_hz,
+        edid_blob,
         rollback: super::rollback::Rollback::new(),
         lease: super::lease::ModeLease::new(),
         // smithay's `PlaneInfo` carries formats, zpos and size hints but not the plane's

@@ -1941,6 +1941,9 @@ struct OutputSurface {
     render_fence_deadline: Option<Instant>,
     /// The connector's EDID monitor range in whole Hz, read once at build (`drm::edid`). Feeds the VRR range.
     edid_hz: Option<(u32, u32)>,
+    /// The connector's EDID blob id at build. A new id means the monitor or its mode set changed,
+    /// so `scan_connectors` reconciles this output in place instead of waiting for a replug.
+    edid_blob: u64,
     /// Last-good and pending connector state (mode, VRR, power). The rollback path restores the
     /// known-good state after a failed modeset; see `drm/rollback.rs`.
     rollback: rollback::Rollback<DrmMode>,
