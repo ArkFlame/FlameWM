@@ -548,7 +548,13 @@ pub fn grab_or_shm<C: Connection>(
                 // Report the failed shared-memory readback once, then keep capturing via GetImage.
                 eprintln!("FlameWM: shared-memory capture unavailable; using GetImage: {error}");
                 state.disabled = true;
-                state.segment = None;
+                // Detach before dropping the segment handle (as `finish` and the
+                // resize path do): dropping `ShmSegment` only closes the local
+                // file, so clearing it without this request leaks the server-side
+                // segment for the life of the connection.
+                if let Some(old) = state.segment.take() {
+                    let _ = conn.shm_detach(old.seg);
+                }
             }
         }
     }
