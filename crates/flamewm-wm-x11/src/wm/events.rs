@@ -36,7 +36,17 @@ impl<C: Connection> Wm<'_, C> {
             Event::MapRequest(event) => self.handle_map_request(event)?,
             Event::ConfigureRequest(event) => self.handle_configure_request(event)?,
             Event::DestroyNotify(event) => {
+                // All three caches can be seeded before a window is managed
+                // (window-type read on MapRequest, `_NET_REQUEST_FRAME_EXTENTS`
+                // reads decoration, state reads in client messages), so a window
+                // destroyed before manage must drop them here; `client_for`
+                // below is `None` for it and `unmanage` would never run. For a
+                // managed window this is an idempotent pre-`unmanage` removal.
                 self.net_wm_window_type_cache
+                    .borrow_mut()
+                    .remove(&event.window);
+                self.net_wm_state_cache.borrow_mut().remove(&event.window);
+                self.decoration_hints_cache
                     .borrow_mut()
                     .remove(&event.window);
                 self.popup_windows.remove(&event.window);
