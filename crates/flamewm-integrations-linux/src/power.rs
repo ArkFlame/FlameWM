@@ -165,16 +165,65 @@ enum Event {
     },
 }
 
+/// Single owner of the `GetAll` request lifecycle.
+///
+/// Replaces the four independent flags (`pending_get_all`, its generation
+/// guard, its send time and `refresh_needed`) with explicit states. `Ready`
+/// means a read is wanted but not sent; `Pending` also records a refresh that
+/// arrived while the read was outstanding, so a reply can never swallow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestState {
+    /// Nothing in flight and nothing wanted.
+    Idle,
+    /// A read is wanted; the next `flush_refresh` sends it.
+    Ready,
+    /// A `GetAll` is in flight.
+    Pending {
+        serial: u32,
+        generation: u64,
+        since: std::time::Instant,
+        /// A refresh request arrived while this read was outstanding.
+        refresh_after: bool,
+    },
+}
+
+impl RequestState {
+    /// Records a refresh request without dropping an in-flight read.
+    fn request_refresh(&mut self) {
+        *self = match *self {
+            Self::Idle | Self::Ready => Self::Ready,
+            Self::Pending {
+                serial,
+                generation,
+                since,
+                ..
+            } => Self::Pending {
+                serial,
+                generation,
+                since,
+                refresh_after: true,
+            },
+        };
+    }
+
+    /// Releases the in-flight slot, keeping any queued refresh intent.
+    fn settle(&mut self) {
+        *self = match *self {
+            Self::Pending {
+                refresh_after: true,
+                ..
+            } => Self::Ready,
+            Self::Pending { .. } => Self::Idle,
+            state => state,
+        };
+    }
+}
+
 /// Fail-soft `UPower` `DisplayDevice` provider on the system bus.
 pub struct PowerProvider {
     pump: Option<BusPump>,
     dormant: DormantWatch,
-    pending_get_all: Option<u32>,
-    pending_get_all_generation: Option<u64>,
-    /// When the in-flight `GetAll` was sent; a reply that never arrives must
-    /// not wedge `flush_refresh` forever (see `GET_ALL_TIMEOUT`).
-    pending_get_all_since: Option<std::time::Instant>,
-    refresh_needed: bool,
+    request: RequestState,
     snapshot: PowerSnapshot,
     cpu: CpuSampler,
     menu_open: bool,
@@ -201,10 +250,7 @@ impl PowerProvider {
         Ok(Self {
             pump,
             dormant,
-            pending_get_all: None,
-            pending_get_all_generation: None,
-            pending_get_all_since: None,
-            refresh_needed: false,
+            request: RequestState::Idle,
             snapshot,
             cpu: CpuSampler::default(),
             menu_open: false,
@@ -264,7 +310,9 @@ impl PowerProvider {
             "AddMatch",
         )
         .map(|message| pump.send(message.append1(owner_rule)));
-        self.refresh_needed = subscribed;
+        if subscribed {
+            self.request.request_refresh();
+        }
         if !subscribed || self.flush_refresh().is_err() {
             self.mark_unavailable();
         }
@@ -272,10 +320,7 @@ impl PowerProvider {
 
     pub fn stop(&mut self) {
         self.started = false;
-        self.pending_get_all = None;
-        self.pending_get_all_generation = None;
-        self.pending_get_all_since = None;
-        self.refresh_needed = false;
+        self.request = RequestState::Idle;
         self.clear_cpu();
     }
 
@@ -295,15 +340,11 @@ impl PowerProvider {
             return Ok(0);
         };
         // A GetAll reply that never arrives must not wedge later refreshes:
-        // drop the stale serial and let flush_refresh re-read below.
-        if self
-            .pending_get_all_since
-            .is_some_and(|since| since.elapsed() >= GET_ALL_TIMEOUT)
-        {
-            self.pending_get_all = None;
-            self.pending_get_all_generation = None;
-            self.pending_get_all_since = None;
-            self.refresh_needed = true;
+        // abandon the stale attempt and let flush_refresh re-read below.
+        if let RequestState::Pending { since, .. } = self.request {
+            if since.elapsed() >= GET_ALL_TIMEOUT {
+                self.request = RequestState::Ready;
+            }
         }
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
@@ -320,14 +361,20 @@ impl PowerProvider {
                     is_error,
                     items,
                 } => {
-                    if self.pending_get_all != Some(serial) {
+                    let RequestState::Pending {
+                        serial: pending_serial,
+                        generation: pending_generation,
+                        ..
+                    } = self.request
+                    else {
+                        continue;
+                    };
+                    if pending_serial != serial {
                         continue;
                     }
-                    let stale = self.pending_get_all_generation != Some(self.generation)
+                    let stale = pending_generation != self.generation
                         || self.snapshot.available == ServiceAvailability::Unavailable;
-                    self.pending_get_all = None;
-                    self.pending_get_all_generation = None;
-                    self.pending_get_all_since = None;
+                    self.request.settle();
                     if stale {
                         continue;
                     }
@@ -342,19 +389,13 @@ impl PowerProvider {
                 Event::OwnerChanged { name, new_owner } if self.started => {
                     if name == UPOWER_SERVICE {
                         if new_owner.is_empty() {
-                            self.pending_get_all = None;
-                            self.pending_get_all_generation = None;
-                            self.pending_get_all_since = None;
-                            self.refresh_needed = false;
+                            self.request = RequestState::Idle;
                             self.mark_unavailable();
                         } else {
                             self.generation = self.generation.wrapping_add(1);
                             // A reply addressed to the previous owner cannot
                             // satisfy this refresh; release its single-flight slot.
-                            self.pending_get_all = None;
-                            self.pending_get_all_generation = None;
-                            self.pending_get_all_since = None;
-                            self.refresh_needed = true;
+                            self.request = RequestState::Ready;
                         }
                     }
                 }
@@ -370,7 +411,7 @@ impl PowerProvider {
         }
         self.apply_properties(items.get(1));
         if let Some(MessageItem::Array(names)) = items.get(2) {
-            self.refresh_needed |= names.iter().any(|name| {
+            if names.iter().any(|name| {
                 matches!(name, MessageItem::Str(name)
                 if matches!(
                     name.as_str(),
@@ -381,13 +422,15 @@ impl PowerProvider {
                         | "TimeToEmpty"
                         | "TimeToFull"
                 ))
-            });
+            }) {
+                self.request.request_refresh();
+            }
         }
     }
 
     /// One read per drained burst, with at most one read in flight.
     fn flush_refresh(&mut self) -> FlameResult<()> {
-        if self.pending_get_all.is_some() || !self.refresh_needed {
+        if !matches!(self.request, RequestState::Ready) {
             return Ok(());
         }
         let Some(pump) = self.pump.as_ref() else {
@@ -401,12 +444,15 @@ impl PowerProvider {
         )
         .map_err(|_| FlameError::invalid("UPower message construction failed"))?
         .append1(UPOWER_DEVICE_INTERFACE.to_owned());
-        self.pending_get_all = Some(pump.send(message)?);
-        self.pending_get_all_generation = Some(self.generation);
-        self.pending_get_all_since = Some(std::time::Instant::now());
-        // Only a successfully sent read consumes the flag; construction/send
-        // failures above retain it so the next turn retries.
-        self.refresh_needed = false;
+        let serial = pump.send(message)?;
+        self.request = RequestState::Pending {
+            serial,
+            generation: self.generation,
+            since: std::time::Instant::now(),
+            refresh_after: false,
+        };
+        // Only a successfully sent read consumes the intent; construction/send
+        // failures above retain `Ready` so the next turn retries.
         Ok(())
     }
 
@@ -445,7 +491,6 @@ impl PowerProvider {
         if self.snapshot.available != ServiceAvailability::Unavailable {
             self.generation = self.generation.wrapping_add(1);
         }
-        self.pending_get_all_generation = None;
         let next = PowerSnapshot {
             available: ServiceAvailability::Unavailable,
             cpu_percent: self.snapshot.cpu_percent,
