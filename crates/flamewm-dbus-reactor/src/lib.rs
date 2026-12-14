@@ -47,6 +47,12 @@ const WAKE_MEMBER: &str = "Wake";
 /// 25 s default.
 const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Bound on the blocking `RequestName` round-trip in [`BusPump::own_name`]. Claiming a
+/// well-known name is a local daemon operation that runs during startup, not on the reactor
+/// thread, so it is a separate call class from [`MATCH_CALL_TIMEOUT`]; the timeout only bounds
+/// how long a slow or hung daemon can stall the caller, well below libdbus's 25 s default.
+const NAME_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. Only the pump's own unique name
 /// can deliver it in practice; the match is on the object, interface and member.
 fn is_own_wake(message: &Message) -> bool {
@@ -247,7 +253,7 @@ impl BusPump {
         .append2(name.to_owned(), 0x4_u32);
         let reply = self
             .channel
-            .send_with_reply_and_block(call, Duration::from_secs(5))
+            .send_with_reply_and_block(call, NAME_CALL_TIMEOUT)
             .map_err(|error| {
                 FlameError::unavailable(format!("D-Bus name request failed: {error}"))
             })?;
