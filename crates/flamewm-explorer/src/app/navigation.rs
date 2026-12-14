@@ -306,6 +306,12 @@ impl ExplorerApp {
 
     /// Streams a remote folder: the worker converts each chunk and the UI loop appends it. The UI never waits on ssh.
     pub(crate) fn start_remote_listing(&mut self, generation: u64, url: RemoteUrl) {
+        // Cancel any previous token before overwriting the slot, mirroring
+        // `request_listing`: a live previous op must not continue untracked
+        // and race this listing's completion.
+        if let Some(previous) = self.remote_cancel.take() {
+            previous.cancel();
+        }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
         self.model.tab_mut().clear_entries();
