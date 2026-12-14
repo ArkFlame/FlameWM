@@ -286,9 +286,10 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
 }
 
 /// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
-/// (see [`narrows`]) and must come from the same index revision. `now` only orders the matches (the
-/// recency bonus), never decides whether one matches, so a pool stays valid across seconds. `None`
-/// scans the whole index.
+/// (see [`narrows`]), must come from the same index revision, and must not repeat a position: every
+/// pool is an earlier `matches` vector, which records each position at most once. `now` only orders
+/// the matches (the recency bonus), never decides whether one matches, so a pool stays valid across
+/// seconds. `None` scans the whole index.
 #[must_use]
 pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
     if query.is_empty() {
@@ -344,11 +345,17 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
     };
     match pool {
         Some(pool) => {
-            let mut seen = std::collections::HashSet::with_capacity(pool.len());
-            pool.iter()
-                .copied()
-                .filter(|pos| seen.insert(*pos))
-                .for_each(&mut visit);
+            // `visit` pushes a position at most once and every pool is an earlier `matches`
+            // vector (see `state::rerank`), so entries are unique by induction from the full
+            // scan. The set that used to enforce this hashed the whole pool on every keystroke.
+            debug_assert!(
+                {
+                    let mut unique = std::collections::HashSet::with_capacity(pool.len());
+                    pool.iter().all(|pos| unique.insert(*pos))
+                },
+                "pool repeats a position"
+            );
+            pool.iter().copied().for_each(&mut visit);
         }
         None => (0..index.entries.len()).for_each(&mut visit),
     }
