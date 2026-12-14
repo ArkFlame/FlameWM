@@ -1045,7 +1045,13 @@ impl LayoutMemo {
         let key = LayoutKey::capture(document);
         let stale = self.entry.as_ref().is_none_or(|(cached, _)| *cached != key);
         if stale {
-            self.entry = Some((key, default_layout(document)));
+            // Drop the stale entry before computing: if `default_layout`
+            // panics, the memo is left invalid (`None`) instead of retaining
+            // a superseded layout whose key a later document state could
+            // revert-match. The next call always recomputes.
+            self.entry = None;
+            let computed = default_layout(document);
+            self.entry = Some((key, computed));
         }
         &self.entry.as_ref().expect("layout memo was just filled").1
     }
