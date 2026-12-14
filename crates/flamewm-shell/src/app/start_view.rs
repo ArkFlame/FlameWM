@@ -744,7 +744,12 @@ impl ShellLoop {
         self.start_selection.reset();
         if let Some((slot, count)) = hovered {
             if slot < count {
+                // The pointer did not move with the wheel: keep its identity current on the
+                // rewritten rows so the next repeat hover still cannot steal from the keyboard.
+                self.start_view.note_hover_slot(Some(slot));
                 self.start_selection.hover(slot, count);
+            } else {
+                self.start_view.note_hover_slot(None);
             }
         }
         self.project_start_selection(runtime)
@@ -823,14 +828,19 @@ impl ShellLoop {
             && self.start_selection.highlighted() == Some(slot)
             && self.start_highlight_in_rail == !self.start_query.trim().is_empty()
         {
+            // The paint agrees, but the pointer identity may still have moved onto this row
+            // while the keyboard already owned it; keep it current for the next repeat event.
+            self.start_view.note_hover_slot(Some(slot));
             return Ok(());
         }
-        // Arrow movement can move the painted highlight without moving the pointer. Repeated
-        // hover events for that same row must not take selection ownership back from the keyboard.
+        // Arrow movement can move the painted highlight without moving the pointer. A first
+        // hover on the row the keyboard already owns must not downgrade it to hover.
+        let repeated = self.start_view.hovered_slot() == Some(slot);
         if matches!(
             self.start_selection.highlight(),
             Some(flamewm_shell_core::selection::Highlight::Keyboard(index)) if index == slot
         ) {
+            self.start_view.note_hover_slot(Some(slot));
             return Ok(());
         }
         // One count per pointer motion. Every Start row is an application row (selectable),
@@ -852,9 +862,22 @@ impl ShellLoop {
             .min(async_projection::START_APP_SLOT_COUNT);
         // Pointer over a letter header clears the highlight instead of selecting it.
         if !selectable {
+            self.start_view.note_hover_slot(None);
             return self.reset_start_selection(runtime);
         }
+        // The pointer has not moved but the keyboard highlight did (an arrow key): a repeated
+        // hover for the row the pointer already occupies must not take ownership back. A hover
+        // on a different row is a real pointer move and takes hover ownership as usual.
+        if repeated
+            && matches!(
+                self.start_selection.highlight(),
+                Some(flamewm_shell_core::selection::Highlight::Keyboard(_))
+            )
+        {
+            return Ok(());
+        }
         // The pointer is over an app row: a session row no longer owns the highlight.
+        self.start_view.note_hover_slot(Some(slot));
         self.start_session_highlight = None;
         if self.start_selection.hover(slot, count) {
             self.project_start_selection_inner(runtime, false, false)?;

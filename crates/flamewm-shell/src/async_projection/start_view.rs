@@ -236,6 +236,10 @@ pub struct StartViewNote {
     last_category: Option<StartCategory>,
     last_query: Option<String>,
     hover: crate::start::StartHoverGate,
+    /// App row the pointer last occupied, so a repeated hover event for that same row
+    /// cannot take the one highlight back from the keyboard after an arrow moved it away.
+    /// `None` while the pointer is outside the list (cleared by [`Self::cancel_hover`]).
+    hovered_slot: Option<usize>,
     noted_epoch: u64,
     noted_generation: u64,
     /// Device-pixel app-row icon edge recorded for the output the Start group
@@ -250,6 +254,7 @@ impl Default for StartViewNote {
             last_category: None,
             last_query: None,
             hover: crate::start::StartHoverGate::default(),
+            hovered_slot: None,
             noted_epoch: 0,
             noted_generation: 0,
             icon_device_px: START_ICON_PX,
@@ -292,9 +297,23 @@ impl StartViewNote {
     /// on the same row is a fresh request and cannot be swallowed as redundant.
     pub fn cancel_hover(&mut self) {
         self.hover.cancel();
+        self.hovered_slot = None;
         self.last_view = None;
         self.last_category = None;
         self.last_query = None;
+    }
+
+    /// Records the app row under the pointer, or `None` when the pointer is no longer over
+    /// a selectable row. The pointer identity survives ordinary selection changes: arrow
+    /// keys move the highlight, not the pointer.
+    pub fn note_hover_slot(&mut self, slot: Option<usize>) {
+        self.hovered_slot = slot;
+    }
+
+    /// The app row the pointer last occupied, if it is still over the list.
+    #[must_use]
+    pub fn hovered_slot(&self) -> Option<usize> {
+        self.hovered_slot
     }
 
     /// Generation of the last noted hover, for stale-generation regression checks.
