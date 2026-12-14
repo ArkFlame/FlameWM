@@ -476,6 +476,13 @@ impl DropWindow {
         if self.origin.take().is_none() {
             return Ok(());
         }
+        // `show` took keyboard focus for the dialog, so closing must hand it back while the
+        // window still holds it: once unmapped the X server reverts focus to PointerRoot and the
+        // saved focus can no longer be restored. `release_keyboard_focus` is the documented undo
+        // of `take_keyboard_focus` and leaves WM focus changes made meanwhile untouched.
+        self.runtime
+            .release_keyboard_focus(self.surface)
+            .map_err(|error| format!("drop dialog focus restore: {error:?}"))?;
         self.runtime
             .hide(self.surface)
             .map_err(|error| format!("drop dialog hide: {error:?}"))
