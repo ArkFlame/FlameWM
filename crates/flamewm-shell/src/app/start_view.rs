@@ -122,6 +122,14 @@ impl SessionHighlight {
     }
 }
 
+/// Whether a document error is the `require_node` rejection of an absent node
+/// (`"no node with id '<id>'"`). A node that is not in the document cannot be
+/// showing the stale fill a clear targets, so for a clear-only pass the error
+/// reads as already-clear; any other error still aborts the pass.
+fn is_missing_node_error(message: &str) -> bool {
+    message.starts_with("no node with id '")
+}
+
 impl ShellLoop {
     /// Returns the list to the view `startInAllPrograms` (or the legacy default) selects.
     pub(crate) fn reset_start_view(&mut self) {
@@ -1010,9 +1018,19 @@ impl ShellLoop {
                 let cleared = runtime.with_document(old_surface, |document| {
                     async_projection::project_start_highlight_delta(document, previous, None)
                 });
+                // Clear-only pass: an absent previous slot holds no tint to
+                // strand, so it is already cleared. Swallowing it here keeps
+                // the pass from re-aborting on the same missing node forever
+                // (`start_highlight` would never advance to the new surface).
                 if let Err(error) = cleared {
-                    self.invalidate_start_paint_after_err();
-                    return Err(error);
+                    let already_clear = matches!(
+                        &error,
+                        UiBackendError::Document(message) if is_missing_node_error(message)
+                    );
+                    if !already_clear {
+                        self.invalidate_start_paint_after_err();
+                        return Err(error);
+                    }
                 }
             }
             None
@@ -1113,7 +1131,21 @@ impl ShellLoop {
             };
             let fill = runtime.with_document(self.surfaces.start, |document| {
                 if let Some(stale_category) = stale_category {
-                    async_projection::project_open_category_fill(document, stale_category, false)?;
+                    let cleared_stale = async_projection::project_open_category_fill(
+                        document,
+                        stale_category,
+                        false,
+                    );
+                    // Clear-only: an absent stale node cannot stay lit, so the
+                    // error is already-clear and the fill below still runs.
+                    // Without this, `painted_start_category` keeps the stale
+                    // value and every retry re-aborts on the same clear,
+                    // never reaching the new category's fill.
+                    if let Err(error) = cleared_stale {
+                        if !is_missing_node_error(&error) {
+                            return Err(error);
+                        }
+                    }
                 }
                 async_projection::project_open_category_fill(document, category, open_lit)
             });
