@@ -928,6 +928,14 @@ impl<'a> NativeDrawableRenderer<'a> {
     /// Every failure is returned as `Err` with nothing composited, so
     /// callers must gate flush/shown markers on `Ok`, never on a
     /// log-and-continue path.
+    ///
+    /// Intentional public API: `NativeDrawableRenderer` is re-exported
+    /// from the crate root (`lib.rs`), so this method is reachable by
+    /// downstream crates even though no in-repo caller currently uses
+    /// it. Removing it would be a breaking API change, not dead-code
+    /// cleanup; keep with `#[allow(dead_code)]` until a deliberate
+    /// public-API removal is decided.
+    #[allow(dead_code)]
     pub fn rgba_blit(
         &mut self,
         rgba8: &[u8],
