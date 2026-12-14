@@ -647,12 +647,12 @@ impl SurfaceRuntime {
     /// the next redraw — after every queued event in the batch dispatches.
     /// Layout queries in that window must therefore re-read the retained size
     /// (a retained read, no X roundtrip or recompute) instead of trusting the
-    /// cell. `None` keeps the cell: the query then errors or falls back exactly
-    /// as before.
-    fn retained_device_size(&self, surface: SurfaceHandle) -> Option<(f32, f32)> {
+    /// cell. An unknown (destroyed) surface propagates its error here, before
+    /// any memo entry or layout use, so a stale cell can never produce a memo
+    /// hit for a dead surface.
+    fn retained_device_size(&self, surface: SurfaceHandle) -> Result<(f32, f32), String> {
         self.controller
             .surface_device_rect(surface.0)
-            .ok()
             .map(|rect| (rect.width, rect.height))
     }
 
@@ -665,7 +665,9 @@ impl SurfaceRuntime {
         surface: SurfaceHandle,
         node: u32,
     ) -> Result<flamewm_render_core::Rect, UiBackendError> {
-        let retained = self.retained_device_size(surface);
+        let retained = self
+            .retained_device_size(surface)
+            .map_err(UiBackendError::Renderer)?;
         let memo = self.layout_memos.entry(surface.0.get()).or_default();
         self.controller
             .with_document_text_measure(surface.0, |document| {
@@ -844,7 +846,9 @@ impl SurfaceRuntime {
         &mut self,
         surface: SurfaceHandle,
     ) -> Result<(f32, f32), UiBackendError> {
-        let retained = self.retained_device_size(surface);
+        let retained = self
+            .retained_device_size(surface)
+            .map_err(UiBackendError::Renderer)?;
         let memo = self.layout_memos.entry(surface.0.get()).or_default();
         let extent = self
             .controller
@@ -910,13 +914,12 @@ fn logical_intrinsic_to_device(
 /// Record the retained device size as the logical live viewport, mirroring
 /// the render path (`width / scale`, `height / scale` before compute) so the
 /// memo's `LayoutKey` capture sees a post-resize extent and invalidates.
-/// Called by the layout-query entry points before `LayoutMemo::layout`;
-/// `None` leaves the cell untouched.
-fn sync_live_viewport(document: &RuntimeDocument, retained_device: Option<(f32, f32)>) {
-    if let Some((width, height)) = retained_device {
-        let scale = document.ui_scale();
-        document.set_live_viewport((width / scale, height / scale));
-    }
+/// Called by the layout-query entry points before `LayoutMemo::layout`, only
+/// after the retained lookup has proven the surface exists.
+fn sync_live_viewport(document: &RuntimeDocument, retained_device: (f32, f32)) {
+    let (width, height) = retained_device;
+    let scale = document.ui_scale();
+    document.set_live_viewport((width / scale, height / scale));
 }
 
 fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
