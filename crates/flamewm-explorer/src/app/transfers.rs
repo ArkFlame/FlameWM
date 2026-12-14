@@ -560,6 +560,17 @@ impl ExplorerApp {
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
         }
+        // `RemoteCancel` exposes no token-identity comparison, so this cannot
+        // prove the cancelled slot token was the tracked download's. Conservatively
+        // supersede any tracked download here (mirroring the navigation sites):
+        // the slot occupant was just cancelled, and leaving the identity at the
+        // current generation would let that transfer's stale Ok/Err completion
+        // still match `is_current` in the download handlers and open the local
+        // copy or overwrite the status line owned by this remote operation.
+        if self.remote_download.is_some() {
+            self.remote_download = None;
+            self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
+        }
         self.remote_cancel = Some(ops.token());
         if self.tx.send(WorkerJob::Remote { fs: ops, op }).is_ok() {
             self.busy = true;
