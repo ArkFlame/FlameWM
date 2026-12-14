@@ -13,9 +13,9 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::io;
 use std::io::Write;
 use std::process::{Child, ChildStdin, ExitStatus};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -157,29 +157,36 @@ fn recording_panic_error(message: &str) -> String {
     }
 }
 
-/// Frame bytes are handed to the sink in bounded chunks so `stop` is re-checked between
-/// chunks instead of only between frames: a single `write_all` of a whole frame strands
-/// shutdown for as long as the sink stalls. On `stop` it returns `Ok((false, bytes))`,
-/// where `bytes` is how much of this frame reached the sink before the stop was seen;
-/// the caller drops that frame uncounted either way, but only a nonzero `bytes` leaves
-/// the sink mid-frame (`Stats::truncated`). A full frame returns `Ok((true, len))`.
+/// Frame bytes are handed to the sink in bounded chunks so `stop` and the recording
+/// `deadline` are re-checked between chunks instead of only between frames: a single
+/// `write_all` of a whole frame strands shutdown for as long as the sink stalls. On
+/// `stop`, or once `deadline` passes, it returns `Ok((false, bytes))`, where `bytes` is
+/// how much of this frame reached the sink before the abort was seen; the caller drops
+/// that frame uncounted either way, but only a nonzero `bytes` leaves the sink
+/// mid-frame (`Stats::truncated`). A full frame returns `Ok((true, len))`.
 /// A sink that accepts nothing for five seconds fails with `TimedOut`, matching
 /// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`.
 /// `Interrupted` takes the same bounded park: it makes no progress, so the stall
-/// deadline still bounds a sink that returns EINTR forever. A blocking
-/// sink can still park inside one chunk `write` indefinitely; bounding that case needs a
-/// pollable non-blocking sink from the caller, which the `dyn Write` API cannot express.
+/// bound still limits a sink that returns EINTR forever. Progress resets the stall
+/// bound but never the recording deadline: a trickle sink making tiny writes forever
+/// still aborts at `deadline` (plus at most one in-flight chunk write, see below).
+/// A blocking sink can still park inside one chunk `write` indefinitely; bounding that
+/// case needs a pollable non-blocking sink from the caller, which the `dyn Write` API
+/// cannot express.
 fn write_frame(
     sink: &mut dyn Write,
     mut bytes: &[u8],
     stop: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> io::Result<(bool, usize)> {
     const CHUNK: usize = 64 * 1024;
     const STALL: Duration = Duration::from_secs(5);
     let mut last_progress = Instant::now();
     let mut written = 0usize;
     while !bytes.is_empty() {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed)
+            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Ok((false, written));
         }
         let chunk = &bytes[..bytes.len().min(CHUNK)];
@@ -211,11 +218,12 @@ fn write_frame(
 }
 
 /// Records for `duration` (or until `stop` is set) at `fps`. `make_source` runs on the worker
-/// thread, so a source may own a non-`Send` resource such as an X connection. A stop landing
-/// mid-frame after at least one byte of that frame reached the sink leaves a partial final
-/// frame: it is excluded from `Stats::written` and reported as `Stats::truncated`, and the
-/// caller must discard the sink instead of reusing it for another recording. A stop before
-/// the first successful chunk of the final frame leaves the sink on a frame boundary, so
+/// thread, so a source may own a non-`Send` resource such as an X connection. A stop or the
+/// recording deadline landing mid-frame after at least one byte of that frame reached the sink
+/// leaves a partial final frame: it is excluded from `Stats::written` and reported as
+/// `Stats::truncated`, and the caller must discard the sink instead of reusing it for another
+/// recording. A stop or deadline before the first successful chunk of the final frame leaves
+/// the sink on a frame boundary, so
 /// `truncated` stays false and the sink may be reused. On every `Err` return (writer or
 /// worker panic, scope spawn panic, source or write error) the counts accumulated up to
 /// the failure are discarded with the error rather than returned: the caller drops the
@@ -254,6 +262,10 @@ where
     // A grab already inside an uninterruptible X11 reply wait still runs to
     // that reply; the flag only gates entry and future waits.
     let grab_stop = AtomicBool::new(false);
+    // The worker's recording deadline, published once its source is ready (the worker's
+    // `start + duration`) so the writer aborts a frame at the same instant instead of
+    // only learning of expiry from the sender drop between frames.
+    let shared_deadline = Arc::new(OnceLock::new());
     // A `scope.spawn` OS thread-creation failure panics inside the scope closure; the
     // closure-local guard sets both stop flags during that unwind and `thread::scope`
     // then joins any spawned threads before the panic reaches this catch, so converting
@@ -279,10 +291,12 @@ where
             // frames awaiting pickup (one just written while its successor occupies the slot), and
             // a full return channel must never block the writer, so sends below use `try_send`.
             let (return_tx, return_rx) = mpsc::sync_channel::<Image>(2);
+            let worker_deadline = Arc::clone(&shared_deadline);
             let worker = scope.spawn(move || -> Result<(u64, u64), String> {
                 let mut source = make_source()?;
                 let start = Instant::now();
                 let deadline = start + duration;
+                let _ = worker_deadline.set(deadline);
                 let mut next = start;
                 let (mut captured, mut dropped) = (0u64, 0u64);
                 loop {
@@ -353,8 +367,10 @@ where
             // Exit paths for the queued frame (channel capacity one, so at most one):
             // deadline, source end or worker exit drops the sender and `recv` below
             // still yields that frame first, so it is written and counted before the
-            // disconnect `Err` ends the loop. `stop` (top of loop, after `recv`, or
-            // mid-`write_frame`) discards it uncounted by design; after a truncated
+            // disconnect `Err` ends the loop -- unless the deadline already passed, in
+            // which case `write_frame` aborts it before its first chunk (see below).
+            // `stop` (top of loop, after `recv`, or mid-`write_frame`) discards it
+            // uncounted by design; after a truncated
             // frame a queued successor must also be discarded, since writing it
             // would start at the wrong offset in a mid-frame sink. Frames before a
             // truncated frame were already written and counted in earlier iterations.
@@ -380,12 +396,16 @@ where
                     // The slot is free as soon as the writer takes the frame; hand the permit back
                     // before writing so one frame can be captured while this one is being encoded.
                     permits.fetch_add(1, Ordering::SeqCst);
-                    match write_frame(sink, &frame.rgba, stop) {
-                        // Stop landed mid-frame: drop the frame uncounted and unrecycled, matching
-                        // the stop break above; the worker exits on the same flag. Only bytes of
-                        // this frame that already reached the sink leave it mid-frame, so flag
-                        // `truncated` only when the stop came after a successful chunk; a stop
-                        // before the first chunk wrote nothing and the sink is still reusable.
+                    // The worker publishes its deadline before capturing the first frame, so a
+                    // frame received here always has one; `None` (unreachable) means no abort.
+                    let frame_deadline = shared_deadline.get().copied();
+                    match write_frame(sink, &frame.rgba, stop, frame_deadline) {
+                        // Stop or the recording deadline landed mid-frame: drop the frame
+                        // uncounted and unrecycled, matching the stop break above; the worker
+                        // exits on the same flag/deadline. Only bytes of this frame that
+                        // already reached the sink leave it mid-frame, so flag `truncated`
+                        // only when the abort came after a successful chunk; an abort before
+                        // the first chunk wrote nothing and the sink is still reusable.
                         Ok((false, bytes_written)) => {
                             truncated = bytes_written > 0;
                             break;
