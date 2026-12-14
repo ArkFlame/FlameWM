@@ -55,3 +55,9 @@
 ## Deferred fixture debt (do not edit tests)
 - crates/flamewm-render-core/src/layout/tests.rs:476 Engine literal needs flex_bases/flex_depth fields after A01.
 - crates/flamewm-render-core/src/layout.rs:513 literal was updated (granted file); no assertion changed.
+
+## Segment 2 (pushed through fb155e2 + local stack, all UNBUILT/UNTESTED)
+- Landed: ROM/RAM/audio/dbus/lock/wm/render layout chains per git log. Latest local commits lead origin/main while workers hold files.
+- Deferred fixtures: render-core layout/tests.rs Engine literal (flex_bases/flex_depth); power.rs inline tests (test_provider, invalidation) reference removed fields; power_profiles.rs fixture; client.rs:246 frame_mapped initializer; workspace_state frame_mapped_delta_tests bool helper.
+- Ownership collisions resolved: R03c and C04b2 overlapped app/mod.rs+render.rs; combined diff committed once (115718b) after both returned.
+- Not fixed (structural): decode reduced-bytes into Shared (single-owner already), archive tar single-read (contract-blocked), terminal/notification text move (borrow limits).
