@@ -146,9 +146,12 @@ impl NotificationHistory {
 
     /// Used by decode to replay the original key instead of allocating a new one.
     fn push_with_seq(&mut self, mut view: NotificationView, received_at_ms: u64, seq: u64) {
-        // History never renders images. The live toast keeps its own copy, so the decoded RGBA
-        // payload (up to 1 MiB per entry) is dropped here instead of being retained per entry.
+        // History never renders images or icons: the center rows show text, actions, progress and
+        // urgency only. The live toast keeps its own copy, so the decoded RGBA payload (up to
+        // 1 MiB per entry) and the icon-theme name are dropped here instead of being retained per
+        // entry. Neither is persisted, so neither can affect the text budget or eviction replay.
         view.image = None;
+        view.icon_name = None;
         let bytes = entry_text_bytes(&view);
         while !self.entries.is_empty()
             && (self.entries.len() == self.capacity
