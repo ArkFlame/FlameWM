@@ -26,11 +26,7 @@ pub fn project_polkit(
         if let Some(choice) = model.identities.get(index) {
             document.text(&id, choice.label.clone())?;
             document.visible(&id, true)?;
-            if index == model.selected {
-                document.background(&id, ACTIVE_TAB_FILL)?;
-            } else {
-                document.background_clear(&id)?;
-            }
+            paint_active_tab(document, &id, index == model.selected)?;
         } else {
             document.visible(&id, false)?;
         }

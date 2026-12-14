@@ -48,11 +48,7 @@ pub fn project_calendar(
     ]
     .map(|(id, tab)| (id, tab == view))
     {
-        if active {
-            document.background(id, ACTIVE_TAB_FILL)?;
-        } else {
-            document.background_clear(id)?;
-        }
+        paint_active_tab(document, id, active)?;
     }
     // One reused id/label buffer for the month and year tiles: the projection runs per
     // calendar action, and `format!`/`to_string` per tile allocated 24 Strings each time.

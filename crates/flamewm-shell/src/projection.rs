@@ -27,6 +27,20 @@ pub(crate) const ACTIVE_TAB_FILL: UiColor = UiColor {
     a: 255,
 };
 
+/// Paint one popup tab strip cell: [`ACTIVE_TAB_FILL`] on the selected tab, cleared otherwise.
+/// One owner for the audio, calendar and polkit tab strips.
+pub(crate) fn paint_active_tab(
+    document: &mut impl UiDocumentAccess,
+    id: &str,
+    active: bool,
+) -> Result<(), String> {
+    if active {
+        document.background(id, ACTIVE_TAB_FILL)
+    } else {
+        document.background_clear(id)
+    }
+}
+
 /// Alpha of the accent outline shared by the Start keyboard focus ring and the selected
 /// Start category border.
 pub(crate) const ACCENT_OUTLINE_ALPHA: u8 = 0x99;

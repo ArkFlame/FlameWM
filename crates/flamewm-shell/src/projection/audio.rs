@@ -89,11 +89,7 @@ pub fn project_audio_full(
         return Ok(());
     }
     for (id, active) in [("audio-tab-devices", devices), ("audio-tab-apps", !devices)] {
-        if active {
-            document.background(id, ACTIVE_TAB_FILL)?;
-        } else {
-            document.background_clear(id)?;
-        }
+        paint_active_tab(document, id, active)?;
     }
     document.visible("audio-empty", rows.is_empty())?;
     document.text_ref(
