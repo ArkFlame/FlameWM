@@ -827,7 +827,11 @@ fn paint_start_slot_inner(
 }
 
 /// Paints the highlighted Start row (keyboard or hover); every other row is cleared.
-/// `None` means no selection, so all rows are cleared.
+/// `None` means no selection, so all rows are cleared. Clear writes tolerate a
+/// missing slot node (already clear, holding no tint to strand) so one absent
+/// cleared slot cannot abort the pass before the highlighted row is painted;
+/// the highlighted row's paint stays strict, so a missing highlighted node
+/// still reports template drift.
 pub fn project_start_highlight(
     document: &mut impl UiDocumentAccess,
     highlighted: Option<StartHighlight>,
@@ -841,7 +845,7 @@ pub fn project_start_highlight(
         let row = (Some(index) == highlighted_index)
             .then_some(highlighted)
             .flatten();
-        paint_start_slot(document, index, &mut slot_id, row)?;
+        paint_start_slot_inner(document, index, &mut slot_id, row, true)?;
     }
     Ok(())
 }
@@ -919,7 +923,10 @@ const START_SESSION_ROWS: [&str; 6] = [
 /// keyboard fill plus ring via `paint_start_row`) and clears (transparent fill,
 /// no ring) every other session row. `highlighted` carries `SessionRow::index()`
 /// in the variant, or is `None` when no session row holds the highlight.
-/// Visibility is untouched: it stays with `project_start_power`.
+/// Visibility is untouched: it stays with `project_start_power`. Clear writes
+/// tolerate a missing row node (already clear) so an absent cleared row cannot
+/// abort the pass; the highlighted row's paint stays strict, so a missing
+/// highlighted node still reports template drift.
 pub fn project_start_session_highlight(
     document: &mut impl UiDocumentAccess,
     highlighted: Option<StartHighlight>,
@@ -932,7 +939,7 @@ pub fn project_start_session_highlight(
         let row = (Some(index) == highlighted_index)
             .then_some(highlighted)
             .flatten();
-        paint_start_row(document, node_id, row)?;
+        paint_start_row_inner(document, node_id, row, true)?;
     }
     Ok(())
 }
