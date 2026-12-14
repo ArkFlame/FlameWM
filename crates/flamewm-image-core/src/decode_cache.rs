@@ -43,8 +43,18 @@ pub fn decode_file_cached_until(
     path: &Path,
     cancelled: &impl Fn() -> bool,
 ) -> Result<RgbaImage, String> {
+    let meta = fs::metadata(path).ok();
+    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
+    decode_file_cached_keyed(path, key.as_ref(), cancelled)
+}
+
+fn decode_file_cached_keyed(
+    path: &Path,
+    key: Option<&MemoryKey>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RgbaImage, String> {
     check_cancelled(cancelled)?;
-    let entry = entry_for(path);
+    let entry = key.and_then(entry_for);
     if let Some(image) = entry.as_deref().and_then(read_entry) {
         check_cancelled(cancelled)?;
         return Ok(image);
@@ -87,7 +97,22 @@ pub fn decode_file_composed_cached_until(
     cancelled: &impl Fn() -> bool,
 ) -> Result<RgbaImage, String> {
     crate::check_size_limits(width, height)?;
-    decode_composed(path, width, height, fit, cancelled, |natural| {
+    let meta = fs::metadata(path).ok();
+    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
+    decode_composed_cached_keyed(path, key.as_ref(), width, height, fit, cancelled)
+}
+
+/// Composed decode shared by the public path and the shared-handle path, so one metadata
+/// snapshot both validates the memo key and names the on-disk entry.
+fn decode_composed_cached_keyed(
+    path: &Path,
+    key: Option<&MemoryKey>,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    decode_composed_keyed(path, key, width, height, fit, cancelled, |natural| {
         if (natural.width, natural.height) == (width, height) {
             Some(natural)
         } else {
@@ -111,8 +136,24 @@ fn decode_composed(
     cancelled: &impl Fn() -> bool,
     compose: impl FnOnce(RgbaImage) -> Option<RgbaImage>,
 ) -> Result<RgbaImage, String> {
+    let meta = fs::metadata(path).ok();
+    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
+    decode_composed_keyed(path, key.as_ref(), width, height, fit, cancelled, compose)
+}
+
+fn decode_composed_keyed(
+    path: &Path,
+    key: Option<&MemoryKey>,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
+    compose: impl FnOnce(RgbaImage) -> Option<RgbaImage>,
+) -> Result<RgbaImage, String> {
     check_cancelled(cancelled)?;
-    let entry = entry_for(path).map(|base| composed_entry(&base, width, height, fit));
+    let entry = key
+        .and_then(entry_for)
+        .map(|base| composed_entry(&base, width, height, fit));
     if let Some(image) = entry.as_deref().and_then(read_entry) {
         check_cancelled(cancelled)?;
         return Ok(image);
@@ -167,15 +208,16 @@ fn memory() -> &'static Mutex<HashMap<MemoryKey, Arc<RgbaImage>>> {
     MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn memory_key(path: &Path) -> Option<MemoryKey> {
-    let meta = fs::metadata(path).ok()?;
+/// Identity of one source file from a single metadata snapshot. Both the in-process memo key
+/// and the on-disk entry name derive from this, so one access never stats the source twice.
+fn source_key(path: &Path, meta: &fs::Metadata) -> Option<MemoryKey> {
     let mtime_ns = meta
         .modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    let (dev, ino, ctime_ns) = file_identity(&meta);
+    let (dev, ino, ctime_ns) = file_identity(meta);
     let path_bytes = path.to_string_lossy();
     Some(MemoryKey {
         path_hash: fnv1a(0xcbf2_9ce4_8422_2325, path_bytes.as_bytes()),
@@ -262,12 +304,20 @@ pub fn decode_file_composed_shared_until(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Arc<RgbaImage>, String> {
     check_cancelled(cancelled)?;
-    let key = memory_key(path).map(|key| (key, width, height, fit_code(fit)));
+    let meta = fs::metadata(path).ok();
+    let source = meta.as_ref().and_then(|meta| source_key(path, meta));
+    let key = source.map(|key| (key, width, height, fit_code(fit)));
     if let Some(image) = key.and_then(|key| composed_memo_get(&key)) {
         return Ok(image);
     }
-    let image = Arc::new(decode_file_composed_cached_until(
-        path, width, height, fit, cancelled,
+    crate::check_size_limits(width, height)?;
+    let image = Arc::new(decode_composed_cached_keyed(
+        path,
+        source.as_ref(),
+        width,
+        height,
+        fit,
+        cancelled,
     )?);
     if let Some(key) = key {
         composed_memo_put(key, Arc::clone(&image));
@@ -279,11 +329,12 @@ pub fn decode_file_composed_shared_until(
 /// shared handle that every consumer can borrow. Other processes still reuse the on-disk entry
 /// produced by [`decode_file_cached`], so no consumer re-decodes the same pixels.
 pub fn decode_file_shared(path: &Path) -> Result<Arc<RgbaImage>, String> {
-    let key = memory_key(path);
+    let meta = fs::metadata(path).ok();
+    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
     if let Some(image) = key.as_ref().and_then(memory_get) {
         return Ok(image);
     }
-    let image = Arc::new(decode_file_cached(path)?);
+    let image = Arc::new(decode_file_cached_keyed(path, key.as_ref(), &|| false)?);
     if let Some(key) = key {
         memory_put(key, Arc::clone(&image));
     }
@@ -312,23 +363,15 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn entry_for(path: &Path) -> Option<PathBuf> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    let path_bytes = path.to_string_lossy();
-    let path_hash = fnv1a(0xcbf2_9ce4_8422_2325, path_bytes.as_bytes());
-    let (dev, ino, ctime_ns) = file_identity(&meta);
-    let mut key = fnv1a(path_hash, &meta.len().to_le_bytes());
-    key = fnv1a(key, &mtime.to_le_bytes());
-    key = fnv1a(key, &dev.to_le_bytes());
-    key = fnv1a(key, &ino.to_le_bytes());
-    key = fnv1a(key, &ctime_ns.to_le_bytes());
-    Some(cache_dir()?.join(format!("{path_hash:016x}-{key:016x}.rgba")))
+/// On-disk entry name for one source identity, hashed from the same snapshot that selects the
+/// in-process handle.
+fn entry_for(key: &MemoryKey) -> Option<PathBuf> {
+    let mut hash = fnv1a(key.path_hash, &key.len.to_le_bytes());
+    hash = fnv1a(hash, &key.mtime_ns.to_le_bytes());
+    hash = fnv1a(hash, &key.dev.to_le_bytes());
+    hash = fnv1a(hash, &key.ino.to_le_bytes());
+    hash = fnv1a(hash, &key.ctime_ns.to_le_bytes());
+    Some(cache_dir()?.join(format!("{:016x}-{hash:016x}.rgba", key.path_hash)))
 }
 
 fn cache_dir() -> Option<PathBuf> {
