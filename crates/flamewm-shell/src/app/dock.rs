@@ -32,6 +32,24 @@ const DRAG_OFF_PX: f32 = 48.0;
 /// tick, and the zero-window stamp revalidation stats every catalog dir and file, so an
 /// unthrottled check per tick would repeat that pass for every pointer-motion burst.
 const CATALOG_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Cap for the not-ready catalog poll backoff. Matches the visible clock's worst-case
+/// boundary (<=60s), so readiness pickup stays bounded by 60s even with a hidden clock,
+/// while a permanently failed warm spawn costs at most one early-out tick per minute
+/// instead of one per [`CATALOG_REFRESH_INTERVAL`].
+const CATALOG_NOT_READY_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Delay before the next not-ready catalog poll, given the polls already elapsed
+/// (0-based, like other retry counters in this crate): 5s, 10s, 20s, 40s, then capped
+/// at [`CATALOG_NOT_READY_MAX_INTERVAL`].
+fn catalog_not_ready_poll_interval(attempts: u32) -> std::time::Duration {
+    match attempts {
+        0 => CATALOG_REFRESH_INTERVAL,
+        1 => CATALOG_REFRESH_INTERVAL * 2,
+        2 => CATALOG_REFRESH_INTERVAL * 4,
+        3 => CATALOG_REFRESH_INTERVAL * 8,
+        _ => CATALOG_NOT_READY_MAX_INTERVAL,
+    }
+}
 
 /// A pinned slot pressed with the primary button; becomes a drag past `DRAG_START_PX`.
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +113,14 @@ pub(crate) struct DockStage {
     /// (e.g. a broken catalog dir) must log once per distinct error, not once per attempt
     /// forever; cleared on success so a later recurrence logs again.
     catalog_refresh_error: Option<String>,
+    /// Not-ready catalog polls elapsed so far; indexes
+    /// [`catalog_not_ready_poll_interval`]. Reset when the catalog becomes ready (and
+    /// wholesale when the dock is disabled, via `DockStage::default()`).
+    catalog_not_ready_attempts: u32,
+    /// Armed not-ready poll deadline stamped by `sync_dock`. `next_deadline` reports it
+    /// verbatim, so repeated wake computations cannot push the poll forward; `None`
+    /// before the first enabled sync, where the base interval is armed instead.
+    catalog_not_ready_deadline: Option<std::time::Instant>,
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
@@ -111,20 +137,27 @@ impl DockStage {
     /// the dock is enabled. Without it, an install/remove while idle stays invisible in pinned
     /// slots until some unrelated event happens to tick.
     ///
-    /// While the shared catalog is not ready, arm a bounded poll one interval out instead of
-    /// `None`: the warm worker completes the `OnceLock` without writing any wake byte, so the
-    /// readiness transition is otherwise picked up only by an unrelated tick. The visible clock
-    /// bounds that wait to its next boundary (<=60s), but a hidden clock (or game mode) arms no
-    /// clock deadline, leaving the wait unbounded on an idle desktop. The poll tick itself does
-    /// no stat scan while not ready (the gated revalidation in `sync_dock` still requires a
-    /// ready catalog and retains the 5s throttle), so this costs one early-out tick per interval
-    /// only until readiness, after which the regular rescan deadline above takes over.
+    /// While the shared catalog is not ready, arm a bounded poll instead of `None`: the
+    /// warm worker completes the `OnceLock` without writing any wake byte, so the readiness
+    /// transition is otherwise picked up only by an unrelated tick. The visible clock bounds
+    /// that wait to its next boundary (<=60s), but a hidden clock (or game mode) arms no
+    /// clock deadline, leaving the wait unbounded on an idle desktop. The poll backs off
+    /// exponentially (5s, 10s, 20s, 40s, capped at 60s; see
+    /// [`catalog_not_ready_poll_interval`]) so a permanently failed warm spawn costs at most
+    /// one early-out tick per minute, while readiness pickup stays bounded by the 60s cap.
+    /// The poll tick itself does no stat scan while not ready (the gated revalidation in
+    /// `sync_dock` still requires a ready catalog and retains the 5s throttle), so this
+    /// costs one early-out tick per backoff step only until readiness (which resets the
+    /// backoff in `sync_dock`), after which the regular rescan deadline above takes over.
     pub(crate) fn next_deadline(&self, dock_enabled: bool) -> Option<std::time::Instant> {
         if !dock_enabled {
             return None;
         }
         if flamewm_applications::ready_shared_application_catalog().is_none() {
-            return Some(std::time::Instant::now() + CATALOG_REFRESH_INTERVAL);
+            return Some(
+                self.catalog_not_ready_deadline
+                    .unwrap_or_else(|| std::time::Instant::now() + CATALOG_REFRESH_INTERVAL),
+            );
         }
         self.catalog_checked
             .map(|checked| checked + CATALOG_REFRESH_INTERVAL)
@@ -521,6 +554,10 @@ impl ShellLoop {
             .is_none_or(|at| now.duration_since(at) >= CATALOG_REFRESH_INTERVAL)
         {
             if let Some(shared) = flamewm_applications::ready_shared_application_catalog() {
+                // Ready: the not-ready poll backoff is spent; the regular 5s rescan
+                // deadline (`catalog_checked` below) takes over from here.
+                self.dock_stage.catalog_not_ready_attempts = 0;
+                self.dock_stage.catalog_not_ready_deadline = None;
                 // Stamp before the call so a persistent scan error cannot retry every tick.
                 self.dock_stage.catalog_checked = Some(now);
                 match shared
@@ -538,6 +575,22 @@ impl ShellLoop {
                         }
                     }
                 }
+            } else if self
+                .dock_stage
+                .catalog_not_ready_deadline
+                .is_none_or(|at| now >= at)
+            {
+                // Not ready: advance the poll backoff, but only once its armed deadline
+                // has passed, so unrelated early ticks cannot push the next poll (and
+                // readiness pickup) further out. While not ready `catalog_checked` is
+                // never stamped, so this gated block runs every tick and the deadline
+                // guard is what bounds the tick rate; the first enabled sync arms the
+                // base interval. No stat scan happens on this path.
+                let delay =
+                    catalog_not_ready_poll_interval(self.dock_stage.catalog_not_ready_attempts);
+                self.dock_stage.catalog_not_ready_deadline = Some(now + delay);
+                self.dock_stage.catalog_not_ready_attempts =
+                    self.dock_stage.catalog_not_ready_attempts.saturating_add(1);
             }
         }
         if self.dock_idle(changed, force, now) {
