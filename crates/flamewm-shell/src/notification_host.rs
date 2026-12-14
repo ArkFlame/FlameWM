@@ -218,7 +218,7 @@ mod icon_wait_tests {
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: impl std::fmt::Display) {
     use flamewm_session_core::diagnostics::{
-        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
+        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
