@@ -867,7 +867,7 @@ impl ExternalDrawableTarget {
     /// retained shown/ready marker must gate on this `Ok`.
     pub fn flush(&self) -> Result<(), String> {
         if self.session.is_null() {
-            return Ok(());
+            return Err("external flush requires a live session".to_string());
         }
         crate::surface_controller::flush_checked(unsafe { (*self.session).display })
     }
@@ -896,6 +896,9 @@ impl<'a> NativeDrawableRenderer<'a> {
         if let Some(xft) = self.app.xft.as_mut() {
             unsafe { xft.set_preferred_family(document.ui_font_family()) };
             return unsafe { xft.draw_text(x, y, color, size, weight, text) };
+        }
+        if self.app.backbuffer == 0 {
+            return Err("external draw_text requires a live backbuffer".to_string());
         }
         let pixel = unsafe { self.app.pixel_pub(color)? };
         unsafe { XSetForeground(self.app.display, self.app.gc, pixel) };
@@ -943,6 +946,9 @@ impl<'a> NativeDrawableRenderer<'a> {
         src_h: u32,
         dest: Rect,
     ) -> Result<(), String> {
+        if self.app.backbuffer == 0 {
+            return Err("rgba_blit requires a live backbuffer".to_string());
+        }
         let w = dest.width.round().max(1.0) as u32;
         let h = dest.height.round().max(1.0) as u32;
         let argb = crate::native::image::scale_and_premultiply(rgba8, src_w, src_h, w, h);
@@ -1017,8 +1023,12 @@ impl<'a> NativeDrawableRenderer<'a> {
     }
 
     /// Apply the rounded-corner shape mask for chrome-ready surfaces.
-    pub fn apply_shape(&mut self, document: &RuntimeDocument) {
+    /// Checked tail: the shape requests are queued, so success is only
+    /// reported once `flush_checked` succeeds; callers must gate any
+    /// retained chrome-ready marker on this `Ok`.
+    pub fn apply_shape(&mut self, document: &RuntimeDocument) -> Result<(), String> {
         unsafe { self.app.refresh_shape_mask(document) };
+        crate::surface_controller::flush_checked(self.app.display)
     }
 
     /// Checked paint tail: callers must gate any retained shown/ready
