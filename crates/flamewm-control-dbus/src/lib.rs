@@ -747,6 +747,10 @@ fn publish_with(
 }
 
 fn send_signal(pump: &BusPump, signal: &ControlSignal) -> FlameResult<()> {
+    // The wire copy stays: `encode_signal` owns the D-Bus vocabulary (flamewm-control-wire), and
+    // `Message` owns its serialized arguments once appended, so appending straight from
+    // `&ControlSignal` would duplicate that vocabulary here. This is the only deep copy on the
+    // send path: `append_wire_values` consumes `args` and only borrows each value while writing.
     let signal = encode_signal(signal);
     let mut message = Message::new_signal(OBJECT_PATH, &signal.interface, &signal.member)
         .map_err(|error| FlameError::invalid(&error))?;
