@@ -37,8 +37,7 @@ pub const NETWORK_VIEWPORT_HEIGHT: u32 = 140;
 pub const NETWORK_VISIBLE_ROWS: usize = {
     // `div_ceil` arithmetic spelled out: const evaluation must not depend on
     // the const-stability of `u32::div_ceil`.
-    let rows =
-        ((NETWORK_VIEWPORT_HEIGHT + NETWORK_ROW_PITCH - 1) / NETWORK_ROW_PITCH) as usize;
+    let rows = ((NETWORK_VIEWPORT_HEIGHT + NETWORK_ROW_PITCH - 1) / NETWORK_ROW_PITCH) as usize;
     if rows < NETWORK_SLOT_COUNT {
         rows
     } else {
