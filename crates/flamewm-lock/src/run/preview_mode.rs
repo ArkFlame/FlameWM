@@ -48,6 +48,11 @@ pub(super) fn preview_loop(
     username: &str,
     ribbons: bool,
 ) -> Result<(), String> {
+    // A preview entered from a reused library process must not render from
+    // probes cached before a lock/unlock transition (the binary entrypoint is
+    // a fresh process, so this is a no-op there). Preview takes no grab and
+    // never authenticates, so this cannot affect the lock boundary.
+    flamewm_session_core::invalidate_session_probes();
     let (width, height) = flamewm_ui_x11::root_geometry()?;
     let template = document::template()?;
     let mut runtime =
