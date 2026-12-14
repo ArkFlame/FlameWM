@@ -112,7 +112,7 @@ struct WakeOnDrop {
 impl Drop for WakeOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.stream.write(&[1]);
+            let _ = write_wake_byte(&self.stream);
         }
     }
 }
@@ -147,6 +147,25 @@ fn flush_pending_results(
         }
     }
     sent
+}
+
+/// Writes one wake byte to the nonblocking wake socket, classifying errors
+/// once for every sampler write site. Returns `true` only for errors that
+/// cannot self-heal on the retained, owned fd: the peer is gone
+/// (`BrokenPipe`) or the fd itself is invalid (`EBADF` and peers) — no code
+/// closes a live clone, so neither is a transient race worth respawning
+/// into. `WouldBlock` (EAGAIN on this `set_nonblocking` socket) means the
+/// buffer is already wake-readable, and `Interrupted` is retried in place
+/// rather than dropping the byte; both return `false`.
+fn write_wake_byte(writer: &UnixStream) -> bool {
+    loop {
+        match writer.write(&[1]) {
+            Ok(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
 }
 
 const SAMPLER_UNAVAILABLE: &str = "Process sampling unavailable; no samples collected";
@@ -265,7 +284,7 @@ pub fn run() -> Result<(), String> {
                 .recv_timeout(SETTINGS_BUDGET)
                 .unwrap_or_else(|_| SettingsSnapshot::new(0));
             if settings_tx.try_send(snapshot).is_ok() {
-                let _ = wake.stream.write(&[1]);
+                let _ = write_wake_byte(&wake.stream);
                 wake.armed = false;
             }
         });
@@ -356,8 +375,13 @@ pub fn run() -> Result<(), String> {
                     // `Action`/`VisiblePids` wait arms stay in `recv_timeout` without
                     // re-entering here. While hidden the gate parks on its condvar with no
                     // timer, so pending results add no timed wakeups there either.
-                    if flush_pending_results(&result_tx, &mut pending_results) {
-                        let _ = writer.write(&[1]);
+                    if flush_pending_results(&result_tx, &mut pending_results)
+                        && write_wake_byte(&writer)
+                    {
+                        worker_terminal_error.store(true, Ordering::Relaxed);
+                        queue_pending_result(&mut pending_results, SAMPLER_UNAVAILABLE.into());
+                        let _ = flush_pending_results(&result_tx, &mut pending_results);
+                        break;
                     }
                     // Drain, in channel order, everything queued during the previous walk (or
                     // while parked hidden, where the sleep loop never drains the channel) before
@@ -382,7 +406,15 @@ pub fn run() -> Result<(), String> {
                             Ok(WorkerMsg::Action(command)) => {
                                 queue_pending_result(&mut pending_results, command.execute());
                                 let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                let _ = writer.write(&[1]);
+                                if write_wake_byte(&writer) {
+                                    worker_terminal_error.store(true, Ordering::Relaxed);
+                                    queue_pending_result(
+                                        &mut pending_results,
+                                        SAMPLER_UNAVAILABLE.into(),
+                                    );
+                                    let _ = flush_pending_results(&result_tx, &mut pending_results);
+                                    break 'sampler;
+                                }
                             }
                             Ok(
                                 WorkerMsg::VisibilityChanged
@@ -409,32 +441,18 @@ pub fn run() -> Result<(), String> {
                     if worker_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
-                    if sender.try_send(snapshot).is_ok() {
-                        match writer.write(&[1]) {
-                            Ok(_) => (),
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::Interrupted
-                                ) => {}
-                            Err(_) => {
-                                // Terminal for this window: the retained wake
-                                // socket is the same for every respawn, so a
-                                // respawn would only rewrite the failure at the
-                                // 1 s gate. Latch it, report via the result
-                                // lane (drained after the snapshot lane, so it
-                                // overwrites the stopped/unavailable notice),
-                                // and exit; the drain must not respawn.
-                                worker_terminal_error.store(true, Ordering::Relaxed);
-                                queue_pending_result(
-                                    &mut pending_results,
-                                    SAMPLER_UNAVAILABLE.into(),
-                                );
-                                let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                break;
-                            }
-                        }
+                    if sender.try_send(snapshot).is_ok() && write_wake_byte(&writer) {
+                        // Terminal for this window: the retained wake socket
+                        // is the same for every respawn, so a respawn would
+                        // only rewrite the failure at the 1 s gate. Latch it,
+                        // report via the result lane (drained after the
+                        // snapshot lane, so it overwrites the
+                        // stopped/unavailable notice), and exit; the drain
+                        // must not respawn.
+                        worker_terminal_error.store(true, Ordering::Relaxed);
+                        queue_pending_result(&mut pending_results, SAMPLER_UNAVAILABLE.into());
+                        let _ = flush_pending_results(&result_tx, &mut pending_results);
+                        break;
                     }
                     // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
                     // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
@@ -474,7 +492,15 @@ pub fn run() -> Result<(), String> {
                             Ok(WorkerMsg::Action(command)) => {
                                 queue_pending_result(&mut pending_results, command.execute());
                                 let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                let _ = writer.write(&[1]);
+                                if write_wake_byte(&writer) {
+                                    worker_terminal_error.store(true, Ordering::Relaxed);
+                                    queue_pending_result(
+                                        &mut pending_results,
+                                        SAMPLER_UNAVAILABLE.into(),
+                                    );
+                                    let _ = flush_pending_results(&result_tx, &mut pending_results);
+                                    break 'sampler;
+                                }
                             }
                             // A hide interrupts the wait at once and parks with no timer; an uncover
                             // releases the same wait, so the next sample is taken now, not up to 1 s
