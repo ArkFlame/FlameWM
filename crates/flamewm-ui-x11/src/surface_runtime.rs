@@ -372,10 +372,27 @@ impl SurfaceRuntime {
         if trace.is_none() && self.requested_geometry.get(&surface) == Some(&request) {
             // The controller can destroy a surface without pruning this
             // runtime's mirrors (pump close path), so a repeat hit must
-            // still prove the surface is live before reporting Ok.
-            self.retained_device_size(surface)
+            // still prove the surface is live before reporting Ok. It must
+            // also prove the retained rect still equals the request: an
+            // external configure/resize can move or resize the window
+            // while the mirror still equals the request, and reporting Ok
+            // then would leave the window at the external geometry while
+            // the caller (e.g. the lock fallback surface, which assigns
+            // its own rect from this Ok without re-reading) believes the
+            // request was applied. A mismatch falls through to the
+            // controller dispatch below, which re-applies the request.
+            let retained = self
+                .retained_device_rect(surface)
                 .map_err(UiBackendError::Renderer)?;
-            return Ok(());
+            let applied = flamewm_render_core::Rect::new(
+                x as f32,
+                y as f32,
+                width.max(1) as f32,
+                height.max(1) as f32,
+            );
+            if retained == applied {
+                return Ok(());
+            }
         }
         let role_label = self
             .controller
@@ -742,8 +759,19 @@ impl SurfaceRuntime {
     /// any memo entry or layout use, so a stale cell can never produce a memo
     /// hit for a dead surface.
     fn retained_device_size(&mut self, surface: SurfaceHandle) -> Result<(f32, f32), String> {
+        self.retained_device_rect(surface)
+            .map(|rect| (rect.width, rect.height))
+    }
+
+    /// Full retained rect companion to `retained_device_size`: same
+    /// liveness proof and dead-mirror pruning, but keeps the origin so
+    /// callers can compare the whole rect, not just the size.
+    fn retained_device_rect(
+        &mut self,
+        surface: SurfaceHandle,
+    ) -> Result<flamewm_render_core::Rect, String> {
         match self.controller.surface_device_rect(surface.0) {
-            Ok(rect) => Ok((rect.width, rect.height)),
+            Ok(rect) => Ok(rect),
             Err(error) => {
                 // Dead surface (e.g. controller-side pump close): its mirrors
                 // can never be read successfully again, so prune them here
