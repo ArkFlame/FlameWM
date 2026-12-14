@@ -1,5 +1,49 @@
 use super::*;
 
+/// Minimum spacing between repeated Bluetooth discovery starts for one outstanding
+/// request. The requested flag alone used to suppress every repeat, which also hid a
+/// genuinely stale request; retrying at most once per window keeps the bounded mutation
+/// queue protected without permanent suppression.
+const BLUETOOTH_START_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+std::thread_local! {
+    /// Snapshot identity and when its last discovery start was accepted by the queue.
+    /// Module-local because the snapshot carries no general-purpose enqueue timestamp;
+    /// keying on the snapshot address keeps separate helper instances independent.
+    static BLUETOOTH_START_ENQUEUED: std::cell::Cell<Option<(usize, std::time::Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn bluetooth_snapshot_identity(snapshot: &QuickControlSnapshot) -> usize {
+    std::ptr::from_ref(snapshot) as usize
+}
+
+fn bluetooth_start_recently_enqueued(snapshot: &QuickControlSnapshot) -> bool {
+    let identity = bluetooth_snapshot_identity(snapshot);
+    BLUETOOTH_START_ENQUEUED.with(|cell| {
+        cell.get().is_some_and(|(enqueued_for, at)| {
+            enqueued_for == identity && at.elapsed() < BLUETOOTH_START_RETRY_WINDOW
+        })
+    })
+}
+
+fn record_bluetooth_start_enqueued(snapshot: &QuickControlSnapshot) {
+    let identity = bluetooth_snapshot_identity(snapshot);
+    BLUETOOTH_START_ENQUEUED.with(|cell| cell.set(Some((identity, std::time::Instant::now()))));
+}
+
+fn clear_bluetooth_start_fence(snapshot: &QuickControlSnapshot) {
+    let identity = bluetooth_snapshot_identity(snapshot);
+    BLUETOOTH_START_ENQUEUED.with(|cell| {
+        if cell
+            .get()
+            .is_some_and(|(enqueued_for, _)| enqueued_for == identity)
+        {
+            cell.set(None);
+        }
+    });
+}
+
 fn cancel_network_secret(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
@@ -38,10 +82,12 @@ fn toggle_audio_raise(
 }
 
 /// Bluetooth discovery for a visible-tab episode: start once the Bluetooth tab is
-/// showing (skipped while the snapshot already reports discovering or a start is
-/// already in flight via `bluetooth_discovery_requested`), stop when the episode
-/// ends. The backend dedups a repeated start or stop as a second line of defence;
-/// the requested flag is cleared when a snapshot confirms discovery.
+/// showing (skipped while the snapshot already reports discovering), stop when the
+/// episode ends. While a start is outstanding (`bluetooth_discovery_requested` and
+/// the snapshot still inactive), repeats are fenced to one per
+/// [`BLUETOOTH_START_RETRY_WINDOW`] so the bounded queue is protected but a stale
+/// request still retries. The backend dedups a repeated start or stop as a second
+/// line of defence; the requested flag is cleared when a snapshot confirms discovery.
 fn set_bluetooth_discovery(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
@@ -53,15 +99,18 @@ fn set_bluetooth_discovery(
             || snapshot.system.bluetooth.blocked
             || snapshot.system.bluetooth.discovering
         {
+            // Active (or unusable): the outstanding start, if any, is settled.
+            clear_bluetooth_start_fence(snapshot);
             return;
         }
-        snapshot.bluetooth_discovery_requested = true;
+        if snapshot.bluetooth_discovery_requested && bluetooth_start_recently_enqueued(snapshot) {
+            return;
+        }
     } else {
         // Nothing to stop: not discovering per snapshot and no start in flight.
         if !snapshot.system.bluetooth.discovering && !snapshot.bluetooth_discovery_requested {
             return;
         }
-        snapshot.bluetooth_discovery_requested = false;
     }
     let request = ControlRequest::SystemAction {
         action: flamewm_api::system::SystemAction::SetBluetoothDiscovering { discovering },
@@ -70,9 +119,18 @@ fn set_bluetooth_discovery(
     // The requested flag must only reflect a request the queue accepted:
     // a full/closed queue drops it (counted in enqueue_action), and a stale
     // true flag would then suppress the stop path's retry logic.
-    if crate::control_actions::enqueue_action(dispatcher, request).is_none() {
-        // Start not queued -> not requested; stop not queued -> still requested.
-        snapshot.bluetooth_discovery_requested = !discovering;
+    let queued = crate::control_actions::enqueue_action(dispatcher, request).is_some();
+    if discovering {
+        snapshot.bluetooth_discovery_requested = queued;
+        if queued {
+            record_bluetooth_start_enqueued(snapshot);
+        } else {
+            clear_bluetooth_start_fence(snapshot);
+        }
+    } else {
+        // Stop not queued -> still requested, so the next stop event retries.
+        snapshot.bluetooth_discovery_requested = !queued;
+        clear_bluetooth_start_fence(snapshot);
     }
 }
 
