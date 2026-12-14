@@ -242,8 +242,8 @@ impl ShellSurfaces {
 
     /// Every native panel surface handle, primary first.
     #[must_use]
-    pub fn panel_handles(&self) -> Vec<SurfaceHandle> {
-        self.panels.iter().map(|record| record.panel).collect()
+    pub fn panel_handles(&self) -> impl Iterator<Item = SurfaceHandle> + '_ {
+        self.panels.iter().map(|record| record.panel)
     }
 
     /// Resolve the output that originated input on a shell surface.
