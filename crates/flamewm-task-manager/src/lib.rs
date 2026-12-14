@@ -184,6 +184,23 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
     }
 }
 
+/// Retained ingredients for (re)spawning the sampler worker. Kept by the UI only
+/// while every spawn attempt fails, so a transient thread-exhaustion at startup
+/// can recover on a later wake drain instead of leaving sampling unavailable for
+/// the process life. On a successful spawn the state is dropped at once: the
+/// worker owns its clones, and dropping the retained snapshot sender preserves
+/// the channel-disconnect detection for a sampler that later dies.
+struct SamplerSpawn {
+    sender: mpsc::SyncSender<model::Snapshot>,
+    result_tx: mpsc::SyncSender<String>,
+    action_rx: Arc<std::sync::Mutex<mpsc::Receiver<WorkerMsg>>>,
+    writer: UnixStream,
+    active: Arc<AtomicBool>,
+    gate: Arc<sample_gate::SampleGate>,
+    hidden: Arc<AtomicBool>,
+    unfocused: Arc<AtomicBool>,
+}
+
 pub fn run() -> Result<(), String> {
     // Settings are not needed for the first frame: paint the defaults at once and swap in the live
     // snapshot (and its window backdrop) from the wake socket when the worker answers.
@@ -261,9 +278,31 @@ pub fn run() -> Result<(), String> {
     let worker_unfocused = Arc::clone(&unfocused);
     let event_unfocused = Arc::clone(&unfocused);
     // One sampler exists only while this window is open; never a permanent desktop daemon.
-    let worker = std::thread::Builder::new()
-        .name("flamewm-task-manager-sampler".into())
-        .spawn(move || {
+    // The spawn ingredients stay in `SamplerSpawn` so a failed attempt can be retried
+    // from the wake drain (see there) instead of being one-shot for the process life.
+    let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
+    let spawn_state = SamplerSpawn {
+        sender: sender.clone(),
+        result_tx: result_tx.clone(),
+        action_rx: Arc::clone(&action_rx),
+        writer,
+        active,
+        gate: worker_gate,
+        hidden: worker_hidden,
+        unfocused: worker_unfocused,
+    };
+    let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
+        let sender = state.sender.clone();
+        let result_tx = state.result_tx.clone();
+        let action_rx = Arc::clone(&state.action_rx);
+        let writer = state.writer.try_clone()?;
+        let active = Arc::clone(&state.active);
+        let worker_gate = Arc::clone(&state.gate);
+        let worker_hidden = Arc::clone(&state.hidden);
+        let worker_unfocused = Arc::clone(&state.unfocused);
+        std::thread::Builder::new()
+            .name("flamewm-task-manager-sampler".into())
+            .spawn(move || {
             let mut sampler = model::Sampler::default();
             // Worker-local visible-row set (no lock needed: only this thread reads it at
             // `collect_gated` and only this thread's recv loop writes it). `None` until the
@@ -303,7 +342,11 @@ pub fn run() -> Result<(), String> {
                 // rechecks PID+start-time, so an operation whose target exited meanwhile is
                 // rejected there exactly as it was from the post-sample wait.
                 loop {
-                    match action_rx.try_recv() {
+                    match action_rx
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .try_recv()
+                    {
                         Ok(WorkerMsg::VisiblePids(pids)) => {
                             visible_pids = Some(pids.into_iter().collect());
                         }
@@ -369,7 +412,12 @@ pub fn run() -> Result<(), String> {
                     if remaining.is_zero() {
                         break;
                     }
-                    let received = action_rx.recv_timeout(remaining);
+                    // Only this worker ever locks the receiver, so holding the guard
+                    // across the timed wait blocks nobody in the UI.
+                    let received = action_rx
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .recv_timeout(remaining);
                     match received {
                         // Process operations may block, but only on this sampler worker.
                         // The caller-selected PID/start-time pair is checked by the operation.
@@ -405,22 +453,31 @@ pub fn run() -> Result<(), String> {
                     }
                 }
             }
-        });
+            })
+    };
     // A refused sampler thread leaves an empty table; the window still runs instead of the
     // process aborting on a spawn failure. Say so in the window at once, not only on stderr:
-    // no wake byte may ever arrive to trigger the drain below.
-    let worker = match worker {
-        Ok(worker) => Some(worker),
+    // no wake byte may ever arrive to trigger the drain below. The spawn state is kept
+    // only on failure, for the bounded wake-drain retry; on success it is dropped so
+    // the worker is the snapshot channel's only sender. The warned flag is a resettable
+    // cell rather than a `OnceLock`, which cannot be re-armed after a successful spawn.
+    let mut sampler_spawn = Some(spawn_state);
+    let sampler_spawn_warned = Rc::new(Cell::new(false));
+    let worker = match spawn_sampler(sampler_spawn.as_ref().expect("spawn state just built")) {
+        Ok(worker) => {
+            sampler_spawn = None;
+            Some(worker)
+        }
         Err(error) => {
-            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if WARNED.set(()).is_ok() {
-                eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
-            }
+            sampler_spawn_warned.set(true);
+            eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
             app.message = SAMPLER_UNAVAILABLE.into();
             let _ = app.paint(&mut document);
             None
         }
     };
+    let sampler_spawn_retry = Rc::new(RefCell::new(sampler_spawn));
+    let sampler_handle = Rc::new(RefCell::new(worker));
     let queue = Rc::new(RefCell::new(receiver));
     // Whether any snapshot reached the UI, so a disconnected sampler that never
     // sampled is reported as unavailable rather than as showing a last sample.
