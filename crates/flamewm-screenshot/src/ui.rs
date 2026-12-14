@@ -673,14 +673,31 @@ fn label_origin(r: Rect, label_width: u32, screen_w: u32) -> (i16, i16) {
 
 /// Border geometry for a selection: the X11 rectangle is inclusive, so the last row and column
 /// stay inside the selected pixels even for a one-pixel drag.
+///
+/// X11 requests carry signed 16-bit coordinates and unsigned 16-bit sizes. Clamp every field into
+/// that range instead of letting `as` wrap it: representable selections (every normal root) are
+/// unchanged, and an extreme one draws a clipped border rather than one at a wrapped position.
 #[must_use]
 fn border_rect(r: Rect) -> Rectangle {
     Rectangle {
-        x: r.x as i16,
-        y: r.y as i16,
-        width: r.w.saturating_sub(1) as u16,
-        height: r.h.saturating_sub(1) as u16,
+        x: clamp_i16(i64::from(r.x)),
+        y: clamp_i16(i64::from(r.y)),
+        width: u16::try_from(r.w.saturating_sub(1)).unwrap_or(u16::MAX),
+        height: u16::try_from(r.h.saturating_sub(1)).unwrap_or(u16::MAX),
     }
+}
+
+/// `r` grown by one pixel on each side for repainting the border and label, or `None` when a field
+/// would overflow its type. An extreme selection is skipped rather than wrapped into a repaint of
+/// unrelated pixels.
+#[must_use]
+fn expanded_rect(r: Rect) -> Option<Rect> {
+    Some(Rect {
+        x: r.x.checked_sub(1)?,
+        y: r.y.checked_sub(1)?,
+        w: r.w.checked_add(2)?,
+        h: r.h.checked_add(2)?,
+    })
 }
 
 /// Draws the shaded backdrop, the bright selection, its border and the `W x H` label.
@@ -697,12 +714,9 @@ fn draw_selection<C: Connection>(
         o.repaint()?;
     } else {
         for r in [previous, selection].into_iter().flatten() {
-            o.repaint_rect(Rect {
-                x: r.x - 1,
-                y: r.y - 1,
-                w: r.w + 2,
-                h: r.h + 2,
-            })?;
+            if let Some(expanded) = expanded_rect(r) {
+                o.repaint_rect(expanded)?;
+            }
         }
         if let Some(r) = previous.filter(|_| pens.text != 0) {
             let width = label_width(&label_text(r));
