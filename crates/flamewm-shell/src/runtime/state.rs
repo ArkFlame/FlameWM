@@ -174,12 +174,8 @@ impl ShellRuntime {
             workspaces: take(&mut self.dirty.workspaces, DomainKind::Workspaces),
             panels: take(&mut self.dirty.panels, DomainKind::Panels),
             system: take(&mut self.dirty.system, DomainKind::System),
-            applications: false,
+            applications: take(&mut self.dirty.applications, DomainKind::Applications),
         };
-        // No application signal is owned by this reconciliation path; keep
-        // the flag consumed if a producer marks it before a future snapshot
-        // contract is added.
-        self.dirty.applications = false;
         changed
     }
 
