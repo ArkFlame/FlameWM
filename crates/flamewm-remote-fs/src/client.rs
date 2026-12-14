@@ -634,7 +634,12 @@ fn list_stream(
             ReadEvent::Eof => break,
         }
     }
-    // No prefix marker means the remote shell skipped the link probe; list the rows without link resolution.
+    // No marker in the received bytes (and the bound in `split_link_prefix_bounded_from`
+    // never fired, or `links` would be `Some`): the producer emits the marker
+    // unconditionally after `find`, so this is a truncated or non-conforming stream.
+    // Remember that for the gate after the status check; the tail rows below are still
+    // parsed first so a nonzero exit keeps its classified error.
+    let marker_seen = links.is_some();
     let known = links.unwrap_or_default();
     for line in carry[start..].split(|&b| b == b'\n') {
         if let Err(e) = ensure_listing_room(total + page.len()) {
@@ -659,6 +664,15 @@ fn list_stream(
             sh.pool.drop_key(&key);
         }
         return Err(err);
+    }
+    // Status 0 with no marker seen: the unconditional prefix marker never arrived, so
+    // the stream was cut short (or the remote shell produced different output). Fail
+    // instead of completing — and caching — a listing that may be truncated or empty.
+    if !marker_seen {
+        return Err(Error::Remote {
+            status: 0,
+            message: "directory listing ended before the link-prefix marker".into(),
+        });
     }
     if !page.is_empty() {
         let chunk: Arc<[Entry]> = Arc::from(page);
