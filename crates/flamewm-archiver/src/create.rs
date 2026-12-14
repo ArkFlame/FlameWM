@@ -65,7 +65,7 @@ fn create_inner(
     // Pass 1 (metadata only, no retained `Source` list): exact totals for the reporter.
     // Pass 2 re-walks with `symlink_metadata` per entry; the extra stat per file buys
     // O(depth + widest directory) memory instead of O(tree) for large inputs.
-    let totals = count(inputs)?;
+    let totals = count_inputs(inputs)?;
     let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let partial = partial_path(out);
     let mut summary = Summary {
@@ -84,30 +84,6 @@ fn create_inner(
     }
 }
 
-/// Exact totals from a metadata-only walk; nothing per-file is retained.
-struct Totals {
-    bytes: u64,
-    entries: usize,
-    skipped: usize,
-}
-
-fn count(inputs: &[PathBuf]) -> Result<Totals> {
-    let walk = Walk::new(inputs)?;
-    let (mut bytes, mut entries) = (0u64, 0usize);
-    for source in walk.by_ref() {
-        let source = source?;
-        entries += 1;
-        if !source.is_dir {
-            bytes += source.size;
-        }
-    }
-    Ok(Totals {
-        bytes,
-        entries,
-        skipped: walk.skipped,
-    })
-}
-
 /// Walks `inputs` without following symlinks. Returns the sources and the skipped-entry count.
 ///
 /// Kept for callers that need the slice (`edit`, `sevenz`); `create_inner` streams instead.
@@ -119,8 +95,10 @@ pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
 
 /// Exact per-kind totals from a metadata-only streaming walk; nothing per-file is retained.
 ///
-/// Shared by `edit` (sizing added inputs) and `sevenz` (creation totals) so every caller counts
-/// inputs with the same [`Walk`] semantics as [`collect`].
+/// Shared by `create_inner` (which reads only `bytes`/`entries`/`skipped`), `edit` (sizing
+/// added inputs) and `sevenz` (creation totals) so every caller counts inputs with the same
+/// [`Walk`] semantics as [`collect`]. `entries` counts all yielded dirs and files
+/// (`entries == dirs + files`); `bytes` sums file sizes only.
 pub(crate) struct InputTotals {
     pub(crate) bytes: u64,
     pub(crate) entries: usize,
