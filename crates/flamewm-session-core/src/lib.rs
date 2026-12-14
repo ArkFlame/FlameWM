@@ -270,6 +270,7 @@ pub(crate) struct SessionProbeCache {
     pub(crate) gnome_keyring: Option<ProbeEntry<Option<std::ffi::OsString>, bool>>,
     pub(crate) kde_plugin: Option<ProbeEntry<String, bool>>,
     pub(crate) breeze_scheme: Option<ProbeEntry<std::path::PathBuf, Option<String>>>,
+    pub(crate) gtk3_theme: Option<ProbeEntry<appearance::Gtk3ThemeKey, Option<&'static str>>>,
 }
 
 pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
@@ -282,15 +283,12 @@ pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
 /// reusing a pre-transition backend/plugin decision; a fresh probe is then
 /// taken (fail-open: a miss resolves to the same value an uncached probe
 /// would return, never to a fabricated one).
+///
+/// The whole cache is reset rather than field by field: every probe slot has
+/// exactly one invalidation owner, so a newly added slot cannot be left stale
+/// after a transition.
 pub fn invalidate_session_probes() {
-    {
-        let mut cache = lock_or_recover(session_probe_cache());
-        cache.kwallet = None;
-        cache.gnome_keyring = None;
-        cache.kde_plugin = None;
-        cache.breeze_scheme = None;
-    }
-    crate::appearance::invalidate_gtk3_theme_probe();
+    *lock_or_recover(session_probe_cache()) = SessionProbeCache::default();
 }
 
 /// Resolve only when the request differs from the applied theme. A confirmed steady request
