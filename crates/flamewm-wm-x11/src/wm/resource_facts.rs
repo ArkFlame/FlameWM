@@ -19,7 +19,7 @@ fn policy_rect(rect: crate::geometry::Rect) -> PolicyRect {
 
 fn window_view(state: &ManagedClient, active: Option<Window>) -> WindowView {
     WindowView {
-        mapped: fact(Some(state.frame_mapped)),
+        mapped: fact(Some(state.frame_map.is_mapped())),
         // Visibility (minimise and workspace lag) is not validated yet.
         visible: Fact::Unknown,
         focused: fact(Some(active == Some(state.client))),

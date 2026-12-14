@@ -64,7 +64,7 @@ impl<C: Connection> Wm<'_, C> {
         };
         let outer = state.outer;
         let geometry_ok = state.is_fullscreen()
-            && state.frame_mapped
+            && state.frame_map.is_mapped()
             && !self.switcher.is_open()
             && self.output_covered_by(outer);
         let want = geometry_ok && self.client_is_opaque(client);

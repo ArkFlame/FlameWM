@@ -11,6 +11,24 @@ use crate::geometry::Rect;
 use crate::size_hints::ClientSizeHints;
 use flamewm_integrations_linux::icons::IconKey;
 
+/// Authoritative server-side frame map state: what the WM last requested from
+/// the X server. Transitions go through `wm::window_ops::set_frame_mapped`, which
+/// pairs them with the expected-unmap count; workspace and minimize state lag
+/// mid-flight and are never a substitute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameMap {
+    #[default]
+    Unmapped,
+    Mapped,
+}
+
+impl FrameMap {
+    #[must_use]
+    pub fn is_mapped(self) -> bool {
+        matches!(self, Self::Mapped)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedClient {
     pub client: Window,
@@ -49,9 +67,9 @@ pub struct ManagedClient {
     /// Edge-tile resize result for a snapped client; valid only while the placement still matches.
     pub snap_resize: Option<SnapResize>,
     pub ignore_unmap: u8,
-    /// Whether the WM last sent the frame a map (true) or an unmap (false) request. This is the
+    /// Whether the WM last sent the frame a map or an unmap request. This is the
     /// real server-side state, not the workspace or minimize state, which lags mid-flight.
-    pub frame_mapped: bool,
+    pub frame_map: FrameMap,
     pub kind: WindowKind,
     /// All-control hover target: `Some` when the pointer is inside the
     /// titlebar over a control button, else `None`. Motion feeds it;

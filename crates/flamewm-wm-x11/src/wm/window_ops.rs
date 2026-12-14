@@ -1,7 +1,8 @@
 use super::*;
+use crate::client::FrameMap;
 
 /// Why the frame's server-side mapped state changes. Every write to
-/// `ManagedClient::frame_mapped` in the WM modules goes through
+/// `ManagedClient::frame_map` in the WM modules goes through
 /// [`set_frame_mapped`], which keeps the expected-unmap count paired with the
 /// request that produced the notify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub(super) enum FrameMapReason {
     KnownUnmapped,
 }
 
-/// Single authority for `ManagedClient::frame_mapped`.
+/// Single authority for `ManagedClient::frame_map`.
 ///
 /// `UnmapRequested` adds the one `UnmapNotify` the WM must expect; it is the
 /// only place a count is added, so a stale count cannot outlive a request.
@@ -31,13 +32,13 @@ pub(super) fn set_frame_mapped(state: &mut ManagedClient, mapped: bool, reason: 
             FrameMapReason::MapRequested,
             "only a successful map request can mark a frame mapped"
         );
-        state.frame_mapped = true;
+        state.frame_map = FrameMap::Mapped;
         return;
     }
     match reason {
         FrameMapReason::UnmapRequested => {
             debug_assert!(
-                state.frame_mapped,
+                state.frame_map.is_mapped(),
                 "unmapping an already-unmapped frame would strand an ignore_unmap count"
             );
             state.ignore_unmap = state.ignore_unmap.saturating_add(1);
@@ -46,10 +47,10 @@ pub(super) fn set_frame_mapped(state: &mut ManagedClient, mapped: bool, reason: 
         | FrameMapReason::ExternalUnmap
         | FrameMapReason::KnownUnmapped => {}
         FrameMapReason::MapRequested => {
-            debug_assert!(mapped, "a map request cannot clear frame_mapped");
+            debug_assert!(mapped, "a map request cannot clear the frame map");
         }
     }
-    state.frame_mapped = false;
+    state.frame_map = FrameMap::Unmapped;
 }
 
 impl<C: Connection> Wm<'_, C> {
@@ -285,7 +286,7 @@ impl<C: Connection> Wm<'_, C> {
             if state.minimized {
                 return Ok(());
             }
-            if state.frame_mapped {
+            if state.frame_map.is_mapped() {
                 self.conn.unmap_window(state.frame)?;
                 set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
@@ -294,7 +295,7 @@ impl<C: Connection> Wm<'_, C> {
         // `minimized` is the last successfully published state: publish reads it to emit
         // `_NET_WM_STATE_HIDDEN`, but any failure below rolls it back (and restores the
         // active window) so the early return in `minimize` cannot strand the client
-        // unmapped yet unpublished. A retry skips the unmap via `frame_mapped`.
+        // unmapped yet unpublished. A retry skips the unmap via `frame_map`.
         self.mark_windows();
         let was_active = self.active == Some(client);
         let published = self
@@ -369,7 +370,7 @@ impl<C: Connection> Wm<'_, C> {
             (state.frame, visible)
         };
         // Mapping the frame produces no UnmapNotify, so no ignore count is added here.
-        // Record `frame_mapped` only after the server request succeeds, so a
+        // Record `frame_map` only after the server request succeeds, so a
         // failed map leaves the flag matching the still-unmapped frame.
         // The invisible path issues no unmap: the frame is already unmapped
         // while minimized, so there is no notify to ignore and no count to add.

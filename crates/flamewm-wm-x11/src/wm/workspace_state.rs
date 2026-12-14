@@ -52,7 +52,7 @@ pub(super) fn desktop_names_match(names: &[u8], count: usize) -> bool {
 }
 
 /// Mapping a frame is necessary only when its server-side state differs from the wanted one.
-/// `before` is `ManagedClient::frame_mapped` (what the WM last requested), never the
+/// `before` is whether `ManagedClient::frame_map` is mapped (what the WM last requested), never the
 /// workspace-derived visibility, which is false mid-flight while the frame is still mapped.
 /// A hidden frame must not accumulate unmatched `ignore_unmap` counts.
 pub(super) fn frame_visibility_delta(before: bool, after: bool) -> Option<bool> {
