@@ -39,7 +39,8 @@ pub struct Stats {
     /// without being sent, so `captured` is a grab count, not a hand-off count. The same
     /// holds for a grab that straddles the recording deadline: the worker only re-checks
     /// `stop`/`pipeline_stop` after the grab, so the frame is queued and counted here,
-    /// and the writer then discards it before its first chunk (see `dropped`).
+    /// and the writer then discards it before its first chunk because its
+    /// `captured_at` is at or after the deadline (see `dropped`).
     pub captured: u64,
     /// Frames the writer wrote in full. Incremented only after `write_frame` completes a
     /// whole frame; a partial final frame is counted in `captured` but never here. Every
@@ -52,16 +53,16 @@ pub struct Stats {
     /// successor captured and queued while a truncated final frame was being written), so
     /// neither `captured == written + dropped` nor "`truncated` implies
     /// `captured == written + 1`" holds in general. On a plain deadline expiry with no stop
-    /// or write error, a queued frame received before the deadline is written and counted,
-    /// so then `captured == written` and `truncated` is false; but a frame grabbed and
-    /// queued before the deadline yet received after it is aborted by `write_frame` before
-    /// its first chunk, discarded uncounted (in `captured`, not `written`, not `dropped`)
-    /// with `truncated` still false. That discard is by design, not an accounting leak:
-    /// `Image` carries no capture timestamp and `FrameSource` returns a bare `Image`, so
-    /// the writer cannot tell a grab that completed before the deadline from one that
-    /// straddled it, and the deadline is a write-side bound -- no frame bytes are written
-    /// at or after it. Flushing such a frame would also re-open the unbounded trickle
-    /// write past the deadline that `write_frame`'s deadline check exists to close.
+    /// or write error, `captured == written` and `truncated` is false, except for a
+    /// straddler whose grab completed at or after the deadline (`captured_at >= deadline`):
+    /// such a frame, queued before the deadline but received after it, is aborted by
+    /// `write_frame` before its first chunk and discarded uncounted (in `captured`, not
+    /// `written`, not `dropped`) with `truncated` still false -- by design, not an
+    /// accounting leak. A queued frame whose grab completed before the deadline but which
+    /// is received after it is instead flushed: written in full and counted, because the
+    /// deadline bounds capture, not the drain of one already-grabbed frame. The flush
+    /// decision is made once, at frame start; a frame started before the deadline still
+    /// aborts mid-write when the deadline passes, so the trickle bound is preserved.
     pub dropped: u64,
     /// `stop` ended the final frame after at least one byte of it reached the sink, so
     /// some of its bytes are already there: it is excluded from `written`, and such a
@@ -378,11 +379,10 @@ where
             // Exit paths for the queued frame (channel capacity one, so at most one):
             // deadline, source end or worker exit drops the sender and `recv` below
             // still yields that frame first, so it is written and counted before the
-            // disconnect `Err` ends the loop -- unless the deadline already passed, in
-            // which case `write_frame` aborts it before its first chunk (see below). That
-            // abort is the deadline acting as a write-side bound: frames carry no capture
-            // timestamp, so a frame whose grab completed before the deadline but which is
-            // received after it is discarded exactly like one whose grab straddled it.
+            // disconnect `Err` ends the loop -- also when the deadline already passed
+            // but the grab completed before it (`captured_at < deadline`, flushed
+            // below). Only a straddler (`captured_at >= deadline`) is aborted by
+            // `write_frame` before its first chunk.
             // `stop` (top of loop, after `recv`, or mid-`write_frame`) discards it
             // uncounted by design; after a truncated
             // frame a queued successor must also be discarded, since writing it
@@ -413,7 +413,21 @@ where
                     // The worker publishes its deadline before capturing the first frame, so a
                     // frame received here always has one; `None` (unreachable) means no abort.
                     let frame_deadline = shared_deadline.get().copied();
-                    match write_frame(sink, &frame.rgba, stop, frame_deadline) {
+                    // Flush decision, once at frame start: a frame grabbed before the
+                    // deadline but received after it is written in full (deadline
+                    // lifted for this frame only; stop and the stall bound in
+                    // `write_frame` still apply). A frame started before the deadline
+                    // keeps it, so a mid-write deadline still aborts; a straddler
+                    // (`captured_at >= deadline`) keeps it too and aborts pre-chunk.
+                    let write_deadline = match frame_deadline {
+                        Some(deadline)
+                            if frame.captured_at < deadline && Instant::now() >= deadline =>
+                        {
+                            None
+                        }
+                        other => other,
+                    };
+                    match write_frame(sink, &frame.rgba, stop, write_deadline) {
                         // Stop or the recording deadline landed mid-frame: drop the frame
                         // uncounted and unrecycled, matching the stop break above; the worker
                         // exits on the same flag/deadline. Only bytes of this frame that
@@ -640,9 +654,16 @@ impl FrameSource for ScreencopyFrames {
     }
 
     fn next_frame_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, String> {
-        self.session
+        // Screencopy completion is observed here, at return; restamp so the
+        // writer's deadline flush decision uses grab-completion time, not the
+        // timestamp the session happened to set at buffer construction.
+        Ok(self
+            .session
             .capture_region_until(stop, self.rect, self.size)?
-            .transpose()
+            .map(|mut image| {
+                image.captured_at = Instant::now();
+                image
+            }))
     }
 
     fn recycle(&mut self, image: Image) {

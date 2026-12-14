@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
@@ -94,6 +95,10 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// When the grab completed (server reply received), before local pixel
+    /// conversion. The recording writer compares this with its deadline to
+    /// tell a frame grabbed in time but received late from a straddler.
+    pub captured_at: Instant,
 }
 
 /// Limit one raw buffer to 128 MiB (enough for an 8K UHD RGBA frame).
@@ -379,6 +384,9 @@ pub fn decode_ximage<C: Connection>(
         width,
         height,
         rgba,
+        // No grab reply is in scope here; direct callers get construction time.
+        // Grab paths restamp this to the reply-completion instant.
+        captured_at: Instant::now(),
     })
 }
 
@@ -442,6 +450,9 @@ pub fn decode_ximage_owned<C: Connection>(
             width,
             height,
             rgba: data,
+            // As in `decode_ximage`: construction time for direct callers;
+            // grab paths restamp this to the reply-completion instant.
+            captured_at: Instant::now(),
         });
     }
     decode_ximage(conn, screen, depth, width, height, &data)
@@ -589,7 +600,11 @@ fn grab_shm<C: Connection>(
         .file
         .read_exact_at(&mut data, 0)
         .map_err(|e| e.to_string())?;
-    decode_ximage_owned(conn, screen, reply.depth, rect.w, rect.h, data)
+    // Grab completed with the reply and readback above; stamp before conversion.
+    let captured_at = Instant::now();
+    let mut image = decode_ximage_owned(conn, screen, reply.depth, rect.w, rect.h, data)?;
+    image.captured_at = captured_at;
+    Ok(image)
 }
 
 fn create_segment<C: Connection>(conn: &C, len: usize) -> Result<ShmSegment> {
@@ -685,7 +700,11 @@ pub fn grab<C: Connection>(conn: &C, screen: usize, requested: Rect) -> Result<I
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?;
-    decode_ximage_owned(conn, screen, reply.depth, rect.w, rect.h, reply.data)
+    // Grab completed with the reply above; stamp before conversion.
+    let captured_at = Instant::now();
+    let mut image = decode_ximage_owned(conn, screen, reply.depth, rect.w, rect.h, reply.data)?;
+    image.captured_at = captured_at;
+    Ok(image)
 }
 
 fn atom<C: Connection>(conn: &C, name: &[u8]) -> Result<u32> {
