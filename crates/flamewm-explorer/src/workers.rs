@@ -376,9 +376,13 @@ pub(crate) fn scan_worker(
             Ok(false) => {}
             Ok(true) => {
                 view::sort_entries(&mut all, sort);
-                // Size and Modified orders, and a live refresh (which merges rows by equality), need every
-                // row's facts before the listing is final. A name listing ships its rows now and fills the rest.
-                let eager = !stream || matches!(sort.column, Column::Size | Column::Modified);
+                // Size and Modified orders read a fact field in the comparator, and a live refresh of any
+                // non-Name order merges by equality, so both keep the eager whole-listing fill. A Name
+                // listing ships its rows now and fills the rest: Name never reads a fact field, so an
+                // early publish cannot misorder rows, and the fill still visits every pending row (the
+                // final entries are identical to an eager fill).
+                let eager = matches!(sort.column, Column::Size | Column::Modified)
+                    || (!stream && !matches!(sort.column, Column::Name));
                 if eager {
                     // A live refresh copies the facts the cache can vouch for. Known changed names are
                     // the only rows lstat'ed besides new names; unknown names fall back to the rotating
@@ -407,6 +411,14 @@ pub(crate) fn scan_worker(
                         return;
                     }
                 } else {
+                    // A Name-ordered live refresh carries the facts the cache can vouch for (changed
+                    // names and the rotating window stay pending), publishes the listing at once, and
+                    // lets the visible-first fill finish the pending rows instead of statting the whole
+                    // directory first. The first listing of a folder has no cache, so every row stays
+                    // pending and the fill still fills them all; only the order of work changes.
+                    if !stream && let Some(known) = cache.as_ref() {
+                        known.carry_into(&path, &mut all, changed.as_deref());
+                    }
                     if !send_wake(
                         &mut wake,
                         &result,
