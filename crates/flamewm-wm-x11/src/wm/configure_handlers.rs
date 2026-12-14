@@ -194,8 +194,13 @@ impl<C: Connection> Wm<'_, C> {
                 event.window,
                 &desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind),
             )?;
-            // An unframed dock (the taskbar) may restack itself over a reveal strip.
-            return self.raise_reveal_strips();
+            // An unframed dock (the taskbar) may restack itself over a reveal strip, but only a
+            // stack-mode request can change z-order: a geometry-only configure leaves the strips
+            // on top, so re-raising them would be duplicate per-event X work.
+            if event.value_mask.contains(ConfigWindow::STACK_MODE) {
+                return self.raise_reveal_strips();
+            }
+            return Ok(());
         };
         let Some(controller) = self.controller_for(client_id) else {
             return Ok(());
