@@ -13,6 +13,16 @@ pub struct ClipHistory {
     bytes: usize,
 }
 
+/// Overwrites `text` before its allocation is freed. Dropping a `String` only
+/// deallocates: the heap block keeps the clipboard bytes until a later allocation
+/// reuses it, so a cleared or evicted entry would stay readable in freed memory.
+fn wipe(text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.fill(0);
+    // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
+    let _ = std::hint::black_box(&bytes);
+}
+
 impl ClipHistory {
     pub const fn new() -> Self {
         Self {
@@ -24,6 +34,7 @@ impl ClipHistory {
     /// Returns false when the text is empty, larger than `MAX_BYTES`, or equal to the newest item.
     pub fn push(&mut self, text: String) -> bool {
         if text.is_empty() || text.len() > MAX_BYTES || self.items.front() == Some(&text) {
+            wipe(text);
             return false;
         }
         self.bytes += text.len();
@@ -33,6 +44,7 @@ impl ClipHistory {
                 break;
             };
             self.bytes -= old.len();
+            wipe(old);
         }
         true
     }
@@ -42,8 +54,20 @@ impl ClipHistory {
     }
 
     pub fn clear(&mut self) {
-        self.items.clear();
+        while let Some(item) = self.items.pop_back() {
+            wipe(item);
+        }
         self.bytes = 0;
+    }
+}
+
+impl Drop for ClipHistory {
+    /// Wipe whatever is still kept when the history itself goes away (e.g. the keeper
+    /// thread ending), so the last entries do not outlive it in freed memory.
+    fn drop(&mut self) {
+        for item in self.items.drain(..) {
+            wipe(item);
+        }
     }
 }
 
