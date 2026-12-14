@@ -19,6 +19,16 @@ use crate::{err, intern, next_event};
 
 const TICK_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_TIME";
 const MAX_CHUNK: usize = 64 * 1024;
+/// Most INCR transfers in flight at once. A paste normally wants one or two (one per
+/// target/window); past that, extra INCR requests are refused rather than queued, so
+/// abandoned requestors cannot grow `pending` without bound. Small non-INCR payloads
+/// and TARGETS/TIMESTAMP are unaffected.
+const MAX_TRANSFERS: usize = 8;
+/// An INCR transfer that makes no progress for this long is dropped and its property
+/// deleted. Toolkit readers delete each chunk immediately, so a stall this long means
+/// the requestor is gone or wedged — possibly a still-living window that abandoned
+/// the read (our own reused requester window included).
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for the server timestamp round trip and the `SetSelectionOwner` check. A server that
 /// never answers fails the claim instead of hanging the caller.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -105,6 +115,10 @@ struct Transfer {
     ty: Atom,
     data: Arc<[u8]>,
     offset: usize,
+    /// Drop the transfer when no chunk delete arrives by this instant; each chunk
+    /// sent refreshes it, so a slowly-read large value is bounded by idle time,
+    /// not total transfer time.
+    idle_deadline: Instant,
 }
 
 fn run(
@@ -172,7 +186,23 @@ fn run(
     };
     let mut pending = Vec::new();
     loop {
-        match conn.wait_for_event().map_err(err)? {
+        // Reap transfers whose requestor stopped deleting chunks before waiting, so a
+        // wedged-but-living window cannot pin one forever. With nothing pending the
+        // wait below blocks indefinitely, exactly as before.
+        let expired = take_expired(&mut pending, Instant::now());
+        if !expired.is_empty() {
+            for transfer in &expired {
+                // Deleting (not an empty final chunk) is the abort signal: an empty
+                // chunk would look like a complete, silently truncated value.
+                let _ = conn.delete_property(transfer.window, transfer.property);
+            }
+            conn.flush().map_err(err)?;
+        }
+        let wait = next_deadline(&pending).map(|d| d.saturating_duration_since(Instant::now()));
+        let Some(event) = wait_event(&conn, wait)? else {
+            continue;
+        };
+        match event {
             Event::SelectionClear(e) if e.selection == selection => return Ok(()),
             Event::SelectionRequest(req) if req.selection == selection => {
                 // One bad requestor (vanished window, odd property) is refused alone; it must not end
@@ -234,35 +264,41 @@ fn answer(
         if data.len() <= served.chunk {
             conn.change_property8(PropMode::REPLACE, req.requestor, property, *ty, data)
                 .map_err(err)?;
+            selected = property;
         } else {
             // One live transfer per (window, property): a repeated request replaces the older one, so
             // the next chunk is never written to a stale transfer.
             pending.retain(|t| !(t.window == req.requestor && t.property == property));
-            // Subscribe before announcing INCR so the requestor's delete cannot race us.
-            conn.change_window_attributes(
-                req.requestor,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
-            )
-            .map_err(err)?;
-            let size = u32::try_from(data.len()).map_err(err)?;
-            conn.change_property32(
-                PropMode::REPLACE,
-                req.requestor,
-                property,
-                served.incr,
-                &[size],
-            )
-            .map_err(err)?;
-            pending.push(Transfer {
-                window: req.requestor,
-                property,
-                ty: *ty,
-                data: Arc::clone(data),
-                offset: 0,
-            });
+            // Saturated: refuse this request (SelectionNotify property NONE) instead of
+            // queuing it. The requestor may retry once a live transfer finishes or expires.
+            if pending.len() < MAX_TRANSFERS {
+                // Subscribe before announcing INCR so the requestor's delete cannot race us.
+                conn.change_window_attributes(
+                    req.requestor,
+                    &ChangeWindowAttributesAux::new()
+                        .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                )
+                .map_err(err)?;
+                let size = u32::try_from(data.len()).map_err(err)?;
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    req.requestor,
+                    property,
+                    served.incr,
+                    &[size],
+                )
+                .map_err(err)?;
+                pending.push(Transfer {
+                    window: req.requestor,
+                    property,
+                    ty: *ty,
+                    data: Arc::clone(data),
+                    offset: 0,
+                    idle_deadline: Instant::now() + TRANSFER_IDLE_TIMEOUT,
+                });
+                selected = property;
+            }
         }
-        selected = property;
     }
     let notify = SelectionNotifyEvent {
         response_type: SELECTION_NOTIFY_EVENT,
@@ -303,10 +339,60 @@ fn send_next_chunk(
         &transfer.data[start..end],
     )
     .map_err(err)?;
-    conn.flush().map_err(err)?;
+    // No flush here: the caller flushes once after the event step, as for every other
+    // request this loop answers. A chunk therefore costs one flush, not two.
     transfer.offset = end;
+    transfer.idle_deadline = Instant::now() + TRANSFER_IDLE_TIMEOUT;
     if start == transfer.data.len() {
         pending.swap_remove(i);
     }
     Ok(())
+}
+
+/// Removes and returns every transfer idle past its deadline at `now`.
+fn take_expired(pending: &mut Vec<Transfer>, now: Instant) -> Vec<Transfer> {
+    let mut expired = Vec::new();
+    let mut i = 0;
+    while i < pending.len() {
+        if pending[i].idle_deadline <= now {
+            expired.push(pending.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    expired
+}
+
+/// Earliest idle deadline among live transfers, if any.
+fn next_deadline(pending: &[Transfer]) -> Option<Instant> {
+    pending.iter().map(|t| t.idle_deadline).min()
+}
+
+/// Next event, waiting at most `timeout` (`None` blocks forever, as `wait_for_event`
+/// did). `Some(0)` after the buffered queue drains returns `None` at once. Mirrors
+/// `crate::next_event`'s poll-then-block shape over the raw stream.
+fn wait_event(conn: &RustConnection, timeout: Option<Duration>) -> Result<Option<Event>, String> {
+    let deadline = timeout.map(|wait| Instant::now() + wait);
+    loop {
+        if let Some(event) = conn.poll_for_event().map_err(err)? {
+            return Ok(Some(event));
+        }
+        let Some(deadline) = deadline else {
+            return conn.wait_for_event().map(Some).map_err(err);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let timeout = rustix::time::Timespec::try_from(remaining).map_err(err)?;
+        let mut fds = [rustix::event::PollFd::new(
+            conn.stream(),
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(err(error)),
+        }
+    }
 }
