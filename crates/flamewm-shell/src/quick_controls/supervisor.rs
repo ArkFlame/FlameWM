@@ -187,6 +187,14 @@ impl QuickControlSupervisor {
         self.weather = None;
     }
 
+    /// The feed cached for replay on the next host spawn, if any. Read-only, so a caller
+    /// can detect that the cache predates the current authoritative weather settings
+    /// before deciding to [`Self::clear_weather`].
+    #[must_use]
+    pub fn cached_weather(&self) -> Option<&WeatherFeed> {
+        self.weather.as_ref()
+    }
+
     /// Pushes the weather feed to the popup host over the same stdin line channel as OPEN.
     /// `WouldBlock` is nonfatal backpressure; the caller may retry on a later tick.
     pub fn push_weather(&mut self, feed: WeatherFeed) -> Result<(), SupervisorError> {

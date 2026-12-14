@@ -94,6 +94,18 @@ impl ShellLoop {
         let shown =
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
         let now = std::time::Instant::now();
+        // A settings change that moves the weather location is already authoritative in
+        // `self.weather.settings` before this tick. Drop the supervisor's replay cache so a
+        // host restarted in the gap cannot resurrect the pre-pick feed; the push below
+        // repopulates it from the new location. Only the weather location is compared, so an
+        // unrelated settings snapshot never clears a still-valid cache.
+        if self
+            .quick_control
+            .cached_weather()
+            .is_some_and(|feed| feed.settings.location != self.weather.settings.location)
+        {
+            self.quick_control.clear_weather();
+        }
         // Visibility first: a hidden tray suppresses periodic fetches, and showing a stale
         // tray refreshes once inside the same tick.
         self.weather.set_tray_visible(shown, now);
