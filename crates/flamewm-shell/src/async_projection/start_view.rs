@@ -874,15 +874,28 @@ pub fn project_open_category_fill(
     };
     let node = format!("start-category-{name}");
     if lit {
+        // A missing node is a skipped paint, as for the delta paint-next in
+        // `project_start_highlight_delta`: the category node is not on this
+        // document (the flyout template carries no category rail), so there is
+        // nothing to light. Returning `Err` would strand the app-layer caller,
+        // which stores `painted_start_category` only on `Ok`, retrying the same
+        // fill on every projection. Every other paint error still propagates.
         let accent = crate::projection::task_accent();
-        document.background(&node, UiColor { a: 0x66, ..accent })?;
-        document.border(&node, UiColor { a: 0x99, ..accent })?;
+        match document.background(&node, UiColor { a: 0x66, ..accent }) {
+            Ok(()) => {}
+            Err(error) if is_missing_node_error(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        match document.border(&node, UiColor { a: 0x99, ..accent }) {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_node_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }?;
     } else {
         // Clear writes tolerate a missing node, as in `paint_start_row_inner`:
         // an absent node cannot stay lit, so it reads as already-clear. Without
         // this a missing category node makes every retry abort on the same
-        // clear before the (re)paint below can run; the lit branch above stays
-        // strict so template drift still reports.
+        // clear before the (re)paint below can run.
         match document.background_clear(&node) {
             Ok(()) => {}
             Err(error) if is_missing_node_error(&error) => {}
