@@ -15,6 +15,60 @@ pub struct LayoutBox {
     pub rect: Rect,
 }
 
+/// One viewport geometry: the logical surface extent plus the UI scale it was
+/// derived at. The retained surface rect is the only source; layout keys and
+/// layout passes both read this value instead of re-deriving width/height/scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    /// Logical (surface coordinate) width.
+    pub width: f32,
+    /// Logical (surface coordinate) height.
+    pub height: f32,
+    /// UI scale the logical extent was derived at (device pixels per logical unit).
+    pub scale: f32,
+}
+
+impl Viewport {
+    pub const fn new(width: f32, height: f32, scale: f32) -> Self {
+        Self {
+            width,
+            height,
+            scale,
+        }
+    }
+
+    /// Retained device extent -> logical viewport at `scale`.
+    pub fn from_device(device_width: f32, device_height: f32, scale: f32) -> Self {
+        Self {
+            width: device_width / scale,
+            height: device_height / scale,
+            scale,
+        }
+    }
+
+    pub fn extent(self) -> (f32, f32) {
+        (self.width, self.height)
+    }
+
+    /// Exact bits for a layout validity key: `((width, height), scale)`.
+    pub fn key_bits(self) -> ((u32, u32), u32) {
+        (
+            (self.width.to_bits(), self.height.to_bits()),
+            self.scale.to_bits(),
+        )
+    }
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            height: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutResult {
     pub boxes: Vec<LayoutBox>,
@@ -167,15 +221,13 @@ impl<'a> LayoutContext<'a> {
     /// Exactly [`LayoutEngine::compute_with`], with the scratch allocation kept across calls.
     pub fn compute(
         &mut self,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Viewport,
         interaction: InteractionState,
         buffers: &mut LayoutResult,
     ) {
         LayoutEngine::compute_with_scratch(
             self.document,
-            viewport_width,
-            viewport_height,
+            viewport,
             interaction,
             buffers,
             &mut self.scratch,
@@ -255,6 +307,17 @@ impl LayoutEngine {
         buffers
     }
 
+    /// [`compute`] at an explicit [`Viewport`] (logical extent + scale).
+    pub fn compute_viewport(
+        document: &RuntimeDocument,
+        viewport: Viewport,
+        interaction: InteractionState,
+    ) -> LayoutResult {
+        let mut buffers = LayoutResult::default();
+        Self::compute_with_viewport(document, viewport, interaction, &mut buffers);
+        buffers
+    }
+
     /// [`compute`] into caller-owned buffers. The memo owner keeps one
     /// `LayoutResult` per document and reuses its boxes/contents/z-order
     /// allocations on every recompute instead of reallocating them; every
@@ -267,19 +330,33 @@ impl LayoutEngine {
         interaction: InteractionState,
         buffers: &mut LayoutResult,
     ) {
+        Self::compute_with_viewport(
+            document,
+            Viewport::new(viewport_width, viewport_height, 1.0),
+            interaction,
+            buffers,
+        );
+    }
+
+    /// [`compute_with`] at an explicit [`Viewport`].
+    pub fn compute_with_viewport(
+        document: &RuntimeDocument,
+        viewport: Viewport,
+        interaction: InteractionState,
+        buffers: &mut LayoutResult,
+    ) {
         // One-pass scope: the context owns the scratch for exactly this pass, so the scratch
         // allocation story is unchanged for single-pass callers; multi-pass scopes create the
         // context once and call `compute` repeatedly to reuse the rows.
         let mut context = LayoutContext::new(document);
-        context.compute(viewport_width, viewport_height, interaction, buffers);
+        context.compute(viewport, interaction, buffers);
     }
 
     /// [`compute_with`] plus caller-retained [`LayoutScratch`], so the scratch rows keep their
     /// capacity across passes. Every row is cleared at entry; the result equals [`compute`].
     pub fn compute_with_scratch<'a>(
         document: &'a RuntimeDocument,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Viewport,
         interaction: InteractionState,
         buffers: &mut LayoutResult,
         scratch: &mut LayoutScratch<'a>,
@@ -324,10 +401,10 @@ impl LayoutEngine {
                 document.document.root,
                 0.0,
                 0.0,
-                viewport_width.max(0.0),
-                viewport_height.max(0.0),
-                Some(viewport_width.max(0.0)),
-                Some(viewport_height.max(0.0)),
+                viewport.width.max(0.0),
+                viewport.height.max(0.0),
+                Some(viewport.width.max(0.0)),
+                Some(viewport.height.max(0.0)),
             );
             let measures = engine.measures;
             // Hand the rows back so the next pass reuses their allocations.

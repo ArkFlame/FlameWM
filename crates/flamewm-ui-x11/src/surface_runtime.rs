@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 
-use flamewm_render_core::{LayoutChange, RuntimeDocument};
+use flamewm_render_core::{layout::Viewport, LayoutChange, RuntimeDocument};
 use flamewm_render_x11::backdrop::LiveSurfaceFrame;
 use flamewm_render_x11::{
     GeometryTrace, RawPressObservation, SurfaceConfig as RenderSurfaceConfig, SurfaceController,
@@ -857,8 +857,12 @@ impl SurfaceRuntime {
             let memo = self.layout_memos.entry(surface).or_default();
             self.controller
                 .with_document_text_measure(surface.0, |document| {
-                    sync_live_viewport(document, retained);
-                    memo.layout(document)
+                    let viewport =
+                        Viewport::from_device(retained.0, retained.1, document.ui_scale());
+                    // Compatibility mirror for consumers outside this runtime that
+                    // still read the document cell; `viewport` is the layout authority.
+                    document.set_live_viewport(viewport.extent());
+                    memo.layout_at(document, viewport)
                         .boxes
                         .get(node as usize)
                         .map(|entry| entry.rect)
@@ -1124,8 +1128,13 @@ impl SurfaceRuntime {
             let memo = self.layout_memos.entry(surface).or_default();
             self.controller
                 .with_document_text_measure(surface.0, |document| {
-                    sync_live_viewport(document, retained);
-                    memo.layout(document).content_extent(document.document.root)
+                    let viewport =
+                        Viewport::from_device(retained.0, retained.1, document.ui_scale());
+                    // Compatibility mirror for consumers outside this runtime that
+                    // still read the document cell; `viewport` is the layout authority.
+                    document.set_live_viewport(viewport.extent());
+                    memo.layout_at(document, viewport)
+                        .content_extent(document.document.root)
                 })
                 .map_err(UiBackendError::Document)
         };
@@ -1195,15 +1204,11 @@ fn logical_intrinsic_to_device(
     Ok((device_w, device_h))
 }
 
-/// Record the retained device size as the logical live viewport, mirroring
-/// the render path (`width / scale`, `height / scale` before compute) so the
-/// memo's `LayoutKey` capture sees a post-resize extent and invalidates.
-/// Called by the layout-query entry points before `LayoutMemo::layout`, only
-/// after the retained lookup has proven the surface exists.
-fn sync_live_viewport(document: &RuntimeDocument, retained_device: (f32, f32)) {
-    let (width, height) = retained_device;
-    let scale = document.ui_scale();
-    document.set_live_viewport((width / scale, height / scale));
+/// Document-only viewport for callers with no retained surface rect (keyboard
+/// focus reveal, tests): the live logical extent plus the current scale.
+fn document_viewport(document: &RuntimeDocument) -> Viewport {
+    let (width, height) = document_space_extent(document);
+    Viewport::new(width, height, document.ui_scale())
 }
 
 fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
@@ -1226,17 +1231,16 @@ fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
     )
 }
 
-/// Layout at the document-space extent into caller-owned buffers; the
-/// uncached primitive behind `LayoutMemo`. Reuses the memo's vectors.
+/// Layout at one [`Viewport`] into caller-owned buffers; the uncached
+/// primitive behind `LayoutMemo`. Reuses the memo's vectors.
 pub(crate) fn default_layout_into(
     document: &RuntimeDocument,
+    viewport: Viewport,
     layout: &mut flamewm_render_core::LayoutResult,
 ) {
-    let (width, height) = document_space_extent(document);
-    flamewm_render_core::LayoutEngine::compute_with(
+    flamewm_render_core::LayoutEngine::compute_with_viewport(
         document,
-        width,
-        height,
+        viewport,
         flamewm_render_core::InteractionState::default(),
         layout,
     );
@@ -1259,12 +1263,16 @@ pub(crate) struct LayoutKey {
 
 impl LayoutKey {
     fn capture(document: &RuntimeDocument) -> Self {
-        let (width, height) = document_space_extent(document);
+        Self::capture_at(document, document_viewport(document))
+    }
+
+    fn capture_at(document: &RuntimeDocument, viewport: Viewport) -> Self {
+        let (viewport_bits, scale_bits) = viewport.key_bits();
         Self {
             layout_revision: document.layout_revision(),
             geometry_revision: document.geometry_revision(),
-            viewport_bits: (width.to_bits(), height.to_bits()),
-            scale_bits: document.ui_scale().to_bits(),
+            viewport_bits,
+            scale_bits,
             font_stamp: document.font_layout_stamp(),
         }
     }
@@ -1297,11 +1305,20 @@ impl LayoutMemo {
         &mut self,
         document: &RuntimeDocument,
     ) -> &flamewm_render_core::LayoutResult {
+        self.layout_at(document, document_viewport(document))
+    }
+
+    /// [`layout`] at an explicit [`Viewport`] (the retained surface extent).
+    pub(crate) fn layout_at(
+        &mut self,
+        document: &RuntimeDocument,
+        viewport: Viewport,
+    ) -> &flamewm_render_core::LayoutResult {
         // One capture, taken before any recompute and stored with its result:
         // `valid` + a second capture here guarded nothing, as no document
         // mutation can intervene between back-to-back calls on this thread
         // and `default_layout_into` only reads the document (`&self` compute).
-        let key = LayoutKey::capture(document);
+        let key = LayoutKey::capture_at(document, viewport);
         let stale = self.entry.as_ref().is_none_or(|(cached, _)| *cached != key);
         if stale {
             // Take the superseded entry before computing so a panic leaves the
@@ -1314,7 +1331,7 @@ impl LayoutMemo {
                 .map_or_else(flamewm_render_core::LayoutResult::default, |(_, layout)| {
                     layout
                 });
-            default_layout_into(document, &mut layout);
+            default_layout_into(document, viewport, &mut layout);
             self.entry = Some((key, layout));
         }
         &self.entry.as_ref().expect("layout memo was just filled").1
