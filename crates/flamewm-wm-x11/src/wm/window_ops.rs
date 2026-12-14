@@ -338,9 +338,11 @@ impl<C: Connection> Wm<'_, C> {
             state.minimized = false;
         }
         self.mark_windows();
-        // Kept immediate rather than batched: this chain rolls `minimized` back on any publish
-        // failure, so the client-list publish must stay inside it. Restore is not a per-event hot
-        // path, so one root QueryTree here is cheaper than losing that rollback.
+        // Kept immediate rather than batched (C03d): the publish is event-terminal, but this
+        // chain rolls `minimized` back on any publish failure, so the client-list publish must
+        // stay inside it. A boundary flush would report the error after `minimized` was already
+        // committed. Restore is not a per-event hot path, so one root QueryTree here is cheaper
+        // than losing that rollback.
         let published = self
             .set_wm_state(client, WM_STATE_NORMAL)
             .and_then(|()| self.publish_window_state(client))

@@ -605,8 +605,12 @@ impl<C: Connection> Wm<'_, C> {
         if self.clients.contains_key(&event.window) {
             // Already mapped and visible on this workspace: remapping cannot
             // change the client list or the tree-derived stacking, so the
-            // publish's QueryTree would only re-derive identical content.
-            // A remap from unmapped (`frame_mapped` false) still publishes.
+            // boundary publish would only re-derive identical content.
+            // A remap from unmapped (`frame_mapped` false) still marks the list.
+            // Nothing in this arm reads the property after the map, so the mark
+            // rides the event-batch boundary flush (`drain_pumped_events`):
+            // several remaps in one batch share one root QueryTree and the
+            // property is never stale beyond the batch.
             let already_mapped_visible = self.clients.get(&event.window).is_some_and(|state| {
                 state.frame_mapped && state.visible_on(self.current_workspace)
             });
@@ -618,7 +622,7 @@ impl<C: Connection> Wm<'_, C> {
                 state.frame_mapped = true;
             }
             if !already_mapped_visible {
-                self.publish_client_list()?;
+                self.request_client_list_publish();
             }
             return Ok(());
         }
