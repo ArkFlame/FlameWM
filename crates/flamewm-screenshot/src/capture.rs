@@ -311,6 +311,33 @@ impl Channels {
     }
 }
 
+/// Assembles and converts one row of pixels. `LITTLE` is a const so the byte
+/// order branch is resolved at compile time rather than per pixel.
+#[inline]
+fn decode_row<const LITTLE: bool>(
+    out_row: &mut [u8],
+    src_row: &[u8],
+    pixel_bytes: usize,
+    channels: &Channels,
+) {
+    for (pixel, source) in out_row
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src_row.chunks_exact(pixel_bytes))
+    {
+        let value = if LITTLE {
+            source
+                .iter()
+                .rev()
+                .fold(0u32, |v, b| (v << 8) | u32::from(*b))
+        } else {
+            source.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))
+        };
+        pixel.copy_from_slice(&channels.pixel(value));
+    }
+}
+
 /// Decodes `XImage` `ZPixmap` bytes, including native padding and 16/24/32 bpp.
 pub fn decode_ximage<C: Connection>(
     conn: &C,
@@ -363,21 +390,12 @@ pub fn decode_ximage<C: Connection>(
     for (row_index, row) in data.chunks_exact(stride).take(height as usize).enumerate() {
         let out_row = &mut rgba[row_index * row_len..][..row_len];
         let src_row = &row[..src_row_len];
-        for (pixel, source) in out_row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src_row.chunks_exact(pixel_bytes))
-        {
-            let value = if little {
-                source
-                    .iter()
-                    .rev()
-                    .fold(0u32, |v, b| (v << 8) | u32::from(*b))
-            } else {
-                source.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))
-            };
-            pixel.copy_from_slice(&channels.pixel(value));
+        // The server byte order is fixed for the whole frame; pick the pixel
+        // assembly once per row instead of branching on it for every pixel.
+        if little {
+            decode_row::<true>(out_row, src_row, pixel_bytes, &channels);
+        } else {
+            decode_row::<false>(out_row, src_row, pixel_bytes, &channels);
         }
     }
     Ok(Image {
