@@ -319,7 +319,11 @@ impl ApplicationPort for X11Desktop {
         options: &ApplicationLaunchOptions,
     ) -> FlameResult<()> {
         let catalog = self.application_catalog()?;
-        catalog.launch(app, options)
+        // Share the process-wide in-flight owner with every other launch path, so a
+        // duplicate activation is coalesced even when it arrives through this port.
+        flamewm_applications::shared_application_catalog()
+            .launch_coalesced(app, || catalog.launch(app, options))
+            .unwrap_or(Ok(()))
     }
     fn launch_uri(&mut self, uri: &str) -> FlameResult<()> {
         flamewm_applications::open_target(std::ffi::OsStr::new(uri))

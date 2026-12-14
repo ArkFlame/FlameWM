@@ -892,6 +892,20 @@ impl SharedApplicationCatalog {
         self.launch_in_flight.begin(app)
     }
 
+    /// Runs `launch` while holding the one-per-application in-flight permit, or returns
+    /// `None` when an identical activation is already in flight (coalesced). Every launch
+    /// path that shares this catalog must go through here, so a duplicate activation is
+    /// dropped no matter which surface (WM port, directory open, launcher) started first.
+    /// The permit is held across the spawn and clears on return, error or unwind.
+    pub fn launch_coalesced<T>(
+        &self,
+        app: &DesktopAppId,
+        launch: impl FnOnce() -> FlameResult<T>,
+    ) -> Option<FlameResult<T>> {
+        let _permit = self.begin_launch(app)?;
+        Some(launch())
+    }
+
     #[must_use]
     pub fn current(&self) -> Arc<ApplicationCatalog> {
         self.current
@@ -1114,13 +1128,14 @@ pub fn launch_application_resolved(
 ) -> FlameResult<()> {
     // One process per activation: a duplicate activation for the same app while the first
     // launch is still in flight (double click, Enter repeat, queued request) is coalesced.
-    let Some(_launch) = shared_application_catalog().begin_launch(app) else {
-        return Ok(());
-    };
-    with_application_entry(app, |entry| {
-        let argv = entry.argv(options)?;
-        launch_argv_for_app(&argv, &entry.application, entry.startup_notify)
-    })
+    shared_application_catalog()
+        .launch_coalesced(app, || {
+            with_application_entry(app, |entry| {
+                let argv = entry.argv(options)?;
+                launch_argv_for_app(&argv, &entry.application, entry.startup_notify)
+            })
+        })
+        .unwrap_or(Ok(()))
 }
 
 #[cfg(test)]

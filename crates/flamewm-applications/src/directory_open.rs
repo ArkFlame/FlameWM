@@ -351,11 +351,16 @@ impl DirectorySpawner for SystemSpawner {
 
     fn launch_desktop(&mut self, id: &str, directory: &Path) -> FlameResult<()> {
         let catalog = ApplicationCatalog::discover_file_handlers()?;
+        let app = DesktopAppId::new(id);
         let mut options = ApplicationLaunchOptions::default();
         options
             .extra_args
             .push(directory.to_string_lossy().into_owned());
-        catalog.launch(&DesktopAppId::new(id), &options)
+        // Same in-flight owner as the other launch paths: a folder open for an app that is
+        // already launching is coalesced instead of starting a second process.
+        super::shared_application_catalog()
+            .launch_coalesced(&app, || catalog.launch(&app, &options))
+            .unwrap_or(Ok(()))
     }
 }
 
