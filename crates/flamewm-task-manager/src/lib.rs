@@ -759,6 +759,9 @@ pub fn run() -> Result<(), String> {
             None
         }
     };
+    // `Option` so the wake drain drops the receiver for good on disconnect
+    // (see the settings drain below) instead of polling a dead channel per wake.
+    let mut settings_rx = Some(settings_rx);
     let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
@@ -945,13 +948,24 @@ pub fn run() -> Result<(), String> {
             }
             // Drain the initial result even when superseded so it is never reconsidered,
             // but apply it only if no live watcher snapshot has been stored yet.
-            if let Ok(snapshot) = settings_rx.try_recv() {
-                if !live_settings_wake.get() {
-                    doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
-                    app.theme = snapshot;
-                    app.theme_dirty = true;
-                    changed = true;
+            // Disconnected means the settings worker and its sender are gone
+            // (normal exit after its one send, spawn failure, or panic): keep
+            // the defaults/live snapshot already in place, and drop the
+            // receiver so later wakes never poll the dead channel again.
+            let settings_received = settings_rx.as_ref().map(|rx| rx.try_recv());
+            match settings_received {
+                Some(Ok(snapshot)) => {
+                    if !live_settings_wake.get() {
+                        doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                        app.theme = snapshot;
+                        app.theme_dirty = true;
+                        changed = true;
+                    }
                 }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    settings_rx = None;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
             }
             if let Some(theme) = incoming.borrow_mut().take() {
                 doc.request_window_backdrop(Some(window_backdrop(&theme)));
