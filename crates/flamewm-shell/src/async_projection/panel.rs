@@ -153,6 +153,15 @@ pub(crate) fn tray_scope_unchanged<K>(
         // `all` short-circuits at the first mismatch, leaving that panel's
         // factor, but the caller then runs the walk in the same pass and
         // each panel's entry publish resets it before any sub-pass reads.
+        // Short-circuit audit (changed case): this check runs only under
+        // the caller's tray-only gate, so no task-slot scope is in play;
+        // the one caller step between check and walk (`TaskCellsKey`
+        // capture) reads no factor at all, and the walk applies the same
+        // skip predicate as this check, so the mismatching panel is
+        // re-entered and its entry publish overwrites the left-behind
+        // factor before its tray derivation reads it. Even if the walk
+        // stops on a projection error first, nothing trailing reads the
+        // factor, and the next scoped entry re-publishes before reading.
         crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
             panel.logical_size,
         ));
