@@ -1894,9 +1894,12 @@ struct SceneCache {
     /// against another mode's coordinates.
     size: Size<i32, Physical>,
     scale: f64,
-    /// Hash of the output layout (names and logical rects) the rects were built under, so a
-    /// hotplug that reflows origins without changing the primary mode or scale also refuses.
-    layout: u64,
+    /// Exact snapshot of the output layout (names and logical rects, in order) the rects were
+    /// built under, so a hotplug that reflows origins without changing the primary mode or
+    /// scale also refuses. Compared element-wise, never hashed: a colliding stamp would
+    /// wrongly trust stale physical rects, and there is no layout generation counter to
+    /// compare instead (`sync_pointer_layout` rebuilds both rows without stamping one).
+    layout: Vec<(String, crate::model::Rect)>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1904,25 +1907,31 @@ struct SceneCache {
 impl SceneCache {
     /// Whether this scene's physical coordinates still describe the current output state.
     fn stamp_matches(&self, state: &State) -> bool {
+        // Allocation-free zip compare over the two rows `sync_pointer_layout` keeps in step;
+        // a length mismatch is a refusal, never a partial (short-zip) match.
         self.size == state.physical_output_size()
             && self.scale == state.output_scale()
-            && self.layout == scene_layout_stamp(state)
+            && self.layout.len() == state.layout_outputs.len()
+            && self.layout.len() == state.pointer_layout.len()
+            && self
+                .layout
+                .iter()
+                .zip(&state.layout_outputs)
+                .zip(&state.pointer_layout)
+                .all(|((saved_name, saved_rect), (name, rect))| {
+                    saved_name == name && saved_rect == rect
+                })
     }
 }
 
-/// Order-sensitive hash of the logical output layout: every output name and rect in order.
-fn scene_layout_stamp(state: &State) -> u64 {
-    let mut hash = 0u64;
-    for name in &state.layout_outputs {
-        for byte in name.bytes() {
-            hash = hash.wrapping_mul(33).wrapping_add(u64::from(byte));
-        }
-        let rect = state.output_rect_on(name);
-        for value in [rect.x, rect.y, rect.w, rect.h] {
-            hash = hash.wrapping_mul(33).wrapping_add(value as u64);
-        }
-    }
-    hash
+/// Owned snapshot of the logical output layout in row order, stamped onto a freshly built scene.
+fn scene_layout_snapshot(state: &State) -> Vec<(String, crate::model::Rect)> {
+    state
+        .layout_outputs
+        .iter()
+        .cloned()
+        .zip(state.pointer_layout.iter().copied())
+        .collect()
 }
 
 pub struct Drm {
@@ -3302,7 +3311,7 @@ impl Drm {
                             sampled_rects: built.sampled_rects,
                             size: output_size,
                             scale: state.output_scale(),
-                            layout: scene_layout_stamp(state),
+                            layout: scene_layout_snapshot(state),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
