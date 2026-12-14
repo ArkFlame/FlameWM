@@ -673,6 +673,14 @@ fn region_within((width, height): (u32, u32), rect: Rect) -> bool {
 /// capture can hold a full-frame allocation at region length, and dropping an
 /// equal-capacity full-length recycled frame would leave the next full capture
 /// zero-filling the delta. On a capacity tie the longer buffer wins.
+///
+/// Alternating sizes on one session do not evict and regrow the allocation:
+/// `resize` to a shorter length keeps the capacity, the returned image carries
+/// that capacity back through [`Screencopy::recycle`] when the caller hands it
+/// back, and this function never replaces a spare with a smaller-capacity
+/// candidate. A full capture after a region capture therefore only zero-fills
+/// the length delta inside the retained allocation, which a second slot could
+/// avoid only by retaining another full allocation; no allocation is saved.
 fn keep_larger(spare: &mut Vec<u8>, candidate: Vec<u8>) {
     if candidate.capacity() > spare.capacity()
         || (candidate.capacity() == spare.capacity() && candidate.len() > spare.len())
