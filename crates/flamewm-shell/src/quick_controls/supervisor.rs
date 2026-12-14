@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::protocol::{encode_command, Command, OpenRequest, OpenResult, OpenScope};
-use flamewm_weather::weather::WeatherFeed;
+use flamewm_weather::weather::{WeatherFeed, WeatherLocation};
 
 pub const DEFAULT_MAX_RESTARTS: u32 = 3;
 
@@ -109,6 +109,12 @@ pub struct QuickControlSupervisor {
     armed: bool,
     /// Latest weather feed, replayed to every host spawn so a lazily started host has it before OPEN.
     weather: Option<WeatherFeed>,
+    /// Location the shell last published as authoritative. Outer `None` means no push
+    /// was seen yet; inner `None` means the feed carried no configured location.
+    /// [`Self::spawn_child`] replays the cache only while it still names this location,
+    /// so an OPEN/restart between a settings apply and the next tick cannot resurrect
+    /// a pre-change feed; the next push delivers the new one.
+    last_replayable_location: Option<Option<WeatherLocation>>,
     pending: Option<OpenRequest>,
     response_bytes: Vec<u8>,
     open_results: VecDeque<OpenResult>,
@@ -131,6 +137,7 @@ impl QuickControlSupervisor {
             shut_down: false,
             armed: false,
             weather: None,
+            last_replayable_location: None,
             pending: None,
             response_bytes: Vec::new(),
             open_results: VecDeque::new(),
@@ -149,12 +156,16 @@ impl QuickControlSupervisor {
     }
 
     /// Spawns the host and replays the cached weather feed, so the host holds it before OPEN.
+    /// The replay is gated on location identity: a cached feed whose location is no longer
+    /// the last authoritative one is dropped instead of delivered, and the next push sends it.
     fn spawn_child(&mut self) -> Result<(), SupervisorError> {
         let child = spawn_host(&self.program)?;
         self.child = Some(child);
         if let Some(feed) = self.weather.clone() {
-            // A full pipe on a fresh host is nonfatal: the next push resends the cached feed.
-            let _ = self.send(&Command::Weather(feed));
+            if Some(&feed.settings.location) == self.last_replayable_location.as_ref() {
+                // A full pipe on a fresh host is nonfatal: the next push resends the cached feed.
+                let _ = self.send(&Command::Weather(feed));
+            }
         }
         Ok(())
     }
@@ -185,6 +196,7 @@ impl QuickControlSupervisor {
     /// pre-pick feed. The next `push_weather` repopulates it from the authoritative source.
     pub fn clear_weather(&mut self) {
         self.weather = None;
+        self.last_replayable_location = None;
     }
 
     /// The feed cached for replay on the next host spawn, if any. Read-only, so a caller
@@ -198,6 +210,9 @@ impl QuickControlSupervisor {
     /// Pushes the weather feed to the popup host over the same stdin line channel as OPEN.
     /// `WouldBlock` is nonfatal backpressure; the caller may retry on a later tick.
     pub fn push_weather(&mut self, feed: WeatherFeed) -> Result<(), SupervisorError> {
+        // Same `&mut self` as the cache: the authoritative location and the replay
+        // cache can never be observed half-updated.
+        self.last_replayable_location = Some(feed.settings.location.clone());
         self.weather = Some(feed.clone());
         if self.child.is_none() {
             // Not spawned yet: the cached feed is replayed on spawn.
