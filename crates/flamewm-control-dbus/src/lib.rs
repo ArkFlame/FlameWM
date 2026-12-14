@@ -580,6 +580,19 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 /// counter or generation to prove equality against. `ResourceStatusChanged` carries a complete
 /// verdict and is deduped by it.
 ///
+/// The legacy revision mirrors `SystemChanged`, `WindowsChanged`, `WorkspacesChanged` and
+/// `PanelsChanged` stay never-coalesced: each carries only a revision and no payload to compare,
+/// and the structural counterpart is the authority. Producers emit the snapshot in the same turn
+/// (`SystemSnapshotChanged` with `SystemChanged`, `WorkspacesSnapshotChanged` with
+/// `WorkspacesChanged`, and on X11 `WindowsSnapshotChanged` with `WindowsChanged`), and
+/// `PanelsChanged` has no producer in this workspace at all. A repeated revision does not prove
+/// equal content for the window, workspace or panels mirrors (max `state_generation`, derived
+/// occupancy, lock redaction), and no consumer treats them as authority: the shell ignores all
+/// four, the desktop only marks panels dirty on `PanelsChanged` and counts `WorkspacesChanged` as
+/// legacy, and settings gives them no scope. Dropping a repeat could therefore only suppress a
+/// legacy refresh trigger, so they are always forwarded; remove them once every consumer has
+/// migrated to the snapshot signals.
+///
 /// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
 /// any new or replaced subscriber receive their first snapshot.
 #[derive(Debug, Default, Clone)]
