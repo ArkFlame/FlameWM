@@ -1102,6 +1102,23 @@ pub fn run() -> Result<(), String> {
                     && sampler_handle_wake.borrow().is_some()
                     && !sampler_terminal_error_wake.load(Ordering::Relaxed);
                 if !stale_terminal {
+                    // The snapshot lane above ran first, so a sample accepted
+                    // in this wake (or painted in an earlier one) is already
+                    // in the table this wake paints. A genuine terminal
+                    // report must not then repaint that table as "no samples
+                    // collected": downgrade it to the stopped notice the
+                    // death/disconnect branches above choose from the same
+                    // accepted evidence. Action results are unaffected: the
+                    // snapshot accept's notice-clear only clears the two
+                    // sampler constants, so a confirmation applied here,
+                    // after that clear, is the final message of the wake.
+                    let message = if message == SAMPLER_UNAVAILABLE
+                        && (accepted_this_wake || sampler_accepted_wake.get())
+                    {
+                        SAMPLER_STOPPED.into()
+                    } else {
+                        message
+                    };
                     app.message = message;
                     changed = true;
                 }
