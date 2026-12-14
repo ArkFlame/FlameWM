@@ -797,6 +797,74 @@ impl ShellLoop {
         Ok(())
     }
 
+    /// The highlighted app-slot selection as an app id, for carrying across a
+    /// reprojection that keeps the same application set (an icon/scale-only
+    /// refresh). The stored cursor is only a window slot index, so a slot
+    /// alone cannot prove it still names the same app after the rows were
+    /// rewritten; the id can.
+    pub(crate) fn preserved_start_selection(
+        &self,
+    ) -> Option<(
+        flamewm_shell_core::selection::Highlight,
+        flamewm_api::DesktopAppId,
+    )> {
+        let highlight = self.start_selection.highlight()?;
+        let slot = self.start_selection.highlighted()?;
+        let app_id = self.start_app_for_slot(slot)?;
+        Some((highlight, app_id))
+    }
+
+    /// Restores a selection captured by `preserved_start_selection` after a
+    /// same-app-set reprojection: the slot is recomputed from the app id
+    /// against the (clamped) scroll offset, so a reflowed window lands back
+    /// on the same application instead of whatever now occupies the old
+    /// slot. An app that left the visible window clears the selection, as
+    /// a stale slot cursor would have in `project_start_selection`.
+    pub(crate) fn restore_start_selection(
+        &mut self,
+        preserved: Option<(
+            flamewm_shell_core::selection::Highlight,
+            flamewm_api::DesktopAppId,
+        )>,
+    ) {
+        use flamewm_shell_core::selection::Highlight;
+        let Some((highlight, app_id)) = preserved else {
+            self.start_selection.reset();
+            return;
+        };
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let scroll = self.start_scroll_rows();
+        let visible = total
+            .saturating_sub(scroll)
+            .min(async_projection::START_APP_SLOT_COUNT);
+        let slot = projection::start_program_rows(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        )
+        .iter()
+        .position(|row| matches!(row, projection::ProgramRow::App(app) if app.id == app_id))
+        .and_then(|absolute| absolute.checked_sub(scroll))
+        .filter(|slot| *slot < visible);
+        match slot {
+            Some(slot) => match highlight {
+                Highlight::Keyboard(_) => {
+                    let _ = self.start_selection.jump(slot, visible);
+                }
+                Highlight::Hover(_) => {
+                    let _ = self.start_selection.hover(slot, visible);
+                }
+            },
+            None => {
+                self.start_selection.reset();
+            }
+        }
+    }
+
     pub(super) fn project_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,

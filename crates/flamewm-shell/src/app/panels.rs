@@ -201,6 +201,16 @@ impl ShellLoop {
                 }
             }
             let icon_device_px = self.start_view.icon_device_px();
+            // An application-set change rebinds every slot, so its selection
+            // resets below as before. An icon/scale-only refresh (the
+            // `start_icons_stale` path a scale-only preserve in
+            // `resync_panel_geometry` feeds) keeps the same app set, query
+            // and scroll: carry the highlighted app id across the
+            // reprojection and restore its slot afterwards instead of
+            // dropping the cursor with the rewritten rows.
+            let preserved_selection = (!changed.applications)
+                .then(|| self.preserved_start_selection())
+                .flatten();
             let loader = self.icon_loader.as_mut();
             let searching = !self.start_query.trim().is_empty();
             let (rail_loader, flyout_loader) = if searching {
@@ -240,8 +250,12 @@ impl ShellLoop {
             };
             if projected.is_ok() {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
-                // The list content changed: the stored slot cursor no longer names the same app.
-                self.start_selection.reset();
+                if changed.applications {
+                    // The list content changed: the stored slot cursor no longer names the same app.
+                    self.start_selection.reset();
+                } else {
+                    self.restore_start_selection(preserved_selection);
+                }
                 // A changed application set changes the row count: keep the popup fitted.
                 self.refit_start_surface(runtime);
                 // The rail projection repaints the open-category fill unconditionally; the
