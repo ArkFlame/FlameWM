@@ -6,6 +6,7 @@ use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::{NetworkPopoverModel, NetworkView};
 
 use super::super::intent::StatusIntent;
+use super::ceil_div;
 
 /// Maximum network rows a popover page can show. The compiled network
 /// template exposes eight `network-slot-N` rows; paging selects which AP
@@ -383,14 +384,6 @@ pub fn system_action_for_path(
 pub fn intent(snapshot: &SystemSnapshot) -> Option<StatusIntent> {
     (snapshot.network.availability == ServiceAvailability::Available)
         .then_some(StatusIntent::Network)
-}
-
-fn ceil_div(total: usize, per_page: usize) -> usize {
-    if total == 0 {
-        1
-    } else {
-        total.div_ceil(per_page)
-    }
 }
 
 #[cfg(test)]

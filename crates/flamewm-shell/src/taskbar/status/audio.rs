@@ -8,6 +8,7 @@ use flamewm_shell_core::status::AudioSettings;
 use flamewm_shell_core::{AudioPopoverModel, AudioView};
 
 use super::super::intent::StatusIntent;
+use super::ceil_div;
 
 /// Rows materialized by the audio popup template on each paged view.
 pub const AUDIO_SLOT_COUNT: usize = AUDIO_POPUP_ROWS;
@@ -683,14 +684,6 @@ pub fn boost_request(snapshot: &SystemSnapshot, row: &RowSource) -> Option<Contr
 #[must_use]
 pub fn intent(snapshot: &SystemSnapshot) -> Option<StatusIntent> {
     audio_available(snapshot).then_some(StatusIntent::Audio)
-}
-
-fn ceil_div(total: usize, per_page: usize) -> usize {
-    if total == 0 {
-        1
-    } else {
-        total.div_ceil(per_page)
-    }
 }
 
 #[cfg(test)]

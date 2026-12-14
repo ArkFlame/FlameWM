@@ -7,6 +7,16 @@ pub mod network;
 use flamewm_api::system::SystemSnapshot;
 use flamewm_shell_core::{StatusPopovers, StatusViews};
 
+/// Page count for a slot grid: at least one page, otherwise rounded up.
+/// Shared by the audio and network popovers, which page the same way.
+fn ceil_div(total: usize, per_page: usize) -> usize {
+    if total == 0 {
+        1
+    } else {
+        total.div_ceil(per_page)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusView {
     pub views: StatusViews,
