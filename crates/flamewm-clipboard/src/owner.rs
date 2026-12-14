@@ -196,9 +196,9 @@ fn run(
             // Reap transfers whose requestor stopped deleting chunks before waiting, so a
             // wedged-but-living window cannot pin one forever. With nothing pending the
             // wait below blocks indefinitely, exactly as before.
-            let expired = take_expired(&mut pending, Instant::now());
+            let mut expired = take_expired(&mut pending, Instant::now());
             if !expired.is_empty() {
-                abort_transfers(&conn, &expired)?;
+                abort_transfers(&conn, &mut expired)?;
             }
             let wait = next_deadline(&pending).map(|d| d.saturating_duration_since(Instant::now()));
             let Some(event) = wait_event(&conn, wait)? else {
@@ -211,7 +211,7 @@ fn run(
                     // `pending` with the requestor's INCR marker/last chunk in place.
                     // Best effort: the selection is already gone, so a broken
                     // connection must not turn this clean exit into a failure.
-                    let _ = abort_transfers(&conn, &pending);
+                    let _ = abort_transfers(&conn, &mut pending);
                     return Ok(true);
                 }
                 Event::SelectionRequest(req) if req.selection == selection => {
@@ -236,7 +236,7 @@ fn run(
         }
     })();
     if !matches!(outcome, Ok(true)) {
-        let _ = abort_transfers(&conn, &pending);
+        let _ = abort_transfers(&conn, &mut pending);
     }
     outcome.map(|_| ())
 }
@@ -366,9 +366,14 @@ fn send_next_chunk(
 
 /// Deletes each aborted transfer's property and flushes once. Deleting (not an
 /// empty final chunk) is the abort signal: an empty chunk would look like a
-/// complete, silently truncated value.
-fn abort_transfers(conn: &RustConnection, transfers: &[Transfer]) -> Result<(), String> {
-    for transfer in transfers {
+/// complete, silently truncated value. `transfers` is drained before the
+/// flush, so a repeat call (e.g. the serve-loop closure after a reap flush
+/// failure already removed its transfers from `pending`) issues no second
+/// delete — a property a requestor has since reused can never be deleted by
+/// a stale abort list. The flush itself is unconditional, so that repeat
+/// call still retries flushing deletes buffered by the failed first flush.
+fn abort_transfers(conn: &RustConnection, transfers: &mut Vec<Transfer>) -> Result<(), String> {
+    for transfer in transfers.drain(..) {
         let _ = conn.delete_property(transfer.window, transfer.property);
     }
     conn.flush().map_err(err)
