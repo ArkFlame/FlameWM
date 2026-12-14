@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -128,10 +128,25 @@ impl ControlMutationResult {
 
 struct QueueInner {
     pending: VecDeque<ControlMutation>,
+    /// Coalesced-away ids keyed by the surviving queued id. Every id in here
+    /// was already returned to a caller by `submit`, so when the worker
+    /// finishes the surviving mutation each one must still get a result.
+    superseded: HashMap<u64, Vec<u64>>,
     results: VecDeque<ControlMutationResult>,
     next_id: u64,
     capacity: usize,
     closed: bool,
+}
+
+impl QueueInner {
+    /// Everything that still owes a caller a result or a slot: queued work,
+    /// coalesced-away ids, and undrained results. Capacity is checked against
+    /// this so coalescing cannot grow memory without bound.
+    fn queued_len(&self) -> usize {
+        self.pending.len()
+            + self.superseded.values().map(Vec::len).sum::<usize>()
+            + self.results.len()
+    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,6 +191,7 @@ impl ControlMutationQueue {
         Self {
             inner: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
+                superseded: HashMap::new(),
                 results: VecDeque::new(),
                 next_id: 1,
                 capacity: capacity.max(1),
@@ -216,8 +232,8 @@ impl ControlMutationQueue {
             return Err(busy("mutation id space exhausted"));
         };
         inner.next_id = next_id;
-        if let Some(last) = inner.pending.back_mut() {
-            if last.lane == lane
+        let coalesces = inner.pending.back().is_some_and(|last| {
+            last.lane == lane
                 && matches!(
                     (&last.request, &request),
                     (
@@ -232,14 +248,33 @@ impl ControlMutationQueue {
                     )
                 )
                 && same_volume_target(&last.request, &request)
-            {
-                *last = ControlMutation { id, lane, request };
-                return Ok(id);
+        });
+        if coalesces {
+            // The superseded id keeps consuming a slot so repeated coalescing
+            // stays bounded, and it is recorded so its caller still gets a result.
+            if inner.queued_len() >= inner.capacity {
+                return Err(busy("mutation queue is full"));
             }
+            let previous = {
+                let last = inner.pending.back_mut().expect("coalescing needs a tail");
+                let previous = last.id;
+                *last = ControlMutation { id, lane, request };
+                previous
+            };
+            // Carry forward ids coalesced into `previous` earlier, keeping
+            // submission order: older ids first, then `previous` itself.
+            let mut inherited = inner.superseded.remove(&previous).unwrap_or_default();
+            inherited.push(previous);
+            inner
+                .superseded
+                .entry(id)
+                .or_default()
+                .append(&mut inherited);
+            return Ok(id);
         }
         // Undrained results count against capacity too, so a reactor that stops
         // draining cannot grow `results` without bound (at most one job is in flight).
-        if inner.pending.len() + inner.results.len() >= inner.capacity {
+        if inner.queued_len() >= inner.capacity {
             return Err(busy("mutation queue is full"));
         }
         inner
@@ -273,13 +308,29 @@ impl ControlMutationQueue {
     }
 
     /// Called only by the worker thread after executing a mutation.
+    ///
+    /// Coalesced-away ids are answered here with the same outcome as the
+    /// surviving request, oldest first so per-lane order is preserved. Each
+    /// queued result owns one wake byte.
     pub fn push_result(&self, result: ControlMutationResult) -> std::io::Result<()> {
+        let mut wake_bytes = 1_usize;
         {
             let mut inner = self.lock();
+            if let Some(superseded) = inner.superseded.remove(&result.id) {
+                wake_bytes += superseded.len();
+                for id in superseded {
+                    inner.results.push_back(ControlMutationResult {
+                        id,
+                        lane: result.lane,
+                        outcome: result.outcome.clone(),
+                    });
+                }
+            }
             inner.results.push_back(result);
             self.result_cv.notify_all();
         }
-        lock_unpoisoned(&self.wake_writer).write_all(&[1])
+        let bytes = vec![1_u8; wake_bytes];
+        lock_unpoisoned(&self.wake_writer).write_all(&bytes)
     }
 
     /// Nonblocking result drain for the reactor turn.
