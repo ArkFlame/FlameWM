@@ -281,6 +281,14 @@ pub struct RuntimeDocument {
     /// Isolated geometry nodes moved since the last layout sync (`LayoutEngine::compute` or a
     /// successful `patch_layout`). `None` means a layout-affecting change happened and a full
     /// compute is required.
+    ///
+    /// Post-refusal lifecycle: a font-refused `patch_layout` sets this to `None`, so no
+    /// geometry move can refill it (`touch_node`/`touch_isolated_box` insert only into a
+    /// `Some` set; the isolated-box caller falls back to a layout invalidation instead).
+    /// Only a full `LayoutEngine::compute` re-arms `Some(empty)`, at its start, under the
+    /// then-current fonts; refill during that compute is impossible because the recording
+    /// helpers take `&mut self` while compute holds `&self`. A patch can therefore never
+    /// apply moves recorded after a refusal to a layout measured before it.
     pub(crate) layout_patch: RefCell<Option<BTreeSet<u32>>>,
     /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
     /// recreated per callback, so the memo belongs to the document, not the view.
