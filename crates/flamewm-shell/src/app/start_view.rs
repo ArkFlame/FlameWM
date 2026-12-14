@@ -456,8 +456,8 @@ impl ShellLoop {
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
         // list serves both the edge test and the header map.
-        let selectable = self.start_selectable_window();
-        let count = selectable.len();
+        let (selectable, count) = self.start_selectable_window();
+        let selectable = &selectable[..count];
         if let Some(cursor) = self.start_selection.highlighted() {
             let at_edge = if delta > 0 {
                 cursor + 1 >= count
@@ -565,14 +565,28 @@ impl ShellLoop {
     }
 
     /// Selectability of the visible Start rows (`false` for letter headers), slot-aligned.
-    pub(crate) fn start_selectable_window(&self) -> Vec<bool> {
-        projection::start_selectable_window(
-            &self.start_model,
-            self.start_category,
-            &self.start_query,
-            self.start_scroll_rows(),
-            async_projection::START_APP_SLOT_COUNT,
-        )
+    /// Stack buffer bounded by the slot cap: each visible row is one
+    /// `start_program_row_at` lookup, so a keyboard step allocates nothing
+    /// (the projection helper collected the whole visible list first).
+    pub(crate) fn start_selectable_window(
+        &self,
+    ) -> ([bool; async_projection::START_APP_SLOT_COUNT], usize) {
+        let first = self.start_scroll_rows();
+        let mut selectable = [false; async_projection::START_APP_SLOT_COUNT];
+        let mut count = 0;
+        for slot in 0..async_projection::START_APP_SLOT_COUNT {
+            let Some(row) = projection::start_program_row_at(
+                &self.start_model,
+                self.start_category,
+                &self.start_query,
+                first + slot,
+            ) else {
+                break;
+            };
+            selectable[slot] = row.is_selectable();
+            count += 1;
+        }
+        (selectable, count)
     }
 
     /// Applies a `start.view.*` event: switches the list presentation, resets the list position
