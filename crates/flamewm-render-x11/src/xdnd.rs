@@ -97,6 +97,9 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
                 return None;
             }
             let decoded = percent_decode(path)?;
+            if decoded.contains(&0) {
+                return None;
+            }
             Some(PathBuf::from(OsStr::from_bytes(&decoded)))
         })
         .collect()
@@ -169,15 +172,19 @@ pub fn valid_bus_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
     }
-    let parts: Vec<&str> = name.split('.').collect();
-    parts.len() >= 2
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && !part.as_bytes()[0].is_ascii_digit()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+    let mut elements = 0;
+    for part in name.split('.') {
+        if part.is_empty()
+            || part.as_bytes()[0].is_ascii_digit()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
+        }
+        elements += 1;
+    }
+    elements >= 2
 }
 
 /// Valid DBus object path: `/` or `/`-separated non-empty elements of `[A-Za-z0-9_]`.
