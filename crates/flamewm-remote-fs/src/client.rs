@@ -465,6 +465,11 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
             }
             let _ = tx.send(ListEvent::Chunk(chunk.to_vec()));
         }
+        // A cancel arriving after the final chunk must not complete the listing as success.
+        if cancel.is_cancelled() {
+            let _ = tx.send(ListEvent::Failed(Error::Cancelled));
+            return;
+        }
         let _ = tx.send(ListEvent::Done { total: all.len() });
         return;
     }
@@ -474,7 +479,14 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
             if let Ok(mut c) = sh.cache.lock() {
                 c.put(cache_key, all, generation);
             }
-            let _ = tx.send(ListEvent::Done { total });
+            // `all` is complete here (EOF, status 0), so caching it above is safe even when
+            // cancelled; but a cancel arriving after the final chunk must still be reported
+            // as `Failed(Cancelled)`, not as a successful `Done`.
+            if cancel.is_cancelled() {
+                let _ = tx.send(ListEvent::Failed(Error::Cancelled));
+            } else {
+                let _ = tx.send(ListEvent::Done { total });
+            }
         }
         Err(e) => {
             let _ = tx.send(ListEvent::Failed(e));
