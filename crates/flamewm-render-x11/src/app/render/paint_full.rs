@@ -32,6 +32,42 @@ pub(crate) fn full_paint_steps() -> [FullPaintStep; 5] {
     ]
 }
 
+/// Whether the first retained command is an opaque, square fill that covers the whole surface.
+///
+/// The XRender path clears the backbuffer and lays the surface backdrop over it before the
+/// command list runs. When the first command already overwrites every pixel opaquely, both are
+/// invisible in the final frame: the clear and the backdrop only feed pixels that this fill
+/// replaces. Later translucent commands blend over the opaque fill either way, so the result is
+/// pixel-identical. Clips can narrow the fill, so a clipped frame keeps the clear.
+pub(crate) fn first_command_covers_surface(
+    commands: &[PaintCommand],
+    width: u32,
+    height: u32,
+    scale: f32,
+    clipped: bool,
+) -> bool {
+    if clipped {
+        return false;
+    }
+    let Some(PaintCommand::FillRect {
+        rect,
+        color,
+        radius,
+    }) = commands.first()
+    else {
+        return false;
+    };
+    if color.a != 255 || *radius > 0.0 {
+        return false;
+    }
+    let rect = scale_rect(*rect, scale);
+    let x0 = rect.x.round() as i32;
+    let y0 = rect.y.round() as i32;
+    let x1 = x0.saturating_add(rect.width.round().max(0.0) as i32);
+    let y1 = y0.saturating_add(rect.height.round().max(0.0) as i32);
+    x0 <= 0 && y0 <= 0 && x1 >= width as i32 && y1 >= height as i32
+}
+
 impl X11App {
     /// Restores the XRender destination clip to the whole current window. A region paint narrows the
     /// clip to its own rect and resets it to the window extent of that moment; after a grow that extent
@@ -105,7 +141,23 @@ impl X11App {
                         unsafe { self.present_scene()? };
                         return Ok(gpu_count);
                     }
-                    {
+                    let commands: &[PaintCommand] = self
+                        .cached_paint
+                        .as_ref()
+                        .map_or(&[], |cached| cached.commands.as_slice());
+                    let covered = self.xrender.is_some()
+                        && first_command_covers_surface(
+                            commands,
+                            self.width,
+                            self.height,
+                            scale,
+                            self.region_text_clip.is_some() || !self.clip_stack.is_empty(),
+                        );
+                    if covered {
+                        // The first command paints every pixel opaquely, so the clear and the
+                        // surface backdrop are overwritten before anything can observe them.
+                        self.reset_gc_clip();
+                    } else {
                         let _clear_guard = flamewm_profiler::start("render.clear");
                         self.clear_scene()?;
                         unsafe { self.paint_surface_backdrop()? };
