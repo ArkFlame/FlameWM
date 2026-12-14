@@ -146,6 +146,8 @@ fn flush_pending_results(
     sent
 }
 
+const SAMPLER_UNAVAILABLE: &str = "Process sampling unavailable; no samples collected";
+const SAMPLER_STOPPED: &str = "Process sampling stopped; showing the last sample";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
 /// Total budget for the settings worker's connect plus its 250 ms reply call
@@ -404,8 +406,9 @@ pub fn run() -> Result<(), String> {
                 }
             }
         });
-    // A refused sampler thread leaves an empty table; the window still runs and the wake drain
-    // reports the missing samples instead of the process aborting on a spawn failure.
+    // A refused sampler thread leaves an empty table; the window still runs instead of the
+    // process aborting on a spawn failure. Say so in the window at once, not only on stderr:
+    // no wake byte may ever arrive to trigger the drain below.
     let worker = match worker {
         Ok(worker) => Some(worker),
         Err(error) => {
@@ -413,10 +416,16 @@ pub fn run() -> Result<(), String> {
             if WARNED.set(()).is_ok() {
                 eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
             }
+            app.message = SAMPLER_UNAVAILABLE.into();
+            let _ = app.paint(&mut document);
             None
         }
     };
     let queue = Rc::new(RefCell::new(receiver));
+    // Whether any snapshot reached the UI, so a disconnected sampler that never
+    // sampled is reported as unavailable rather than as showing a last sample.
+    let sampler_accepted = Rc::new(Cell::new(false));
+    let sampler_accepted_wake = Rc::clone(&sampler_accepted);
     let window = Rc::new(RefCell::new(app));
     let event_window = Rc::clone(&window);
     let visibility_gate = Arc::clone(&gate);
@@ -578,16 +587,22 @@ pub fn run() -> Result<(), String> {
             loop {
                 match wake_queue.borrow().try_recv() {
                     Ok(snapshot) => {
+                        sampler_accepted_wake.set(true);
                         app.accept(snapshot);
                         changed = true;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     // The sampler is gone (a panic or a failed start). Keep the last table and say
-                    // so once, instead of repainting nothing on every later wake.
+                    // so once, instead of repainting nothing on every later wake. A sampler that
+                    // never delivered has no last sample to show, so it stays "unavailable".
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        const STOPPED: &str = "Process sampling stopped; showing the last sample";
-                        if app.message != STOPPED {
-                            STOPPED.clone_into(&mut app.message);
+                        let stopped = if sampler_accepted_wake.get() {
+                            SAMPLER_STOPPED
+                        } else {
+                            SAMPLER_UNAVAILABLE
+                        };
+                        if app.message != stopped {
+                            stopped.clone_into(&mut app.message);
                             changed = true;
                         }
                         break;
