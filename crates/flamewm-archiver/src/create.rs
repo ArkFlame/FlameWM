@@ -105,6 +105,11 @@ fn create_inner(
     match write_walk(format, &partial, &spool, password, &mut rep, &mut summary) {
         Ok(()) => {
             let _ = fs::remove_file(&spool);
+            // Last cancel point after the trailer: `finish` completed, but a cancel during
+            // it is not re-checked inside the writer, and the archive must never publish
+            // once cancelled. The partial is complete but unwanted here, so the armed
+            // `PartialGuard` removes it on the error return, exactly like the `Err` arm.
+            rep.check()?;
             // `write_walk` returns only after `Writer::finish` consumed the
             // writer (trailer written, inner file dropped/closed), but no
             // finish path `sync_all`s, so a crash could zero-fill a renamed
