@@ -1938,11 +1938,14 @@ struct SceneCache {
     /// flag), so without this row a flip would leave `sampled_rects` trusted under the new
     /// recording set. Compared exactly, like `layout`.
     flat: bool,
-    /// The shared veil's suppressed lane at build time. No stamp row compares it, and the
-    /// generation fast path re-stamps on an exact-row match, so this lane is the only record
-    /// that survives a deferred build: while it differs from the current suppressed flag the
-    /// cached list's veil element is stale and no splice or deferred draw may trust it.
-    veil_suppressed: bool,
+    /// The shared veil's packed stamp at build time ([`drm_blue_light_stamp`]): intensity in
+    /// the low lane, suppressed flag at bit 32. Compared exactly in `stamp_matches_exact`, so
+    /// an intensity write that bumped the generation (the settings mirror) cannot pass the
+    /// exact re-compare, refresh the generation and then be fast-path trusted with the old
+    /// veil colour baked into the cached elements. This lane is also the only record that
+    /// survives a deferred build: while it differs from the current packed stamp the cached
+    /// list's veil element is stale and no splice or deferred draw may trust it.
+    veil_stamp: u64,
     /// `State` stamp generation at build time (output/dock/flat-glass inputs). `Cell` because
     /// the per-paint verdict reads the cache through `&self` (V25-02g verdict cache) and a
     /// passing exact re-compare refreshes it in place.
@@ -2054,7 +2057,24 @@ impl SceneCache {
                 matches && rows == self.docks.len()
             }
             && self.flat == render::glass_flat()
+            && self.veil_stamp == drm_blue_light_stamp(state)
     }
+}
+
+/// Packed blue-light veil key for the DRM scene cache, identical in layout to the winit
+/// cache's `render::blue_light_stamp` (private to that module, so packed locally here): the
+/// intensity occupies the low lane and the suppressed flag sits at bit 32, in disjoint lanes
+/// so the packing is injective. The veil element's colour is a pure function of the intensity
+/// (`flamewm_api::blue_light::overlay_rgba`), so both lanes must be compared exactly: the
+/// generation bump on an intensity write only forces the exact compare, it does not itself
+/// prove the cached veil colour still matches.
+fn drm_blue_light_stamp(state: &State) -> u64 {
+    u64::from(state.blue_light_intensity)
+        | if state.blue_light_veil_suppressed {
+            1u64 << 32
+        } else {
+            0
+        }
 }
 
 /// Owned snapshot of the managed stack in `model.managed()` (bottom-to-top) order, stamped
@@ -2950,26 +2970,26 @@ impl Drm {
         let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
         state.blue_light_veil_suppressed = veil_suppressed;
         if veil_changed {
-            // The suppressed flag is a lane of the cached scene's veil, but no exact stamp
-            // row compares it, so a generation-equal fast path would trust a stale veil.
-            // Bump like the mirror intensity write; `veil_changed` also sets `scene_dirty`
-            // below, and the fast-path filter there refuses the pixel splice on a flip.
+            // The suppressed flag is a lane of the cached scene's veil. Bump like the mirror
+            // intensity write so the generation fast path cannot skip the exact compare (which
+            // now rows the whole packed stamp, intensity included); `veil_changed` also sets
+            // `scene_dirty` below, and the fast-path filter there refuses the pixel splice.
             state.bump_stamp_generation();
         }
-        // The cached scene's veil lane against the flag just settled: true on the flip paint and
-        // on every paced retry until a build lands, so the defer path below cannot draw the
-        // stale veil while its debt is re-owed with `veil_changed` already false. Only the
-        // suppressed lane is compared, never the intensity value, so an intensity step that
-        // stays on the same lane (both sides suppressed, or both unsuppressed) cannot set
-        // this. The intensity itself has no per-frame cadence: `resolve_at` is binary
-        // (configured intensity inside the schedule window, 0 outside, no interpolation) at
-        // minute granularity, re-evaluated on control bus turns and written only on change,
-        // so lane flips arrive at most at the two daily schedule boundaries plus explicit
-        // user settings changes (V25-02y).
+        // The cached scene's packed veil stamp against the state just settled: true on a flip
+        // paint, on any intensity write, and on every paced retry until a build lands, so the
+        // defer path below cannot draw the stale veil while its debt is re-owed with
+        // `veil_changed` already false. An intensity step on the same suppressed lane sets
+        // this too: the cached veil element's colour is baked from the build-time intensity,
+        // so a same-lane step is stale as well (the V25-02z gap). The intensity itself has no
+        // per-frame cadence: `resolve_at` is binary (configured intensity inside the schedule
+        // window, 0 outside, no interpolation) at minute granularity, re-evaluated on control
+        // bus turns and written only on change, so stamp changes arrive at most at the two
+        // daily schedule boundaries plus explicit user settings changes (V25-02y).
         let veil_stale = self
             .scene
             .as_ref()
-            .is_some_and(|scene| scene.veil_suppressed != state.blue_light_veil_suppressed);
+            .is_some_and(|scene| scene.veil_stamp != drm_blue_light_stamp(state));
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -3499,13 +3519,13 @@ impl Drm {
                 // The full build is the expensive part of a paint: admit it against the rolling
                 // budget, and time the admitted ones so the next window sees their cost.
                 let started = Instant::now();
-                // A stale veil lane bypasses the budget refusal: the defer arm would splice the
-                // cursor into the stale scene and draw the wrong veil for a paced cycle, and a
-                // veil flip is rare enough that one over-budget build beats a wrong frame: the
-                // lane changes only when the intensity crosses zero or the hardware-table path
-                // flips, and the intensity source is binary at minute granularity (see the
-                // `veil_stale` derivation above), never a per-frame ramp, so this bypass cannot
-                // fire on consecutive paints from intensity steps alone (V25-02y). It
+                // A stale packed veil stamp bypasses the budget refusal: the defer arm would
+                // splice the cursor into the stale scene and draw the wrong veil colour for a
+                // paced cycle, and one over-budget build beats a wrong frame. The stamp
+                // changes only on an intensity write or a hardware-table flip, and the
+                // intensity source is binary at minute granularity (see the `veil_stale`
+                // derivation above), never a per-frame ramp, so this bypass cannot fire on
+                // consecutive paints without a settings change in between (V25-02y). It
                 // still goes through `admit` (refusal ignored) so the build takes a window slot
                 // and anchors/resets the window like any other build; skipping `admit` entirely
                 // left cheap bypassed builds uncounted by the count cap and recorded their cost
@@ -3565,7 +3585,7 @@ impl Drm {
                             windows: scene_windows_snapshot(state),
                             docks: scene_docks_snapshot(state),
                             flat: render::glass_flat(),
-                            veil_suppressed: state.blue_light_veil_suppressed,
+                            veil_stamp: drm_blue_light_stamp(state),
                             generation: Cell::new(state.stamp_generation()),
                             model_revision: Cell::new(state.model.revision()),
                             ring: render::SceneRing {
