@@ -860,7 +860,9 @@ pub fn project_start_highlight(
 
 /// Paints (`lit`) or clears the rail fill of the open category. The highlight pass owns it:
 /// while an app row holds the highlight the open category steps aside, so the Start menu shows
-/// one hover or selection visual at a time.
+/// one hover or selection visual at a time. Non-missing-node errors propagate on both branches:
+/// the app layer owns the painted-category cache and its reset on `Err`, and decides the retry
+/// cadence across projection passes; this painter holds no retry state.
 pub fn project_open_category_fill(
     document: &mut impl UiDocumentAccess,
     category: crate::start::StartCategory,
