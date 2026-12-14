@@ -312,25 +312,31 @@ impl ControlMutationQueue {
     /// Coalesced-away ids are answered here with the same outcome as the
     /// surviving request, oldest first so per-lane order is preserved. Each
     /// queued result owns one wake byte.
+    ///
+    /// The wake bytes are written before the results lock is released, so a
+    /// reactor that pops a result always finds its readiness byte. Writing
+    /// after the unlock races the drain: the consumer could pop the result,
+    /// read an empty pipe, and then be left with a byte that has no result,
+    /// keeping the wake fd readable forever (poll spin).
     pub fn push_result(&self, result: ControlMutationResult) -> std::io::Result<()> {
         let mut wake_bytes = 1_usize;
-        {
-            let mut inner = self.lock();
-            if let Some(superseded) = inner.superseded.remove(&result.id) {
-                wake_bytes += superseded.len();
-                for id in superseded {
-                    inner.results.push_back(ControlMutationResult {
-                        id,
-                        lane: result.lane,
-                        outcome: result.outcome.clone(),
-                    });
-                }
+        let mut inner = self.lock();
+        if let Some(superseded) = inner.superseded.remove(&result.id) {
+            wake_bytes += superseded.len();
+            for id in superseded {
+                inner.results.push_back(ControlMutationResult {
+                    id,
+                    lane: result.lane,
+                    outcome: result.outcome.clone(),
+                });
             }
-            inner.results.push_back(result);
-            self.result_cv.notify_all();
         }
+        inner.results.push_back(result);
         let bytes = vec![1_u8; wake_bytes];
-        lock_unpoisoned(&self.wake_writer).write_all(&bytes)
+        let written = lock_unpoisoned(&self.wake_writer).write_all(&bytes);
+        self.result_cv.notify_all();
+        drop(inner);
+        written
     }
 
     /// Nonblocking result drain for the reactor turn.
