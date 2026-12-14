@@ -1074,9 +1074,9 @@ fn stage_and_move(
     let mut pairs = Vec::new();
     for rel in items {
         let src = stage.join(&rel);
-        if fs::symlink_metadata(&src).is_err() {
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
             continue;
-        }
+        };
         let target = dest.join(&rel);
         if fs::symlink_metadata(&target).is_ok() {
             return Err(io::Error::new(
@@ -1086,7 +1086,9 @@ fn stage_and_move(
             .into());
         }
         safe_path::reject_symlinks(dest, &rel)?;
-        pairs.push((src, target));
+        // Precheck above proved `target` absent, so every recorded target below
+        // is this run's own output and safe to remove on rollback.
+        pairs.push((src, target, src_meta.is_dir()));
     }
 
     let mut summary = Summary {
@@ -1100,15 +1102,30 @@ fn stage_and_move(
     let last_index = pairs.len().saturating_sub(1);
     let mut last_emit: Option<Instant> = None;
     let mut last_sent: Option<Progress> = None;
-    for (index, (src, target)) in pairs.into_iter().enumerate() {
+    // Top-level items already moved into `dest` by this run, in move order. The
+    // precheck proved each destination absent, so a rollback only removes paths
+    // this call created; pre-existing destination data is never touched.
+    let mut moved: Vec<(PathBuf, bool)> = Vec::new();
+    for (index, (src, target, is_dir)) in pairs.into_iter().enumerate() {
         if cancel.is_cancelled() {
+            rollback_moved(&mut moved);
             return Err(ArchiveError::Cancelled);
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            if let Err(err) = fs::create_dir_all(parent) {
+                rollback_moved(&mut moved);
+                return Err(err.into());
+            }
         }
-        fs::rename(&src, &target)?;
-        tally(&target, &mut summary)?;
+        if let Err(err) = fs::rename(&src, &target) {
+            rollback_moved(&mut moved);
+            return Err(err.into());
+        }
+        moved.push((target.clone(), is_dir));
+        if let Err(err) = tally(&target, &mut summary) {
+            rollback_moved(&mut moved);
+            return Err(err);
+        }
         let snapshot = Progress {
             bytes_done: summary.bytes,
             bytes_total: totals.bytes,
@@ -1123,6 +1140,21 @@ fn stage_and_move(
         }
     }
     Ok(summary)
+}
+
+/// Removes the destination items this run moved, newest first, restoring the
+/// destination to its pre-move state. `moved` holds only targets that the
+/// precheck proved absent and a rename actually created, so no pre-existing
+/// data can be deleted; each path is drained once, keeping the work bounded by
+/// the number of top-level items.
+fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>) {
+    for (path, is_dir) in moved.drain(..).rev() {
+        let _ = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+    }
 }
 
 /// Removes symlinks and special nodes from the staging tree. Regular files and directories stay.
