@@ -967,6 +967,23 @@ pub fn run() -> Result<(), String> {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .try_recv();
                 match received {
+                    // No viewport-generation check on apply, deliberately: a resize
+                    // landing while this sample was walking cannot mis-index it.
+                    // The snapshot is self-consistent (its processes carry the
+                    // pid+start identities the rebuilt hits index into), and the
+                    // sampler probed detail only for the viewport painted when
+                    // the walk started, so the one inaccuracy a resize can cause
+                    // is stale detail on rows the new viewport just revealed:
+                    // off-screen rows defer due probes as `detail_pending` with
+                    // placeholder user/command (model.rs), never another
+                    // process's data, and the resize paint's `VisiblePids` update
+                    // (applied by the sampler in channel order, last one wins)
+                    // makes the next sample read them. A shrink symmetrically
+                    // wastes at most the in-flight walk's probes for rows no
+                    // longer shown. Dropping the whole sample over a generation
+                    // mismatch would also discard its viewport-independent
+                    // CPU/memory/network data, so apply-and-lag-detail is the
+                    // correct bound in both resize directions.
                     Ok(snapshot) => {
                         sampler_accepted_wake.set(true);
                         app.accept(snapshot);
