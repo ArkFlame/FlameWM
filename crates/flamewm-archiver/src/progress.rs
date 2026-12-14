@@ -170,6 +170,12 @@ impl<'a> Reporter<'a> {
                     .last_emit
                     .is_some_and(|last| now.duration_since(last) < MIN_INTERVAL)
             {
+                // The window is still closed. Drop the accumulated step so a fast
+                // producer does not pay a clock read and a full check on every
+                // chunk until it reopens; the next attempt needs another step.
+                // The totals live in `state`, so nothing reported is lost.
+                self.pending_bytes = 0;
+                self.pending_entries = 0;
                 return;
             }
             if self.state.bytes_done > 0 {
