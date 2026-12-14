@@ -629,8 +629,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Ok(())
         } else {
             // No thread could start: read on this thread, as before the worker existed.
+            // Mirror `poll_settings_refresh`: a snapshot equal to the cache needs no
+            // projection. The clone runs only on this failed-spawn fallback, never per tick.
+            let before = self.client.settings().cloned();
             self.client.refresh_settings().map_err(control_error)?;
             if self.is_obscured() {
+                return Ok(());
+            }
+            let unchanged = before.is_some_and(|before| {
+                self.client
+                    .settings()
+                    .is_some_and(|current| *current == before)
+            });
+            if unchanged {
                 return Ok(());
             }
             self.settle(document)
