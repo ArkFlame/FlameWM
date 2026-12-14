@@ -105,6 +105,7 @@ DEFERRED FIXTURES (tests untouched per source-only): NM tests.rs SecretContext l
 PUSH 272-276: succeeded through `f8c7221` (sample-pair bracket, clock_next_at clamp, icon prune, BT invisible-creation bump).
 PUSH 277-282: succeeded through `95f0925` (finder absolute paths, failed-sync icon prune, sample-pair epoch audit, midnight straddle doc).
 PUSH 283-288: succeeded through `9b6d754` (tray game-mode gated menu variants wired, failed-sync pair cache resets, BT reload atomicity).
+PUSH 289-295: succeeded through `64d2cac` (tray gated close + failed-close clear, game-edge close, resync capture filter, badge ordering doc). Ember rate-limit errors on E359/E360 reassigned to Luna L519/L520.
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
