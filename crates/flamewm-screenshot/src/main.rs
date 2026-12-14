@@ -592,8 +592,15 @@ fn run(args: &[String]) -> Result<(), String> {
             make_source,
         )?;
         eprintln!(
-            "FlameWM: {} frames written, {} captured, {} dropped",
-            stats.written, stats.captured, stats.dropped
+            "FlameWM: {} frames written, {} captured, {} dropped{}",
+            stats.written,
+            stats.captured,
+            stats.dropped,
+            if stats.truncated {
+                "; final frame truncated"
+            } else {
+                ""
+            }
         );
         println!("{}", path.display());
         return Ok(());
