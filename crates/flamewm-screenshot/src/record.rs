@@ -164,7 +164,9 @@ fn recording_panic_error(message: &str) -> String {
 /// the caller drops that frame uncounted either way, but only a nonzero `bytes` leaves
 /// the sink mid-frame (`Stats::truncated`). A full frame returns `Ok((true, len))`.
 /// A sink that accepts nothing for five seconds fails with `TimedOut`, matching
-/// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`. A blocking
+/// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`.
+/// `Interrupted` takes the same bounded park: it makes no progress, so the stall
+/// deadline still bounds a sink that returns EINTR forever. A blocking
 /// sink can still park inside one chunk `write` indefinitely; bounding that case needs a
 /// pollable non-blocking sink from the caller, which the `dyn Write` API cannot express.
 fn write_frame(
@@ -188,8 +190,12 @@ fn write_frame(
                 written += n;
                 last_progress = Instant::now();
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
                 if last_progress.elapsed() >= STALL {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -463,7 +469,8 @@ impl Write for EncoderInput {
     }
 
     /// Stall bound for direct callers, matching `write_frame`: five seconds without
-    /// progress fails, however long steady progress takes. The recording path never
+    /// progress (including repeated `Interrupted`, which parks 5 ms per retry) fails,
+    /// however long steady progress takes. The recording path never
     /// reaches this override -- `write_frame` calls `write` only -- so no timeout
     /// layers stack on either route to the pipe.
     fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -483,7 +490,9 @@ impl Write for EncoderInput {
                     bytes = &bytes[n..];
                     last_progress = Instant::now();
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let timeout = Timespec {
                         tv_sec: remaining.as_secs() as _,
