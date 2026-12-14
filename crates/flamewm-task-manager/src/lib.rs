@@ -99,6 +99,21 @@ enum WorkerMsg {
 /// drops the oldest pending entries while FIFO order is preserved for the rest.
 const MAX_PENDING_RESULTS: usize = 16;
 
+/// Wake byte owed to the UI if the settings worker exits without sending its
+/// snapshot (a panic, or a failed channel send). Disarmed once the normal
+/// wake byte is written, so completion wakes the UI exactly once.
+struct SettingsWakeOnDrop {
+    stream: UnixStream,
+    armed: bool,
+}
+impl Drop for SettingsWakeOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stream.write(&[1]);
+        }
+    }
+}
+
 fn queue_pending_result(pending: &mut VecDeque<String>, message: String) {
     pending.push_back(message);
     while pending.len() > MAX_PENDING_RESULTS {
@@ -200,11 +215,22 @@ pub fn run() -> Result<(), String> {
                 .spawn(move || {
                     let _ = reply_tx.send(initial_settings());
                 });
+            // An inner-thread panic disconnects `reply_rx`, so the defaults
+            // below already take the normal send+wake path. This guard covers
+            // the remaining exit with no wake byte (a panic in this thread,
+            // or a failed send): promptness only, since the defaults were
+            // painted first and the wake drain tolerates a disconnected
+            // settings channel.
+            let mut wake = SettingsWakeOnDrop {
+                stream: settings_wake,
+                armed: true,
+            };
             let snapshot = reply_rx
                 .recv_timeout(SETTINGS_BUDGET)
                 .unwrap_or_else(|_| SettingsSnapshot::new(0));
             if settings_tx.try_send(snapshot).is_ok() {
-                let _ = settings_wake.write(&[1]);
+                let _ = wake.stream.write(&[1]);
+                wake.armed = false;
             }
         });
     let settings_worker = match settings_worker {
