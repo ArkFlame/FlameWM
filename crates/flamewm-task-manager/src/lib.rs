@@ -305,6 +305,37 @@ struct SamplerSpawn {
     /// of wake-readable events — or a sampler that panics on every spawn —
     /// cannot turn a failure into a spawn-syscall storm.
     last_spawn_attempt: Option<Instant>,
+    /// A one-shot sleeper thread is already pending to write the wake byte
+    /// that prompts the drain at/after the `SAMPLE_INTERVAL` gate. Set only
+    /// when that thread spawns, cleared when a gated spawn attempt consumes
+    /// the gate; without it every gated drain in a burst would arm another
+    /// sleeper for the same deadline.
+    retry_wake_scheduled: bool,
+}
+
+/// Arms the next sampler-retry wake: a detached thread sleeps `delay`, writes
+/// one wake byte, and exits. The reactor loop behind
+/// `run_with_controller_events_role_and_two_readable_fds` exposes no deadline
+/// to this closure, and a dead sampler sends no sample wakes, so without this
+/// byte a failed or gate-deferred (re)spawn would wait indefinitely for an
+/// unrelated readable event (pointer events never reach the wake drain).
+/// At most one sleeper is pending per retry episode (see
+/// `SamplerSpawn::retry_wake_scheduled`); a refused sleeper spawn schedules
+/// nothing and leaves the prior wake-driven retry exactly as promptless-but-
+/// safe as before. The sleeper holds only a wake-socket clone and this
+/// bounded delay, so a window closed meanwhile costs one ignored write.
+fn schedule_retry_wake(writer: &UnixStream, delay: Duration) -> bool {
+    let writer = match writer.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => return false,
+    };
+    std::thread::Builder::new()
+        .name("flamewm-task-manager-retry-wake".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            let _ = write_wake_byte(&writer);
+        })
+        .is_ok()
 }
 
 pub fn run() -> Result<(), String> {
@@ -420,6 +451,12 @@ pub fn run() -> Result<(), String> {
     // The spawn ingredients stay in `SamplerSpawn` so a failed attempt can be retried
     // from the wake drain (see there) instead of being one-shot for the process life.
     let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
+    // Retained clone for the initial-spawn refusal below, mirroring
+    // `settings_wake_refusal`: the spawn state owns `writer`, so without this
+    // the refusal could not prompt the first wake drain (which arms the
+    // gated retry timer) and would wait for an unrelated wake. `None` on
+    // clone failure keeps refusal exactly as promptless-but-safe as before.
+    let sampler_spawn_wake_initial = writer.try_clone().ok();
     let spawn_state = SamplerSpawn {
         sender,
         snapshot_rx: Arc::clone(&snapshot_rx),
@@ -433,6 +470,7 @@ pub fn run() -> Result<(), String> {
         terminal_error,
         exiting: sampler_exiting,
         last_spawn_attempt: None,
+        retry_wake_scheduled: false,
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
         let sender = state.sender.clone();
@@ -737,8 +775,20 @@ pub fn run() -> Result<(), String> {
         state.last_spawn_attempt = Some(Instant::now());
     }
     let worker = match spawn_sampler(sampler_spawn.as_ref().expect("spawn state just built")) {
-        Ok(worker) => Some(worker),
+        Ok(worker) => {
+            // Spawn success makes the refusal branch unreachable; drop the
+            // idle clone rather than holding one fd for `run()`'s life.
+            drop(sampler_spawn_wake_initial);
+            Some(worker)
+        }
         Err(error) => {
+            // One wake byte, mirroring the settings refusal: the drain it
+            // prompts finds the gate closed and arms the delayed retry wake
+            // for the remaining `SAMPLE_INTERVAL`, instead of waiting for a
+            // wake of any other kind — none is owed, since no sampler lives.
+            if let Some(wake) = &sampler_spawn_wake_initial {
+                let _ = write_wake_byte(wake);
+            }
             sampler_spawn_warned.set(true);
             eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
             app.message = SAMPLER_UNAVAILABLE.into();
@@ -951,13 +1001,16 @@ pub fn run() -> Result<(), String> {
             }
             // Bounded sampler (re)spawn: while no live sampler exists, retry
             // at most once per `SAMPLE_INTERVAL`. Wake drains are driven only
-            // by the existing wake sources (the wake socket and settings fd
-            // readable events the reactor already polls; pointer/UI events
-            // take the event closure, not this drain), but those readable
-            // sources can still burst, so the attempt timestamp in the
-            // retained state gates retries without adding a timer or thread:
-            // a drain inside the interval restores the state untouched, and
-            // the next drain at or after it retries. A successful spawn
+            // by the wake socket and settings fd readable events the reactor
+            // already polls; pointer/UI events take the event closure, not
+            // this drain. Those sources can still burst, so the attempt
+            // timestamp in the retained state gates retries. But a dead
+            // sampler sends no sample wakes and the death wake byte was spent
+            // reaching this drain, so a gate-closed restore — or a failed
+            // spawn below — must arm its own next wake (`schedule_retry_wake`,
+            // one pending sleeper per episode) or the retry would stall
+            // until an unrelated readable event, indefinitely for a user
+            // only moving the pointer over the window. A successful spawn
             // re-arms the once-per-streak log, but the honest
             // stopped/unavailable message stays until its first sample is
             // accepted (see the snapshot drain below), so a
@@ -980,6 +1033,9 @@ pub fn run() -> Result<(), String> {
                         .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
                     {
                         state.last_spawn_attempt = Some(Instant::now());
+                        // This attempt consumes the gate, and any pending
+                        // retry sleeper's byte is the wake now being drained.
+                        state.retry_wake_scheduled = false;
                         // Drop any snapshot queued by the previous sampler
                         // before spawning its replacement: accepting it
                         // below would paint pre-panic data as the respawned
@@ -1021,10 +1077,34 @@ pub fn run() -> Result<(), String> {
                                     app.message = missing_message.into();
                                     changed = true;
                                 }
+                                // The death/trigger byte is spent and no
+                                // sampler lives to send the next one: arm the
+                                // retry wake for one interval from this
+                                // attempt (the gate just stamped above).
+                                if !state.retry_wake_scheduled
+                                    && schedule_retry_wake(&state.writer, SAMPLE_INTERVAL)
+                                {
+                                    state.retry_wake_scheduled = true;
+                                }
                                 *sampler_spawn_wake.borrow_mut() = Some(state);
                             }
                         }
                     } else {
+                        // Gate closed: arm the retry wake for the remaining
+                        // interval (once per episode) so this restore does
+                        // not depend on a further unrelated wake arriving.
+                        let remaining = state.last_spawn_attempt.map_or(Duration::ZERO, |last| {
+                            SAMPLE_INTERVAL.saturating_sub(last.elapsed())
+                        });
+                        // A zero remainder (the gate opened between the check
+                        // above and here) still schedules: the sleeper fires
+                        // at once and that drain retries, instead of stranding
+                        // the restore with no wake owed.
+                        if !state.retry_wake_scheduled
+                            && schedule_retry_wake(&state.writer, remaining)
+                        {
+                            state.retry_wake_scheduled = true;
+                        }
                         *sampler_spawn_wake.borrow_mut() = Some(state);
                     }
                 }
