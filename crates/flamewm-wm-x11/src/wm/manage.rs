@@ -96,9 +96,9 @@ impl<C: Connection> Wm<'_, C> {
                         Ok(legacy_cookie) => {
                             strut_cookies.push((*window, Ok((partial_cookie, legacy_cookie))));
                         }
-                        Err(error) => strut_cookies.push((*window, Err(error))),
+                        Err(error) => strut_cookies.push((*window, Err(error.into()))),
                     },
-                    Err(error) => strut_cookies.push((*window, Err(error))),
+                    Err(error) => strut_cookies.push((*window, Err(error.into()))),
                 }
             }
             geometry_cookies.push((*window, *kind, geometry));
