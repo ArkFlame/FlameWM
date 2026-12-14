@@ -1222,16 +1222,40 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     // XCloseDisplay would SIGSEGV. `symbol` validates the name, null/dlerror
     // result and pointer size before any transmute. Any load/lookup failure
     // yields mask 0, as the previous raw-dlopen loop did.
-    let Ok(library) = DynamicLibrary::open_nodelete(&["libXrender.so.1", "libXrender.so"]) else {
-        return 0;
-    };
+    //
+    // The resolution itself is cached process-wide (address, or 0 on
+    // failure): `new_surface` is the only caller, so on a healthy install
+    // this saves one dlopen/dlsym pair per surface, and on a broken install
+    // (libXrender missing) it replaces a silent dlopen retry on every
+    // surface with one logged failure. The per-visual format query below
+    // is purposely not cached, since the mask depends on `visual`.
     type FindFn = unsafe extern "C" fn(*mut Display, *mut Visual) -> *mut XRenderFormatProbe;
-    // SAFETY: the name is a static NUL-terminated string naming a function,
-    // `FindFn` is its exact C signature, and `library` stays alive (and, via
-    // NODELETE/retention, mapped) for this call.
-    let Ok(func) = (unsafe { library.symbol::<FindFn>(b"XRenderFindVisualFormat\0") }) else {
+    static FIND_VISUAL_FORMAT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let address = *FIND_VISUAL_FORMAT.get_or_init(|| {
+        let resolve = || -> Result<FindFn, String> {
+            let library = DynamicLibrary::open_nodelete(&["libXrender.so.1", "libXrender.so"])?;
+            // SAFETY: the name is a static NUL-terminated string naming a
+            // function and `FindFn` is its exact C signature. `library` is
+            // dropped at the end of this closure, but `open_nodelete`
+            // retains it mapped (NODELETE/retention), so the returned
+            // pointer stays callable for the process lifetime.
+            unsafe { library.symbol::<FindFn>(b"XRenderFindVisualFormat\0") }
+        };
+        match resolve() {
+            Ok(func) => func as usize,
+            Err(error) => {
+                eprintln!("FLAMEWM_RENDER_ALPHA_MASK unavailable reason={error}; mask=0");
+                0
+            }
+        }
+    });
+    if address == 0 {
         return 0;
-    };
+    }
+    // SAFETY: `address` is nonzero only after `symbol` validated a
+    // pointer-sized result for `FindFn`'s exact C signature, and the
+    // library stays mapped as above. `usize` is also pointer-sized.
+    let func: FindFn = unsafe { std::mem::transmute_copy(&address) };
     let format = unsafe { func(display, visual) };
     if format.is_null() {
         0
