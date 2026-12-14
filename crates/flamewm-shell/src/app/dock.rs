@@ -161,13 +161,10 @@ impl DockStage {
                     .unwrap_or_else(|| std::time::Instant::now() + CATALOG_REFRESH_INTERVAL),
             );
         }
-        Some(
-            self.catalog_checked
-                .map_or_else(
-                    || std::time::Instant::now() + CATALOG_REFRESH_INTERVAL,
-                    |checked| checked + CATALOG_REFRESH_INTERVAL,
-                ),
-        )
+        Some(self.catalog_checked.map_or_else(
+            || std::time::Instant::now() + CATALOG_REFRESH_INTERVAL,
+            |checked| checked + CATALOG_REFRESH_INTERVAL,
+        ))
     }
 }
 
