@@ -451,8 +451,23 @@ impl SurfaceRuntime {
         // so a failed destroy cannot strand the entries. Dropping a live
         // surface's mirror is safe: the next request re-forwards/recomputes.
         self.prune_mirrors(surface);
-        destroyed?;
-        Ok(())
+        match destroyed {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A repeat destroy reaches the same postcondition -- the
+                // controller no longer holds the surface and the mirrors are
+                // pruned -- yet the controller's remove-miss error would
+                // propagate as if the surface survived, and teardown loops
+                // propagating it abort their remaining destroys. The retained
+                // probe separates that already-gone case (success) from a
+                // still-live surface, whose error stays propagated.
+                if self.controller.surface_device_rect(surface.0).is_err() {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            }
+        }
     }
 
     pub fn redraw(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
