@@ -15,8 +15,8 @@ impl ShellLoop {
             .take_menu_ready_gated(self.game_mode.active());
         // The gate above drops only a pending open. A tray popup opened before game mode
         // began would otherwise stay composited over the fullscreen game at its stale
-        // pre-game layout, so close it on the first gated tick; a failed close retries
-        // on the next tick while the kind remains `TrayItem`.
+        // pre-game layout, so close it on the first gated tick; a failed shared close
+        // makes one targeted attempt below before its state is cleared outright.
         let stale_open = self.game_mode.active()
             && matches!(
                 self.context_menu.as_ref().map(|state| &state.kind),
