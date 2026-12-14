@@ -12,6 +12,53 @@ use crate::frame::chrome::{
 use crate::frame::model::FrameControl;
 use crate::frame::titlebar_backdrop;
 use flamewm_skin::recipes::decoration::ChromeTokens;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::ErrorKind;
+
+/// The renderer path's only synchronous drawable-validity probe (same
+/// boundary string `wm::paint` classifies): a libX11 `XGetGeometry` failure
+/// on the retargeted frame, which on a live connection means the frame was
+/// destroyed first. The renderer API returns `String`, not `ReplyError`, so
+/// this exact text is the typed/nontyped boundary encoding.
+const DESTROYED_DRAWABLE_PROBE: &str = "XGetGeometry failed for core-X11 drawable depth";
+
+/// Typed internal form of a renderer `String` error: the destroyed-drawable
+/// probe becomes a `Drawable` `X11Error`; every other source (validation,
+/// unavailable backend, the `XFlush` latch) stays a `ConnectionError`,
+/// matching `wm::paint::paint_reply_error`.
+fn paint_reply_error(error: String, frame_xid: u64) -> ReplyError {
+    if error == DESTROYED_DRAWABLE_PROBE {
+        return ReplyError::X11Error(x11rb::x11_utils::X11Error {
+            error_kind: ErrorKind::Drawable,
+            error_code: 9,
+            sequence: 0,
+            bad_value: u32::try_from(frame_xid).unwrap_or(u32::MAX),
+            minor_opcode: 0,
+            major_opcode: 14,
+            extension_name: None,
+            request_name: Some("GetGeometry"),
+        });
+    }
+    ReplyError::from(std::io::Error::other(error))
+}
+
+/// Boundary-preserving inverse of [`paint_reply_error`] for the public
+/// `String` wrappers: the typed destroyed-drawable race re-encodes to the
+/// exact probe text so `wm::paint` classifies it identically, and a
+/// `ConnectionError` from `io::Error::other(..)` renders back to its text.
+fn paint_error_string(error: ReplyError) -> String {
+    match error {
+        ReplyError::X11Error(ref x11)
+            if x11.error_kind == ErrorKind::Drawable
+                && x11.error_code == 9
+                && x11.request_name == Some("GetGeometry") =>
+        {
+            DESTROYED_DRAWABLE_PROBE.to_string()
+        }
+        ReplyError::ConnectionError(ref io_error) => io_error.to_string(),
+        other => other.to_string(),
+    }
+}
 
 /// Cached identity inputs owned outside paint (manage/property paths). `Arc<str>` makes the
 /// per-paint handoff a refcount bump instead of three `String` allocations.
@@ -177,7 +224,7 @@ impl ChromeRuntime {
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
     ) -> Result<(), String> {
-        self.paint_cached_inner(
+        self.paint_cached_typed(
             renderer,
             frame_xid,
             origin,
@@ -186,6 +233,7 @@ impl ChromeRuntime {
             client_edges,
             false,
         )
+        .map_err(paint_error_string)
     }
 
     /// Like [`Self::paint_cached`] but the partial path skips its `flush`:
@@ -201,7 +249,7 @@ impl ChromeRuntime {
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
     ) -> Result<(), String> {
-        self.paint_cached_inner(
+        self.paint_cached_typed(
             renderer,
             frame_xid,
             origin,
@@ -210,9 +258,10 @@ impl ChromeRuntime {
             client_edges,
             true,
         )
+        .map_err(paint_error_string)
     }
 
-    fn paint_cached_inner(
+    fn paint_cached_typed(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
         frame_xid: u64,
@@ -221,7 +270,7 @@ impl ChromeRuntime {
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
         defer_flush: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ReplyError> {
         let Some(scene) = self.scene.as_ref() else {
             return Ok(());
         };
@@ -297,9 +346,11 @@ impl ChromeRuntime {
             Some(cells)
         })();
         if let Some(cells) = partial_cells {
-            let result = (|| -> Result<(), String> {
+            let result = (|| -> Result<(), ReplyError> {
                 use flamewm_render_core::Rect;
-                renderer.retarget(frame_xid, scene.frame_w, scene.frame_h)?;
+                renderer
+                    .retarget(frame_xid, scene.frame_w, scene.frame_h)
+                    .map_err(|error| paint_reply_error(error, frame_xid))?;
                 let plates = crate::chrome::control_backplates_for(
                     scene.frame_w,
                     scene.titlebar_height,
@@ -344,29 +395,33 @@ impl ChromeRuntime {
                         scene.titlebar_height,
                         &shifted,
                     );
-                    renderer.blit_rgba(
-                        &pixels,
-                        u32::from(*cell_w),
-                        u32::from(scene.titlebar_height),
-                        Rect {
-                            x: *cell_x as f32,
-                            y: 0.0,
-                            width: f32::from(*cell_w),
-                            height: f32::from(scene.titlebar_height),
-                        },
-                    )?;
-                    if let Some(glyph) = glyphs.iter().find(|gl| gl.control == *control) {
-                        renderer.blit_rgba(
-                            &glyph.raster.pixels,
-                            glyph.raster.width,
-                            glyph.raster.height,
+                    renderer
+                        .blit_rgba(
+                            &pixels,
+                            u32::from(*cell_w),
+                            u32::from(scene.titlebar_height),
                             Rect {
-                                x: glyph.dest_x,
-                                y: glyph.dest_y,
-                                width: glyph.dest_w,
-                                height: glyph.dest_h,
+                                x: *cell_x as f32,
+                                y: 0.0,
+                                width: f32::from(*cell_w),
+                                height: f32::from(scene.titlebar_height),
                             },
-                        )?;
+                        )
+                        .map_err(|error| paint_reply_error(error, frame_xid))?;
+                    if let Some(glyph) = glyphs.iter().find(|gl| gl.control == *control) {
+                        renderer
+                            .blit_rgba(
+                                &glyph.raster.pixels,
+                                glyph.raster.width,
+                                glyph.raster.height,
+                                Rect {
+                                    x: glyph.dest_x,
+                                    y: glyph.dest_y,
+                                    width: glyph.dest_w,
+                                    height: glyph.dest_h,
+                                },
+                            )
+                            .map_err(|error| paint_reply_error(error, frame_xid))?;
                     }
                 }
                 // The ring strips over an affected cell were overwritten by
@@ -384,22 +439,26 @@ impl ChromeRuntime {
                             && i32::try_from(y).unwrap_or(i32::MAX)
                                 < i32::from(scene.titlebar_height)
                         {
-                            renderer.blit_rgba(
-                                &pixels,
-                                w,
-                                h,
-                                Rect {
-                                    x: x as f32,
-                                    y: y as f32,
-                                    width: w as f32,
-                                    height: h as f32,
-                                },
-                            )?;
+                            renderer
+                                .blit_rgba(
+                                    &pixels,
+                                    w,
+                                    h,
+                                    Rect {
+                                        x: x as f32,
+                                        y: y as f32,
+                                        width: w as f32,
+                                        height: h as f32,
+                                    },
+                                )
+                                .map_err(|error| paint_reply_error(error, frame_xid))?;
                         }
                     }
                 }
                 if !defer_flush {
-                    renderer.flush()?;
+                    renderer
+                        .flush()
+                        .map_err(|error| paint_reply_error(error, frame_xid))?;
                 }
                 Ok(())
             })();
@@ -426,7 +485,8 @@ impl ChromeRuntime {
             client_edges,
             fill,
             !defer_flush,
-        );
+        )
+        .map_err(|error| paint_reply_error(error, frame_xid));
         if result.is_ok()
             && let Some(state) = self.state
         {
