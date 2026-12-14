@@ -1923,6 +1923,14 @@ struct SceneCache {
         usize,
         bool,
     )>,
+    /// Exact snapshot of the sampled Dock tiles (visible rect, corner radius, in
+    /// `state.unmanaged` order) the sampled rects were built under. Docks are
+    /// unmanaged, so the window rows above cannot see them map, close, move or
+    /// resize: those transitions can arrive with no scene request at all (an X11
+    /// `configure_notify` for a Dock geometry change only refreshes struts, which
+    /// the event-driven path skips), leaving the rows above still matching while
+    /// `sampled_rects` names the old Dock rect. Compared exactly, like `layout`.
+    docks: Vec<((i32, i32, i32, i32), u32)>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1975,6 +1983,7 @@ impl SceneCache {
                         && saved.4 == window.workspace
                         && saved.5 == window.titlebars
                 })
+            && self.docks == scene_docks_snapshot(state)
     }
 }
 
@@ -2002,6 +2011,26 @@ fn scene_windows_snapshot(
                 window.minimized,
                 window.workspace,
                 window.titlebars,
+            )
+        })
+        .collect()
+}
+
+/// Owned snapshot of the Dock tiles that sample the scene, in `state.unmanaged` order.
+/// Mirrors the `dock_sites` filter in `render::dock_backdrop` (`!below`, strut present,
+/// mapped surface), so the rows are exactly the tiles whose rects land in
+/// `sampled_rects`; a Dock that gained or lost a strut, moved, resized or closed
+/// changes the rows and mismatches the stamp.
+fn scene_docks_snapshot(state: &State) -> Vec<((i32, i32, i32, i32), u32)> {
+    state
+        .unmanaged
+        .iter()
+        .filter(|entry| !entry.below && entry.strut.is_some() && entry.surface.wl_surface().is_some())
+        .map(|entry| {
+            let rect = entry.visible_rect();
+            (
+                (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+                entry.corner_radius,
             )
         })
         .collect()
@@ -3406,6 +3435,7 @@ impl Drm {
                             layout: scene_layout_snapshot(state),
                             scales: state.output_scales.clone(),
                             windows: scene_windows_snapshot(state),
+                            docks: scene_docks_snapshot(state),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
