@@ -371,8 +371,16 @@ impl SurfaceRuntime {
         if trace.is_some() {
             span.ui_request((x, y, width.max(1) as i32, height.max(1) as i32));
         }
-        self.controller
-            .move_resize_traced(surface.0, x, y, width, height, Some(span))?;
+        if let Err(error) =
+            self.controller
+                .move_resize_traced(surface.0, x, y, width, height, Some(span))
+        {
+            // A dead-surface error (pump close) is a dead proof, so route it
+            // through the pruning retained probe like the repeat-hit path
+            // above; a live-surface X error keeps its mirrors and error.
+            let _ = self.retained_device_size(surface).err();
+            return Err(error.into());
+        }
         self.requested_geometry.insert(surface, request);
         Ok(())
     }
