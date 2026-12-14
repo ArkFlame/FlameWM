@@ -36,6 +36,44 @@ fn next_revision(current: u64, incoming: u64) -> u64 {
 /// usage) must not mistake for a no-op.
 const DERIVED_ONLY_KEYS: &[&str] = &["wallpaperMeanRgb"];
 
+/// Settings that the surface projection never reads: each one is applied by its own handler in
+/// [`ShellLoop::apply_settings_snapshot`] (cursor owners, render backend, weather feed, automatic
+/// location/time zone). A snapshot that changes only these needs no surface reprojection. Every
+/// other key defaults to relevant, so a newly added setting never silently skips its projection.
+const PROJECTION_IRRELEVANT_KEYS: &[&str] = &[
+    "autoLocationEnabled",
+    "autoTimeZone",
+    "autoTimeZoneEnabled",
+    "cursorTheme",
+    "renderAcceleration",
+    "renderBackend",
+    "weatherEnabled",
+    "weatherLocation",
+    "weatherRefreshMinutes",
+    "weatherUnits",
+];
+
+/// True when at least one changed key can reach a projected surface document. Compares the
+/// cached snapshot with `incoming` in both directions so a removed key counts too. A missing
+/// cache is always a full projection.
+fn projection_relevant_change(
+    cached: Option<&SettingsSnapshot>,
+    incoming: &SettingsSnapshot,
+) -> bool {
+    let Some(cached) = cached else {
+        return true;
+    };
+    let relevant = |key: &str| !PROJECTION_IRRELEVANT_KEYS.contains(&key);
+    cached
+        .values
+        .iter()
+        .any(|(key, value)| relevant(key.as_str()) && incoming.values.get(key) != Some(value))
+        || incoming
+            .values
+            .iter()
+            .any(|(key, value)| relevant(key.as_str()) && cached.values.get(key) != Some(value))
+}
+
 /// True when both snapshots share a revision but differ outside
 /// [`DERIVED_ONLY_KEYS`]. Such a snapshot keeps `settings_revision`, so the
 /// revision-keyed caches must be invalidated explicitly or they wedge (the
@@ -144,11 +182,16 @@ impl ShellLoop {
                 snapshot,
             )));
         self.leave_empty_favorites_category();
+        // Only a change that can reach a projected document needs the full surface
+        // reprojection; a cursor/render/weather/auto-zone change is applied by its own
+        // handler above. A pending full reprojection is kept: a later irrelevant-only
+        // snapshot must not cancel an earlier relevant one that has not run yet.
+        let full_reprojection = projection_relevant_change(self.settings_cache.as_ref(), snapshot);
         self.settings_cache = Some(snapshot.clone());
         // A differing snapshot re-arms the one-shot duplicate reprojection.
         self.settings_duplicate_reprojected.set(false);
         self.settings_projection_pending = true;
-        self.settings_full_reprojection = true;
+        self.settings_full_reprojection |= full_reprojection;
         self.set_auto_time_zone(desired_zone);
         // This runs on the settings signal, not an X event: wake the loop so the tick
         // projects the change now instead of at the next pointer or clock event.
