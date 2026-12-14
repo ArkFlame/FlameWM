@@ -176,8 +176,27 @@ where
     // the slot cannot accept.
     let permits = Arc::new(AtomicUsize::new(1));
     let pipeline_stop = AtomicBool::new(false);
+    // The flag handed to the source's cancellable grab. A source can only poll
+    // one flag, so this merges the caller's `stop` with `pipeline_stop` (set by
+    // the writer on every exit path, write error included): without the merge a
+    // grab in flight at a writer error would poll the untouched caller flag
+    // until its own timeout. The forwarder below exits when `pipeline_stop`
+    // lands, which the writer sets before joining the worker on all paths.
+    // A grab already inside an uninterruptible X11 reply wait still runs to
+    // that reply; the flag only gates entry and future waits.
+    let grab_stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let pipeline_stop = &pipeline_stop;
+        let grab_stop = &grab_stop;
+        scope.spawn(move || {
+            while !pipeline_stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    grab_stop.store(true, Ordering::Relaxed);
+                }
+                thread::park_timeout(Duration::from_millis(5));
+            }
+            grab_stop.store(true, Ordering::Relaxed);
+        });
         let worker_permits = Arc::clone(&permits);
         // Frames the writer has encoded travel back here so the worker can reuse their buffers.
         // Bounded like the hand-off channel: the permit flow can leave at most two encoded
@@ -202,7 +221,7 @@ where
                     source.recycle(used);
                 }
                 if let Some(guard) = PermitGuard::take(&worker_permits) {
-                    let Some(frame) = source.next_frame_until(stop)? else {
+                    let Some(frame) = source.next_frame_until(grab_stop)? else {
                         break;
                     };
                     captured += 1;
