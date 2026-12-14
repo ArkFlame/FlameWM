@@ -62,15 +62,17 @@ fn create_inner(
             out.display()
         )));
     }
-    let (sources, skipped) = collect(inputs)?;
-    let bytes_total = sources.iter().filter(|s| !s.is_dir).map(|s| s.size).sum();
-    let mut rep = Reporter::new(bytes_total, sources.len(), cancel, sink);
+    // Pass 1 (metadata only, no retained `Source` list): exact totals for the reporter.
+    // Pass 2 re-walks with `symlink_metadata` per entry; the extra stat per file buys
+    // O(depth + widest directory) memory instead of O(tree) for large inputs.
+    let totals = count(inputs)?;
+    let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let partial = partial_path(out);
     let mut summary = Summary {
-        skipped,
+        skipped: totals.skipped,
         ..Summary::default()
     };
-    match write_sources(format, &partial, &sources, password, &mut rep, &mut summary) {
+    match write_walk(format, &partial, inputs, password, &mut rep, &mut summary) {
         Ok(()) => {
             fs::rename(&partial, out)?;
             Ok(summary)
@@ -82,59 +84,125 @@ fn create_inner(
     }
 }
 
-/// Walks `inputs` without following symlinks. Returns the sources and the skipped-entry count.
-pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
-    let mut sources = Vec::new();
-    let mut skipped = 0usize;
-    let mut stack: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for input in inputs {
-        let name = input
-            .file_name()
-            .ok_or_else(|| ArchiveError::Unsupported(input.display().to_string()))?;
-        stack.push((input.clone(), PathBuf::from(name)));
-    }
-    while let Some((disk, name)) = stack.pop() {
-        let meta = fs::symlink_metadata(&disk)?;
-        let file_type = meta.file_type();
-        let mode = meta.permissions().mode();
-        if file_type.is_dir() {
-            sources.push(Source {
-                disk: disk.clone(),
-                name: name.clone(),
-                is_dir: true,
-                size: 0,
-                mode,
-            });
-            let mut children = fs::read_dir(&disk)?.collect::<std::io::Result<Vec<_>>>()?;
-            children.sort_by_key(fs::DirEntry::file_name);
-            for child in children {
-                stack.push((child.path(), name.join(child.file_name())));
-            }
-        } else if file_type.is_file() {
-            sources.push(Source {
-                disk,
-                name,
-                is_dir: false,
-                size: meta.len(),
-                mode,
-            });
-        } else {
-            skipped += 1;
-        }
-    }
-    Ok((sources, skipped))
+/// Exact totals from a metadata-only walk; nothing per-file is retained.
+struct Totals {
+    bytes: u64,
+    entries: usize,
+    skipped: usize,
 }
 
-fn write_sources(
+fn count(inputs: &[PathBuf]) -> Result<Totals> {
+    let walk = Walk::new(inputs)?;
+    let (mut bytes, mut entries) = (0u64, 0usize);
+    for source in walk.by_ref() {
+        let source = source?;
+        entries += 1;
+        if !source.is_dir {
+            bytes += source.size;
+        }
+    }
+    Ok(Totals {
+        bytes,
+        entries,
+        skipped: walk.skipped,
+    })
+}
+
+/// Walks `inputs` without following symlinks. Returns the sources and the skipped-entry count.
+///
+/// Kept for callers that need the slice (`edit`, `sevenz`); `create_inner` streams instead.
+pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
+    let walk = Walk::new(inputs)?;
+    let sources = walk.by_ref().collect::<Result<Vec<_>>>()?;
+    Ok((sources, walk.skipped))
+}
+
+/// Streaming walk: yields one `Source` at a time in input order, depth-first, with each
+/// directory's children in ascending name order. Only the stack (bounded by depth) and one
+/// directory's sorted children (bounded by that directory's width) are retained.
+struct Walk {
+    stack: Vec<(PathBuf, PathBuf)>,
+    skipped: usize,
+}
+
+impl Walk {
+    fn new(inputs: &[PathBuf]) -> Result<Self> {
+        let mut stack = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let name = input
+                .file_name()
+                .ok_or_else(|| ArchiveError::Unsupported(input.display().to_string()))?;
+            stack.push((input.clone(), PathBuf::from(name)));
+        }
+        // LIFO stack: reverse so inputs pop in declaration order.
+        stack.reverse();
+        Ok(Self { stack, skipped: 0 })
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Result<Source>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((disk, name)) = self.stack.pop() {
+            let meta = match fs::symlink_metadata(&disk) {
+                Ok(meta) => meta,
+                Err(err) => return Some(Err(err.into())),
+            };
+            let file_type = meta.file_type();
+            let mode = meta.permissions().mode();
+            if file_type.is_dir() {
+                let children = match fs::read_dir(&disk)
+                    .and_then(|dir| dir.collect::<std::io::Result<Vec<_>>>())
+                {
+                    Ok(mut children) => {
+                        children.sort_by_key(fs::DirEntry::file_name);
+                        children
+                    }
+                    Err(err) => return Some(Err(err.into())),
+                };
+                // Reverse so children pop (and are written) in ascending name order.
+                for child in children.into_iter().rev() {
+                    self.stack
+                        .push((child.path(), name.join(child.file_name())));
+                }
+                return Some(Ok(Source {
+                    disk,
+                    name,
+                    is_dir: true,
+                    size: 0,
+                    mode,
+                }));
+            }
+            if file_type.is_file() {
+                return Some(Ok(Source {
+                    disk,
+                    name,
+                    is_dir: false,
+                    size: meta.len(),
+                    mode,
+                }));
+            }
+            // Symlinks and special nodes are counted, never followed or stored.
+            self.skipped += 1;
+        }
+        None
+    }
+}
+
+fn write_walk(
     format: Format,
     partial: &Path,
-    sources: &[Source],
+    inputs: &[PathBuf],
     password: Option<&str>,
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
 ) -> Result<()> {
     let mut writer = Writer::create(format, partial, password)?;
-    write_sources_into(&mut writer, sources, rep, summary)?;
+    let walk = Walk::new(inputs)?;
+    for source in walk {
+        write_one(&mut writer, &source?, rep, summary)?;
+    }
     writer.finish()
 }
 
@@ -146,17 +214,27 @@ pub(crate) fn write_sources_into(
     summary: &mut Summary,
 ) -> Result<()> {
     for source in sources {
-        rep.check()?;
-        if source.is_dir {
-            writer.add_dir(&source.name, source.mode)?;
-            summary.dirs += 1;
-        } else {
-            let mut file = File::open(&source.disk)?;
-            writer.add_file(&source.name, &mut file, source.size, source.mode, rep)?;
-            summary.files += 1;
-            summary.bytes += source.size;
-        }
-        rep.finish_entry();
+        write_one(writer, source, rep, summary)?;
     }
+    Ok(())
+}
+
+fn write_one(
+    writer: &mut Writer,
+    source: &Source,
+    rep: &mut Reporter<'_>,
+    summary: &mut Summary,
+) -> Result<()> {
+    rep.check()?;
+    if source.is_dir {
+        writer.add_dir(&source.name, source.mode)?;
+        summary.dirs += 1;
+    } else {
+        let mut file = File::open(&source.disk)?;
+        writer.add_file(&source.name, &mut file, source.size, source.mode, rep)?;
+        summary.files += 1;
+        summary.bytes += source.size;
+    }
+    rep.finish_entry();
     Ok(())
 }
