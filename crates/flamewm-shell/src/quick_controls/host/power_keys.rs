@@ -56,11 +56,7 @@ pub(crate) fn project_power_focus(
     focus: Option<usize>,
 ) -> Result<(), String> {
     for (id, ringed) in POWER_STOP_IDS.iter().zip(power_focus_ring(focus)) {
-        if ringed {
-            document.border(id, crate::projection::task_accent())?;
-        } else {
-            document.border_clear(id)?;
-        }
+        crate::projection::paint_focus_ring(document, id, ringed)?;
     }
     Ok(())
 }

@@ -63,11 +63,7 @@ pub fn project_bluetooth(
     document.text("bluetooth-accept", card.accept.to_owned())?;
     document.text("bluetooth-reject", card.reject.to_owned())?;
     for (id, ringed) in BUTTON_IDS.iter().zip(button_focus_ring(dialog.focus())) {
-        if ringed {
-            document.border(id, crate::projection::task_accent())?;
-        } else {
-            document.border_clear(id)?;
-        }
+        paint_focus_ring(document, id, ringed)?;
     }
     Ok(())
 }
