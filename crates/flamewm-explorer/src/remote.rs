@@ -39,9 +39,12 @@ pub trait RemoteOps {
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
     /// Cancels the blocking calls in flight through this ops value. The default is a no-op for
     /// ops values that hold no token (fakes, and the legacy `RemoteFs` impl below).
+    ///
+    /// There is deliberately no renew operation: a wrapper is built fresh per job or
+    /// navigation operation, so a cancelled token can never be resurrected for the next
+    /// sub-call of a multi-step batch (`new_folder`, `delete_items`, `copy_items`) or for
+    /// a job cancelled while it was still queued behind other jobs.
     fn cancel(&self) {}
-    /// Installs a fresh, uncancelled token for the next operation. Default: no-op (see [`RemoteOps::cancel`]).
-    fn renew_cancel(&self) {}
 }
 
 impl RemoteOps for RemoteFs {
@@ -70,8 +73,9 @@ impl RemoteOps for RemoteFs {
 
 /// A `RemoteFs` plus the per-operation cancel token its blocking calls honour.
 ///
-/// The token is created fresh by [`CancellableRemoteOps::new`] and [`RemoteOps::renew_cancel`],
-/// and cancelled by [`RemoteOps::cancel`] when the UI navigates away or closes the owning job.
+/// The token is created fresh by [`CancellableRemoteOps::new`] and is never replaced for the
+/// life of the wrapper (one wrapper per job or navigation operation), and cancelled by
+/// [`RemoteOps::cancel`] when the UI navigates away or closes the owning job.
 /// Clones of the token (see [`CancellableRemoteOps::token`]) observe the same cancellation, so a
 /// caller that keeps one can cancel work already queued behind other jobs. `RemoteFs` itself is
 /// shared and cloned across jobs, so the token must live here, not on it.
@@ -141,9 +145,6 @@ impl RemoteOps for CancellableRemoteOps {
     }
     fn cancel(&self) {
         self.lock().cancel();
-    }
-    fn renew_cancel(&self) {
-        *self.lock() = RemoteCancel::new();
     }
 }
 
