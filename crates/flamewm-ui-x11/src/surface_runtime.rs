@@ -448,6 +448,11 @@ impl SurfaceRuntime {
         match self.controller.destroy_surface(surface.0) {
             Ok(()) => {
                 // The id is never queried again: drop its runtime mirrors.
+                // No `mirror_prune_dirty`: an explicit controller destroy of
+                // this handle is not evidence of a controller-side batch
+                // death, so siblings need no sweep; any independently dead
+                // sibling is caught by its query paths or the threshold
+                // sweep in `prune_dead_mirrors`.
                 self.prune_mirrors(surface);
                 Ok(())
             }
@@ -470,6 +475,9 @@ impl SurfaceRuntime {
                     self.prune_mirrors(surface);
                     Ok(())
                 } else {
+                    // Probe proved this handle live; that is no evidence a
+                    // sibling died, so do not set `mirror_prune_dirty` --
+                    // dead siblings are still swept by the threshold.
                     Err(error.into())
                 }
             }
