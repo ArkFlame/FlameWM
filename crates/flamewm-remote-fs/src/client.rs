@@ -459,6 +459,10 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
     };
     if let Some(all) = hit {
         for chunk in all.chunks(PAGE) {
+            if cancel.is_cancelled() {
+                let _ = tx.send(ListEvent::Failed(Error::Cancelled));
+                return;
+            }
             let _ = tx.send(ListEvent::Chunk(chunk.to_vec()));
         }
         let _ = tx.send(ListEvent::Done { total: all.len() });
