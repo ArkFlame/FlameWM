@@ -915,6 +915,21 @@ pub fn run() -> Result<(), String> {
                         .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
                     {
                         state.last_spawn_attempt = Some(Instant::now());
+                        // Drop any snapshot queued by the previous sampler
+                        // before spawning its replacement: accepting it
+                        // below would paint pre-panic data as the respawned
+                        // worker's first live sample and clear the
+                        // stopped/unavailable notice. No sampler is alive
+                        // here (`sampler_missing` holds, and a dead handle
+                        // was joined above), so this cannot discard a fresh
+                        // sample from the worker about to be spawned. The
+                        // drained entry is requeued only if the spawn
+                        // fails, preserving the previous failure behavior.
+                        let mut stale = wake_queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .try_recv()
+                            .ok();
                         match spawn_sampler(&state) {
                             Ok(handle) => {
                                 *sampler_handle_wake.borrow_mut() = Some(handle);
@@ -928,6 +943,9 @@ pub fn run() -> Result<(), String> {
                                 }
                             }
                             Err(error) => {
+                                if let Some(snapshot) = stale.take() {
+                                    let _ = state.sender.try_send(snapshot);
+                                }
                                 if !sampler_spawn_warned_wake.get() {
                                     sampler_spawn_warned_wake.set(true);
                                     eprintln!(
