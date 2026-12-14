@@ -28,6 +28,9 @@ const SET: &str = "Set";
 const ACTIVE_PROFILE: &str = "ActiveProfile";
 const PROFILES: &str = "Profiles";
 const PROFILE_KEY: &str = "Profile";
+/// A `GetAll` reply that takes longer than this is treated as lost: the pending
+/// serial is dropped so the next refresh burst can re-read instead of wedging.
+const GET_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use flamewm_api::system::{PowerProfile, PowerProfilesSnapshot};
 
@@ -138,6 +141,78 @@ enum Event {
     Changed {
         items: Vec<MessageItem>,
     },
+    /// `NameOwnerChanged` for a profile service: `new_owner` empty means the
+    /// daemon went away, non-empty means it (re)appeared on the bus.
+    OwnerChanged {
+        name: String,
+        new_owner: String,
+    },
+}
+
+/// Single owner of the `GetAll` request lifecycle.
+///
+/// Replaces `pending_get_all` with explicit states. `Ready` means a read is
+/// wanted but not sent; `Pending` also records a refresh that arrived while the
+/// read was outstanding, so a reply can never swallow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestState {
+    /// Nothing in flight and nothing wanted.
+    Idle,
+    /// A read is wanted; the next `flush_refresh` sends it.
+    Ready,
+    /// A `GetAll` is in flight.
+    Pending {
+        serial: u32,
+        generation: u64,
+        since: Instant,
+        /// A refresh request arrived while this read was outstanding.
+        refresh_after: bool,
+    },
+}
+
+impl RequestState {
+    /// Records a refresh request without dropping an in-flight read.
+    fn request_refresh(&mut self) {
+        *self = match *self {
+            Self::Idle | Self::Ready => Self::Ready,
+            Self::Pending {
+                serial,
+                generation,
+                since,
+                ..
+            } => Self::Pending {
+                serial,
+                generation,
+                since,
+                refresh_after: true,
+            },
+        };
+    }
+
+    /// Releases the in-flight slot, keeping any queued refresh intent.
+    fn settle(&mut self) {
+        *self = match *self {
+            Self::Pending {
+                refresh_after: true,
+                ..
+            } => Self::Ready,
+            Self::Pending { .. } => Self::Idle,
+            state => state,
+        };
+    }
+
+    /// Whether `serial` is the reply the in-flight read waits for.
+    fn is_pending_for(self, serial: u32) -> bool {
+        matches!(self, Self::Pending { serial: pending, .. } if pending == serial)
+    }
+
+    /// Generation captured when the in-flight read was sent.
+    fn pending_generation(self) -> Option<u64> {
+        match self {
+            Self::Pending { generation, .. } => Some(generation),
+            Self::Idle | Self::Ready => None,
+        }
+    }
 }
 
 /// Fail-soft profile facade on the system bus. Read via `refresh`; write via `set_active`.
@@ -145,7 +220,8 @@ pub struct PowerProfilesProvider {
     pump: Option<BusPump>,
     dormant: DormantWatch,
     service: usize,
-    pending_get_all: Option<u32>,
+    request: RequestState,
+    generation: u64,
     pending_set: Option<u32>,
     snapshot: PowerProfilesSnapshot,
     /// Bumped only when the published snapshot content changes. Read via [`Self::revision`].
@@ -168,7 +244,8 @@ impl PowerProfilesProvider {
             pump,
             dormant,
             service: 0,
-            pending_get_all: None,
+            request: RequestState::Idle,
+            generation: 0,
             pending_set: None,
             snapshot: PowerProfilesSnapshot::default(),
             revision: 0,
@@ -197,7 +274,7 @@ impl PowerProfilesProvider {
 
     pub fn stop(&mut self) {
         self.started = false;
-        self.pending_get_all = None;
+        self.request = RequestState::Idle;
         self.pending_set = None;
         self.retry_at = None;
         self.failures = 0;
@@ -225,6 +302,18 @@ impl PowerProfilesProvider {
             if pump.send(add_match).is_err() {
                 self.replace_snapshot(PowerProfilesSnapshot::default());
                 return false;
+            }
+            // Owner changes drive restart recovery; best effort like `power.rs`.
+            let owner_rule = format!(
+                "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{service}'"
+            );
+            if let Ok(owner_match) = Message::new_method_call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "AddMatch",
+            ) {
+                let _ = pump.send(owner_match.append1(owner_rule));
             }
         }
         true
@@ -276,11 +365,16 @@ impl PowerProfilesProvider {
     }
 
     /// Requests one `GetAll` from the current service. Called on start and when the menu opens.
-    /// A second call while a read is in flight is dropped: every menu open would otherwise send
-    /// another doomed request when the service is absent, and the older error reply would no
-    /// longer match `pending_get_all`, so fallback would be skipped.
+    /// A second call while a read is in flight is queued, not dropped: the reply settles to
+    /// `Ready` and the next turn sends it, so a menu open can never swallow a refresh.
     pub fn refresh(&mut self) {
-        if self.pending_get_all.is_some() {
+        self.request.request_refresh();
+        self.flush_refresh();
+    }
+
+    /// Sends the one queued read, if any. Send/construct failures degrade to unavailable.
+    fn flush_refresh(&mut self) {
+        if !matches!(self.request, RequestState::Ready) {
             return;
         }
         let Some(pump) = self.pump.as_ref() else {
@@ -293,12 +387,20 @@ impl PowerProfilesProvider {
             GET_ALL,
         )
         .map(|message| message.append1(PROFILE_INTERFACE.to_owned())) else {
-            self.replace_snapshot(PowerProfilesSnapshot::default());
+            self.mark_unavailable();
             return;
         };
-        match pump.send(get_all) {
-            Ok(serial) => self.pending_get_all = Some(serial),
-            Err(_) => self.replace_snapshot(PowerProfilesSnapshot::default()),
+        let sent = pump.send(get_all);
+        match sent {
+            Ok(serial) => {
+                self.request = RequestState::Pending {
+                    serial,
+                    generation: self.generation,
+                    since: Instant::now(),
+                    refresh_after: false,
+                };
+            }
+            Err(_) => self.mark_unavailable(),
         }
     }
 
@@ -347,6 +449,13 @@ impl PowerProfilesProvider {
         let Some(pump) = self.pump.as_ref() else {
             return Ok(0);
         };
+        // A GetAll reply that never arrives must not wedge later refreshes:
+        // abandon the stale attempt and let flush_refresh re-read below.
+        if let RequestState::Pending { since, .. } = self.request
+            && since.elapsed() >= GET_ALL_TIMEOUT
+        {
+            self.request = RequestState::Ready;
+        }
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
@@ -361,8 +470,16 @@ impl PowerProfilesProvider {
                     serial,
                     is_error,
                     items,
-                } if self.pending_get_all == Some(serial) => {
-                    self.pending_get_all = None;
+                } if self.request.is_pending_for(serial) => {
+                    let Some(pending_generation) = self.request.pending_generation() else {
+                        continue;
+                    };
+                    self.request.settle();
+                    // A reply addressed to a previous service owner cannot
+                    // satisfy this read; the slot is already released above.
+                    if pending_generation != self.generation {
+                        continue;
+                    }
                     if is_error {
                         self.fall_back_or_absent();
                     } else {
@@ -387,8 +504,26 @@ impl PowerProfilesProvider {
                         }
                     }
                 }
+                Event::OwnerChanged { name, new_owner } if self.started => {
+                    if PROFILE_SERVICES
+                        .get(self.service)
+                        .is_some_and(|service| *service == name.as_str())
+                    {
+                        if new_owner.is_empty() {
+                            self.request = RequestState::Idle;
+                            self.mark_unavailable();
+                        } else {
+                            self.generation = self.generation.wrapping_add(1);
+                            // A reply addressed to the previous owner cannot
+                            // satisfy this refresh; release its single-flight slot.
+                            self.request = RequestState::Ready;
+                        }
+                    }
+                }
+                Event::OwnerChanged { .. } => {}
             }
         }
+        self.flush_refresh();
         Ok(count)
     }
 
@@ -407,13 +542,20 @@ impl PowerProfilesProvider {
         match next_service(self.service) {
             Some(next) => {
                 self.service = next;
-                self.refresh();
+                // The fallback service is a new owner of the profile state.
+                self.generation = self.generation.wrapping_add(1);
+                self.request = RequestState::Ready;
+                self.flush_refresh();
             }
             None => self.mark_unavailable(),
         }
     }
 
     fn mark_unavailable(&mut self) {
+        if self.snapshot.available {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.request = RequestState::Idle;
         self.replace_snapshot(PowerProfilesSnapshot::default());
     }
 
@@ -433,6 +575,21 @@ fn parse_message(message: &Message) -> Option<Event> {
             is_error: message.msg_type() == MessageType::Error,
             items: message.get_items(),
         });
+    }
+    if message.msg_type() == MessageType::Signal
+        && message.interface().as_deref() == Some("org.freedesktop.DBus")
+        && message.member().as_deref() == Some("NameOwnerChanged")
+    {
+        let items = message.get_items();
+        let name = match items.first() {
+            Some(MessageItem::Str(name)) => name.clone(),
+            _ => return None,
+        };
+        let new_owner = match items.get(2) {
+            Some(MessageItem::Str(owner)) => owner.clone(),
+            _ => return None,
+        };
+        return Some(Event::OwnerChanged { name, new_owner });
     }
     if message.msg_type() != MessageType::Signal
         || message.interface().as_deref() != Some(PROPERTIES_INTERFACE)
