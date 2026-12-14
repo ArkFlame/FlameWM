@@ -168,20 +168,22 @@ impl SurfaceController {
     /// controller owns) to a root-space rect. Errors from a vanished client
     /// are ignored by the protocol handler; the caller never aborts.
     pub fn set_window_icon_geometry(&mut self, window: u64, rect: [u32; 4]) -> Result<(), String> {
-        self.apply_icon_geometry(window, Some(rect.map(u64::from)));
-        Ok(())
+        self.apply_icon_geometry(window, Some(rect.map(u64::from)))
     }
 
     /// Deletes `_NET_WM_ICON_GEOMETRY` from a client window.
     pub fn clear_window_icon_geometry(&mut self, window: u64) -> Result<(), String> {
-        self.apply_icon_geometry(window, None);
-        Ok(())
+        self.apply_icon_geometry(window, None)
     }
 
-    pub(super) fn apply_icon_geometry(&mut self, window: u64, rect: Option<[u64; 4]>) {
+    pub(super) fn apply_icon_geometry(
+        &mut self,
+        window: u64,
+        rect: Option<[u64; 4]>,
+    ) -> Result<(), String> {
         let property = self.icon_geometry_atom();
         crate::app::apply_window_icon_geometry(self.display, window as Window, property, rect);
-        unsafe { XFlush(self.display) };
+        flush_checked(self.display)
     }
 
     pub(super) fn icon_geometry_atom(&mut self) -> Atom {
