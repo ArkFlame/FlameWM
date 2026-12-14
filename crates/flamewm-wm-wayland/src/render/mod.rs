@@ -523,7 +523,7 @@ pub(crate) fn dock_band_physical(band: [u32; 4], scale: f64) -> [i32; 4] {
     band.map(|value| (f64::from(value) * scale).round() as i32)
 }
 
-fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
+pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     let origin = physical_point(rect.x, rect.y, scale);
     let end = physical_point(rect.x + rect.w, rect.y + rect.h, scale);
     Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into())
@@ -756,11 +756,15 @@ pub(crate) struct ClientRun {
 }
 
 /// What a full build records next to its elements: each window's client run, and whether anything in the
-/// scene samples the desktop beneath it (a window or dock backdrop). A sampled scene can never be patched.
+/// scene samples the scene beneath it (a window or dock backdrop), with the physical rect of each such
+/// sampler. A pixel patch is unsafe only when the changed window's rect meets a sampled rect (or when a
+/// sampler was recorded without a rect, the conservative fallback): a side-by-side change far from every
+/// sampled backdrop leaves each cached backdrop pixel-identical, so the patch stays legal.
 #[derive(Default, Debug)]
 pub(crate) struct SceneRuns {
     pub(crate) runs: Vec<ClientRun>,
     pub(crate) sampled: bool,
+    pub(crate) sampled_rects: Vec<Rectangle<i32, Physical>>,
     /// Absolute index range of the rubber band's elements. Empty when no band was emitted (hidden,
     /// locked, or no desktop slot in this walk).
     pub(crate) ring: std::ops::Range<usize>,
@@ -787,12 +791,30 @@ fn note_client_run(id: crate::model::WindowId, start: usize, end: usize) {
     });
 }
 
-fn note_scene_sampled() {
+fn note_scene_sampled(rect: Rectangle<i32, Physical>) {
     SCENE_RUNS.with(|slot| {
         if let Some(recorded) = slot.borrow_mut().as_mut() {
             recorded.sampled = true;
+            recorded.sampled_rects.push(rect);
         }
     });
+}
+
+/// Whether a pixel change inside `changed` (physical px) can reach a pixel a sampled scene build
+/// read. `sampled` with no recorded rects keeps the old whole-scene refusal.
+pub(crate) fn sampled_blocks(
+    sampled: bool,
+    sampled_rects: &[Rectangle<i32, Physical>],
+    changed: Rectangle<i32, Physical>,
+) -> bool {
+    sampled
+        && (sampled_rects.is_empty()
+            || sampled_rects.iter().any(|rect| {
+                changed.loc.x < rect.loc.x + rect.size.w
+                    && rect.loc.x < changed.loc.x + changed.size.w
+                    && changed.loc.y < rect.loc.y + rect.size.h
+                    && rect.loc.y < changed.loc.y + changed.size.h
+            }))
 }
 
 /// Converts an absolute run into one relative to the end of the cursor slice, so it stays valid when a
@@ -1063,7 +1085,25 @@ pub(crate) fn build_elements_recorded(
         .with(|slot| slot.borrow_mut().take())
         .unwrap_or_default();
     // A dock or translucent window keeps its backdrop texture (the scene beneath it) in the decorations.
-    recorded.sampled |= !state.decorations.borrow().docks.is_empty();
+    // Sites the walk did not note (a capture-built dock) contribute their site rects here, so the
+    // sampled verdict stays rect-scoped instead of falling back to whole-scene refusal.
+    let scale = state.output_scale();
+    let decorations = state.decorations.borrow();
+    if !decorations.docks.is_empty() {
+        recorded.sampled = true;
+        for site in decorations.docks.keys() {
+            let rect = match site {
+                BackdropSite::Dock((x, y, w, h)) => Some(Rect::new(*x, *y, *w, *h)),
+                BackdropSite::Window(id) => state.model.get(*id).map(|managed| managed.rect),
+            };
+            if let Some(rect) = rect {
+                recorded
+                    .sampled_rects
+                    .push(client_backdrop_rect(rect, scale));
+            }
+        }
+    }
+    drop(decorations);
     recorded
 }
 
@@ -1793,6 +1833,10 @@ fn scene_elements_with(
                                 BackdropTile::Dock => {
                                     // The blurred scene is only needed under the bar, not the strip.
                                     let bar = entry.visible_rect();
+                                    note_scene_sampled(client_backdrop_rect(
+                                        Rect::new(bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
+                                        scale,
+                                    ));
                                     out.extend(decorations.dock_backdrop(
                                         renderer,
                                         (bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
@@ -1890,8 +1934,9 @@ fn scene_elements_with(
                         }
                         dl.mark(stage_timers::Stage::Surface);
                         if window_backdrop {
-                            // A window backdrop samples the scene beneath it: a pixel-only patch would leave it stale.
-                            note_scene_sampled();
+                            // A window backdrop samples the scene beneath it: a pixel-only patch whose
+                            // rect meets this sampler's rect would leave it stale.
+                            note_scene_sampled(client_backdrop_rect(managed.rect, scale));
                             out.extend(decorations.window_backdrop(
                                 renderer,
                                 id,

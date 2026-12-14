@@ -1886,6 +1886,8 @@ struct SceneCache {
     runs: Vec<render::ClientRun>,
     /// True when the build had a window or dock backdrop sampling the scene: a pixel-only patch is unsafe.
     sampled: bool,
+    /// Physical rect of each sampler above; a patch outside all of them stays legal.
+    sampled_rects: Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -2786,7 +2788,22 @@ impl Drm {
                 state.game_fast_path_taken(
                     self.motion.is_pending(),
                     cached.is_some(),
-                    cached.is_some_and(|scene| scene.sampled),
+                    cached.is_some_and(|scene| {
+                        // Rect-scoped sampling: only a change meeting a sampled backdrop rect blocks.
+                        pixel_window.and_then(|id| state.model.get(id)).map_or(
+                            scene.sampled,
+                            |managed| {
+                                render::sampled_blocks(
+                                    scene.sampled,
+                                    &scene.sampled_rects,
+                                    render::client_backdrop_rect(
+                                        managed.rect,
+                                        state.output_scale(),
+                                    ),
+                                )
+                            },
+                        )
+                    }),
                     pixel_window.is_some_and(|id| {
                         cached.is_some_and(|scene| scene.runs.iter().any(|run| run.id == id))
                     }),
@@ -3237,6 +3254,7 @@ impl Drm {
                                 .map(|run| render::relative_run(run, cursor_len))
                                 .collect(),
                             sampled: built.sampled,
+                            sampled_rects: built.sampled_rects,
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
