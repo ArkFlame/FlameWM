@@ -831,6 +831,10 @@ struct Stroke {
 /// Freehand strokes keep at most this many points; past it they are decimated in place. The stroke
 /// remains a single undo entry, so history fidelity is unchanged.
 const MAX_FREEHAND_POINTS: usize = 4096;
+/// Retained undo entries. The oldest stroke is flattened into the base image before it is
+/// evicted, so bounding the history never changes the displayed pixels; it only limits how far
+/// back undo can go. Caps the history at `MAX_UNDO_STROKES * MAX_FREEHAND_POINTS` points.
+const MAX_UNDO_STROKES: usize = 64;
 /// Skip motion nearer than 2 px: the 3 px pen (12 px redaction) cannot show the difference.
 const FREEHAND_STEP_SQ: i32 = 4;
 
@@ -1022,7 +1026,8 @@ fn add_damage(damage: &mut Option<Rect>, r: Option<Rect>) {
 }
 
 /// Edit directly on the server pixmap; the final PNG reads that same pixmap.
-/// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history.
+/// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history, bounded by
+/// [`MAX_UNDO_STROKES`]: older strokes are flattened into the base image rather than dropped.
 /// Pointer motion repaints only the damaged stroke area; undo and expose repaint the whole frame.
 pub fn annotate<C: Connection + EventFd>(
     conn: &C,
@@ -1143,6 +1148,13 @@ pub fn annotate<C: Connection + EventFd>(
                     add_damage(&mut damage, stroke_bounds(&s));
                     draw(conn, o.work, o.gc, &s)?;
                     strokes.push(s);
+                    // Bound the undo history. Flattening the oldest stroke into the base first
+                    // keeps a later undo from erasing pixels the user still sees: undo replays
+                    // from `original`, which now already carries the evicted stroke.
+                    while strokes.len() > MAX_UNDO_STROKES {
+                        let oldest = strokes.remove(0);
+                        draw(conn, o.original, o.gc, &oldest)?;
+                    }
                     dirty = true;
                 }
             }
