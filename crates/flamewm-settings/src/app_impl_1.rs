@@ -658,7 +658,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.request_settings_refresh(document)?;
         }
         let snapshot = outcome?;
-        if self.client.adopt_settings(snapshot) && !self.is_obscured() {
+        // The revision moves only on a real settings change, so a read that returns the revision
+        // already cached carries no new input: adopting it must not walk the whole document. A
+        // missing cache or a newer revision still settles; a stale one is refused by `adopt`.
+        let unchanged = self
+            .client
+            .settings()
+            .is_some_and(|current| current.revision == snapshot.revision);
+        if self.client.adopt_settings(snapshot) && !unchanged && !self.is_obscured() {
             self.settle(document)?;
         }
         Ok(())
