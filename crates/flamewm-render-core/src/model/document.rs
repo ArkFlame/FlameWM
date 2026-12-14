@@ -220,20 +220,22 @@ struct LayoutMemo {
     layout: LayoutResult,
 }
 
-/// Fingerprint of every document-owned input that changes text metrics: the global font
-/// family, size offset, bold default and UI scale, plus each per-element text family.
-/// The setters for the family inputs do not bump `layout_revision` (`set_ui_font_family`
-/// bumps nothing, `set_text_family` is paint-only), so the memo and the isolated-geometry
-/// patch path compare this fingerprint and recompute on a mismatch instead of reusing
-/// stale glyph advances. `family_hash` covers the requested name and whether fontconfig
-/// resolved it, which is all `FamilyId::resolve` derives from the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Exact snapshot of every document-owned input that changes text metrics: the global font
+/// family, size offset, bold default and UI scale, plus each per-element text family slot
+/// (requested name and resolved family). The setters for the family inputs do not bump
+/// `layout_revision` (`set_ui_font_family` bumps nothing, `set_text_family` is paint-only),
+/// so the memo and the isolated-geometry patch path compare this snapshot directly and
+/// recompute on a mismatch instead of reusing stale glyph advances. Exact stored values
+/// replace a hash fingerprint: a crafted name cannot collide into stale metrics. The
+/// snapshot is cloned only when a state is stored (a layout recompute or a refused patch);
+/// validity checks compare against it without allocating (see `font_layout_matches`).
+#[derive(Clone, Debug, PartialEq)]
 struct FontLayoutState {
-    family_hash: u64,
+    ui_font_family: String,
     size_offset_bits: u32,
     bold: bool,
     scale_bits: u32,
-    text_families_hash: u64,
+    text_families: BTreeMap<u32, TextFamilySlot>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,7 +283,7 @@ pub struct RuntimeDocument {
     /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
     /// recreated per callback, so the memo belongs to the document, not the view.
     layout_memo: RefCell<Option<LayoutMemo>>,
-    /// Font fingerprint at the last full compute or successful patch; `None` when unknown
+    /// Exact font state at the last full compute or successful patch; `None` when unknown
     /// (fresh or replaced document), which `patch_layout` treats as needing a full compute.
     layout_font_state: RefCell<Option<FontLayoutState>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
@@ -432,31 +434,34 @@ impl RuntimeDocument {
         *self.layout_font_state.get_mut() = None;
     }
 
-    /// Fingerprint of the font inputs that change text metrics, computed without allocating:
-    /// FNV-1a over the family name and, order-independently, each per-element family slot.
+    /// Whether the current font inputs exactly equal a stored snapshot, without allocating:
+    /// strings compare by length then bytes and each per-element slot by exact equality.
     /// Paint-only inputs (colors, text shadow) are excluded, so they keep the memo.
+    fn font_layout_matches(&self, stored: &FontLayoutState) -> bool {
+        stored.ui_font_family == self.ui_font_family
+            && stored.size_offset_bits == self.ui_font_size_offset.to_bits()
+            && stored.bold == self.ui_font_bold
+            && stored.scale_bits == self.ui_scale.to_bits()
+            && stored.text_families.len() == self.text_families.len()
+            && stored
+                .text_families
+                .iter()
+                .all(|(index, slot)| self.text_families.get(index) == Some(slot))
+    }
+
+    /// Snapshots the current font inputs for storage. Callers take this only when a state is
+    /// actually stored (layout recompute or refused patch), never on a memo hit.
     fn font_layout_state(&self) -> FontLayoutState {
-        fn mix(hash: &mut u64, bytes: &[u8]) {
-            for &byte in bytes {
-                *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        let mut family_hash = 0xcbf2_9ce4_8422_2325;
-        mix(&mut family_hash, self.ui_font_family.as_bytes());
-        let mut text_families_hash: u64 = 0;
-        for (index, slot) in &self.text_families {
-            let mut entry_hash = 0xcbf2_9ce4_8422_2325;
-            mix(&mut entry_hash, &index.to_le_bytes());
-            mix(&mut entry_hash, slot.requested.as_bytes());
-            mix(&mut entry_hash, &[u8::from(slot.family.is_some())]);
-            text_families_hash = text_families_hash.wrapping_add(entry_hash);
-        }
         FontLayoutState {
-            family_hash,
+            ui_font_family: self.ui_font_family.clone(),
             size_offset_bits: self.ui_font_size_offset.to_bits(),
             bold: self.ui_font_bold,
             scale_bits: self.ui_scale.to_bits(),
-            text_families_hash,
+            text_families: self
+                .text_families
+                .iter()
+                .map(|(index, slot)| (*index, slot.clone()))
+                .collect(),
         }
     }
 
@@ -471,22 +476,23 @@ impl RuntimeDocument {
     }
 
     /// Whole-document layout at `viewport`, computed at most once per
-    /// (`layout_revision`, `geometry_revision`, viewport) and font fingerprint. The memo is owned by the document, so
+    /// (`layout_revision`, `geometry_revision`, viewport) and exact font state. The memo is owned by the document, so
     /// views recreated for every callback reuse the same pass; any revision change, font
-    /// change or document replacement misses it.
+    /// change or document replacement misses it. A hit allocates nothing: validity is an
+    /// exact comparison against the stored snapshot.
     #[must_use]
     pub fn cached_layout(&self, viewport: (f32, f32)) -> std::cell::Ref<'_, LayoutResult> {
         let key = LayoutMemoKey::of(self, viewport);
-        let font_layout_state = self.font_layout_state();
         {
             let mut memo = self.layout_memo.borrow_mut();
-            let hit = memo
-                .as_ref()
-                .is_some_and(|memo| memo.key == key && memo.font_layout_state == font_layout_state);
+            let hit = memo.as_ref().is_some_and(|memo| {
+                memo.key == key && self.font_layout_matches(&memo.font_layout_state)
+            });
             if !hit {
+                let font_layout_state = self.font_layout_state();
                 *memo = Some(LayoutMemo {
                     key,
-                    font_layout_state,
+                    font_layout_state: font_layout_state.clone(),
                     layout: crate::layout::LayoutEngine::compute(
                         self,
                         viewport.0,
@@ -516,9 +522,13 @@ impl RuntimeDocument {
         // A font change is paint-only for `set_text_family` and untracked for
         // `set_ui_font_family`, so neither clears the patch set; refuse to patch metrics
         // measured under different fonts and force the caller's full compute instead.
-        let font_layout_state = self.font_layout_state();
-        if self.layout_font_state.borrow().as_ref() != Some(&font_layout_state) {
-            *self.layout_font_state.borrow_mut() = Some(font_layout_state);
+        let matches = self
+            .layout_font_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|stored| self.font_layout_matches(stored));
+        if !matches {
+            *self.layout_font_state.borrow_mut() = Some(self.font_layout_state());
             *self.layout_patch.borrow_mut() = None;
             return false;
         }
