@@ -346,6 +346,9 @@ impl<'a> Engine<'a> {
                 margin_main,
                 scrolls_on_main,
                 child_style.flex_grow.max(0.0),
+                // Keep the resolved style with the base facts so the placement pass below does
+                // not re-resolve the same node's style from the document a second time.
+                child_style.into_owned(),
             ));
         }
         if bases.is_empty() {
@@ -393,8 +396,9 @@ impl<'a> Engine<'a> {
         };
 
         let mut max_cross: f32 = 0.0;
-        for (slot, (child, base_main, measured, _, _, flex_grow)) in bases.into_iter().enumerate() {
-            let child_style = self.style(child);
+        for (slot, (child, base_main, measured, _, _, flex_grow, child_style)) in
+            bases.into_iter().enumerate()
+        {
             if slot > 0 {
                 cursor += distributed_gap;
             }
