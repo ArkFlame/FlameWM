@@ -284,10 +284,15 @@ impl Write for EncoderInput {
         self.0.flush()
     }
 
+    /// Stall bound for direct callers, matching `write_frame`: five seconds without
+    /// progress fails, however long steady progress takes. The recording path never
+    /// reaches this override -- `write_frame` calls `write` only -- so no timeout
+    /// layers stack on either route to the pipe.
     fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        const STALL: Duration = Duration::from_secs(5);
+        let mut last_progress = Instant::now();
         while !bytes.is_empty() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = STALL.saturating_sub(last_progress.elapsed());
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -296,7 +301,10 @@ impl Write for EncoderInput {
             }
             match self.write(bytes) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => bytes = &bytes[n..],
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    last_progress = Instant::now();
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let timeout = Timespec {
