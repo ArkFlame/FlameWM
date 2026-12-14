@@ -107,6 +107,7 @@ PUSH 277-282: succeeded through `95f0925` (finder absolute paths, failed-sync ic
 PUSH 283-288: succeeded through `9b6d754` (tray game-mode gated menu variants wired, failed-sync pair cache resets, BT reload atomicity).
 PUSH 289-295: succeeded through `64d2cac` (tray gated close + failed-close clear, game-edge close, resync capture filter, badge ordering doc). Ember rate-limit errors on E359/E360 reassigned to Luna L519/L520.
 MODEL POLICY (user, latest): NO Luna. Muse Ember 1.1 Free only (opencode-go/muse-ember-1.1-free), available again. L519/L520 cancelled; respawned as E359/E360 Ember + E361-E363. Half/half policy superseded.
+PUSH 296-301: succeeded through `be4cc59` (ICON QUALITY: premultiplied area/bilinear resampler replaces NN scaling E366/E365, even-px icon edge snap E367, Icon= path candidates E368, theme size prefer->= E364). DEFERRED TESTS: native/image.rs scale_nearest_neighbor_picks_source_texel expects old NN (must update owner-side); icon_theme dirs tests may pin old nearest selection. Wi-Fi dynamic icon workers E372-E375 running per user request.
 PUSH 212: succeeded through `1295911` (minute chain registration retry).
 PUSH 201-205: succeeded through `4ae9fc9` (ancestor guards, pidfd timing).
 PUSH 206-210: succeeded through `91065b5` (clock boundary, closed-pane counter).
