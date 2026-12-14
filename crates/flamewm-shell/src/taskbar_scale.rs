@@ -65,14 +65,20 @@ pub fn task_slots_width(rendered: usize, slot_logical: f32, factor: f32) -> f32 
 }
 
 /// Stores the factor for the bar height the shell is projecting.
+///
+/// The factor is one process-global atomic (never thread-local): the
+/// geometry pass publishes it here and later passes read it fresh, so a
+/// reader on another thread must observe the store. `Release`/`Acquire`
+/// establish that happens-before; `Relaxed` would leave a cross-thread
+/// reader formally free to observe the pre-store value indefinitely.
 pub fn set_factor(factor: f32) {
-    FACTOR_BITS.store(factor.to_bits(), Ordering::Relaxed);
+    FACTOR_BITS.store(factor.to_bits(), Ordering::Release);
 }
 
 /// The factor most recently stored by `set_factor`.
 #[must_use]
 pub fn factor() -> f32 {
-    f32::from_bits(FACTOR_BITS.load(Ordering::Relaxed))
+    f32::from_bits(FACTOR_BITS.load(Ordering::Acquire))
 }
 
 /// Scales an authored px value by the current taskbar factor.
