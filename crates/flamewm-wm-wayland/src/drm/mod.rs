@@ -100,7 +100,7 @@
 //! `paint`. Without a render node or importable RGB formats no global is offered and clients stay
 //! on `wl_shm`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
@@ -1897,8 +1897,8 @@ struct SceneCache {
     /// Exact snapshot of the output layout (names and logical rects, in order) the rects were
     /// built under, so a hotplug that reflows origins without changing the primary mode or
     /// scale also refuses. Compared element-wise, never hashed: a colliding stamp would
-    /// wrongly trust stale physical rects, and there is no layout generation counter to
-    /// compare instead (`sync_pointer_layout` rebuilds both rows without stamping one).
+    /// wrongly trust stale physical rects. The `generation` fast path is checked first, but
+    /// this exact row compare stays the authority on any generation mismatch.
     layout: Vec<(String, crate::model::Rect)>,
     /// Per-output scales in `State::output_scales` row order (every driven surface, moded or
     /// not; `sync_pointer_layout` fills it in the same `d.surfaces` pass as the layout rows).
@@ -1938,6 +1938,13 @@ struct SceneCache {
     /// flag), so without this row a flip would leave `sampled_rects` trusted under the new
     /// recording set. Compared exactly, like `layout`.
     flat: bool,
+    /// `State` stamp generation at build time (output/dock/flat-glass inputs). `Cell` because
+    /// the per-paint verdict reads the cache through `&self` (V25-02g verdict cache) and a
+    /// passing exact re-compare refreshes it in place.
+    generation: Cell<u64>,
+    /// `WindowModel` revision at build time, the model-owned stamp inputs' funnel: every
+    /// mutator that changes a compared row bumps it exactly once per actual change.
+    model_revision: Cell<u64>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1945,6 +1952,27 @@ struct SceneCache {
 impl SceneCache {
     /// Whether this scene's physical coordinates still describe the current output state.
     fn stamp_matches(&self, state: &State) -> bool {
+        // Fast path: both generation counters still equal the build-time ones, and every
+        // compared input below is covered by one of them (model revision for the window
+        // rows, state generation for output size/scale, layout rows, Dock rows and the
+        // flat-glass flag, each bumped at its assign site). Skip every row compare.
+        if self.generation.get() == state.stamp_generation()
+            && self.model_revision.get() == state.model.revision()
+        {
+            return true;
+        }
+        let matches = self.stamp_matches_exact(state);
+        if matches {
+            // Spurious-bump tolerance: the exact rows still agree, so re-stamp at the
+            // current generations instead of paying the compare on every later paint.
+            self.generation.set(state.stamp_generation());
+            self.model_revision.set(state.model.revision());
+        }
+        matches
+    }
+
+    /// The exact row-by-row compare `stamp_matches` falls back to on generation mismatch.
+    fn stamp_matches_exact(&self, state: &State) -> bool {
         // Allocation-free zip compare over the two rows `sync_pointer_layout` keeps in step:
         // its single `d.surfaces` pass appends name+rect atomically via `push_layout_row`
         // (a modeless output joins neither row), and `scene_layout_snapshot` zips those same
@@ -3479,6 +3507,8 @@ impl Drm {
                             windows: scene_windows_snapshot(state),
                             docks: scene_docks_snapshot(state),
                             flat: render::glass_flat(),
+                            generation: Cell::new(state.stamp_generation()),
+                            model_revision: Cell::new(state.model.revision()),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),

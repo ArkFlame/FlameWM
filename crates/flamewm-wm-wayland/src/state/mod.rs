@@ -836,6 +836,13 @@ pub struct State {
     /// Set by anything that can change the scene below the cursor (windows, pixels, decorations,
     /// backdrop). A paint that finds it clear reuses the last scene and only swaps the cursor.
     scene_dirty: Cell<bool>,
+    /// Generation of every `SceneCache` stamp input `State` owns outside the window model:
+    /// output size/scale, the layout/scales rows and the sampled Dock rows. Starts at 1 so the
+    /// reserved 0 never matches a freshly built cache (which stores 0 under `Default`); wrapping
+    /// back to 0 needs 2^64 bumps. Model-owned rows ride `WindowModel::revision` instead, whose
+    /// mutators already funnel through one private bump. Bumped at each non-model assign site;
+    /// a spurious bump only costs one exact re-compare, never a wrong reuse.
+    stamp_generation: Cell<u64>,
     /// Start of the dispatched WM action that set `scene_dirty`, for the `dispatch_scene`
     /// phase-latency sample. `Some` only while profiling is enabled; consumed once by the paint
     /// that sets the scene dirty flag, so an unrelated later paint cannot emit a stale sample.
@@ -1081,6 +1088,7 @@ impl State {
             // The first frame is always painted.
             redraw_dirty: Cell::new(true),
             scene_dirty: Cell::new(true),
+            stamp_generation: Cell::new(1),
             phase_action_at: Cell::new(None),
             build_budget: build_budget::BuildBudget::default(),
             winit_frame_at: Cell::new(None),
@@ -1168,6 +1176,7 @@ impl State {
         self.output_global = Some(output.create_global::<State>(&self.display));
         self.damage = OutputDamageTracker::from_output(&output);
         self.output = output;
+        self.bump_stamp_generation();
         // The cache is documented as the primary output's name: a backend rename must refresh it,
         // or every primary-name comparison falls back to a full handle scan.
         name.clone_into(&mut self.primary_name);
@@ -1186,10 +1195,28 @@ impl State {
         let percent = (self.output_scale() * 100.0).round() as u16;
         let (w, h) = crate::output_layout::logical_size((width, height), percent);
         self.output_size = Size::from((w, h));
+        self.bump_stamp_generation();
         // Includes fullscreen and maximized windows on inactive workspaces, and keeps the
         // fullscreen restore rect in step with the output and current layer/dock reservations.
         self.reflow_if_work_area_changed();
         self.request_redraw();
+    }
+
+    /// Advances the stamp generation every non-model `SceneCache` input changed under. Sites
+    /// that assign `output_size`, the layout/scales rows, a Dock row or the flat-glass flag
+    /// call this once per change batch; a no-op call is harmless (one exact re-compare).
+    pub(crate) fn bump_stamp_generation(&self) {
+        // Skip the reserved 0: wrapping past `u64::MAX` lands on 1, never on a value a
+        // `Default` cache could carry.
+        let next = self.stamp_generation.get().wrapping_add(1);
+        self.stamp_generation.set(if next == 0 { 1 } else { next });
+    }
+
+    /// Current stamp generation. Paired with `model.revision()` it keys the DRM scene cache's
+    /// fast-path stamp check; 0 is reserved and never returned here.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn stamp_generation(&self) -> u64 {
+        self.stamp_generation.get()
     }
 
     pub fn window_title(&self, id: WindowId) -> &str {

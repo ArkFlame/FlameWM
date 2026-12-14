@@ -195,6 +195,7 @@ fn sync_layout(state: &mut State) {
     state.layout_outputs = names;
     state.pointer_layout = rects;
     state.output_scales = scales;
+    state.bump_stamp_generation();
     // Invariant for `State::output_handle_ref`: row zero is the primary, which has no handle, and
     // rows 1.. are the live handles in the same order. The lookup detects that one-row offset by
     // name, so a secondary resolves to its own Output instead of the next one or the primary.

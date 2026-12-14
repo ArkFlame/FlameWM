@@ -860,6 +860,7 @@ pub(super) fn build_output(
         state.output.set_preferred(mode);
         let (w, h) = presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
         state.output_size = Size::from((w, h));
+        state.bump_stamp_generation();
         presentation_scale::notify_scale_change(state, &before);
         (state.output.clone(), None)
     };
@@ -1364,6 +1365,7 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     state.layout_outputs = layout_outputs;
     state.output_scales = output_scales;
     state.pointer_layout = pointer_layout;
+    state.bump_stamp_generation();
     // An output that went away takes its surface entries with it; they fall back to the primary.
     let mut live = state.layout_outputs.clone();
     live.push(state.output.name());

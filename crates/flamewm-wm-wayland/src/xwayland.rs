@@ -1737,6 +1737,7 @@ impl State {
         self.unmanaged[index].placement_key = Some((probe, output));
         if next != placed {
             self.unmanaged[index].placed = next;
+            self.bump_stamp_generation();
             self.request_redraw();
         } else if edge != fullscreen::Edge::None {
             // Same placed rect but a different edge (a Resize of an already-placed game): redraw it.
@@ -1798,8 +1799,10 @@ impl State {
             .map(|props| props.watch_window(window.window_id()));
         if let Some(properties) = properties.as_ref()
             && let Some(managed) = self.model.get_mut(id)
+            && managed.material != properties.material
         {
             managed.material = properties.material;
+            self.bump_stamp_generation();
         }
         if let Some(Err(error)) = watch_result {
             eprintln!(
@@ -1877,6 +1880,7 @@ impl State {
             placed,
             placement_key: None,
         });
+        self.bump_stamp_generation();
         if kind == Kind::Dock {
             self.reflow_if_work_area_changed();
         }
@@ -1986,6 +1990,7 @@ impl State {
             self.reflow_if_work_area_changed();
         }
         if changed || repaint {
+            self.bump_stamp_generation();
             self.request_redraw();
         }
     }
@@ -2019,6 +2024,7 @@ impl State {
             }
         }
         if changed {
+            self.bump_stamp_generation();
             self.request_redraw();
         }
     }
@@ -2155,6 +2161,7 @@ impl State {
         }
         if let Some(index) = unmanaged_index {
             self.unmanaged.remove(index);
+            self.bump_stamp_generation();
             // Only a Dock carries a strut; other unmanaged kinds and managed windows leave the
             // work area unchanged, so the reflow would be a no-op.
             if was_dock {
@@ -2479,6 +2486,15 @@ impl XwmHandler for State {
     ) {
         // smithay tracks geometry on the surface; rendering reads it on each frame. Dock struts
         // are private X properties, so their owner boundary refreshes the cached work area here.
+        // A Dock's stamp row reads its live surface geometry, which smithay already updated:
+        // bump the stamp generation for any unmanaged entry so the cache re-compares exactly.
+        if self
+            .unmanaged
+            .iter()
+            .any(|entry| entry.surface.window_id() == window.window_id())
+        {
+            self.bump_stamp_generation();
+        }
         self.refresh_dock_strut(&window);
         // An override-redirect game that changes its mode re-decides its fullscreen placement.
         self.refresh_or_placement(&window);

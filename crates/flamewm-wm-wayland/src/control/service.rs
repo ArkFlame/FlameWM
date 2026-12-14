@@ -296,6 +296,7 @@ impl Service {
         let (w, h) =
             crate::presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
         state.output_size = (w, h).into();
+        state.bump_stamp_generation();
         eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
         crate::presentation_scale::notify_scale_change(state, &before);
         state.request_redraw();

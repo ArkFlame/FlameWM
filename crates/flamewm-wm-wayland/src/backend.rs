@@ -356,6 +356,7 @@ pub(crate) fn init_winit(
     state.output.set_preferred(mode);
     let (w, h) = presentation_scale::logical_output_size((size.w, size.h), percent);
     state.output_size = (w, h).into();
+    state.bump_stamp_generation();
     // The host window draws named pointers (no software frame per motion); surfaces stay software.
     state.backend = Some(backend);
     state.sync_host_cursor();

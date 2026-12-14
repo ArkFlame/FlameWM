@@ -408,12 +408,16 @@ impl Service {
         let shape_changed = crate::render::set_titlebar_button_shape(
             flamewm_ui_core::surface::titlebar_button_shape(&snapshot),
         );
+        let flat_before = crate::render::glass_flat();
         let fill_changed = crate::render::set_glass_fill(
             fill.rgb,
             fill.alpha,
             blur,
             appearance.reduce_transparency,
         );
+        if crate::render::glass_flat() != flat_before {
+            state.bump_stamp_generation();
+        }
         if light_changed || fill_changed || shape_changed {
             state.decorations.borrow_mut().invalidate_bars();
             state.request_redraw();
