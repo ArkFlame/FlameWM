@@ -334,6 +334,12 @@ pub fn run() -> Result<(), String> {
     // first and the live snapshot is applied from the same wake socket as the samples.
     let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
     let mut settings_wake = writer.try_clone().map_err(|e| e.to_string())?;
+    // Retained clone for the spawn-refusal branch below: the closure owns
+    // `settings_wake`, so without this the refusal would drop it without a
+    // byte and the Disconnected resolution (drop the dead receiver, keep the
+    // painted defaults) would wait for the next unrelated wake. `None` on
+    // clone failure keeps refusal exactly as promptless-but-safe as before.
+    let settings_wake_refusal = writer.try_clone().ok();
     // A refused thread keeps the default theme and backdrop; it must not abort the window.
     let settings_worker = std::thread::Builder::new()
         .name("flamewm-taskmgr-settings".into())
@@ -369,6 +375,13 @@ pub fn run() -> Result<(), String> {
     let settings_worker = match settings_worker {
         Ok(worker) => Some(worker),
         Err(_) => {
+            // Mirror the `WakeOnDrop` byte contract: one wake byte before
+            // this clone drops, so the drain resolves the disconnected
+            // settings channel (defaults already painted) promptly instead
+            // of waiting for a wake of any other kind.
+            if let Some(wake) = &settings_wake_refusal {
+                let _ = write_wake_byte(wake);
+            }
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
                 eprintln!(
