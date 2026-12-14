@@ -836,8 +836,11 @@ impl ExplorerApp {
         // resize or a filter change (the display clamps it in `window_start`), and while search
         // results are shown it is a search-result offset. Publish the clamped folder window so the
         // fill prioritizes rows the user actually sees.
-        let fact_start = tab.window_start(self.visible_rows());
-        super::super::workers::set_fact_window(fact_start, fact_start + ROW_SLOTS);
+        let rows = self.visible_rows();
+        let fact_start = tab.window_start(rows);
+        // Publish the rows the row projection materializes, not the template's static slot
+        // count: one overscan row above and below the viewport (same range as `project_rows`).
+        super::super::workers::set_fact_window(fact_start.saturating_sub(1), fact_start + rows + 1);
         // The path bar always shows the folder; search text belongs to the search field only.
         match self.edit {
             Some(EditMode::Path) => doc.text_ref("address-text", &self.field.display())?,
@@ -1913,45 +1916,45 @@ impl ExplorerApp {
         let showing = self.chooser_loading || self.chooser.is_some();
         doc.visible("openwith-dialog", showing)?;
         if !showing {
+            doc.visible("openwith-scroll-track", false)?;
+            doc.visible("openwith-scroll-thumb", false)?;
             return Ok(());
         }
-        // Size the chooser to the rows on this page (40px rows, 2px gaps, 16px of list padding in
-        // explorer.css) instead of always taking the full 513px, then clamp to the window so the
-        // sticky action footer stays reachable at 520x420, 320x240 and high DPI.
-        const ROW_H: f32 = 40.0;
-        const HEADER_H: f32 = 92.0;
-        const PAGES_H: f32 = 35.0;
-        const ACTIONS_H: f32 = 85.0;
-        let visible_rows = self.chooser.as_ref().map_or(CHOICE_ROWS, |chooser| {
-            chooser
-                .matching_count()
-                .saturating_sub(chooser.page * CHOICE_ROWS)
-                .min(CHOICE_ROWS)
-                .max(1)
-        }) as f32;
-        let desired_h = HEADER_H
-            + PAGES_H
-            + ACTIONS_H
-            + 2.0
-            + 16.0
-            + visible_rows * ROW_H
-            + (visible_rows - 1.0).max(0.0) * 2.0;
-        let chooser_w = 440f32.min(self.window.0 - 16.0).max(1.0);
-        let chooser_h = desired_h.min(self.window.1 - 16.0).max(1.0);
-        doc.size("openwith-dialog", chooser_w, chooser_h)?;
+        // Size the chooser to the rows on this page instead of always taking the full 513px,
+        // then clamp to the window so the sticky footer stays reachable at small sizes.
+        let layout = super::input::chooser_layout(self.window, self.chooser.as_ref());
+        doc.size("openwith-dialog", layout.w, layout.h)?;
         // The app list takes what the fixed header, pages and sticky footer leave, so the footer stays inside the window.
-        doc.size(
-            "openwith-apps",
-            (chooser_w - 2.0).max(0.0),
-            (chooser_h - 2.0 - HEADER_H - PAGES_H - ACTIONS_H).max(0.0),
-        )?;
-        doc.position(
-            "openwith-dialog",
-            ((self.window.0 - chooser_w) / 2.0).max(0.0),
-            ((self.window.1 - chooser_h) / 2.0).max(0.0),
-        )?;
+        doc.size("openwith-apps", (layout.w - 2.0).max(0.0), layout.apps_h)?;
+        doc.position("openwith-dialog", layout.x, layout.y)?;
         doc.background("openwith-dialog", self.theme.menu())?;
         doc.background("openwith-toolbar", self.theme.card())?;
+        // Page scrollbar on the app list's right edge, drawn only while the rows exceed one page.
+        // Thumb geometry comes from the same helper the hit-test in input.rs uses.
+        let track_x = layout.x + layout.w - 1.0 - SCROLLBAR_TRACK_WIDTH;
+        let track_top = layout.y + 1.0 + super::input::CHOOSER_HEADER_H;
+        match self
+            .chooser
+            .as_ref()
+            .and_then(|chooser| super::input::chooser_thumb(layout.apps_h, chooser))
+        {
+            Some((thumb_top, thumb_len)) => {
+                doc.position("openwith-scroll-track", track_x, track_top)?;
+                doc.size("openwith-scroll-track", SCROLLBAR_TRACK_WIDTH, layout.apps_h)?;
+                doc.visible("openwith-scroll-track", true)?;
+                doc.position(
+                    "openwith-scroll-thumb",
+                    track_x + SCROLLBAR_THUMB_INSET,
+                    track_top + thumb_top,
+                )?;
+                doc.size("openwith-scroll-thumb", SCROLLBAR_THUMB_WIDTH, thumb_len)?;
+                doc.visible("openwith-scroll-thumb", true)?;
+            }
+            None => {
+                doc.visible("openwith-scroll-track", false)?;
+                doc.visible("openwith-scroll-thumb", false)?;
+            }
+        }
         if let Some(chooser) = self.chooser.as_ref() {
             let filename = chooser
                 .path
