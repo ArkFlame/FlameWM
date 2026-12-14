@@ -98,15 +98,21 @@ impl RowText {
             || self.command.as_deref() != Some(&*process.command)
             || self.depth != Some(process.depth)
         {
-            changed = true;
-            // `display_name` reads both `name` and `command`, so either one moving rebuilds it.
+            // `display_name` reads both `name` and `command`, so either one moving rebuilds it —
+            // unless the rendered label (indent + display name) is unchanged, e.g. only a later
+            // command argument moved. `update` runs on every paint, not only on sample arrival.
+            let indent = INDENTS[process.depth.min(8) as usize];
+            let label = display_name(process);
+            let rendered = !reset && self.name_text.strip_prefix(indent) == Some(label);
+            if !rendered {
+                changed = true;
+                self.name_text.clear();
+                self.name_text.push_str(indent);
+                self.name_text.push_str(label);
+            }
             self.name = Some(Arc::clone(&process.name));
             self.command = Some(Arc::clone(&process.command));
             self.depth = Some(process.depth);
-            self.name_text.clear();
-            self.name_text
-                .push_str(INDENTS[process.depth.min(8) as usize]);
-            self.name_text.push_str(display_name(process));
         }
         if reset || self.user.as_deref() != Some(&*process.user) {
             changed = true;
@@ -135,20 +141,26 @@ impl RowText {
             let _ = write!(self.nice_text, "{}", process.nice);
         }
         if reset || self.virt_kib != Some(process.virt_kib) {
-            changed = true;
             self.virt_kib = Some(process.virt_kib);
-            memory_text_into(&mut self.virt_text, process.virt_kib);
+            // A raw move inside the same rounded bucket leaves the text (and the row) untouched.
+            let text_moved = memory_text_into(&mut self.virt_text, process.virt_kib);
+            changed |= reset || text_moved;
         }
         if reset || self.cpu != Some(process.cpu) {
-            changed = true;
             self.cpu = Some(process.cpu);
-            self.cpu_text.clear();
-            let _ = write!(self.cpu_text, "{:.1}%", process.cpu);
+            let rendered = !reset
+                && scratch(format_args!("{:.1}%", process.cpu))
+                    .is_some_and(|text| text.as_str() == self.cpu_text);
+            if !rendered {
+                changed = true;
+                self.cpu_text.clear();
+                let _ = write!(self.cpu_text, "{:.1}%", process.cpu);
+            }
         }
         if reset || self.rss_kib != Some(process.rss_kib) {
-            changed = true;
             self.rss_kib = Some(process.rss_kib);
-            memory_text_into(&mut self.mem_text, process.rss_kib);
+            let text_moved = memory_text_into(&mut self.mem_text, process.rss_kib);
+            changed |= reset || text_moved;
         }
         changed
     }
@@ -168,12 +180,67 @@ pub(crate) fn display_name(process: &model::Process) -> &str {
         .filter(|program| program.starts_with(process.name.as_ref()))
         .unwrap_or(process.name.as_ref())
 }
-/// Formats a memory size into the reused buffer; `text_ref` then skips unchanged cells.
-pub(crate) fn memory_text_into(out: &mut String, kib: u64) {
-    out.clear();
-    if kib >= 1024 * 1024 {
-        let _ = write!(out, "{:.2} GB", kib as f64 / 1_048_576.0);
+/// Fixed stack buffer for comparing a freshly formatted cell against its cached text without
+/// touching the owned `String`. `None` on overflow: callers then fall back to refilling.
+struct Scratch {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl Scratch {
+    fn as_str(&self) -> &str {
+        // Only bytes copied from `fmt` output are stored, which is valid UTF-8.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for Scratch {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let bytes = text.as_bytes();
+        let end = self
+            .len
+            .checked_add(bytes.len())
+            .filter(|end| *end <= self.buf.len())
+            .ok_or(std::fmt::Error)?;
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn scratch(args: std::fmt::Arguments<'_>) -> Option<Scratch> {
+    let mut text = Scratch {
+        buf: [0; 48],
+        len: 0,
+    };
+    std::fmt::Write::write_fmt(&mut text, args)
+        .ok()
+        .map(|()| text)
+}
+
+/// Formats a memory size into the reused buffer, returning whether the text moved; `text_ref`
+/// then skips unchanged cells. An equal rendering keeps the buffer (no clear/refill).
+pub(crate) fn memory_text_into(out: &mut String, kib: u64) -> bool {
+    let args = if kib >= 1024 * 1024 {
+        format_args!("{:.2} GB", kib as f64 / 1_048_576.0)
     } else {
-        let _ = write!(out, "{:.1} MB", kib as f64 / 1024.0);
+        format_args!("{:.1} MB", kib as f64 / 1024.0)
+    };
+    match scratch(args) {
+        Some(text) if text.as_str() == out => false,
+        Some(text) => {
+            out.clear();
+            out.push_str(text.as_str());
+            true
+        }
+        None => {
+            out.clear();
+            if kib >= 1024 * 1024 {
+                let _ = write!(out, "{:.2} GB", kib as f64 / 1_048_576.0);
+            } else {
+                let _ = write!(out, "{:.1} MB", kib as f64 / 1024.0);
+            }
+            true
+        }
     }
 }
