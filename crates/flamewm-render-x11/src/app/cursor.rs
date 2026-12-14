@@ -4,7 +4,7 @@ impl X11App {
         let kind = hover
             .and_then(|index| {
                 document
-                    .document
+                    .compiled()
                     .nodes
                     .get(index as usize)
                     .map(|node| (index, node))

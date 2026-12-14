@@ -31,7 +31,7 @@ pub(crate) fn entry_rects(
         .iter()
         .enumerate()
         .filter_map(|(index, layout_box)| {
-            let node = document.document.nodes.get(index)?;
+            let node = document.compiled().nodes.get(index)?;
             if node.action.is_empty() || !document.is_effectively_visible(index as u32) {
                 return None;
             }

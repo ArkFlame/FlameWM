@@ -42,7 +42,7 @@ impl X11App {
         };
         let mut scrolled = false;
         let mut node = layout.boxes[focus as usize].rect;
-        let mut ancestor = document.document.nodes[focus as usize].parent;
+        let mut ancestor = document.compiled().nodes[focus as usize].parent;
         while let Some(index) = ancestor {
             if is_scroll_container(document, index, self.interaction) {
                 let (dx, dy) = reveal_delta(layout.boxes[index as usize].rect, node);
@@ -60,7 +60,7 @@ impl X11App {
                     node.y -= after.offset_y - before.offset_y;
                 }
             }
-            ancestor = document.document.nodes[index as usize].parent;
+            ancestor = document.compiled().nodes[index as usize].parent;
         }
         scrolled
     }

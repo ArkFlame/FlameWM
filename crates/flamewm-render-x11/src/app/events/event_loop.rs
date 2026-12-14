@@ -738,7 +738,7 @@ impl X11App {
                         // force a renderer redraw; actual document mutations carry damage.
                         if let Some(index) = hover.filter(|index| {
                             let owner_tracks_position = hover_owner_tracks_position(
-                                &document.document.nodes[index as usize].action,
+                                &document.compiled().nodes[index as usize].action,
                             );
                             hover_dispatch_needed(changed, owner_tracks_position)
                         }) {
@@ -1019,7 +1019,7 @@ impl X11App {
                     if button.button == 1 {
                         if let Some(index) = hit {
                             let now = button.time as u64;
-                            let name: &str = &document.document.nodes[index as usize].action;
+                            let name: &str = &document.compiled().nodes[index as usize].action;
                             let is_title_move =
                                 name.starts_with("window.") && name.ends_with(".move");
                             let double_title = is_title_move
@@ -1097,7 +1097,7 @@ impl X11App {
                         // geometry comes from the retained layout box.
                         if let Some(index) = hit {
                             let press_action: &str =
-                                &document.document.nodes[index as usize].action;
+                                &document.compiled().nodes[index as usize].action;
                             if (press_action.starts_with("range.")
                                 || press_action.starts_with("slider."))
                                 && let Some(rect) = self.node_global_rect(document, index)

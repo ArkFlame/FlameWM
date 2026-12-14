@@ -27,7 +27,7 @@ impl X11App {
     pub(crate) fn document_intrinsic_size(&self, document: &RuntimeDocument) -> Option<(f32, f32)> {
         let scale = document.ui_scale();
         let layout = self.layout.as_ref()?;
-        let root = document.document.root as usize;
+        let root = document.compiled().root as usize;
         let content = layout
             .contents
             .get(root)
