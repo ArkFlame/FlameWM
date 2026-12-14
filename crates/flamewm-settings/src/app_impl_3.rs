@@ -957,15 +957,64 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Some(SettingValue::Text(value)) => Some(value.clone()),
             _ => None,
         };
-        if let Some(value) = percent("DesktopSelectionFillOpacity") {
-            document.text("selection-opacity-value", format!("{value}%"))?;
-        }
-        if let Some(value) = percent("WindowSnapPreviewFillOpacity") {
-            document.text("snap-opacity-value", format!("{value}%"))?;
-        }
-        if let Some(value) = integer("DesktopEntryScalePercent") {
-            document.text("desktop-entry-size-value", format!("{value}%"))?;
-        }
+        self.keyed_section(
+            "value-text",
+            self.settings_revision(),
+            &mut *document,
+            |document| {
+                if let Some(value) = percent("DesktopSelectionFillOpacity") {
+                    document.text("selection-opacity-value", format!("{value}%"))?;
+                }
+                if let Some(value) = percent("WindowSnapPreviewFillOpacity") {
+                    document.text("snap-opacity-value", format!("{value}%"))?;
+                }
+                if let Some(value) = integer("DesktopEntryScalePercent") {
+                    document.text("desktop-entry-size-value", format!("{value}%"))?;
+                }
+                if let Some(value) = percent("windowOutlineOpacity") {
+                    document.text("window-outline-opacity-value", format!("{value}%"))?;
+                }
+                if let Some(value) = text("customStartIcon") {
+                    document.text("start-icon-value", start_icon_label(&value))?;
+                }
+                for row in INTEGER_STEPPERS {
+                    if let Some(value) = integer(row.key) {
+                        document.text(&format!("{}-value", row.slug), row.unit.label(value))?;
+                    }
+                }
+                // Night Shift owns three dependent rows: the schedule switch needs Night Shift, and
+                // the two times need the schedule. Nothing else on the page moves.
+                let night_shift = self.bool_setting("nightShift");
+                let scheduled = self.bool_setting("nightShiftSchedule");
+                document.visible("blue-light-row", night_shift)?;
+                document.visible("night-shift-schedule-row", night_shift)?;
+                document.visible("night-shift-mode-row", night_shift && scheduled)?;
+                let manual = self.text_setting("nightShiftMode").ok().as_deref() != Some("sunset");
+                document.visible("night-shift-start-row", night_shift && scheduled && manual)?;
+                document.visible("night-shift-end-row", night_shift && scheduled && manual)?;
+                if let Some(value) = text("wallpaperFit") {
+                    document.text("wallpaper-fit-value", wallpaper_fit_label(&value))?;
+                }
+                if let Some(value) = integer("taskbarHeight") {
+                    document.text("taskbar-size-value", format!("{value} px (all outputs)"))?;
+                }
+                if let Some(value) = text("fontFamily") {
+                    document.text("font-family-value", value)?;
+                }
+                if let Some(value) = integer("fontSizeOffset") {
+                    document.text("font-size-value", font_size_label(value))?;
+                }
+                document.text(
+                    "pointer-acceleration-value",
+                    if self.bool_setting("pointerRawInput") {
+                        "Flat"
+                    } else {
+                        "Adaptive"
+                    }
+                    .to_owned(),
+                )
+            },
+        )?;
         for kind in [
             theme_picker::PickerKind::Icon,
             theme_picker::PickerKind::Cursor,
@@ -995,48 +1044,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
         }
         document.text_ref("file-manager-value", &self.file_manager_label)?;
-        if let Some(value) = percent("windowOutlineOpacity") {
-            document.text("window-outline-opacity-value", format!("{value}%"))?;
-        }
-        if let Some(value) = text("customStartIcon") {
-            document.text("start-icon-value", start_icon_label(&value))?;
-        }
-        for row in INTEGER_STEPPERS {
-            if let Some(value) = integer(row.key) {
-                document.text(&format!("{}-value", row.slug), row.unit.label(value))?;
-            }
-        }
-        // Night Shift owns three dependent rows: the schedule switch needs Night Shift, and the
-        // two times need the schedule. Nothing else on the page moves.
-        let night_shift = self.bool_setting("nightShift");
-        let scheduled = self.bool_setting("nightShiftSchedule");
-        document.visible("blue-light-row", night_shift)?;
-        document.visible("night-shift-schedule-row", night_shift)?;
-        document.visible("night-shift-mode-row", night_shift && scheduled)?;
-        let manual = self.text_setting("nightShiftMode").ok().as_deref() != Some("sunset");
-        document.visible("night-shift-start-row", night_shift && scheduled && manual)?;
-        document.visible("night-shift-end-row", night_shift && scheduled && manual)?;
-        if let Some(value) = text("wallpaperFit") {
-            document.text("wallpaper-fit-value", wallpaper_fit_label(&value))?;
-        }
-        if let Some(value) = integer("taskbarHeight") {
-            document.text("taskbar-size-value", format!("{value} px (all outputs)"))?;
-        }
-        if let Some(value) = text("fontFamily") {
-            document.text("font-family-value", value)?;
-        }
-        if let Some(value) = integer("fontSizeOffset") {
-            document.text("font-size-value", font_size_label(value))?;
-        }
-        document.text(
-            "pointer-acceleration-value",
-            if self.bool_setting("pointerRawInput") {
-                "Flat"
-            } else {
-                "Adaptive"
-            }
-            .to_owned(),
-        )?;
         let selected_edge = self
             .selected_display()
             .and_then(|output| {
