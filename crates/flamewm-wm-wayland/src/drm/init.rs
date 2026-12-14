@@ -891,6 +891,21 @@ fn dispatch_logind_bus(
             }
         }
     }
+    // Lifecycle edges queued by the lock/sleep drains above, emitted once each after lock handling
+    // so a signal failure can never delay or block it. Drained unconditionally: the control service
+    // is installed once before the logind watch starts and never retried, so retaining signals
+    // while it is absent would only replay stale edges; they are dropped fail-open instead.
+    let lifecycle = session_drm
+        .borrow()
+        .session
+        .take_pending_lifecycle_signals();
+    if let Some(service) = state.control.clone() {
+        for signal in lifecycle {
+            if let Err(error) = service.emit_control_signal(&signal) {
+                eprintln!("flamewm-wayland: lifecycle signal failed: {error}");
+            }
+        }
+    }
 }
 
 /// Settings that decide whether the session locks before logind suspends it.
