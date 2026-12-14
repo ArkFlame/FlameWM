@@ -1936,13 +1936,11 @@ impl SceneCache {
                 .all(|(((saved_name, saved_rect), name), rect)| {
                     saved_name == name && saved_rect == rect
                 })
-            && self
-                .scales
-                .iter()
-                .zip(&state.output_scales)
-                .all(|((saved_name, saved_scale), (name, scale))| {
+            && self.scales.iter().zip(&state.output_scales).all(
+                |((saved_name, saved_scale), (name, scale))| {
                     saved_name == name && saved_scale == scale
-                })
+                },
+            )
     }
 }
 
@@ -2840,11 +2838,19 @@ impl Drm {
         // sampled rects in the old mode's coordinates. Comparing them with a new-mode window
         // rect could wrongly allow a pixel patch over a stale backdrop, so a stamp mismatch
         // forces a full rebuild under the current mode (the fast gate below refuses as well).
-        if !scene_dirty
-            && self.scene.as_ref().is_some_and(|scene| !scene.stamp_matches(state))
-        {
-            scene_dirty = true;
-        }
+        // Both stamp sites in this pass read the same `&State` with no `&mut State`, layout
+        // mutation or callback between them (only `scrub_owed`/`paint_scene_damage` reads),
+        // so the verdict is computed once here and reused by the fast gate below; a pass that
+        // already owed a scene build leaves it `None` and the fast gate computes it as before.
+        let stamp_verdict = if scene_dirty {
+            None
+        } else {
+            let verdict = self.scene.as_ref().map(|scene| scene.stamp_matches(state));
+            if verdict == Some(false) {
+                scene_dirty = true;
+            }
+            verdict
+        };
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
         let mut scene_damage = if state.snap_preview.scrub_owed() {
@@ -2863,8 +2869,9 @@ impl Drm {
                     cached.is_some(),
                     cached.is_some_and(|scene| {
                         // Stale stamp: the sampled rects belong to another mode/scale, so no
-                        // overlap verdict against them is sound; refuse and rebuild.
-                        !scene.stamp_matches(state)
+                        // overlap verdict against them is sound; refuse and rebuild. Reuses
+                        // the paint-gate verdict above when it ran (same `&State`, see there).
+                        !stamp_verdict.unwrap_or_else(|| scene.stamp_matches(state))
                             // Rect-scoped sampling: only a change meeting a sampled backdrop rect blocks.
                             || pixel_window.and_then(|id| state.model.get(id)).map_or(
                                 scene.sampled,
