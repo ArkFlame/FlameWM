@@ -31,8 +31,42 @@ const MAX_DECODE_EDGE: u32 = 4096;
 /// quickly and warms its header/file stamp; at 512x512x4 it is at most ~1 MiB resident, against
 /// ~64 MiB for a full 4096-edge decode the user may never ask for.
 const PREFETCH_EDGE: u32 = 512;
+
+/// One RGBA pixel is four bytes.
+const RGBA_BYTES: usize = 4;
+
+/// Bytes held by one RGBA raster.
+const fn raster_bytes(width: u32, height: u32) -> usize {
+    width as usize * height as usize * RGBA_BYTES
+}
+
+/// Largest full-grade source raster: the active image at [`MAX_DECODE_EDGE`].
+const FULL_SOURCE_BYTES: usize = raster_bytes(MAX_DECODE_EDGE, MAX_DECODE_EDGE);
+/// Largest neighbour preview at [`PREFETCH_EDGE`].
+const PREVIEW_BYTES: usize = raster_bytes(PREFETCH_EDGE, PREFETCH_EDGE);
 /// Decoded images kept: the current one and its two neighbours.
 const CACHE_SLOTS: usize = 3;
+/// Decode-cache cap: the active full raster plus its two neighbour previews.
+const DECODE_BUDGET_BYTES: usize = FULL_SOURCE_BYTES + 2 * PREVIEW_BYTES;
+/// Scaled copies kept for zoom levels below 100%. A wheel step changes the display size by
+/// `view::ZOOM_STEP`, so a few slots turn a back-and-forth gesture into crops instead of running
+/// the area filter over the full source once per tick. Most recently used last.
+const REDUCED_SLOTS: usize = 8;
+/// Total byte budget of the scaled copies: 32 MiB. The newest copy is always kept even when it
+/// alone exceeds the budget, because it is the frame being shown.
+const REDUCED_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// One reduced copy may be as large as the source (just below 100% zoom).
+const REDUCED_MAX_BYTES: usize = FULL_SOURCE_BYTES;
+/// Crop run scratch: one `(offset, length)` per viewport column, at [`MAX_DECODE_EDGE`] columns.
+const SCRATCH_BUDGET_BYTES: usize =
+    MAX_DECODE_EDGE as usize * std::mem::size_of::<(usize, usize)>();
+/// Combined raster cap for everything the worker retains: the decode cache plus the largest
+/// single reduced copy. At most one full decode (worker thread) and one preview decode (prefetch
+/// thread) are in flight, and each is bounded by the same constants, so in-flight rasters are
+/// covered by this cap once the caches are trimmed before the next allocation.
+const COMBINED_RASTER_BYTES: usize = DECODE_BUDGET_BYTES + REDUCED_MAX_BYTES;
+/// Combined cap including the crop run scratch.
+const COMBINED_BUDGET_BYTES: usize = COMBINED_RASTER_BYTES + SCRATCH_BUDGET_BYTES;
 
 /// Reduced decode dimensions from header dimensions, or `None` when the source is already within
 /// `edge` and must be decoded at natural size so small images stay pixel-identical.
@@ -415,32 +449,16 @@ pub type Decode = fn(&Path, &dyn Fn() -> bool) -> Result<RgbaImage, String>;
 /// longer matches the file on disk is stale and must be re-decoded.
 type FileStamp = (SystemTime, u64);
 
-/// Scaled copies kept for zoom levels below 100%. A wheel step changes the display size by
-/// `view::ZOOM_STEP`, so a few slots turn a back-and-forth gesture into crops instead of running
-/// the area filter over the full source once per tick. Most recently used last.
-const REDUCED_SLOTS: usize = 8;
-/// Total RGBA budget of the scaled copies, counted in pixels (4 bytes each): 8 Mi pixels is
-/// ~32 MiB. The newest copy is always kept even when it alone exceeds the budget, because it is
-/// the frame being shown, so one copy may be as large as the source (~64 MiB at
-/// [`MAX_DECODE_EDGE`]).
-///
-/// Worst-case worker-owned memory in production: the decode cache holds the active full raster
-/// (4096x4096x4 ~ 64 MiB) plus two bounded neighbour previews (512x512x4 ~ 1 MiB each), the
-/// reduced cache holds at most one over-budget copy (~ 64 MiB), and the crop scratch is one
-/// viewport frame. That is ~130 MiB steady, and ~200 MiB while a new reduced copy is scaled
-/// beside the old one. The source raster is shared with the UI as an `Arc`, so it is counted
-/// once, and `activate` drops everything but the new active image when the file changes.
-const REDUCED_BUDGET_PIXELS: usize = 8 * 1024 * 1024;
-
 /// Display-sized copies of the source, keyed by path, file stamp and display size, bounded by
-/// [`REDUCED_SLOTS`] and [`REDUCED_BUDGET_PIXELS`]. Every copy is produced by the same area filter
-/// from the source, so a hit returns exactly the pixels a fresh scale would.
+/// [`REDUCED_SLOTS`], [`REDUCED_BUDGET_BYTES`] and the combined cap the worker passes in. Every
+/// copy is produced by the same area filter from the source, so a hit returns exactly the pixels a
+/// fresh scale would.
 #[derive(Default)]
 struct Reduced {
     /// Least recently used first.
     entries: Vec<(PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>)>,
-    /// Sum of the entry pixel counts, for the budget.
-    pixels: usize,
+    /// Sum of the entry byte counts, for the budget.
+    bytes: usize,
 }
 
 impl Reduced {
@@ -474,23 +492,27 @@ impl Reduced {
             .position(|(p, s, size, _)| p == path && *s == stamp && *size == display)
         {
             let (_, _, _, old) = self.entries.remove(index);
-            self.pixels -= pixels_of(&old);
+            self.bytes -= raster_bytes(old.width, old.height);
         }
-        let added = pixels_of(&image);
-        while self.entries.len() >= REDUCED_SLOTS
-            || (!self.entries.is_empty() && self.pixels + added > REDUCED_BUDGET_PIXELS)
-        {
-            let (_, _, _, evicted) = self.entries.remove(0);
-            self.pixels -= pixels_of(&evicted);
-        }
-        self.pixels += added;
+        let added = raster_bytes(image.width, image.height);
+        self.make_room(added, REDUCED_BUDGET_BYTES);
+        self.bytes += added;
         self.entries
             .push((path.to_path_buf(), stamp, display, image));
     }
-}
 
-fn pixels_of(image: &RgbaImage) -> usize {
-    image.width as usize * image.height as usize
+    /// Evicts least-recently-used copies until `incoming` fits beside them under both the slot
+    /// limit and `cap`. The incoming copy is always admitted: it is the frame being shown, so when
+    /// it alone exceeds `cap` the cache is emptied first and the over-budget copy is kept. Called
+    /// before the scale, so the old and the new copy never coexist.
+    fn make_room(&mut self, incoming: usize, cap: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= REDUCED_SLOTS || self.bytes + incoming > cap)
+        {
+            let (_, _, _, evicted) = self.entries.remove(0);
+            self.bytes -= raster_bytes(evicted.width, evicted.height);
+        }
+    }
 }
 
 /// Stamp of `path` as it is now, or `None` when the file cannot be stat'ed (tests inject
@@ -552,6 +574,38 @@ impl Shared {
         self.previews.retain(|preview| preview != path);
     }
 
+    /// Bytes held by the decode cache (full rasters plus neighbour previews), the one owner of
+    /// that arithmetic for both the worker and the prefetch thread.
+    fn cache_bytes(&self) -> usize {
+        self.cache
+            .iter()
+            .map(|(_, image)| raster_bytes(image.width, image.height))
+            .sum()
+    }
+
+    /// Evicts least-recently-used non-active entries until the decode cache is within
+    /// [`CACHE_SLOTS`] and [`DECODE_BUDGET_BYTES`]. `keep` is the entry just inserted or upgraded
+    /// and is never evicted; the active image is never evicted either. If only those remain, the
+    /// cap yields to quality and the loop stops.
+    fn trim_decode_cache(&mut self, keep: &Path) {
+        loop {
+            if self.cache.len() <= CACHE_SLOTS && self.cache_bytes() <= DECODE_BUDGET_BYTES {
+                return;
+            }
+            let victim = self.cache.iter().position(|(cached, _)| {
+                cached.as_path() != keep && self.active.as_deref() != Some(cached.as_path())
+            });
+            match victim {
+                Some(index) => {
+                    let (evicted, _) = self.cache.remove(index);
+                    self.stamps.retain(|(stamped, _)| *stamped != evicted);
+                    self.previews.retain(|held| *held != evicted);
+                }
+                None => return,
+            }
+        }
+    }
+
     fn touch(&mut self, path: &Path, stamp: Option<FileStamp>) -> Option<Arc<RgbaImage>> {
         // A preview is a thumbnail, not the image: drop it so the caller decodes at full size
         // instead of showing a 512-edge raster at 100% zoom.
@@ -594,25 +648,12 @@ impl Shared {
                 self.cache[index].1 = image;
                 self.previews.retain(|held| held != path);
             }
+            self.trim_decode_cache(path);
             if let Some(stamp) = stamp {
                 self.stamps.retain(|(stamped, _)| stamped != path);
                 self.stamps.push((path.to_path_buf(), stamp));
             }
             return;
-        }
-        while self.cache.len() >= CACHE_SLOTS {
-            let victim = self
-                .cache
-                .iter()
-                .position(|(cached, _)| self.active.as_deref() != Some(cached.as_path()));
-            match victim {
-                Some(index) => {
-                    let (evicted, _) = self.cache.remove(index);
-                    self.stamps.retain(|(stamped, _)| *stamped != evicted);
-                    self.previews.retain(|held| *held != evicted);
-                }
-                None => break,
-            }
         }
         self.cache.push((path.to_path_buf(), image));
         if preview {
@@ -621,6 +662,7 @@ impl Shared {
         if let Some(stamp) = stamp {
             self.stamps.push((path.to_path_buf(), stamp));
         }
+        self.trim_decode_cache(path);
     }
 }
 
@@ -629,7 +671,7 @@ pub struct Worker {
     decode: Decode,
     /// The source scaled to zoom levels below 100%, bounded and keyed by path, file stamp and
     /// display size. `None` until a zoomed-out view is served, and again after the active image
-    /// changes.
+    /// changes or a view at/above 100% releases it.
     reduced: Option<Reduced>,
     /// Reused crop run scratch: bounded by viewport width, cleared per View job so pan/zoom/resize
     /// frames do not reallocate the column-run list.
@@ -733,6 +775,9 @@ impl Worker {
         let stamp = file_stamp(path);
         let source = self.image(path)?;
         if display.0 >= source.width && display.1 >= source.height {
+            // At or above 100% the crop reads the source directly, so the scaled copies are no
+            // longer used: release them on this scale change instead of keeping them resident.
+            self.reduced = None;
             return Ok(crop_with_runs(&source, display, rect, &mut self.runs));
         }
         // Zoomed out: serve the cached copy for this display size, or scale once and keep it.
@@ -751,6 +796,22 @@ impl Worker {
             } else {
                 crop_with_runs(&reduced, display, rect, &mut self.runs)
             });
+        }
+        // Combined cap: the decode cache and the crop scratch are already committed, so the
+        // reduced cache may use only what is left. Evict before scaling so the old and the new
+        // scaled copy never coexist.
+        let display_bytes = raster_bytes(display.0, display.1);
+        {
+            // Hold the shared lock while reserving: the prefetch thread cannot grow the decode
+            // cache between the byte count and the eviction, so the combined cap is exact.
+            let state = lock(&self.shared.0);
+            let committed =
+                state.cache_bytes() + self.runs.capacity() * std::mem::size_of::<(usize, usize)>();
+            let reduced_cap =
+                REDUCED_BUDGET_BYTES.min(COMBINED_BUDGET_BYTES.saturating_sub(committed));
+            if let Some(cache) = self.reduced.as_mut() {
+                cache.make_room(display_bytes, reduced_cap);
+            }
         }
         let scaled = Arc::new(
             scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
