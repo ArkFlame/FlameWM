@@ -692,115 +692,136 @@ impl ExternalDrawableTarget {
         // Armed only for an over-cap transient pixmap, which must live
         // through the blit below; a cached pixmap is disarmed at insert.
         let mut transient_guard: Option<TransientPixmapGuard> = None;
-        let (pixmap, transient) = match cached_hit {
-            Some(cached) => {
-                image_lru_touch(&mut self.image_lru, key);
-                (cached.pixmap, None)
-            }
-            None => {
-                let (root_w, root_h) = crate::app::display_extent(view_display, view_screen);
-                let depth = if self.xrender.is_some() {
-                    32
-                } else {
-                    // XCopyArea is invalid when the source and destination depths differ.
-                    // Query the *actual* drawable, not the root/default visual.
-                    unsafe { external_drawable_depth(view_display, drawable)? }
-                };
-                let (fresh, bytes) = unsafe {
-                    self.allocator.create_pixmap(
+        let (pixmap, transient) =
+            match cached_hit {
+                Some(cached) => {
+                    image_lru_touch(&mut self.image_lru, key);
+                    // An orphaned entry (inserted, then a panic in the
+                    // miss-path touch before its LRU slot) is re-added by
+                    // the touch above but can leave the cache over a cap;
+                    // hits never pass the miss path's enforce, so enforce
+                    // here too, only when over cap. The touched key is
+                    // newest, hence evicted last, but an orphan may still
+                    // outlive it: re-resolve like the miss path instead of
+                    // blitting a freed pixmap.
+                    if self.image_cache.len() > EXTERNAL_IMAGE_CACHE_MAX_ENTRIES
+                        || self.image_cache_bytes() > EXTERNAL_IMAGE_CACHE_MAX_BYTES
+                    {
+                        self.enforce_image_limits(view_display);
+                        match self.image_cache.get(&key).copied() {
+                            Some(cached) => (cached.pixmap, None),
+                            None => {
+                                return Err("external image cache entry exceeds byte cap; evicted"
+                                    .to_string());
+                            }
+                        }
+                    } else {
+                        (cached.pixmap, None)
+                    }
+                }
+                None => {
+                    let (root_w, root_h) = crate::app::display_extent(view_display, view_screen);
+                    let depth = if self.xrender.is_some() {
+                        32
+                    } else {
+                        // XCopyArea is invalid when the source and destination depths differ.
+                        // Query the *actual* drawable, not the root/default visual.
+                        unsafe { external_drawable_depth(view_display, drawable)? }
+                    };
+                    let (fresh, bytes) = unsafe {
+                        self.allocator.create_pixmap(
+                            view_display,
+                            drawable,
+                            w,
+                            h,
+                            depth,
+                            root_w,
+                            root_h,
+                        )
+                    }
+                    .map_err(|error| format!("external image cache: {error}"))?;
+                    if fresh == 0 {
+                        return Err(
+                            "external image cache: XCreatePixmap returned null pixmap".to_string()
+                        );
+                    }
+                    // Free-on-drop from here until ownership transfers to the
+                    // cache (disarmed below) or the transient guard.
+                    let mut guard = TransientPixmapGuard::new(
+                        ptr::addr_of_mut!(self.allocator),
                         view_display,
-                        drawable,
-                        w,
-                        h,
-                        depth,
-                        root_w,
-                        root_h,
-                    )
-                }
-                .map_err(|error| format!("external image cache: {error}"))?;
-                if fresh == 0 {
-                    return Err(
-                        "external image cache: XCreatePixmap returned null pixmap".to_string()
+                        fresh,
+                        bytes,
                     );
-                }
-                // Free-on-drop from here until ownership transfers to the
-                // cache (disarmed below) or the transient guard.
-                let mut guard = TransientPixmapGuard::new(
-                    ptr::addr_of_mut!(self.allocator),
-                    view_display,
-                    fresh,
-                    bytes,
-                );
-                let words = built.take().unwrap_or_else(argb);
-                // Core path already proved opacity above; XRender path scans once here.
-                let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
-                let upload = if self.xrender.is_some() {
-                    match crate::app::cached_argb32_visual(view_display, view_screen) {
-                        Some(visual) => unsafe {
-                            upload_argb32_image(
+                    let words = built.take().unwrap_or_else(argb);
+                    // Core path already proved opacity above; XRender path scans once here.
+                    let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
+                    let upload = if self.xrender.is_some() {
+                        match crate::app::cached_argb32_visual(view_display, view_screen) {
+                            Some(visual) => unsafe {
+                                upload_argb32_image(
+                                    view_display,
+                                    fresh,
+                                    visual,
+                                    &words,
+                                    w,
+                                    h,
+                                    "external ARGB32 upload",
+                                )
+                            },
+                            None => Err("no 32-bit TrueColor visual for external blit".to_string()),
+                        }
+                    } else {
+                        unsafe {
+                            upload_opaque_argb32_image(
                                 view_display,
+                                view_screen,
                                 fresh,
-                                visual,
+                                depth,
                                 &words,
                                 w,
                                 h,
-                                "external ARGB32 upload",
                             )
-                        },
-                        None => Err("no 32-bit TrueColor visual for external blit".to_string()),
+                        }
+                    };
+                    if let Err(error) = upload {
+                        drop(guard);
+                        return Err(error);
                     }
-                } else {
-                    unsafe {
-                        upload_opaque_argb32_image(
-                            view_display,
-                            view_screen,
-                            fresh,
-                            depth,
-                            &words,
-                            w,
-                            h,
-                        )
-                    }
-                };
-                if let Err(error) = upload {
-                    drop(guard);
-                    return Err(error);
-                }
-                if bytes > EXTERNAL_IMAGE_CACHE_MAX_BYTES {
-                    transient_guard = Some(guard);
-                    (fresh, Some(bytes))
-                } else {
-                    // Cache takes ownership only once the insert has
-                    // succeeded: disarming before it would leak the pixmap
-                    // if `insert` panicked (allocation) in between, while
-                    // leaving the guard armed past any later fallible step
-                    // (`image_lru_touch`, eviction) would double-free the
-                    // cached pixmap on unwind. So disarm immediately after
-                    // the insert, before anything that can panic or return.
-                    self.image_cache.insert(
-                        key,
-                        ExternalCachedImage {
-                            pixmap: fresh,
-                            bytes,
-                            opaque,
-                        },
-                    );
-                    guard.disarm();
-                    image_lru_touch(&mut self.image_lru, key);
-                    self.enforce_image_limits(view_display);
-                    // The fresh pixmap may itself have been evicted under memory
-                    // pressure; re-resolve what (if anything) survived.
-                    match self.image_cache.get(&key).copied() {
-                        Some(cached) => (cached.pixmap, None),
-                        None => {
-                            return Err(
-                                "external image cache entry exceeds byte cap; evicted".to_string()
-                            );
+                    if bytes > EXTERNAL_IMAGE_CACHE_MAX_BYTES {
+                        transient_guard = Some(guard);
+                        (fresh, Some(bytes))
+                    } else {
+                        // Cache takes ownership only once the insert has
+                        // succeeded: disarming before it would leak the pixmap
+                        // if `insert` panicked (allocation) in between, while
+                        // leaving the guard armed past any later fallible step
+                        // (`image_lru_touch`, eviction) would double-free the
+                        // cached pixmap on unwind. So disarm immediately after
+                        // the insert, before anything that can panic or return.
+                        self.image_cache.insert(
+                            key,
+                            ExternalCachedImage {
+                                pixmap: fresh,
+                                bytes,
+                                opaque,
+                            },
+                        );
+                        guard.disarm();
+                        image_lru_touch(&mut self.image_lru, key);
+                        self.enforce_image_limits(view_display);
+                        // The fresh pixmap may itself have been evicted under memory
+                        // pressure; re-resolve what (if anything) survived.
+                        match self.image_cache.get(&key).copied() {
+                            Some(cached) => (cached.pixmap, None),
+                            None => {
+                                return Err("external image cache entry exceeds byte cap; evicted"
+                                    .to_string());
+                            }
                         }
                     }
                 }
-            }
-        };
+            };
         let (dx, dy) = (dest.x.round() as i32, dest.y.round() as i32);
         let result = if let Some(xrender) = self.xrender.as_mut() {
             unsafe { xrender.blit_argb32_over(pixmap, dx, dy, w, h) }
