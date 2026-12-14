@@ -2232,6 +2232,15 @@ pub struct Drm {
 /// [`finish`] on every exit path, including a panic.
 pub struct DrmHandle(pub Rc<RefCell<Drm>>);
 
+thread_local! {
+    /// Whether the idle fallback for a failed retry-timer insert was already spent on the
+    /// current retry debt. The paint tail sets it when it queues the fallback and clears it
+    /// when the debt clears, a retry timer arms, or all timers are cancelled, so a persistent
+    /// insert failure queues at most one idle paint per debt generation instead of looping
+    /// idle -> paint -> failed insert -> idle within one dispatch.
+    static RETRY_IDLE_FALLBACK_USED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A closed render gate never reaches `settle_pending`, so queued native imports must be failed at
 /// the gate itself; a long suspend or lock otherwise grows fd/notifier state without bound. The
 /// closure is the seam that keeps this decision pure and testable.
@@ -2769,6 +2778,7 @@ impl Drm {
             self.handle.remove(token);
         }
         self.retry_scheduled = false;
+        RETRY_IDLE_FALLBACK_USED.set(false);
     }
 
     /// Cancels the render-fence watch of every output. A device-level reset invalidates each held
@@ -2862,6 +2872,7 @@ impl Drm {
             self.handle.remove(token);
         }
         self.retry_scheduled = false;
+        RETRY_IDLE_FALLBACK_USED.set(false);
         self.scene = None;
         #[cfg(feature = "multi-gpu")]
         {
@@ -3822,6 +3833,11 @@ impl Drm {
             .map_or(FRAME_RETRY, |vblank| vblank.max(FRAME_RETRY));
         let retry_delay =
             retry_delay_from(owed_targets.iter().map(|(at, _, _, _)| *at), now, retry_cap);
+        if owed_targets.is_empty() {
+            // No debt remains (presented, or escalated above): the next debt is a new
+            // generation and may spend its own idle fallback if its timer insert fails.
+            RETRY_IDLE_FALLBACK_USED.set(false);
+        }
         if !owed_targets.is_empty() && !self.retry_scheduled {
             self.retry_scheduled = true;
             // The timer is armed for the earliest owed output; only that output's wake may spend its
@@ -3859,10 +3875,26 @@ impl Drm {
                     TimeoutAction::Drop
                 },
             ) {
-                Ok(token) => self.retry_token = Some(token),
+                Ok(token) => {
+                    self.retry_token = Some(token);
+                    // The timer owns the debt now; a later failed insert is a new generation.
+                    RETRY_IDLE_FALLBACK_USED.set(false);
+                }
                 Err(error) => {
                     eprintln!("flamewm-wayland: retry timer could not be armed: {error}");
                     self.retry_scheduled = false;
+                    // The debt is still owed but nothing is armed to repay it. Mirror the
+                    // fence-repaint fallback: an idle callback needs no new source and runs
+                    // one more `render_all` after this dispatch. The generation flag bounds
+                    // it: that idle paint's tail finds the flag already spent and does not
+                    // queue another idle, so a persistent insert failure cannot self-loop;
+                    // the debt then waits for the next paint-causing event to retry the
+                    // insert, exactly as it did with no fallback at all.
+                    if !RETRY_IDLE_FALLBACK_USED.replace(true) {
+                        let idle_drm = Rc::clone(drm);
+                        self.handle
+                            .insert_idle(move |state| render_all(state, &idle_drm));
+                    }
                 }
             }
         }
