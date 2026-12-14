@@ -606,12 +606,15 @@ impl SurfaceRuntime {
     /// a further creation the entries still leak until this runtime drops,
     /// bounded by the surfaces created in the session.
     fn prune_dead_mirrors(&mut self) {
+        // Probe the controller directly (not `retained_device_size`, whose
+        // Err arm prunes): this path prunes exactly once per dead handle
+        // via the leaf `prune_mirrors`, so there is no recursion.
         let mut handles: Vec<SurfaceHandle> = self.requested_geometry.keys().copied().collect();
         handles.extend(
             self.layout_memos
                 .keys()
                 .copied()
-                .filter(|handle| !handles.contains(handle)),
+                .filter(|handle| !self.requested_geometry.contains_key(handle)),
         );
         for handle in handles {
             if self.controller.surface_device_rect(handle.0).is_err() {
