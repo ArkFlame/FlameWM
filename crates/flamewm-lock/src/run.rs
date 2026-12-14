@@ -80,6 +80,9 @@ const BUTTON_PRIMARY: u32 = 1;
 /// keyboard grab in `session` (see [`Session::open_grabbed`]), so no key is lost while
 /// the settings load and the surfaces are built.
 pub fn run(session: Session, settings: &LockSettings, username: &str) -> Result<(), String> {
+    // Lock-screen probes must not reuse pre-lock backend decisions cached in this process.
+    // The grab is already held by the caller, so this cannot weaken the lock boundary.
+    flamewm_session_core::invalidate_session_probes();
     let mut runtime =
         SurfaceRuntime::new().map_err(|error| format!("create UI runtime: {error:?}"))?;
     runtime.watch_root_changes();

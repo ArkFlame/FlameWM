@@ -129,6 +129,9 @@ impl LockLoop {
             self.unlocked = true;
         }
         if self.unlocked {
+            // Authentication already succeeded; retire cached probes before the surfaces
+            // are destroyed and this loop returns, so no post-unlock probe reuses them.
+            flamewm_session_core::invalidate_session_probes();
             self.frame_pacer.set_running(false);
             // Unlock returns before settle_display, so a DPMS retry left armed here would
             // stay past-due in the reactor (zero-timeout dispatch) with no consumer.

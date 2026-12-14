@@ -159,6 +159,8 @@ impl LockClient {
         &mut self,
         connection: &Connection,
     ) -> Result<(wayland_client::EventQueue<Self>, QueueHandle<Self>), LockError> {
+        // Lock-screen probes must not reuse pre-lock backend decisions cached in this process.
+        flamewm_session_core::invalidate_session_probes();
         let (globals, queue) = registry_queue_init::<Self>(connection)
             .map_err(|error| LockError::Connect(error.to_string()))?;
         let qh = queue.handle();
@@ -848,6 +850,9 @@ where
     // openable at all.
     loop {
         if client.unlock {
+            // Authentication already succeeded; retire cached probes before the unlock
+            // is released and this loop returns, so no post-unlock probe reuses them.
+            flamewm_session_core::invalidate_session_probes();
             client.release_lock();
             connection
                 .flush()
