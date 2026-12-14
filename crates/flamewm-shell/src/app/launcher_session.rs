@@ -180,6 +180,13 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         index: usize,
     ) -> Result<(), UiBackendError> {
+        // The activation guard is a single armed flag per `LauncherState`, not a per-session
+        // key: after a close it stays armed until the next `open` re-arms it. A queued row
+        // event from the closed session must not consume it (or launch a stale row), so every
+        // caller goes through this open check, not just the key/text routes.
+        if !self.surfaces.is_launcher_open() {
+            return Ok(());
+        }
         let Some(application) = self.launcher.app_at(&self.start_model, index) else {
             return Ok(());
         };
