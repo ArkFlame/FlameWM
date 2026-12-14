@@ -316,19 +316,22 @@ impl MatchSubscription {
         &self.rule
     }
 
-    /// Whether the rule is still registered (false only after a successful
-    /// [`Self::remove`]; a dropped handle cannot be observed).
+    /// Whether this handle still owns its registration (false once [`Self::remove`] consumed it,
+    /// even if that call failed); a dropped handle cannot be observed.
     #[must_use]
     pub fn is_armed(&self) -> bool {
         self.armed
     }
 
     /// Unregisters the rule now (blocking `RemoveMatch` reply) and consumes the handle.
-    /// On failure the handle stays armed, so the drop that follows retries best-effort.
+    ///
+    /// The handle is disarmed before the round-trip, so a failed `RemoveMatch` is never retried by
+    /// [`Drop`]: the daemon may have applied the call even though the reply was lost (timeout), and
+    /// a retry would decrement the refcount of an identical rule another live handle still owns.
+    /// A rule left registered by such an ambiguous failure lives only as long as the connection.
     pub fn remove(mut self) -> FlameResult<()> {
-        blocking_match_call(&self.channel, "RemoveMatch", &self.rule)?;
         self.armed = false;
-        Ok(())
+        blocking_match_call(&self.channel, "RemoveMatch", &self.rule)
     }
 }
 
