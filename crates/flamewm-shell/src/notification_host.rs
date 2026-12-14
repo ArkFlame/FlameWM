@@ -218,7 +218,7 @@ mod icon_wait_tests {
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: impl std::fmt::Display) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1172,6 +1172,10 @@ impl NotificationHost {
         self.active_dirty = false;
         let active = self.provider.active();
         self.refresh_center(runtime, Some(&active))?;
+        // `active()` yields the BTreeMap values in ascending server-assigned id order, and ids
+        // increase per allocation, so the last entry is the newest toast. A replacement or a
+        // coalesced repeat keeps its id and place by design, and the centre lists history
+        // newest-first, so both surfaces agree on newest-first ordering.
         let next = active.into_iter().last();
         if self.visible == next {
             return expiry_error.map_or(Ok(()), Err);
