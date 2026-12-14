@@ -140,6 +140,49 @@ pub struct LayoutScratch<'a> {
     flex_depth: usize,
 }
 
+/// One layout borrow scope: the document borrow and the reusable [`LayoutScratch`] kept together.
+///
+/// [`LayoutScratch`] borrows the document (flex rows hold `FlexBase<'a>`), so it cannot be stored
+/// in a memo that outlives that borrow without self-reference. A context is the alternative: create
+/// it once inside a function scope, then run any number of passes with [`LayoutContext::compute`],
+/// which reuse the scratch rows' capacity.
+///
+/// No stale facts cross passes: every `compute` clears each scratch row and resets the depth before
+/// laying out (see [`LayoutEngine::compute_with_scratch`]), so a later pass never observes an
+/// earlier pass's rows, and each result equals [`LayoutEngine::compute`].
+pub struct LayoutContext<'a> {
+    document: &'a RuntimeDocument,
+    scratch: LayoutScratch<'a>,
+}
+
+impl<'a> LayoutContext<'a> {
+    pub fn new(document: &'a RuntimeDocument) -> Self {
+        Self {
+            document,
+            scratch: LayoutScratch::default(),
+        }
+    }
+
+    /// One whole-document pass into caller-owned buffers, reusing this context's scratch.
+    /// Exactly [`LayoutEngine::compute_with`], with the scratch allocation kept across calls.
+    pub fn compute(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        interaction: InteractionState,
+        buffers: &mut LayoutResult,
+    ) {
+        LayoutEngine::compute_with_scratch(
+            self.document,
+            viewport_width,
+            viewport_height,
+            interaction,
+            buffers,
+            &mut self.scratch,
+        );
+    }
+}
+
 impl LayoutEngine {
     /// Outer intrinsic size of one document node under finite max constraints.
     pub fn measure_node(
@@ -224,15 +267,11 @@ impl LayoutEngine {
         interaction: InteractionState,
         buffers: &mut LayoutResult,
     ) {
-        let mut scratch = LayoutScratch::default();
-        Self::compute_with_scratch(
-            document,
-            viewport_width,
-            viewport_height,
-            interaction,
-            buffers,
-            &mut scratch,
-        );
+        // One-pass scope: the context owns the scratch for exactly this pass, so the scratch
+        // allocation story is unchanged for single-pass callers; multi-pass scopes create the
+        // context once and call `compute` repeatedly to reuse the rows.
+        let mut context = LayoutContext::new(document);
+        context.compute(viewport_width, viewport_height, interaction, buffers);
     }
 
     /// [`compute_with`] plus caller-retained [`LayoutScratch`], so the scratch rows keep their
