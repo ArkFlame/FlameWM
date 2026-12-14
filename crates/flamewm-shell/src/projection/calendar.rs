@@ -17,6 +17,25 @@ fn paint_today(doc: &mut impl UiDocumentAccess, id: &str, on: bool) -> Result<()
     }
 }
 
+/// Everything the 42-cell Days grid paints depends on. The first weekday is a
+/// pure function of `(year, month)`, so it cannot differ while these fields match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GridKey {
+    year: i32,
+    month: u8,
+    today: (i32, u8, u8),
+}
+
+thread_local! {
+    /// Last Days grid written to this thread's calendar document, keyed by the
+    /// displayed month and today's date. The quick-control host keeps one calendar
+    /// document for the process lifetime (`HelperSurfaces`), so an unchanged key
+    /// means every cell already holds the projected text, marker and colors. The
+    /// midnight timer reprojects with a new `today`, which changes the key.
+    static CALENDAR_GRID: std::cell::RefCell<Option<(GridKey, std::rc::Rc<CalendarGrid>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn project_calendar(
     document: &mut impl UiDocumentAccess,
     state: &crate::calendar::CalendarState,
@@ -60,26 +79,45 @@ pub fn project_calendar(
     document.text_ref("calendar-year", &label)?;
     match view {
         CalendarView::Days => {
-            let grid = state
-                .grid(today)
-                .ok_or_else(|| "invalid calendar month".to_owned())?;
-            let (mut cell_id, mut marker, mut day_text) =
-                (String::new(), String::new(), String::new());
-            for (index, cell) in grid.cells.iter().enumerate() {
-                cell_id.clear();
-                let _ = write!(cell_id, "calendar-day-{}", index + 1);
-                marker.clear();
-                let _ = write!(marker, "calendar-day-{}-marker", index + 1);
-                // One reused buffer for all 42 day labels: the projection runs per calendar
-                // action, and `to_string` per cell allocated one String each time.
-                day_text.clear();
-                let _ = write!(day_text, "{}", cell.day);
-                document.text_ref(&marker, &day_text)?;
-                let current = cell.month_kind == flamewm_shell_core::CalendarMonth::Current;
-                document.foreground(&marker, if current { CURRENT_FG } else { ADJACENT_FG })?;
-                let is_today = (cell.year, cell.month, cell.day) == today;
-                paint_today(document, &marker, is_today)?;
-                document.background_clear(&cell_id)?;
+            let key = GridKey {
+                year: state.year,
+                month: state.month,
+                today,
+            };
+            // Clone the grid handle inside the borrow and paint outside it: the
+            // document writes below must never re-enter this cache's borrow.
+            let (grid, changed) = CALENDAR_GRID.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let changed = cache.as_ref().is_none_or(|(cached, _)| *cached != key);
+                if changed {
+                    let Some(grid) = state.grid(today) else {
+                        *cache = None;
+                        return Err("invalid calendar month".to_owned());
+                    };
+                    *cache = Some((key, std::rc::Rc::new(grid)));
+                }
+                let (_, grid) = cache.as_ref().expect("grid just cached");
+                Ok::<_, String>((std::rc::Rc::clone(grid), changed))
+            })?;
+            if changed {
+                let (mut cell_id, mut marker, mut day_text) =
+                    (String::new(), String::new(), String::new());
+                for (index, cell) in grid.cells.iter().enumerate() {
+                    cell_id.clear();
+                    let _ = write!(cell_id, "calendar-day-{}", index + 1);
+                    marker.clear();
+                    let _ = write!(marker, "calendar-day-{}-marker", index + 1);
+                    // One reused buffer for all 42 day labels: the projection runs per calendar
+                    // action, and `to_string` per cell allocated one String each time.
+                    day_text.clear();
+                    let _ = write!(day_text, "{}", cell.day);
+                    document.text_ref(&marker, &day_text)?;
+                    let current = cell.month_kind == flamewm_shell_core::CalendarMonth::Current;
+                    document.foreground(&marker, if current { CURRENT_FG } else { ADJACENT_FG })?;
+                    let is_today = (cell.year, cell.month, cell.day) == today;
+                    paint_today(document, &marker, is_today)?;
+                    document.background_clear(&cell_id)?;
+                }
             }
         }
         CalendarView::Months => {
