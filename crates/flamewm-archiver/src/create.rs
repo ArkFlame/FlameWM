@@ -1,6 +1,8 @@
 //! Archive creation from files and directory trees.
 
 use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -62,23 +64,33 @@ fn create_inner(
             out.display()
         )));
     }
-    // Pass 1 (metadata only, no retained `Source` list): exact totals for the reporter.
-    // Pass 2 re-walks with `symlink_metadata` per entry; the extra stat per file buys
-    // O(depth + widest directory) memory instead of O(tree) for large inputs.
-    let totals = count_inputs(inputs)?;
-    let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
+    // Pass 1 (metadata only, no retained `Source` list): exact totals for the reporter,
+    // plus one spool record per entry carrying the metadata `Walk` already stat-ed.
+    // Pass 2 replays the spool instead of re-walking, so each entry is stat-ed (and
+    // each directory read and sorted) once, while memory stays O(depth + widest
+    // directory): the spool lives on disk next to the `.partial` archive. Totals can
+    // no longer drift from the written entries under concurrent mutation; a file
+    // deleted after pass 1 still fails at `File::open` in the write pass.
     let partial = partial_path(out);
+    let spool = spool_path_for(&partial);
+    let totals = match count_and_spool(inputs, &spool) {
+        Ok(totals) => totals,
+        Err(err) => return Err(err),
+    };
+    let mut rep = Reporter::new(totals.bytes, totals.entries, cancel, sink);
     let mut summary = Summary {
         skipped: totals.skipped,
         ..Summary::default()
     };
-    match write_walk(format, &partial, inputs, password, &mut rep, &mut summary) {
+    match write_walk(format, &partial, &spool, password, &mut rep, &mut summary) {
         Ok(()) => {
+            let _ = fs::remove_file(&spool);
             fs::rename(&partial, out)?;
             Ok(summary)
         }
         Err(err) => {
             let _ = fs::remove_file(&partial);
+            let _ = fs::remove_file(&spool);
             Err(err)
         }
     }
@@ -131,6 +143,98 @@ pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
     }
     totals.skipped = walk.skipped;
     Ok(totals)
+}
+
+/// Spool path next to the `.partial` archive: `.{name}.partial.sources`.
+fn spool_path_for(partial: &Path) -> PathBuf {
+    let mut spool = partial.as_os_str().to_owned();
+    spool.push(".sources");
+    PathBuf::from(spool)
+}
+
+/// Counts `inputs` like [`count_inputs`] (same `Walk` order and skipped semantics)
+/// while spooling each yielded `Source` to `spool_path`, so the write pass reuses
+/// the metadata from this single stat per entry instead of re-walking. The spool
+/// record is disk/name byte lengths, `is_dir`, size and mode (all little-endian),
+/// then the disk and name path bytes. Any failure removes the spool.
+fn count_and_spool(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals> {
+    let result = count_and_spool_inner(inputs, spool_path);
+    if result.is_err() {
+        let _ = fs::remove_file(spool_path);
+    }
+    result
+}
+
+fn count_and_spool_inner(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals> {
+    let mut spool = BufWriter::new(File::create(spool_path)?);
+    let mut walk = Walk::new(inputs)?;
+    let mut totals = InputTotals {
+        bytes: 0,
+        entries: 0,
+        dirs: 0,
+        files: 0,
+        skipped: 0,
+    };
+    for source in walk.by_ref() {
+        let source = source?;
+        totals.entries += 1;
+        if source.is_dir {
+            totals.dirs += 1;
+        } else {
+            totals.files += 1;
+            totals.bytes += source.size;
+        }
+        spool_write_source(&mut spool, &source)?;
+    }
+    totals.skipped = walk.skipped;
+    spool.flush()?;
+    Ok(totals)
+}
+
+fn spool_write_source(spool: &mut BufWriter<File>, source: &Source) -> Result<()> {
+    let disk = source.disk.as_os_str().as_bytes();
+    let name = source.name.as_os_str().as_bytes();
+    let too_long = || ArchiveError::Unsupported("path too long to spool".to_owned());
+    let disk_len = u32::try_from(disk.len()).map_err(|_| too_long())?;
+    let name_len = u32::try_from(name.len()).map_err(|_| too_long())?;
+    spool.write_all(&disk_len.to_le_bytes())?;
+    spool.write_all(&name_len.to_le_bytes())?;
+    spool.write_all(&[u8::from(source.is_dir)])?;
+    spool.write_all(&source.size.to_le_bytes())?;
+    spool.write_all(&source.mode.to_le_bytes())?;
+    spool.write_all(disk)?;
+    spool.write_all(name)?;
+    Ok(())
+}
+
+/// Reads one spool record; `Ok(None)` is a clean end of spool at a record boundary.
+fn spool_read_source(spool: &mut BufReader<File>) -> Result<Option<Source>> {
+    let mut first = [0u8; 1];
+    if spool.read(&mut first)? == 0 {
+        return Ok(None);
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes[0] = first[0];
+    spool.read_exact(&mut len_bytes[1..])?;
+    let mut rest = [0u8; 17];
+    spool.read_exact(&mut rest)?;
+    let mut name_len_bytes = [0u8; 4];
+    name_len_bytes.copy_from_slice(&rest[0..4]);
+    let mut size_bytes = [0u8; 8];
+    size_bytes.copy_from_slice(&rest[5..13]);
+    let mut mode_bytes = [0u8; 4];
+    mode_bytes.copy_from_slice(&rest[13..17]);
+    let mut disk = vec![0u8; u32::from_le_bytes(len_bytes) as usize];
+    spool.read_exact(&mut disk)?;
+    let mut name = vec![0u8; u32::from_le_bytes(name_len_bytes) as usize];
+    spool.read_exact(&mut name)?;
+    Ok(Some(Source {
+        disk: PathBuf::from(<std::ffi::OsString as OsStringExt>::from_vec(disk)),
+        name: PathBuf::from(<std::ffi::OsString as OsStringExt>::from_vec(name)),
+        is_dir: rest[4] != 0,
+        size: u64::from_le_bytes(size_bytes),
+        mode: u32::from_le_bytes(mode_bytes),
+    }))
 }
 
 /// Streaming walk: yields one `Source` at a time in input order, depth-first, with each
@@ -212,15 +316,15 @@ impl Iterator for Walk {
 fn write_walk(
     format: Format,
     partial: &Path,
-    inputs: &[PathBuf],
+    spool_path: &Path,
     password: Option<&str>,
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
 ) -> Result<()> {
     let mut writer = Writer::create(format, partial, password)?;
-    let walk = Walk::new(inputs)?;
-    for source in walk {
-        write_one(&mut writer, &source?, rep, summary)?;
+    let mut spool = BufReader::new(File::open(spool_path)?);
+    while let Some(source) = spool_read_source(&mut spool)? {
+        write_one(&mut writer, &source, rep, summary)?;
     }
     writer.finish()
 }
