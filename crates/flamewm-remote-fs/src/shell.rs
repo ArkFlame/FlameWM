@@ -24,17 +24,37 @@ pub const HOME: &str = "printf '%s\\n' \"$HOME\"";
 /// Record separator that ends the symlink prefix of [`list_with_links`]. Its output is `name\0...` then `\x1e\n`.
 pub const LINK_MARK: &str = "\x1e";
 
+/// Starting point for `find`. A relative path whose first byte could open a `find` expression
+/// (`-delete`, `(`, `!`, ...) is prefixed with `./`, which names the same entry but is never an
+/// expression token. Absolute paths, `~`-expanded paths and ordinary names keep their exact bytes.
+fn find_arg(path: &str) -> String {
+    let relative = !path.starts_with('/') && !path.starts_with('~');
+    let expression_like = matches!(
+        path.as_bytes().first(),
+        Some(b'-' | b'(' | b')' | b'!' | b',')
+    );
+    if relative && expression_like {
+        path_arg(&format!("./{path}"))
+    } else {
+        path_arg(path)
+    }
+}
+
 /// One round trip: NUL-separated names of symlinks that point at a directory, then [`LINK_MARK`] and a newline,
 /// then the normal `ls` listing. `find` runs first, so the prefix is complete before any entry row arrives.
 ///
 /// `-xtype d` asks `find` itself for the resolved target type, so a directory full of symlinks no longer
 /// forks one `test` process per link (GNU `find` on the assumed Linux host).
+///
+/// The `ls` rows are line-based by design, so a name containing a newline is inherently ambiguous in
+/// the listing (the symlink prefix is NUL-delimited; `stat` rejects control bytes in a link target).
 #[must_use]
 pub fn list_with_links(path: &str) -> String {
     let p = path_arg(path);
     format!(
-        "find {p} -mindepth 1 -maxdepth 1 -type l -xtype d -printf '%f\\0' 2>/dev/null; \
-         printf '\\036\\n'; LC_ALL=C ls -lAn --time-style=+%s -- {p}"
+        "find {} -mindepth 1 -maxdepth 1 -type l -xtype d -printf '%f\\0' 2>/dev/null; \
+         printf '\\036\\n'; LC_ALL=C ls -lAn --time-style=+%s -- {p}",
+        find_arg(path)
     )
 }
 
