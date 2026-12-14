@@ -641,6 +641,10 @@ fn list_stream(
     // parsed first so a nonzero exit keeps its classified error.
     let marker_seen = links.is_some();
     let known = links.unwrap_or_default();
+    // The producer newline-terminates every row, so a non-empty tail without a final
+    // newline is a row cut short mid-output: its last segment below must not be
+    // completed and cached. Remember it for the gate after the status check.
+    let tail_truncated = carry[start..].last().is_some_and(|&b| b != b'\n');
     for line in carry[start..].split(|&b| b == b'\n') {
         if let Err(e) = ensure_listing_room(total + page.len()) {
             proc.kill();
@@ -672,6 +676,15 @@ fn list_stream(
         return Err(Error::Remote {
             status: 0,
             message: "directory listing ended before the link-prefix marker".into(),
+        });
+    }
+    // Status 0 with an unterminated tail: the producer always newline-terminates
+    // rows, so the final segment is a truncated row (a truncated name, size or time
+    // can still parse). Fail instead of completing and caching that wrong entry.
+    if tail_truncated {
+        return Err(Error::Remote {
+            status: 0,
+            message: "directory listing ended with an unterminated final row".into(),
         });
     }
     if !page.is_empty() {
