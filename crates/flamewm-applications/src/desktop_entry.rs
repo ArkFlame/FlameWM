@@ -601,9 +601,10 @@ pub(super) fn desktop_environment_matches(
 
 /// One readdir per PATH directory, indexed by file name. A catalog checks
 /// `TryExec` for every launcher, so one program in one directory used to be
-/// stat'ed once per launcher. The snapshot is keyed by the PATH value and
-/// replaced (never mutated), so a changed PATH sees the new directories while
-/// repeated checks over the same PATH are memory-only.
+/// stat'ed once per launcher. The snapshot is keyed by the PATH value (plus
+/// the cwd when a component is relative) and replaced (never mutated), so a
+/// changed PATH or cwd sees the new directories while repeated checks over
+/// the same PATH are memory-only.
 /// Regular-file names plus symlink names (whose `is_file` is only stat-ed when queried).
 #[derive(Default)]
 struct PathIndex {
@@ -631,7 +632,18 @@ fn normalized_path_dirs(paths: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 fn path_names(paths: &OsStr) -> Arc<PathIndex> {
-    type Snapshots = HashMap<OsString, (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
+    // A relative component (including empty, normalized to ".") resolves
+    // against the cwd at probe time, so the raw PATH value alone does not
+    // identify the directories read here: a cwd change under an unchanged
+    // PATH must select a different snapshot, or the index prefilter would
+    // miss names the confirming probe would now find. Absolute-only PATH
+    // values need no cwd in the key. The raw PATH string stays in the key
+    // unnormalized: order/duplicates only cost a rebuild, never correctness.
+    let cwd = normalized_path_dirs(paths)
+        .any(|dir| !dir.is_absolute())
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    type Snapshots = HashMap<(OsString, Option<PathBuf>), (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
     static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let snapshot = {
@@ -644,7 +656,7 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
         }
         let now = Instant::now();
         let entry = guard
-            .entry(paths.to_os_string())
+            .entry((paths.to_os_string(), cwd.clone()))
             .or_insert_with(|| (now, Arc::default()));
         if now.saturating_duration_since(entry.0) >= PATH_INDEX_TTL {
             *entry = (now, Arc::default());
@@ -655,7 +667,15 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
     // snapshot, but each publishes one identical Arc through the OnceLock.
     let build = || {
         let mut index = PathIndex::default();
-        for directory in normalized_path_dirs(paths) {
+        // Resolve relative directories against the cwd captured for the key,
+        // not whatever cwd a concurrent thread sets before this build runs.
+        let directories: Vec<PathBuf> = normalized_path_dirs(paths)
+            .map(|dir| match &cwd {
+                Some(cwd) if !dir.is_absolute() => cwd.join(dir),
+                _ => dir,
+            })
+            .collect();
+        for directory in directories {
             let Ok(read) = fs::read_dir(directory) else {
                 continue;
             };
