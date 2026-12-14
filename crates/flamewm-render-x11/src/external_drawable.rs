@@ -94,10 +94,28 @@ impl TransientPixmapGuard {
 
 impl Drop for TransientPixmapGuard {
     fn drop(&mut self) {
-        if self.pixmap != 0 && !self.allocator.is_null() && !self.display.is_null() {
-            // SAFETY: per struct contract; caller frame owns both pointers.
-            unsafe { (*self.allocator).free_pixmap(self.display, self.pixmap, self.bytes) };
+        if self.pixmap == 0 || self.allocator.is_null() || self.display.is_null() {
+            return;
         }
+        // Take ownership before freeing so the free runs at most once even
+        // if it panics partway (the allocator removes its ledger entry
+        // before the raw X11 free).
+        let pixmap = std::mem::replace(&mut self.pixmap, 0);
+        let (allocator, display, bytes) = (self.allocator, self.display, self.bytes);
+        // `free_pixmap` is not panic-free: its raw free borrows the
+        // thread-local invalidation queue (`borrow_mut` panics if that TLS
+        // is unreachable or re-entered) and its gauge update rebinds a
+        // thread-local slot the same way. A panic here while this guard is
+        // itself being dropped during unwinding (e.g. an upload panic)
+        // would abort the process as a double panic. The allocator's
+        // process ledger lock is poison-tolerant, so catching the unwind
+        // here only absorbs those TLS/gauge panics; a dead display remains
+        // caller-contract UB that no catch can repair. Worst case on a
+        // caught panic is one leaked server pixmap, never an abort.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: per struct contract; caller frame owns both pointers.
+            unsafe { (*allocator).free_pixmap(display, pixmap, bytes) };
+        }));
     }
 }
 
