@@ -130,6 +130,24 @@ impl Drop for WakeOnDrop {
     }
 }
 
+/// Exclusive state of the live settings route. The watcher callback and the
+/// connect-failure path both move it to `Dead`; nothing moves it back, since
+/// a callback cannot swap in the fd a reconnect would need.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsWatch {
+    Live,
+    Dead,
+}
+
+/// Bounded re-poll bookkeeping while the watcher is dead. `in_flight` is
+/// shared with the detached poll thread's guard; `last` is the UI-thread
+/// interval gate. They stay separate from `SettingsWatch` because a poll can
+/// be in flight while the interval gate is closed.
+struct SettingsPoll {
+    in_flight: Arc<AtomicBool>,
+    last: Cell<Option<Instant>>,
+}
+
 /// Releases one in-flight settings re-poll and wakes the UI. The flag resets
 /// before the wake byte, as in `schedule_retry_wake`, so the drain the byte
 /// prompts may arm the next attempt; dropping on thread exit (panic
@@ -300,6 +318,96 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
 /// sampler death is detected via `JoinHandle::is_finished` in the wake drain
 /// (the worker's `WakeOnDrop` write guarantees that drain runs), not via
 /// `TryRecvError::Disconnected`.
+/// Exclusive phase of the window's single sampler generation.
+///
+/// These three states are the only mutually exclusive ones: a live
+/// generation, a gated respawn, or a permanently failed wake socket.
+/// Painted-sample evidence (`SamplerOwner::accepted`) and the per-generation
+/// `exiting` flag are independent of the phase and stay outside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SamplerPhase {
+    Running,
+    Retrying,
+    Terminal,
+}
+
+/// One typed owner for the sampler's exclusive phase and its retry episode.
+///
+/// The join handle, the phase, the retry gate stamp and the sleeper count
+/// move together through explicit transitions (`spawn_ok`, `spawn_err`,
+/// `died`, `terminal`), so no reader can observe a handle without its phase
+/// or a retry without its backoff. The sleeper count is an `Arc` because the
+/// detached sleeper thread releases its own slot before writing the wake
+/// byte (see `schedule_retry_wake`).
+struct SamplerLifecycle {
+    phase: SamplerPhase,
+    handle: Option<std::thread::JoinHandle<()>>,
+    last_attempt: Option<Instant>,
+    /// Pending one-shot sleeper threads (0 or 1), shared with the sleeper,
+    /// which releases its slot before writing the wake byte. A count rather
+    /// than a bool cannot be cleared early by a stale non-sleeper byte.
+    sleepers: Arc<AtomicUsize>,
+}
+
+impl SamplerLifecycle {
+    fn new() -> Self {
+        Self {
+            phase: SamplerPhase::Retrying,
+            handle: None,
+            last_attempt: None,
+            sleepers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    /// Whether the once-per-`SAMPLE_INTERVAL` spawn gate is open.
+    fn gate_open(&self) -> bool {
+        self.last_attempt
+            .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
+    }
+    /// Records one attempt and consumes the gate.
+    fn note_attempt(&mut self) {
+        self.last_attempt = Some(Instant::now());
+    }
+    /// Remaining time to the gate deadline, measured from the attempt stamp
+    /// so the spawn attempt's own duration cannot drift the retry later.
+    fn retry_remaining(&self) -> Duration {
+        self.last_attempt.map_or(Duration::ZERO, |last| {
+            SAMPLE_INTERVAL.saturating_sub(last.elapsed())
+        })
+    }
+    /// Arms the next retry wake if the sleeper slot is free.
+    fn arm_retry(&self, writer: &UnixStream) -> bool {
+        schedule_retry_wake(writer, self.retry_remaining(), &self.sleepers)
+    }
+    /// Whether the running generation's thread has finished. Reads `phase`
+    /// so the enum, not a bare handle, is the authority.
+    fn generation_finished(&self) -> bool {
+        self.phase == SamplerPhase::Running
+            && self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished())
+    }
+    fn spawn_ok(&mut self, handle: std::thread::JoinHandle<()>) {
+        self.handle = Some(handle);
+        self.phase = SamplerPhase::Running;
+    }
+    fn spawn_err(&mut self) {
+        self.handle = None;
+        self.phase = SamplerPhase::Retrying;
+    }
+    /// Drains a dead generation: returns the handle to join and leaves the
+    /// owner ready to respawn.
+    fn died(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.phase = SamplerPhase::Retrying;
+        self.handle.take()
+    }
+    /// Latches the terminal wake failure: no respawn may follow.
+    fn terminal(&mut self) {
+        self.phase = SamplerPhase::Terminal;
+        self.handle = None;
+    }
+}
+
 struct SamplerSpawn {
     sender: mpsc::SyncSender<model::Snapshot>,
     /// Shared with the worker so a full snapshot channel can drop its stale
@@ -325,26 +433,9 @@ struct SamplerSpawn {
     /// resets per generation, and unlike `JoinHandle::is_finished` it is
     /// already true in the drain its own wake byte prompts.
     exiting: Arc<AtomicBool>,
-    /// Last spawn attempt (initial, retry, or respawn after a sampler death).
-    /// The wake drain retries at most once per `SAMPLE_INTERVAL`, so a burst
-    /// of wake-readable events — or a sampler that panics on every spawn —
-    /// cannot turn a failure into a spawn-syscall storm.
-    last_spawn_attempt: Option<Instant>,
-    /// Count of pending one-shot sleeper threads (0 or 1): incremented
-    /// before a sleeper spawns, decremented by the sleeper itself just
-    /// before it writes its wake byte. Counting threads rather than a
-    /// bool cleared by any consumed wake batch matters when a stale
-    /// non-sleeper byte is read while a sleeper is still pending: the
-    /// old bool was cleared early, a second sleeper spawned, and with
-    /// the two bytes read in separate batches each drain re-armed one
-    /// more, conserving the duplicate forever (steady 2x 1 s drains,
-    /// extra settings/snapshot lanes included, while the sampler was
-    /// dead). The sleeper's own decrement-before-write cannot strand
-    /// the retry: its byte still prompts the drain that re-arms, and
-    /// a drain interposing in that window sees a replacement sleeper
-    /// already accounted. Decrementing after the write would race the
-    /// drain seeing count 1, skipping the re-arm, and exiting.
-    retry_sleepers: Arc<AtomicUsize>,
+    /// Exclusive phase, join handle, retry gate stamp and sleeper count move
+    /// together through this one owner (see `SamplerLifecycle`).
+    lifecycle: SamplerLifecycle,
 }
 
 /// Arms the next sampler-retry wake: a detached thread sleeps `delay`, writes
@@ -354,7 +445,7 @@ struct SamplerSpawn {
 /// byte a failed or gate-deferred (re)spawn would wait indefinitely for an
 /// unrelated readable event (pointer events never reach the wake drain).
 /// At most one sleeper is pending per retry episode (see
-/// `SamplerSpawn::retry_sleepers`): this no-ops while `pending` is
+/// `SamplerLifecycle::sleepers`): this no-ops while `pending` is
 /// nonzero, so no wake batch — sleeper or stale — can clear the dedupe
 /// early and proliferate sleepers. A refused sleeper spawn schedules
 /// nothing and leaves the prior wake-driven retry exactly as
@@ -540,8 +631,7 @@ pub fn run() -> Result<(), String> {
         unfocused: worker_unfocused,
         terminal_error,
         exiting: sampler_exiting,
-        last_spawn_attempt: None,
-        retry_sleepers: Arc::new(AtomicUsize::new(0)),
+        lifecycle: SamplerLifecycle::new(),
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
         let sender = state.sender.clone();
@@ -843,33 +933,35 @@ pub fn run() -> Result<(), String> {
     let mut sampler_spawn = Some(spawn_state);
     let sampler_spawn_warned = Rc::new(Cell::new(false));
     if let Some(state) = sampler_spawn.as_mut() {
-        state.last_spawn_attempt = Some(Instant::now());
-    }
-    let worker = match spawn_sampler(sampler_spawn.as_ref().expect("spawn state just built")) {
-        Ok(worker) => {
-            // Spawn success makes the refusal branch unreachable; drop the
-            // idle clone rather than holding one fd for `run()`'s life.
-            drop(sampler_spawn_wake_initial);
-            Some(worker)
-        }
-        Err(error) => {
-            // One wake byte, mirroring the settings refusal: the drain it
-            // prompts finds the gate closed and arms the delayed retry wake
-            // for the remaining `SAMPLE_INTERVAL`, instead of waiting for a
-            // wake of any other kind — none is owed, since no sampler lives.
-            if let Some(wake) = &sampler_spawn_wake_initial {
-                let _ = write_wake_byte(wake);
+        state.lifecycle.note_attempt();
+        // Bind the spawn result before matching: the `&SamplerSpawn` borrow
+        // must end before the arms mutate the lifecycle (scrutinee rule).
+        let spawned = spawn_sampler(state);
+        match spawned {
+            Ok(handle) => {
+                // Spawn success makes the refusal branch unreachable; drop the
+                // idle clone rather than holding one fd for `run()`'s life.
+                drop(sampler_spawn_wake_initial);
+                state.lifecycle.spawn_ok(handle);
             }
-            sampler_spawn_warned.set(true);
-            eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
-            app.message = SAMPLER_UNAVAILABLE.into();
-            let _ = app.paint(&mut document);
-            None
+            Err(error) => {
+                // One wake byte, mirroring the settings refusal: the drain it
+                // prompts finds the gate closed and arms the delayed retry wake
+                // for the remaining `SAMPLE_INTERVAL`, instead of waiting for a
+                // wake of any other kind — none is owed, since no sampler lives.
+                if let Some(wake) = &sampler_spawn_wake_initial {
+                    let _ = write_wake_byte(wake);
+                }
+                sampler_spawn_warned.set(true);
+                eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
+                app.message = SAMPLER_UNAVAILABLE.into();
+                let _ = app.paint(&mut document);
+                state.lifecycle.spawn_err();
+            }
         }
-    };
+    }
     let sampler_terminal_error_wake = Arc::clone(&worker_terminal_error);
     let sampler_spawn_retry = Rc::new(RefCell::new(sampler_spawn));
-    let sampler_handle = Rc::new(RefCell::new(worker));
     let queue = Arc::clone(&snapshot_rx);
     // Whether any snapshot reached the UI, so a disconnected sampler that never
     // sampled is reported as unavailable rather than as showing a last sample.
@@ -901,9 +993,12 @@ pub fn run() -> Result<(), String> {
     // to start bounded snapshot re-polls. Poll results return over their own
     // channel because a detached poll thread cannot hold the `Rc` lanes the
     // watcher callback uses.
-    let settings_watch_dead = Rc::new(Cell::new(false));
-    let settings_watch_dead_watcher = Rc::clone(&settings_watch_dead);
-    let settings_poll_in_flight = Arc::new(AtomicBool::new(false));
+    let settings_watch = Rc::new(Cell::new(SettingsWatch::Live));
+    let settings_watch_watcher = Rc::clone(&settings_watch);
+    let settings_poll = Rc::new(SettingsPoll {
+        in_flight: Arc::new(AtomicBool::new(false)),
+        last: Cell::new(None),
+    });
     let (settings_poll_tx, settings_poll_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
     let settings_poll_writer = writer.try_clone().ok();
     // No watcher retry is possible from either failure path below and neither
@@ -929,7 +1024,7 @@ pub fn run() -> Result<(), String> {
                     }) {
                         Ok(_) => UiWakeDrain::Keep,
                         Err(error) => {
-                            settings_watch_dead_watcher.set(true);
+                            settings_watch_watcher.set(SettingsWatch::Dead);
                             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                             if WARNED.set(()).is_ok() {
                                 eprintln!(
@@ -944,7 +1039,7 @@ pub fn run() -> Result<(), String> {
             ))
         }
         Err(error) => {
-            settings_watch_dead.set(true);
+            settings_watch.set(SettingsWatch::Dead);
             eprintln!(
                 "flamewm-task-manager: settings watcher could not start: {error}; \
                  theme follows settings only by re-poll"
@@ -956,9 +1051,7 @@ pub fn run() -> Result<(), String> {
     // (see the settings drain below) instead of polling a dead channel per wake.
     let mut settings_rx = Some(settings_rx);
     let settings_poll_rx = Some(settings_poll_rx);
-    let settings_watch_dead_wake = Rc::clone(&settings_watch_dead);
-    let settings_poll_in_flight_wake = Arc::clone(&settings_poll_in_flight);
-    let settings_poll_last = Rc::new(Cell::new(None::<Instant>));
+    let settings_watch_wake = Rc::clone(&settings_watch);
     let incoming_at_wake = Rc::clone(&incoming_at);
     // Fetch/store stamp of the theme the wake drain last painted, from any
     // lane. A lane result stamped earlier than this was fetched (or, for
@@ -967,7 +1060,6 @@ pub fn run() -> Result<(), String> {
     // instead. Stamp comparison, not revision ordering, is the gate, so a
     // restarted service republishing a lower revision still applies.
     let mut theme_stamp = None::<Instant>;
-    let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
     let fd = reader.as_raw_fd();
@@ -1069,6 +1161,14 @@ pub fn run() -> Result<(), String> {
             // into app state". The same-wake disconnect branch below reads
             // this local, so its stopped/unavailable choice is unchanged.
             let mut accepted_this_wake = false;
+            // Handle presence lives inside the sampler lifecycle; this view
+            // borrows only for the statement so callers never hold the cell.
+            let sampler_handle_live = || {
+                sampler_spawn_wake
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|state| state.lifecycle.handle.is_some())
+            };
             // Sampler death (a panic mid-run, or any other exit): the retained
             // spawn state holds a snapshot sender, so the snapshot channel
             // never disconnects and cannot signal this. The worker's
@@ -1091,24 +1191,29 @@ pub fn run() -> Result<(), String> {
             } else {
                 SAMPLER_UNAVAILABLE
             };
-            if sampler_handle_wake
-                .borrow()
-                .as_ref()
-                .is_some_and(|handle| handle.is_finished())
-                || sampler_exiting_wake.load(Ordering::Relaxed)
-            {
-                if let Some(worker) = sampler_handle_wake.borrow_mut().take() {
-                    if worker.is_finished() && worker.join().is_err() {
-                        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                        if WARNED.set(()).is_ok() {
-                            eprintln!("flamewm-task-manager: sampler worker panicked");
-                        }
+            let (dead_handle, was_dead) = {
+                let mut spawn = sampler_spawn_wake.borrow_mut();
+                match spawn.as_mut() {
+                    Some(state)
+                        if state.exiting.load(Ordering::Relaxed)
+                            || state.lifecycle.generation_finished() =>
+                    {
+                        (state.lifecycle.died(), true)
+                    }
+                    _ => (None, false),
+                }
+            };
+            if let Some(worker) = dead_handle {
+                if worker.is_finished() && worker.join().is_err() {
+                    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    if WARNED.set(()).is_ok() {
+                        eprintln!("flamewm-task-manager: sampler worker panicked");
                     }
                 }
-                if app.message != missing_message {
-                    app.message = missing_message.into();
-                    changed = true;
-                }
+            }
+            if was_dead && app.message != missing_message {
+                app.message = missing_message.into();
+                changed = true;
             }
             // Bounded sampler (re)spawn: while no live sampler exists, retry
             // at most once per `SAMPLE_INTERVAL`. Wake drains are driven only
@@ -1127,11 +1232,15 @@ pub fn run() -> Result<(), String> {
             // accepted (see the snapshot drain below), so a
             // respawned-but-not-yet-sampling
             // worker never paints the stale table as live.
-            let sampler_missing = sampler_handle_wake.borrow().is_none();
+            let sampler_missing = sampler_spawn_wake
+                .borrow()
+                .as_ref()
+                .is_none_or(|state| state.lifecycle.handle.is_none());
             if sampler_missing {
                 let pending_state = sampler_spawn_wake.borrow_mut().take();
                 if let Some(mut state) = pending_state {
                     if state.terminal_error.load(Ordering::Relaxed) {
+                        state.lifecycle.terminal();
                         // Reported writer failure: drop the retained state
                         // (do not restore it) so no respawn re-attempts the
                         // same dead wake socket at the 1 s gate. The honest
@@ -1139,11 +1248,8 @@ pub fn run() -> Result<(), String> {
                         // worker's result-lane report, when delivered, lands
                         // after it below). Panic/disconnect deaths never set
                         // the latch and fall through to the respawn below.
-                    } else if state
-                        .last_spawn_attempt
-                        .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
-                    {
-                        state.last_spawn_attempt = Some(Instant::now());
+                    } else if state.lifecycle.gate_open() {
+                        state.lifecycle.note_attempt();
                         // This attempt consumes the gate. A still-pending
                         // retry sleeper (count nonzero) is left alone: if
                         // the spawn below fails, `schedule_retry_wake`
@@ -1167,9 +1273,10 @@ pub fn run() -> Result<(), String> {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .try_recv();
-                        match spawn_sampler(&state) {
+                        let spawned = spawn_sampler(&state);
+                        match spawned {
                             Ok(handle) => {
-                                *sampler_handle_wake.borrow_mut() = Some(handle);
+                                state.lifecycle.spawn_ok(handle);
                                 sampler_spawn_warned_wake.set(false);
                                 // `sampler_accepted` is deliberately not reset:
                                 // it records whether the painted table holds a
@@ -1197,31 +1304,24 @@ pub fn run() -> Result<(), String> {
                                 // just above), not a full interval slept from
                                 // here, so the spawn attempt's own duration
                                 // cannot drift the retry later each cycle.
-                                let remaining =
-                                    state.last_spawn_attempt.map_or(Duration::ZERO, |last| {
-                                        SAMPLE_INTERVAL.saturating_sub(last.elapsed())
-                                    });
-                                let _ = schedule_retry_wake(
-                                    &state.writer,
-                                    remaining,
-                                    &state.retry_sleepers,
-                                );
-                                *sampler_spawn_wake.borrow_mut() = Some(state);
+                                state.lifecycle.spawn_err();
+                                let _ = state.lifecycle.arm_retry(&state.writer);
                             }
                         }
+                        // Restore the retained ingredients in every non-terminal
+                        // case, a successful respawn included: the next death
+                        // needs them again, and dropping them here would strand
+                        // the lifecycle in `Retrying` with no spawn state.
+                        *sampler_spawn_wake.borrow_mut() = Some(state);
                     } else {
                         // Gate closed: arm the retry wake for the remaining
                         // interval (once per episode) so this restore does
                         // not depend on a further unrelated wake arriving.
-                        let remaining = state.last_spawn_attempt.map_or(Duration::ZERO, |last| {
-                            SAMPLE_INTERVAL.saturating_sub(last.elapsed())
-                        });
                         // A zero remainder (the gate opened between the check
                         // above and here) still schedules: the sleeper fires
                         // at once and that drain retries, instead of stranding
                         // the restore with no wake owed.
-                        let _ =
-                            schedule_retry_wake(&state.writer, remaining, &state.retry_sleepers);
+                        let _ = state.lifecycle.arm_retry(&state.writer);
                         *sampler_spawn_wake.borrow_mut() = Some(state);
                     }
                 }
@@ -1311,18 +1411,19 @@ pub fn run() -> Result<(), String> {
             // A replacement poll would repeat the identical connect to
             // the same session-bus address, so a second parked thread
             // would add no recovery path the first does not already have.
-            if settings_watch_dead_wake.get()
-                && !settings_poll_in_flight_wake.load(Ordering::Relaxed)
-                && settings_poll_last
+            if settings_watch_wake.get() == SettingsWatch::Dead
+                && !settings_poll.in_flight.load(Ordering::Relaxed)
+                && settings_poll
+                    .last
                     .get()
                     .is_none_or(|last| last.elapsed() >= SETTINGS_REPOLL_INTERVAL)
             {
                 if let Some(poll_writer) = &settings_poll_writer {
                     if let Ok(stream) = poll_writer.try_clone() {
-                        settings_poll_last.set(Some(Instant::now()));
-                        settings_poll_in_flight_wake.store(true, Ordering::Relaxed);
+                        settings_poll.last.set(Some(Instant::now()));
+                        settings_poll.in_flight.store(true, Ordering::Relaxed);
                         let poll_tx = settings_poll_tx.clone();
-                        let in_flight = Arc::clone(&settings_poll_in_flight_wake);
+                        let in_flight = Arc::clone(&settings_poll.in_flight);
                         let spawned = std::thread::Builder::new()
                             .name("flamewm-taskmgr-settings-repoll".into())
                             .spawn(move || {
@@ -1332,7 +1433,7 @@ pub fn run() -> Result<(), String> {
                             })
                             .is_ok();
                         if !spawned {
-                            settings_poll_in_flight_wake.store(false, Ordering::Relaxed);
+                            settings_poll.in_flight.store(false, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1396,8 +1497,8 @@ pub fn run() -> Result<(), String> {
                         // notice instead. A finished handle implies the
                         // flag too (the drop precedes thread exit), so this
                         // subsumes an `is_finished` recheck here.
-                        let sampler_live = sampler_handle_wake.borrow().is_some()
-                            && !sampler_exiting_wake.load(Ordering::Relaxed);
+                        let sampler_live =
+                            sampler_handle_live() && !sampler_exiting_wake.load(Ordering::Relaxed);
                         if sampler_live
                             && !sampler_terminal_error_wake.load(Ordering::Relaxed)
                             && (app.message == SAMPLER_STOPPED
@@ -1463,7 +1564,7 @@ pub fn run() -> Result<(), String> {
                 // own report then. Statement-bound borrow, dropped before
                 // the assignment, per the scrutinee rule above.
                 let stale_terminal = message == SAMPLER_UNAVAILABLE
-                    && sampler_handle_wake.borrow().is_some()
+                    && sampler_handle_live()
                     && !sampler_terminal_error_wake.load(Ordering::Relaxed);
                 if !stale_terminal {
                     // The snapshot lane above ran first, so a sample accepted
@@ -1512,7 +1613,10 @@ pub fn run() -> Result<(), String> {
     // `running` is false, and the post-drain / wait-loop-top checks then exit
     // — at most one walk already in progress remains for the join to wait out.
     let _ = shutdown_tx.try_send(WorkerMsg::VisibilityChanged);
-    let worker = sampler_handle.borrow_mut().take();
+    let worker = sampler_spawn_retry
+        .borrow_mut()
+        .as_mut()
+        .and_then(|state| state.lifecycle.handle.take());
     if let Some(worker) = worker {
         // A panic in the sampler must not take the process down with it; report it once.
         if worker.join().is_err() {
