@@ -316,6 +316,11 @@ impl GpuRuntime {
     }
 
     /// Forget the pool and its selection. Returns the new generation so a caller can log the fence.
+    ///
+    /// This is the single invalidation owner: every path that drops the pool (hotplug, resume,
+    /// quiesce, offload failure) reaches the dmabuf cache fence through here, so a cached
+    /// `MultiTexture` from the old render node can never be reused. Callers must not fence the
+    /// cache themselves; a second call would only be an idempotent epoch bump.
     pub(crate) fn invalidate(&mut self) -> u64 {
         self.pool = None;
         self.selection = None;
@@ -323,6 +328,8 @@ impl GpuRuntime {
         self.render_formats.clear();
         self.health_pending = false;
         self.generation += 1;
+        // Pairing invariant: `generation` is the runtime-side twin of the dmabuf cache `epoch`.
+        crate::dmabuf::invalidate_cache();
         self.generation
     }
 
@@ -387,6 +394,9 @@ impl GpuRuntime {
         self.backoff.allows(now)
     }
 
+    /// Adopt a freshly built pool. This is a pool identity change, so it fences the dmabuf cache
+    /// with the same rule as [`Self::invalidate`]: no texture imported under the previous pool may
+    /// outlive it.
     pub(crate) fn install(
         &mut self,
         selection: crate::drm::device::RenderGpuSelection,
@@ -403,6 +413,7 @@ impl GpuRuntime {
         self.attempted = true;
         self.health_pending = true;
         self.generation += 1;
+        crate::dmabuf::invalidate_cache();
     }
 
     /// Test-only seeding of the selection without opening a GPU: selection fencing is pure state.
