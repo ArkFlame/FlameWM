@@ -1658,8 +1658,8 @@ fn effective_cursor_path(
 /// Stops offering this output's cursor plane after the device reset for this generation did not
 /// clear a repeated [`EINVAL`]. The pointer is drawn in the scene instead (software cursor),
 /// which is the only optional plane: the primary commit is then the same state minus the refused
-/// cursor assignment. The demotion is sticky for the surface's life; a rebuilt surface gets a fresh
-/// probe verdict.
+/// cursor assignment. The demotion is sticky for the surface generation; a generation change or a
+/// rebuilt surface re-probes the plane, so a fresh atomic state may offer it again.
 fn demote_cursor_plane(out: &mut OutputSurface) {
     if let cursor_plane::CursorPlaneVerdict::Hardware { .. } = out.cursor_verdict {
         out.cursor_verdict = cursor_plane::CursorPlaneVerdict::Software {
@@ -1670,6 +1670,36 @@ fn demote_cursor_plane(out: &mut OutputSurface) {
             out.output.name()
         );
     }
+}
+
+/// Re-probes a verdict that [`demote_cursor_plane`] set for this surface. A device reset or a
+/// session switch starts a new generation with fresh plane state, so a refusal is retried once per
+/// generation instead of lasting the surface's life. A verdict the original probe chose software
+/// (no plane, no ARGB8888, no cursor size) is not transient and is left alone.
+fn reprobe_demoted_cursor(out: &mut OutputSurface, device_cursor_size: (u32, u32)) {
+    if !matches!(
+        out.cursor_verdict,
+        cursor_plane::CursorPlaneVerdict::Software {
+            reason: "atomic-refusal"
+        }
+    ) {
+        return;
+    }
+    let plane = out.compositor.surface().planes().cursor.first();
+    let probe = cursor_plane::CursorPlaneProbe {
+        plane_present: plane.is_some(),
+        formats: plane
+            .map(|plane| {
+                plane
+                    .formats
+                    .iter()
+                    .map(|format| format.code as u32)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        device_cursor_size,
+    };
+    out.cursor_verdict = cursor_plane::probe_verdict(&probe);
 }
 
 /// Render flags for one paint. The primary-plane bit is granted only when `scanout` is true, which
@@ -2945,8 +2975,10 @@ impl Drm {
         // The session takes every scanout surface: fence their generations before any flip can
         // come back from the new owner of a CRTC.
         let generation = self.next_surface_generation();
+        let cursor_size = self.device.cursor_size();
         for out in &mut self.surfaces {
             out.generation = generation;
+            reprobe_demoted_cursor(out, (cursor_size.w, cursor_size.h));
             out.frames.park(&mut out.flips);
             // Pending-frame counter: the flips in flight are gone with the session (resume follows a pause).
             out.pending_frames.reset();
@@ -3774,9 +3806,11 @@ impl Drm {
                     // Every flip of the old atomic state is stale: fence its generation so a late
                     // vblank cannot be attributed to the repaint that follows.
                     let generation = self.next_surface_generation();
+                    let cursor_size = self.device.cursor_size();
                     for out in &mut self.surfaces {
                         out.frames.wake(&mut out.flips);
                         out.generation = generation;
+                        reprobe_demoted_cursor(out, (cursor_size.w, cursor_size.h));
                         out.flips.clear();
                         cancel_surface_timers(&self.handle, out);
                         // The reset drops plane and VRR state: the cached flag would keep the next
@@ -4905,8 +4939,10 @@ impl Drm {
             }
             VblankDisposition::Failed => {
                 let generation = self.next_surface_generation();
+                let cursor_size = self.device.cursor_size();
                 let out = &mut self.surfaces[index];
                 out.generation = generation;
+                reprobe_demoted_cursor(out, (cursor_size.w, cursor_size.h));
                 // The reset invalidates the held fence frame: cancel its watch before the reset.
                 cancel_fence_watch(&self.handle, out);
                 if let Err(error) = out.compositor.reset_state() {
