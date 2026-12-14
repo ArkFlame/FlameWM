@@ -934,6 +934,12 @@ impl ShellLoop {
         // Session rows share the one-highlight rule: paint only the delta from the
         // last painted session row, on the flyout surface the rows live in. The
         // kind rides along, so a hover/keyboard swap on the same row repaints it.
+        // Scale-only reprojection needs no session preserve/restore (unlike the
+        // app slot above): `preserved_start_selection` never touches
+        // `start_session_highlight`/`start_session_painted`, the row enum index
+        // is scale-stable, and the delta repaints the current row by node id
+        // unconditionally after the flyout document is rewritten, so the
+        // highlight lands on the same row at the new scale.
         let session_painted = self.start_session_painted.map(|row| row.highlight());
         let session_current = self.start_session_highlight.map(|row| row.highlight());
         runtime.with_document(self.surfaces.start_flyout, |document| {
