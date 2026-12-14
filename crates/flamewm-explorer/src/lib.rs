@@ -398,13 +398,13 @@ impl Tab {
     }
     /// Drops selected and anchor paths that the listing no longer contains.
     fn reconcile_selection(&mut self) {
-        // A small selection (the usual one or two rows) is resolved by scanning the listing, which
-        // avoids building a path set of every entry; a large one (Select All) uses the set.
-        if self.selected_paths.len() > 32 {
+        // One pass over the listing maps every entry path, then each selected path costs one hash
+        // lookup: O(entries + selected) for every selection size. The former small-selection branch
+        // scanned the listing once per selected path (O(selected * entries)); the set it avoided is
+        // bounded by the listing and is cheaper than a second scan once more than one row is selected.
+        if !self.selected_paths.is_empty() {
             let present=self.entries.iter().map(|entry|entry.path.as_path()).collect::<HashSet<_>>();
             self.selected_paths.retain(|path|present.contains(path.as_path()));
-        } else if !self.selected_paths.is_empty() {
-            self.selected_paths.retain(|path|self.entries.iter().any(|entry|entry.path.as_path()==path.as_path()));
         }
         if !self.selected.as_ref().is_some_and(|path|self.selected_paths.contains(path)) {
             self.selected=self.selected_paths.iter().min().cloned();
