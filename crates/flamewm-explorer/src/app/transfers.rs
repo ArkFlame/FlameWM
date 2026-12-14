@@ -588,6 +588,14 @@ impl ExplorerApp {
         // current generation would let that transfer's stale Ok/Err completion
         // still match `is_current` in the download handlers and open the local
         // copy or overwrite the status line owned by this remote operation.
+        // Aborting the download is intended, not collateral: `remote_cancel` is
+        // a single slot (`main.rs`), so keeping the download alive would leave
+        // it untracked and unreachable by Cancel/navigation, and a second token
+        // field is outside this file's scope. The download worker removes its
+        // `.flamewm-part` staging file on cancel and only renames it into the
+        // cache on success (`flamewm-remote-fs` `download_job`), so the cost is
+        // the discarded bytes (a re-open restarts the download), never a
+        // corrupt or partial cache file.
         if self.remote_download.is_some() {
             self.remote_download = None;
             self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
