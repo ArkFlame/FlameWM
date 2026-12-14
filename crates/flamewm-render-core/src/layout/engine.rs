@@ -5,6 +5,18 @@ use super::*;
 /// Node and available-size bits -> measured size.
 pub(super) type MeasureMemo = crate::hash::FastMap<(u32, u32, u32), (f32, f32)>;
 
+/// One flow child's main-axis facts kept from the styling walk for the placement pass.
+/// The `Cow` stays borrowed for inherited styles, so keeping it costs no clone.
+pub(super) type FlexBase<'a> = (
+    u32,
+    f32,
+    (f32, f32),
+    f32,
+    bool,
+    f32,
+    std::borrow::Cow<'a, Style>,
+);
+
 pub(super) struct Engine<'a> {
     pub(super) document: &'a RuntimeDocument,
     pub(super) interaction: InteractionState,
@@ -13,6 +25,12 @@ pub(super) struct Engine<'a> {
     /// Measuring reads only the document, so a node measured twice under one constraint (by its
     /// parent's measure and again by its own layout) returns the stored size.
     pub(super) measures: std::cell::RefCell<MeasureMemo>,
+    /// Per-depth scratch rows for `layout_flex`, indexed by concurrent flex nesting depth so a
+    /// nested flex never reuses its parent's row. A row is taken and cleared on entry and restored
+    /// on exit, keeping its capacity for later siblings at the same depth.
+    pub(super) flex_bases: Vec<Vec<FlexBase<'a>>>,
+    /// Number of `layout_flex` calls currently on the stack (the active pool depth).
+    pub(super) flex_depth: usize,
 }
 
 impl<'a> Engine<'a> {
@@ -339,7 +357,14 @@ impl<'a> Engine<'a> {
         let cross_available = if is_row { height } else { width };
         // One walk: each flow child is styled once and its main-axis facts are kept with its base
         // size, instead of re-resolving the same style in every later pass.
-        let mut bases = Vec::new();
+        // Take this depth's reusable row; nested flex uses the next depth, never this one.
+        let depth = self.flex_depth;
+        self.flex_depth = depth + 1;
+        if self.flex_bases.len() <= depth {
+            self.flex_bases.push(Vec::new());
+        }
+        let mut bases = std::mem::take(&mut self.flex_bases[depth]);
+        bases.clear();
         for child in children {
             let child_style = self.style(child);
             if child_style.position != Position::Flow || child_style.display == Display::None {
@@ -376,6 +401,8 @@ impl<'a> Engine<'a> {
             ));
         }
         if bases.is_empty() {
+            self.flex_bases[depth] = bases;
+            self.flex_depth = depth;
             return (0.0, 0.0);
         }
         let gap_total = style.gap * bases.len().saturating_sub(1) as f32;
@@ -420,18 +447,17 @@ impl<'a> Engine<'a> {
         };
 
         let mut max_cross: f32 = 0.0;
-        for (slot, (child, base_main, measured, _, _, flex_grow, child_style)) in
-            bases.into_iter().enumerate()
-        {
+        for (slot, base) in bases.iter().enumerate() {
+            let (child, base_main, measured, _, _, flex_grow, child_style) = base;
             if slot > 0 {
                 cursor += distributed_gap;
             }
             let grow = if total_grow > 0.0 {
-                remaining * (flex_grow / total_grow)
+                remaining * (*flex_grow / total_grow)
             } else {
                 0.0
             };
-            let main = base_main + grow;
+            let main = *base_main + grow;
             let margin_main_before = if is_row {
                 child_style.margin.left
             } else {
@@ -481,25 +507,28 @@ impl<'a> Engine<'a> {
                 (x + cross_offset, y + cursor, Some(cross), Some(main))
             };
             let (actual_w, actual_h) = self.layout_node_styled(
-                child,
+                *child,
                 child_x,
                 child_y,
                 width,
                 height,
                 forced_w,
                 forced_h,
-                &child_style,
+                child_style,
             );
             let actual_cross = if is_row { actual_h } else { actual_w };
             max_cross = max_cross.max(actual_cross + margin_cross_before + margin_cross_after);
             cursor += main + margin_main_after;
         }
 
-        if is_row {
+        let result = if is_row {
             (cursor, max_cross)
         } else {
             (max_cross, cursor)
-        }
+        };
+        self.flex_bases[depth] = bases;
+        self.flex_depth = depth;
+        result
     }
 
     pub(super) fn layout_absolute_children(

@@ -153,6 +153,8 @@ impl LayoutEngine {
             interaction,
             boxes: &mut empty,
             measures: Default::default(),
+            flex_bases: Vec::new(),
+            flex_depth: 0,
         };
         // Finite popup constraint only; never f32::MAX here.
         let (w, h) = probe.measure_node(node, max_w, max_h);
@@ -238,6 +240,8 @@ impl LayoutEngine {
                 interaction,
                 boxes: boxes.as_mut_slice(),
                 measures: Default::default(),
+                flex_bases: Vec::new(),
+                flex_depth: 0,
             };
             engine.layout_node(
                 document.document.root,
@@ -261,6 +265,8 @@ impl LayoutEngine {
             interaction,
             boxes: &mut empty,
             measures,
+            flex_bases: Vec::new(),
+            flex_depth: 0,
         };
         for (index, entry) in boxes.iter().enumerate() {
             let style = document.runtime_style_cow(index as u32, interaction);
@@ -349,6 +355,8 @@ impl LayoutResult {
             interaction,
             boxes: &mut self.boxes,
             measures: Default::default(),
+            flex_bases: Vec::new(),
+            flex_depth: 0,
         };
         for &(index, parent) in &plan {
             // A full compute never visits a hidden box or its text, so they keep the default box.
@@ -503,6 +511,8 @@ mod memo_key_tests {
             interaction: InteractionState::default(),
             boxes: &mut boxes,
             measures: Default::default(),
+            flex_bases: Vec::new(),
+            flex_depth: 0,
         };
         let first = probe.measure_node(0, 100.0, 50.0);
         assert_eq!(probe.measures.borrow().len(), 3);
