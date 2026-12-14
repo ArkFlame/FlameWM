@@ -606,7 +606,15 @@ impl<C: Connection> Wm<'_, C> {
             }
             return Ok(());
         }
-        let kind = self.window_kind(window, false)?;
+        // Seed the type cache from this fresh read, as `handle_map_request`
+        // does: a retained entry from an unmanaged (popup/dock) life would
+        // otherwise compare equal against a later rewrite back to that stale
+        // value and suppress its `mark_windows`.
+        let types = self.window_types(window)?;
+        let kind = classify(&self.atoms, &types, false);
+        self.net_wm_window_type_cache
+            .borrow_mut()
+            .insert(window, types);
         if matches!(kind, WindowKind::Normal | WindowKind::Utility) {
             let geometry = self.conn.get_geometry(window)?.reply()?;
             return self.manage(window, &geometry, false, kind);
