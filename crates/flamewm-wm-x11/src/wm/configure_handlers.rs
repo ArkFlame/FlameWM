@@ -240,7 +240,9 @@ impl<C: Connection> Wm<'_, C> {
             if let Some((frame, mode, sibling)) = stack {
                 self.restack(frame, mode, sibling)?;
                 self.lift_switcher_cards()?;
-                self.publish_client_list()?;
+                // Restack is event-terminal here: the batch-boundary flush publishes the
+                // authoritative post-restack tree once, so no immediate QueryTree is needed.
+                self.request_client_list_publish();
             }
             return Ok(());
         }
@@ -320,7 +322,9 @@ impl<C: Connection> Wm<'_, C> {
         if let Some((frame, mode, sibling)) = stack {
             self.restack(frame, mode, sibling)?;
             self.lift_switcher_cards()?;
-            self.publish_client_list()?;
+            // Same as the refused path: defer to the batch boundary so the restacked tree is
+            // read once, after every restack in the batch, preserving EWMH stacking order.
+            self.request_client_list_publish();
         }
         Ok(())
     }
