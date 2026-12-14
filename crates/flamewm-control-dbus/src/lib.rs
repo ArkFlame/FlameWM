@@ -552,21 +552,24 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 
 /// Payloads already written on this bus connection, per signal family.
 ///
-/// Panels, topology, system, weather and shortcuts carry a revision that moves exactly when their
-/// content changes, so a repeated revision is dropped before encoding. A no-op shortcut mutation
-/// commits nothing and keeps its revision, so it publishes nothing. Window, workspace and display
-/// snapshots are compared structurally against the last payload written: their revisions do not
-/// cover the whole content (window snapshots carry a max `state_generation`, workspace occupancy is
-/// derived from cached windows), so an equal revision can still mean new content. The full
-/// `ControlSignal` is kept, so an identical payload (revision included) is dropped and any real
-/// change is sent. Settings snapshots are compared structurally because derived keys may change
-/// without a revision bump; this does not change delivery of the separate `SettingsChanged` event.
+/// Topology, system, weather and shortcuts carry a revision that moves exactly when their content
+/// changes, so a repeated revision is dropped before encoding. A no-op shortcut mutation commits
+/// nothing and keeps its revision, so it publishes nothing. Window, workspace, display, panels and
+/// settings snapshots are compared structurally against the last payload written: their revisions
+/// do not cover the whole content (window snapshots carry a max `state_generation`, workspace
+/// occupancy is derived from cached windows, panels app ids are blanked at the bus boundary while
+/// the session is locked without moving the host revision, settings derived keys may change without
+/// a bump). The full payload is kept, so an identical payload (revision included) is dropped and any
+/// real change is sent; this does not change delivery of the separate `SettingsChanged` event.
 ///
 /// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
 /// any new or replaced subscriber receive their first snapshot.
 #[derive(Debug, Default, Clone)]
 struct PublishedState {
     panels: Option<u64>,
+    /// Full panels payload behind `panels`: lock redaction blanks app ids without moving the host
+    /// revision, so the revision alone would drop the lock/unlock snapshot as a repeat.
+    panels_payload: Option<flamewm_api::panels::PanelsSnapshot>,
     topology: Option<u64>,
     system: Option<u64>,
     weather: Option<u64>,
@@ -585,6 +588,7 @@ impl PublishedState {
         match signal {
             ControlSignal::PanelsSnapshotChanged { snapshot } => {
                 self.panels == Some(snapshot.revision)
+                    && self.panels_payload.as_ref() == Some(snapshot)
             }
             ControlSignal::TopologyChanged { generation } => self.topology == Some(*generation),
             ControlSignal::SystemSnapshotChanged { snapshot } => {
@@ -614,6 +618,7 @@ impl PublishedState {
         match signal {
             ControlSignal::PanelsSnapshotChanged { snapshot } => {
                 self.panels = Some(snapshot.revision);
+                self.panels_payload = Some(snapshot.clone());
             }
             ControlSignal::TopologyChanged { generation } => self.topology = Some(*generation),
             ControlSignal::SystemSnapshotChanged { snapshot } => {
