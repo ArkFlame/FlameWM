@@ -130,6 +130,21 @@ impl Drop for WakeOnDrop {
     }
 }
 
+/// Releases one in-flight settings re-poll and wakes the UI. The flag resets
+/// before the wake byte, as in `schedule_retry_wake`, so the drain the byte
+/// prompts may arm the next attempt; dropping on thread exit (panic
+/// included) guarantees the reset and the byte either way.
+struct SettingsPollGuard {
+    stream: UnixStream,
+    in_flight: Arc<AtomicBool>,
+}
+impl Drop for SettingsPollGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Relaxed);
+        let _ = write_wake_byte(&self.stream);
+    }
+}
+
 fn queue_pending_result(pending: &mut VecDeque<String>, message: String) {
     pending.push_back(message);
     while pending.len() > MAX_PENDING_RESULTS {
@@ -233,6 +248,11 @@ const SAMPLER_UNAVAILABLE: &str = "Process sampling unavailable; no samples coll
 const SAMPLER_STOPPED: &str = "Process sampling stopped; showing the last sample";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
+/// Minimum spacing between settings re-poll attempts after the live watcher
+/// dies (see the watcher block in `run`): at most one detached poll thread
+/// per interval while the bus stays dead, driven only by wake drains the
+/// sampler cadence already produces.
+const SETTINGS_REPOLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Total budget for the settings worker's connect plus its 250 ms reply call
 /// (`initial_settings`). The control-dbus API bounds only the reply; its
 /// connect (`BusPump::connect` over libdbus) has no timeout variant, so the
@@ -865,12 +885,24 @@ pub fn run() -> Result<(), String> {
     let live_settings = Rc::new(Cell::new(false));
     let live_settings_watcher = Rc::clone(&live_settings);
     let live_settings_wake = Rc::clone(&live_settings);
-    // No retry is possible from either failure path below and neither may fail
-    // silently: the reactor polls the fd handed over here, and a callback cannot
-    // swap in the different fd a reconnect would produce. Retrying `on_ready`
-    // after it fails would also spin on a dead connection's EOF-readable fd.
-    // So both failures keep the initial snapshot for the session, stated once:
-    // the theme/backdrop then never follow later settings changes.
+    // Set by the watcher callback (or the connect failure below) the moment
+    // the live route is gone for this window's life; the wake drain reads it
+    // to start bounded snapshot re-polls. Poll results return over their own
+    // channel because a detached poll thread cannot hold the `Rc` lanes the
+    // watcher callback uses.
+    let settings_watch_dead = Rc::new(Cell::new(false));
+    let settings_watch_dead_watcher = Rc::clone(&settings_watch_dead);
+    let settings_poll_in_flight = Arc::new(AtomicBool::new(false));
+    let (settings_poll_tx, settings_poll_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    let settings_poll_writer = writer.try_clone().ok();
+    // No watcher retry is possible from either failure path below and neither
+    // may fail silently: the reactor polls the fd handed over here, and a
+    // callback cannot swap in the different fd a reconnect would produce.
+    // Retrying `on_ready` after it fails would also spin on a dead
+    // connection's EOF-readable fd. Both failures instead flag the watcher
+    // dead (once, in the `Err` arm) so the wake drain re-polls the snapshot
+    // on a bounded cadence; the theme then follows later settings changes
+    // only as fast as that poll, and stands still while the bus stays dead.
     let settings = match ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)) {
         Ok(signals) => {
             let fd = signals.watch().fd;
@@ -885,11 +917,12 @@ pub fn run() -> Result<(), String> {
                     }) {
                         Ok(_) => UiWakeDrain::Keep,
                         Err(error) => {
+                            settings_watch_dead_watcher.set(true);
                             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                             if WARNED.set(()).is_ok() {
                                 eprintln!(
                                     "flamewm-task-manager: settings watcher stopped: {error}; \
-                                     theme stays at the initial snapshot"
+                                     theme follows settings only by re-poll"
                                 );
                             }
                             UiWakeDrain::Retire
@@ -899,9 +932,10 @@ pub fn run() -> Result<(), String> {
             ))
         }
         Err(error) => {
+            settings_watch_dead.set(true);
             eprintln!(
                 "flamewm-task-manager: settings watcher could not start: {error}; \
-                 theme stays at the initial snapshot"
+                 theme follows settings only by re-poll"
             );
             None
         }
@@ -909,6 +943,10 @@ pub fn run() -> Result<(), String> {
     // `Option` so the wake drain drops the receiver for good on disconnect
     // (see the settings drain below) instead of polling a dead channel per wake.
     let mut settings_rx = Some(settings_rx);
+    let settings_poll_rx = Some(settings_poll_rx);
+    let settings_watch_dead_wake = Rc::clone(&settings_watch_dead);
+    let settings_poll_in_flight_wake = Arc::clone(&settings_poll_in_flight);
+    let settings_poll_last = Rc::new(Cell::new(None::<Instant>));
     let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
@@ -1194,6 +1232,60 @@ pub fn run() -> Result<(), String> {
                 app.theme = theme;
                 app.theme_dirty = true;
                 changed = true;
+            }
+            // Settings re-poll after watcher death (see the watcher block):
+            // a watcher still routes snapshots through `incoming` above, so
+            // deposits here come only from poll threads. `initial_settings`
+            // answers the revision-0 empty snapshot both when the bus is
+            // unreachable and before any settings apply, so only a
+            // revision-bearing snapshot that differs from the painted theme
+            // is applied; a bus-down poll can never paint the defaults over
+            // a live theme, and a restarted service's lower revision still
+            // recovers because equality, not ordering, is the gate. Drained
+            // after `incoming` so a fresher poll wins over a queued watcher
+            // snapshot in the same wake.
+            if let Some(rx) = &settings_poll_rx {
+                while let Ok(snapshot) = rx.try_recv() {
+                    if snapshot.revision > 0 && snapshot != app.theme {
+                        doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                        app.theme = snapshot;
+                        app.theme_dirty = true;
+                        changed = true;
+                    }
+                }
+            }
+            // Arm the next poll when the watcher is dead, none is in flight,
+            // and the interval gate since the last attempt has opened. Wake
+            // drains arrive on the sampler cadence (and on retry-sleeper
+            // bytes when no sampler lives), so a dead bus costs at most one
+            // detached connect attempt per interval; while the window is
+            // hidden no drain runs and polling pauses with it. The attempt
+            // stamp is taken before the spawn so a refused spawn is gated
+            // like any other attempt instead of spinning per wake.
+            if settings_watch_dead_wake.get()
+                && !settings_poll_in_flight_wake.load(Ordering::Relaxed)
+                && settings_poll_last
+                    .get()
+                    .is_none_or(|last| last.elapsed() >= SETTINGS_REPOLL_INTERVAL)
+            {
+                if let Some(poll_writer) = &settings_poll_writer {
+                    if let Ok(stream) = poll_writer.try_clone() {
+                        settings_poll_last.set(Some(Instant::now()));
+                        settings_poll_in_flight_wake.store(true, Ordering::Relaxed);
+                        let poll_tx = settings_poll_tx.clone();
+                        let in_flight = Arc::clone(&settings_poll_in_flight_wake);
+                        let spawned = std::thread::Builder::new()
+                            .name("flamewm-taskmgr-settings-repoll".into())
+                            .spawn(move || {
+                                let _guard = SettingsPollGuard { stream, in_flight };
+                                let _ = poll_tx.try_send(initial_settings());
+                            })
+                            .is_ok();
+                        if !spawned {
+                            settings_poll_in_flight_wake.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
             loop {
                 // `snapshot_rx` is a leaf lock: acquired alone here (the spawn
