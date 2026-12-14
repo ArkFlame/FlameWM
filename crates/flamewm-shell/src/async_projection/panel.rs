@@ -140,7 +140,19 @@ pub(crate) fn tray_scope_unchanged<K>(
         // so without this every panel but the last would be checked against
         // the previous panel's factor and never match its retained state.
         // Sequential per panel, the last panel wins globally -- the same end
-        // state the real walk leaves.
+        // state the real walk leaves. Ordering audit for that side effect:
+        // on `true` the `all` visits every checkable record (skipped records
+        // publish in neither this check nor the walk), so the factor left
+        // behind is the last checkable panel's, exactly the walk's end state
+        // had it run; nothing in the caller between this check and the next
+        // projection reads the factor (the trailing pager-cell publish reads
+        // retained layout rects, the task-cells key capture in between is
+        // gated on task slots, which this check's tray-only gate excludes,
+        // and the sync pass and every scoped entry re-publish from their own
+        // panel before reading). On `false` the
+        // `all` short-circuits at the first mismatch, leaving that panel's
+        // factor, but the caller then runs the walk in the same pass and
+        // each panel's entry publish resets it before any sub-pass reads.
         crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
             panel.logical_size,
         ));
