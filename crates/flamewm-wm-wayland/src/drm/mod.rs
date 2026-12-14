@@ -1907,6 +1907,22 @@ struct SceneCache {
     /// `scale` untouched while the physical geometry and sampled rects built under the old
     /// secondary scale go stale. Exact rows, never hashed.
     scales: Vec<(String, f64)>,
+    /// Exact snapshot of the managed stack (bottom to top: id, client rect, material,
+    /// minimized, workspace, titlebars) the sampled rects were built under. The output rows
+    /// above cannot see a window transition: closing, moving or resizing a backdrop window
+    /// (or the pixel window itself) leaves every output row untouched, yet changes which
+    /// physical rects the cached scene sampled, or whether a window that now needs a
+    /// backdrop sampled at all. Any such change mismatches here and forces a rebuild before
+    /// the fast gate can trust `sampled_rects`, whatever the scene-dirty classification of
+    /// the transition that caused it. Compared element-wise, never hashed, like `layout`.
+    windows: Vec<(
+        crate::model::WindowId,
+        crate::model::Rect,
+        (u8, u8),
+        bool,
+        usize,
+        bool,
+    )>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1941,7 +1957,54 @@ impl SceneCache {
                     saved_name == name && saved_scale == scale
                 },
             )
+            // Window rows: `model.managed()` is bottom-to-top stack order, the same order the
+            // snapshot was taken in, so a close (row gone), move/resize (rect changed),
+            // material flip (backdrop need appeared/vanished), minimize/workspace change or
+            // restack (rows reordered) all mismatch. A pixel-only commit changes none of
+            // these, so the fast path keeps its reuse.
+            && self.windows.len() == state.model.managed().len()
+            && self
+                .windows
+                .iter()
+                .zip(state.model.managed())
+                .all(|(saved, window)| {
+                    saved.0 == window.id
+                        && saved.1 == window.rect
+                        && saved.2 == window.material
+                        && saved.3 == window.minimized
+                        && saved.4 == window.workspace
+                        && saved.5 == window.titlebars
+                })
     }
+}
+
+/// Owned snapshot of the managed stack in `model.managed()` (bottom-to-top) order, stamped
+/// onto a freshly built scene alongside `scene_layout_snapshot`.
+fn scene_windows_snapshot(
+    state: &State,
+) -> Vec<(
+    crate::model::WindowId,
+    crate::model::Rect,
+    (u8, u8),
+    bool,
+    usize,
+    bool,
+)> {
+    state
+        .model
+        .managed()
+        .iter()
+        .map(|window| {
+            (
+                window.id,
+                window.rect,
+                window.material,
+                window.minimized,
+                window.workspace,
+                window.titlebars,
+            )
+        })
+        .collect()
 }
 
 /// Owned snapshot of the logical output layout in row order, stamped onto a freshly built scene.
@@ -3342,6 +3405,7 @@ impl Drm {
                             scale: state.output_scale(),
                             layout: scene_layout_snapshot(state),
                             scales: state.output_scales.clone(),
+                            windows: scene_windows_snapshot(state),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
