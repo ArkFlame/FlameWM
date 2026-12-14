@@ -1245,6 +1245,38 @@ fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u3
     MASK_BY_VISUAL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Per-display generation counters fencing both caches above against a
+/// purge racing a probe. A probe captures its display's generation before
+/// querying X (`visual_alpha_mask` / `compositor_detection`); the purge
+/// bumps it while retaining. The probe inserts only if the generation is
+/// unchanged, so a value queried before a concurrent same-display purge
+/// is returned to its caller but never stored — without the fence it
+/// would re-insert after the retain and survive into address reuse.
+/// `X11App` is `!Send` (the `Rc<RefCell<_>>` xcursor field), so in-repo
+/// owners serialize create/drop on one thread; the fence covers the
+/// remaining static-constructor path, where `new_surface` takes the raw
+/// display pointer and a second creator on the same live display can
+/// overlap another app's drop. Entries are never removed (removal would
+/// reset an address to generation 0 and re-open the race); one small
+/// entry per distinct display address is the cost. Lock order:
+/// generations before either cache lock, and the purge holds it across
+/// bump + retain so check-and-insert is atomic against both.
+static CACHE_GENERATIONS: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, u64>>> =
+    std::sync::OnceLock::new();
+
+fn cache_generations() -> &'static std::sync::Mutex<HashMap<usize, u64>> {
+    CACHE_GENERATIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cache_generation_for(display_key: usize) -> u64 {
+    cache_generations()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&display_key)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Drop every cached alpha mask for `display`.
 ///
 /// The cache keys on the raw Display pointer. Every owner drops its
@@ -1260,6 +1292,13 @@ fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u3
 /// safe on the broken-connection drop path.
 fn forget_visual_alpha_masks_for_display(display: *mut Display) {
     let key = display as usize;
+    // Bump first, under the generation lock held across both retains:
+    // a probe that captured the old generation cannot insert after this.
+    let mut generations = cache_generations()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let generation = generations.entry(key).or_insert(0);
+    *generation = generation.wrapping_add(1);
     visual_mask_cache()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -1302,6 +1341,8 @@ unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window)
         return (false, false);
     }
     let key = (display as usize, screen);
+    // Captured before the queries below; see `CACHE_GENERATIONS`.
+    let generation = cache_generation_for(key.0);
     let cache = compositor_detection_cache();
     // Scoped so the guard drops before the queries below: concurrent
     // first surfaces may then both query and race to insert the same
@@ -1330,10 +1371,21 @@ unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window)
     // Merge under the lock too: a concurrent probe may have stored a
     // `true` component after our snapshot, and overwriting it would
     // regress a sticky component.
-    let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-    let entry = guard.entry(key).or_insert((false, false));
-    *entry = (entry.0 || detection.0, entry.1 || detection.1);
-    *entry
+    // Generation check and insert under the generation lock (lock order:
+    // generations before the cache), so a purge cannot slip its retain
+    // between them. On a raced purge the fresh result is still returned,
+    // just not cached; the next surface re-probes.
+    let generations = cache_generations()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if generations.get(&key.0).copied().unwrap_or(0) == generation {
+        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        let entry = guard.entry(key).or_insert((false, false));
+        *entry = (entry.0 || detection.0, entry.1 || detection.1);
+        *entry
+    } else {
+        detection
+    }
 }
 
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
@@ -1362,6 +1414,8 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     // the first field of libX11's documented `Visual` layout.
     let visual_id = unsafe { (*(visual as *const VisualProbe)).visualid };
     let key = (display as usize, visual_id);
+    // Captured before the XRender query below; see `CACHE_GENERATIONS`.
+    let generation = cache_generation_for(key.0);
     let cache = visual_mask_cache();
     // Scoped so the guard is dropped before the query below, not merely
     // after the `if let`: two threads may then both query the same visual
@@ -1426,10 +1480,19 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     } else {
         unsafe { u32::from((*format).direct.alpha_mask) }
     };
-    cache
+    // Generation check and insert under the generation lock (lock order:
+    // generations before the cache), so a purge cannot slip its retain
+    // between them. On a raced purge the queried mask is still returned
+    // to this caller, just not cached; the next surface re-queries.
+    let generations = cache_generations()
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(key, mask);
+        .unwrap_or_else(|poison| poison.into_inner());
+    if generations.get(&key.0).copied().unwrap_or(0) == generation {
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(key, mask);
+    }
     mask
 }
 
