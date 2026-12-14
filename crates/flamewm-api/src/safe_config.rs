@@ -218,10 +218,17 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// written and `sync_all`ed, then renamed over `path`; the parent directory is `sync_all`ed on a
 /// best-effort basis so the rename entry is durable.
 ///
+/// An existing file whose bounded text already equals `text` is left untouched, so repeated saves
+/// of an unchanged value do not rewrite (and do not churn the inode or mtime). A file that is
+/// missing, oversized or not UTF-8 falls through to the crash-safe path.
+///
 /// `create_new` means a competing writer's temp is never reused and readers only ever observe a
 /// whole file. Directory fsync is deliberately best effort: some filesystems reject it, and a
-/// rejection must not fail an otherwise committed write. The write-temp-rename and fsync policy is
-/// ported from `.vendor/kensaku-master/src-tauri/src/config.rs:500-526`.
+/// rejection must not fail an otherwise committed write. The rename has already happened by then,
+/// so callers that treat `Err` as "nothing written" (e.g. `prefs::save`) must not see an error for a
+/// committed write; one caller even ignores the result on purpose
+/// (`flamewm-terminal/src/suggest.rs`). The write-temp-rename and fsync policy is ported from
+/// `.vendor/kensaku-master/src-tauri/src/config.rs:500-526`.
 pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
     let Some(file_name) = path.file_name() else {
         return Err(io::Error::new(
@@ -229,6 +236,9 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
             "atomic write path must name a file",
         ));
     };
+    if matches!(read_text(path), Ok(current) if current == text) {
+        return Ok(());
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

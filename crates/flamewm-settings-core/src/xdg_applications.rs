@@ -456,15 +456,8 @@ fn validate_key(key: &str) -> io::Result<()> {
 }
 
 pub(crate) fn atomic_write(path: &Path, text: &str) -> io::Result<()> {
-    // Repeated saves of an unchanged value must not rewrite the file. A bounded read keeps a
-    // huge or non-UTF-8 file from being loaded whole; anything that is not exactly `text`
-    // falls through to the crash-safe temp+fsync+rename path.
-    if matches!(
-        flamewm_api::safe_config::read_text(path),
-        Ok(current) if current == text
-    ) {
-        return Ok(());
-    }
+    // The lowest-level owner skips an identical rewrite and keeps the crash-safe
+    // temp+fsync+rename path, so this is a thin delegation with no duplicate compare.
     flamewm_api::safe_config::atomic_write_text(path, text)
 }
 
