@@ -35,9 +35,10 @@ pub(crate) fn clips_descendants(
 }
 
 fn children(document: &RuntimeDocument, index: u32) -> impl Iterator<Item = u32> + '_ {
-    std::iter::successors(document.document.nodes[index as usize].first_child, |&c| {
-        document.document.nodes[c as usize].next_sibling
-    })
+    std::iter::successors(
+        document.compiled().nodes[index as usize].first_child,
+        |&c| document.compiled().nodes[c as usize].next_sibling,
+    )
 }
 
 /// Sets each `overflow-y: auto|scroll` container's content height from its laid-out
@@ -51,7 +52,7 @@ pub(crate) fn fit_scroll_extents(
 ) {
     // One work stack reused across scrollers; each walk drains it back to empty.
     let mut pending: Vec<u32> = Vec::new();
-    for index in 0..document.document.nodes.len() as u32 {
+    for index in 0..document.compiled().nodes.len() as u32 {
         if !document.is_visible(index) {
             continue;
         }
@@ -85,11 +86,11 @@ pub(crate) fn translate_scrolled_content(
     document: &RuntimeDocument,
     interaction: Interaction,
 ) {
-    if document.document.nodes.is_empty() {
+    if document.compiled().nodes.is_empty() {
         return;
     }
-    let mut stack = Vec::with_capacity(document.document.nodes.len());
-    stack.push((document.document.root, 0.0f32, 0.0f32));
+    let mut stack = Vec::with_capacity(document.compiled().nodes.len());
+    stack.push((document.compiled().root, 0.0f32, 0.0f32));
     while let Some((index, dx, dy)) = stack.pop() {
         let slot = index as usize;
         if dx != 0.0 || dy != 0.0 {
@@ -135,8 +136,12 @@ pub(crate) struct TreeIndex {
 
 impl TreeIndex {
     fn sync(&mut self, document: &RuntimeDocument) {
-        let nodes = &document.document.nodes;
-        let key = (nodes.len(), document.document.root, nodes.as_ptr() as usize);
+        let nodes = &document.compiled().nodes;
+        let key = (
+            nodes.len(),
+            document.compiled().root,
+            nodes.as_ptr() as usize,
+        );
         if self.key == Some(key) {
             return;
         }
@@ -144,7 +149,7 @@ impl TreeIndex {
         self.preorder.clear();
         self.parent.clear();
         self.parent.resize(nodes.len(), u32::MAX);
-        let mut stack = vec![document.document.root];
+        let mut stack = vec![document.compiled().root];
         while let Some(index) = stack.pop() {
             self.preorder.push(index);
             for child in children(document, index) {
@@ -203,7 +208,7 @@ fn clip_chains(
     interaction: Interaction,
     scratch: &mut PaintScratch,
 ) -> bool {
-    let count = document.document.nodes.len();
+    let count = document.compiled().nodes.len();
     scratch.tree.sync(document);
     scratch.visible.clear();
     scratch.visible.resize(count, false);
@@ -511,7 +516,7 @@ impl NodeKey {
         index: u32,
     ) -> Self {
         Self {
-            kind: document.document.nodes[index as usize].kind,
+            kind: document.compiled().nodes[index as usize].kind,
             rect: node_rect(layout, index),
             content: layout.content_extent(index),
             text: document.text_for(index).to_owned(),
@@ -530,7 +535,7 @@ impl NodeKey {
         _interaction: Interaction,
         index: u32,
     ) -> bool {
-        self.kind == document.document.nodes[index as usize].kind
+        self.kind == document.compiled().nodes[index as usize].kind
             && self.blur == document.node_backdrop_blur(index)
             && self.scroll == document.scroll_offset(index)
             && self.rect == node_rect(layout, index)
@@ -591,7 +596,7 @@ fn paint_memo(
         {
             cache.misses += 1;
         }
-        let is_image = document.document.nodes[index as usize].kind == NodeKind::Image;
+        let is_image = document.compiled().nodes[index as usize].kind == NodeKind::Image;
         if !is_image {
             let key = NodeKey::capture(document, layout, interaction, index);
             let style = document.runtime_style(index, interaction);
@@ -651,7 +656,7 @@ pub(crate) fn build_scrolled_paint_cached(
     cache: &mut PaintNodeCache,
 ) -> Vec<PaintCommand> {
     cache.spans.clear();
-    let count = document.document.nodes.len();
+    let count = document.compiled().nodes.len();
     if cache.nodes.len() != count || cache.variables != document.variable_values {
         cache.nodes.clear();
         cache.nodes.resize_with(count, || None);
@@ -705,8 +710,8 @@ mod tests {
         let document = fixture();
         let mut tree = TreeIndex::default();
         tree.sync(&document);
-        assert_eq!(tree.preorder.len(), document.document.nodes.len());
-        assert_eq!(tree.preorder[0], document.document.root);
+        assert_eq!(tree.preorder.len(), document.compiled().nodes.len());
+        assert_eq!(tree.preorder[0], document.compiled().root);
         for (position, &index) in tree.preorder.iter().enumerate() {
             let end = tree.subtree_end[position] as usize;
             assert!(end > position && end <= tree.preorder.len());

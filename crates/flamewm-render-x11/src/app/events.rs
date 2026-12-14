@@ -209,7 +209,7 @@ fn fire_node<F>(
 where
     F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
 {
-    let name: &str = &document.document.nodes[node as usize].action;
+    let name: &str = &document.compiled().nodes[node as usize].action;
     if name.is_empty() {
         return Ok(false);
     }

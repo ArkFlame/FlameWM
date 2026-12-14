@@ -426,6 +426,17 @@ fn build_indexes(document: &CompiledDocument) -> (Vec<u32>, Vec<u16>) {
 }
 
 impl RuntimeDocument {
+    /// The compiled document this runtime projects and paints.
+    #[must_use]
+    pub fn compiled(&self) -> &CompiledDocument {
+        &self.document
+    }
+
+    /// Mutable access to the compiled document for in-place projection.
+    pub fn compiled_mut(&mut self) -> &mut CompiledDocument {
+        &mut self.document
+    }
+
     pub fn new(document: CompiledDocument) -> Result<Self, String> {
         document.validate()?;
         let runtime = Self::from_validated(document);

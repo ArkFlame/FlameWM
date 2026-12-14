@@ -499,7 +499,7 @@ impl X11App {
                 if !events.is_empty() {
                     let hit = self.hit_test(document, x as f32, y as f32);
                     let target = hit
-                        .and_then(|index| document.document.nodes.get(index as usize))
+                        .and_then(|index| document.compiled().nodes.get(index as usize))
                         .map(|node| node.action.to_string())
                         .filter(|action| !action.is_empty());
                     self.interaction.hover = hit;

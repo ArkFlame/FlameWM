@@ -50,7 +50,7 @@ impl FocusOrderCache {
             )
         });
         if !valid {
-            self.order = FocusOrder::build(&document.document, |index| {
+            self.order = FocusOrder::build(&document.compiled(), |index| {
                 document.is_effectively_visible(index)
             });
             self.mark = Some(document.change_mark());
@@ -228,11 +228,11 @@ fn route_focus_with(
     let shift = key.modifiers.iter().any(|modifier| modifier == "Shift");
     // The document stays the focus authority (pointer focus can move it between keys);
     // syncing is O(1) and keeps the persistent owner exact.
-    owner.set(&document.document, document.focus());
+    owner.set(&document.compiled(), document.focus());
     let routed = if traversal {
         owner.handle_key_in_order(&key.key, shift, order.order(document))
     } else {
-        owner.handle_key_where(&document.document, &key.key, shift, |_| true)
+        owner.handle_key_where(&document.compiled(), &key.key, shift, |_| true)
     };
     match routed {
         FocusKey::Moved => {
@@ -242,7 +242,7 @@ fn route_focus_with(
         }
         FocusKey::Ignored if traversal => None,
         FocusKey::Ignored => Some(event),
-        FocusKey::Activate(index) => match action_for(&document.document, index) {
+        FocusKey::Activate(index) => match action_for(&document.compiled(), index) {
             Some(action) => Some(UiControllerEvent::Action(UiActionEvent {
                 action: action.to_owned(),
                 phase: UiActionPhase::Press,
@@ -278,7 +278,7 @@ fn reveal_focus(
         focus: Some(focus),
         ..Default::default()
     };
-    let mut ancestor = document.document.nodes[focus as usize].parent;
+    let mut ancestor = document.compiled().nodes[focus as usize].parent;
     while let Some(index) = ancestor {
         let style = document.runtime_style_cow(index, interaction);
         if matches!(
@@ -299,7 +299,7 @@ fn reveal_focus(
                 node.y -= after.offset_y - before.offset_y;
             }
         }
-        ancestor = document.document.nodes[index as usize].parent;
+        ancestor = document.compiled().nodes[index as usize].parent;
     }
 }
 
@@ -338,12 +338,12 @@ pub fn tab_to_action_for_test(
             return None;
         }
         let focus = runtime.focus()?;
-        if action_for(&runtime.document, focus) != Some(action) {
+        if action_for(&runtime.compiled(), focus) != Some(action) {
             continue;
         }
         let layout = layout_memo.layout_at(&runtime, viewport);
         let row = layout.boxes.get(focus as usize)?.rect;
-        let mut ancestor = runtime.document.nodes[focus as usize].parent;
+        let mut ancestor = runtime.compiled().nodes[focus as usize].parent;
         while let Some(index) = ancestor {
             let style =
                 runtime.runtime_style_cow(index, flamewm_render_core::InteractionState::default());
@@ -360,7 +360,7 @@ pub fn tab_to_action_for_test(
                     offset_y: offset.offset_y,
                 });
             }
-            ancestor = runtime.document.nodes[index as usize].parent;
+            ancestor = runtime.compiled().nodes[index as usize].parent;
         }
         return None;
     }
@@ -765,7 +765,7 @@ mod tests {
             ..InteractionState::default()
         };
         interaction
-            .style_for(index, &document.document.nodes[index as usize])
+            .style_for(index, &document.compiled().nodes[index as usize])
             .clone()
     }
 

@@ -1134,7 +1134,7 @@ impl SurfaceRuntime {
                     // still read the document cell; `viewport` is the layout authority.
                     document.set_live_viewport(viewport.extent());
                     memo.layout_at(document, viewport)
-                        .content_extent(document.document.root)
+                        .content_extent(document.compiled().root)
                 })
                 .map_err(UiBackendError::Document)
         };
@@ -1205,8 +1205,9 @@ fn logical_intrinsic_to_device(
 }
 
 /// Document-only viewport for callers with no retained surface rect (keyboard
-/// focus reveal, tests): the live logical extent plus the current scale.
-fn document_viewport(document: &RuntimeDocument) -> Viewport {
+/// focus reveal, tests): the live logical extent plus the current scale. The
+/// single owner of this derivation; the keyboard path must not mirror it.
+pub(crate) fn document_viewport(document: &RuntimeDocument) -> Viewport {
     let (width, height) = document_space_extent(document);
     Viewport::new(width, height, document.ui_scale())
 }
@@ -1218,7 +1219,7 @@ fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
         return extent;
     }
     let style = document.runtime_style_cow(
-        document.document.root,
+        document.compiled().root,
         flamewm_render_core::InteractionState::default(),
     );
     let px = |length: flamewm_render_core::Length, fallback: f32| match length {

@@ -660,7 +660,7 @@ impl UiDocumentAccess for UiDocument {
     }
 
     fn focused_action(&self) -> Option<&str> {
-        crate::focus::action_for(&self.document.document, self.document.focus()?)
+        crate::focus::action_for(self.document.compiled(), self.document.focus()?)
     }
 
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
@@ -690,7 +690,7 @@ impl UiDocumentAccess for UiDocumentView<'_> {
 
     fn focused_action(&self) -> Option<&str> {
         let document: &RuntimeDocument = &*self.document;
-        crate::focus::action_for(&document.document, document.focus()?)
+        crate::focus::action_for(document.compiled(), document.focus()?)
     }
 
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
