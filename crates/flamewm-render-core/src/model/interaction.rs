@@ -335,4 +335,24 @@ impl RuntimeDocument {
                 .unwrap_or(false)
         })
     }
+
+    /// Whether moving keyboard focus from `previous` to `next` changes the box or text measure
+    /// of either node. `:focus-visible` restyles resolve inside layout, so such a move must
+    /// relayout. A colour, opacity, shadow or cursor focus returns false and keeps the retained
+    /// layout. The same out-of-range rule as [`Self::hover_moves_layout`] applies: a cached
+    /// index that outlived its document names no node and cannot move the layout.
+    #[must_use]
+    pub fn focus_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
+        [previous, next].into_iter().flatten().any(|index| {
+            self.document
+                .nodes
+                .get(index as usize)
+                .and_then(|node| {
+                    node.focus_style
+                        .as_deref()
+                        .map(|focus| node.style.layout_differs(focus))
+                })
+                .unwrap_or(false)
+        })
+    }
 }

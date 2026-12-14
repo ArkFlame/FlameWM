@@ -244,6 +244,16 @@ impl X11App {
         // relayout here: the retained layout would otherwise keep the old hover geometry.
         let hover_relayout = self.cached_layout_hover != self.interaction.hover
             && document.hover_moves_layout(self.cached_layout_hover, self.interaction.hover);
+        // `LayoutKey` omits focus too: `:focus-visible` resolves inside layout, so a focus move
+        // onto or away from a node whose focus style changes a box or text measure must
+        // relayout. `cached_paint` holds the interaction of the last completed frame, which the
+        // retained layout was built with, or is paint-only-equivalent to.
+        let previous_focus = self
+            .cached_paint
+            .as_ref()
+            .and_then(|cached| cached.interaction.focus);
+        let focus_relayout = previous_focus != self.interaction.focus
+            && document.focus_moves_layout(previous_focus, self.interaction.focus);
         // A viewport, scale or font-stamp change invalidates the retained layout even when the
         // document counters did not move, so fold it into the canonical classification.
         let layout_change = previous_key.map_or(LayoutChange::Structure, |key| {
@@ -258,15 +268,17 @@ impl X11App {
         });
         let reuse_layout = self.layout.is_some()
             && matches!(layout_change, LayoutChange::Paint | LayoutChange::Unchanged)
-            && !hover_relayout;
+            && !hover_relayout
+            && !focus_relayout;
         if !reuse_layout {
             // Same viewport, scale and font stamp: only isolated geometry moved since the
             // retained layout, so patch its boxes in place. Otherwise recompute and fit scrolls.
-            // A hover relayout never patches: `patch_layout` with no pending geometry reports
-            // success and would keep the stale hover boxes.
+            // A hover or focus relayout never patches: `patch_layout` with no pending geometry
+            // reports success and would keep the stale interaction boxes.
             // A font change goes straight to a full compute: patching would refuse on the exact
             // snapshot check, but the stamp says so here without the refused-patch side effects.
-            let same_base = !hover_relayout && layout_change == LayoutChange::Geometry;
+            let same_base =
+                !hover_relayout && !focus_relayout && layout_change == LayoutChange::Geometry;
             // Layout widths are measured by this surface's Xft backend (same measure as paint).
             self.ensure_xft();
             let interaction = self.interaction;
