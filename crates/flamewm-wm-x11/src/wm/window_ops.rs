@@ -232,9 +232,9 @@ impl<C: Connection> Wm<'_, C> {
             }
             state.minimized = true;
             if state.frame_mapped {
+                self.conn.unmap_window(state.frame)?;
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
-                self.conn.unmap_window(state.frame)?;
             }
         }
         self.set_wm_state(client, WM_STATE_ICONIC)?;
@@ -292,12 +292,20 @@ impl<C: Connection> Wm<'_, C> {
             state.minimized = false;
             // A restored client on another workspace stays unmapped until a switch shows it.
             let visible = state.visible_on(self.current_workspace);
-            state.frame_mapped = visible;
             (state.frame, visible)
         };
         // Mapping the frame produces no UnmapNotify, so no ignore count is added here.
+        // Record `frame_mapped` only after the server request succeeds, so a
+        // failed map leaves the flag matching the still-unmapped frame.
+        // The invisible path issues no unmap: the frame is already unmapped
+        // while minimized, so there is no notify to ignore and no count to add.
         if visible {
             self.conn.map_window(frame)?;
+            if let Some(state) = self.clients.get_mut(&client) {
+                state.frame_mapped = true;
+            }
+        } else if let Some(state) = self.clients.get_mut(&client) {
+            state.frame_mapped = false;
         }
         self.set_wm_state(client, WM_STATE_NORMAL)?;
         self.mark_windows();
