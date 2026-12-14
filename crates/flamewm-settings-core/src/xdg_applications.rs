@@ -2,7 +2,7 @@
 //!
 //! Filesystem operations use explicit XDG roots, so tests never modify the real home.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -180,135 +180,94 @@ impl ApplicationSettings {
         fs::remove_file(user_file)
     }
 
-    /// Visible desktop entries that handle `mime`, in ID order.
+    /// Installed handlers of `mime`, including MIME aliases and parent types.
     ///
-    /// The first root that defines an ID decides it, so a hidden or `NoDisplay` user entry masks
-    /// a visible system entry with the same ID.
+    /// The first root that defines an ID decides it: `Hidden=true` masks a lower-priority entry
+    /// with the same ID, while `NoDisplay=true` stays a valid handler. `TryExec` and
+    /// `DBusActivatable` decide eligibility instead of an Exec-only test.
     pub fn installed_handlers(&self, mime: &str) -> io::Result<Vec<InstalledHandler>> {
-        if !mime.contains('/') || mime.contains(['\n', '\r', ';']) {
-            return Err(invalid("invalid MIME type"));
-        }
-        Ok(self.handler_index()?.remove(mime).unwrap_or_default())
-    }
-
-    /// Visible handlers of every declared MIME type, in one directory pass.
-    ///
-    /// Each bucket is in ID order with the same masking rules as [`Self::installed_handlers`],
-    /// so a page that needs several MIME types reads every desktop entry once instead of once
-    /// per type. Callers that need a single type should keep using `installed_handlers`.
-    pub fn handler_index(&self) -> io::Result<BTreeMap<String, Vec<InstalledHandler>>> {
-        let mut found: BTreeMap<String, Option<InstalledHandler>> = BTreeMap::new();
-        for root in &self.data_dirs {
-            let files = match fs::read_dir(root.join("applications")) {
-                Ok(files) => files,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            for file in files {
-                let file = file?;
-                let Some(id) = file.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !valid_desktop_id(&id) || found.contains_key(&id) {
-                    continue;
+        validate_key(mime)?;
+        let graph = self.mime_graph();
+        let index = self.handler_index_with(&graph)?;
+        let mut handlers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for candidate in mime_lineage(&graph, mime) {
+            for handler in index.get(&candidate).into_iter().flatten() {
+                if seen.insert(handler.id.clone()) {
+                    handlers.push(handler.clone());
                 }
-                let Ok(text) = fs::read_to_string(file.path()) else {
-                    continue;
-                };
-                let hidden = ["Hidden", "NoDisplay"]
-                    .iter()
-                    .any(|key| value(&text, "Desktop Entry", key) == Some("true"));
-                let handler = if hidden {
-                    None
-                } else {
-                    let mimes: Vec<String> = value(&text, "Desktop Entry", "MimeType")
-                        .unwrap_or("")
-                        .split(';')
-                        .filter(|m| !m.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    (!mimes.is_empty()).then(|| InstalledHandler {
-                        name: value(&text, "Desktop Entry", "Name")
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or(&id)
-                            .to_owned(),
-                        id: id.clone(),
-                        mimes,
-                    })
-                };
-                found.insert(id, handler);
             }
         }
+        Ok(handlers)
+    }
+
+    /// Handlers of every MIME type, in one directory pass.
+    ///
+    /// Declared `MimeType=` buckets are reordered by the generic `mimeapps.list`
+    /// `Added`/`Removed Associations` rules, so this is the single association source for
+    /// Settings, the chooser and any launcher that reads it.
+    pub fn handler_index(&self) -> io::Result<BTreeMap<String, Vec<InstalledHandler>>> {
+        let graph = self.mime_graph();
+        self.handler_index_with(&graph)
+    }
+
+    fn handler_index_with(
+        &self,
+        graph: &MimeGraph,
+    ) -> io::Result<BTreeMap<String, Vec<InstalledHandler>>> {
+        let entries = self.installed_entries(graph)?;
+        let layers = self.mimeapps_layers()?;
         let mut index: BTreeMap<String, Vec<InstalledHandler>> = BTreeMap::new();
-        for handler in found.into_values().flatten() {
-            for mime in &handler.mimes {
-                index.entry(mime.clone()).or_default().push(handler.clone());
+        for entry in &entries {
+            for mime in &entry.declared {
+                index
+                    .entry(mime.clone())
+                    .or_default()
+                    .push(entry.handler.clone());
+            }
+        }
+        for mime in association_mimes(&layers) {
+            let mime = canonical_mime(graph, &mime);
+            let handlers = ordered_handlers(&mime, &entries, &layers, graph);
+            if handlers.is_empty() {
+                index.remove(&mime);
+            } else {
+                index.insert(mime, handlers);
             }
         }
         Ok(index)
     }
 
-    /// Resolve the first configured default, respecting desktop-specific XDG files.
+    /// Resolve the effective default, respecting XDG precedence and MIME inheritance.
+    ///
+    /// Search order is the mime-apps spec order: each config root (desktop-specific file first,
+    /// then generic) followed by each data root's `applications` directory. The first
+    /// `Default Applications` value that names an installed, eligible desktop ID wins; a listed
+    /// ID that is missing falls through to the next ID and then the next lower-priority file.
+    /// MIME aliases are canonicalized and parent types are tried after the exact type.
     pub fn default_application(&self, mime: &str) -> io::Result<Option<String>> {
         validate_key(mime)?;
-        for root in self
-            .config_dirs
-            .iter()
-            .cloned()
-            .chain(self.data_dirs.iter().map(|p| p.join("applications")))
-        {
-            for name in self.mimeapps_names() {
-                match fs::read_to_string(root.join(name)) {
-                    Ok(text) => {
-                        if let Some(id) = value(&text, "Default Applications", mime)
-                            .and_then(|v| v.split(';').find(|s| !s.is_empty()))
-                        {
-                            return Ok(Some(id.to_owned()));
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(None)
+        let graph = self.mime_graph();
+        let layers = self.mimeapps_layers()?;
+        let entries = self.installed_entries(&graph)?;
+        Ok(default_for_mime(mime, &layers, &graph, &entries))
     }
 
-    /// First configured default for each of `mimes`, reading each `mimeapps.list` once.
+    /// Effective default for each of `mimes`, reading every `mimeapps.list` once.
     ///
-    /// Precedence matches [`Self::default_application`]: the first file (root then desktop-specific
-    /// name) that names a MIME type wins. Missing types are absent from the result.
+    /// Precedence and fallback match [`Self::default_application`]. Missing types are absent
+    /// from the result.
     pub fn default_map(&self, mimes: &[&str]) -> io::Result<BTreeMap<String, String>> {
         for mime in mimes {
             validate_key(mime)?;
         }
-        let mut found: BTreeMap<String, String> = BTreeMap::new();
-        for root in self
-            .config_dirs
-            .iter()
-            .cloned()
-            .chain(self.data_dirs.iter().map(|p| p.join("applications")))
-        {
-            for name in self.mimeapps_names() {
-                match fs::read_to_string(root.join(name)) {
-                    Ok(text) => {
-                        for mime in mimes {
-                            if found.contains_key(*mime) {
-                                continue;
-                            }
-                            if let Some(id) = value(&text, "Default Applications", mime)
-                                .and_then(|v| v.split(';').find(|s| !s.is_empty()))
-                            {
-                                found.insert((*mime).to_owned(), id.to_owned());
-                            }
-                        }
-                        if found.len() == mimes.len() {
-                            return Ok(found);
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+        let graph = self.mime_graph();
+        let layers = self.mimeapps_layers()?;
+        let entries = self.installed_entries(&graph)?;
+        let mut found = BTreeMap::new();
+        for mime in mimes {
+            if let Some(id) = default_for_mime(mime, &layers, &graph, &entries) {
+                found.insert((*mime).to_owned(), id);
             }
         }
         Ok(found)
@@ -323,13 +282,105 @@ impl ApplicationSettings {
             .chain(std::iter::once("mimeapps.list".to_owned()))
     }
 
+    /// Every `mimeapps.list` layer in precedence order, each read once.
+    fn mimeapps_layers(&self) -> io::Result<Vec<MimeappsLayer>> {
+        let mut layers = Vec::new();
+        for (dir, root) in self
+            .config_dirs
+            .iter()
+            .cloned()
+            .chain(self.data_dirs.iter().map(|p| p.join("applications")))
+            .enumerate()
+        {
+            for (name, desktop_specific) in self.mimeapps_files() {
+                match fs::read_to_string(root.join(name)) {
+                    Ok(text) => layers.push(MimeappsLayer {
+                        text,
+                        desktop_specific,
+                        dir,
+                    }),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(layers)
+    }
+
+    fn mimeapps_files(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.desktops
+            .iter()
+            .filter(|d| valid_desktop_name(d))
+            .map(|d| (format!("{d}-mimeapps.list"), true))
+            .chain(std::iter::once(("mimeapps.list".to_owned(), false)))
+    }
+
     /// Persist a user-level default without disturbing unrelated associations.
+    ///
+    /// The target is the user file that actually owns this MIME type's effective precedence:
+    /// an existing desktop-specific override is never shadowed by a generic write, and a
+    /// generic entry is updated in place when no desktop-specific one exists. The file is
+    /// re-read and merged on a concurrent external edit, and a symlink target is refused.
     pub fn set_default_application(&self, mime: &str, id: &str) -> io::Result<()> {
         validate_key(mime)?;
         if !valid_desktop_id(id) {
             return Err(invalid("invalid desktop id"));
         }
-        // Desktop-specific user files outrank generic mimeapps.list.
+        let path = self.default_write_path(mime)?;
+        refuse_symlink(&path)?;
+        let expected = format!("{id};");
+        for _ in 0..3 {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e),
+            };
+            if default_lists(&text, mime, id) {
+                return self.verify_default(mime, id);
+            }
+            let updated =
+                set_value(&text, "Default Applications", mime, &expected).map_err(invalid)?;
+            atomic_write(&path, &updated)?;
+            // Re-read the effective file: a competing writer between our read and rename is
+            // merged by the next pass instead of being silently overwritten.
+            let after = match fs::read_to_string(&path) {
+                Ok(after) => after,
+                Err(e) => return Err(e),
+            };
+            if default_lists(&after, mime, id) {
+                return self.verify_default(mime, id);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "mimeapps.list changed concurrently",
+        ))
+    }
+
+    /// Re-read the whole XDG chain: a write that a higher-priority file still shadows is an
+    /// error, never reported as success.
+    fn verify_default(&self, mime: &str, id: &str) -> io::Result<()> {
+        if self.default_application(mime)?.as_deref() == Some(id) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "mimeapps.list write did not become the effective default",
+            ))
+        }
+    }
+
+    /// User-scope file that owns `mime`'s effective default, or the highest-precedence new file.
+    fn default_write_path(&self, mime: &str) -> io::Result<PathBuf> {
+        let home = self.config_home()?;
+        for name in self.mimeapps_names() {
+            let path = home.join(&name);
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if value(&text, "Default Applications", mime).is_some() {
+                return Ok(path);
+            }
+        }
         let name = self
             .desktops
             .iter()
@@ -338,15 +389,7 @@ impl ApplicationSettings {
                 || "mimeapps.list".to_owned(),
                 |d| format!("{d}-mimeapps.list"),
             );
-        let path = self.config_home()?.join(name);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e),
-        };
-        let text =
-            set_value(&text, "Default Applications", mime, &format!("{id};")).map_err(invalid)?;
-        atomic_write(&path, &text)
+        Ok(home.join(name))
     }
 
     pub(crate) fn config_home(&self) -> io::Result<&Path> {
@@ -379,6 +422,11 @@ impl ApplicationSettings {
             for name in self.mimeapps_names() {
                 paths.push(applications.join(name));
             }
+            // Alias and subclass tables decide MIME inheritance, so a change there must move
+            // the stamp that guards the cached resolver output.
+            let mime = root.join("mime");
+            paths.push(mime.join("aliases"));
+            paths.push(mime.join("subclasses"));
         }
         XdgWatch(paths)
     }
@@ -447,11 +495,387 @@ fn valid_desktop_id(id: &str) -> bool {
         && id != ".desktop"
 }
 
+/// A media type is `type/subtype` with no separators, whitespace or line breaks.
+fn valid_mime_type(mime: &str) -> bool {
+    let Some((top, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    !top.is_empty()
+        && !sub.is_empty()
+        && !sub.contains('/')
+        && top.bytes().chain(sub.bytes()).all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                )
+        })
+}
+
 fn validate_key(key: &str) -> io::Result<()> {
-    if key.is_empty() || key.contains(['\n', '\r', '=', '\0']) {
-        Err(invalid("invalid MIME type"))
-    } else {
+    if valid_mime_type(key) {
         Ok(())
+    } else {
+        Err(invalid("invalid MIME type"))
+    }
+}
+
+/// One `mimeapps.list` file in precedence order. `dir` is the combined root index used to
+/// compare a `Removed Associations` rule against the desktop file that declared a handler.
+struct MimeappsLayer {
+    text: String,
+    desktop_specific: bool,
+    dir: usize,
+}
+
+/// Shared MIME alias and subclass tables from `$XDG_DATA_DIRS/mime`.
+#[derive(Debug, Default)]
+struct MimeGraph {
+    aliases: BTreeMap<String, String>,
+    parents: BTreeMap<String, Vec<String>>,
+}
+
+/// One installed desktop entry that can handle MIME types.
+struct InstalledEntry {
+    handler: InstalledHandler,
+    /// Combined root index of the data directory that owns this file (config roots first).
+    owner: usize,
+    declared: BTreeSet<String>,
+}
+
+impl ApplicationSettings {
+    fn mime_graph(&self) -> MimeGraph {
+        let mut graph = MimeGraph::default();
+        for root in &self.data_dirs {
+            let mime = root.join("mime");
+            if let Ok(text) = fs::read_to_string(mime.join("aliases")) {
+                for line in text.lines().map(str::trim) {
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let Some((alias, canonical)) = line.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let canonical = canonical.trim();
+                    if valid_mime_type(alias)
+                        && valid_mime_type(canonical)
+                        && !graph.aliases.contains_key(alias)
+                    {
+                        graph.aliases.insert(alias.to_owned(), canonical.to_owned());
+                    }
+                }
+            }
+            if let Ok(text) = fs::read_to_string(mime.join("subclasses")) {
+                for line in text.lines().map(str::trim) {
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let Some((subclass, parent)) = line.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let parent = parent.trim();
+                    if !valid_mime_type(subclass) || !valid_mime_type(parent) {
+                        continue;
+                    }
+                    let parents = graph.parents.entry(subclass.to_owned()).or_default();
+                    if !parents.iter().any(|existing| existing.as_str() == parent) {
+                        parents.push(parent.to_owned());
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    fn installed_entries(&self, graph: &MimeGraph) -> io::Result<Vec<InstalledEntry>> {
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        for (index, root) in self.data_dirs.iter().enumerate() {
+            let files = match fs::read_dir(root.join("applications")) {
+                Ok(files) => files,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for file in files {
+                let file = file?;
+                let Some(id) = file.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !valid_desktop_id(&id) || seen.contains(&id) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(file.path()) else {
+                    continue;
+                };
+                // A readable higher-priority file decides the ID even when it is hidden:
+                // the ID is masked, never revived from a lower root. An unreadable file
+                // does not mask a usable lower-priority entry.
+                seen.insert(id.clone());
+                if value(&text, "Desktop Entry", "Hidden") == Some("true")
+                    || !desktop_eligible(&text)
+                {
+                    continue;
+                }
+                let declared: BTreeSet<String> = desktop_mimes(&text)
+                    .into_iter()
+                    .map(|mime| canonical_mime(graph, &mime))
+                    .collect();
+                let name = value(&text, "Desktop Entry", "Name")
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&id)
+                    .to_owned();
+                entries.push(InstalledEntry {
+                    handler: InstalledHandler {
+                        id,
+                        name,
+                        mimes: declared.iter().cloned().collect(),
+                    },
+                    owner: self.config_dirs.len() + index,
+                    declared,
+                });
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// `TryExec`/`DBusActivatable` eligibility: a DBus-activated entry may omit `Exec`.
+fn desktop_eligible(text: &str) -> bool {
+    if value(text, "Desktop Entry", "Type").is_some_and(|kind| kind != "Application") {
+        return false;
+    }
+    if let Some(program) = value(text, "Desktop Entry", "TryExec")
+        && !try_exec_available(program)
+    {
+        return false;
+    }
+    value(text, "Desktop Entry", "DBusActivatable") == Some("true")
+        || value(text, "Desktop Entry", "Exec").is_some_and(|exec| !exec.trim().is_empty())
+}
+
+fn try_exec_available(program: &str) -> bool {
+    let program = program.trim();
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return is_executable(Path::new(program));
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| is_executable(&dir.join(program)))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn desktop_mimes(text: &str) -> Vec<String> {
+    value(text, "Desktop Entry", "MimeType")
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|mime| valid_mime_type(mime))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn canonical_mime(graph: &MimeGraph, mime: &str) -> String {
+    let mut current = mime;
+    for _ in 0..8 {
+        match graph.aliases.get(current) {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    current.to_owned()
+}
+
+/// Exact MIME type first, then its parent types breadth-first (bounded, cycle-safe).
+fn mime_lineage(graph: &MimeGraph, mime: &str) -> Vec<String> {
+    let canonical = canonical_mime(graph, mime);
+    let mut lineage = vec![canonical.clone()];
+    let mut seen: BTreeSet<String> = lineage.iter().cloned().collect();
+    let mut index = 0;
+    while index < lineage.len() && lineage.len() < 32 {
+        let current = lineage[index].clone();
+        index += 1;
+        if let Some(parents) = graph.parents.get(&current) {
+            for parent in parents {
+                let parent = canonical_mime(graph, parent);
+                if seen.insert(parent.clone()) {
+                    lineage.push(parent);
+                }
+            }
+        }
+    }
+    lineage
+}
+
+#[derive(Default)]
+struct Associations {
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+fn associations(text: &str, mime: &str) -> Associations {
+    let mut changes = Associations::default();
+    let mut group = "";
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            group = &line[1..line.len() - 1];
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != mime {
+            continue;
+        }
+        let destination = match group {
+            "Added Associations" => &mut changes.added,
+            "Removed Associations" => &mut changes.removed,
+            _ => continue,
+        };
+        destination.extend(
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|id| valid_desktop_id(id))
+                .map(str::to_owned),
+        );
+    }
+    changes
+}
+
+/// MIME keys named by any generic association group.
+fn association_mimes(layers: &[MimeappsLayer]) -> BTreeSet<String> {
+    let mut mimes = BTreeSet::new();
+    for layer in layers.iter().filter(|layer| !layer.desktop_specific) {
+        let mut group = "";
+        for line in layer.text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                group = &line[1..line.len() - 1];
+                continue;
+            }
+            if matches!(group, "Added Associations" | "Removed Associations")
+                && let Some((key, _)) = line.split_once('=')
+                && valid_mime_type(key.trim())
+            {
+                mimes.insert(key.trim().to_owned());
+            }
+        }
+    }
+    mimes
+}
+
+fn ordered_handlers(
+    mime: &str,
+    entries: &[InstalledEntry],
+    layers: &[MimeappsLayer],
+    graph: &MimeGraph,
+) -> Vec<InstalledHandler> {
+    let lineage = mime_lineage(graph, mime);
+    let by_id: BTreeMap<&str, &InstalledEntry> = entries
+        .iter()
+        .map(|entry| (entry.handler.id.as_str(), entry))
+        .collect();
+    let declared: Vec<(&str, usize)> = entries
+        .iter()
+        .filter(|entry| lineage.iter().any(|mime| entry.declared.contains(mime)))
+        .map(|entry| (entry.handler.id.as_str(), entry.owner))
+        .collect();
+    let mut removed = BTreeSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for layer in layers.iter().filter(|layer| !layer.desktop_specific) {
+        for candidate in &lineage {
+            let rules = associations(&layer.text, candidate);
+            for id in rules.removed {
+                // A lower-priority rule cannot remove a handler from a higher-priority file.
+                if declared
+                    .iter()
+                    .any(|(declared_id, owner)| *declared_id == id.as_str() && *owner >= layer.dir)
+                {
+                    removed.insert(id.clone());
+                    order.retain(|existing| existing != &id);
+                }
+            }
+            for id in rules.added {
+                if !removed.contains(&id) && !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+        }
+    }
+    for (id, _) in declared {
+        if !removed.contains(id) && !order.iter().any(|existing| existing.as_str() == id) {
+            order.push(id.to_owned());
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| by_id.get(id.as_str()).map(|entry| entry.handler.clone()))
+        .collect()
+}
+
+fn default_for_mime(
+    mime: &str,
+    layers: &[MimeappsLayer],
+    graph: &MimeGraph,
+    entries: &[InstalledEntry],
+) -> Option<String> {
+    let installed: BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry.handler.id.as_str())
+        .collect();
+    // Highest-priority well-formed ID is the last resort: a configured default whose
+    // desktop file has not been installed yet is still reported instead of silently lost.
+    let mut configured = None;
+    for candidate in mime_lineage(graph, mime) {
+        for layer in layers {
+            let Some(value) = value(&layer.text, "Default Applications", &candidate) else {
+                continue;
+            };
+            for id in value.split(';').map(str::trim).filter(|id| !id.is_empty()) {
+                if !valid_desktop_id(id) {
+                    continue;
+                }
+                if installed.contains(id) {
+                    return Some(id.to_owned());
+                }
+                configured.get_or_insert_with(|| id.to_owned());
+            }
+        }
+    }
+    configured
+}
+
+/// True when the first non-empty ID of the key is `id`, matching what the resolver reads.
+fn default_lists(text: &str, mime: &str, id: &str) -> bool {
+    value(text, "Default Applications", mime).and_then(|list| {
+        list.split(';')
+            .map(str::trim)
+            .find(|entry| !entry.is_empty())
+    }) == Some(id)
+}
+
+fn refuse_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(invalid("refusing to write through a symlink"))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

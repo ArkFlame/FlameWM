@@ -164,8 +164,11 @@ pub(super) fn startup_identity_for_target(
     target: &std::ffi::OsStr,
 ) -> Option<(String, String, String)> {
     use std::sync::{Mutex, OnceLock};
-    static DEFAULTS: OnceLock<Mutex<std::collections::BTreeMap<String, Option<String>>>> =
-        OnceLock::new();
+    /// A default changed by another process must be seen without restarting the session.
+    const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    static DEFAULTS: OnceLock<
+        Mutex<std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>>,
+    > = OnceLock::new();
     let target_text = target.to_str();
     let mime = if let Some((scheme, _)) = target_text.and_then(|value| value.split_once("://")) {
         if scheme.is_empty()
@@ -214,10 +217,18 @@ pub(super) fn startup_identity_for_target(
         }
     };
     let defaults = DEFAULTS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
-    let cached = { defaults.lock().ok()?.get(&mime).cloned() };
+    let now = std::time::Instant::now();
+    let cached = {
+        let guard = defaults.lock().ok()?;
+        match guard.get(&mime) {
+            Some((id, at)) if now.saturating_duration_since(*at) < DEFAULT_TTL => Some(id.clone()),
+            _ => None,
+        }
+    };
     let desktop_id = if let Some(id) = cached {
         id
     } else {
+        // The lock is released while the query runs: it may spawn a process.
         let id = short_command_output(
             "xdg-mime",
             &[
@@ -226,17 +237,33 @@ pub(super) fn startup_identity_for_target(
                 std::ffi::OsStr::new(&mime),
             ],
         );
-        defaults.lock().ok()?.insert(mime, id.clone());
+        defaults.lock().ok()?.insert(mime, (id.clone(), now));
         id
     }?;
     let id = DesktopAppId::new(desktop_id);
-    let mut catalog = shared_application_catalog().current();
-    if catalog.find(&id).is_err() {
+    let mut entry = shared_application_catalog()
+        .current()
+        .find(&id)
+        .ok()
+        .cloned();
+    if entry.is_none() {
         // Opener-miss trigger: the default handler may be installed after the last read.
         let _ = refresh_installed_applications_if_changed();
-        catalog = shared_application_catalog().current();
+        entry = shared_application_catalog()
+            .current()
+            .find(&id)
+            .ok()
+            .cloned();
     }
-    let entry = catalog.find(&id).ok()?;
+    // The launcher view hides `NoDisplay` entries, but a user-selected default is still a
+    // valid handler: the chooser view of the same catalog resolves its startup identity.
+    let entry = entry.or_else(|| {
+        ApplicationCatalog::discover_file_handlers()
+            .ok()?
+            .find(&id)
+            .ok()
+            .cloned()
+    })?;
     Some((
         entry.application.name.clone(),
         if entry.application.icon_name.is_empty() {
