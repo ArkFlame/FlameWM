@@ -228,6 +228,10 @@ pub(super) struct Application {
     cpu_sort_keys: HashMap<u32, (u64, f64)>,
     /// Alternate map retains the previous allocation while the current sample's keys are rebuilt.
     cpu_sort_keys_next: HashMap<u32, (u64, f64)>,
+    /// CPU sort key of each snapshot process, indexed like `snapshot.processes`. The comparator
+    /// reads this slice instead of hashing the PID map twice per comparison; capacity is kept
+    /// across samples.
+    cpu_keys: Vec<f64>,
     /// Lowercased copy of `query`, and the query text it was folded from. Refolded only when the
     /// query text changes, so a sample taken while a search is active copies no string.
     folded_query: String,
@@ -284,6 +288,7 @@ impl Application {
             hits_dirty: true,
             cpu_sort_keys: HashMap::new(),
             cpu_sort_keys_next: HashMap::new(),
+            cpu_keys: Vec::new(),
             folded_query: String::new(),
             folded_source: String::new(),
             graph_rasters: [
@@ -376,11 +381,21 @@ impl Application {
         let sort = self.sort;
         let descending = self.descending;
         let processes = &self.snapshot.processes;
+        let query = self.folded_query.as_str();
+        self.hits.clear();
         // Ping-pong the maps: prior keys remain available for hysteresis, while the cleared
         // alternate reuses its capacity. Exited PIDs drop out without allocating a map per sample.
+        // The same pass also builds the filtered hit list and, for a CPU sort, the per-process
+        // key slice the comparator reads: no second walk of the snapshot and no PID hash lookup
+        // per comparison.
+        let cpu_sort = sort == Sort::Cpu;
         let mut cpu_sort_keys = std::mem::take(&mut self.cpu_sort_keys_next);
         cpu_sort_keys.clear();
-        for process in processes {
+        self.cpu_keys.clear();
+        if cpu_sort {
+            self.cpu_keys.reserve(processes.len());
+        }
+        for (index, process) in processes.iter().enumerate() {
             let cpu = match self.cpu_sort_keys.get(&process.pid) {
                 Some(&(start, cpu))
                     if start == process.start
@@ -391,29 +406,27 @@ impl Application {
                 _ => process.cpu,
             };
             cpu_sort_keys.insert(process.pid, (process.start, cpu));
+            if cpu_sort {
+                self.cpu_keys.push(cpu);
+            }
+            if process_matches(process, query) {
+                self.hits.push(index);
+            }
         }
         self.cpu_sort_keys_next = std::mem::replace(&mut self.cpu_sort_keys, cpu_sort_keys);
-        let query = self.folded_query.as_str();
-        self.hits.clear();
-        self.hits.extend(
-            processes
-                .iter()
-                .enumerate()
-                .filter(|(_, process)| process_matches(process, query))
-                .map(|(index, _)| index),
-        );
         // The sampler hands processes over in ascending pid order. If that order already satisfies
         // the selected sort, sorting cannot change it, so skip the O(n log n) pass; the check walks
         // the list once and stops at the first inversion in the usual (pid-ordered) case.
+        let cpu_keys = &self.cpu_keys;
         let compare = |&ai: &usize, &bi: &usize| {
             let a = &processes[ai];
             let b = &processes[bi];
             let order = match sort {
-                Sort::Cpu => self
-                    .cpu_sort_keys
-                    .get(&a.pid)
-                    .map_or(a.cpu, |key| key.1)
-                    .total_cmp(&self.cpu_sort_keys.get(&b.pid).map_or(b.cpu, |key| key.1)),
+                Sort::Cpu => cpu_keys
+                    .get(ai)
+                    .copied()
+                    .unwrap_or(a.cpu)
+                    .total_cmp(&cpu_keys.get(bi).copied().unwrap_or(b.cpu)),
                 Sort::Memory => a.rss_kib.cmp(&b.rss_kib),
                 Sort::Pid => a.pid.cmp(&b.pid),
                 // Folded in the comparator, so a name sort copies no `String` per process.
