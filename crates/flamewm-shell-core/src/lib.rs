@@ -86,8 +86,11 @@ pub const AUDIO_POPOVER_SIZE: Size = Size::new(459, 460);
 pub const MEDIA_POPOVER_SIZE: Size = Size::new(276, 80);
 /// Network popup: 461x453 logical px (matches ui/shell/network.html root).
 pub const NETWORK_POPOVER_SIZE: Size = Size::new(461, 453);
-/// Battery popup: 300x132 logical px (matches ui/shell/battery.html root).
-pub const BATTERY_POPOVER_SIZE: Size = Size::new(300, 132);
+/// Battery popup: 300x184 logical px (matches ui/shell/battery.html:10 root).
+///
+/// The runtime sizes the battery surface from the decoded document, so this
+/// value is an oracle only; it still tracks the CSS declaration.
+pub const BATTERY_POPOVER_SIZE: Size = Size::new(300, 184);
 /// Weather popup: 300x320 logical px (matches ui/shell/weather.html root).
 pub const WEATHER_POPOVER_SIZE: Size = Size::new(300, 320);
 /// AI usage card: two provider rows with a percent bar, reset text and last-updated line.
