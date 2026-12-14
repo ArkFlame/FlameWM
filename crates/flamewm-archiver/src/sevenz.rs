@@ -1051,6 +1051,14 @@ fn stage_and_move(
         archive.as_os_str().to_owned(),
     ];
     run(tool, &args, None, cancel)?;
+    // Last cancel point after the tool exits: `run` reports the child's success even when a
+    // cancel arrived during its final phase, so without this check a cancelled call would
+    // still prune and scan the stage, and with nothing to move would report success. The move
+    // loop below re-checks before every rename; this one also skips that work and leaves the
+    // destination untouched, while `StageGuard` cleans the stage on the error return.
+    if cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
 
     let mut skipped = 0usize;
     prune(stage, &mut skipped)?;
@@ -1220,6 +1228,14 @@ fn create_with(
     if let Err(err) = run(tool, &args, Some(&parent), cancel) {
         let _ = fs::remove_file(&partial);
         return Err(err);
+    }
+    // Last cancel point before publish: `run` reports the child's success even when a cancel
+    // arrived during its final phase, and the archive must never publish once cancelled. The
+    // partial is complete but unwanted here, so the armed `PartialGuard` removes it on return,
+    // exactly like the `Err` arms below.
+    if cancel.is_cancelled() {
+        let _ = fs::remove_file(&partial);
+        return Err(ArchiveError::Cancelled);
     }
     // The tool closed `.partial` on exit, but nothing syncs it, so a crash
     // could zero-fill a renamed archive. Sync before rename (fatal on
