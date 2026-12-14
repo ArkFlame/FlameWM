@@ -491,6 +491,7 @@ mod tests {
                 width: self.width,
                 height: self.height,
                 rgba: vec![self.fill; len],
+                captured_at: std::time::Instant::now(),
             })
         }
     }

@@ -975,6 +975,7 @@ mod tests {
             width: 4,
             height: 4,
             rgba: vec![0; 4 * 4 * 4],
+            captured_at: std::time::Instant::now(),
         };
         let outside = Rect {
             x: 10,

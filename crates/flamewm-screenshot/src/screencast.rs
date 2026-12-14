@@ -953,6 +953,7 @@ mod owner_tests {
                 width: 2,
                 height: 2,
                 rgba: vec![7; 16],
+                captured_at: Instant::now(),
             })
         }
     }

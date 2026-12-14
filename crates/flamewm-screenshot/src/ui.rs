@@ -563,6 +563,7 @@ pub fn fit(image: &Image, width: u32, height: u32) -> Option<Image> {
         width,
         height,
         rgba,
+        captured_at: image.captured_at,
     })
 }
 
@@ -1289,6 +1290,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![200, 100, 51, 255],
+            captured_at: Instant::now(),
         };
         let mut packed = [0; 4];
         pack_rows(
@@ -1313,6 +1315,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![1, 1, 1, 255, 9, 9, 9, 255],
+            captured_at: Instant::now(),
         };
         assert!(fit(&image, 2, 1).is_none());
         let up = fit(&image, 4, 1).expect("resampled");
@@ -1371,6 +1374,7 @@ mod tests {
             width: 4,
             height: 4,
             rgba: vec![200u8, 100, 50, 255].repeat(16),
+            captured_at: Instant::now(),
         };
         let layout = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
         let mut shown = vec![0; 64];
@@ -1416,6 +1420,7 @@ mod memory_tests {
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 18, 52, 86,
                 255, 171, 205, 239, 255,
             ],
+            captured_at: Instant::now(),
         };
         for little in [true, false] {
             let mut all = vec![0xaa; 12 * 3];
@@ -1470,6 +1475,7 @@ mod memory_tests {
             width: 2,
             height: 1,
             rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            captured_at: Instant::now(),
         };
         let mut output = vec![0; 4];
         pack_rows(
