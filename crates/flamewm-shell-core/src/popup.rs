@@ -254,13 +254,17 @@ fn clamp_start(pos: i32, len: i32, area_pos: i32, area_end: i32) -> i32 {
     }
 }
 
-/// Bottom-pinned Start action row footprint: `.start-search` height (45px)
-/// plus its 6px bottom margin (`ui/shell/flamewm.css`:
-/// `.start-search { height:45px; margin:0px 6px 6px 6px; }`). That row is the
-/// last child of `.start-left-pane` (`justify-content:flex-end`), so it always
-/// sits on the popup's bottom edge; a capped Start surface keeps at least this
-/// extent whenever the work area allows it, so the row stays reachable.
-pub const START_ACTION_ROW_HEIGHT: i32 = 51;
+/// Start action row footprint: the `.start-search` row plus the vertical
+/// padding it stacks inside. Source: `ui/shell/start.html` puts
+/// `#start-search-field.start-search` as the last child of `#start-left-pane`;
+/// `ui/shell/flamewm.css` gives `.start-search { height:45px; padding:0px 4px; }`
+/// (no vertical padding, no margin) and `.start-left-pane { padding:5px; }`.
+/// The layout engine resolves `height`/`padding` as one border box (no separate
+/// border inset; borders are paint-only), so the row needs
+/// `5 (pane top) + 45 (row) + 5 (pane bottom) = 55` px. The pane scrolls, but a
+/// capped Start surface keeps at least this extent (never more than the work
+/// area) so the row fits without depending on scroll.
+pub const START_ACTION_ROW_HEIGHT: i32 = 55;
 
 /// Bounded small-work-area fallback for [`fitted_start_placement`] (A12-2).
 ///
