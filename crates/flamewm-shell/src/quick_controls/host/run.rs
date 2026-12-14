@@ -83,21 +83,22 @@ fn arm_calendar_midnight(
     state: &std::rc::Rc<std::cell::RefCell<HostState>>,
     handle: &flamewm_reactor::ReactorHandle,
 ) {
-    // One clock read backs both the recorded day and the delay: two reads could straddle
-    // midnight and record yesterday with a full day's delay, with no later self-correction.
     use chrono::Datelike as _;
-    let now = chrono::Local::now();
-    let generation = {
+    let (generation, now) = {
         let mut host = state.borrow_mut();
         // An existing arm is left alone even across a wall-clock jump: its callback owns the
         // date-change reprojection and the re-arm, so replacing it here would silently move the
-        // wake to the following midnight and leave the open popup stale all day.
+        // wake to the following midnight and leave the open popup stale all day. Checked before
+        // the clock read: this runs on every frame while the calendar is open.
         if host.calendar_day.is_some() {
             return;
         }
+        // One clock read backs both the recorded day and the delay: two reads could straddle
+        // midnight and record yesterday with a full day's delay, with no later self-correction.
+        let now = chrono::Local::now();
         host.calendar_day = Some((now.year(), now.month() as u8, now.day() as u8));
         host.calendar_midnight = host.calendar_midnight.wrapping_add(1);
-        host.calendar_midnight
+        (host.calendar_midnight, now)
     };
     let delay = Duration::from_millis(ms_until_next_local_midnight(now).max(1));
     let timer_state = std::rc::Rc::clone(state);
