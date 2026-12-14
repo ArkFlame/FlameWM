@@ -625,8 +625,11 @@ impl SurfaceController {
                 // un-clipped frame in front of the dock for one X server composite.
                 // Finish the unmap at the server BEFORE restoring a full mask. The
                 // earlier XFlush-only path could expose a final full-size composite
-                // between the mask reset and the next paint/compositor turn.
-                unsafe { XUnmapWindow(display, window) };
+                // between the mask reset and the next paint/compositor turn. The
+                // checked status only inspects the queued request, so the XSync
+                // below still orders the unmap before the shape restore.
+                let unmap_status = unsafe { XUnmapWindow(display, window) };
+                x_request_checked(unmap_status, "XUnmapWindow")?;
                 unsafe { XSync(display, 0) };
                 instance.shown = false;
                 instance.slide_drawn = None;
