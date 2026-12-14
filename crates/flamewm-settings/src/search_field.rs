@@ -315,13 +315,23 @@ impl SearchNeedle {
             .enumerate()
             .map(|(index, (slug, _, _))| {
                 let fields = self.field_match_count(slug);
-                let nav = crate::nav::nav_page_matches_at(index, &self.folded);
+                let nav = self.nav_matches_at(index);
                 NavMatch {
                     visible: nav || fields > 0,
                     count: fields.max(usize::from(nav)),
                 }
             })
             .collect()
+    }
+
+    /// All-words nav match, mirroring `field_match_count`: every query word must appear in the
+    /// page title or one of its keywords, in any order ("screen lock" finds "Lock Screen").
+    /// A single word is exactly the old whole-needle substring check; an empty query matches
+    /// every page, as the empty needle did.
+    fn nav_matches_at(&self, index: usize) -> bool {
+        self.words
+            .iter()
+            .all(|word| crate::nav::nav_page_matches_at(index, word))
     }
 
     /// First matching page in sidebar row order: the row Enter opens.
