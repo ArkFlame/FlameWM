@@ -10,7 +10,7 @@ mod ui_state;
 use app::Application;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -93,6 +93,31 @@ enum WorkerMsg {
 
 /// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
 /// network rates are deltas over the real elapsed time, so a longer gap only coarsens the graphs.
+/// Sends queued action results without ever blocking the sampler. A full result
+/// channel keeps the message queued for the next loop turn instead of dropping
+/// the only feedback for an already-executed kill/renice; a disconnected UI
+/// discards the queue because nobody remains to read it.
+fn flush_pending_results(
+    result_tx: &mpsc::SyncSender<String>,
+    pending: &mut VecDeque<String>,
+) -> bool {
+    let mut sent = false;
+    while let Some(message) = pending.front() {
+        match result_tx.try_send(message.clone()) {
+            Ok(()) => {
+                pending.pop_front();
+                sent = true;
+            }
+            Err(mpsc::TrySendError::Full(_)) => break,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                pending.clear();
+                break;
+            }
+        }
+    }
+    sent
+}
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -180,6 +205,7 @@ pub fn run() -> Result<(), String> {
             // `collect_gated` and only this thread's recv loop writes it). `None` until the
             // UI paints a non-empty viewport, preserving the all-details-needed behavior.
             let mut visible_pids: Option<HashSet<u32>> = None;
+            let mut pending_results: VecDeque<String> = VecDeque::new();
             'sampler: while active.load(Ordering::Relaxed) {
                 // Obscured: sleep with no timer until uncovered. Visible: sample at once.
                 if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
@@ -189,6 +215,11 @@ pub fn run() -> Result<(), String> {
                 // flag so an obscured/minimized window pays no `/proc` pass on that race.
                 if worker_hidden.load(Ordering::Relaxed) {
                     continue;
+                }
+                // Retry results an earlier full channel deferred; wake the UI again
+                // only when this turn actually delivered one.
+                if flush_pending_results(&result_tx, &mut pending_results) {
+                    let _ = writer.write(&[1]);
                 }
                 // Drain, in channel order, everything queued during the previous walk (or
                 // while parked hidden, where the sleep loop never drains the channel) before
@@ -207,7 +238,8 @@ pub fn run() -> Result<(), String> {
                             visible_pids = Some(pids.into_iter().collect());
                         }
                         Ok(WorkerMsg::Action(command)) => {
-                            let _ = result_tx.try_send(command.execute());
+                            pending_results.push_back(command.execute());
+                            let _ = flush_pending_results(&result_tx, &mut pending_results);
                             let _ = writer.write(&[1]);
                         }
                         Ok(
@@ -272,7 +304,8 @@ pub fn run() -> Result<(), String> {
                         // Process operations may block, but only on this sampler worker.
                         // The caller-selected PID/start-time pair is checked by the operation.
                         Ok(WorkerMsg::Action(command)) => {
-                            let _ = result_tx.try_send(command.execute());
+                            pending_results.push_back(command.execute());
+                            let _ = flush_pending_results(&result_tx, &mut pending_results);
                             let _ = writer.write(&[1]);
                         }
                         // A hide interrupts the wait at once and parks with no timer; an uncover
