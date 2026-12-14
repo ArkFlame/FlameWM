@@ -405,29 +405,47 @@ pub fn run() -> Result<(), String> {
     let live_settings = Rc::new(Cell::new(false));
     let live_settings_watcher = Rc::clone(&live_settings);
     let live_settings_wake = Rc::clone(&live_settings);
-    let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
-        .ok()
-        .map(|signals| {
+    // No retry is possible from either failure path below and neither may fail
+    // silently: the reactor polls the fd handed over here, and a callback cannot
+    // swap in the different fd a reconnect would produce. Retrying `on_ready`
+    // after it fails would also spin on a dead connection's EOF-readable fd.
+    // So both failures keep the initial snapshot for the session, stated once:
+    // the theme/backdrop then never follow later settings changes.
+    let settings = match ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)) {
+        Ok(signals) => {
             let fd = signals.watch().fd;
-            (
+            Some((
                 fd,
                 Box::new(move || {
-                    if signals
-                        .on_ready(|signal| {
-                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                                live_settings_watcher.set(true);
-                                *settings_incoming.borrow_mut() = Some(snapshot);
+                    match signals.on_ready(|signal| {
+                        if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                            live_settings_watcher.set(true);
+                            *settings_incoming.borrow_mut() = Some(snapshot);
+                        }
+                    }) {
+                        Ok(_) => UiWakeDrain::Keep,
+                        Err(error) => {
+                            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                            if WARNED.set(()).is_ok() {
+                                eprintln!(
+                                    "flamewm-task-manager: settings watcher stopped: {error}; \
+                                     theme stays at the initial snapshot"
+                                );
                             }
-                        })
-                        .is_ok()
-                    {
-                        UiWakeDrain::Keep
-                    } else {
-                        UiWakeDrain::Retire
+                            UiWakeDrain::Retire
+                        }
                     }
                 }) as Box<dyn FnMut() -> UiWakeDrain>,
-            )
-        });
+            ))
+        }
+        Err(error) => {
+            eprintln!(
+                "flamewm-task-manager: settings watcher could not start: {error}; \
+                 theme stays at the initial snapshot"
+            );
+            None
+        }
+    };
     let fd = reader.as_raw_fd();
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         document,
