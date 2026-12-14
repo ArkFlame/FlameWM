@@ -102,9 +102,15 @@ impl ExplorerApp {
             return;
         };
         let Some(index) = chooser.selected else {
+            self.model.status = if chooser.apps.is_empty() {
+                "No applications available to open this file".into()
+            } else {
+                "Select an application first".into()
+            };
             return;
         };
         let Some(app) = chooser.apps.get(index) else {
+            self.model.status = "Selected application is no longer available".into();
             return;
         };
         let (entry, path, mime, desktop_id) = (
