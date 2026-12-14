@@ -73,6 +73,10 @@ fn create_inner(
     // deleted after pass 1 still fails at `File::open` in the write pass.
     let partial = partial_path(out);
     let spool = spool_path_for(&partial);
+    // Removes the spool on every exit (success, error, and panic unwinding
+    // through `count_and_spool`/`write_walk`, e.g. a writer panic in
+    // `write_one`); the explicit removals below handle the normal paths.
+    let _spool_guard = SpoolGuard(spool.clone());
     let totals = match count_and_spool(inputs, &spool) {
         Ok(totals) => totals,
         Err(err) => return Err(err),
@@ -145,6 +149,16 @@ pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
     Ok(totals)
 }
 
+/// Removes the spool file on drop, mirroring the `.partial` cleanup in
+/// `create_inner`; a no-op (ignored error) when the spool is already gone.
+struct SpoolGuard(PathBuf);
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Spool path next to the `.partial` archive: `.{name}.partial.sources`.
 fn spool_path_for(partial: &Path) -> PathBuf {
     let mut spool = partial.as_os_str().to_owned();
@@ -166,6 +180,8 @@ fn count_and_spool(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals>
 }
 
 fn count_and_spool_inner(inputs: &[PathBuf], spool_path: &Path) -> Result<InputTotals> {
+    // `File::create` truncates any leftover spool from a killed/panicked run,
+    // so a stale spool never blocks a retry to the same destination.
     let mut spool = BufWriter::new(File::create(spool_path)?);
     let mut walk = Walk::new(inputs)?;
     let mut totals = InputTotals {
