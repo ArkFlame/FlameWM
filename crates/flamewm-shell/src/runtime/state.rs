@@ -22,6 +22,13 @@ impl ShellRuntime {
     /// Replace the whole snapshot with a bus bootstrap that arrived after startup (degraded start).
     /// Every projected domain is marked dirty so the next turn repaints from the new data.
     pub fn apply_bootstrap(&mut self, snapshot: ShellSnapshot) {
+        // E393: an equal repeat bootstrap must not churn the held `Rc` or
+        // re-dirty every domain. This path is rare (startup/resync), so the
+        // whole-struct compare (early-exiting on the first differing field)
+        // costs far less than the repaint an unconditional replace forces.
+        if *self.snapshot == snapshot {
+            return;
+        }
         self.snapshot = Rc::new(snapshot);
         self.dirty = ShellDirty {
             windows: true,
@@ -181,9 +188,13 @@ impl ShellRuntime {
     /// Cheap shared handle to the current snapshot (refcount bump, no copy).
     /// Writers use `Rc::make_mut`, so a held handle keeps its original value.
     ///
-    /// Clone-cost audit (E392): `mark_signal` compares the incoming payload
+    /// Clone-cost audit (E392/E393): `mark_signal` compares the incoming payload
     /// against the held field before every `make_mut`, so an unchanged
-    /// repeat signal neither clones nor writes. The only share sites are
+    /// repeat signal neither clones nor writes. The compare is per-field
+    /// (not whole-snapshot), so a changed windows payload never scans the
+    /// panels/tasks lists and vice versa; `apply_bootstrap` likewise
+    /// returns early on an equal snapshot instead of replacing the `Rc`
+    /// and dirtying every domain. The only share sites are
     /// short-lived synchronous locals in the panel and usage projections
     /// (`app/panels.rs`, `app/usage.rs`); no field or async task stores an
     /// `Rc<ShellSnapshot>`, so by the next signal batch the count is back
