@@ -647,7 +647,26 @@ impl SurfaceRuntime {
             apply(&mut UiDocumentView::from_runtime(document, None))
         };
         match result {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                // The Ok arm has the same silent-write hole as the Err arm:
+                // the view exposes the raw document (`runtime_document`),
+                // whose public fields (`document`, `variable_values`,
+                // `text_overrides`) can be written directly without bumping
+                // any revision in `LayoutKey`, so a setter-free Ok closure
+                // could leave a stale layout memo that the next layout query
+                // would hit. Drop only the memo entry here too: liveness was
+                // already proved by `document_mut` above and the closure
+                // holds no handle that can destroy the surface, so the
+                // retained-size probe the Err arm needs is skipped.
+                // `requested_geometry` and `mirror_prune_dirty` stay
+                // untouched, matching the Err arm's live branch. Closures
+                // that only used layout-affecting setters already bust the
+                // key, so their next query recomputes once either way;
+                // paint-only or read-only closures pay that one recompute
+                // instead of risking a stale hit.
+                self.layout_memos.remove(&surface);
+                Ok(value)
+            }
             Err(error) => {
                 // The closure may have mutated the document before failing.
                 // Setter writes bump the revisions in `LayoutKey`, but the
