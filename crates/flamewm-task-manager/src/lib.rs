@@ -133,6 +133,14 @@ fn flush_pending_results(
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
+/// Total budget for the settings worker's connect plus its 250 ms reply call
+/// (`initial_settings`). The control-dbus API bounds only the reply; its
+/// connect (`BusPump::connect` over libdbus) has no timeout variant, so the
+/// join in `run()` is bounded by timing out the receive here instead. A
+/// timed-out inner thread stays parked in that connect until it returns and
+/// then drops its result on the closed channel; at most one such thread
+/// exists per run. Twice the reply timeout covers a normal local connect.
+const SETTINGS_BUDGET: Duration = Duration::from_millis(500);
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
     let text = |key: &str| match snapshot.values.get(key) {
@@ -183,7 +191,18 @@ pub fn run() -> Result<(), String> {
     let settings_worker = std::thread::Builder::new()
         .name("flamewm-taskmgr-settings".into())
         .spawn(move || {
-            let snapshot = initial_settings();
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+            // Detached on purpose: joining this thread would reintroduce the
+            // unbounded connect wait. A refused spawn drops `reply_tx`, so the
+            // receive below fails at once instead of waiting out the budget.
+            let _ = std::thread::Builder::new()
+                .name("flamewm-taskmgr-settings-io".into())
+                .spawn(move || {
+                    let _ = reply_tx.send(initial_settings());
+                });
+            let snapshot = reply_rx
+                .recv_timeout(SETTINGS_BUDGET)
+                .unwrap_or_else(|_| SettingsSnapshot::new(0));
             if settings_tx.try_send(snapshot).is_ok() {
                 let _ = settings_wake.write(&[1]);
             }
@@ -540,9 +559,10 @@ pub fn run() -> Result<(), String> {
             }
         }
     }
-    // The one-shot settings worker's request carries a 250 ms reply timeout
-    // (`initial_settings`), so joining it here keeps `run()` from returning
-    // while it may still be inside that call against a closing socket.
+    // The settings worker waits at most `SETTINGS_BUDGET` for its connect plus
+    // 250 ms reply call, so this join is bounded even if the connect itself
+    // stalls; a timed-out inner connect thread is detached and drops its
+    // result on a closed channel when it eventually returns.
     if let Some(worker) = settings_worker {
         if worker.join().is_err() {
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
