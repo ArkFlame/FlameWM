@@ -65,21 +65,59 @@ const MAX_LISTING_ENTRIES: usize = 1_000_000;
 const LISTING_QUEUE: usize = 64;
 /// Stderr kept for an error message; the rest is drained and dropped.
 const STDERR_CAP: usize = 64 << 10;
+/// Longest a tool probe may run before it is killed and treated as absent. A real binary answers
+/// a bare invocation (help text) far sooner; the bound exists so a hung or fake binary on `PATH`
+/// cannot block the caller forever — `find_tool` has no cancel token, and its `OnceLock` would
+/// also park every other thread waiting on the same probe. Two seconds per name (both names
+/// hung: four, plus one poll interval of overshoot) is the worst case, paid once per process.
+const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Probes one candidate name: spawns it bare (as `status()` did), then poll-waits like
+/// `run_capped` does. Any exit — success or not — counts as present, matching the old
+/// `.status().ok()` semantics; a spawn failure, a `try_wait` error, or a probe still running
+/// past [`TOOL_PROBE_TIMEOUT`] (killed and reaped here) counts as absent, so the next name
+/// is tried.
+fn tool_present(name: &str) -> bool {
+    let mut child = match Command::new(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
+    let mut wait = POLL_FIRST;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(POLL_MAX);
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
 
 /// Finds the first 7z binary on `PATH`. A missing tool is a clear error, never a silent fallback.
 /// The probe runs once per process: listing, extraction and creation all reuse the result.
 fn find_tool() -> Result<PathBuf> {
     static TOOL: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     TOOL.get_or_init(|| {
-        TOOL_NAMES.iter().find_map(|name| {
-            Command::new(name)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .ok()
-                .map(|_| PathBuf::from(*name))
-        })
+        TOOL_NAMES
+            .iter()
+            .find_map(|name| tool_present(name).then(|| PathBuf::from(*name)))
     })
     .clone()
     .ok_or_else(|| ArchiveError::Unsupported("7z archives need 7zz or 7z on PATH".to_owned()))
