@@ -1,6 +1,46 @@
 //! Split from `lib.rs` (`app_impl_1`); see crate docs.
 
 use super::*;
+use std::cell::RefCell;
+
+/// Fixed inline slots of the Default Applications markup: MIME rows per group and handler
+/// choices projected for the selected MIME. Bounded so the template needs no dynamic nodes.
+const DEFAULTS_MIME_SLOTS: usize = 4;
+const DEFAULTS_CHOICE_SLOTS: usize = 6;
+const DEFAULTS_GROUP_SLOTS: usize = crate::default_apps_page::GROUPS.len();
+
+thread_local! {
+    // Selected MIME row per Default Applications group. The template has one shared choice
+    // list per group, so the last clicked MIME row owns it. The Settings window is a process
+    // singleton; `new` resets this so a fresh app never inherits a selection.
+    static SELECTED_MIME: RefCell<[usize; DEFAULTS_GROUP_SLOTS]> =
+        RefCell::new([0; DEFAULTS_GROUP_SLOTS]);
+}
+
+/// Selected MIME row of group `slot`, clamped to `mime_count` (primary is row 0).
+fn selected_mime(slot: usize, mime_count: usize) -> usize {
+    SELECTED_MIME.with(|rows| {
+        let mut rows = rows.borrow_mut();
+        let selected = rows.get(slot).copied().unwrap_or(0);
+        if selected < mime_count {
+            selected
+        } else {
+            if let Some(row) = rows.get_mut(slot) {
+                *row = 0;
+            }
+            0
+        }
+    })
+}
+
+/// Retargets group `slot`'s choice list at MIME row `mime_slot`.
+fn select_mime(slot: usize, mime_slot: usize) {
+    SELECTED_MIME.with(|rows| {
+        if let Some(row) = rows.borrow_mut().get_mut(slot) {
+            *row = mime_slot;
+        }
+    });
+}
 
 /// Queues `value` as the latest write for `key`, replacing any earlier unacknowledged value.
 fn queue_latest<V>(pending: &mut Vec<(String, V)>, key: &str, value: V) {
@@ -42,6 +82,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub fn new(transport: T) -> Self {
+        SELECTED_MIME.with(|rows| rows.borrow_mut().fill(0));
         Self {
             client: SettingsClient::new(transport),
             wallpaper_chooser: None,
@@ -1319,6 +1360,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             |mime| effective_handler_text(&mime.current),
                         ),
                     )?;
+                    let selected_row = selected_mime(slot, group.mimes.len());
                     for mime_slot in 0..DEFAULTS_MIME_SLOTS {
                         let id = format!("defaults-type-{slot}-{mime_slot}");
                         if let Some(mime) = group.mimes.get(mime_slot) {
@@ -1327,25 +1369,36 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                 &id,
                                 format!("{}: {}", mime.mime, effective_handler_text(&mime.current)),
                             )?;
+                            document.attribute(
+                                &id,
+                                "aria-pressed",
+                                if mime_slot == selected_row {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            )?;
                         } else {
                             document.visible(&id, false)?;
                         }
                     }
-                    let current = primary.and_then(|mime| match &mime.current {
-                        EffectiveHandler::Handler { id, .. } => Some(id.as_str()),
-                        EffectiveHandler::NotSet | EffectiveHandler::Unavailable(_) => None,
-                    });
-                    has_handler = current.is_some();
+                    has_handler = primary
+                        .and_then(|mime| effective_handler_id(&mime.current))
+                        .is_some();
+                    let selected = group.mimes.get(selected_row);
+                    let selected_current =
+                        selected.and_then(|mime| effective_handler_id(&mime.current));
                     for choice_slot in 0..DEFAULTS_CHOICE_SLOTS {
                         let id = format!("defaults-choice-{slot}-{choice_slot}");
-                        if let Some(choice) = primary.and_then(|mime| mime.choices.get(choice_slot))
+                        if let Some(choice) =
+                            selected.and_then(|mime| mime.choices.get(choice_slot))
                         {
                             document.visible(&id, true)?;
                             document.text(&id, choice.name.clone())?;
                             document.attribute(
                                 &id,
                                 "aria-pressed",
-                                if current == Some(choice.id.as_str()) {
+                                if selected_current == Some(choice.id.as_str()) {
                                     "true"
                                 } else {
                                     "false"
@@ -1621,7 +1674,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let selector = default_apps_page::selector_with(&settings, slot)?;
                 let mime = selector
                     .mimes
-                    .first()
+                    .get(selected_mime(slot, selector.mimes.len()))
+                    .or_else(|| selector.mimes.first())
                     .ok_or("defaults row has no MIME type")?;
                 let handler = mime
                     .choices
@@ -1629,6 +1683,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     .ok_or("unknown defaults handler choice")?;
                 default_apps_page::confirm_mime_with(&settings, slot, mime.mime, &handler.id)?;
                 self.xdg_cache.borrow_mut().clear();
+            }
+            SettingsAction::DefaultMimeSelect { slot, mime_slot } => {
+                select_mime(slot, mime_slot);
             }
             SettingsAction::DefaultGroupScope(slot) => {
                 let settings = application_settings()?;
@@ -2005,6 +2062,14 @@ fn primary_handler_id(
             Err("Choose a handler for this MIME type first".to_owned())
         }
         Some(EffectiveHandler::Unavailable(error)) => Err(error.clone()),
+    }
+}
+
+/// Desktop ID of one MIME type's effective handler, or `None` when it is unset or unavailable.
+fn effective_handler_id(current: &EffectiveHandler) -> Option<&str> {
+    match current {
+        EffectiveHandler::Handler { id, .. } => Some(id.as_str()),
+        EffectiveHandler::NotSet | EffectiveHandler::Unavailable(_) => None,
     }
 }
 

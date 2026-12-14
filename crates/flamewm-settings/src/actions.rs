@@ -56,10 +56,15 @@ pub(crate) enum SettingsAction {
     StartupAddPicked,
     StartupCommandFocus,
     DefaultCycle(usize),
-    /// Confirms choice `choice` for the group's primary MIME type (`slot`).
+    /// Confirms choice `choice` for group `slot`'s selected MIME type.
     DefaultMimeConfirm {
         slot: usize,
         choice: usize,
+    },
+    /// Retargets group `slot`'s choice list and confirm at MIME row `mime_slot`.
+    DefaultMimeSelect {
+        slot: usize,
+        mime_slot: usize,
     },
     /// Previews applying the current primary handler to every MIME type of `slot`.
     DefaultGroupScope(usize),
@@ -482,6 +487,18 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             .parse()
             .map_err(|_| format!("unknown defaults choice '{choice}'"))?;
         return Ok(SettingsAction::DefaultMimeConfirm { slot, choice });
+    }
+    if let Some(rest) = action.strip_prefix("settings.defaults.select.") {
+        let (slot, mime_slot) = rest
+            .split_once('.')
+            .ok_or_else(|| format!("unknown defaults action '{action}'"))?;
+        let mime_slot: usize = mime_slot
+            .parse()
+            .map_err(|_| format!("unknown defaults MIME row '{mime_slot}'"))?;
+        return Ok(SettingsAction::DefaultMimeSelect {
+            slot: defaults_slot(slot)?,
+            mime_slot,
+        });
     }
     if let Some(slot) = action.strip_prefix("settings.defaults.scope.") {
         return Ok(SettingsAction::DefaultGroupScope(defaults_slot(slot)?));
