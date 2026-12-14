@@ -28,6 +28,10 @@ pub(crate) struct CatalogEntry {
 const DRAG_START_PX: f32 = 6.0;
 /// Pointer distance off the bar (surface px) that unpins a dragged slot.
 const DRAG_OFF_PX: f32 = 48.0;
+/// Minimum spacing between dock catalog staleness checks. `sync_dock` runs on every reactor
+/// tick, and the zero-window stamp revalidation stats every catalog dir and file, so an
+/// unthrottled check per tick would repeat that pass for every pointer-motion burst.
+const CATALOG_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A pinned slot pressed with the primary button; becomes a drag past `DRAG_START_PX`.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +88,8 @@ pub(crate) struct DockStage {
     /// `SharedApplicationCatalog::revision()` read before `catalog_source` was last taken. While
     /// the shared revision still equals this, the catalog snapshot cannot have changed.
     pub(crate) catalog_revision: Option<u64>,
+    /// Last gated stamp revalidation of the shared catalog (see `CATALOG_REFRESH_INTERVAL`).
+    catalog_checked: Option<std::time::Instant>,
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
@@ -467,6 +473,27 @@ impl ShellLoop {
         // Pointer motion is the bulk of the event stream; only a domain change, a settings
         // revision change, or an owned animation (auto-hide, drag, menu) needs a rebuild.
         let now = std::time::Instant::now();
+        // Apps installed or removed since the last launch/launcher refresh bump no revision
+        // here, so the idle test below would keep serving the stale pinned fallback until an
+        // unrelated rebuild. Revalidate stamps before that test, throttled: the zero-window
+        // check stats every dir and file, which is too much per tick but bounded once per
+        // `CATALOG_REFRESH_INTERVAL`. A published snapshot bumps the revision, so the idle
+        // test then falls through to a rebuild instead of returning early.
+        if self
+            .dock_stage
+            .catalog_checked
+            .is_none_or(|at| now.duration_since(at) >= CATALOG_REFRESH_INTERVAL)
+        {
+            if let Some(shared) = flamewm_applications::ready_shared_application_catalog() {
+                // Stamp before the call so a persistent scan error cannot retry every tick.
+                self.dock_stage.catalog_checked = Some(now);
+                if let Err(error) =
+                    shared.refresh_if_dirs_changed(flamewm_applications::cached_application_dirs())
+                {
+                    eprintln!("flamewm-shell: dock catalog rescan failed: {error:?}");
+                }
+            }
+        }
         if self.dock_idle(changed, force, now) {
             return;
         }
@@ -521,7 +548,8 @@ impl ShellLoop {
         };
         // Pinned apps missing from the shell snapshot fall back to the shared launcher catalog. It is
         // read, never re-discovered on the UI thread; until it is ready the fallback is empty and the
-        // next dock pass after it lands rebuilds from it.
+        // next dock pass after it lands rebuilds from it. The gated stamp revalidation above already
+        // ran this pass, so this snapshot is at most `CATALOG_REFRESH_INTERVAL` stale.
         // Revision is read before the snapshot: a refresh in between only causes one extra refetch.
         let shared = flamewm_applications::ready_shared_application_catalog();
         let shared_revision = shared.map(flamewm_applications::SharedApplicationCatalog::revision);
