@@ -345,8 +345,8 @@ impl ExplorerApp {
         let local = remote::cache_path(&remote::cache_root(), &url, url.file_name());
         // Same-path re-open re-attaches instead of restarting: an unfinished download of
         // this URL to this exact destination is still in flight, and its completion
-        // (`RemoteDownloaded(Ok(local))`) opens the local copy unconditionally, so this
-        // second open needs no new transfer or pending-open slot. A cancelled identity
+        // (`RemoteDownloaded { local, result: Ok(()) }`) opens the local copy
+        // unconditionally, so this second open needs no new transfer or pending-open slot. A cancelled identity
         // (superseded through the shared `remote_cancel` slot) is not in flight: drop it
         // and fall through to a fresh start below.
         if let Some((in_flight_url, in_flight_local, in_flight_token)) =

@@ -1281,15 +1281,23 @@ impl ExplorerApp {
                 }
                 Err(message) => {
                     // As on the Ok arm: only this transfer's own failure clears its
-                    // identity, never a newer download superseding it.
-                    if self
+                    // identity, never a newer download superseding it. A stale
+                    // failure for a superseded destination likewise must not
+                    // overwrite the status line owned by the newer transfer; with
+                    // no identity tracked (legacy/no-dedupe path) the failure is
+                    // still the latest word, so it is shown. The Ok arm's open
+                    // stays unconditional and is left alone.
+                    let is_current = self
                         .remote_download
                         .as_ref()
-                        .is_some_and(|(_, in_flight, _)| *in_flight == local)
-                    {
+                        .is_some_and(|(_, in_flight, _)| *in_flight == local);
+                    let untracked = self.remote_download.is_none();
+                    if is_current {
                         self.remote_download = None;
                     }
-                    self.model.status = message
+                    if is_current || untracked {
+                        self.model.status = message;
+                    }
                 }
             },
             WorkerResult::DirChanged(names) => {
