@@ -278,20 +278,23 @@ impl Proc {
             .spawn()
             .map_err(|e| Error::Io(format!("cannot run {program}: {e}")))?;
         let pool = BufPool::default();
-        let stdout = pump(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| Error::Io("no stdout pipe".into()))?,
-            pool.clone(),
-        );
-        let stderr = pump_stderr(
-            child
-                .stderr
-                .take()
-                .ok_or_else(|| Error::Io("no stderr pipe".into()))?,
-        );
-        let stdin = child.stdin.take().map(stdin_pipe);
+        // Take every pipe before pumping: a `?` between spawn and the `Proc` owner would drop
+        // `Child`, which neither kills nor reaps, leaking the just-spawned child. Taking the
+        // handles first keeps every early return behind an explicit reap.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdin = child.stdin.take();
+        let Some(stdout) = stdout else {
+            reap_child(&mut child);
+            return Err(Error::Io("no stdout pipe".into()));
+        };
+        let Some(stderr) = stderr else {
+            reap_child(&mut child);
+            return Err(Error::Io("no stderr pipe".into()));
+        };
+        let stdout = pump(stdout, pool.clone());
+        let stderr = pump_stderr(stderr);
+        let stdin = stdin.map(stdin_pipe);
         Ok(Self {
             child,
             stdout,
@@ -409,6 +412,13 @@ impl Proc {
     }
 }
 
+/// Kill and reap a child. `Child`'s drop does neither, so every path that owns a spawned child
+/// must call this (or hand it to a `Proc`).
+fn reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for Proc {
     /// A `Proc` dropped without `finish` (a caller's early `?` inside its read loop) would
     /// otherwise leave the ssh child running and unreaped: dropping `Child` neither kills nor
@@ -416,8 +426,7 @@ impl Drop for Proc {
     /// the child is already reaped, so `kill` returns `EINVAL` (ignored) and `wait` returns the
     /// cached status; std guards `kill` on that status, so a recycled pid is never signalled.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        reap_child(&mut self.child);
     }
 }
 
