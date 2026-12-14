@@ -603,6 +603,13 @@ impl<C: Connection> Wm<'_, C> {
         event: MapRequestEvent,
     ) -> Result<(), ReplyOrIdError> {
         if self.clients.contains_key(&event.window) {
+            // Already mapped and visible on this workspace: remapping cannot
+            // change the client list or the tree-derived stacking, so the
+            // publish's QueryTree would only re-derive identical content.
+            // A remap from unmapped (`frame_mapped` false) still publishes.
+            let already_mapped_visible = self.clients.get(&event.window).is_some_and(|state| {
+                state.frame_mapped && state.visible_on(self.current_workspace)
+            });
             self.conn.map_window(event.window)?;
             if let Some(client) = self.clients.get(&event.window) {
                 self.conn.map_window(client.frame)?;
@@ -610,7 +617,9 @@ impl<C: Connection> Wm<'_, C> {
             if let Some(state) = self.clients.get_mut(&event.window) {
                 state.frame_mapped = true;
             }
-            self.publish_client_list()?;
+            if !already_mapped_visible {
+                self.publish_client_list()?;
+            }
             return Ok(());
         }
         // Attributes, window types and geometry leave together, then all three replies are
