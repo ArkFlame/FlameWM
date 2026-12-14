@@ -160,10 +160,18 @@ impl MenuPopup {
     }
 
     /// Hides the window; no-op when it is already hidden.
+    ///
+    /// `show` takes keyboard focus for the popup, so closing must hand it back while the popup
+    /// still holds it: once the window is unmapped the X server reverts focus to PointerRoot and
+    /// the saved focus can no longer be restored. `release_keyboard_focus` is the documented undo
+    /// of `take_keyboard_focus` and leaves WM focus changes made meanwhile untouched.
     pub(crate) fn hide(&mut self) -> Result<(), String> {
         if self.origin.take().is_none() {
             return Ok(());
         }
+        self.runtime
+            .release_keyboard_focus(self.surface)
+            .map_err(|error| format!("menu popup focus restore: {error:?}"))?;
         self.runtime
             .hide(self.surface)
             .map_err(|error| format!("menu popup hide: {error:?}"))
