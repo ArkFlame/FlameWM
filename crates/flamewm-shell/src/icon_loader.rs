@@ -352,18 +352,25 @@ impl IconLoader {
                     let mut theme_name = initial_theme;
                     let mut resolver: Option<IconResolver> = None;
                     let rebuilder = ThemeRebuilder::new();
+                    // Last time a watch check was queued from this loop. A request burst must not
+                    // queue one check per icon: `needs_rebuild` is throttled to 5s anyway, so the
+                    // extra jobs only take its mutex and return `None`. The idle timeout below
+                    // still checks once per `WATCH_INTERVAL`, so external theme updates are seen.
+                    let mut last_index_check: Option<std::time::Instant> = None;
                     // Bounded idle wait instead of a blocking `recv`: every `WATCH_INTERVAL`
                     // without a message re-checks the theme watch, so a warm cache (no request)
                     // still notices an external theme file change. This arms once per idle wait,
                     // never storms (the wake byte is written only on an actual index swap), and
                     // disarms when the loader drops its sender (`Disconnected`), so no shutdown
-                    // flag or second thread is needed. A request still refreshes first, below.
+                    // flag or second thread is needed. A request also refreshes first, below,
+                    // at most once per `WATCH_INTERVAL`.
                     loop {
                         let msg = match req_rx.recv_timeout(WATCH_INTERVAL) {
                             Ok(msg) => msg,
                             Err(RecvTimeoutError::Timeout) => {
                                 // Nested form (no let-chain): flamewm-shell is edition 2021.
                                 if let Some(resolver) = resolver.as_mut() {
+                                    last_index_check = Some(std::time::Instant::now());
                                     if refresh_icon_index(resolver, &rebuilder) {
                                         // Same swap contract as the request path: bump before the
                                         // main thread can observe it, then wake its tick.
@@ -397,11 +404,16 @@ impl IconLoader {
                         });
                         // Throttled (5s) mtime check runs off this thread; a finished
                         // rebuilt index is applied here and advances the resolver's
-                        // theme generation when themes change.
-                        if refresh_icon_index(resolver, &rebuilder) {
-                            // Release pairs with the Acquire in `observe_index_change`. The bump
-                            // precedes the reply below, so the reply's own tick sees the swap.
-                            worker_epoch.fetch_add(1, Ordering::Release);
+                        // theme generation when themes change. Gate the queueing too:
+                        // otherwise every icon request in a burst queues a watch job
+                        // that `needs_rebuild` immediately throttles to a no-op.
+                        if last_index_check.map_or(true, |last| last.elapsed() >= WATCH_INTERVAL) {
+                            last_index_check = Some(std::time::Instant::now());
+                            if refresh_icon_index(resolver, &rebuilder) {
+                                // Release pairs with the Acquire in `observe_index_change`. The bump
+                                // precedes the reply below, so the reply's own tick sees the swap.
+                                worker_epoch.fetch_add(1, Ordering::Release);
+                            }
                         }
                         // Generic app miss must never rasterize brand artwork:
                         // no empty-name retry (it resolves to the brand
