@@ -366,6 +366,12 @@ impl MprisProvider {
     /// Reconcile a coalesced property update using the core controller's deterministic active-player
     /// policy. The native event has already supplied the player values.
     pub fn reconcile(&mut self) -> bool {
+        // `retry_if_due` has no WM caller: the runtime only arms the
+        // `next_retry_in` wake and calls this every turn, so an armed offline
+        // retry would otherwise never run (and the past-deadline wake would
+        // spin at a zero timeout). Time-gated, so this is a no-op until due;
+        // a successful reconnect sets `changed_pending` via `try_connect`.
+        self.retry_if_due(Instant::now());
         let changed = self.reconcile_controller();
         changed | std::mem::take(&mut self.changed_pending)
     }
