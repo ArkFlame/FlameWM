@@ -67,9 +67,19 @@ pub(super) fn preview_loop(
         .map_err(|error| format!("create preview surface: {error:?}"))?;
     let started = Instant::now();
     let mut frames = ribbons.then(|| RibbonFrames::new(width, height, &settings.saver, started));
-    let background = match frames.as_mut() {
+    // The first visible frame is a solid theme fill, exactly as the lock's
+    // `create_lock_surface_cheap`: no image decode or cover-scale runs before the
+    // preview is shown. The real background follows immediately after, as
+    // `sync_live_settings` does for the lock. Ribbons has no cheap first frame, so
+    // it keeps rendering its opening frame eagerly.
+    let first_background = match frames.as_mut() {
         Some(frames) => frames.frame(started),
-        None => document::background_image(settings, width, height),
+        None => RuntimeImage {
+            source: "lock-background-first-frame".to_string(),
+            width,
+            height,
+            pixels: crate::background::flat(width, height, settings.background_color),
+        },
     };
     let mut next_frame = started + FRAME_INTERVAL;
     // Ribbons shows the background alone: its lock projection is never built.
@@ -88,7 +98,7 @@ pub(super) fn preview_loop(
     });
     runtime
         .with_document(surface, |document_view| {
-            document::apply_document(document_view, settings, width, height, background)?;
+            document::apply_document(document_view, settings, width, height, first_background)?;
             match &lock_ui {
                 Some((view, power)) => {
                     document::apply_view(document_view, view)?;
@@ -100,6 +110,19 @@ pub(super) fn preview_loop(
         .map_err(|error| format!("theme preview surface: {error:?}"))?;
     show_raised(&mut runtime, surface, "preview")?;
     let mapped = Instant::now();
+    // Same decode/cover-scale output as before, applied once to the already visible
+    // surface through the existing background replace + redraw path.
+    if !ribbons {
+        let background = document::background_image(settings, width, height);
+        runtime
+            .with_document(surface, |document_view| {
+                document::set_background(document_view, background)
+            })
+            .map_err(|error| format!("theme preview background: {error:?}"))?;
+        runtime
+            .redraw(surface)
+            .map_err(|error| format!("redraw preview: {error:?}"))?;
+    }
 
     let session = Rc::new(RefCell::new(Session::open()?));
     signals::install_preview_terminate();
