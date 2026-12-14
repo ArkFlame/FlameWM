@@ -422,6 +422,22 @@ impl DropTarget {
     /// `XdndPosition` with root-relative packed coordinates already converted to window space.
     pub fn position(&mut self, source: u64, x: i32, y: i32) -> (Vec<DropEvent>, Vec<Reply>) {
         let hover_only = self.hover_only;
+        if self.session.is_none() && hover_only {
+            // A hover-only session that expired may still have a live source: a later position is
+            // fresh evidence that the drag is still over us, so re-enter instead of ignoring it.
+            // `XdndPosition` carries no offer list, but a hover-only target never converts or
+            // accepts a drop, so `offer: None` is equivalent to the offer from the original
+            // `XdndEnter`; a normal target still needs that `XdndEnter` and is not re-entered.
+            self.session = Some(Session {
+                source,
+                offer: None,
+                position: (0, 0),
+                entered: false,
+                stage: Stage::Hover,
+                waiting_since: None,
+                request: XdndRequest::default(),
+            });
+        }
         let Some(session) = self.session.as_mut() else {
             return (Vec::new(), Vec::new());
         };

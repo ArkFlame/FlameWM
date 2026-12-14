@@ -493,8 +493,9 @@ impl X11App {
             if hover_only {
                 // Hover-only target: the entry under the pointer (strip included) is highlighted
                 // and named in the enter/over event, so the owner can activate it after a hold.
-                // An expired session yields no event, so a late position cannot re-arm a stuck
-                // highlight without a deadline.
+                // A position with no session re-enters it (see `DropTarget::position`), which
+                // refreshes the deadline, so a late position still cannot leave a stuck highlight
+                // without one; a position that yields no event changes nothing.
                 if !events.is_empty() {
                     let hit = self.hit_test(document, x as f32, y as f32);
                     let target = hit
