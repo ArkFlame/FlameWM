@@ -768,12 +768,14 @@ impl<C: Connection> Wm<'_, C> {
             && self.clients.contains_key(&window)
         {
             // Unchanged raw payload (vs the manage/refresh-seeded cache):
-            // skip `refresh_decoration` and its pipelined pair-read entirely.
-            // A changed payload refreshes; that read re-seeds the cache.
-            if !self.decoration_hints_changed(window, atom) {
+            // skip the refresh and its pair-read entirely. A changed
+            // payload refreshes, reusing the read above for the notified
+            // property so only the other hint is fetched again; that
+            // refresh re-seeds the cache.
+            let Some(fresh) = self.decoration_hint_changed_value(window, atom) else {
                 return Ok(());
-            }
-            return self.refresh_decoration(window);
+            };
+            return self.refresh_decoration_with_hint(window, atom, fresh);
         }
         if atom == self.atoms.net_wm_state && self.clients.contains_key(&window) {
             // The fresh read stays authoritative (an external write updates the

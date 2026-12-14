@@ -60,6 +60,14 @@ impl<C: Connection> Wm<'_, C> {
         self.decoration_hints_cache
             .borrow_mut()
             .insert(window, (motif.clone(), gtk.clone()));
+        Self::decoration_from_hints(kind, &motif, &gtk)
+    }
+
+    fn decoration_from_hints(
+        kind: WindowKind,
+        motif: &Option<Vec<u32>>,
+        gtk: &Option<Vec<u32>>,
+    ) -> Decoration {
         decoration_policy(&DecorationHints {
             override_redirect: false,
             kind,
@@ -68,13 +76,52 @@ impl<C: Connection> Wm<'_, C> {
         })
     }
 
-    /// Fresh raw payloads of the notified hint property vs the cached ones.
-    /// Reads only that one property (not the pipelined pair), so an unchanged
-    /// notification costs one request instead of two plus the policy
-    /// derivation. A missing cache entry counts as changed: the refresh
-    /// seeds it. `read_cardinals` swallows reply errors as `None`, matching
-    /// the `None` an absent property yields in `read_raw_decoration_hints`.
-    pub(super) fn decoration_hints_changed(&self, client: Window, atom: Atom) -> bool {
+    /// Like `read_decoration`, but reuses the payload the notify path already
+    /// read for the notified property, so a changed hint costs one request
+    /// for that property plus one for the other instead of re-reading the
+    /// notified property a second time in the pipelined pair.
+    fn read_decoration_with_hint(
+        &self,
+        window: Window,
+        kind: WindowKind,
+        atom: Atom,
+        fresh: Option<Vec<u32>>,
+    ) -> Decoration {
+        let is_motif = atom == self.atoms.motif_wm_hints;
+        let other = self.read_cardinals(
+            window,
+            if is_motif {
+                self.atoms.gtk_frame_extents
+            } else {
+                self.atoms.motif_wm_hints
+            },
+            if is_motif { 4 } else { 5 },
+        );
+        let (motif, gtk) = if is_motif {
+            (fresh, other)
+        } else {
+            (other, fresh)
+        };
+        self.decoration_hints_cache
+            .borrow_mut()
+            .insert(window, (motif.clone(), gtk.clone()));
+        Self::decoration_from_hints(kind, &motif, &gtk)
+    }
+
+    /// Fresh raw payload of the notified hint property vs the cached one:
+    /// `None` when unchanged, `Some(fresh)` when changed. Reads only that
+    /// one property (not the pipelined pair), so an unchanged notification
+    /// costs one request instead of two plus the policy derivation, and a
+    /// changed one hands its payload to the refresh so the notified
+    /// property is not read a second time. A missing cache entry counts
+    /// as changed: the refresh seeds it. `read_cardinals` swallows reply
+    /// errors as `None`, matching the `None` an absent property yields in
+    /// `read_raw_decoration_hints`.
+    pub(super) fn decoration_hint_changed_value(
+        &self,
+        client: Window,
+        atom: Atom,
+    ) -> Option<Option<Vec<u32>>> {
         let is_motif = atom == self.atoms.motif_wm_hints;
         let fresh = self.read_cardinals(client, atom, if is_motif { 5 } else { 4 });
         let cached = self
@@ -83,7 +130,11 @@ impl<C: Connection> Wm<'_, C> {
             .get(&client)
             .map(|(motif, gtk)| if is_motif { motif } else { gtk })
             .cloned();
-        cached.as_ref() != Some(&fresh)
+        if cached.as_ref() == Some(&fresh) {
+            None
+        } else {
+            Some(fresh)
+        }
     }
 
     fn read_raw_decoration_hints(&self, window: Window) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
@@ -139,13 +190,29 @@ impl<C: Connection> Wm<'_, C> {
 
     /// `PropertyNotify` on Motif/GTK hints: re-evaluate and rebuild in place.
     /// The client area stays fixed; the frame grows or shrinks by the
-    /// titlebar, so nothing is unmapped or remapped.
-    pub(super) fn refresh_decoration(&mut self, client: Window) -> Result<(), ReplyError> {
+    /// titlebar, so nothing is unmapped or remapped. The changed payload
+    /// was already read by the notify path, so only the other hint
+    /// property is fetched fresh.
+    pub(super) fn refresh_decoration_with_hint(
+        &mut self,
+        client: Window,
+        atom: Atom,
+        fresh: Option<Vec<u32>>,
+    ) -> Result<(), ReplyError> {
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
         };
         let (old, kind) = (state.decoration, state.kind);
-        let new = self.read_decoration(client, kind);
+        let new = self.read_decoration_with_hint(client, kind, atom, fresh);
+        self.apply_refreshed_decoration(client, old, new)
+    }
+
+    fn apply_refreshed_decoration(
+        &mut self,
+        client: Window,
+        old: Decoration,
+        new: Decoration,
+    ) -> Result<(), ReplyError> {
         if new == old {
             return Ok(());
         }
