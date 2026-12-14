@@ -66,6 +66,21 @@ impl ShellLoop {
         // the single output-scale fallback. Published edges are stored on
         // the panel's task-icon cache so the next projection requests at
         // the exact per-slot size.
+        //
+        // Audit of the other icon targets sharing this drain (V25-06u): the
+        // 25-based fallback above never sizes them. `dependent_surface`
+        // routes only `TaskSlot`/`TraySlot` to `DependentSurface::Panel`
+        // (the only branch gated on `panel_edges`); tray slots gate on
+        // `tray_host::icon_device_px()` (17 CSS px × taskbar factor, matching
+        // `.tray-button img`), not this fallback. `LauncherSlot`,
+        // `StartSlot`, `DockSlot` and `SwitcherRow` take their own branches
+        // below with no edge gate and apply at `res.width` as requested:
+        // launcher requests 20 (its `ICON_SIZE`, matching `.launcher-row
+        // img` 20x20), start requests 20 (matching `.start-app img` 20x20),
+        // dock requests `settings.icon_size * scale`, and switcher requests
+        // `SWITCHER_ICON_PX` (20). Gating any of them on the task-slot edge
+        // here would blank them permanently, since no re-request at another
+        // size originates in this drain.
         let panel_edges: Vec<(
             flamewm_ui_x11::SurfaceHandle,
             u32,
@@ -138,6 +153,11 @@ impl ShellLoop {
                     for (handle, task_edge, slot_edges) in &panel_edges {
                         // Tray slots project at the tray edge, not the task-slot edge.
                         // Task slots gate on their own snapped per-slot edge.
+                        // The `_` arm is unreachable: `dependent_surface` routes only
+                        // task/tray slots to `Panel`, and every other target is handled
+                        // by its own branch below at its separately requested size.
+                        // It keeps the task edge only as a safe fallback if a new
+                        // panel target is ever added without its own edge.
                         let edge = match res.target {
                             IconTarget::TraySlot(_) => flamewm_shell::tray_host::icon_device_px(),
                             IconTarget::TaskSlot(slot) => slot_edges
