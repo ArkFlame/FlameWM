@@ -234,7 +234,19 @@ fn run_capped(
     };
     let mut wait = POLL_FIRST;
     loop {
-        if let Some(status) = child.try_wait()? {
+        // A `try_wait` error must not escape via `?`: that would drop the live child detached
+        // (its drop neither kills nor reaps) and leave the drains unflagged. Kill and reap like
+        // the cancel arm below, flag the pipes closed so detached drains end, then report it.
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                pipes_closed.store(true, Ordering::Release);
+                return Err(ArchiveError::Io(err));
+            }
+        };
+        if let Some(status) = status {
             // The child is gone, so everything it wrote is already in the pipes: flagging the
             // drains closed lets a poll that finds the pipe empty (a descendant still holds the
             // write end, so EOF never comes) end the join instead of waiting for that EOF. Data
@@ -583,12 +595,43 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // and killing the child closes its stdout write end so a reader parked in `fill_buf` sees
     // EOF. A descendant that inherited a pipe write end defeats both, so both reader threads are
     // also flagged closed first: their pipes are non-blocking, and on `WouldBlock` they stop after
-    // draining what is buffered. Reaping with `wait()` before joining therefore only waits for
-    // the kernel to report a death already requested (or a natural exit), never for output.
+    // draining what is buffered. Reaping below therefore never waits for output: failure arms
+    // reaped a death already requested, and the `Done` case polls with a kill bound (see there).
     reader_closed.store(true, Ordering::Release);
     stderr_closed.store(true, Ordering::Release);
     drop(rx);
-    let status = child.wait();
+    // Every failure arm killed the child before breaking, so its `wait()` only reaps a death
+    // already requested. The `Done`/abandoned breaks (`failure` still `None`) prove no such
+    // thing: `Done` proves only stdout EOF (a child can close stdout and keep running), and
+    // the abandoned break is the one arm that already observed the exit via `try_wait`. Poll
+    // like the probe instead of a bare `wait()` that could park unbounded on a live child and
+    // never notice cancel: the first poll reaps the already-exited abandoned case at once,
+    // cancel kills, and a child still live [`TOOL_PROBE_TIMEOUT`] past EOF (a real tool exits
+    // as it closes stdout) is killed and reaped, surfacing as its signal status below.
+    let status = if failure.is_some() {
+        child.wait()
+    } else {
+        let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
+        let mut poll_wait = POLL_FIRST;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if cancel.is_cancelled() => {
+                    failure = Some(ArchiveError::Cancelled);
+                    let _ = child.kill();
+                    break child.wait();
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(poll_wait);
+                    poll_wait = (poll_wait * 2).min(POLL_MAX);
+                }
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    break child.wait();
+                }
+            }
+        }
+    };
     let _ = reader.join();
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
     if let Some(failure) = failure {
