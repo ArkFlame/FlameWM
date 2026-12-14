@@ -1900,6 +1900,13 @@ struct SceneCache {
     /// wrongly trust stale physical rects, and there is no layout generation counter to
     /// compare instead (`sync_pointer_layout` rebuilds both rows without stamping one).
     layout: Vec<(String, crate::model::Rect)>,
+    /// Per-output scales in `State::output_scales` row order (every driven surface, moded or
+    /// not; `sync_pointer_layout` fills it in the same `d.surfaces` pass as the layout rows).
+    /// `scale` above is the primary's only, and a secondary mode+scale change that keeps its
+    /// logical rect (1920x1080@1.0 -> 3840x2160@2.0) leaves `layout`, `size` and the primary
+    /// `scale` untouched while the physical geometry and sampled rects built under the old
+    /// secondary scale go stale. Exact rows, never hashed.
+    scales: Vec<(String, f64)>,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1907,12 +1914,20 @@ struct SceneCache {
 impl SceneCache {
     /// Whether this scene's physical coordinates still describe the current output state.
     fn stamp_matches(&self, state: &State) -> bool {
-        // Allocation-free zip compare over the two rows `sync_pointer_layout` keeps in step;
-        // a length mismatch is a refusal, never a partial (short-zip) match.
+        // Allocation-free zip compare over the two rows `sync_pointer_layout` keeps in step:
+        // its single `d.surfaces` pass appends name+rect atomically via `push_layout_row`
+        // (a modeless output joins neither row), and `scene_layout_snapshot` zips those same
+        // rows, so position `i` is the same output in the saved and current forms. A hotplug
+        // that removes one output and adds another (equal lengths) shifts rows, and the exact
+        // per-position tuple compare then mismatches unless the shifted rows are identical.
+        // A length mismatch is a refusal, never a partial (short-zip) match. The scales row
+        // gets the same treatment: it is pushed for every surface in that pass, so a secondary
+        // scale change is a mismatch even when its logical rect is unchanged.
         self.size == state.physical_output_size()
             && self.scale == state.output_scale()
             && self.layout.len() == state.layout_outputs.len()
             && self.layout.len() == state.pointer_layout.len()
+            && self.scales.len() == state.output_scales.len()
             && self
                 .layout
                 .iter()
@@ -1920,6 +1935,13 @@ impl SceneCache {
                 .zip(&state.pointer_layout)
                 .all(|((saved_name, saved_rect), (name, rect))| {
                     saved_name == name && saved_rect == rect
+                })
+            && self
+                .scales
+                .iter()
+                .zip(&state.output_scales)
+                .all(|((saved_name, saved_scale), (name, scale))| {
+                    saved_name == name && saved_scale == scale
                 })
     }
 }
@@ -3312,6 +3334,7 @@ impl Drm {
                             size: output_size,
                             scale: state.output_scale(),
                             layout: scene_layout_snapshot(state),
+                            scales: state.output_scales.clone(),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
