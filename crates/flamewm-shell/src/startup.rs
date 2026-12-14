@@ -835,14 +835,13 @@ pub(super) fn execute() -> Result<(), String> {
                 };
                 let volume_state = (volume_percent, volume_muted);
                 if volume_tooltip_projected != Some(volume_state) {
-                    let panels = tick_state.borrow().surfaces.panel_handles();
                     let mut projected = true;
                     let tooltip = if volume_muted {
                         "Muted".to_owned()
                     } else {
                         format!("Volume {volume_percent}%")
                     };
-                    for panel in panels {
+                    for panel in tick_state.borrow().surfaces.panel_handles() {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-volume", "title", &tooltip)
                         }) {
@@ -862,7 +861,6 @@ pub(super) fn execute() -> Result<(), String> {
                     (power.percent.min(100), power.state)
                 };
                 if battery_tooltip_projected != Some(battery_state) {
-                    let panels = tick_state.borrow().surfaces.panel_handles();
                     let mut projected = true;
                     let tooltip = match battery_state.1 {
                         flamewm_api::system::PowerState::Charging => {
@@ -877,7 +875,7 @@ pub(super) fn execute() -> Result<(), String> {
                             crate::taskbar::status::battery::state_text(other).to_lowercase()
                         ),
                     };
-                    for panel in panels {
+                    for panel in tick_state.borrow().surfaces.panel_handles() {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-battery", "title", &tooltip)
                         }) {
@@ -904,14 +902,13 @@ pub(super) fn execute() -> Result<(), String> {
                     )
                 };
                 if bluetooth_tooltip_projected != Some(bluetooth_state) {
-                    let panels = tick_state.borrow().surfaces.panel_handles();
                     let mut projected = true;
                     let tooltip = format!(
                         "Bluetooth: {}, {} connected",
                         if bluetooth_state.0 { "on" } else { "off" },
                         bluetooth_state.1
                     );
-                    for panel in panels {
+                    for panel in tick_state.borrow().surfaces.panel_handles() {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-bluetooth", "title", &tooltip)
                         }) {
@@ -952,9 +949,8 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                 };
                 if let Some((network_state, tooltip)) = network_update {
-                    let panels = tick_state.borrow().surfaces.panel_handles();
                     let mut projected = true;
-                    for panel in panels {
+                    for panel in tick_state.borrow().surfaces.panel_handles() {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-network", "title", &tooltip)
                         }) {
@@ -987,9 +983,8 @@ pub(super) fn execute() -> Result<(), String> {
                         } else {
                             "Notifications — Do Not Disturb off"
                         };
-                        let panels = tick_state.borrow().surfaces.panel_handles();
                         let mut projected = true;
-                        for panel in panels {
+                        for panel in tick_state.borrow().surfaces.panel_handles() {
                             if let Err(error) = runtime.with_document(panel, |document| {
                                 document.attribute("tray-notifications", "title", tooltip)
                             }) {
