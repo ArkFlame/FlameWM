@@ -539,6 +539,14 @@ impl X11App {
                     if width != self.width || height != self.height {
                         self.width = width;
                         self.height = height;
+                        // Sync the engine's live viewport cell now, at adoption, so later
+                        // events in this same batch (e.g. keyboard reveal) read the new
+                        // extent instead of waiting for the settle redraw (render.rs).
+                        let scale = document.ui_scale();
+                        document.set_live_viewport((
+                            self.width as f32 / scale,
+                            self.height as f32 / scale,
+                        ));
                         self.pending_window_resize = Some((width, height));
                         // SAFETY: The display, window, and retained backbuffer belong to this app.
                         unsafe { self.recreate_backbuffer()? };
