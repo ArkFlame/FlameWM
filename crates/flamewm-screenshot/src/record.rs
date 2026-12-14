@@ -221,176 +221,195 @@ where
     // A grab already inside an uninterruptible X11 reply wait still runs to
     // that reply; the flag only gates entry and future waits.
     let grab_stop = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let pipeline_stop = &pipeline_stop;
-        let grab_stop = &grab_stop;
-        let _pipeline_guard = PipelineStopOnDrop(pipeline_stop, grab_stop);
-        let forwarder = scope.spawn(move || {
-            while !pipeline_stop.load(Ordering::Relaxed) {
-                if stop.load(Ordering::Relaxed) {
-                    grab_stop.store(true, Ordering::Relaxed);
+    // A `scope.spawn` OS thread-creation failure panics inside the scope closure; the
+    // closure-local guard sets both stop flags during that unwind and `thread::scope`
+    // then joins any spawned threads before the panic reaches this catch, so converting
+    // it to `Err` here preserves the stop/recycle/queue semantics while keeping the
+    // panic from escaping `run` past the caller's `Result` handling.
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        thread::scope(|scope| {
+            let pipeline_stop = &pipeline_stop;
+            let grab_stop = &grab_stop;
+            let _pipeline_guard = PipelineStopOnDrop(pipeline_stop, grab_stop);
+            let forwarder = scope.spawn(move || {
+                while !pipeline_stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) {
+                        grab_stop.store(true, Ordering::Relaxed);
+                    }
+                    thread::park_timeout(Duration::from_millis(5));
                 }
-                thread::park_timeout(Duration::from_millis(5));
-            }
-            grab_stop.store(true, Ordering::Relaxed);
-        });
-        let worker_permits = Arc::clone(&permits);
-        // Frames the writer has encoded travel back here so the worker can reuse their buffers.
-        // Bounded like the hand-off channel: the permit flow can leave at most two encoded
-        // frames awaiting pickup (one just written while its successor occupies the slot), and
-        // a full return channel must never block the writer, so sends below use `try_send`.
-        let (return_tx, return_rx) = mpsc::sync_channel::<Image>(2);
-        let worker = scope.spawn(move || -> Result<(u64, u64), String> {
-            let mut source = make_source()?;
-            let start = Instant::now();
-            let deadline = start + duration;
-            let mut next = start;
-            let (mut captured, mut dropped) = (0u64, 0u64);
-            loop {
-                // The user's stop flag ends the worker too: its sender drop is what wakes the writer.
-                if Instant::now() >= deadline
-                    || stop.load(Ordering::Relaxed)
-                    || pipeline_stop.load(Ordering::Relaxed)
-                {
-                    break;
-                }
-                while let Ok(used) = return_rx.try_recv() {
-                    source.recycle(used);
-                }
-                if let Some(guard) = PermitGuard::take(&worker_permits) {
-                    let Some(frame) = source.next_frame_until(grab_stop)? else {
-                        break;
-                    };
-                    captured += 1;
-                    if stop.load(Ordering::Relaxed) || pipeline_stop.load(Ordering::Relaxed) {
-                        // Sampling ended while this frame was being grabbed: hand its
-                        // buffer back instead of sending a frame the writer discards.
-                        source.recycle(frame);
+                grab_stop.store(true, Ordering::Relaxed);
+            });
+            let worker_permits = Arc::clone(&permits);
+            // Frames the writer has encoded travel back here so the worker can reuse their buffers.
+            // Bounded like the hand-off channel: the permit flow can leave at most two encoded
+            // frames awaiting pickup (one just written while its successor occupies the slot), and
+            // a full return channel must never block the writer, so sends below use `try_send`.
+            let (return_tx, return_rx) = mpsc::sync_channel::<Image>(2);
+            let worker = scope.spawn(move || -> Result<(u64, u64), String> {
+                let mut source = make_source()?;
+                let start = Instant::now();
+                let deadline = start + duration;
+                let mut next = start;
+                let (mut captured, mut dropped) = (0u64, 0u64);
+                loop {
+                    // The user's stop flag ends the worker too: its sender drop is what wakes the writer.
+                    if Instant::now() >= deadline
+                        || stop.load(Ordering::Relaxed)
+                        || pipeline_stop.load(Ordering::Relaxed)
+                    {
                         break;
                     }
-                    // The held permit guarantees the slot is free, so try_send cannot be Full.
-                    match tx.try_send(frame) {
-                        Ok(()) => guard.disarm(),
-                        Err(TrySendError::Full(frame)) => {
+                    while let Ok(used) = return_rx.try_recv() {
+                        source.recycle(used);
+                    }
+                    if let Some(guard) = PermitGuard::take(&worker_permits) {
+                        let Some(frame) = source.next_frame_until(grab_stop)? else {
+                            break;
+                        };
+                        captured += 1;
+                        if stop.load(Ordering::Relaxed) || pipeline_stop.load(Ordering::Relaxed) {
+                            // Sampling ended while this frame was being grabbed: hand its
+                            // buffer back instead of sending a frame the writer discards.
                             source.recycle(frame);
-                            dropped += 1;
-                        }
-                        Err(TrySendError::Disconnected(_)) => break,
-                    }
-                } else {
-                    // The writer still owns the slot: drop this tick without capture work.
-                    dropped += 1;
-                }
-                next += period;
-                let now = Instant::now();
-                if next > now {
-                    let wake = next.min(deadline);
-                    while !pipeline_stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                        let remaining = wake.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
                             break;
                         }
-                        thread::park_timeout(remaining);
-                    }
-                } else {
-                    // Capture ran late: skip the ticks already missed instead of bursting to catch up.
-                    while next <= now {
-                        next += period;
+                        // The held permit guarantees the slot is free, so try_send cannot be Full.
+                        match tx.try_send(frame) {
+                            Ok(()) => guard.disarm(),
+                            Err(TrySendError::Full(frame)) => {
+                                source.recycle(frame);
+                                dropped += 1;
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
+                        }
+                    } else {
+                        // The writer still owns the slot: drop this tick without capture work.
                         dropped += 1;
                     }
+                    next += period;
+                    let now = Instant::now();
+                    if next > now {
+                        let wake = next.min(deadline);
+                        while !pipeline_stop.load(Ordering::Relaxed)
+                            && !stop.load(Ordering::Relaxed)
+                        {
+                            let remaining = wake.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            thread::park_timeout(remaining);
+                        }
+                    } else {
+                        // Capture ran late: skip the ticks already missed instead of bursting to catch up.
+                        while next <= now {
+                            next += period;
+                            dropped += 1;
+                        }
+                    }
                 }
-            }
-            Ok((captured, dropped))
-        });
+                Ok((captured, dropped))
+            });
 
-        let mut written = 0u64;
-        let mut truncated = false;
-        let mut write_error = None;
-        // Exit paths for the queued frame (channel capacity one, so at most one):
-        // deadline, source end or worker exit drops the sender and `recv` below
-        // still yields that frame first, so it is written and counted before the
-        // disconnect `Err` ends the loop. `stop` (top of loop, after `recv`, or
-        // mid-`write_frame`) discards it uncounted by design; after a truncated
-        // frame a queued successor must also be discarded, since writing it
-        // would start at the wrong offset in a mid-frame sink. Frames before a
-        // truncated frame were already written and counted in earlier iterations.
-        // A write error likewise discards the queued successor: the sink failed.
-        // The writer loop runs on this (scope) thread, so a panic in the sink's
-        // `write` would unwind through `thread::scope`, propagate out of `run`
-        // and skip the caller's `Result` handling (dropping the encoder stdin
-        // without finishing it). Catch it here so the joins below still run
-        // and the panic surfaces as an `Err` like a write failure.
-        let writer_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                // No poll: the worker owns the only sender and drops it when the stop flag, the deadline
-                // or a finished source ends it, so this blocking receive wakes exactly once per event.
-                let Ok(frame) = rx.recv() else {
-                    break;
-                };
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                // The slot is free as soon as the writer takes the frame; hand the permit back
-                // before writing so one frame can be captured while this one is being encoded.
-                permits.fetch_add(1, Ordering::SeqCst);
-                match write_frame(sink, &frame.rgba, stop) {
-                    // Stop landed mid-frame: drop the frame uncounted and unrecycled, matching
-                    // the stop break above; the worker exits on the same flag. Only bytes of
-                    // this frame that already reached the sink leave it mid-frame, so flag
-                    // `truncated` only when the stop came after a successful chunk; a stop
-                    // before the first chunk wrote nothing and the sink is still reusable.
-                    Ok((false, bytes_written)) => {
-                        truncated = bytes_written > 0;
+            let mut written = 0u64;
+            let mut truncated = false;
+            let mut write_error = None;
+            // Exit paths for the queued frame (channel capacity one, so at most one):
+            // deadline, source end or worker exit drops the sender and `recv` below
+            // still yields that frame first, so it is written and counted before the
+            // disconnect `Err` ends the loop. `stop` (top of loop, after `recv`, or
+            // mid-`write_frame`) discards it uncounted by design; after a truncated
+            // frame a queued successor must also be discarded, since writing it
+            // would start at the wrong offset in a mid-frame sink. Frames before a
+            // truncated frame were already written and counted in earlier iterations.
+            // A write error likewise discards the queued successor: the sink failed.
+            // The writer loop runs on this (scope) thread, so a panic in the sink's
+            // `write` would unwind through `thread::scope`, propagate out of `run`
+            // and skip the caller's `Result` handling (dropping the encoder stdin
+            // without finishing it). Catch it here so the joins below still run
+            // and the panic surfaces as an `Err` like a write failure.
+            let writer_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    Ok((true, _)) => {}
-                    Err(e) => {
-                        write_error = Some(format!("encoder write failed: {e}"));
+                    // No poll: the worker owns the only sender and drops it when the stop flag, the deadline
+                    // or a finished source ends it, so this blocking receive wakes exactly once per event.
+                    let Ok(frame) = rx.recv() else {
+                        break;
+                    };
+                    if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    // The slot is free as soon as the writer takes the frame; hand the permit back
+                    // before writing so one frame can be captured while this one is being encoded.
+                    permits.fetch_add(1, Ordering::SeqCst);
+                    match write_frame(sink, &frame.rgba, stop) {
+                        // Stop landed mid-frame: drop the frame uncounted and unrecycled, matching
+                        // the stop break above; the worker exits on the same flag. Only bytes of
+                        // this frame that already reached the sink leave it mid-frame, so flag
+                        // `truncated` only when the stop came after a successful chunk; a stop
+                        // before the first chunk wrote nothing and the sink is still reusable.
+                        Ok((false, bytes_written)) => {
+                            truncated = bytes_written > 0;
+                            break;
+                        }
+                        Ok((true, _)) => {}
+                        Err(e) => {
+                            write_error = Some(format!("encoder write failed: {e}"));
+                            break;
+                        }
+                    }
+                    written += 1;
+                    // Encoding is done with the pixels. Never block here: a full return channel drops
+                    // the buffer instead of retaining it in an unbounded queue or stranding shutdown
+                    // behind a stuck worker, and a disconnected channel means the worker already
+                    // exited. Dropping only loses buffer reuse, never a written frame.
+                    let _ = return_tx.try_send(frame);
                 }
-                written += 1;
-                // Encoding is done with the pixels. Never block here: a full return channel drops
-                // the buffer instead of retaining it in an unbounded queue or stranding shutdown
-                // behind a stuck worker, and a disconnected channel means the worker already
-                // exited. Dropping only loses buffer reuse, never a written frame.
-                let _ = return_tx.try_send(frame);
+            }))
+            .is_err();
+            pipeline_stop.store(true, Ordering::Relaxed);
+            drop(rx);
+            worker.thread().unpark();
+            // Joining the forwarder first waits at most its 5ms poll interval. Its
+            // `Err` is deliberately ignored: the body is only atomic loads/stores and
+            // a bounded park, and the unconditional `grab_stop` store below covers a
+            // forwarder that died before its final store, so the worker join cannot
+            // block on a grab that polls it. Every exit above (write error, stop,
+            // deadline, source end, writer panic caught above) sets `pipeline_stop`
+            // before this join; any other unwind sets both flags via the guard,
+            // which drops before the scope's own join.
+            let _ = forwarder.join();
+            grab_stop.store(true, Ordering::Relaxed);
+            let worker_result = worker
+                .join()
+                .map_err(|_| "capture worker panicked".to_owned())?;
+            if writer_panicked {
+                return Err("encoder writer panicked".to_owned());
             }
-        }))
-        .is_err();
-        pipeline_stop.store(true, Ordering::Relaxed);
-        drop(rx);
-        worker.thread().unpark();
-        // Joining the forwarder first waits at most its 5ms poll interval. Its
-        // `Err` is deliberately ignored: the body is only atomic loads/stores and
-        // a bounded park, and the unconditional `grab_stop` store below covers a
-        // forwarder that died before its final store, so the worker join cannot
-        // block on a grab that polls it. Every exit above (write error, stop,
-        // deadline, source end, writer panic caught above) sets `pipeline_stop`
-        // before this join; any other unwind sets both flags via the guard,
-        // which drops before the scope's own join.
-        let _ = forwarder.join();
-        grab_stop.store(true, Ordering::Relaxed);
-        let worker_result = worker
-            .join()
-            .map_err(|_| "capture worker panicked".to_owned())?;
-        if writer_panicked {
-            return Err("encoder writer panicked".to_owned());
-        }
-        if let Some(error) = write_error {
-            return Err(error);
-        }
-        let (captured, dropped) = worker_result?;
-        Ok(Stats {
-            captured,
-            written,
-            dropped,
-            truncated,
+            if let Some(error) = write_error {
+                return Err(error);
+            }
+            let (captured, dropped) = worker_result?;
+            Ok(Stats {
+                captured,
+                written,
+                dropped,
+                truncated,
+            })
         })
-    })
+    }));
+    match scoped {
+        Ok(result) => result,
+        Err(payload) => Err(if let Some(message) = payload.downcast_ref::<String>() {
+            format!("recording thread panicked: {message}")
+        } else if let Some(message) = payload.downcast_ref::<&str>() {
+            format!("recording thread panicked: {message}")
+        } else {
+            "recording thread panicked".to_owned()
+        }),
+    }
 }
 
 /// An encoder that stops consuming a frame must not strand the capture worker on a full pipe.
