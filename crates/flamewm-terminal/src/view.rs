@@ -274,8 +274,11 @@ pub struct RunCache {
     /// Scrollback drops seen at the last update. A drop renumbers every absolute line, so a reused row would show
     /// the wrong line until a rebuild.
     drops: u64,
-    /// Per-frame row scratch, kept so an update allocates no state bitmap.
-    stale: Vec<bool>,
+    /// Per-row epoch stamps, kept sized so an update marks rows without clearing the bitmap: a row is stale this
+    /// frame when its stamp equals [`Self::epoch`].
+    stale: Vec<u32>,
+    /// Frame stamp compared against [`Self::stale`]. Never zero, so a freshly resized entry is never stale.
+    epoch: u32,
     /// Live rows the screen reported changed, in one buffer reused across frames.
     changed: Vec<usize>,
     /// Row decode scratch: a scrollback line is turned back into cells into this buffer, so a rebuild frame only
@@ -318,10 +321,19 @@ impl RunCache {
                 && *offset != options.view_offset
         });
         let drops = screen.scrollback_drops();
-        // Reuse the scratch rows across frames: an update marks rows, it does not allocate the bitmap.
+        // Reuse the scratch rows across frames: an update stamps rows instead of clearing the whole bitmap, so the
+        // per-frame work is the marked rows, not the pane height.
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // The stamp wrapped: retire every old stamp so no row aliases the new epoch.
+            self.stale.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
         let mut stale = std::mem::take(&mut self.stale);
-        stale.clear();
-        stale.resize(rows, false);
+        stale.resize(rows, 0);
+        // Whether every row is stale this frame; a full rebuild needs no per-row stamps.
+        let mut all_stale = false;
         // Whether the stale rows are a partial set; when they are, the changed rows, the cursor and the selection
         // are marked below and every other row is reused.
         let mut partial = true;
@@ -344,26 +356,26 @@ impl RunCache {
                 if moved < rows {
                     if top >= old {
                         self.rows.rotate_left(moved);
-                        stale[rows - moved..].fill(true);
+                        stale[rows - moved..].fill(epoch);
                         reused = moved;
                     } else {
                         self.rows.rotate_right(moved);
-                        stale[..moved].fill(true);
+                        stale[..moved].fill(epoch);
                     }
                     // Same boundary as the scroll case: a line that was live last frame and is scrollback now
                     // decodes shorter, so exactly those reused rows are rebuilt too.
                     let history = screen.scrollback_len();
                     let old_history = history.saturating_sub(shift);
                     for (row, slot) in stale.iter_mut().enumerate() {
-                        if !*slot {
+                        if *slot != epoch {
                             let index = top + row;
                             if index >= old_history && index < history {
-                                *slot = true;
+                                *slot = epoch;
                             }
                         }
                     }
                 } else {
-                    stale.fill(true);
+                    all_stale = true;
                     partial = false;
                 }
             } else if offset_only
@@ -378,25 +390,25 @@ impl RunCache {
                     let moved = top - old;
                     if moved < rows {
                         self.rows.rotate_left(moved);
-                        stale[rows - moved..].fill(true);
+                        stale[rows - moved..].fill(epoch);
                         reused = moved;
                     } else {
-                        stale.fill(true);
+                        all_stale = true;
                         partial = false;
                     }
                 } else {
                     let moved = old - top;
                     if moved < rows {
                         self.rows.rotate_right(moved);
-                        stale[..moved].fill(true);
+                        stale[..moved].fill(epoch);
                         reused = moved;
                     } else {
-                        stale.fill(true);
+                        all_stale = true;
                         partial = false;
                     }
                 }
             } else {
-                stale.fill(true);
+                all_stale = true;
                 partial = false;
             }
         } else if all_dirty {
@@ -417,7 +429,7 @@ impl RunCache {
                     .is_some_and(|old| old.checked_add(shift) == Some(top))
             {
                 self.rows.rotate_left(shift);
-                stale[rows - shift..].fill(true);
+                stale[rows - shift..].fill(epoch);
                 // Without a drop the scrollback grew by exactly `shift`, so the line at absolute index `index` was
                 // live before when `index >= old_history` and is history now when `index < history`.
                 let history = screen.scrollback_len();
@@ -425,27 +437,27 @@ impl RunCache {
                 for (row, slot) in stale[..rows - shift].iter_mut().enumerate() {
                     let index = top + row;
                     if index >= old_history && index < history {
-                        *slot = true;
+                        *slot = epoch;
                     }
                 }
                 reused = shift;
             } else {
-                stale.fill(true);
+                all_stale = true;
                 partial = false;
             }
         }
         if partial {
             for &live in &self.changed {
-                mark_live(screen, top, live, &mut stale);
+                mark_live(screen, top, live, &mut stale, epoch);
             }
             if cursor != self.cursor {
                 for live in [self.cursor, cursor].into_iter().flatten() {
-                    mark_live(screen, top, live.0, &mut stale);
+                    mark_live(screen, top, live.0, &mut stale, epoch);
                 }
             } else if all_dirty {
                 // The scroll moved the row under a stationary cursor, so its reused runs no longer show the cursor.
                 if let Some((row, _)) = cursor {
-                    mark_live(screen, top, row, &mut stale);
+                    mark_live(screen, top, row, &mut stale, epoch);
                 }
             }
             if reused > 0 {
@@ -453,7 +465,7 @@ impl RunCache {
                 if let Some((row, _)) = self.cursor
                     && row >= reused
                 {
-                    stale[row - reused] = true;
+                    stale[row - reused] = epoch;
                 }
             }
             if options.selection != self.selection {
@@ -466,7 +478,7 @@ impl RunCache {
                         .selection
                         .and_then(|span| span.columns(index, screen.cols()));
                     if old != new {
-                        *slot = true;
+                        *slot = epoch;
                     }
                 }
             }
@@ -487,7 +499,7 @@ impl RunCache {
         // row on top of the runs it produces.
         let mut decoded = std::mem::take(&mut self.decoded);
         let mut runs = std::mem::take(&mut self.row_runs);
-        for row in (0..rows).filter(|&row| stale[row]) {
+        for row in (0..rows).filter(|&row| all_stale || stale[row] == epoch) {
             rebuilt += 1;
             let index = top + row;
             // A live row is handed over borrowed; only a scrollback line is decoded, into the reused buffer.
@@ -516,12 +528,12 @@ impl RunCache {
 }
 
 /// Marks the visible row that shows live-grid row `live`, when that row is on screen.
-fn mark_live(screen: &Screen, top: usize, live: usize, stale: &mut [bool]) {
+fn mark_live(screen: &Screen, top: usize, live: usize, stale: &mut [u32], epoch: u32) {
     if let Some(slot) = (screen.scrollback_len() + live)
         .checked_sub(top)
         .and_then(|row| stale.get_mut(row))
     {
-        *slot = true;
+        *slot = epoch;
     }
 }
 
