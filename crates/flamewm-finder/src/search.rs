@@ -278,11 +278,12 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
         && terms_narrow(&prev.terms, &next.terms)
 }
 
-/// Ranks the index for `query`. An empty query returns the recent-files view.
+/// Ranks the index for `query`. An empty query returns the recent-files view. Hits-only callers
+/// skip the matches vector, which only narrows a later query.
 #[must_use]
 #[allow(dead_code)] // clippy: no caller in this crate yet; rank_pool is the live path
 pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
-    rank_pool(index, query, now, None).hits
+    rank_impl::<false>(index, query, now, None).hits
 }
 
 /// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
@@ -292,6 +293,17 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
 /// seconds. `None` scans the whole index.
 #[must_use]
 pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
+    rank_impl::<true>(index, query, now, pool)
+}
+
+/// Shared scan behind [`rank`] and [`rank_pool`]. `COLLECT_MATCHES` is a const parameter, so the
+/// hits-only instantiation compiles the matches vector, its capacity and its pushes out entirely.
+fn rank_impl<const COLLECT_MATCHES: bool>(
+    index: &Index,
+    query: &Query,
+    now: i64,
+    pool: Option<&[usize]>,
+) -> Ranked {
     if query.is_empty() {
         // Recently used documents lead, then the newest files that are not already listed. A set
         // replaces the per-item `contains` scan, which was quadratic in the recent list.
@@ -322,7 +334,14 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
     // Keep only the display limit in a min-heap, so a query over the whole index allocates a few
     // kilobytes instead of one tuple per entry, and sorts the kept matches only.
     let mut best: BinaryHeap<Reverse<Candidate<'_>>> = BinaryHeap::with_capacity(DISPLAY_LIMIT + 1);
-    let mut matches = Vec::with_capacity(pool.map_or(0, <[usize]>::len));
+    let mut matches = if COLLECT_MATCHES {
+        Vec::with_capacity(pool.map_or(0, <[usize]>::len))
+    } else {
+        Vec::new()
+    };
+    // Hits-only runs cannot read the count off `matches`, so they count here. The const branch
+    // removes both this counter and the push from the other instantiation.
+    let mut hits_only_total = 0usize;
     let mut visit = |pos: usize| {
         let Some(entry) = index.entries.get(pos) else {
             return;
@@ -330,7 +349,11 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         let Some(value) = score(entry, query, now) else {
             return;
         };
-        matches.push(pos);
+        if COLLECT_MATCHES {
+            matches.push(pos);
+        } else {
+            hits_only_total += 1;
+        }
         let candidate = Candidate {
             score: value,
             path: &entry.path,
@@ -359,7 +382,11 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         }
         None => (0..index.entries.len()).for_each(&mut visit),
     }
-    let total = matches.len();
+    let total = if COLLECT_MATCHES {
+        matches.len()
+    } else {
+        hits_only_total
+    };
     let mut scored: Vec<Candidate<'_>> = best.into_iter().map(|Reverse(item)| item).collect();
     scored.sort_unstable_by(|a, b| b.cmp(a));
     Ranked {
