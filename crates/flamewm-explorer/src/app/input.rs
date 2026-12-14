@@ -1377,6 +1377,22 @@ impl ExplorerApp {
                     Err(error) => self.model.status = format!("Open With: {error}"),
                 }
             }
+            WorkerResult::ChooserIcon {
+                request_id,
+                desktop_id,
+                edge,
+                generation,
+                icon,
+            } => {
+                // Only the chooser that asked may cache the raster; the
+                // chooser cache itself drops a generation that moved on.
+                if request_id != self.chooser_request {
+                    return;
+                }
+                if let Some(chooser) = self.chooser.as_ref() {
+                    chooser.apply_icon(&desktop_id, edge, generation, icon);
+                }
+            }
             WorkerResult::ChooserActionDone {
                 request,
                 generation,

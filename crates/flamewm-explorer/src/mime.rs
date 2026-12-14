@@ -65,6 +65,32 @@ pub struct ChoiceIcon {
 
 pub const CHOICE_ICON_SIZE: u32 = 24;
 
+/// Everything the chooser icon worker needs to resolve one row without
+/// borrowing the chooser: the stable desktop id, the desktop entry's icon
+/// name, the requested edge and the theme generation the request was made
+/// under. The worker rebuilds the same resolver input from these fields.
+#[derive(Clone, Debug)]
+pub struct ChoiceIconRequest {
+    pub desktop_id: String,
+    pub icon_name: String,
+    pub edge: u32,
+    pub generation: u64,
+    /// Resolver input captured at discovery, so the worker builds the same
+    /// theme index without borrowing the chooser.
+    pub packaged_root: PathBuf,
+}
+
+/// Result of asking the chooser for one row icon. `Ready(None)` is a cached
+/// miss (the row stays text-only); `Pending` is already in flight and must not
+/// be requested again; `Request` was just marked pending and must be sent to
+/// the chooser worker.
+#[derive(Clone, Debug)]
+pub enum ChoiceIconState {
+    Ready(Option<ChoiceIcon>),
+    Pending,
+    Request(ChoiceIconRequest),
+}
+
 /// Byte budget for the rasters one chooser keeps resolved. A 24x24 RGBA8 row
 /// costs 2304 bytes, so the budget holds hundreds of rows: scrolling back is a
 /// cache hit, while an unbounded catalog is never decoded or retained.
@@ -95,9 +121,12 @@ struct ChoiceIconSlot {
 }
 
 struct ChoiceIconCache {
-    resolver: Option<IconResolver>,
     theme_generation: u64,
     slots: HashMap<ChoiceIconKey, ChoiceIconSlot>,
+    /// Keys sent to the chooser worker and not answered yet. Projection sees a
+    /// frame per row, so this is what stops a cold page from queueing the same
+    /// decode every frame.
+    pending: HashSet<ChoiceIconKey>,
     bytes: usize,
     clock: u64,
 }
@@ -105,9 +134,9 @@ struct ChoiceIconCache {
 impl Default for ChoiceIconCache {
     fn default() -> Self {
         Self {
-            resolver: None,
             theme_generation: 0,
             slots: HashMap::new(),
+            pending: HashSet::new(),
             bytes: 0,
             clock: 0,
         }
@@ -120,6 +149,7 @@ impl std::fmt::Debug for ChoiceIconCache {
             .debug_struct("ChoiceIconCache")
             .field("theme_generation", &self.theme_generation)
             .field("slots", &self.slots.len())
+            .field("pending", &self.pending.len())
             .field("bytes", &self.bytes)
             .finish_non_exhaustive()
     }
@@ -190,27 +220,62 @@ impl OpenWithChooser {
             .map(|index| (index, &self.apps[index]))
             .collect()
     }
-    /// Resolves one row's raster on demand. Projection calls this only for the
-    /// rows it is about to bind, so off-screen rows cost nothing and a repeat
-    /// visit is a cache hit keyed by desktop id and theme generation.
-    pub fn choice_icon(&self, index: usize) -> Option<ChoiceIcon> {
-        let app = self.apps.get(index)?;
+    /// Looks one row up without decoding anything on the UI thread. Projection
+    /// calls this only for the rows it is about to bind; a cold row is marked
+    /// pending and returned as a request for the existing chooser worker, so a
+    /// second frame cannot queue the same decode again.
+    pub fn icon_state(&self, index: usize) -> ChoiceIconState {
+        let Some(app) = self.apps.get(index) else {
+            return ChoiceIconState::Ready(None);
+        };
         let mut cache = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
         let key = ChoiceIconKey {
             desktop_id: app.entry.id().as_str().to_owned(),
             theme_generation: cache.theme_generation,
         };
-        cache.clock = cache.clock.wrapping_add(1);
-        let clock = cache.clock;
         if let Some(slot) = cache.slots.get_mut(&key) {
             slot.used = clock;
-            return slot.icon.clone();
+            return ChoiceIconState::Ready(slot.icon.clone());
         }
-        let generation = cache.theme_generation;
-        let resolver = cache.resolver.get_or_insert_with(|| {
-            IconResolver::from_environment_with_theme(&self.packaged_root, generation, None)
-        });
-        let icon = choice_icon(resolver, &app.icon_name);
+        if cache.pending.contains(&key) {
+            return ChoiceIconState::Pending;
+        }
+        cache.pending.insert(key);
+        ChoiceIconState::Request(ChoiceIconRequest {
+            desktop_id: app.entry.id().as_str().to_owned(),
+            icon_name: app.icon_name.clone(),
+            edge: CHOICE_ICON_SIZE,
+            generation: cache.theme_generation,
+            packaged_root: self.packaged_root.clone(),
+        })
+    }
+
+    /// Applies one worker raster only to the generation that requested it.
+    /// `false` means the chooser cache moved on (theme switch or dismissal), so
+    /// the result is dropped instead of poisoning a newer generation.
+    pub fn apply_icon(
+        &self,
+        desktop_id: &str,
+        edge: u32,
+        generation: u64,
+        icon: Option<ChoiceIcon>,
+    ) -> bool {
+        let mut cache = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        if generation != cache.theme_generation {
+            return false;
+        }
+        let key = ChoiceIconKey {
+            desktop_id: desktop_id.to_owned(),
+            theme_generation: generation,
+        };
+        cache.pending.remove(&key);
+        if edge != CHOICE_ICON_SIZE {
+            return false;
+        }
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
         let bytes = icon.as_ref().map_or(0, |icon| icon.pixels.len());
         while cache.bytes.saturating_add(bytes) > CHOICE_ICON_BUDGET_BYTES {
             let Some(oldest) = cache
@@ -229,12 +294,22 @@ impl OpenWithChooser {
         cache.slots.insert(
             key,
             ChoiceIconSlot {
-                icon: icon.clone(),
+                icon,
                 bytes,
                 used: clock,
             },
         );
-        icon
+        true
+    }
+
+    /// Clears the pending marker when the request never reached the worker, so
+    /// the next frame can retry instead of waiting forever.
+    pub fn icon_request_failed(&self, desktop_id: &str, generation: u64) {
+        let mut cache = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.pending.remove(&ChoiceIconKey {
+            desktop_id: desktop_id.to_owned(),
+            theme_generation: generation,
+        });
     }
 
     /// Purges resolved icons when the icon theme generation changes, matching
@@ -246,13 +321,13 @@ impl OpenWithChooser {
             return;
         }
         cache.theme_generation = generation;
-        cache.resolver = None;
         cache.slots.clear();
+        cache.pending.clear();
         cache.bytes = 0;
     }
 
     /// The visible page plus the first row of the next page, from one ordering
-    /// pass. Projection resolves the overscan row so a page step is a cache hit,
+    /// pass. Projection requests the overscan row so a page step is a cache hit,
     /// without re-sorting the catalog a second time per frame.
     pub fn page_choices_with_overscan(&self) -> (Vec<(usize, &AppChoice)>, Option<usize>) {
         let mut visible = self.visible_indices().into_iter();
@@ -490,11 +565,15 @@ pub fn visible_raster(pixels: &[u8]) -> bool {
 
 /// Application icon raster for a chooser row. Brand marks, blank theme slots and misses yield `None`,
 /// so the row stays text-only instead of showing an empty icon box.
-fn choice_icon(resolver: &mut IconResolver, name: &str) -> Option<ChoiceIcon> {
+pub fn resolve_choice_icon(
+    resolver: &mut IconResolver,
+    name: &str,
+    edge: u32,
+) -> Option<ChoiceIcon> {
     if name.is_empty() {
         return None;
     }
-    let size = IconSize::new(CHOICE_ICON_SIZE, CHOICE_ICON_SIZE);
+    let size = IconSize::new(edge, edge);
     let raster = resolver.prepare_name(name, size).ok()?;
     if raster.source.ends_with("flamewm-icon.svg") || raster.source.ends_with("flamewm-start.svg") {
         return None;

@@ -1912,6 +1912,29 @@ impl ExplorerApp {
         Ok(())
     }
 
+    /// Sends one chooser icon request to the existing mime worker. A closed
+    /// channel clears the pending marker so a later frame can retry.
+    fn dispatch_chooser_icon(
+        &self,
+        chooser: &OpenWithChooser,
+        request: crate::mime::ChoiceIconRequest,
+    ) {
+        let sent = self
+            .chooser_tx
+            .send(ChooserJob::Icon {
+                request_id: self.chooser_request,
+                desktop_id: request.desktop_id.clone(),
+                icon_name: request.icon_name,
+                edge: request.edge,
+                generation: request.generation,
+                packaged_root: request.packaged_root,
+            })
+            .is_ok();
+        if !sent {
+            chooser.icon_request_failed(&request.desktop_id, request.generation);
+        }
+    }
+
     pub(crate) fn project_chooser(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let showing = self.chooser_loading || self.chooser.is_some();
         doc.visible("openwith-dialog", showing)?;
@@ -2041,10 +2064,11 @@ impl ExplorerApp {
                         doc.text(&slot_ids.badge, badge.to_owned())?;
                     }
                     let icon_id = &slot_ids.icon;
-                    // Resolve only this visible row; the chooser caches by desktop id and
-                    // theme generation, so paging back is free and off-screen rows are not decoded.
-                    match chooser.choice_icon(*index) {
-                        Some(icon) => {
+                    // Resolve only this visible row, and never decode on the UI
+                    // thread: a cold row is queued on the existing chooser worker
+                    // and hidden until its generation-fenced result arrives.
+                    match chooser.icon_state(*index) {
+                        crate::mime::ChoiceIconState::Ready(Some(icon)) => {
                             // Rows bind their icon by application id, so a slot reused for another app rebinds on change.
                             // A rejected raster hides the slot instead of aborting the projection: a failed bind must
                             // never leave the dialog (or the rows below it) unprojected.
@@ -2061,7 +2085,14 @@ impl ExplorerApp {
                                 .is_ok();
                             doc.visible(icon_id, bound)?;
                         }
-                        None => doc.visible(icon_id, false)?,
+                        crate::mime::ChoiceIconState::Ready(None)
+                        | crate::mime::ChoiceIconState::Pending => {
+                            doc.visible(icon_id, false)?;
+                        }
+                        crate::mime::ChoiceIconState::Request(request) => {
+                            self.dispatch_chooser_icon(chooser, request);
+                            doc.visible(icon_id, false)?;
+                        }
                     }
                     doc.background(
                         id,
@@ -2076,8 +2107,10 @@ impl ExplorerApp {
                 }
             }
             // One overscan row only: the next page's first row is warmed, never the whole catalog.
-            if let Some(index) = overscan {
-                let _ = chooser.choice_icon(index);
+            if let Some(index) = overscan
+                && let crate::mime::ChoiceIconState::Request(request) = chooser.icon_state(index)
+            {
+                self.dispatch_chooser_icon(chooser, request);
             }
             doc.text(
                 "openwith-page",

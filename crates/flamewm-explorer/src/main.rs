@@ -307,6 +307,16 @@ enum ChooserJob {
         request: u64,
         path: PathBuf,
     },
+    /// One visible chooser row's icon. The worker rebuilds the resolver from
+    /// the captured input instead of borrowing the chooser on the UI thread.
+    Icon {
+        request_id: u64,
+        desktop_id: String,
+        icon_name: String,
+        edge: u32,
+        generation: u64,
+        packaged_root: PathBuf,
+    },
     /// One accepted chooser intent. Revalidation, the Always-open write and
     /// the launch run on this worker, never on the UI thread; the completion
     /// carries the exact state reached so the UI can report a partial outcome.
@@ -342,8 +352,47 @@ enum ChooserActionOutcome {
     },
 }
 fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {
+    // One resolver per theme generation: the index build is a directory scan,
+    // so it is paid once per generation, never once per row.
+    let mut icons: Option<(u64, flamewm_integrations_linux::icons::IconResolver)> = None;
     for job in rx {
         match job {
+            ChooserJob::Icon {
+                request_id,
+                desktop_id,
+                icon_name,
+                edge,
+                generation,
+                packaged_root,
+            } => {
+                if icons
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != generation)
+                {
+                    icons = Some((
+                        generation,
+                        flamewm_integrations_linux::icons::IconResolver::from_environment_with_theme(
+                            &packaged_root,
+                            generation,
+                            None,
+                        ),
+                    ));
+                }
+                let icon = icons.as_mut().and_then(|(_, resolver)| {
+                    mime::resolve_choice_icon(resolver, &icon_name, edge)
+                });
+                send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::ChooserIcon {
+                        request_id,
+                        desktop_id,
+                        edge,
+                        generation,
+                        icon,
+                    },
+                );
+            }
             ChooserJob::Discover { request, path } => {
                 let chooser = mime::discover(path, &flamewm_api::paths::workspace_packaged_root());
                 send_wake(
@@ -469,6 +518,16 @@ enum WorkerResult {
     ChooserReady {
         request: u64,
         chooser: Result<OpenWithChooser, String>,
+    },
+    /// One chooser row icon resolved on the mime worker. `request_id` and
+    /// `generation` fence it to the chooser and theme that asked, so a
+    /// dismissed or rethemed chooser never adopts a stale raster.
+    ChooserIcon {
+        request_id: u64,
+        desktop_id: String,
+        edge: u32,
+        generation: u64,
+        icon: Option<mime::ChoiceIcon>,
     },
     /// Completion of one chooser intent. `request` and `generation` identify the
     /// originating chooser, so a result queued for a dismissed or replaced
