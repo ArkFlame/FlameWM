@@ -957,6 +957,7 @@ pub(crate) struct LayoutMemo {
 
 impl LayoutMemo {
     /// Retained layout when the document still matches the key it was computed for.
+    #[cfg(test)]
     pub(crate) fn valid(
         &self,
         document: &RuntimeDocument,
@@ -973,9 +974,14 @@ impl LayoutMemo {
         &mut self,
         document: &RuntimeDocument,
     ) -> &flamewm_render_core::LayoutResult {
-        let stale = self.valid(document).is_none();
+        // One capture, taken before any recompute and stored with its result:
+        // `valid` + a second capture here guarded nothing, as no document
+        // mutation can intervene between back-to-back calls on this thread
+        // and `default_layout` only reads the document (`&self` compute).
+        let key = LayoutKey::capture(document);
+        let stale = self.entry.as_ref().is_none_or(|(cached, _)| *cached != key);
         if stale {
-            self.entry = Some((LayoutKey::capture(document), default_layout(document)));
+            self.entry = Some((key, default_layout(document)));
         }
         &self.entry.as_ref().expect("layout memo was just filled").1
     }
