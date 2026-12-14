@@ -57,7 +57,32 @@ enum Readiness {
     Pending,
 }
 
-/// A non-cleared owner different from the one we saw before spawning is the helper.
+/// A non-cleared owner different from the one we saw before spawning is taken as the
+/// helper. That identification is a heuristic, and its false-Ready bound is narrow but
+/// real: a third party claiming CLIPBOARD after `previous` was captured (in
+/// `spawn_owner`, before subscribing and spawning) and before the helper's own claim
+/// also satisfies this predicate. Two facts keep that window benign in practice:
+///
+/// * apart from the claimed-then-replaced case noted below, `readiness` returns
+///   `Ready` on an iteration where `try_wait` sampled the helper still running, so
+///   the third-party owner must coexist with a live helper that has not claimed yet;
+///   and
+/// * the helper claims unconditionally once ready (`set_selection_owner` in
+///   `flamewm-clipboard`, after verifying it retained ownership) and then serves
+///   until replaced, so its imminent claim overwrites the third party and the final
+///   clipboard content is still the screenshot.
+///
+/// The residual false-Ready is therefore: helper alive at the `try_wait` sample, then
+/// exits before its claim completes (e.g. file read or X setup fails in the helper).
+/// Nobody then serves the screenshot; the selection stays with the third party while
+/// the caller was told `Ok`. No cheaper discriminator exists with the owner `Window`
+/// alone — the helper's pid does not map to its generated window through X11, a
+/// third-party owner is just as stable across repeated checks as the helper, and
+/// probing the owner's `TARGETS` is neither sound (a third party may also offer
+/// `image/png`) nor cheap. The symmetric ambiguity is intentional in `readiness`:
+/// `Ready` beats `Exited`, because a helper that claimed and was then replaced also
+/// exits with a non-`previous` owner in place, and that hand-off genuinely succeeded;
+/// owner-plus-exit cannot separate it from died-before-claim.
 fn ready_owner(owner: Window, previous: Window) -> bool {
     owner != NONE && owner != previous
 }
