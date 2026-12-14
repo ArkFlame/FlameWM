@@ -183,7 +183,7 @@ fn run(
         .map_err(err)?
         .owner;
     if owner != window {
-        return Err("another client kept CLIPBOARD".into());
+        return Err(format!("another client kept {selection_name}"));
     }
     ready.send(Ok(window)).map_err(err)?;
 
