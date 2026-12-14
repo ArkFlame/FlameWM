@@ -526,14 +526,32 @@ impl ShellLoop {
             }
         }
         if let Some(slot) = slot_of(action, "launcher.app.") {
-            if event.action.inside {
-                match event.action.phase {
-                    ActionPhase::Release => self.click_launcher_row(runtime, slot)?,
-                    ActionPhase::Hover => self.route_launcher_hover(runtime, slot)?,
-                    _ => {}
+            match event.action.phase {
+                ActionPhase::Press => {
+                    // Pair the coming release with the session this press actually saw.
+                    self.launcher_press_generation = if event.action.inside {
+                        self.active_launcher_lease_sequence()
+                    } else {
+                        None
+                    };
                 }
-            } else if event.action.phase == ActionPhase::Hover {
-                self.route_launcher_leave(runtime)?;
+                ActionPhase::Release => {
+                    // A release claims only when its press belonged to the session that is
+                    // still open: a stale release queued by an earlier session compares
+                    // against that session's generation, not the one open now.
+                    let pressed = self.launcher_press_generation.take();
+                    if event.action.inside
+                        && pressed.is_some()
+                        && pressed == self.active_launcher_lease_sequence()
+                    {
+                        self.click_launcher_row(runtime, slot)?;
+                    }
+                }
+                ActionPhase::Hover if event.action.inside => {
+                    self.route_launcher_hover(runtime, slot)?;
+                }
+                ActionPhase::Hover => self.route_launcher_leave(runtime)?,
+                _ => {}
             }
             return Ok(());
         }
@@ -823,6 +841,8 @@ impl ShellLoop {
         }
         if let Some(slot) = slot_of(action, "launcher.app.") {
             // Launcher row: Secondary opens the same favorite/Properties menu as a Start row.
+            // The press is consumed by the menu, so it can never pair with a later release.
+            self.launcher_press_generation = None;
             if !self.surfaces.is_launcher_open() {
                 return Ok(());
             }

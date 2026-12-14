@@ -105,6 +105,10 @@ pub(crate) struct ShellLoop {
     pub(crate) start_scroll: usize,
     pub(crate) desktop_hidden: Vec<flamewm_api::WindowRef>,
     pub(crate) launcher: flamewm_shell::launcher::LauncherState,
+    /// Launcher lease sequence recorded on the row press that began a click. A release
+    /// claims only the session this press saw, so a stale release queued by an earlier
+    /// session cannot consume the session that happens to be open when it arrives.
+    pub(crate) launcher_press_generation: Option<u64>,
     pub(crate) clipboard: flamewm_shell::clipboard_list::ClipboardList,
     pub(crate) task_drag: Option<flamewm_shell::taskbar::tasks::drag::TaskDrag>,
     pub(crate) task_press_target: Option<(usize, flamewm_shell::runtime::TaskSlotTarget)>,
@@ -330,6 +334,7 @@ impl ShellLoop {
             start_scroll: 0,
             desktop_hidden: Vec::new(),
             launcher: Default::default(),
+            launcher_press_generation: None,
             clipboard: Default::default(),
             task_drag: None,
             drag_hover: Default::default(),

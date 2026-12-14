@@ -47,6 +47,8 @@ impl ShellLoop {
         };
         self.refresh_launcher_applications();
         self.launcher.open_at(&self.start_model, generation);
+        // A press from a previous session never pairs with this open.
+        self.launcher_press_generation = None;
         // Projection runs before the measured open so the placed size matches the rows shown.
         self.project_launcher(runtime, Some(&target.output))?;
         match self.surfaces.open_launcher_on(runtime, &target.output) {
@@ -87,6 +89,7 @@ impl ShellLoop {
             .close_launcher(runtime)
             .map_err(UiBackendError::Renderer)?;
         self.launcher.disarm_activation();
+        self.launcher_press_generation = None;
         self.release_popup_lease(PopupKind::Launcher);
         Ok(())
     }
@@ -185,6 +188,15 @@ impl ShellLoop {
         })
     }
 
+    /// Lease sequence of the active Launcher popup, or `None` when another popup (or
+    /// nothing) owns the session. The lease sequence is the Launcher session generation.
+    pub(crate) fn active_launcher_lease_sequence(&self) -> Option<u64> {
+        self.popup_session
+            .active()
+            .filter(|lease| lease.kind == PopupKind::Launcher)
+            .map(|lease| lease.sequence)
+    }
+
     /// Launches the result at `index` (absolute index in the result list) and closes.
     pub(super) fn launch_launcher_slot(
         &mut self,
@@ -203,12 +215,7 @@ impl ShellLoop {
         };
         // The lease sequence is the session generation: a claim only succeeds while the
         // open session that armed it still owns the active Launcher lease.
-        let Some(generation) = self
-            .popup_session
-            .active()
-            .filter(|lease| lease.kind == PopupKind::Launcher)
-            .map(|lease| lease.sequence)
-        else {
+        let Some(generation) = self.active_launcher_lease_sequence() else {
             return Ok(());
         };
         // One launch per open: a repeated activation (key repeat, Return plus a second route) is a no-op.
