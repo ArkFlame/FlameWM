@@ -402,8 +402,12 @@ impl SurfaceController {
                 Self::refresh_moving_mask(instance, dock, edge);
             }
             instance.app.present_scene().map_err(mark_x_error)?;
-            XFlush(display);
         }
+        // The flush submits the repainted frame; a zero status or broken
+        // connection must surface (and poison the X-error latch) instead of
+        // returning Ok over a dead display. No retained marker follows this
+        // call, so this is connection gating, not retained-state gating.
+        flush_checked(display)?;
         Ok(())
     }
 
