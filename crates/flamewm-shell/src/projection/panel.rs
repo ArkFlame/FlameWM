@@ -1,7 +1,7 @@
 //! Taskbar panel projection: task slots, pager, tray, element backgrounds and battery.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 
@@ -1353,26 +1353,119 @@ pub(crate) fn tray_state(
     }
 }
 
-/// Bundled Breeze glyph for one core network icon role. The `Wifi*` tiers
-/// come from `wifi_icon(strength_percent)` in flamewm-shell-core; the
-/// disabled/offline roles and the wired glyph win there over strength.
+/// Bundled Breeze glyph for one core network icon role, as (document source
+/// name, embedded SVG bytes). The `Wifi*` tiers come from
+/// `wifi_icon(strength_percent)` in flamewm-shell-core; the disabled/offline
+/// roles and the wired glyph win there over strength.
+///
+/// The bytes are embedded, not read from disk: the compiled panel document
+/// only packs the default glyph, and an installed build has no source tree.
+/// Rendering matches the compiler's SVG path (natural size, flame colour
+/// scheme for `currentColor` glyphs) so a tier swap paints the same raster
+/// the equivalent compiled `img` would have carried.
 #[must_use]
-const fn wifi_tray_src(icon: flamewm_ui_core::IconRole) -> &'static str {
+fn wifi_tray_asset(icon: flamewm_ui_core::IconRole) -> (&'static str, &'static [u8]) {
     use flamewm_ui_core::IconRole;
     match icon {
-        IconRole::Wifi100 => "assets/breeze/network-wireless-signal-excellent.svg",
-        IconRole::Wifi75 => "assets/breeze/network-wireless-signal-good.svg",
-        IconRole::Wifi50 => "assets/breeze/network-wireless-signal-fair.svg",
-        IconRole::Wifi25 => "assets/breeze/network-wireless-signal-weak.svg",
-        IconRole::Wifi0 => "assets/breeze/network-wireless-signal-none.svg",
-        IconRole::NetworkOffline => "assets/breeze/network-wireless-disconnected.svg",
-        IconRole::WifiDisabled => "assets/breeze/network-wireless-disabled.svg",
-        IconRole::NetworkWired => "assets/breeze/network-wired.svg",
-        _ => "assets/breeze/network-wireless.svg",
+        IconRole::Wifi100 => (
+            "assets/breeze/network-wireless-signal-excellent.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-excellent.svg"),
+        ),
+        IconRole::Wifi75 => (
+            "assets/breeze/network-wireless-signal-good.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-good.svg"),
+        ),
+        IconRole::Wifi50 => (
+            "assets/breeze/network-wireless-signal-fair.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-fair.svg"),
+        ),
+        IconRole::Wifi25 => (
+            "assets/breeze/network-wireless-signal-weak.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-weak.svg"),
+        ),
+        IconRole::Wifi0 => (
+            "assets/breeze/network-wireless-signal-none.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-signal-none.svg"),
+        ),
+        IconRole::NetworkOffline => (
+            "assets/breeze/network-wireless-disconnected.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-disconnected.svg"),
+        ),
+        IconRole::WifiDisabled => (
+            "assets/breeze/network-wireless-disabled.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless-disabled.svg"),
+        ),
+        IconRole::NetworkWired => (
+            "assets/breeze/network-wired.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wired.svg"),
+        ),
+        _ => (
+            "assets/breeze/network-wireless.svg",
+            include_bytes!("../../../../assets/web/breeze/network-wireless.svg"),
+        ),
     }
 }
 
+thread_local! {
+    /// Last decoded Wi-Fi glyph `(source, width, height, pixels)`, so repeat
+    /// projections at an unchanged tier reuse the raster instead of
+    /// re-rendering the SVG; a tier change re-decodes exactly once.
+    static WIFI_TRAY_CACHE: std::cell::RefCell<Option<(&'static str, u32, u32, Arc<Vec<u8>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Decodes (or reuses) the glyph for `icon` and installs it as the
+/// `tray-wifi` node's image override.
+///
+/// Writing the `src` *attribute* cannot do this: `set_attribute` only stores
+/// an accessibility attribute override, while paint resolves pixels from the
+/// compiled asset or the node image override (`image_for_node`), keyed in the
+/// pixmap cache by node, asset, size and the override's revision. The
+/// override is the one path a changed tier can take, and a changed source
+/// bumps its revision, so no stale tier can be served from the pixmap cache.
+fn apply_wifi_tray_image(
+    document: &mut impl UiDocumentAccess,
+    icon: flamewm_ui_core::IconRole,
+) -> Result<(), String> {
+    let (source, bytes) = wifi_tray_asset(icon);
+    let raster = WIFI_TRAY_CACHE.with(|cache| {
+        let hit = match cache.borrow().as_ref() {
+            Some((cached, width, height, pixels)) if *cached == source => {
+                Some((*width, *height, Arc::clone(pixels)))
+            }
+            _ => None,
+        };
+        if let Some(raster) = hit {
+            return Ok(raster);
+        }
+        let (width, height) = flamewm_image_core::svg::natural_size(bytes)
+            .map_err(|error| format!("wifi tray icon {source}: {error}"))?;
+        let rendered = if flamewm_image_core::svg::uses_current_color_scheme(bytes) {
+            flamewm_image_core::svg::render_with_color_scheme(
+                bytes,
+                width,
+                height,
+                &flamewm_image_core::SvgColorScheme::flame_default(),
+            )
+        } else {
+            flamewm_image_core::svg::render(bytes, width, height)
+        }
+        .map_err(|error| format!("wifi tray icon {source}: {error}"))?;
+        let pixels = Arc::new(rendered.pixels);
+        *cache.borrow_mut() = Some((source, width, height, Arc::clone(&pixels)));
+        Ok((width, height, pixels))
+    });
+    let (width, height, pixels) = raster?;
+    document.image_rgba8_shared("tray-wifi", source.to_owned(), width, height, pixels)
+}
+
 /// Writes every tray node from `state`, in the order the tray pass always used.
+///
+/// The async tray pass gates on retained equality (the key includes
+/// `wifi_icon`), so the `tray-wifi` `src` attribute below is rewritten only
+/// when the tier or state changes. On the unconditional sync pass an
+/// unchanged `src` is still a no-op: the document does not bump its revision
+/// for an attribute value it already holds.
 pub(crate) fn apply_tray_state(
     document: &mut impl UiDocumentAccess,
     state: &TrayState,
@@ -1393,7 +1486,7 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
     project_tray_button(document, "tray-network", state.network)?;
-    document.attribute("tray-wifi", "src", wifi_tray_src(state.wifi_icon))?;
+    apply_wifi_tray_image(document, state.wifi_icon)?;
     document.visible("tray-bluetooth", state.bluetooth)?;
     project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
     apply_battery_tray(document, state.battery)?;
