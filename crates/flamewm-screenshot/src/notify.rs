@@ -266,10 +266,23 @@ impl Drop for StopIndicator {
         // Set first (Release pairs with the reader's Acquire) so the reader ignores any stop
         // action that races the close below and exits when the wake arrives.
         self.shutdown.store(true, Ordering::Release);
-        close_and_wake(self.id, &self.reader_peer);
-        // Detached, not joined. The reader returns as soon as its `Wake` is dispatched, and
-        // nothing waits for it, so process exit cannot hang on it.
-        drop(self.reader.take());
+        // A reader that already returned closed the notification itself and released its unique
+        // name. Opening another connection to close the id again could hit a reused id, and the
+        // `Wake` would target a name that no longer belongs to us, so only wake a live reader.
+        let reader_running = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished());
+        if reader_running {
+            close_and_wake(self.id, &self.reader_peer);
+        }
+        // A still-running reader returns as soon as its `Wake` is dispatched; it stays detached
+        // so process exit cannot hang on it. A finished reader is reaped instead of detached.
+        if let Some(reader) = self.reader.take()
+            && reader.is_finished()
+        {
+            let _ = reader.join();
+        }
     }
 }
 
