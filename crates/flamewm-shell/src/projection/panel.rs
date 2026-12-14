@@ -611,9 +611,10 @@ fn project_taskbar_metrics(
     // authored odd 25 px edge left half-pixel centring offsets ((42-25)/2 = 8.5,
     // (40-25)/2 = 7.5) and the raster was resampled at a half-pixel shift. An
     // even edge keeps both offsets whole; the flex centre is unchanged, so the
-    // status line stays centred on the icon. The raster request keeps its
-    // 25 px basis (`task_icon_px`), within 1 px of this edge.
-    let icon = (scaled(TASK_ICON_LOGICAL_PX) / 2.0).round_ties_even() * 2.0;
+    // status line stays centred on the icon. The raster request derives from
+    // this same even edge (`task_icon_css_edge`), so it matches the snapped
+    // device-px rect instead of a 25 px basis that can differ by 2 px.
+    let icon = task_icon_css_edge();
     let node = taskbar_scale::node_height(factor);
     // Children of a bordered capsule fill its content box, never its border box.
     let inner = taskbar_scale::inner_node_height(factor);
@@ -660,11 +661,33 @@ fn project_taskbar_metrics(
     Ok(())
 }
 
-/// Raster edge for a task icon on `output` at the current taskbar factor. The displayed icon
-/// node is sized by the same factor, so the request matches the drawn size.
+/// CSS-px edge of a task icon node at the current taskbar factor: the
+/// `scaled(25)` edge snapped to a whole even number (see
+/// `project_taskbar_metrics`, the only other caller). Paint snaps the laid-out
+/// rect in device space (`round(far) - round(origin)`), so this even edge —
+/// not the raw 25 px basis — is the size the raster must match.
+fn task_icon_css_edge() -> f32 {
+    (scaled(TASK_ICON_LOGICAL_PX) / 2.0).round_ties_even() * 2.0
+}
+
+/// Raster edge for a task icon on `output` at the current taskbar factor: the
+/// even-snapped CSS edge above scaled to device px, i.e. the snapped device
+/// rect width. The previous 25-px-basis double rounding
+/// (`round(round(25 * scale) * factor)`) diverged from that width whenever
+/// the even snap moved the edge: at factor 1.0 the CSS edge is 24 (not 25),
+/// giving snapped widths 24/36/48 at scale 1.0/1.5/2.0 against raster
+/// requests 25/38/50 (+1/+2/+2, a paint-time down-resample); at factor 1.65
+/// the CSS edge is 42, giving 42/63/84 against 41/63/83 (−1/0/−1). This
+/// request matches the snapped width in every one of those cells. Where
+/// `css_edge * scale` is fractional (other factor/scale pairs), the snapped
+/// width also depends on the laid-out origin's fractional part, which this
+/// signature does not receive; the nearest width is requested then, off by
+/// at most 1 px — exact per-rect sizing would need the laid-out CSS origin.
 #[must_use]
 pub fn task_icon_device_px(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
-    (task_icon_px(output) as f32 * taskbar_scale::factor()).round() as u32
+    let scale =
+        crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent));
+    (task_icon_css_edge() * scale).round() as u32
 }
 
 /// Borrowed single-panel view. `output` and `panel` are the record's own
@@ -1451,8 +1474,8 @@ thread_local! {
 /// device scale (`device_scale_bits`, `1.0` only on the no-output legacy
 /// entry point): the
 /// same `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes
-/// the `tray-wifi` node to, in the two-stage rounding shape of
-/// `task_icon_device_px` with 17 substituted for `TASK_ICON_LOGICAL_PX` —
+/// the `tray-wifi` node to (that edge gets no even snap, unlike the task
+/// icon edge behind `task_icon_device_px`), in two-stage rounding —
 /// `round(round(TRAY_ICON_LOGICAL_PX * output_scale) * factor)` — so the
 /// raster edge matches the device-px derivation of the displayed rect
 /// instead of a single `round(17 * factor * output_scale)`, which can
