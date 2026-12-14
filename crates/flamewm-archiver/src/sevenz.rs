@@ -666,18 +666,30 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // also flagged closed first: their pipes are non-blocking, and they stop on `WouldBlock` or
     // after at most one further segment once the flag is set. Reaping below therefore never waits for output: failure arms
     // reaped a death already requested, and the `Done` case polls with a kill bound (see there).
-    // Sole exception: the grace arm drains the receiver below until the reader's `Done`, so the
-    // partial-line entry it feeds on abandonment is collected rather than lost to the drop.
+    // Sole exception: the grace arm drains the receiver below (bounded, see there) until the
+    // reader's `Done`, so the partial-line entry it feeds on abandonment is collected rather
+    // than lost to the drop.
     reader_closed.store(true, Ordering::Release);
     stderr_closed.store(true, Ordering::Release);
+    // Set only if the grace drain below times out: the reader handle is then dropped
+    // (detached) instead of joined, so a wedged reader cannot re-block the return at the
+    // join. Dropping `rx` right after also fails any `send` it is parked in, which exits
+    // its loop; the closed flag (already set) exits it at its next segment/`WouldBlock`.
+    let mut reader_detached = false;
     if abandoned_after_exit && failure.is_none() {
         // The reader feeds its pending partial line (and `finish()`) before `Done` on this
         // path only; drain until that terminator so those entries are collected, not sent
-        // into a dropped receiver. Bounded: the flagged reader abandons at its next segment
-        // or `WouldBlock` poll, and a disconnect (reader panic) ends the drain at once. The
-        // entries cap is honored here exactly as in the collecting loop above.
+        // into a dropped receiver. The flagged reader abandons at its next segment or
+        // `WouldBlock` poll (5 ms), so it should send any pending entry and `Done` at once —
+        // but a bare `recv()` here was unbounded: a reader wedged anywhere else (scheduler
+        // starvation, a path that never reaches a flag check) would hang the call despite
+        // the child having exited. Poll on `recv_timeout` and give up at
+        // [`TOOL_PROBE_TIMEOUT`], past which the entries collected by the main loop are the
+        // result and the reader is detached below. The entries cap is honored here exactly
+        // as in the collecting loop above.
+        let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
         loop {
-            match rx.recv() {
+            match rx.recv_timeout(POLL_FIRST) {
                 Ok(ListingLine::Entry(entry)) => {
                     if entries.len() >= MAX_LISTING_ENTRIES {
                         failure = Some(ArchiveError::Unsupported(format!(
@@ -701,7 +713,13 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                     ))));
                     break;
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        reader_detached = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
@@ -738,7 +756,12 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
             }
         }
     };
-    let _ = reader.join();
+    // On a grace-drain timeout the reader is detached (handle dropped): joining it would
+    // reintroduce exactly the unbounded wait the drain timeout just escaped. Every other
+    // path joins as before — the flag-checked readers exit at their next segment/poll.
+    if !reader_detached {
+        let _ = reader.join();
+    }
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
     if let Some(failure) = failure {
         return Err(failure);
