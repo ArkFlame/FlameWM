@@ -230,12 +230,15 @@ impl<C: Connection> Wm<'_, C> {
             if state.minimized {
                 return Ok(());
             }
-            state.minimized = true;
             if state.frame_mapped {
                 self.conn.unmap_window(state.frame)?;
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
             }
+            // Set `minimized` only after the unmap succeeds: a failed unmap must leave the
+            // client un-minimized and still mapped, so a later minimize can retry instead of
+            // being blocked by the early return on `minimized`.
+            state.minimized = true;
         }
         self.set_wm_state(client, WM_STATE_ICONIC)?;
         self.mark_windows();
