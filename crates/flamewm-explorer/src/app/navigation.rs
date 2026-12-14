@@ -388,6 +388,26 @@ impl ExplorerApp {
         // the identity stored here matches the destination this transfer writes.
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
+            // A streaming remote listing in the current tab is the occupant this
+            // cancels (a probe occupant leaves `loading` false, a tracked download
+            // does not set it). Cancellation is cooperative: chunks the listing
+            // worker already produced still forward, and `append_listing`/
+            // `finish_listing` accept them while the generation and path still
+            // match — a queued `RemoteDone` would overwrite this download's status,
+            // and a queued `RemoteBlocked` would reopen the host-key dialog and
+            // cancel this download's fresh slot token. Bump the generation so those
+            // completions are stale, and clear `loading`, which the cancelled
+            // listing will now never finish.
+            if self.model.tab().loading && remote::url_of(self.model.tab().path()).is_some() {
+                self.model.generation = self.model.generation.wrapping_add(1);
+                let tab = self.model.tab_mut();
+                tab.loading = false;
+                // Cancellation is terminal for this listing: no `RemoteDone` follows a
+                // `Failed(Cancelled)`, so finish the streamed partial rows in display order here.
+                if !tab.sorted {
+                    tab.sort_entries(self.column_sort);
+                }
+            }
         }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
