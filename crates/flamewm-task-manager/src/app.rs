@@ -785,21 +785,30 @@ impl Application {
         }
         Ok(())
     }
-    /// Forgets what every row last emitted, so the next table paint re-emits all visible rows.
-    /// Called on resize and on uncover, where the document may have been laid out afresh.
     /// Applies a new window height: the viewport row count follows it and the per-slot text
     /// buffers grow to match (never shrink, so a shrink/grow cycle reallocates nothing).
+    /// A height that maps to the current row count (a sub-row drag step, or none at all)
+    /// changes no slot, so the grow is skipped entirely.
     pub(super) fn set_viewport(&mut self, height: u32) {
-        self.viewport = visible_rows(height);
-        self.grow_row_text(self.viewport);
+        let viewport = visible_rows(height);
+        if viewport != self.viewport {
+            self.viewport = viewport;
+            self.grow_row_text(viewport);
+        }
     }
     fn grow_row_text(&mut self, slots: usize) {
         while self.row_text.len() < slots {
             self.row_text.push(RowText::default());
         }
     }
+    /// Forgets what the shown rows last emitted, so the next table paint re-emits them.
+    /// Called on resize and on uncover, where the document may have been laid out afresh.
+    /// Only slots below `painted_rows` can hold a `Some(painted)`: `paint_table` sets it only
+    /// for shown slots and clears it for every slot the moment it leaves the window, and
+    /// freshly grown slots start as `None`. Scanning the whole allocation (up to `ROWS`
+    /// after a shrink) on every resize-drag event would rewrite `None` over `None`.
     pub(super) fn forget_painted_rows(&mut self) {
-        for cells in &mut self.row_text {
+        for cells in self.row_text.iter_mut().take(self.painted_rows) {
             cells.painted = None;
         }
         // The thumb overrides are re-emitted after a resize or uncover for the same reason.
