@@ -104,6 +104,17 @@ pub(crate) fn flush_checked(display: *mut Display) -> Result<(), String> {
     Ok(())
 }
 
+/// Surfaces a zero libX11 request status (mirrors the `with_window` gate)
+/// before callers record retained state for the request. The failure also
+/// poisons the X-error latch so Drop skips X teardown on the dead connection.
+pub(crate) fn x_request_checked(status: i32, operation: &str) -> Result<(), String> {
+    if status == 0 {
+        mark_x_error_seen();
+        return Err(format!("{operation} failed: X11 status 0"));
+    }
+    Ok(())
+}
+
 /// Raises `window` (a flyout or any shell surface) and then every taskbar window above it, so
 /// the taskbar covers whatever part of a flyout overlaps it. Returns the raise's X status.
 pub(crate) fn raise_above_taskbars(
@@ -304,7 +315,8 @@ impl SurfaceController {
             {
                 // Place off-edge before mapping so the first visible frame is the start frame.
                 let (x, y) = slide_origin(origin, size, config.edge, 0.0);
-                unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                x_request_checked(status, "XMoveResizeWindow")?;
                 self.instance_mut(id)?.slide_drawn = Some((x, y));
                 emerging = Some(config.edge);
             }
@@ -338,8 +350,9 @@ impl SurfaceController {
         }
         cycle.advance("shape")?;
         cycle.advance("commit")?;
+        let map_status = unsafe { XMapWindow(display, window) };
+        x_request_checked(map_status, "XMapWindow")?;
         unsafe {
-            XMapWindow(display, window);
             // Slides stack above application windows; the panel clip keeps the emerging part hidden.
             if emerging.is_some() || surface_role_needs_popup_raise(role) {
                 raise_above_taskbars(display, window, raise_targets(role, &taskbars));
@@ -476,7 +489,8 @@ impl SurfaceController {
             };
         }
         let (w, h) = (instance.app.width, instance.app.height);
-        unsafe { XMoveResizeWindow(display, instance.app.window, x, y, w, h) };
+        let status = unsafe { XMoveResizeWindow(display, instance.app.window, x, y, w, h) };
+        x_request_checked(status, "XMoveResizeWindow")?;
         instance.origin = (x, y);
         instance.slide_drawn = None;
         span_trace.retained((x, y, w as i32, h as i32));
@@ -495,7 +509,7 @@ impl SurfaceController {
         document: &RuntimeDocument,
         request: crate::WindowGeometry,
     ) -> Result<(), String> {
-        unsafe {
+        let status = unsafe {
             XMoveResizeWindow(
                 app.display,
                 app.window,
@@ -505,6 +519,7 @@ impl SurfaceController {
                 request.height,
             )
         };
+        x_request_checked(status, "XMoveResizeWindow")?;
         unsafe { app.commit_geometry(document, request.width, request.height) }
     }
 
@@ -562,13 +577,14 @@ impl SurfaceController {
                     }
                     // Map and present the real popup, then drop the overlay: same turn, no gap.
                     // SAFETY: the window is this controller's live child of the root.
-                    unsafe { XMapWindow(display, instance.app.window) };
+                    let map_status = unsafe { XMapWindow(display, instance.app.window) };
+                    x_request_checked(map_status, "XMapWindow")?;
                     raise_above_taskbars(
                         display,
                         instance.app.window,
                         raise_targets(instance.role, &taskbars),
                     );
-                    let _ = unsafe { instance.app.present_scene() };
+                    unsafe { instance.app.present_scene().map_err(mark_x_error)? };
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
                         // SAFETY: the window was just mapped; display/root are live.
@@ -589,7 +605,8 @@ impl SurfaceController {
             let size = (instance.app.width, instance.app.height);
             let (x, y) = landing_frame_origin(instance.origin, size, active.edge, progress);
             if instance.slide_drawn != Some((x, y)) {
-                unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                x_request_checked(status, "XMoveResizeWindow")?;
                 instance.slide_drawn = Some((x, y));
             }
             // Shape is updated EVEN when the rounded popup did not move a pixel this
