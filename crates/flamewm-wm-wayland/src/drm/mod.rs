@@ -2208,6 +2208,60 @@ fn scene_layout_snapshot(state: &State) -> Vec<(String, crate::model::Rect)> {
         .collect()
 }
 
+/// Whether a cached backdrop sampler stacked above `window` can reach `changed`, so splicing only
+/// that window's client run would leave the sampler stale. A backdrop captures the scene BENEATH
+/// its site (`refresh_dock_backdrops` walks `scene_order[site.index + 1..]`), so the changed
+/// window's own sampler, and every sampler below it, stay pixel-identical. Only samplers above it
+/// matter: window backdrops of windows higher in the bottom-to-top stack, and Dock tiles. (Popup
+/// and titlebar tiles sample only the desktop capture, never a window, so they are irrelevant.)
+fn backdrop_above_blocks(
+    state: &State,
+    scene: &SceneCache,
+    window: crate::model::WindowId,
+    changed: smithay::utils::Rectangle<i32, Physical>,
+) -> bool {
+    // A sampler with no recorded rect cannot be localized: keep the whole-scene refusal.
+    if scene.sampled_rects.is_empty() {
+        return true;
+    }
+    let scale = state.output_scale();
+    let current = state.model.current_workspace();
+    let mut above = false;
+    let mut found = false;
+    for managed in state.model.managed() {
+        if managed.id == window {
+            found = true;
+            above = true;
+            continue;
+        }
+        // `managed()` is bottom-to-top: only rows after `window` are stacked above it, and only
+        // a painted one (visible workspace, not minimized, mapped) can have emitted a sampler.
+        if !above || managed.minimized || managed.workspace != current {
+            continue;
+        }
+        if state.window_wl_surface(managed.id).is_none() {
+            continue;
+        }
+        if render::client_backdrop_rect(managed.rect.frame(), scale).overlaps(changed) {
+            return true;
+        }
+    }
+    // The window left the stack between the build and this paint: nothing can be proven.
+    if !found {
+        return true;
+    }
+    // Dock tiles are cached per site. A Dock is painted above the managed stack unless a
+    // fullscreen cover holds it back (the walk then emits those Docks after every window), so only
+    // an uncovered stack can have a Dock sampler above `window`.
+    scene.docks.iter().any(|(rect, _)| {
+        render::client_backdrop_rect(
+            crate::model::Rect::new(rect.0, rect.1, rect.2, rect.3),
+            scale,
+        )
+        .overlaps(changed)
+    }) && crate::scene::fullscreen_cover_on(state, &state.output).is_none()
+}
+
 pub struct Drm {
     session: LogindSession,
     device: DrmDevice,
@@ -2965,9 +3019,8 @@ impl Drm {
         self.scene = None;
         #[cfg(feature = "multi-gpu")]
         {
+            // Drops the pool and fences the dmabuf cache it fed (`GpuRuntime::invalidate`).
             self.gpu.invalidate();
-            // The pool is gone with the session: cached cross-GPU MultiTextures belonged to it.
-            crate::dmabuf::invalidate_cache();
             // Logind revoked render cards with the session: give them back now and take fresh ones
             // on the next active paint. A stale GBM clone must never survive a VT switch.
             self.render_nodes.clear();
@@ -3062,7 +3115,6 @@ impl Drm {
             let first_signature = self.surface_signature == 0;
             let changed = self.surface_signature != 0 && signature != self.surface_signature;
             self.surface_signature = signature;
-            let pool_generation = self.gpu.generation();
             render::multi_gpu::refresh(
                 &mut self.gpu,
                 &mut self.render_nodes,
@@ -3074,10 +3126,7 @@ impl Drm {
                 changed,
             );
             // `refresh` invalidates the pool on a topology change or a lost node, and a successful
-            // build installs a new one: either changes the render node under cached imports.
-            if self.gpu.generation() != pool_generation {
-                crate::dmabuf::invalidate_cache();
-            }
+            // build installs a new one: both fence the dmabuf cache inside `GpuRuntime`.
             // The offload tranche needs the pool's render node, so it is installed once the pool exists
             // and again whenever the surface set changes (audit S3).
             #[cfg(feature = "multi-gpu")]
@@ -3234,17 +3283,25 @@ impl Drm {
                         // overlap verdict against them is sound; refuse and rebuild. Reuses
                         // the paint-gate verdict above when it ran (same `&State`, see there).
                         !stamp_verdict.unwrap_or_else(|| scene.stamp_matches(state))
-                            // Rect-scoped sampling: only a change meeting a sampled backdrop rect blocks.
+                            // Rect-scoped sampling: only a change meeting a sampled backdrop rect
+                            // blocks, and only when that sampler is stacked above the window (a
+                            // backdrop captures the scene beneath it).
                             || pixel_window.and_then(|id| state.model.get(id)).map_or(
                                 scene.sampled,
                                 |managed| {
+                                    let changed = render::client_backdrop_rect(
+                                        managed.rect,
+                                        state.output_scale(),
+                                    );
                                     render::sampled_blocks(
                                         scene.sampled,
                                         &scene.sampled_rects,
-                                        render::client_backdrop_rect(
-                                            managed.rect,
-                                            state.output_scale(),
-                                        ),
+                                        changed,
+                                    ) && backdrop_above_blocks(
+                                        state,
+                                        scene,
+                                        managed.id,
+                                        changed,
                                     )
                                 },
                             )
@@ -4612,10 +4669,9 @@ impl Drm {
             }
             #[cfg(feature = "multi-gpu")]
             if offload_failed {
+                // Drops the pool and fences the dmabuf cache it fed (`GpuRuntime::invalidate`).
                 self.gpu.note_offload_failure(Instant::now());
                 self.render_nodes.clear();
-                // The pool was dropped: its cached cross-GPU MultiTextures must not be reused.
-                crate::dmabuf::invalidate_cache();
             }
             if !offload_painted {
                 render_and_record!(&mut self.renderer, elements);
