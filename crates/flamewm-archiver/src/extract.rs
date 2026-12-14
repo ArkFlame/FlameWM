@@ -101,7 +101,10 @@ pub fn extract_with_password(
 
     // Only a destination this call creates is removed again when the job does not finish, so a
     // cancel never deletes a directory the user already had. Removal refuses a non-empty
-    // directory (see `remove_created_dest`), so partial output can be left behind.
+    // directory (see `remove_created_dest`), so partial output can be left behind. Ancestors
+    // that `create_dir_all` makes above `dest` stay: they are part of the caller-chosen target
+    // path, and removing directories beyond `dest` could delete a path another process has
+    // just created for its own use.
     let created = !dest.exists();
     let mut state = WriteState {
         ready_parent: None,
