@@ -63,21 +63,14 @@ impl ApplicationCatalog {
     /// Same catalog as [`Self::from_dirs`], but repeated calls over unchanged dirs return the
     /// cached `Arc` after a stat-only check. The zero revalidation window keeps freshness
     /// identical to `from_dirs`: every call sees the same changes an uncached scan would see.
-    /// Keeps up to eight root sets; a ninth clears the map.
+    /// Shares the process-wide bounded discovery cache with [`Self::discover`] and the shared
+    /// catalog, so a root set is scanned and parsed once across launchers instead of once per
+    /// entry point, and a watcher invalidation on the shared catalog drops the same parsed
+    /// entries every launcher reads.
     pub fn from_dirs_shared(dirs: &[PathBuf]) -> FlameResult<Arc<Self>> {
-        const MAX_ROOT_SETS: usize = 8;
-        static CACHE: OnceLock<Mutex<BTreeMap<Vec<PathBuf>, CatalogRefresh>>> = OnceLock::new();
-        let mut cache = CACHE
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
+        let mut refresh = discovery_cache_for(dirs)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !cache.contains_key(dirs) {
-            if cache.len() >= MAX_ROOT_SETS {
-                cache.clear();
-            }
-            cache.insert(dirs.to_vec(), CatalogRefresh::default());
-        }
-        let refresh = cache.get_mut(dirs).expect("root set inserted above");
         refresh.view(dirs, false, Duration::ZERO, false)
     }
 
@@ -451,13 +444,35 @@ fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Du
     validated.is_some_and(|at| now.duration_since(at) < window)
 }
 
-fn discovery_cache() -> &'static Arc<Mutex<CatalogRefresh>> {
-    static CACHE: OnceLock<Arc<Mutex<CatalogRefresh>>> = OnceLock::new();
-    CACHE.get_or_init(Arc::default)
+/// One bounded cache of root-set refresh state shared by every launcher entry point
+/// (`discover`, `discover_file_handlers`, `from_dirs_shared`, the process-wide shared
+/// catalog). Keying by root set keeps alternating dir sets from evicting each other on
+/// every call, and sharing the parsed entries means an unchanged source is read and parsed
+/// once per root set, not once per caller. A ninth root set clears the map, matching the
+/// bound `from_dirs_shared` always had; the clear costs one re-scan per surviving entry.
+const MAX_CACHED_ROOT_SETS: usize = 8;
+
+fn discovery_caches() -> &'static Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>> {
+    static CACHES: OnceLock<Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>>> =
+        OnceLock::new();
+    CACHES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
+    let mut caches = discovery_caches()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !caches.contains_key(dirs) {
+        if caches.len() >= MAX_CACHED_ROOT_SETS {
+            caches.clear();
+        }
+        caches.insert(dirs.to_vec(), Arc::default());
+    }
+    Arc::clone(caches.get(dirs).expect("root set inserted above"))
 }
 
 fn discover_views(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<ApplicationCatalog>> {
-    discovery_cache()
+    discovery_cache_for(dirs)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .view(dirs, handlers, FILE_REVALIDATE_WINDOW, false)
@@ -473,9 +488,10 @@ thread_local! {
 
 #[cfg(test)]
 fn reset_discovery_caches() {
-    *discovery_cache()
+    discovery_caches()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = CatalogRefresh::default();
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     DISCOVERY_READS.with(|reads| reads.set(0));
     PARSE_READS.with(|reads| reads.set(0));
     STAT_CALLS.with(|reads| reads.set(0));
@@ -485,10 +501,16 @@ fn reset_discovery_caches() {
 /// Forces the next hit on each cache to re-stat files, as if the window had lapsed.
 #[cfg(test)]
 fn expire_file_windows() {
-    discovery_cache()
+    for refresh in discovery_caches()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .validated = None;
+        .values()
+    {
+        refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated = None;
+    }
 }
 
 /// Pins the last validation one hour in the future, so every later call stays inside the window
@@ -496,10 +518,16 @@ fn expire_file_windows() {
 /// `expire_file_windows`.
 #[cfg(test)]
 fn hold_file_windows() {
-    discovery_cache()
+    for refresh in discovery_caches()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .validated = Some(Instant::now() + Duration::from_secs(3600));
+        .values()
+    {
+        refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated = Some(Instant::now() + Duration::from_secs(3600));
+    }
 }
 
 #[must_use]
@@ -765,7 +793,10 @@ pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
     shared_catalog_cell().get_or_init(|| {
         let shared = SharedApplicationCatalog {
             current: RwLock::default(),
-            refresh: Arc::clone(discovery_cache()),
+            // The same refresh `discover` reads for the XDG dirs: one parse cache and one
+            // watcher-driven invalidation for every launcher, published here as the
+            // generation-carrying `current` snapshot.
+            refresh: discovery_cache_for(cached_application_dirs()),
             revision: std::sync::atomic::AtomicU64::new(0),
         };
         let _ = shared.refresh_if_dirs_changed(cached_application_dirs());
