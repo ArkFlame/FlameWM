@@ -225,8 +225,11 @@ impl ExplorerApp {
         self.busy = true;
         self.model.status = format!("Extracting {name}…");
         let cancel = self.cancel.clone();
-        let mut reporter =
-            progress::Reporter::connected(JobId::next(), cancel.clone(), snapshot_sink(&tx, &wake));
+        let mut reporter = progress::Reporter::connected(
+            JobId::next(),
+            cancel.clone(),
+            snapshot_sink_cancellable(&tx, &wake, &cancel),
+        );
         let mut wake = wake;
         aux_pool().submit(move || {
             reporter.announce(JobState::Counting);

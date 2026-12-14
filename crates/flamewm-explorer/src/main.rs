@@ -544,7 +544,7 @@ fn remote_job(
             let mut reporter = progress::Reporter::connected(
                 JobId::next(),
                 cancel.clone(),
-                snapshot_sink(result, wake),
+                snapshot_sink_cancellable(result, wake, &cancel),
             );
             let report =
                 run_transfer(&mut reporter, &cancel, |reporter| {
