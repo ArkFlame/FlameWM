@@ -5024,6 +5024,28 @@ impl Drm {
                     out.rollback.begin(completed);
                     out.rollback.commit_succeeded();
                 }
+                // B07: the flip completed in the compositor's current mode. When the stored
+                // geometry still describes a different mode - a committed mode change, or a
+                // lease release that restored the hardware without `State` - re-apply the
+                // shared geometry once. It updates the stored mode, so the next vblank takes
+                // the equal-field path and does no work. A still-different mode is logged and
+                // left alone, never retried in this event.
+                if let Some(mode) = self.surfaces[index].compositor.current_mode()
+                    && self.surfaces[index].output.current_mode() != Some(mode)
+                {
+                    apply_mode_geometry(self, state, index, mode);
+                    let stored = self.surfaces[index].output.current_mode();
+                    if stored != Some(mode) {
+                        eprintln!(
+                            "flamewm-wayland: output {} geometry did not reconcile to {}x{}@{} (stored {:?})",
+                            self.surfaces[index].output.name(),
+                            mode.size.w,
+                            mode.size.h,
+                            mode.refresh,
+                            stored
+                        );
+                    }
+                }
                 // The stall source is not removed per flip: it stays registered and, when it fires, reads
                 // the in-flight flips and re-arms for the rest of the window of the newest flip
                 // (`on_pageflip_stall`). A flip with no pending watchdog costs no insert or remove.
