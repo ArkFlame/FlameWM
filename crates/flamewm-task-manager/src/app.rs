@@ -188,6 +188,9 @@ pub(super) struct Application {
     pub(super) core_marks_dirty: bool,
     /// Last formatted text per metrics cell; unchanged values skip format and document write.
     metrics_text: MetricsText,
+    /// Swap values whose fill width was last written. The width is geometry, not text: an equal
+    /// pair recomputes the same fraction, so the document call is skipped until a value moves.
+    swap_fill: Option<(u64, u64)>,
     /// Core count whose lane visibility and static labels were last emitted.
     lanes_shown: usize,
     /// Row slots currently marked visible in the document. Hides are emitted only for the slots
@@ -259,6 +262,7 @@ impl Application {
             core_text: [[0_u8; 4]; CORES],
             core_marks_dirty: true,
             metrics_text: MetricsText::default(),
+            swap_fill: None,
             lanes_shown: usize::MAX,
             painted_rows: 0,
             sub_row_resize: false,
@@ -787,11 +791,16 @@ impl Application {
         {
             doc.text_ref("swap-text", value)?;
         }
-        doc.size(
-            "swap-fill",
-            fraction_width(snapshot.swap_used, snapshot.swap_total, 60),
-            5.0,
-        )?;
+        // The swap meter's width is geometry, not text: cache the pair it was computed from so an
+        // unchanged sample writes no size, while any moved value recomputes and rewrites it.
+        if self.swap_fill != Some((snapshot.swap_used, snapshot.swap_total)) {
+            self.swap_fill = Some((snapshot.swap_used, snapshot.swap_total));
+            doc.size(
+                "swap-fill",
+                fraction_width(snapshot.swap_used, snapshot.swap_total, 60),
+                5.0,
+            )?;
+        }
         if let Some(value) = self
             .metrics_text
             .net_total
