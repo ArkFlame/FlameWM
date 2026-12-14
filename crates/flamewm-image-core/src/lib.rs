@@ -389,6 +389,14 @@ fn check_source_pixels(width: u32, height: u32, max_source_pixels: u64) -> Resul
 /// Limits of this path: the zune-jpeg, tiny-skia, image-webp and gif decoders used here have no
 /// scaled or row-streaming API, so their natural decode still runs in full; the header gate bounds
 /// that transient to `max_source_pixels` (and [`MAX_DECODE_PIXELS`]) instead of trusting it.
+///
+/// Error precedence vs. the natural decoders: corrupt *headers* still surface the decoder's own
+/// error before the fit limit (JPEG propagates `jpeg::header_size` errors; the `None` probes fall
+/// through to `decode_bytes`; PPM validates `max`/terminator/payload length — O(1) checks the
+/// parser already performed — via `ppm::validated_header_size`). A header-plausible but
+/// payload-corrupt oversized PNG/WebP/JPEG/GIF instead reports the fit limit: those payloads can
+/// only be validated by decoding, which is exactly the allocation the gate exists to refuse, and
+/// the declared dimensions alone already justify refusing the file.
 pub fn decode_rgba_fit(
     bytes: &[u8],
     format: ImageSourceFormat,
@@ -422,7 +430,9 @@ pub fn decode_rgba_fit(
             let header = match format {
                 ImageSourceFormat::Png => png::header_size(bytes),
                 ImageSourceFormat::Webp => webp::header_size(bytes),
-                ImageSourceFormat::Ppm => ppm::header_size(bytes),
+                // Cheap header fields first: a corrupt PPM reports its own error,
+                // not the fit limit (see the precedence note above).
+                ImageSourceFormat::Ppm => Some(ppm::validated_header_size(bytes)?),
                 ImageSourceFormat::Gif => gif_frame::header_size(bytes),
                 _ => None,
             };

@@ -16,34 +16,62 @@ fn parse_header(bytes: &[u8]) -> Result<(u32, u32, u32, usize), String> {
 }
 
 /// Canvas size from the PPM header alone; `None` when the header does not parse.
+/// Loose probe: it ignores `max`, the terminator and the payload, so it is only
+/// a size hint — never a validity verdict (see `validated_header_size`).
 #[must_use]
 pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
     parse_header(bytes).ok().map(|(w, h, _, _)| (w, h))
 }
 
-/// Validates a binary PPM (P6) and returns its packed RGB8 payload slice.
-pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
-    let (width, height, max, mut cursor) = parse_header(bytes)?;
-    check_size_limits(width, height)?;
+/// Canvas size after validating every cheap header field `decode_rgb` checks
+/// (`max == 255`, single-whitespace terminator, exact payload length, non-zero
+/// sides) — all O(1) in the input length. Size budgets are *not* applied here,
+/// so the fit path can surface these corrupt-input errors before its pixel
+/// budget instead of masking them behind a fit-limit error.
+pub(crate) fn validated_header_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let (width, height, max, cursor) = parse_header(bytes)?;
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    validate_payload(width, height, max, cursor, bytes)?;
+    Ok((width, height))
+}
+
+/// Checks `max`, terminator and exact payload length; returns the payload offset.
+fn validate_payload(
+    width: u32,
+    height: u32,
+    max: u32,
+    cursor: usize,
+    bytes: &[u8],
+) -> Result<usize, String> {
     if max != 255 {
         return Err(format!("PPM max value must be 255, found {max}"));
     }
     if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
         return Err("PPM header is not terminated by whitespace".to_string());
     }
-    cursor += 1;
+    let start = cursor + 1;
     let expected = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(3))
         .and_then(|count| usize::try_from(count).ok())
         .ok_or("PPM dimensions overflow")?;
-    if bytes.len().saturating_sub(cursor) != expected {
+    if bytes.len().saturating_sub(start) != expected {
         return Err(format!(
             "PPM pixel payload has {} bytes; expected {expected}",
-            bytes.len().saturating_sub(cursor)
+            bytes.len().saturating_sub(start)
         ));
     }
-    Ok((width, height, &bytes[cursor..]))
+    Ok(start)
+}
+
+/// Validates a binary PPM (P6) and returns its packed RGB8 payload slice.
+pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
+    let (width, height, max, cursor) = parse_header(bytes)?;
+    check_size_limits(width, height)?;
+    let start = validate_payload(width, height, max, cursor, bytes)?;
+    Ok((width, height, &bytes[start..]))
 }
 
 /// Decodes binary PPM (P6), max value 255, single whitespace terminator.
