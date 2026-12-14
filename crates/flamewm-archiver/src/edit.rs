@@ -218,5 +218,11 @@ fn write_rewrite(
         }
         rep.finish_entry();
     }
+    // Last cancel point before the trailer (mirrors `write_walk` in `create.rs`). The final
+    // entry's `finish_entry` can emit a completion snapshot, so a sink (or another thread) may
+    // cancel after the loop's last per-entry check; finalizing here would write the trailer and
+    // let the caller publish an archive the user already cancelled. The caller's `PartialGuard`
+    // removes the unfinalized partial on the error path.
+    rep.check()?;
     writer.finish()
 }
