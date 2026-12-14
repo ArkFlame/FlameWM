@@ -486,7 +486,7 @@ impl ShellLoop {
             } else {
                 cursor == 0
             };
-            if at_edge && self.scroll_start_list(runtime, step)? {
+            if at_edge && self.scroll_start_list(runtime, step, None)? {
                 return Ok(());
             }
         }
@@ -636,25 +636,40 @@ impl ShellLoop {
         self.project_start(runtime)
     }
 
-    /// Wheel over the Start application list: moves it by `delta` rows and clears the highlight.
+    /// Wheel over the Start application list: moves it by `delta` rows. The wheel does not move
+    /// the pointer, so a hovered row keeps its window slot and is re-hit after the scroll; a
+    /// keyboard selection names a row, not a position, and is cleared.
     pub(crate) fn wheel_start_list(
         &mut self,
         runtime: &mut SurfaceRuntime,
         delta: isize,
     ) -> Result<(), UiBackendError> {
-        let highlight_cleared = self.start_selection.reset();
-        if !self.scroll_start_list(runtime, delta)? && highlight_cleared {
+        let hovered = match self.start_selection.highlight() {
+            Some(flamewm_shell_core::selection::Highlight::Hover(slot)) => Some(slot),
+            _ => None,
+        };
+        if self.scroll_start_list(runtime, delta, hovered)? {
+            return Ok(());
+        }
+        // The list cannot scroll: the row under the pointer did not change, so the hover is
+        // kept untouched. A keyboard selection is cleared as before.
+        if hovered.is_some() {
+            return Ok(());
+        }
+        if self.start_selection.reset() {
             self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
 
     /// Moves the Start list by `delta` rows, clamped to the live row range. Reprojects only
-    /// when the offset changed; returns whether it did.
+    /// when the offset changed; returns whether it did. `hovered` is the pointer's window slot
+    /// when a hover owns the highlight (see [`Self::wheel_start_list`]).
     pub(crate) fn scroll_start_list(
         &mut self,
         runtime: &mut SurfaceRuntime,
         delta: isize,
+        hovered: Option<usize>,
     ) -> Result<bool, UiBackendError> {
         // One row count per wheel tick: the clamp bound and the current offset share `total`.
         let total = projection::start_program_row_count(
@@ -669,13 +684,25 @@ impl ShellLoop {
             return Ok(false);
         }
         self.start_scroll = next;
-        self.project_start_window(runtime)?;
+        // The pointer did not move with the wheel: its window slot is unchanged, so the
+        // hover is re-hit against the visible count of the scrolled window.
+        let hovered = hovered.map(|slot| {
+            let count = total
+                .saturating_sub(next)
+                .min(async_projection::START_APP_SLOT_COUNT);
+            (slot, count)
+        });
+        self.project_start_window(runtime, hovered)?;
         Ok(true)
     }
 
     /// Wheel-tick reprojection of the visible window only. Falls back to the full projection when
     /// icon bindings are stale, because only that path re-requests icons for a new theme.
-    fn project_start_window(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
+    fn project_start_window(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        hovered: Option<(usize, usize)>,
+    ) -> Result<(), UiBackendError> {
         // Search rows live in the rail, whose window is rewritten by the full projection;
         // the flyout window path only serves category / All Programs lists. The full projection
         // rebinds every slot, so drop the transient highlight first: its own selection pass then
@@ -709,9 +736,17 @@ impl ShellLoop {
             )
         })?;
         self.start_scroll = clamped;
-        // Slot identities are reused after scrolling; never carry a pointer/keyboard
-        // highlight onto the different application now occupying that slot.
+        // Slot identities are reused after scrolling; a keyboard highlight names a row and
+        // must not follow its slot onto the different application now occupying it. A hover
+        // names the pointer's position, which the wheel did not move: re-hit the same window
+        // slot on the rewritten rows so the hover survives instead of dropping until the next
+        // pointer event (and so the open category is not lit while the pointer is on the list).
         self.start_selection.reset();
+        if let Some((slot, count)) = hovered {
+            if slot < count {
+                self.start_selection.hover(slot, count);
+            }
+        }
         self.project_start_selection(runtime)
     }
 
