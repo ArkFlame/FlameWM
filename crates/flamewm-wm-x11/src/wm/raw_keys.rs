@@ -584,14 +584,17 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    /// True when another client holds the keyboard. Probes with a grab that is released at once
-    /// when nobody holds it, so it never leaves a grab behind.
-    pub(super) fn keyboard_grabbed_by_other(&self) -> Result<bool, ReplyError> {
-        // The raw feed dispatches escape chords and switcher commits without checking
-        // `kbd_grab`, so this probe is reachable during a keyboard move/resize grab. A
-        // same-client grab reports SUCCESS, and ungrab below would then release the WM's own
-        // grab while `kbd_grab` stayed `Some`: the keyboard is held by us, not another client.
-        if self.kbd_grab.is_some() {
+    /// True when another client holds the keyboard. `wm_grab_active` says the WM itself already
+    /// owns the keyboard (a move/resize grab or the switcher's active grab): the probe then
+    /// reports "not another client" at once, because a same-client grab would read as SUCCESS
+    /// and the ungrab below would release the WM's own grab in release builds. Otherwise it
+    /// probes with a grab that is released at once when nobody holds it, so it never leaves a
+    /// grab behind.
+    pub(super) fn keyboard_grabbed_by_other(
+        &self,
+        wm_grab_active: bool,
+    ) -> Result<bool, ReplyError> {
+        if wm_grab_active {
             return Ok(false);
         }
         let root = self.screen().root;

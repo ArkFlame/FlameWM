@@ -427,14 +427,19 @@ impl<C: Connection> Wm<'_, C> {
             self.minimize(client)?;
         }
         // Both key feeds route presses to `switcher_key` while the switcher is open, so an
-        // escape chord never reaches here with a Held switcher grab. A Held grab would make
-        // the probe's own grab read as another client's, and its ungrab would release ours.
+        // escape chord never reaches here with a Held switcher grab. The probe is still told
+        // about every WM-owned grab so a release build can never ungrab our own keyboard; the
+        // assert documents that unreachable path.
         debug_assert_ne!(
             self.switcher.hold(),
             switcher::KeyboardHold::Held,
             "fullscreen trap break probed the keyboard while the switcher held it"
         );
-        if !targets.is_empty() && self.keyboard_grabbed_by_other()? {
+        if !targets.is_empty()
+            && self.keyboard_grabbed_by_other(
+                self.kbd_grab.is_some() || self.switcher.hold() == switcher::KeyboardHold::Held,
+            )?
+        {
             for &client in targets {
                 self.close(client)?;
             }
@@ -445,8 +450,8 @@ impl<C: Connection> Wm<'_, C> {
     /// Ctrl+Alt+Escape. The first press breaks the fullscreen client out and asks it to close.
     /// A second press within the window kills it when it still owns the keyboard.
     fn fullscreen_escape(&mut self) -> Result<(), ReplyError> {
-        // See `break_fullscreen_trap`: an open switcher never dispatches this chord, so the
-        // probe cannot run against the switcher's own Held grab.
+        // See `break_fullscreen_trap`: an open switcher never dispatches this chord. The probe
+        // still receives the real grab state so it can never release the WM's own keyboard.
         debug_assert_ne!(
             self.switcher.hold(),
             switcher::KeyboardHold::Held,
@@ -455,7 +460,9 @@ impl<C: Connection> Wm<'_, C> {
         if let Some((client, since)) = self.escape_pending.take()
             && since.elapsed() < ESCAPE_KILL_WINDOW
             && self.clients.contains_key(&client)
-            && self.keyboard_grabbed_by_other()?
+            && self.keyboard_grabbed_by_other(
+                self.kbd_grab.is_some() || self.switcher.hold() == switcher::KeyboardHold::Held,
+            )?
         {
             self.conn.kill_client(client)?;
             return Ok(());

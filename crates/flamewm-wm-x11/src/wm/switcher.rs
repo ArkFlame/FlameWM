@@ -883,10 +883,13 @@ impl<C: Connection> Wm<'_, C> {
         // fullscreen and iconified: leaving fullscreen on pick forces a configure storm on restore.
         // Frames are root siblings, so each one lands directly under the target's frame. A BELOW with
         // no sibling would drop it to the bottom of the whole stack, under the desktop and docks.
-        // `end_switcher_session` above already took the hold (and ungrabbed if it was Held), so the
-        // probe can never see the WM's own switcher grab as another client's.
+        // `end_switcher_session` above already took the hold (and ungrabbed if it was Held), so
+        // the assert documents the expected Free hold; the probe is still passed the real hold
+        // so it can never mistake the WM's own switcher grab for another client's.
         debug_assert_eq!(self.switcher.hold(), KeyboardHold::Free);
-        if !others.is_empty() && self.keyboard_grabbed_by_other()? {
+        if !others.is_empty()
+            && self.keyboard_grabbed_by_other(self.switcher.hold() == KeyboardHold::Held)?
+        {
             let anchor = self.clients.get(&target).map(|state| state.frame);
             for client in others {
                 let Some(frame) = self.clients.get(&client).map(|state| state.frame) else {
