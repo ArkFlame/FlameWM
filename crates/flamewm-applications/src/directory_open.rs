@@ -116,9 +116,11 @@ pub fn decide_directory_handler(
 fn installed_desktop_entry(id: &str) -> bool {
     // Leave existence probing uncached: a directory stamp does not reliably signal nested
     // entry creation/removal on every supported filesystem.
+    // `xdg_application_dirs()` already returns `.../applications` roots, so join the
+    // desktop-id filename directly instead of adding another `applications` segment.
     xdg_application_dirs()
         .iter()
-        .any(|dir| dir.join("applications").join(id).is_file())
+        .any(|dir| dir.join(id).is_file())
 }
 
 fn read_mimeapps() -> Vec<Option<String>> {
