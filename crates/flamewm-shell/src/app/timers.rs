@@ -563,7 +563,7 @@ impl ShellLoop {
         // Start launch results arrive via the mutation result drain; apply
         // them here so a failed launch shows its error on this turn.
         self.apply_start_launch_outcomes(runtime)?;
-        let changed = self.refresh_dynamic(runtime);
+        let changed = self.refresh_dynamic(runtime, now_instant);
         self.project_settings(runtime)?;
         self.sync_dock(runtime, changed, false);
         // Game mode suspends the weather and usage schedulers; the first tick after exit runs

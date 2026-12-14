@@ -59,17 +59,21 @@ impl ShellLoop {
 
     /// Signal-driven dynamic refresh (§6): reconcile snapshot domains flagged
     /// by `ControlSignal` delivery, then project only the surfaces each
-    /// changed domain owns.
+    /// changed domain owns. `now` is the tick-entry sample: the progress gate
+    /// compares deadlines against it instead of reading the clock again, so a
+    /// deadline that expires during the work before this call is admitted on
+    /// the next tick (same documented class as the other tick consumers).
     pub(crate) fn refresh_dynamic(
         &mut self,
         runtime: &mut SurfaceRuntime,
+        now: std::time::Instant,
     ) -> flamewm_shell::runtime::ChangedDomains {
         use flamewm_shell::runtime::ProjectionKind;
         let changed = self.shell.reconcile_dirty();
         if changed.panels {
             self.refresh_task_progress();
         }
-        let progress_changed = self.take_task_progress_due(std::time::Instant::now());
+        let progress_changed = self.take_task_progress_due(now);
         let mut projection_changed = changed;
         if progress_changed || changed.panels || changed.applications {
             projection_changed.windows = true;

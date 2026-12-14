@@ -220,6 +220,10 @@ impl ShellLoop {
             self.auto_time_zone_applied = None;
         }
         self.time_zone_changed = true;
+        // Arm-time sample is intentional: this runs on a settings signal (or from
+        // `apply_auto_fix`), not on the tick thread that owns the tick-entry sample, and
+        // `zone_settle_at` is compared against a later tick instant. A stale sample would
+        // shorten the settle window, so keep reading the clock here.
         self.zone_settle_at = Some(std::time::Instant::now() + ZONE_SETTLE);
     }
 
@@ -246,6 +250,10 @@ impl ShellLoop {
         // Only clone the wake writer when a lookup actually starts; an enabled-but-not-due
         // tick used to pay for a waker it never handed to a worker.
         let wake = &self.result_wake;
+        // Fresh sample is intentional: this runs before `tick` takes its entry sample
+        // (timers.rs), so no tick instant exists yet, and `AutoLookup` stamps
+        // `last_started` with it. A later sample would admit a lookup that came due
+        // during the preceding work on this turn, changing the cadence.
         let Some(result) = self.auto_lookup.tick(
             std::time::Instant::now(),
             self.auto_location_enabled,
