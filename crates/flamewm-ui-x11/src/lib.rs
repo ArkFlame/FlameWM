@@ -61,6 +61,7 @@ pub fn apply_render_acceleration(snapshot: &flamewm_api::settings::SettingsSnaps
 }
 
 use flamewm_reactor::{FdAction, Interest, Reactor};
+use flamewm_render_core::layout::Viewport;
 
 pub use flamewm_render_core::{ActionPhase, Overflow, PointerButton};
 pub use flamewm_render_x11::{
@@ -438,6 +439,9 @@ struct ActionRoute<F> {
     keyboard_focus: bool,
     keyboard_capture: Option<KeyboardCapture>,
     file_drag: Option<flamewm_render_x11::FileDragSlot>,
+    /// Retained surface viewport, set by the render loop. `None` until that loop
+    /// feeds it, in which case delivery reads the document's compatibility mirror.
+    viewport: Option<Viewport>,
     /// The newest pure motion of the current X batch, not yet delivered to the owner.
     pending_motion: Option<flamewm_render_core::ActionEvent>,
 }
@@ -483,7 +487,10 @@ where
             .keyboard_capture
             .as_ref()
             .is_some_and(|capture| capture());
-        let events = self.keyboard.route(document, event, captured);
+        let viewport = self
+            .viewport
+            .unwrap_or_else(|| keyboard_focus::mirror_viewport(document));
+        let events = self.keyboard.route(document, event, captured, viewport);
         for event in &events {
             (self.on_event)(
                 event,
@@ -527,6 +534,7 @@ where
         keyboard_focus,
         keyboard_capture,
         file_drag,
+        viewport: None,
         pending_motion: None,
     }));
     let press_route = Rc::clone(&route);

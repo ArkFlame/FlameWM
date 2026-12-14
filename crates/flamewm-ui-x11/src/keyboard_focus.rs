@@ -3,6 +3,7 @@
 //! Owns the focus state machine, the focus-reveal scroll walk, and the test hook that drives
 //! them. The `lib.rs` facade keeps the public API and calls the router through a typed seam.
 
+use flamewm_render_core::layout::Viewport;
 use flamewm_ui_document::focus::{FocusKey, FocusOwner, action_for};
 
 use crate::surface_runtime::LayoutMemo;
@@ -31,6 +32,7 @@ impl KeyboardRouter {
         document: &mut flamewm_render_core::RuntimeDocument,
         event: UiControllerEvent,
         captured: bool,
+        viewport: Viewport,
     ) -> Vec<UiControllerEvent> {
         if matches!(event, UiControllerEvent::Key(_)) {
             self.text_of_activating_press = false;
@@ -47,7 +49,7 @@ impl KeyboardRouter {
         if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
             return vec![event];
         }
-        match route_focus(document, event.clone(), &mut self.layout_memo) {
+        match route_focus(document, event.clone(), &mut self.layout_memo, viewport) {
             None => Vec::new(),
             Some(routed) if routed == event => vec![routed],
             Some(UiControllerEvent::Action(press)) => {
@@ -74,6 +76,28 @@ fn is_keyboard_text(event: &UiControllerEvent) -> bool {
     )
 }
 
+/// Viewport from the document's compatibility mirror (`live_viewport`) plus the
+/// current UI scale, with the same root-style fallback as
+/// `surface_runtime::document_viewport`. This is the honest source available to
+/// the keyboard path until the render loop passes the retained surface rect.
+pub(crate) fn mirror_viewport(document: &flamewm_render_core::RuntimeDocument) -> Viewport {
+    let (width, height) = document.live_viewport().unwrap_or_else(|| {
+        let style = document.runtime_style_cow(
+            document.document.root,
+            flamewm_render_core::InteractionState::default(),
+        );
+        let px = |length: flamewm_render_core::Length, fallback: f32| match length {
+            flamewm_render_core::Length::Px(value) => value,
+            _ => fallback,
+        };
+        (
+            px(style.width, 1350.0).max(1.0),
+            px(style.height, 641.0).max(1.0),
+        )
+    });
+    Viewport::new(width, height, document.ui_scale())
+}
+
 /// Routes one controller event through the window's keyboard focus. The focused node lives on
 /// the document, so the focus owner is rebuilt from it per key and the render path mirrors it
 /// into `InteractionState::focus`. `None` means focus consumed the key (Tab traversal). Enter and
@@ -83,6 +107,7 @@ fn route_focus(
     document: &mut flamewm_render_core::RuntimeDocument,
     event: UiControllerEvent,
     layout: &mut LayoutMemo,
+    viewport: Viewport,
 ) -> Option<UiControllerEvent> {
     let UiControllerEvent::Key(key) = &event else {
         return Some(event);
@@ -98,7 +123,7 @@ fn route_focus(
     match owner.handle_key_where(&document.document, &key.key, shift, visible) {
         FocusKey::Moved => {
             document.set_focus(owner.focus());
-            reveal_focus(document, layout);
+            reveal_focus(document, layout, viewport);
             None
         }
         FocusKey::Ignored if traversal => None,
@@ -122,11 +147,15 @@ fn route_focus(
 /// Scrolls each `overflow-y: auto|scroll` ancestor of the focused node just enough to show it, so
 /// Tab never lands on a clipped row (the Settings nav case). Same walk and `reveal_delta` rule as
 /// render-x11 `reveal_focus`: browser `scrollIntoView` nearest alignment, WAI-ARIA focus visibility.
-fn reveal_focus(document: &mut flamewm_render_core::RuntimeDocument, layout: &mut LayoutMemo) {
+fn reveal_focus(
+    document: &mut flamewm_render_core::RuntimeDocument,
+    layout: &mut LayoutMemo,
+    viewport: Viewport,
+) {
     let Some(focus) = document.focus() else {
         return;
     };
-    let layout = layout.layout(document);
+    let layout = layout.layout_at(document, viewport);
     let Some(entry) = layout.boxes.get(focus as usize) else {
         return;
     };
@@ -181,8 +210,8 @@ pub fn tab_to_action_for_test(
     max_presses: usize,
 ) -> Option<FocusProbe> {
     let (mut runtime, _, _, _, _) = document.into_parts();
-    // The render path records the window extent before laying out; mirror it here.
-    runtime.set_live_viewport(extent);
+    // The retained extent the render path would lay out at; no mirror write.
+    let viewport = Viewport::new(extent.0, extent.1, runtime.ui_scale());
     let mut layout_memo = LayoutMemo::default();
     for _ in 0..max_presses {
         let tab = UiControllerEvent::Key(crate::UiKeyEvent {
@@ -191,14 +220,14 @@ pub fn tab_to_action_for_test(
             key: "Tab".to_owned(),
             text: None,
         });
-        if route_focus(&mut runtime, tab, &mut layout_memo).is_some() {
+        if route_focus(&mut runtime, tab, &mut layout_memo, viewport).is_some() {
             return None;
         }
         let focus = runtime.focus()?;
         if action_for(&runtime.document, focus) != Some(action) {
             continue;
         }
-        let layout = layout_memo.layout(&runtime);
+        let layout = layout_memo.layout_at(&runtime, viewport);
         let row = layout.boxes.get(focus as usize)?.rect;
         let mut ancestor = runtime.document.nodes[focus as usize].parent;
         while let Some(index) = ancestor {
@@ -231,7 +260,7 @@ mod tests {
         RuntimeDocument, Style,
     };
 
-    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, LayoutMemo};
+    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, LayoutMemo, mirror_viewport};
     use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyEvent, UiKeyPhase};
 
     /// Routes one event with a fresh layout memo; memo reuse itself is covered
@@ -240,7 +269,21 @@ mod tests {
         document: &mut RuntimeDocument,
         event: UiControllerEvent,
     ) -> Option<UiControllerEvent> {
-        super::route_focus(document, event, &mut LayoutMemo::default())
+        let viewport = mirror_viewport(document);
+        super::route_focus(document, event, &mut LayoutMemo::default(), viewport)
+    }
+
+    /// Three-argument router seam for tests: reads the document mirror viewport.
+    impl KeyboardRouter {
+        fn route_test(
+            &mut self,
+            document: &mut RuntimeDocument,
+            event: UiControllerEvent,
+            captured: bool,
+        ) -> Vec<UiControllerEvent> {
+            let viewport = mirror_viewport(document);
+            self.route(document, event, captured, viewport)
+        }
     }
 
     fn button(action: &'static str) -> CompiledNode {
@@ -428,7 +471,7 @@ mod tests {
         route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
         route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
         assert_eq!(
-            router.route(
+            router.route_test(
                 &mut document,
                 key("Space", UiKeyPhase::Press, &[], Some(" ")),
                 false
@@ -438,7 +481,7 @@ mod tests {
         );
         let space_release = key("Space", UiKeyPhase::Release, &[], Some(" "));
         assert_eq!(
-            router.route(&mut document, space_release.clone(), false),
+            router.route_test(&mut document, space_release.clone(), false),
             vec![space_release]
         );
     }
@@ -451,7 +494,7 @@ mod tests {
         let mut router = KeyboardRouter::default();
         route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
         assert_ne!(
-            router.route(
+            router.route_test(
                 &mut document,
                 key("Return", UiKeyPhase::Press, &[], Some("\r")),
                 false
@@ -459,17 +502,17 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
-            router.route(&mut document, typed("\r"), false),
+            router.route_test(&mut document, typed("\r"), false),
             Vec::new(),
             "activating text dropped"
         );
         assert_eq!(
-            router.route(&mut document, typed("x"), false),
+            router.route_test(&mut document, typed("x"), false),
             vec![typed("x")],
             "later text flows"
         );
         assert_ne!(
-            router.route(
+            router.route_test(
                 &mut document,
                 key("Escape", UiKeyPhase::Press, &[], None),
                 false
@@ -477,7 +520,7 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
-            router.route(&mut document, typed("y"), false),
+            router.route_test(&mut document, typed("y"), false),
             vec![typed("y")]
         );
     }
@@ -494,7 +537,7 @@ mod tests {
             key("Space", UiKeyPhase::Press, &[], Some(" ")),
         ] {
             assert_eq!(
-                KeyboardRouter::default().route(&mut document, event.clone(), true),
+                KeyboardRouter::default().route_test(&mut document, event.clone(), true),
                 vec![event]
             );
         }
@@ -510,7 +553,7 @@ mod tests {
         let mut document = window_document();
         assert_eq!(
             KeyboardRouter::default()
-                .route(
+                .route_test(
                     &mut document,
                     key("Tab", UiKeyPhase::Press, &[], None),
                     false
@@ -521,7 +564,7 @@ mod tests {
         assert_eq!(document.focus(), Some(1));
         let escape = key("Escape", UiKeyPhase::Press, &[], None);
         assert_eq!(
-            KeyboardRouter::default().route(&mut document, escape.clone(), false),
+            KeyboardRouter::default().route_test(&mut document, escape.clone(), false),
             vec![escape]
         );
         assert_eq!(document.focus(), Some(1));
@@ -556,7 +599,7 @@ mod tests {
         for event in events {
             let expected = event.clone();
             assert_eq!(
-                KeyboardRouter::default().route(&mut document, event, false),
+                KeyboardRouter::default().route_test(&mut document, event, false),
                 vec![expected]
             );
         }
