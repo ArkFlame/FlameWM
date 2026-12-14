@@ -876,6 +876,29 @@ fn home_rect(state: &State, surface: &WlSurface) -> Rect {
     state.output_rect_on(state.output_name_ref(surface))
 }
 
+/// Home of an unmanaged X11 entry: the output holding most of the rect it is actually drawn in.
+/// X11 surfaces are never tagged in `surface_outputs`, so `output_handle_of` always answers the
+/// primary output for them; the drawn geometry is the only truth about where they are.
+fn unmanaged_home(state: &State, entry: &crate::xwayland::Unmanaged) -> (String, Rect) {
+    let visible = entry.visible_rect();
+    let rect = Rect {
+        x: visible.loc.x,
+        y: visible.loc.y,
+        w: visible.size.w,
+        h: visible.size.h,
+    };
+    let primary = state.output.name();
+    let name = crate::output_layout::output_name_for_rect(
+        &state.pointer_layout,
+        &state.layout_outputs,
+        rect,
+        &primary,
+    )
+    .to_owned();
+    let home = state.output_rect_on(&name);
+    (name, home)
+}
+
 /// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer with a known window's frame
 /// replaced by its home output rect.
 fn pass_plan(seen: Option<Option<Rect>>, answer: Option<&[Rect]>) -> Option<bool> {
@@ -997,15 +1020,16 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
             owed.push(frame.map(|_| home_rect(state, &surface)));
         }
     }
-    // Unmanaged windows are answered on every pass with no visibility check (`send_frame_callbacks`),
-    // and their geometry is not tracked here, so an owing one counts as overlapping every output.
+    // Unmanaged windows are answered on the output they are actually drawn on. Their surface is
+    // never tagged in `surface_outputs`, so `home_rect` would say primary; the visible rect names
+    // the real output, and that is the one the send path wakes and paces.
     for entry in &state.unmanaged {
         if entry
             .surface
             .wl_surface()
             .is_some_and(|surface| owes_frame_callback(&surface))
         {
-            owed.push(None);
+            owed.push(Some(unmanaged_home(state, entry).1));
         }
     }
     // Layer shells on every output and session-lock surfaces. A layer on an otherwise-idle secondary
@@ -1125,7 +1149,8 @@ fn send_frame_callbacks_with(
     // output passed in, so a secondary-output window must not be sent against the primary.
     for (id, top) in &state.toplevels {
         let surface = top.wl_surface();
-        let Some(hidden) = pass_answer(state, *id, home_rect(state, surface), answer) else {
+        let home = home_rect(state, surface);
+        let Some(hidden) = pass_answer(state, *id, home, answer) else {
             continue;
         };
         let on = state.output_handle_of(surface);
@@ -1140,6 +1165,10 @@ fn send_frame_callbacks_with(
             });
             note_if_throttled(&mut skips, &on, limited, surface);
         }
+        // A popup is owned by the toplevel at the root of its parent chain, which is exactly the
+        // surface its tree is enumerated from here: answer and pace it on this toplevel's current
+        // home and output, never on the popup's own creation-time `surface_outputs` tag, which can
+        // go stale after the toplevel moves output.
         for (popup, _) in PopupManager::popups_for_surface(surface) {
             if has_pending_frame_callback(popup.wl_surface()) {
                 send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
@@ -1153,7 +1182,8 @@ fn send_frame_callbacks_with(
         let surface = window.wl_surface()?;
         let home = home_rect(state, &surface);
         let hidden = pass_answer(state, *id, home, answer)?;
-        Some((hidden || throttled.contains(id), surface, Some(home)))
+        let on = state.output_handle_of(&surface);
+        Some((hidden || throttled.contains(id), surface, home, on))
     });
     // A Dock or below-window the scene hides under a fullscreen cover (`walk_scene_on` skips them once the
     // walk stops at the cover) gets the occluded cadence. The set is `handlers::surface_is_hidden`'s, and it
@@ -1163,23 +1193,22 @@ fn send_frame_callbacks_with(
     let all_covered = crate::scene::covered_on_every_output(state);
     let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
         let surface = entry.surface.wl_surface()?;
+        let (name, home) = unmanaged_home(state, entry);
         let hidden = (entry.kind == crate::xwayland::Kind::Dock || entry.below) && all_covered;
-        Some((hidden, surface, None))
+        Some((hidden, surface, home, state.output_handle(&name)))
     });
-    for (is_covered, surface, home) in managed_x11.chain(unmanaged_x11) {
-        // A visible managed surface is answered only on its home output's pass. A covered one keeps
-        // the occluded-cadence liveness answer on every pass, as a hidden window does. Unmanaged
-        // surfaces (`None`) keep their no-visibility-check answer.
-        if let Some(home) = home
-            && !is_covered
-            && !answered(Some(home), answer)
-        {
+    for (is_covered, surface, home, on) in managed_x11.chain(unmanaged_x11) {
+        // A visible managed or unmanaged surface is answered only on its home output's pass. A
+        // covered one keeps the occluded-cadence liveness answer on every pass, as a hidden window
+        // does. Both are paced by the output they are actually on: an X11 surface carries no
+        // `surface_outputs` tag, so its output comes from where it is drawn, not from
+        // `output_handle_of`.
+        if !is_covered && !answered(Some(home), answer) {
             continue;
         }
         if !has_pending_frame_callback(&surface) {
             continue;
         }
-        let on = state.output_handle_of(&surface);
         let throttle = toplevel_throttle(is_covered, output_millihertz(&on));
         send_frames_surface_tree(&surface, &on, time, throttle, |_, _| {
             callback_primary(is_covered, &on)
