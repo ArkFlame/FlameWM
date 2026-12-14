@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use std::fs;
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
 use flamewm_remote_fs::{
     Cancel as RemoteCancel, Entry as RemoteEntry, Error, Kind, RemoteFs, TransferEvent, Url,
@@ -130,21 +130,69 @@ impl RemoteOps for CancellableRemoteOps {
         self.fs.home_with_cancel(url, &self.token()).wait()
     }
     fn download(&self, url: &Url, local: &Path, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
-        // `download` is already the cancellable remote-fs entry point; an ops token cancelled
-        // before the transfer starts still stops it at the first queue/connect check.
+        // `download` is already the cancellable remote-fs entry point; bridge the ops token
+        // into the caller's transfer token (see `bridge_cancel`): a token cancelled before
+        // the transfer starts stops it at the first queue/connect check, and one cancelled
+        // mid-transfer (navigation supersede drains this wrapper's token without touching
+        // the caller's local cancel) stops it at its next chunk check.
         if self.token().is_cancelled() {
             cancel.cancel();
         }
-        self.fs.download(url, local, cancel)
+        bridge_cancel(self.token(), cancel, self.fs.download(url, local, cancel))
     }
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
         if self.token().is_cancelled() {
             cancel.cancel();
         }
-        self.fs.upload(local, url, cancel)
+        bridge_cancel(self.token(), cancel, self.fs.upload(local, url, cancel))
     }
     fn cancel(&self) {
         self.lock().cancel();
+    }
+}
+
+/// Forwards one transfer's events while linking the wrapper's ops token to the caller's
+/// per-transfer token: the transfer honours only `cancel`, so without this bridge an ops
+/// cancel landing mid-transfer (the pre-start check in `download`/`upload` already ran)
+/// would wait for the current file to finish. Events keep their order and the terminal
+/// event/disconnect semantics are unchanged; the forwarder exits on upstream disconnect
+/// (which follows the terminal event) or when the consumer goes away. If the thread cannot
+/// be spawned the returned receiver disconnects at once (the transfer still runs on
+/// `cancel`, but its events are lost) and the caller reports the ended-transfer error.
+fn bridge_cancel(
+    ops_token: RemoteCancel,
+    cancel: &RemoteCancel,
+    events: Receiver<TransferEvent>,
+) -> Receiver<TransferEvent> {
+    let (tx, rx): (Sender<TransferEvent>, Receiver<TransferEvent>) = channel();
+    let transfer_cancel = cancel.clone();
+    let spawned = std::thread::Builder::new()
+        .name("remote-cancel-bridge".into())
+        .spawn(move || {
+            loop {
+                match events.recv_timeout(Duration::from_millis(25)) {
+                    Ok(event) => {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if ops_token.is_cancelled() {
+                            transfer_cancel.cancel();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => rx,
+        Err(error) => {
+            eprintln!("remote cancel bridge unavailable: {error}");
+            // `events` was moved into the failed spawn closure and dropped with it; the
+            // transfer itself still runs on `cancel`, but no events can be forwarded.
+            rx
+        }
     }
 }
 
