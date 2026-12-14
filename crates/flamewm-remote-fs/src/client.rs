@@ -798,7 +798,12 @@ fn download_job(
 ) -> Result<u64, Error> {
     let key = ensure_cancelled(sh, url, cancel)?;
     let path = url.remote_path();
-    let total = stat_entry(sh, url, cancel).ok().map(|e| e.size);
+    // A symlink's `ls` size is its target-path byte length, but `cat` streams the target's
+    // contents, so that size would corrupt progress (>100% or stuck below it). Report an
+    // indeterminate total for symlinks, as for a failed stat.
+    let total = stat_entry(sh, url, cancel)
+        .ok()
+        .and_then(|e| (e.kind != Kind::Symlink).then_some(e.size));
     let part = part_name(local);
     let mut file = File::create(&part)?;
     let mut proc = sh.transport.spawn(&key, &shell::cat(&path), false)?;
