@@ -398,13 +398,18 @@ impl Tab {
     }
     /// Drops selected and anchor paths that the listing no longer contains.
     fn reconcile_selection(&mut self) {
-        // One pass over the listing maps every entry path, then each selected path costs one hash
-        // lookup: O(entries + selected) for every selection size. The former small-selection branch
-        // scanned the listing once per selected path (O(selected * entries)); the set it avoided is
-        // bounded by the listing and is cheaper than a second scan once more than one row is selected.
+        // Resolve each selected path through the maintained path index: one O(1) lookup per path
+        // once the index covers the listing, instead of rebuilding a path set over every entry.
+        // The index is keyed on the structure epoch, and every caller runs after the current
+        // structure is installed: apply_refresh after its merge or replacement, band_cancel after
+        // the drag, and the streaming apply_listing after set_entries. A non-append mutation bumps
+        // the epoch, so the index rebuilds on first lookup there; appends only extend it.
         if !self.selected_paths.is_empty() {
-            let present=self.entries.iter().map(|entry|entry.path.as_path()).collect::<HashSet<_>>();
-            self.selected_paths.retain(|path|present.contains(path.as_path()));
+            let mut stale: Vec<PathBuf> = Vec::new();
+            for path in &self.selected_paths {
+                if self.entry_row_of(path).is_none() { stale.push(path.clone()); }
+            }
+            for path in stale { self.selected_paths.remove(&path); }
         }
         if !self.selected.as_ref().is_some_and(|path|self.selected_paths.contains(path)) {
             self.selected=self.selected_paths.iter().min().cloned();
