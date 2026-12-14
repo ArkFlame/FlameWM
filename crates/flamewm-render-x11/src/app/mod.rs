@@ -31,6 +31,7 @@ use super::xrender::XRenderBackend;
 use super::xshape::XShapeBridge;
 use super::*;
 use crate::external_drawable::match_argb32_visual;
+use crate::ffi::dynamic_library::DynamicLibrary;
 use crate::surface_controller::{RawPressSelection, xi_raw_press_opcode};
 use cursor::cursor_shape;
 use cursor_theme::{SurfaceCursor, share_surface_cursor};
@@ -1210,42 +1211,33 @@ struct XRenderFormatProbe {
     colormap: c_ulong,
 }
 
-unsafe extern "C" {
-    fn dlopen(filename: *const i8, flag: c_int) -> *mut std::ffi::c_void;
-    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
-    fn dlclose(handle: *mut std::ffi::c_void) -> c_int;
-}
-
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
-    // RTLD_NODELETE keeps libXrender mapped after the dlclose below. Calling
-    // XRenderFindVisualFormat registers an XESetCloseDisplay hook on `display`
-    // that jumps into libXrender, so unmapping it before XCloseDisplay SIGSEGVs.
-    const RTLD_LAZY: c_int = 1;
-    const RTLD_NODELETE: c_int = 0x1000;
-    let names: [&[u8]; 2] = [b"libXrender.so.1\0", b"libXrender.so\0"];
-    let sym = b"XRenderFindVisualFormat\0";
-    for name in names {
-        let handle = unsafe { dlopen(name.as_ptr() as *const i8, RTLD_LAZY | RTLD_NODELETE) };
-        if handle.is_null() {
-            continue;
-        }
-        type FindFn = unsafe extern "C" fn(*mut Display, *mut Visual) -> *mut XRenderFormatProbe;
-        let func: FindFn = unsafe { std::mem::transmute(dlsym(handle, sym.as_ptr() as *const i8)) };
-        let addr: *mut std::ffi::c_void = func as *mut std::ffi::c_void;
-        if addr.is_null() {
-            unsafe { dlclose(handle) };
-            continue;
-        }
-        let format = unsafe { func(display, visual) };
-        let mask = if format.is_null() {
-            0
-        } else {
-            unsafe { u32::from((*format).direct.alpha_mask) }
-        };
-        unsafe { dlclose(handle) };
-        return mask;
+    // `open_nodelete` loads libXrender with explicit
+    // `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` (retaining the handle instead
+    // where NODELETE is unavailable): NOW resolves relocations at load, LOCAL
+    // avoids interposing libXrender internals, and NODELETE keeps it mapped
+    // after the handle drops. That retention is required because calling
+    // XRenderFindVisualFormat registers an XESetCloseDisplay hook on
+    // `display` that jumps into libXrender, so unmapping it before
+    // XCloseDisplay would SIGSEGV. `symbol` validates the name, null/dlerror
+    // result and pointer size before any transmute. Any load/lookup failure
+    // yields mask 0, as the previous raw-dlopen loop did.
+    let Ok(library) = DynamicLibrary::open_nodelete(&["libXrender.so.1", "libXrender.so"]) else {
+        return 0;
+    };
+    type FindFn = unsafe extern "C" fn(*mut Display, *mut Visual) -> *mut XRenderFormatProbe;
+    // SAFETY: the name is a static NUL-terminated string naming a function,
+    // `FindFn` is its exact C signature, and `library` stays alive (and, via
+    // NODELETE/retention, mapped) for this call.
+    let Ok(func) = (unsafe { library.symbol::<FindFn>(b"XRenderFindVisualFormat\0") }) else {
+        return 0;
+    };
+    let format = unsafe { func(display, visual) };
+    if format.is_null() {
+        0
+    } else {
+        unsafe { u32::from((*format).direct.alpha_mask) }
     }
-    0
 }
 
 impl Drop for X11App {
