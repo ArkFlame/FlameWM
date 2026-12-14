@@ -149,6 +149,54 @@ fn flush_pending_results(
     sent
 }
 
+/// Outcome of one snapshot send from the sampler worker.
+enum SnapshotSend {
+    /// Queued on the capacity-1 snapshot channel; the caller writes the wake byte.
+    Queued,
+    /// Still full after dropping the stale queued snapshot and retrying once
+    /// (defensive only: the sampler is the sole sender, so the slot cannot
+    /// refill between the drain and the retry). The newest sample is dropped
+    /// and no wake byte is owed: the queued snapshot's wake byte already
+    /// prompts a drain, and the next sample supersedes. Never blocks the
+    /// sampler behind a wedged UI.
+    Full,
+    /// The UI receiver is gone: the worker exits cleanly instead of taking
+    /// further `/proc` walks nobody will read. Not latched terminal — that
+    /// latch is reserved for wake-write errors (see `write_wake_byte`).
+    Disconnected,
+}
+
+/// Sends one snapshot on the capacity-1 snapshot channel without ever blocking
+/// the sampler. A plain `try_send` on `Full` would keep the stale queued
+/// snapshot and silently drop the newest sample — the wrong kind to drop,
+/// since snapshots supersede: the stale entry carries no information the
+/// fresh one lacks. So on `Full` the queued stale snapshot is drained and
+/// the fresh one retried once; the UI then paints only the newest sample.
+fn send_snapshot_latest(
+    sender: &mpsc::SyncSender<model::Snapshot>,
+    receiver: &std::sync::Mutex<mpsc::Receiver<model::Snapshot>>,
+    snapshot: model::Snapshot,
+) -> SnapshotSend {
+    match sender.try_send(snapshot) {
+        Ok(()) => SnapshotSend::Queued,
+        Err(mpsc::TrySendError::Full(fresh)) => {
+            // Drop the stale queued snapshot (capacity 1: at most one). The
+            // guard is released at the end of this statement, before the
+            // retry send, so no lock is held across the send.
+            let _ = receiver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .try_recv();
+            match sender.try_send(fresh) {
+                Ok(()) => SnapshotSend::Queued,
+                Err(mpsc::TrySendError::Full(_)) => SnapshotSend::Full,
+                Err(mpsc::TrySendError::Disconnected(_)) => SnapshotSend::Disconnected,
+            }
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => SnapshotSend::Disconnected,
+    }
+}
+
 /// Writes one wake byte to the nonblocking wake socket, classifying errors
 /// once for every sampler write site. Returns `true` only for errors that
 /// cannot self-heal on the retained, owned fd: the peer is gone
@@ -216,6 +264,10 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
 /// `TryRecvError::Disconnected`.
 struct SamplerSpawn {
     sender: mpsc::SyncSender<model::Snapshot>,
+    /// Shared with the worker so a full snapshot channel can drop its stale
+    /// queued entry and supersede it with the newest sample
+    /// (`send_snapshot_latest`); the UI wake drain locks it only to `try_recv`.
+    snapshot_rx: Arc<std::sync::Mutex<mpsc::Receiver<model::Snapshot>>>,
     result_tx: mpsc::SyncSender<String>,
     action_rx: Arc<std::sync::Mutex<mpsc::Receiver<WorkerMsg>>>,
     writer: UnixStream,
@@ -301,6 +353,7 @@ pub fn run() -> Result<(), String> {
         }
     };
     let (sender, receiver) = mpsc::sync_channel::<model::Snapshot>(1);
+    let snapshot_rx = Arc::new(std::sync::Mutex::new(receiver));
     let running = Arc::new(AtomicBool::new(true));
     let active = Arc::clone(&running);
     let gate = Arc::new(sample_gate::SampleGate::default());
@@ -321,6 +374,7 @@ pub fn run() -> Result<(), String> {
     let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
     let spawn_state = SamplerSpawn {
         sender,
+        snapshot_rx: Arc::clone(&snapshot_rx),
         result_tx,
         action_rx,
         writer,
@@ -333,6 +387,7 @@ pub fn run() -> Result<(), String> {
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
         let sender = state.sender.clone();
+        let snapshot_rx = Arc::clone(&state.snapshot_rx);
         let result_tx = state.result_tx.clone();
         let action_rx = Arc::clone(&state.action_rx);
         let writer = state.writer.try_clone()?;
@@ -441,18 +496,33 @@ pub fn run() -> Result<(), String> {
                     if worker_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
-                    if sender.try_send(snapshot).is_ok() && write_wake_byte(&writer) {
-                        // Terminal for this window: the retained wake socket
-                        // is the same for every respawn, so a respawn would
-                        // only rewrite the failure at the 1 s gate. Latch it,
-                        // report via the result lane (drained after the
-                        // snapshot lane, so it overwrites the
-                        // stopped/unavailable notice), and exit; the drain
-                        // must not respawn.
-                        worker_terminal_error.store(true, Ordering::Relaxed);
-                        queue_pending_result(&mut pending_results, SAMPLER_UNAVAILABLE.into());
-                        let _ = flush_pending_results(&result_tx, &mut pending_results);
-                        break;
+                    match send_snapshot_latest(&sender, &snapshot_rx, snapshot) {
+                        SnapshotSend::Queued
+                            if !worker_hidden.load(Ordering::Relaxed)
+                                && write_wake_byte(&writer) =>
+                        {
+                            // Terminal for this window: the retained wake socket
+                            // is the same for every respawn, so a respawn would
+                            // only rewrite the failure at the 1 s gate. Latch it,
+                            // report via the result lane (drained after the
+                            // snapshot lane, so it overwrites the
+                            // stopped/unavailable notice), and exit; the drain
+                            // must not respawn.
+                            worker_terminal_error.store(true, Ordering::Relaxed);
+                            queue_pending_result(&mut pending_results, SAMPLER_UNAVAILABLE.into());
+                            let _ = flush_pending_results(&result_tx, &mut pending_results);
+                            break;
+                        }
+                        // Queued with its wake byte written (or suppressed by a
+                        // hide landing after the check above), or Full after
+                        // the drop-stale retry: either way keep the sample
+                        // cadence; a wedged UI never parks the sampler.
+                        SnapshotSend::Queued | SnapshotSend::Full => {}
+                        // UI receiver gone: exit cleanly now instead of walking
+                        // /proc for a reader that no longer exists. The
+                        // WakeOnDrop byte still prompts the drain; no terminal
+                        // latch (reserved for wake-write errors).
+                        SnapshotSend::Disconnected => break,
                     }
                     // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
                     // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
@@ -558,7 +628,7 @@ pub fn run() -> Result<(), String> {
     let sampler_terminal_error_wake = Arc::clone(&worker_terminal_error);
     let sampler_spawn_retry = Rc::new(RefCell::new(sampler_spawn));
     let sampler_handle = Rc::new(RefCell::new(worker));
-    let queue = Rc::new(RefCell::new(receiver));
+    let queue = Arc::clone(&snapshot_rx);
     // Whether any snapshot reached the UI, so a disconnected sampler that never
     // sampled is reported as unavailable rather than as showing a last sample.
     let sampler_accepted = Rc::new(Cell::new(false));
@@ -819,7 +889,11 @@ pub fn run() -> Result<(), String> {
                 changed = true;
             }
             loop {
-                match wake_queue.borrow().try_recv() {
+                match wake_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .try_recv()
+                {
                     Ok(snapshot) => {
                         sampler_accepted_wake.set(true);
                         app.accept(snapshot);
