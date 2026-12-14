@@ -6,42 +6,18 @@ use super::*;
 /// queue protected without permanent suppression.
 const BLUETOOTH_START_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
-std::thread_local! {
-    /// Snapshot identity and when its last discovery start was accepted by the queue.
-    /// Module-local because the snapshot carries no general-purpose enqueue timestamp;
-    /// keying on the snapshot address keeps separate helper instances independent.
-    static BLUETOOTH_START_ENQUEUED: std::cell::Cell<Option<(usize, std::time::Instant)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn bluetooth_snapshot_identity(snapshot: &QuickControlSnapshot) -> usize {
-    std::ptr::from_ref(snapshot) as usize
-}
-
 fn bluetooth_start_recently_enqueued(snapshot: &QuickControlSnapshot) -> bool {
-    let identity = bluetooth_snapshot_identity(snapshot);
-    BLUETOOTH_START_ENQUEUED.with(|cell| {
-        cell.get().is_some_and(|(enqueued_for, at)| {
-            enqueued_for == identity && at.elapsed() < BLUETOOTH_START_RETRY_WINDOW
-        })
-    })
+    snapshot
+        .bluetooth_start_enqueued_at
+        .is_some_and(|at| at.elapsed() < BLUETOOTH_START_RETRY_WINDOW)
 }
 
-fn record_bluetooth_start_enqueued(snapshot: &QuickControlSnapshot) {
-    let identity = bluetooth_snapshot_identity(snapshot);
-    BLUETOOTH_START_ENQUEUED.with(|cell| cell.set(Some((identity, std::time::Instant::now()))));
+fn record_bluetooth_start_enqueued(snapshot: &mut QuickControlSnapshot) {
+    snapshot.bluetooth_start_enqueued_at = Some(std::time::Instant::now());
 }
 
-fn clear_bluetooth_start_fence(snapshot: &QuickControlSnapshot) {
-    let identity = bluetooth_snapshot_identity(snapshot);
-    BLUETOOTH_START_ENQUEUED.with(|cell| {
-        if cell
-            .get()
-            .is_some_and(|(enqueued_for, _)| enqueued_for == identity)
-        {
-            cell.set(None);
-        }
-    });
+fn clear_bluetooth_start_fence(snapshot: &mut QuickControlSnapshot) {
+    snapshot.bluetooth_start_enqueued_at = None;
 }
 
 fn cancel_network_secret(

@@ -52,6 +52,10 @@ pub struct QuickControlSnapshot {
     /// A Bluetooth discovery start was enqueued this visibility episode and no
     /// snapshot has confirmed it yet; suppresses duplicate starts while in flight.
     pub bluetooth_discovery_requested: bool,
+    /// When the last Bluetooth discovery start was accepted by the mutation queue.
+    /// Owned by the snapshot itself, so separate helper instances and snapshot
+    /// replacements never share a fence through pointer identity.
+    pub bluetooth_start_enqueued_at: Option<std::time::Instant>,
     /// Access point whose ">" details row is expanded (AP path identity).
     pub network_details_path: Option<String>,
     /// Presentation settings for the shared menu background and popup backdrop.
@@ -102,6 +106,7 @@ impl QuickControlSnapshot {
             network_forget_confirmation: None,
             bluetooth_forget_confirmation: None,
             bluetooth_discovery_requested: false,
+            bluetooth_start_enqueued_at: None,
             network_details_path: None,
             settings: SettingsSnapshot::new(0),
         }
