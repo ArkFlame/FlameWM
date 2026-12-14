@@ -414,6 +414,75 @@ pub type Decode = fn(&Path, &dyn Fn() -> bool) -> Result<RgbaImage, String>;
 /// longer matches the file on disk is stale and must be re-decoded.
 type FileStamp = (SystemTime, u64);
 
+/// Scaled copies kept for zoom levels below 100%. A wheel step changes the display size by
+/// `view::ZOOM_STEP`, so a few slots turn a back-and-forth gesture into crops instead of running
+/// the area filter over the full source once per tick. Most recently used last.
+const REDUCED_SLOTS: usize = 8;
+/// Total RGBA budget of the scaled copies (~32 MiB). The newest copy is always kept even when it
+/// alone exceeds the budget, because it is the frame being shown.
+const REDUCED_BUDGET_PIXELS: usize = 8 * 1024 * 1024;
+
+/// Display-sized copies of the source, keyed by path, file stamp and display size, bounded by
+/// [`REDUCED_SLOTS`] and [`REDUCED_BUDGET_PIXELS`]. Every copy is produced by the same area filter
+/// from the source, so a hit returns exactly the pixels a fresh scale would.
+#[derive(Default)]
+struct Reduced {
+    /// Least recently used first.
+    entries: Vec<(PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>)>,
+    /// Sum of the entry pixel counts, for the budget.
+    pixels: usize,
+}
+
+impl Reduced {
+    /// Most recent matching copy, promoted to most recently used.
+    fn get(
+        &mut self,
+        path: &Path,
+        stamp: Option<FileStamp>,
+        display: (u32, u32),
+    ) -> Option<Arc<RgbaImage>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(p, s, size, _)| p == path && *s == stamp && *size == display)?;
+        let entry = self.entries.remove(index);
+        let image = Arc::clone(&entry.3);
+        self.entries.push(entry);
+        Some(image)
+    }
+
+    fn insert(
+        &mut self,
+        path: &Path,
+        stamp: Option<FileStamp>,
+        display: (u32, u32),
+        image: Arc<RgbaImage>,
+    ) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(p, s, size, _)| p == path && *s == stamp && *size == display)
+        {
+            let (_, _, _, old) = self.entries.remove(index);
+            self.pixels -= pixels_of(&old);
+        }
+        let added = pixels_of(&image);
+        while self.entries.len() >= REDUCED_SLOTS
+            || (!self.entries.is_empty() && self.pixels + added > REDUCED_BUDGET_PIXELS)
+        {
+            let (_, _, _, evicted) = self.entries.remove(0);
+            self.pixels -= pixels_of(&evicted);
+        }
+        self.pixels += added;
+        self.entries
+            .push((path.to_path_buf(), stamp, display, image));
+    }
+}
+
+fn pixels_of(image: &RgbaImage) -> usize {
+    image.width as usize * image.height as usize
+}
+
 /// Stamp of `path` as it is now, or `None` when the file cannot be stat'ed (tests inject
 /// decoders for paths that do not exist; such entries simply cannot be revalidated).
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -548,8 +617,10 @@ impl Shared {
 pub struct Worker {
     shared: SharedState,
     decode: Decode,
-    /// The source scaled to a zoom below 100%, keyed by path, file stamp and display size.
-    reduced: Option<(PathBuf, Option<FileStamp>, (u32, u32), Arc<RgbaImage>)>,
+    /// The source scaled to zoom levels below 100%, bounded and keyed by path, file stamp and
+    /// display size. `None` until a zoomed-out view is served, and again after the active image
+    /// changes.
+    reduced: Option<Reduced>,
     /// Reused crop run scratch: bounded by viewport width, cleared per View job so pan/zoom/resize
     /// frames do not reallocate the column-run list.
     runs: Vec<(usize, usize)>,
@@ -634,26 +705,37 @@ impl Worker {
         if display.0 >= source.width && display.1 >= source.height {
             return Ok(crop_with_runs(&source, display, rect, &mut self.runs));
         }
-        // Zoomed out: scale once per display size and keep the reduced copy. A fit-size view is kept
-        // too: a resize that moves the placed box without changing the display size, or a repeat of
-        // the same view, copies the cached raster instead of running the area filter over the source
-        // again. The copy is display-sized, which is at most the stage.
-        let fresh = matches!(&self.reduced, Some((p, stamped, size, _)) if p == path && *stamped == stamp && *size == display);
-        if !fresh {
-            let scaled = scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
-                .ok_or("requested size overflows")?;
-            self.reduced = Some((path.to_path_buf(), stamp, display, Arc::new(scaled)));
-        }
-        let reduced = self
+        // Zoomed out: serve the cached copy for this display size, or scale once and keep it.
+        // A fit-size view is kept too: a resize that moves the placed box without changing the
+        // display size, or a repeat of the same view, copies the cached raster instead of running
+        // the area filter over the source again. The copy is display-sized, at most the stage on a
+        // fit view and at most the source just below 100%.
+        if let Some(reduced) = self
             .reduced
-            .as_ref()
-            .map(|(_, _, _, image)| Arc::clone(image));
-        let reduced = reduced.ok_or("reduced image missing")?;
-        let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
-        if full {
-            return Ok(reduced.pixels.clone());
+            .as_mut()
+            .and_then(|cache| cache.get(path, stamp, display))
+        {
+            let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
+            return Ok(if full {
+                reduced.pixels.clone()
+            } else {
+                crop_with_runs(&reduced, display, rect, &mut self.runs)
+            });
         }
-        Ok(crop_with_runs(&reduced, display, rect, &mut self.runs))
+        let scaled = Arc::new(
+            scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
+                .ok_or("requested size overflows")?,
+        );
+        let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
+        let pixels = if full {
+            scaled.pixels.clone()
+        } else {
+            crop_with_runs(&scaled, display, rect, &mut self.runs)
+        };
+        self.reduced
+            .get_or_insert_with(Reduced::default)
+            .insert(path, stamp, display, scaled);
+        Ok(pixels)
     }
 }
 
