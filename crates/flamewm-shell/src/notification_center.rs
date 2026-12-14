@@ -11,7 +11,14 @@ use flamewm_integrations_linux::notifications::{
 };
 
 /// Width of a row's progress track in px: the row content width at the 380 px centre.
-pub const CENTER_METER_WIDTH: f32 = 296.0;
+///
+/// `380` (`.tray-popup.notification-center-popup` width, `notification-center.html`)
+/// `- 2*1` (`.tray-popup` border, `flamewm.css`)
+/// `- 2*13` (`.tray-popup` padding, `flamewm.css`)
+/// `- 2*12` (`.nc-group` padding `10px var(--sp-4)`, `--sp-4`)
+/// `- 28` (`.nc-item` padding-right)
+/// `= 300`.
+pub const CENTER_METER_WIDTH: f32 = 300.0;
 
 /// Action the panel status cluster dispatches to toggle the center.
 pub const OPEN_ACTION: &str = "notification.center.open";
