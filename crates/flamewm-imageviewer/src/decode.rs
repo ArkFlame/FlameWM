@@ -485,6 +485,7 @@ impl Reduced {
         stamp: Option<FileStamp>,
         display: (u32, u32),
         image: Arc<RgbaImage>,
+        cap: usize,
     ) {
         if let Some(index) = self
             .entries
@@ -495,7 +496,7 @@ impl Reduced {
             self.bytes -= raster_bytes(old.width, old.height);
         }
         let added = raster_bytes(image.width, image.height);
-        self.make_room(added, REDUCED_BUDGET_BYTES);
+        self.make_room(added, cap);
         self.bytes += added;
         self.entries
             .push((path.to_path_buf(), stamp, display, image));
@@ -504,7 +505,8 @@ impl Reduced {
     /// Evicts least-recently-used copies until `incoming` fits beside them under both the slot
     /// limit and `cap`. The incoming copy is always admitted: it is the frame being shown, so when
     /// it alone exceeds `cap` the cache is emptied first and the over-budget copy is kept. Called
-    /// before the scale, so the old and the new copy never coexist.
+    /// twice: first as a reservation before the scale, so the old and the new copy never coexist,
+    /// then again under the shared lock just before admission when the combined cap is rechecked.
     fn make_room(&mut self, incoming: usize, cap: usize) {
         while !self.entries.is_empty()
             && (self.entries.len() >= REDUCED_SLOTS || self.bytes + incoming > cap)
@@ -802,8 +804,8 @@ impl Worker {
         // scaled copy never coexist.
         let display_bytes = raster_bytes(display.0, display.1);
         {
-            // Hold the shared lock while reserving: the prefetch thread cannot grow the decode
-            // cache between the byte count and the eviction, so the combined cap is exact.
+            // First phase (reservation): hold the shared lock while reserving, so the prefetch
+            // thread cannot grow the decode cache between the byte count and the eviction.
             let state = lock(&self.shared.0);
             let committed =
                 state.cache_bytes() + self.runs.capacity() * std::mem::size_of::<(usize, usize)>();
@@ -823,9 +825,26 @@ impl Worker {
         } else {
             crop_with_runs(&scaled, display, rect, &mut self.runs)
         };
-        self.reduced
-            .get_or_insert_with(Reduced::default)
-            .insert(path, stamp, display, scaled);
+        // Second phase (recheck): the scale ran without the lock, so a prefetch decode may have
+        // landed since the reservation. Recount the combined usage with the new copy and evict
+        // again before admitting. The lock covers only the recount, eviction and insert, never
+        // the scale, so prefetch is never blocked while scaling; holding it here keeps the count
+        // exact up to the insert. `make_room` keeps the admission rule: a copy that alone
+        // exceeds the cap is still kept after emptying the cache, since it is the frame shown.
+        {
+            let state = lock(&self.shared.0);
+            let committed =
+                state.cache_bytes() + self.runs.capacity() * std::mem::size_of::<(usize, usize)>();
+            let reduced_cap =
+                REDUCED_BUDGET_BYTES.min(COMBINED_BUDGET_BYTES.saturating_sub(committed));
+            self.reduced.get_or_insert_with(Reduced::default).insert(
+                path,
+                stamp,
+                display,
+                scaled,
+                reduced_cap,
+            );
+        }
         Ok(pixels)
     }
 }
