@@ -502,13 +502,30 @@ impl ExternalDrawableTarget {
     /// Evict oldest entries via the allocator until within both caps.
     /// Pure accounting + checked frees; updates the image gauge.
     fn enforce_image_limits(&mut self, display: *mut Display) {
-        while self.image_cache.len() > EXTERNAL_IMAGE_CACHE_MAX_ENTRIES
-            || self.image_cache_bytes() > EXTERNAL_IMAGE_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self.image_lru.pop_front() else {
+        // Bounded by the entry count at entry: every pass removes one LRU
+        // key (or, once the LRU is drained, one orphaned cache key with no
+        // LRU slot), so the loop terminates even if a removed entry carried
+        // zero bytes or its allocator free did not move the process ledger.
+        // Cache bytes are recomputed from the map, and the entry is removed
+        // before `free_image`, so ledger divergence cannot stall eviction.
+        // A single entry over the byte cap never reaches the cache (the
+        // transient path in `blit_cached_argb32` paints and frees it), and
+        // under the mirror invariant the fresh entry is newest, hence last.
+        let budget = self.image_lru.len() + self.image_cache.len();
+        for _ in 0..budget {
+            if self.image_cache.len() <= EXTERNAL_IMAGE_CACHE_MAX_ENTRIES
+                && self.image_cache_bytes() <= EXTERNAL_IMAGE_CACHE_MAX_BYTES
+            {
                 break;
+            }
+            // Orphans have no LRU order; once the LRU is drained any
+            // remaining cache key may be evicted to restore the caps.
+            let key = match self.image_lru.pop_front() {
+                Some(oldest) => Some(oldest),
+                None => self.image_cache.keys().next().copied(),
             };
-            if let Some(cached) = self.image_cache.remove(&oldest) {
+            let Some(key) = key else { break };
+            if let Some(cached) = self.image_cache.remove(&key) {
                 self.free_image(display, cached);
             }
         }
