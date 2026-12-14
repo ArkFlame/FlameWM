@@ -445,14 +445,12 @@ impl SurfaceRuntime {
     }
 
     pub fn destroy(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
-        let destroyed = self.controller.destroy_surface(surface.0);
-        // The id is never queried again: drop its runtime mirrors even when
-        // the controller reports the surface already gone (pump close path),
-        // so a failed destroy cannot strand the entries. Dropping a live
-        // surface's mirror is safe: the next request re-forwards/recomputes.
-        self.prune_mirrors(surface);
-        match destroyed {
-            Ok(()) => Ok(()),
+        match self.controller.destroy_surface(surface.0) {
+            Ok(()) => {
+                // The id is never queried again: drop its runtime mirrors.
+                self.prune_mirrors(surface);
+                Ok(())
+            }
             Err(error) => {
                 // A repeat destroy reaches the same postcondition -- the
                 // controller no longer holds the surface and the mirrors are
@@ -460,8 +458,16 @@ impl SurfaceRuntime {
                 // propagate as if the surface survived, and teardown loops
                 // propagating it abort their remaining destroys. The retained
                 // probe separates that already-gone case (success) from a
-                // still-live surface, whose error stays propagated.
+                // still-live surface, whose error stays propagated and whose
+                // mirrors stay retained, mirroring `close_surface`: every
+                // mirror read re-proves liveness before trusting an entry, so
+                // retained mirrors can never produce a hit for a dead surface.
                 if self.controller.surface_device_rect(surface.0).is_err() {
+                    // Probe-proven death may be one of a controller-side
+                    // batch, so force the next creation prune to sweep
+                    // never-queried siblings, as in `retained_device_size`.
+                    self.mirror_prune_dirty = true;
+                    self.prune_mirrors(surface);
                     Ok(())
                 } else {
                     Err(error.into())
