@@ -263,13 +263,9 @@ impl ShellLoop {
             .as_mut()
             .is_some_and(IconLoader::observe_index_change)
         {
-            if let Some(tray) = self.tray.as_ref() {
-                tray.borrow().forget_named_cached_records();
-            }
-            async_projection::invalidate_icon_cache();
-            // Same re-request path as an icon theme switch (settings.rs).
-            self.task_icon_prime_armed = true;
-            self.start_icons_stale = true;
+            // An index swap changes what a name resolves to, so tray records cached
+            // under the old resolution must be demoted too.
+            self.reprime_icons_after_source_change(true);
         }
         for handle in dirty_panels {
             let _ = runtime.redraw(handle);
@@ -277,6 +273,25 @@ impl ShellLoop {
         if need_submenu {
             let _ = runtime.redraw(self.surfaces.start_flyout);
         }
+    }
+
+    /// Single owner of the icon re-request sequence after the icon source changes
+    /// (theme switch or index swap): drop caller-side rasters, arm task re-priming,
+    /// and mark Start stale. `forget_tray` additionally demotes tray `NamedCached`
+    /// records when an index swap changes what a name resolves to; a theme switch
+    /// leaves them because the named path re-resolves by name under a new key.
+    /// The three mutations are sequential on this thread with no callback between
+    /// them, so their relative order is not observable; the canonical order below
+    /// matches the original index-swap site.
+    pub(crate) fn reprime_icons_after_source_change(&mut self, forget_tray: bool) {
+        if forget_tray {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.borrow().forget_named_cached_records();
+            }
+        }
+        async_projection::invalidate_icon_cache();
+        self.task_icon_prime_armed = true;
+        self.start_icons_stale = true;
     }
 
     /// Publishes `_NET_WM_ICON_GEOMETRY` on each task slot's client window

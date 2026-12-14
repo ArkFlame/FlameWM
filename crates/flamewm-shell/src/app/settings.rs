@@ -147,14 +147,14 @@ impl ShellLoop {
         // A fresh settings push is attempted on the next tick, not after a stale retry deadline.
         self.weather_feed_retry_at = None;
         let theme = crate::entry::settings_projection::icon_theme_name(Some(snapshot));
-        if let Some(loader) = self.icon_loader.as_mut() {
-            if loader.set_theme(&theme) {
-                // Re-prime task slots so they re-request under the new theme.
-                self.task_icon_prime_armed = true;
-                // Drop rasters cached under the old theme; Start re-requests.
-                async_projection::invalidate_icon_cache();
-                self.start_icons_stale = true;
-            }
+        let theme_changed = self
+            .icon_loader
+            .as_mut()
+            .is_some_and(|loader| loader.set_theme(&theme));
+        if theme_changed {
+            // A theme switch keeps tray records: the named path re-resolves by name
+            // and its key/generation already moved.
+            self.reprime_icons_after_source_change(false);
         }
         if let Some(SettingValue::Boolean(raise)) = snapshot.values.get(AudioSettings::SETTINGS_KEY)
         {
