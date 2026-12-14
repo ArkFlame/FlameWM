@@ -268,7 +268,7 @@ fn reproject_due(projected_at: Option<Instant>, now: Instant) -> bool {
 impl ShellLoop {
     /// Usage tick: applies settings, polls the fetch worker, starts a due fetch, and reprojects the
     /// open card on fresh snapshots or once a minute.
-    pub(super) fn tick_usage(&mut self, runtime: &mut SurfaceRuntime) {
+    pub(super) fn tick_usage(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
         // The provider list and interval change only with a settings snapshot; rebuilding the
         // provider Vec on every pointer-motion wake is wasted work.
         let settings_key = (self.settings_revision, self.settings_cache.is_some());
@@ -299,7 +299,6 @@ impl ShellLoop {
         } else {
             false
         };
-        let now = Instant::now();
         self.probe_usage_widget(runtime, now, probe_forced);
         // Clone the wake writer only when a fetch actually starts, not on every tick:
         // the usage card is usually closed and most ticks start no worker.
@@ -329,6 +328,8 @@ impl ShellLoop {
                 // timers.rs arms `usage_projected_at + USAGE_REPROJECT_INTERVAL`, so a stale stamp
                 // would leave a past deadline that spins the loop. The stamp also means the retry waits
                 // for the next minute (or a fetch change), which caps this log line at about one per minute.
+                // Fresh sample on purpose: the retry interval is measured from the failed
+                // projection, not from the tick entry that started it.
                 self.usage_projected_at = Some(Instant::now());
                 eprintln!("flamewm-shell: usage card projection failed (nonfatal): {error:?}");
             }
@@ -476,6 +477,8 @@ impl ShellLoop {
         })?;
         runtime.redraw(self.surfaces.usage)?;
         *CARD_TEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+        // Fresh sample on purpose: the next reproject interval is measured from when the
+        // projection completed, not from the tick entry.
         self.usage_projected_at = Some(Instant::now());
         Ok(())
     }

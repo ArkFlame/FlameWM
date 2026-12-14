@@ -90,10 +90,9 @@ impl ShellLoop {
     /// Weather tick: no timers and no fetch while disabled or while the tray item is hidden.
     /// Projects the tray and pushes the feed only when the scheduler changed, a settings
     /// snapshot arrived, or a bounded tray retry came due.
-    pub(super) fn tick_weather(&mut self, runtime: &mut SurfaceRuntime) {
+    pub(super) fn tick_weather(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
         let shown =
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
-        let now = std::time::Instant::now();
         // A settings change that moves the weather location is already authoritative in
         // `self.weather.settings` before this tick. Drop the supervisor's replay cache so a
         // host restarted in the gap cannot resurrect the pre-pick feed; the push below
@@ -213,6 +212,8 @@ impl ShellLoop {
             }
             Err(flamewm_shell::quick_controls::SupervisorError::WouldBlock) => {
                 // The first refusal and every refused retry re-arm the one-shot deadline.
+                // Sampled here rather than threaded from the tick: the delay is measured from
+                // the refusal that follows this push attempt, not from the tick entry.
                 self.weather_feed_pending = true;
                 self.weather_feed_retry_at = Some(Instant::now() + FEED_RETRY_DELAY);
             }

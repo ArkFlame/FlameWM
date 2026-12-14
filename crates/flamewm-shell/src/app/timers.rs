@@ -568,9 +568,11 @@ impl ShellLoop {
         self.sync_dock(runtime, changed, false);
         // Game mode suspends the weather and usage schedulers; the first tick after exit runs
         // them once, which is the coalesced catch-up.
+        // Both schedulers compare stored deadlines against this tick's entry sample, so they
+        // receive it instead of sampling the clock again in the same turn.
         if !self.game_mode.active() {
-            self.tick_weather(runtime);
-            self.tick_usage(runtime);
+            self.tick_weather(runtime, now_instant);
+            self.tick_usage(runtime, now_instant);
         }
         // Signal-queued controls (StartMenuToggleRequested -> ToggleStart) arrive
         // on the control-signal fd, not an X event, so no event route drains
