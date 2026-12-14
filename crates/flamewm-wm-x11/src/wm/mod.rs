@@ -478,6 +478,10 @@ pub(crate) struct Wm<'a, C: Connection> {
     decoration_hints_cache: RefCell<HashMap<Window, (Option<Vec<u32>>, Option<Vec<u32>>)>>,
     /// Last `_NET_CLIENT_LIST` and `_NET_CLIENT_LIST_STACKING` pair published; skips identical re-publishes.
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
+    /// A client-list-affecting change (manage/unmanage) asked for a publish; the event-batch
+    /// boundary in `event_loop` flushes it once, so a mass teardown costs one `QueryTree` per
+    /// batch instead of one per destroyed window. Never stale beyond that batch.
+    client_list_dirty: bool,
     /// Last wallpaper layout published on the root; skips identical re-publishes.
     wallpaper_layout_published: Option<Vec<u32>>,
     /// Last `_NET_CURRENT_DESKTOP` value published; skips identical re-publishes.

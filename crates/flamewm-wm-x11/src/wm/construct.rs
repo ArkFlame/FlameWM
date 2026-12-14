@@ -379,6 +379,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             net_wm_window_type_cache: RefCell::new(HashMap::new()),
             decoration_hints_cache: RefCell::new(HashMap::new()),
             client_list_published: None,
+            client_list_dirty: false,
             wallpaper_layout_published: None,
             current_desktop_published: std::cell::Cell::new(None),
             active_window_published: std::cell::Cell::new(None),

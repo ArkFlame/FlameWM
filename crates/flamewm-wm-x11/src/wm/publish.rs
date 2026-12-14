@@ -191,6 +191,22 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Marks the client list for one publish at the event-batch boundary. Used by manage and
+    /// unmanage, whose per-window publishes would otherwise each cost a root `QueryTree`.
+    pub(super) fn request_client_list_publish(&mut self) {
+        self.client_list_dirty = true;
+    }
+
+    /// Flushes a pending `request_client_list_publish` exactly once. Called at the end of every
+    /// pumped-event batch, so the published list is never stale beyond one batch.
+    pub(super) fn flush_client_list_publish(&mut self) -> Result<(), ReplyError> {
+        if !self.client_list_dirty {
+            return Ok(());
+        }
+        self.client_list_dirty = false;
+        self.publish_client_list()
+    }
+
     pub(super) fn publish_client_list(&mut self) -> Result<(), ReplyError> {
         workspace_counters().query_tree.increment();
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;

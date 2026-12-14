@@ -32,6 +32,9 @@ pub(super) fn drain_pumped_events(
     if batch > resize_counters().max_batch() {
         resize_counters().set_max_batch(batch);
     }
+    // One client-list publish per batch: manage/unmanage only mark it dirty, so a mass
+    // teardown pays a single root QueryTree instead of one per destroyed window.
+    wm.flush_client_list_publish()?;
     Ok(batch)
 }
 

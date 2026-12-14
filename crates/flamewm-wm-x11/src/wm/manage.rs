@@ -690,7 +690,7 @@ impl<C: Connection> Wm<'_, C> {
             state.frame_mapped = true;
         }
         self.mark_windows();
-        self.publish_client_list()?;
+        self.request_client_list_publish();
         let recent_input = self.focus_guard.recent_input(std::time::Instant::now());
         if focus_guard::map_focus_allowed(
             recent_input,
@@ -807,7 +807,7 @@ impl<C: Connection> Wm<'_, C> {
         let _ = self.conn.destroy_window(client.frame);
         let _ = self.set_wm_state(window, WM_STATE_WITHDRAWN);
         self.mark_windows();
-        self.publish_client_list()?;
+        self.request_client_list_publish();
         self.publish_active()?;
         Ok(())
     }
