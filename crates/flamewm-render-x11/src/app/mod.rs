@@ -246,24 +246,24 @@ pub(crate) fn symbolic_foreground_argb32(
     height: u32,
     fg: Color,
 ) -> Vec<u32> {
-    let (sw, sh, dw, dh) = (src_w.max(1), src_h.max(1), width.max(1), height.max(1));
-    let mut out = Vec::with_capacity((dw as usize) * (dh as usize));
-    for y in 0..dh {
-        let sy = ((y as u64 * src_h as u64) / dh as u64).min((sh - 1) as u64) as usize;
-        for x in 0..dw {
-            let sx = ((x as u64 * src_w as u64) / dw as u64).min((sw - 1) as u64) as usize;
-            let off = (sy * sw as usize + sx) * 4;
-            let sa = u32::from(pixels[off + 3]);
+    let (sw, dh) = (src_w.max(1), height.max(1));
+    let mut out = Vec::with_capacity((width.max(1) * dh) as usize);
+    // Filtered resample (area-average down / bilinear up) of the premultiplied
+    // foreground shape; nearest-neighbour dropped most source texels when a large
+    // glyph/icon was shrunk to taskbar size.
+    crate::native::image::resample_premultiplied_into(
+        &mut out,
+        src_w,
+        src_h,
+        width,
+        height,
+        |x, y| {
+            let sa = u32::from(pixels[(y as usize * sw as usize + x as usize) * 4 + 3]);
             let eff_a = (sa * u32::from(fg.a) + 127) / 255;
-            let prem = |c: u32| (c * eff_a + 127) / 255;
-            out.push(
-                (eff_a << 24)
-                    | (prem(u32::from(fg.r)) << 16)
-                    | (prem(u32::from(fg.g)) << 8)
-                    | prem(u32::from(fg.b)),
-            );
-        }
-    }
+            let prem = |c: u8| (u32::from(c) * eff_a + 127) / 255;
+            (eff_a, prem(fg.r), prem(fg.g), prem(fg.b))
+        },
+    );
     out
 }
 
@@ -277,8 +277,29 @@ pub(crate) fn original_argb32(
     height: u32,
     alpha: Option<Color>,
 ) -> Vec<u32> {
-    let mut words =
-        crate::native::image::scale_and_premultiply(pixels, src_w, src_h, width, height);
+    // Filtered resample in premultiplied space (area-average down / bilinear up)
+    // instead of nearest-neighbour: NN downscale of a large icon discarded most
+    // texels, aliasing thin strokes and shifting colours.
+    let sw = src_w.max(1);
+    let mut words = Vec::with_capacity((width.max(1) * height.max(1)) as usize);
+    crate::native::image::resample_premultiplied_into(
+        &mut words,
+        src_w,
+        src_h,
+        width,
+        height,
+        |x, y| {
+            let off = (y as usize * sw as usize + x as usize) * 4;
+            let a = u32::from(pixels[off + 3]);
+            let prem = |c: u8| (u32::from(c) * a + 127) / 255;
+            (
+                a,
+                prem(pixels[off]),
+                prem(pixels[off + 1]),
+                prem(pixels[off + 2]),
+            )
+        },
+    );
     if let Some(alpha) = alpha.filter(|color| color.a < 255) {
         let scale = |channel: u32| (channel * u32::from(alpha.a) + 127) / 255;
         for word in &mut words {

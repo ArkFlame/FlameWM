@@ -2,7 +2,10 @@
 //! The X11 upload path in `app/images.rs` uses [`scale_and_premultiply`] so the
 //! cached depth-32 pixmap holds premultiplied content for PictOpOver.
 
-/// Nearest-neighbor scale of straight RGBA8, then premultiply to ARGB32.
+/// Scale straight RGBA8, then premultiply to ARGB32.
+///
+/// Scaling filters premultiplied channels via [`resample_premultiplied_into`]
+/// (area-average down, bilinear up), never nearest-neighbour.
 pub fn scale_and_premultiply(
     src: &[u8],
     src_w: u32,
@@ -27,22 +30,118 @@ pub fn scale_and_premultiply_into(
     let (sw, sh, dw, dh) = (src_w.max(1), src_h.max(1), dst_w.max(1), dst_h.max(1));
     out.clear();
     out.reserve((dw as usize) * (dh as usize));
-    for y in 0..dh {
-        let sy = ((y as u64 * src_h as u64) / dh as u64).min((sh - 1) as u64) as usize;
+    let premul_word = |r: u32, g: u32, b: u32, a: u32| {
+        let prem = |c: u32| (c * a + 127) / 255;
+        (a << 24) | (prem(r) << 16) | (prem(g) << 8) | prem(b)
+    };
+    if (sw, sh) == (dw, dh) {
+        // Identity size: exact premultiply, no resampling (also keeps the
+        // masked-premultiply reference byte-identical).
+        for px in src.chunks_exact(4).take((sw as usize) * (sh as usize)) {
+            out.push(premul_word(
+                u32::from(px[0]),
+                u32::from(px[1]),
+                u32::from(px[2]),
+                u32::from(px[3]),
+            ));
+        }
+        out.resize((dw as usize) * (dh as usize), 0);
+        return;
+    }
+    // Filtered resample in premultiplied space (area-average down, bilinear
+    // up): transparent texels contribute premultiplied zero, so no colour
+    // halo bleeds across icon edges.
+    resample_premultiplied_into(out, sw, sh, dw, dh, |x, y| {
+        let off = (y as usize * sw as usize + x as usize) * 4;
+        let px = src.get(off..off + 4).unwrap_or(&[0, 0, 0, 0]);
+        let a = u32::from(px[3]);
+        let prem = |c: u8| (u32::from(c) * a + 127) / 255;
+        (a, prem(px[0]), prem(px[1]), prem(px[2]))
+    });
+}
+
+/// One-dimensional resample weights for output index `dst` of `dst_len` from `src_len` texels.
+/// Downscaling uses exact area overlap (box filter) of the destination footprint; upscaling
+/// uses bilinear interpolation between texel centres. Weights sum to 1.
+fn axis_weights(src_len: u32, dst_len: u32, dst: u32) -> Vec<(usize, f32)> {
+    let (src, dst_len) = (src_len.max(1), dst_len.max(1));
+    if dst_len > src {
+        let center = (dst as f32 + 0.5) * src as f32 / dst_len as f32 - 0.5;
+        if center <= 0.0 {
+            return vec![(0, 1.0)];
+        }
+        if center >= (src - 1) as f32 {
+            return vec![((src - 1) as usize, 1.0)];
+        }
+        let base = center.floor();
+        let frac = center - base;
+        let first = base.clamp(0.0, (src - 1) as f32) as usize;
+        let second = (first + 1).min((src - 1) as usize);
+        if first == second || frac == 0.0 {
+            return vec![(first, 1.0)];
+        }
+        return vec![(first, 1.0 - frac), (second, frac)];
+    }
+    let scale = src as f32 / dst_len as f32;
+    let start = dst as f32 * scale;
+    let end = start + scale;
+    let mut weights = Vec::new();
+    let mut texel = start.floor() as usize;
+    while (texel as f32) < end && texel < src as usize {
+        let overlap = (texel as f32 + 1.0).min(end) - (texel as f32).max(start);
+        if overlap > 0.0 {
+            weights.push((texel, overlap / scale));
+        }
+        texel += 1;
+    }
+    weights
+}
+
+/// Filtered resample of premultiplied pixels into ARGB32 words: area-average when
+/// downscaling, bilinear when upscaling, separable per axis. Filtering premultiplied
+/// channels (alpha included) keeps fully transparent texels' RGB from bleeding in as
+/// a halo. `pixel(x, y)` returns premultiplied `(a, r, g, b)` in 0..=255 for source
+/// texel `(x, y)`. Identity size is an exact copy through the rounding below.
+pub fn resample_premultiplied_into(
+    out: &mut Vec<u32>,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pixel: impl Fn(u32, u32) -> (u32, u32, u32, u32),
+) {
+    let (sw, sh, dw, dh) = (src_w.max(1), src_h.max(1), dst_w.max(1), dst_h.max(1));
+    // Horizontal pass: sw -> dw, rows at source height, premultiplied f32 channels.
+    let mut wide = vec![[0.0f32; 4]; (dw * sh) as usize];
+    for y in 0..sh {
         for x in 0..dw {
-            let sx = ((x as u64 * src_w as u64) / dw as u64).min((sw - 1) as u64) as usize;
-            let off = (sy * sw as usize + sx) * 4;
-            let (r, g, b, a) = (
-                u32::from(src[off]),
-                u32::from(src[off + 1]),
-                u32::from(src[off + 2]),
-                u32::from(src[off + 3]),
-            );
-            let prem = |c: u32| (c * a + 127) / 255;
-            out.push((a << 24) | (prem(r) << 16) | (prem(g) << 8) | prem(b));
+            let mut acc = [0.0f32; 4];
+            for (sx, w) in axis_weights(sw, dw, x) {
+                let (a, r, g, b) = pixel(sx as u32, y);
+                acc[0] += w * a as f32;
+                acc[1] += w * r as f32;
+                acc[2] += w * g as f32;
+                acc[3] += w * b as f32;
+            }
+            wide[(y * dw + x) as usize] = acc;
         }
     }
-    let _ = (sw, sh);
+    out.clear();
+    out.reserve((dw as usize) * (dh as usize));
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut acc = [0.0f32; 4];
+            for (sy, w) in axis_weights(sh, dh, y) {
+                let px = wide[(sy as u32 * dw + x) as usize];
+                for ch in 0..4 {
+                    acc[ch] += w * px[ch];
+                }
+            }
+            let a = acc[0].round().clamp(0.0, 255.0) as u32;
+            let chan = |v: f32| (v.round().clamp(0.0, 255.0) as u32).min(a);
+            out.push((a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3]));
+        }
+    }
 }
 
 /// Premultiplies straight RGBA8 `src` (`width` x `height`, same size) into ARGB32 words in one
