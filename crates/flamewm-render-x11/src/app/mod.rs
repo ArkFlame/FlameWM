@@ -1279,12 +1279,17 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     let visual_id = unsafe { (*(visual as *const VisualProbe)).visualid };
     let key = (display as usize, visual_id);
     let cache = visual_mask_cache();
-    if let Some(mask) = cache
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&key)
-        .copied()
-    {
+    // Scoped so the guard is dropped before the query below, not merely
+    // after the `if let`: two threads may then both query the same visual
+    // and race to insert the same mask, which is benign.
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&key)
+            .copied()
+    };
+    if let Some(mask) = cached {
         return mask;
     }
     // `open_nodelete` loads libXrender with explicit
