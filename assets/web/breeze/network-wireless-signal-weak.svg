@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22">
+  <defs id="defs3051">
+    <style type="text/css" id="current-color-scheme">
+      .ColorScheme-Text {
+        color:#232629;
+      }
+      </style>
+  </defs>
+    <path
+       style="fill:currentColor;fill-opacity:1;stroke:none"
+       d="M 11 15 C 9.8920029 15 9 15.892 9 17 C 9 18.108 9.8920029 19 11 19 C 12.108005 19 13 18.108 13 17 C 13 15.892 12.108005 15 11 15 z M 11 16 C 11.554002 16 12 16.446 12 17 C 12 17.554 11.554002 18 11 18 C 10.446006 18 10 17.554 10 17 C 10 16.446 10.446006 16 11 16 z "
+       class="ColorScheme-Text"
+       id="rect4152-67" />
+</svg>

@@ -1297,6 +1297,10 @@ pub(crate) struct TrayState {
     volume: bool,
     muted: bool,
     network: bool,
+    /// Themed Wi-Fi glyph role from the core network view (strength tiers,
+    /// disconnected, radio-disabled, wired); carried in the retained key so
+    /// a tier/state change redraws the tray glyph without a restart.
+    wifi_icon: flamewm_ui_core::IconRole,
     bluetooth: bool,
     battery: BatteryTrayState,
     clock: bool,
@@ -1341,10 +1345,29 @@ pub(crate) fn tray_state(
         volume: status.audio.visible && items.volume,
         muted: status.audio.muted,
         network: status.network.visible && items.network,
+        wifi_icon: status.network.icon,
         bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth),
         battery: battery_tray_state(&system.power, items),
         clock: items.clock,
         desktop: items.desktop_button,
+    }
+}
+
+/// Bundled Breeze glyph for one core network icon role. The `Wifi*` tiers
+/// come from `wifi_icon(strength_percent)` in flamewm-shell-core; the
+/// disabled/offline roles and the wired glyph win there over strength.
+#[must_use]
+const fn wifi_tray_src(icon: flamewm_ui_core::IconRole) -> &'static str {
+    use flamewm_ui_core::IconRole;
+    match icon {
+        IconRole::Wifi100 => "assets/breeze/network-wireless-signal-excellent.svg",
+        IconRole::Wifi75 => "assets/breeze/network-wireless-signal-good.svg",
+        IconRole::Wifi50 => "assets/breeze/network-wireless-signal-fair.svg",
+        IconRole::Wifi25 | IconRole::Wifi0 => "assets/breeze/network-wireless-signal-weak.svg",
+        IconRole::NetworkOffline => "assets/breeze/network-wireless-disconnected.svg",
+        IconRole::WifiDisabled => "assets/breeze/network-wireless-disabled.svg",
+        IconRole::NetworkWired => "assets/breeze/network-wired.svg",
+        _ => "assets/breeze/network-wireless.svg",
     }
 }
 
@@ -1369,6 +1392,7 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
     project_tray_button(document, "tray-network", state.network)?;
+    document.attribute("tray-wifi", "src", wifi_tray_src(state.wifi_icon))?;
     document.visible("tray-bluetooth", state.bluetooth)?;
     project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
     apply_battery_tray(document, state.battery)?;
