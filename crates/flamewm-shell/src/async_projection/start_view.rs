@@ -878,8 +878,21 @@ pub fn project_open_category_fill(
         document.background(&node, UiColor { a: 0x66, ..accent })?;
         document.border(&node, UiColor { a: 0x99, ..accent })?;
     } else {
-        document.background_clear(&node)?;
-        document.border_clear(&node)?;
+        // Clear writes tolerate a missing node, as in `paint_start_row_inner`:
+        // an absent node cannot stay lit, so it reads as already-clear. Without
+        // this a missing category node makes every retry abort on the same
+        // clear before the (re)paint below can run; the lit branch above stays
+        // strict so template drift still reports.
+        match document.background_clear(&node) {
+            Ok(()) => {}
+            Err(error) if is_missing_node_error(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match document.border_clear(&node) {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_node_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }?;
     }
     Ok(())
 }
