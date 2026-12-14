@@ -135,7 +135,27 @@ impl ShellLoop {
                         },
                     );
                     if !marker_shown {
-                        self.set_task_insert_marker(runtime, event_output, Some(target), vertical);
+                        // Reuse the panel the marker was last written on. A shown
+                        // index can only come from this drag: press, release and
+                        // cancel always reset the index to `None`. The drag is pinned to
+                        // its origin output by the check above, so no output
+                        // re-resolution is needed. If that panel was retired in
+                        // between, the document write fails, clears the marker,
+                        // and the next motion resolves the current panel again.
+                        match self.task_insert_marker {
+                            Some((panel, Some(_), _)) => self.set_task_insert_marker_on_panel(
+                                runtime,
+                                panel,
+                                Some(target),
+                                vertical,
+                            ),
+                            _ => self.set_task_insert_marker(
+                                runtime,
+                                event_output,
+                                Some(target),
+                                vertical,
+                            ),
+                        }
                     }
                 }
                 true
