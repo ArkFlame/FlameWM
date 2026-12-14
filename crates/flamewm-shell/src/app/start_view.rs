@@ -257,7 +257,9 @@ impl ShellLoop {
         // for the output the group opened on (20px at 100% until then).
         let icon_device_px = self.start_view.icon_device_px();
         runtime.with_document(self.surfaces.start, |document| {
-            async_projection::project_start_rail_at(
+            // One rail borrow: the combined painter writes the rail content and then the
+            // open-category fill, keeping the fill's final-state precedence.
+            async_projection::project_start_rail_with_category(
                 document,
                 start_model,
                 category,
@@ -268,10 +270,8 @@ impl ShellLoop {
                 rail_loader,
                 scroll_rows,
                 icon_device_px,
-            )?;
-            // After the rail content so the fill keeps its final-state precedence over the
-            // rail's own category paint.
-            async_projection::project_open_category_fill(document, category, open_lit)
+                open_lit,
+            )
         })?;
         let error_message = self.start_error.as_deref();
         runtime.with_document(self.surfaces.start_flyout, |document| {

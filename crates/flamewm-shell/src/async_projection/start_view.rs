@@ -439,6 +439,39 @@ pub fn project_start_rail_at(
     )
 }
 
+/// [`project_start_rail_at`] plus the open-category fill in one document pass: the rail
+/// content is painted first, then the fill, so the fill keeps its final-state precedence
+/// over the rail's own category paint. Callers that only need the fill on a delta keep
+/// using [`project_open_category_fill`] directly.
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_rail_with_category(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    show_all_programs_button: bool,
+    show_search_box: bool,
+    loader: Option<&mut IconLoader>,
+    scroll_rows: usize,
+    icon_device_px: u32,
+    open_lit: bool,
+) -> Result<(), String> {
+    project_start_rail_at(
+        document,
+        model,
+        category,
+        query,
+        session,
+        show_all_programs_button,
+        show_search_box,
+        loader,
+        scroll_rows,
+        icon_device_px,
+    )?;
+    project_open_category_fill(document, category, open_lit)
+}
+
 /// Flyout document projection: the visible app/session window, its scroll thumb, and the
 /// Power / Session block. `status_row` reserves the error line's row. Labels/visibility
 /// immediate; icons cached-or-Flame-fallback with queued HIGH worker requests. Never resolves
