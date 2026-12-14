@@ -182,21 +182,15 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// True when the client's `_NET_WM_STATE` property already asks for fullscreen.
+    ///
+    /// Reads through the per-client state cache: by this point in `manage`,
+    /// `focus`/`update_demands_attention` (or `toggle_maximize`) has already read
+    /// `_NET_WM_STATE`, so a raw `GetProperty` here was a second request for the same
+    /// property. `cached_net_wm_state` reads once when the cache is still empty.
     pub(super) fn initial_state_fullscreen(&self, window: Window) -> Result<bool, ReplyError> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.net_wm_state,
-                AtomEnum::ATOM,
-                0,
-                32,
-            )?
-            .reply()?;
-        Ok(reply
-            .value32()
-            .is_some_and(|mut atoms| atoms.any(|atom| atom == self.atoms.net_wm_state_fullscreen)))
+        Ok(self
+            .cached_net_wm_state(window)?
+            .contains(&self.atoms.net_wm_state_fullscreen))
     }
 
     pub(super) fn read_strut(&self, window: Window) -> Result<[u32; 12], ReplyError> {
