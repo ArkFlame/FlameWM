@@ -181,6 +181,12 @@ impl QuickControlSupervisor {
             .map_err(classify_write_error)
     }
 
+    /// Drops the cached feed so a lazily spawned or restarted host cannot replay a
+    /// pre-pick feed. The next `push_weather` repopulates it from the authoritative source.
+    pub fn clear_weather(&mut self) {
+        self.weather = None;
+    }
+
     /// Pushes the weather feed to the popup host over the same stdin line channel as OPEN.
     /// `WouldBlock` is nonfatal backpressure; the caller may retry on a later tick.
     pub fn push_weather(&mut self, feed: WeatherFeed) -> Result<(), SupervisorError> {

@@ -90,6 +90,11 @@ pub(crate) fn finish_weather_pick(
             } else {
                 flamewm_weather::weather::WeatherState::Disabled
             };
+            if let Some(location) = outcome.pick.settings.location.clone() {
+                // Drop pre-pick feeds still queued in the supervisor until the picked
+                // location's authoritative feed arrives.
+                state.snapshot.await_weather_location(location);
+            }
             state.system_reprojection_pending = true;
         }
         Err(flamewm_api::error::ErrorCode::StaleRevision) if outcome.pick.attempt == 0 => {

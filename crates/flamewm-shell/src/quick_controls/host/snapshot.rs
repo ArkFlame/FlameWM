@@ -60,6 +60,9 @@ pub struct QuickControlSnapshot {
     pub calendar: crate::calendar::CalendarState,
     /// Main-shell weather view (settings + state), replaced by `Command::Weather`.
     pub weather: WeatherFeed,
+    /// Location picked locally whose authoritative feed has not arrived yet. Feeds for any
+    /// other location are pre-pick replays and are dropped until one matches.
+    pub awaiting_weather_location: Option<flamewm_weather::weather::WeatherLocation>,
     /// Location picker session in this popup.
     pub weather_search: LocationSearch,
 }
@@ -85,6 +88,7 @@ impl QuickControlSnapshot {
             network_scroll_offset: 0,
             calendar: crate::calendar::CalendarState::for_today(crate::projection::local_date()),
             weather: WeatherFeed::default(),
+            awaiting_weather_location: None,
             weather_search: LocationSearch::default(),
             network_secret_masked_len: 0,
             network_secret: String::new(),
@@ -103,8 +107,22 @@ impl QuickControlSnapshot {
         }
     }
 
+    /// Latches a locally picked location until its authoritative feed arrives. While latched,
+    /// [`Self::apply_weather_feed`] drops feeds for any other location: they were built before
+    /// the pick was persisted and would otherwise overwrite it.
+    pub fn await_weather_location(&mut self, location: flamewm_weather::weather::WeatherLocation) {
+        self.awaiting_weather_location = Some(location);
+    }
+
     /// Replaces the popup's weather view. A changed location or enabled flag ends the picker session.
+    /// While a pick is latched, a feed for a different location is ignored entirely.
     pub fn apply_weather_feed(&mut self, feed: WeatherFeed) {
+        if let Some(awaiting) = self.awaiting_weather_location.take() {
+            if feed.settings.location.as_ref() != Some(&awaiting) {
+                self.awaiting_weather_location = Some(awaiting);
+                return;
+            }
+        }
         if feed.settings.location != self.weather.settings.location
             || feed.settings.enabled != self.weather.settings.enabled
         {
@@ -154,6 +172,9 @@ impl QuickControlSnapshot {
             self.audio_settings.raise_maximum = *raise;
         }
         self.settings = snapshot;
+        // A genuinely newer settings snapshot is authoritative: release a pick latch so an
+        // external change is never suppressed forever by a feed that will not arrive.
+        self.awaiting_weather_location = None;
         true
     }
 }
