@@ -173,7 +173,19 @@ impl MprisProvider {
             self.schedule_retry();
             return Ok(());
         }
-        self.subscribe()
+        // A failed subscribe must not strand the provider online-but-unsubscribed with no
+        // retry armed (`retry_if_due`/`next_retry_in` both require `pump.is_none()`): tear
+        // the connection down and arm the same backoff reconnect `try_connect` uses, then
+        // still surface the error to callers that treat `start()` failure as unavailable.
+        match self.subscribe() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("flamewm: MPRIS subscribe failed: {error}");
+                self.drop_connection();
+                self.schedule_retry();
+                Err(error)
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -198,6 +210,7 @@ impl MprisProvider {
             // Already subscribed on this connection; re-adding would drop (unregister) the
             // live rules first and open a signal gap.
             self.state = MprisProviderState::Started;
+            self.failures = 0;
             return Ok(());
         }
         let Some(pump) = self.pump.as_ref() else {
@@ -217,6 +230,9 @@ impl MprisProvider {
         self.matches = matches;
         self.queue_list_names()?;
         self.state = MprisProviderState::Started;
+        // Only a successful subscribe ends the failure streak. Resetting on bus connect
+        // alone would cap a repeatedly failing subscribe at the 2s floor forever.
+        self.failures = 0;
         Ok(())
     }
 
@@ -226,7 +242,9 @@ impl MprisProvider {
         match BusPump::connect(BusKind::Session) {
             Ok(pump) => {
                 self.pump = Some(pump);
-                self.failures = 0;
+                if !self.wanted {
+                    self.failures = 0;
+                }
                 if self.wanted {
                     if let Err(error) = self.subscribe() {
                         eprintln!("flamewm: MPRIS subscribe failed: {error}");
