@@ -820,18 +820,27 @@ impl Application {
     /// Tells the sampler which PIDs are on screen so off-screen rows defer their
     /// `status`/`cmdline` probes. Only a changed, non-empty set is sent: empty would defer
     /// every row (e.g. before the first sample), and an unchanged set costs a channel slot
-    /// per paint. On a full channel the set stays unrecorded and the next paint retries.
+    /// per paint — detected by streaming the slots against the last-sent set, so an
+    /// unchanged paint allocates no replacement `Vec`. On a full channel the set stays
+    /// unrecorded and the next paint retries.
     fn send_visible_pids(&mut self) {
         let slots = self.shown_slots();
+        if slots.start == slots.end
+            || (slots.len() == self.visible_pids.len()
+                && slots
+                    .clone()
+                    .map(|slot| self.snapshot.processes[self.hits[self.first + slot]].pid)
+                    .eq(self.visible_pids.iter().copied()))
+        {
+            return;
+        }
         let pids: Vec<u32> = slots
             .map(|slot| self.snapshot.processes[self.hits[self.first + slot]].pid)
             .collect();
-        if !pids.is_empty()
-            && pids != self.visible_pids
-            && self
-                .actions
-                .try_send(WorkerMsg::VisiblePids(pids.clone()))
-                .is_ok()
+        if self
+            .actions
+            .try_send(WorkerMsg::VisiblePids(pids.clone()))
+            .is_ok()
         {
             self.visible_pids = pids;
         }
