@@ -269,6 +269,7 @@ pub(crate) struct SessionProbeCache {
     pub(crate) kwallet: Option<ProbeEntry<(), (bool, bool)>>,
     pub(crate) gnome_keyring: Option<ProbeEntry<Option<std::ffi::OsString>, bool>>,
     pub(crate) kde_plugin: Option<ProbeEntry<String, bool>>,
+    pub(crate) breeze_scheme: Option<ProbeEntry<std::path::PathBuf, Option<String>>>,
 }
 
 pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
@@ -286,6 +287,7 @@ pub fn invalidate_session_probes() {
     cache.kwallet = None;
     cache.gnome_keyring = None;
     cache.kde_plugin = None;
+    cache.breeze_scheme = None;
 }
 
 /// Resolve only when the request differs from the applied theme. A confirmed steady request

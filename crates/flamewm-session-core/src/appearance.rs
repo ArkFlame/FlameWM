@@ -200,19 +200,48 @@ fn inherited_platform_theme(existing_env: &BTreeMap<String, String>) -> Option<&
 /// Full Breeze scheme file for a Dark/Light mode from `<data_root>/color-schemes`.
 /// The named `ColorScheme=` key alone does not color Dolphin's folder view
 /// (tools probe: view stayed white), so the owned file carries the scheme's role groups.
+///
+/// Memoized in the shared session probe cache (5s revalidation window, keyed
+/// by the scheme file path), like the cursor/KDE-plugin probes: repeated
+/// `plan_appearance` calls within one session start reuse the last read
+/// instead of re-reading the file on every plan. A scheme-file change inside
+/// the window therefore lags by up to that window (same bounded lag as the
+/// cursor precedent); `crate::invalidate_session_probes` drops the entry on
+/// lifecycle transitions.
 fn breeze_color_scheme_file(paths: &SessionPaths, mode: AppearanceMode) -> Option<String> {
+    breeze_color_scheme_file_at(paths, mode, std::time::Instant::now())
+}
+
+fn breeze_color_scheme_file_at(
+    paths: &SessionPaths,
+    mode: AppearanceMode,
+    now: std::time::Instant,
+) -> Option<String> {
     let name = if mode.prefers_dark() {
         KDE_COLOR_SCHEME_DARK
     } else {
         KDE_COLOR_SCHEME_LIGHT
     };
-    std::fs::read_to_string(
-        paths
-            .data_root
-            .join("color-schemes")
-            .join(format!("{name}.colors")),
-    )
-    .ok()
+    let file = paths
+        .data_root
+        .join("color-schemes")
+        .join(format!("{name}.colors"));
+    {
+        let cache = crate::session_probe_cache();
+        if let Some(value) =
+            crate::probe_fresh(&crate::lock_or_recover(&cache).breeze_scheme, &file, now)
+        {
+            return value.clone();
+        }
+    }
+    let value = std::fs::read_to_string(&file).ok();
+    crate::note_probe(
+        &mut crate::lock_or_recover(&crate::session_probe_cache()).breeze_scheme,
+        file,
+        value.clone(),
+        now,
+    );
+    value
 }
 
 fn gtk3_theme_roots(existing_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
