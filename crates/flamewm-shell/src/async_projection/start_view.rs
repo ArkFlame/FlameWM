@@ -881,7 +881,9 @@ pub fn project_open_category_fill(
 /// The next row is repainted even when its index is unchanged, because ownership
 /// may have changed (hover over the keyboard row is a no-op in the caller, but an
 /// arrow step landing on the hovered row must swap the hover wash for the
-/// keyboard fill and ring instead of stranding the old hover style).
+/// keyboard fill and ring instead of stranding the old hover style). An
+/// out-of-range next index paints nothing, mirroring `project_start_highlight`
+/// (which clears every slot and reports `Ok`) and `project_start_session_delta`.
 pub fn project_start_highlight_delta(
     document: &mut impl UiDocumentAccess,
     previous: Option<usize>,
@@ -901,7 +903,7 @@ pub fn project_start_highlight_delta(
         // the paint of the next row must still run. The paint below is strict.
         paint_start_slot_inner(document, previous, &mut slot_id, None, true)?;
     }
-    if let Some(index) = next_index {
+    if let Some(index) = next_index.filter(|index| *index < START_APP_SLOT_COUNT) {
         paint_start_slot(document, index, &mut slot_id, next)?;
     }
     Ok(())
