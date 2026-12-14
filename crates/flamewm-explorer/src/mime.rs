@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,46 @@ use flamewm_applications::{ApplicationCatalog, DesktopEntry};
 use flamewm_integrations_linux::icons::{IconResolver, IconSize};
 
 pub const CHOICE_ROWS: usize = 6;
+
+/// Monotonic discovery generation. The chooser keeps the value it was built
+/// with, so a result from an older discovery can be recognized and dropped.
+static DISCOVERY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Section a chooser row belongs to. The default app comes first, then the
+/// MIME-associated apps, then every other installed app behind "More apps".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChoiceGroup {
+    Default,
+    Suggested,
+    More,
+}
+
+impl ChoiceGroup {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Default => "Default app",
+            Self::Suggested => "Suggested apps",
+            Self::More => "More apps",
+        }
+    }
+}
+
+/// The two chooser intents. `Open` never writes an association; `AlwaysOpen`
+/// is the explicit consent that persists the default before launching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChooserAction {
+    Open,
+    AlwaysOpen,
+}
+
+/// One in-flight chooser intent. `desktop_id` identifies the candidate by its
+/// stable desktop id, never by row index, so a reordered or icon-updated list
+/// cannot retarget an accepted action.
+#[derive(Clone, Debug)]
+pub struct ChooserIntent {
+    pub action: ChooserAction,
+    pub desktop_id: String,
+}
 
 /// Straight RGBA8 application icon for one chooser row, decoded on the discovery worker.
 #[derive(Clone, Debug)]
@@ -32,14 +73,32 @@ pub struct AppChoice {
     pub icon: Option<ChoiceIcon>,
 }
 
+impl AppChoice {
+    pub fn group(&self) -> ChoiceGroup {
+        if self.is_default {
+            ChoiceGroup::Default
+        } else if self.associated {
+            ChoiceGroup::Suggested
+        } else {
+            ChoiceGroup::More
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OpenWithChooser {
+    /// Immutable target snapshot: the file, its detected MIME type and the
+    /// discovery generation that produced this chooser.
     pub path: PathBuf,
     pub mime: String,
+    pub generation: u64,
     pub apps: Vec<AppChoice>,
     pub show_all: bool,
     pub page: usize,
     pub selected: Option<usize>,
+    /// One owner for the in-flight intent; blocks a duplicate of the same
+    /// action while allowing the other action to supersede it.
+    pub pending: Option<ChooserIntent>,
 }
 
 impl OpenWithChooser {
@@ -52,14 +111,74 @@ impl OpenWithChooser {
     pub fn page_count(&self) -> usize {
         self.matching_count().div_ceil(CHOICE_ROWS).max(1)
     }
-    pub fn page_choices(&self) -> Vec<(usize, &AppChoice)> {
-        self.apps
+    /// Visible row indices in section order: default, suggested, more.
+    fn visible_indices(&self) -> Vec<usize> {
+        let mut visible = self
+            .apps
             .iter()
             .enumerate()
             .filter(|(_, app)| self.show_all || app.associated)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        visible.sort_by_key(|&index| (self.apps[index].group(), index));
+        visible
+    }
+    pub fn page_choices(&self) -> Vec<(usize, &AppChoice)> {
+        self.visible_indices()
+            .into_iter()
             .skip(self.page.saturating_mul(CHOICE_ROWS))
             .take(CHOICE_ROWS)
+            .map(|index| (index, &self.apps[index]))
             .collect()
+    }
+    pub fn selected_choice(&self) -> Option<&AppChoice> {
+        self.selected.and_then(|index| self.apps.get(index))
+    }
+    /// Counts per section for the nonselectable section summary. A zero count
+    /// keeps that section out of the summary (for example no valid default).
+    pub fn group_counts(&self) -> [(ChoiceGroup, usize); 3] {
+        let mut counts = [
+            (ChoiceGroup::Default, 0),
+            (ChoiceGroup::Suggested, 0),
+            (ChoiceGroup::More, 0),
+        ];
+        for app in &self.apps {
+            let group = app.group();
+            if group == ChoiceGroup::More && !self.show_all {
+                continue;
+            }
+            for (kind, count) in &mut counts {
+                if *kind == group {
+                    *count += 1;
+                    break;
+                }
+            }
+        }
+        counts
+    }
+    /// Records an intent unless the same action is already in flight.
+    pub fn begin_intent(&mut self, action: ChooserAction, desktop_id: &str) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.action == action)
+        {
+            return false;
+        }
+        self.pending = Some(ChooserIntent {
+            action,
+            desktop_id: desktop_id.to_owned(),
+        });
+        true
+    }
+    pub fn finish_intent(&mut self, action: ChooserAction) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.action == action)
+        {
+            self.pending = None;
+        }
     }
     pub fn select_visible(&mut self, slot: usize) {
         let index = self.page_choices().get(slot).map(|(index, _)| *index);
@@ -517,10 +636,14 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
     Ok(OpenWithChooser {
         path,
         mime: lookup.mime,
+        generation: DISCOVERY_GENERATION
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1),
         apps,
         show_all,
         page: 0,
         selected,
+        pending: None,
     })
 }
 
@@ -633,6 +756,59 @@ pub fn set_default(mime: &str, desktop_id: &str) -> Result<(), String> {
     } else {
         Err(format!("xdg-mime default failed: {status}"))
     }
+}
+
+/// Effective XDG default handler for `mime`; an empty string means none is set.
+pub fn effective_default(mime: &str) -> Result<String, String> {
+    use std::ffi::OsStr;
+    if mime.is_empty() {
+        return Err("No MIME type was detected".into());
+    }
+    xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(mime)])
+}
+
+/// Whether a desktop entry declares `mime` in its main group.
+pub fn entry_supports_mime(entry: &DesktopEntry, mime: &str) -> bool {
+    fs::read_to_string(entry.path()).is_ok_and(|text| desktop_supports_mime(&text, mime))
+}
+
+/// Revalidates the immutable target snapshot and the chosen handler at action
+/// time: the file still exists, still has the detected MIME type, the desktop
+/// entry is still installed and plausibly handles that type. Returns the fresh
+/// entry so the launch uses current data instead of the discovery snapshot.
+pub fn revalidate_target(
+    path: &Path,
+    mime: &str,
+    desktop_id: &str,
+) -> Result<DesktopEntry, String> {
+    use std::ffi::OsStr;
+    if !path.exists() {
+        return Err("the file no longer exists".into());
+    }
+    let current = xdg_query(&[
+        OsStr::new("query"),
+        OsStr::new("filetype"),
+        path.as_os_str(),
+    ])?;
+    if !current.eq_ignore_ascii_case(mime) {
+        return Err(format!("the file is now {current}, not {mime}"));
+    }
+    let catalog = ApplicationCatalog::discover_file_handlers()
+        .map_err(|error| format!("application catalog unavailable: {error}"))?;
+    let entry = catalog
+        .entries()
+        .iter()
+        .find(|entry| entry.id().as_str() == desktop_id)
+        .cloned()
+        .ok_or_else(|| format!("{desktop_id} is no longer installed"))?;
+    // An explicitly selected default may lack MimeType= (xdg-mime only writes
+    // defaults), so accept it as a handler even without the declaration.
+    if !entry_supports_mime(&entry, mime)
+        && effective_default(mime).ok().as_deref() != Some(desktop_id)
+    {
+        return Err(format!("{} does not handle {mime}", entry.name()));
+    }
+    Ok(entry)
 }
 
 #[cfg(test)]

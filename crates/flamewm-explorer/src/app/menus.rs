@@ -91,6 +91,10 @@ impl ExplorerApp {
         }
     }
 
+    /// Closing the dialog drops the chooser but never an accepted completion:
+    /// an "Always open" transaction that already persisted its default has
+    /// completed by the time the chooser closes, and its outcome is reported
+    /// in the status line instead of being rolled back.
     pub(crate) fn dismiss_chooser(&mut self) {
         self.chooser_request = self.chooser_request.wrapping_add(1);
         self.chooser_loading = false;
@@ -98,10 +102,23 @@ impl ExplorerApp {
     }
 
     pub(crate) fn launch_chooser_choice(&mut self, always: bool) {
+        self.run_chooser_action(if always {
+            mime::ChooserAction::AlwaysOpen
+        } else {
+            mime::ChooserAction::Open
+        });
+    }
+
+    /// One chooser transaction. The target snapshot and the selected desktop id
+    /// are read once; every later step revalidates them instead of trusting the
+    /// row index. `Open` only launches. `AlwaysOpen` validates, persists the
+    /// user-level default for this MIME, confirms the effective handler and
+    /// only then launches exactly once.
+    fn run_chooser_action(&mut self, action: mime::ChooserAction) {
         let Some(chooser) = self.chooser.as_ref() else {
             return;
         };
-        let Some(index) = chooser.selected else {
+        let Some(app) = chooser.selected_choice() else {
             self.model.status = if chooser.apps.is_empty() {
                 "No applications available to open this file".into()
             } else {
@@ -109,30 +126,86 @@ impl ExplorerApp {
             };
             return;
         };
-        let Some(app) = chooser.apps.get(index) else {
-            self.model.status = "Selected application is no longer available".into();
-            return;
-        };
-        let (entry, path, mime, desktop_id) = (
-            app.entry.clone(),
+        let (desktop_id, path, mime) = (
+            app.entry.id().as_str().to_owned(),
             chooser.path.clone(),
             chooser.mime.clone(),
-            app.entry.id().as_str().to_owned(),
         );
-        match mime::launch(&entry, &path) {
-            Ok(()) => {
-                self.model.status = format!("Opened with {}", entry.name());
-                self.dismiss_chooser();
-                if always
-                    && self
-                        .chooser_tx
-                        .send(ChooserJob::SetDefault { mime, desktop_id })
-                        .is_err()
-                {
-                    self.model.status = "Opened file; MIME default could not be saved".into();
+        // A duplicate of the same action is ignored; the other action may
+        // supersede the intent because it has different consent semantics.
+        if !self
+            .chooser
+            .as_mut()
+            .is_some_and(|chooser| chooser.begin_intent(action, &desktop_id))
+        {
+            return;
+        }
+        let entry = match mime::revalidate_target(&path, &mime, &desktop_id) {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.model.status = format!("Cannot open with {desktop_id}: {error}");
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.finish_intent(action);
+                }
+                return;
+            }
+        };
+        if action == mime::ChooserAction::AlwaysOpen {
+            if let Err(error) = mime::set_default(&mime, &desktop_id) {
+                // Keep the selection; nothing was launched.
+                self.model.status = format!("Default was not saved: {error}");
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.finish_intent(action);
+                }
+                return;
+            }
+            match mime::effective_default(&mime) {
+                Ok(effective) if effective == desktop_id => {}
+                Ok(effective) => {
+                    // The write succeeded, so the confirmed default is not
+                    // rolled back; report the mismatch and do not launch.
+                    self.model.status = format!(
+                        "Default saved for {mime}, but {effective} is still the handler; not launched"
+                    );
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.finish_intent(action);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    self.model.status =
+                        format!("Default saved for {mime}; could not confirm it: {error}");
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.finish_intent(action);
+                    }
+                    return;
                 }
             }
-            Err(error) => self.model.status = format!("Cannot launch {}: {error}", entry.name()),
+        }
+        match mime::launch(&entry, &path) {
+            Ok(()) => {
+                self.model.status = if action == mime::ChooserAction::AlwaysOpen {
+                    format!("Opened with {} · {} set as default", entry.name(), mime)
+                } else {
+                    format!("Opened with {}", entry.name())
+                };
+                self.dismiss_chooser();
+            }
+            Err(error) => {
+                self.model.status = if action == mime::ChooserAction::AlwaysOpen {
+                    // The default is already saved; the launch failure is a
+                    // separate outcome and is never hidden behind the write.
+                    format!(
+                        "Default saved for {mime}; could not launch {}: {error}",
+                        entry.name()
+                    )
+                } else {
+                    format!("Cannot launch {}: {error}", entry.name())
+                };
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.finish_intent(action);
+                }
+            }
         }
     }
 
@@ -144,6 +217,7 @@ impl ExplorerApp {
             "all" => {
                 if let Some(chooser) = self.chooser.as_mut() {
                     chooser.show_every_app();
+                    chooser.page = chooser.page.min(chooser.page_count() - 1);
                 }
             }
             "prev" => {

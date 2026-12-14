@@ -1915,9 +1915,13 @@ impl ExplorerApp {
         if !showing {
             return Ok(());
         }
-        // Size the chooser to the rows on this page (48px rows, 2px gaps, 16px of list padding in
-        // explorer.css) instead of always taking the full 513px, then clamp to the window so its
-        // action row stays reachable at 520x420 and 320x240.
+        // Size the chooser to the rows on this page (40px rows, 2px gaps, 16px of list padding in
+        // explorer.css) instead of always taking the full 513px, then clamp to the window so the
+        // sticky action footer stays reachable at 520x420, 320x240 and high DPI.
+        const ROW_H: f32 = 40.0;
+        const HEADER_H: f32 = 92.0;
+        const PAGES_H: f32 = 35.0;
+        const ACTIONS_H: f32 = 85.0;
         let visible_rows = self.chooser.as_ref().map_or(CHOICE_ROWS, |chooser| {
             chooser
                 .matching_count()
@@ -1925,21 +1929,21 @@ impl ExplorerApp {
                 .min(CHOICE_ROWS)
                 .max(1)
         }) as f32;
-        let desired_h = 77.0
-            + 35.0
-            + 85.0
+        let desired_h = HEADER_H
+            + PAGES_H
+            + ACTIONS_H
             + 2.0
             + 16.0
-            + visible_rows * 48.0
+            + visible_rows * ROW_H
             + (visible_rows - 1.0).max(0.0) * 2.0;
         let chooser_w = 440f32.min(self.window.0 - 16.0).max(1.0);
         let chooser_h = desired_h.min(self.window.1 - 16.0).max(1.0);
         doc.size("openwith-dialog", chooser_w, chooser_h)?;
-        // The app list takes what the fixed header (77), pages (35) and actions (85) leave, so the action row stays inside the window.
+        // The app list takes what the fixed header, pages and sticky footer leave, so the footer stays inside the window.
         doc.size(
             "openwith-apps",
             (chooser_w - 2.0).max(0.0),
-            (chooser_h - 2.0 - 77.0 - 35.0 - 85.0).max(0.0),
+            (chooser_h - 2.0 - HEADER_H - PAGES_H - ACTIONS_H).max(0.0),
         )?;
         doc.position(
             "openwith-dialog",
@@ -1967,6 +1971,18 @@ impl ExplorerApp {
                     )
                 },
             )?;
+            // Nonselectable section summary: only sections that actually have
+            // rows are named, so "Default app" disappears when no valid default
+            // exists and "More apps" disappears until it is expanded.
+            let sections = chooser
+                .group_counts()
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(group, count)| format!("{} ({count})", group.title()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            doc.visible("openwith-section", !sections.is_empty())?;
+            doc.text("openwith-section", sections)?;
             let choices = chooser.page_choices();
             if choices.is_empty() {
                 // An empty list must say why, not present a blank dialog with only Cancel.
@@ -1982,7 +1998,7 @@ impl ExplorerApp {
                         )
                     } else {
                         format!(
-                            "{} — no compatible app found. Choose All apps to browse every installed app, or press Esc or Cancel to close",
+                            "{} — no compatible app found. Choose More apps to browse every installed app, or press Esc or Cancel to close",
                             chooser.mime
                         )
                     },
@@ -2008,12 +2024,10 @@ impl ExplorerApp {
                     if !sub.is_empty() {
                         doc.text(&slot_ids.sub, sub.to_owned())?;
                     }
-                    let badge = if choice.is_default {
-                        Some("Default")
-                    } else if !choice.associated {
-                        Some("Other app")
-                    } else {
-                        None
+                    let badge = match choice.group() {
+                        crate::mime::ChoiceGroup::Default => Some("Default"),
+                        crate::mime::ChoiceGroup::Suggested => None,
+                        crate::mime::ChoiceGroup::More => Some("More apps"),
                     };
                     doc.visible(&slot_ids.badge, badge.is_some())?;
                     if let Some(badge) = badge {
@@ -2058,19 +2072,21 @@ impl ExplorerApp {
             )?;
             doc.visible("openwith-prev", chooser.page_count() > 1)?;
             doc.visible("openwith-next", chooser.page_count() > 1)?;
+            // "More apps" is a disclosure, never a checkbox: it expands the
+            // bounded list with the remaining installed applications.
             doc.text(
-                "openwith-all",
+                "openwith-more",
                 if chooser.show_all {
-                    "Compatible apps".into()
+                    "Fewer apps".into()
                 } else {
-                    "All apps".into()
+                    "More apps".into()
                 },
             )?;
             doc.visible(
-                "openwith-all",
+                "openwith-more",
                 chooser.apps.iter().any(|app| !app.associated),
             )?;
-            doc.visible("openwith-once", chooser.selected.is_some())?;
+            doc.visible("openwith-open", chooser.selected.is_some())?;
             doc.visible("openwith-always", chooser.selected.is_some())?;
         } else {
             doc.text("openwith-title", "Finding installed applications…".into())?;
@@ -2080,10 +2096,11 @@ impl ExplorerApp {
                 doc.visible(&slot_ids.choice, false)?;
             }
             for id in [
+                "openwith-section",
                 "openwith-prev",
                 "openwith-next",
-                "openwith-all",
-                "openwith-once",
+                "openwith-more",
+                "openwith-open",
                 "openwith-always",
             ] {
                 doc.visible(id, false)?;
