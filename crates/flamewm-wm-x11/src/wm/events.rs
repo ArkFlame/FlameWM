@@ -541,32 +541,54 @@ impl<C: Connection> Wm<'_, C> {
     fn flush_pending_chrome_paints(&mut self) {
         let pending: Vec<Window> = CHROME_PAINT_PENDING.with(|pending| pending.take());
         let had_pending = !pending.is_empty();
+        let mut painted_clients: Vec<Window> = Vec::new();
         for client in pending {
             if !self.clients.contains_key(&client) {
                 continue;
             }
             match self.paint_chrome_deferred(client) {
-                Ok(()) => CHROME_PAINT_LAST_ERROR.with(|last| *last.borrow_mut() = None),
-                Err(error) => {
-                    let message = error.to_string();
-                    let changed = CHROME_PAINT_LAST_ERROR.with(|last| {
-                        let mut last = last.borrow_mut();
-                        let changed = last.as_deref() != Some(message.as_str());
-                        if changed {
-                            *last = Some(message.clone());
-                        }
-                        changed
-                    });
-                    if changed {
-                        eprintln!("flamewm: coalesced chrome paint failed: {message}");
-                    }
+                Ok(()) => {
+                    CHROME_PAINT_LAST_ERROR.with(|last| *last.borrow_mut() = None);
+                    painted_clients.push(client);
                 }
+                Err(error) => Self::record_chrome_paint_error(error.to_string()),
             }
         }
         // Deferred partial paints queued their requests unflushed; one flush
         // at batch end sends them all. Full paints already flushed in render.
         if had_pending && let Some(renderer) = self.renderer.as_ref() {
-            renderer.borrow().flush();
+            let flush_result = renderer.borrow().flush();
+            match flush_result {
+                Ok(()) => CHROME_PAINT_LAST_ERROR.with(|last| *last.borrow_mut() = None),
+                Err(error) => {
+                    // Deferred paints stamped their painted markers before this
+                    // flush, so a failed flush must not leave them stamped:
+                    // invalidate so the next paint rebuilds and repaints fully.
+                    for client in &painted_clients {
+                        if let Some(runtime) = self.chrome_runtimes.get_mut(client) {
+                            runtime.invalidate();
+                        }
+                    }
+                    Self::record_chrome_paint_error(error);
+                }
+            }
+        }
+    }
+
+    /// Logs a coalesced-paint failure once per distinct error text; a
+    /// successful paint (see the `Ok` arms above) clears the key, so a
+    /// recurrence after recovery logs again.
+    fn record_chrome_paint_error(message: String) {
+        let changed = CHROME_PAINT_LAST_ERROR.with(|last| {
+            let mut last = last.borrow_mut();
+            let changed = last.as_deref() != Some(message.as_str());
+            if changed {
+                *last = Some(message.clone());
+            }
+            changed
+        });
+        if changed {
+            eprintln!("flamewm: coalesced chrome paint failed: {message}");
         }
     }
 
