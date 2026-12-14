@@ -470,7 +470,13 @@ impl ShellLoop {
         let minute_fresh = minute_flag && self.clock_projected_sec != Some(local_now.timestamp());
         let clock_fired = minute_fresh | clock_boundary_due | clock_forced;
         if clock_fired {
-            self.rearm_clock(now_instant, now_epoch_ms);
+            // A settings change already rearmed from this same sample and settings
+            // state above (`clock_settings_changed`), so that call computed the
+            // identical deadline from identical inputs. Rearming again here would
+            // repeat `taskbar_items`, the display lookup and the boundary delay.
+            if !clock_settings_changed {
+                self.rearm_clock(now_instant, now_epoch_ms);
+            }
             // A hidden clock consumes the tick without formatting or repainting a panel.
             if self.clock_next_at.is_some() {
                 let now = local_now;
