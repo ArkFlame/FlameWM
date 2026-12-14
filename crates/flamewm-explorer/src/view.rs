@@ -82,32 +82,44 @@ pub(crate) fn column_order(a: &Entry, b: &Entry, sort: ColumnSort) -> std::cmp::
 }
 
 /// Compare digit runs by numeric value without parsing into a bounded integer.
+///
+/// Case folding is lazy: a non-ASCII pair used to build two lowercased `String`s on every
+/// comparison (O(n log n) allocations per sort of a listing with non-ASCII names). Folding each
+/// character as it is compared keeps the exact same order with no allocation.
 pub(crate) fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
-    // Normalize both sides before comparing so mixed Unicode/ASCII comparisons use the
-    // same natural-number rule as ASCII/ASCII comparisons (otherwise the comparator can cycle).
-    let a_lower;
-    let b_lower;
-    let (a, b) = if a.is_ascii() && b.is_ascii() {
-        (a, b)
+    // ASCII needs no fold buffer; the per-character fold is the identity for it.
+    if a.is_ascii() && b.is_ascii() {
+        natural_char_order(a.chars(), b.chars())
     } else {
-        a_lower = a.to_lowercase();
-        b_lower = b.to_lowercase();
-        (a_lower.as_str(), b_lower.as_str())
-    };
-    let (mut a, mut b) = (a.bytes().peekable(), b.bytes().peekable());
+        // Fold both sides before comparing so mixed Unicode/ASCII comparisons use the same
+        // natural-number rule as ASCII/ASCII comparisons (otherwise the comparator can cycle).
+        natural_char_order(
+            a.chars().flat_map(char::to_lowercase),
+            b.chars().flat_map(char::to_lowercase),
+        )
+    }
+}
+
+/// The natural-order loop over characters. `I` is `Clone` because a digit run is measured by
+/// cloning the remaining iterators; character order equals byte order for the UTF-8 these yield.
+fn natural_char_order<I>(a: I, b: I) -> std::cmp::Ordering
+where
+    I: Iterator<Item = char> + Clone,
+{
+    let (mut a, mut b) = (a.peekable(), b.peekable());
     loop {
         match (a.peek().copied(), b.peek().copied()) {
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
                 let mut ac = a.clone();
                 let mut bc = b.clone();
-                while ac.peek() == Some(&b'0') {
+                while ac.peek() == Some(&'0') {
                     ac.next();
                 }
-                while bc.peek() == Some(&b'0') {
+                while bc.peek() == Some(&'0') {
                     bc.next();
                 }
-                let alen = ac.clone().take_while(u8::is_ascii_digit).count();
-                let blen = bc.clone().take_while(u8::is_ascii_digit).count();
+                let alen = ac.clone().take_while(char::is_ascii_digit).count();
+                let blen = bc.clone().take_while(char::is_ascii_digit).count();
                 let mut order = alen.cmp(&blen);
                 if order == std::cmp::Ordering::Equal {
                     for _ in 0..alen {
@@ -117,10 +129,10 @@ pub(crate) fn natural_name_order(a: &str, b: &str) -> std::cmp::Ordering {
                         }
                     }
                 }
-                while a.peek().is_some_and(u8::is_ascii_digit) {
+                while a.peek().is_some_and(char::is_ascii_digit) {
                     a.next();
                 }
-                while b.peek().is_some_and(u8::is_ascii_digit) {
+                while b.peek().is_some_and(char::is_ascii_digit) {
                     b.next();
                 }
                 if order != std::cmp::Ordering::Equal {
