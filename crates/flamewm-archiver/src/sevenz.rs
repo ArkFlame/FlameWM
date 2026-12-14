@@ -944,11 +944,21 @@ pub(crate) fn extract_with(
     match result {
         Ok(summary) => Ok(summary),
         Err(err) => {
-            if created {
-                let _ = fs::remove_dir_all(dest);
-            }
+            remove_created_dest(dest, created);
             Err(err)
         }
+    }
+}
+
+/// Removes a destination only when this call created it and it is now empty.
+/// `created` is snapshotted before `create_dir_all`, but a concurrent creator
+/// can populate the destination in between (its `create_dir_all` still succeeds
+/// and stage names can collide), so `remove_dir_all` could delete foreign
+/// files. `remove_dir` refuses a non-empty directory, leaving any partial
+/// output in place instead of deleting files this call cannot prove are its own.
+fn remove_created_dest(dest: &Path, created: bool) {
+    if created {
+        let _ = fs::remove_dir(dest);
     }
 }
 
@@ -971,16 +981,12 @@ fn allocate_stage(dest: &Path, created: bool) -> Result<(PathBuf, StageGuard)> {
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => {
-                if created {
-                    let _ = fs::remove_dir_all(dest);
-                }
+                remove_created_dest(dest, created);
                 return Err(err.into());
             }
         }
     }
-    if created {
-        let _ = fs::remove_dir_all(dest);
-    }
+    remove_created_dest(dest, created);
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "7z staging directory already exists",
