@@ -20,12 +20,24 @@ fn tray_retry_delay(failures: u8) -> Option<Duration> {
     TRAY_RETRY_DELAYS.get(usize::from(failures)).copied()
 }
 
+/// Settings the tray projection reads besides the weather data. A change here must reproject
+/// even when the data itself did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayPresentation {
+    units: flamewm_weather::weather::TemperatureUnit,
+    shown: bool,
+    tint: bool,
+}
+
 /// Bounded retry state for a failed weather tray projection or redraw. A transient pipe-full
 /// keeps `weather_feed_pending` instead; this only covers a projection that keeps failing.
+/// It also remembers the last attempted projection inputs, so a settings-only change (units,
+/// visibility or tint) reprojects once instead of waiting for new weather data.
 #[derive(Debug, Default)]
 pub(crate) struct WeatherTrayRetry {
     failures: u8,
     due: Option<Instant>,
+    projected: Option<TrayPresentation>,
 }
 
 impl WeatherTrayRetry {
@@ -39,9 +51,21 @@ impl WeatherTrayRetry {
         self.due.is_some_and(|due| now >= due)
     }
 
-    /// Clears the budget and any armed retry: on a successful projection or new weather data.
+    /// Clears the budget, any armed retry and the last projection record: on a successful
+    /// projection or new weather data.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Inputs of the last attempted projection, if any.
+    pub(crate) fn projected(&self) -> Option<TrayPresentation> {
+        self.projected
+    }
+
+    /// Records the projection inputs just attempted, so an unchanged settings key does not
+    /// retrigger a projection on every tick.
+    pub(crate) fn mark_projected(&mut self, presentation: TrayPresentation) {
+        self.projected = Some(presentation);
     }
 
     /// Records a failed projection at `now` and arms the next retry, or disarms when the
@@ -80,18 +104,30 @@ impl ShellLoop {
             self.weather_tray_retry.reset();
         }
         let retry_due = self.weather_tray_retry.is_due(now);
+        // Inputs the tray projection reads besides the weather data. Units, visibility or tint
+        // can change with no new data, so `changed` alone would leave the tray stale. `None`
+        // means nothing was projected yet: the first projection uses current settings.
+        let presentation = TrayPresentation {
+            units: self.weather.settings.units,
+            shown,
+            tint: flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref()),
+        };
+        let presentation_changed = self
+            .weather_tray_retry
+            .projected()
+            .is_some_and(|projected| projected != presentation);
         // A refused feed is attempted once its stored deadline passes. Wakes that arrive before
         // it do not re-attempt, so they cannot push that deadline forward.
         let feed_due =
             self.weather_feed_pending && self.weather_feed_retry_at.is_none_or(|at| now >= at);
-        if !(changed || feed_due || retry_due) {
+        if !(changed || feed_due || retry_due || presentation_changed) {
             return;
         }
         let feed = self.weather.feed();
         // A feed-only retry leaves the tray alone: its last projection already matches the data.
-        if changed || retry_due {
-            let units = feed.settings.units;
-            let tint = flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref());
+        if changed || retry_due || presentation_changed {
+            let units = presentation.units;
+            let tint = presentation.tint;
             // All native monitor panels own independent retained documents. A weather
             // tick must update every panel, not just the primary surface (a stale
             // second monitor otherwise keeps the previous condition/temperature).
@@ -125,6 +161,9 @@ impl ShellLoop {
                     ),
                 );
             }
+            // Mark even a failed attempt: the bounded retry, not the settings key, drives the
+            // next try, so a persistent failure cannot reproject on every tick.
+            self.weather_tray_retry.mark_projected(presentation);
         }
         self.publish_weather_feed(&feed);
         self.push_weather_feed_value(feed);
