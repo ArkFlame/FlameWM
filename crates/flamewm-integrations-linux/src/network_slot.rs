@@ -3,11 +3,19 @@
 //! An unreachable system bus must not abort the desktop: the slot degrades to
 //! `Unavailable`, which publishes the same snapshot as a missing `NetworkManager`.
 
+use std::time::{Duration, Instant};
+
 use flamewm_api::system::{NetworkKind, NetworkSnapshot, ServiceAvailability, SystemAction};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusWatch, DormantWatch};
 
 use crate::network_manager::NetworkManagerProvider;
+
+/// Bounded reconnect interval for a slot whose initial bus connect failed. One
+/// attempt per interval rides the existing `on_ready`/`reconcile` cadence (and
+/// the reactor wake `next_retry_in` exposes, mirroring the MPRIS provider);
+/// it never spawns a thread or timer of its own.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// `NetworkManager` provider slot. `Unavailable` keeps the reason and a never-ready fd so the
 /// reactor registration shape is unchanged without any timer or polling.
@@ -19,6 +27,11 @@ pub enum NetworkManagerSlot {
 pub struct Unavailable {
     reason: String,
     dormant: DormantWatch,
+    connect: Box<dyn FnMut() -> FlameResult<NetworkManagerProvider>>,
+    /// Set by `start()`, cleared by `stop()`: a never-started slot stays quiet.
+    wanted: bool,
+    /// Earliest next reconnect attempt while `wanted`; `None` until `start()` arms it.
+    retry_at: Option<Instant>,
 }
 
 impl NetworkManagerSlot {
@@ -27,9 +40,11 @@ impl NetworkManagerSlot {
     }
 
     /// Seam for tests: a failing connector yields `Unavailable` instead of an error.
+    /// The connector is retained so the bounded retry can re-run it in-session.
     pub fn connect_with(
-        connect: impl FnOnce() -> FlameResult<NetworkManagerProvider>,
+        connect: impl FnMut() -> FlameResult<NetworkManagerProvider> + 'static,
     ) -> FlameResult<Self> {
+        let mut connect = Box::new(connect);
         match connect() {
             Ok(provider) => Ok(Self::Connected(provider)),
             Err(error) => {
@@ -37,6 +52,9 @@ impl NetworkManagerSlot {
                 Ok(Self::Unavailable(Unavailable {
                     reason: error.to_string(),
                     dormant,
+                    connect,
+                    wanted: false,
+                    retry_at: None,
                 }))
             }
         }
@@ -45,13 +63,72 @@ impl NetworkManagerSlot {
     pub fn start(&mut self) -> FlameResult<()> {
         match self {
             Self::Connected(provider) => provider.start(),
-            Self::Unavailable(_) => Ok(()),
+            Self::Unavailable(unavailable) => {
+                // Fail-soft: stay `Unavailable` now, but arm the bounded retry so a
+                // system bus that appears later in the same session is picked up
+                // without a stop/start cycle.
+                unavailable.wanted = true;
+                unavailable.retry_at = Some(Instant::now() + RETRY_DELAY);
+                Ok(())
+            }
         }
     }
 
     pub fn stop(&mut self) {
-        if let Self::Connected(provider) = self {
-            provider.stop();
+        match self {
+            Self::Connected(provider) => provider.stop(),
+            Self::Unavailable(unavailable) => {
+                unavailable.wanted = false;
+                unavailable.retry_at = None;
+            }
+        }
+    }
+
+    /// Reconnects when the armed retry is due. Returns whether a provider is now
+    /// connected, so the caller re-registers the reactor watch on the new fd.
+    /// A reconnected slot that was started is started immediately (best-effort:
+    /// a failed provider start stays fail-soft, and the provider's
+    /// owner-appearance path still recovers it once the bus answers).
+    pub fn retry_if_due(&mut self, now: Instant) -> bool {
+        let outcome = {
+            let unavailable = match self {
+                Self::Connected(_) => return true,
+                Self::Unavailable(unavailable) => unavailable,
+            };
+            let due =
+                unavailable.wanted && unavailable.retry_at.is_some_and(|retry_at| now >= retry_at);
+            if !due {
+                None
+            } else {
+                match (unavailable.connect)() {
+                    Ok(provider) => Some(provider),
+                    Err(error) => {
+                        unavailable.reason = error.to_string();
+                        unavailable.retry_at = Some(now + RETRY_DELAY);
+                        None
+                    }
+                }
+            }
+        };
+        let Some(mut provider) = outcome else {
+            return matches!(self, Self::Connected(_));
+        };
+        let _ = provider.start();
+        *self = Self::Connected(provider);
+        true
+    }
+
+    /// Time until the next reconnect attempt. `None` while connected or when
+    /// `start()` was never requested. The caller arms this as a reactor wake
+    /// and calls [`Self::retry_if_due`] when it fires.
+    #[must_use]
+    pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Connected(_) => None,
+            Self::Unavailable(unavailable) if unavailable.wanted => unavailable
+                .retry_at
+                .map(|retry_at| retry_at.saturating_duration_since(now)),
+            Self::Unavailable(_) => None,
         }
     }
 
@@ -93,13 +170,23 @@ impl NetworkManagerSlot {
     }
 
     pub fn on_ready(&mut self) -> FlameResult<usize> {
-        match self {
-            Self::Connected(provider) => provider.on_ready(),
-            Self::Unavailable(_) => Ok(0),
+        if matches!(self, Self::Connected(_)) {
+            let Self::Connected(provider) = self else {
+                unreachable!("checked connected above")
+            };
+            return provider.on_ready();
         }
+        // The dormant fd never fires, so this rides other sources' turns plus
+        // the wake `next_retry_in` arms; a due retry may swap in a Connected
+        // provider whose watch the caller then re-registers.
+        self.retry_if_due(Instant::now());
+        Ok(0)
     }
 
     pub fn reconcile(&mut self) -> FlameResult<bool> {
+        if !matches!(self, Self::Connected(_)) {
+            self.retry_if_due(Instant::now());
+        }
         match self {
             Self::Connected(provider) => provider.reconcile(),
             Self::Unavailable(_) => Ok(false),
