@@ -889,11 +889,20 @@ pub fn run() -> Result<(), String> {
                 changed = true;
             }
             loop {
-                match wake_queue
+                // `snapshot_rx` is a leaf lock: acquired alone here (the spawn
+                // `RefCell` borrows above are statements, already dropped),
+                // never nested with `action_rx` or any UI `RefCell`, and the
+                // worker only ever locks it alone in `send_snapshot_latest`.
+                // Binding the result drops the guard at this statement, so it
+                // is not held across `accept` below — a scrutinee temporary
+                // would live for the whole `match`, delaying the sampler's
+                // drop-stale retry. Poison recovers via `into_inner`, as at
+                // every other receiver lock in this file.
+                let received = wake_queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .try_recv()
-                {
+                    .try_recv();
+                match received {
                     Ok(snapshot) => {
                         sampler_accepted_wake.set(true);
                         app.accept(snapshot);
