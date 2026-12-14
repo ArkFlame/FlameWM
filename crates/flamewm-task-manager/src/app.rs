@@ -148,6 +148,11 @@ pub(super) struct Application {
     /// Row slots currently marked visible in the document. Hides are emitted only for the slots
     /// that left the window, so the always-empty tail of the table costs nothing per paint.
     painted_rows: usize,
+    /// Set by `set_viewport` when a resize maps to the current row count, consumed by the
+    /// immediately following `forget_painted_rows` (the resize handler calls both back to
+    /// back): that resize moved no row, so the forget is skipped. Every other forget
+    /// caller (uncover) sees this clear and forgets in full.
+    sub_row_resize: bool,
     sort: Sort,
     descending: bool,
     painted_header_sort: Option<(Sort, bool)>,
@@ -208,6 +213,7 @@ impl Application {
             core_marks_dirty: true,
             lanes_shown: usize::MAX,
             painted_rows: 0,
+            sub_row_resize: false,
             sort: Sort::Cpu,
             descending: true,
             painted_header_sort: None,
@@ -791,6 +797,7 @@ impl Application {
     /// changes no slot, so the grow is skipped entirely.
     pub(super) fn set_viewport(&mut self, height: u32) {
         let viewport = visible_rows(height);
+        self.sub_row_resize = viewport == self.viewport;
         if viewport != self.viewport {
             self.viewport = viewport;
             self.grow_row_text(viewport);
@@ -807,7 +814,22 @@ impl Application {
     /// for shown slots and clears it for every slot the moment it leaves the window, and
     /// freshly grown slots start as `None`. Scanning the whole allocation (up to `ROWS`
     /// after a shrink) on every resize-drag event would rewrite `None` over `None`.
+    ///
+    /// Exception: a resize that kept the row count (`sub_row_resize`, set by the
+    /// `set_viewport` the resize handler calls immediately before this) forgets nothing.
+    /// Rows are fixed 30px flex slots in slot order (`.process-list`/`.row` in the
+    /// template CSS), so a sub-row step changed no row's position, and the resize
+    /// hand-off retains the same document — it relayouts it, it does not rebuild its
+    /// nodes, so the emitted text and backgrounds still stand. Safety nets already in
+    /// `paint_table` cover the rest: a slot whose visibility flips (the partial-row
+    /// count can still move by one) is fully re-emitted, a slot whose process identity
+    /// moved (a tail-clamped `first`) fails its `RowText::update` identity check and
+    /// re-emits, and `paint_scrollbar` diffs its own geometry. Clearing the caches here
+    /// bought only a full re-emit, about 14 document calls per shown row, per drag step.
     pub(super) fn forget_painted_rows(&mut self) {
+        if std::mem::take(&mut self.sub_row_resize) {
+            return;
+        }
         for cells in self.row_text.iter_mut().take(self.painted_rows) {
             cells.painted = None;
         }
