@@ -145,7 +145,10 @@ impl<C: Connection> Wm<'_, C> {
             self.paint_chrome(client)?;
         }
         if let Some(renderer) = self.renderer.as_ref() {
-            renderer.borrow().flush();
+            renderer
+                .borrow()
+                .flush()
+                .map_err(|error| ReplyError::from(std::io::Error::other(error)))?;
         }
         Ok(())
     }
@@ -336,7 +339,10 @@ impl<C: Connection> Wm<'_, C> {
             self.paint_chrome(client)?;
         }
         if let Some(renderer) = self.renderer.as_ref() {
-            renderer.borrow().flush();
+            renderer
+                .borrow()
+                .flush()
+                .map_err(|error| ReplyError::from(std::io::Error::other(error)))?;
         }
         Ok(())
     }
@@ -353,7 +359,10 @@ impl<C: Connection> Wm<'_, C> {
             super::ignore_destroyed_window_race(self.paint_chrome(client))?;
         }
         if let Some(renderer) = self.renderer.as_ref() {
-            renderer.borrow().flush();
+            renderer
+                .borrow()
+                .flush()
+                .map_err(|error| ReplyError::from(std::io::Error::other(error)))?;
         }
         Ok(())
     }
