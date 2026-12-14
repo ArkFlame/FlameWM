@@ -32,6 +32,10 @@ const POLL_MAX: Duration = Duration::from_millis(200);
 const PIPE_CHUNK: usize = 64 * 1024;
 /// Largest `7z l` output accepted for parsing. Larger listings abort the read and are refused.
 const LISTING_CAP: usize = 256 << 20;
+/// Largest single listing line accepted, terminator included. Listing lines are a short
+/// `key = value` pair or a path, so 64 KiB is generous; the bound stops output with no newline
+/// from growing the line buffer without limit before the total cap is ever checked.
+const LISTING_LINE_CAP: usize = 64 << 10;
 /// Largest number of entries a listing may contain, matching `extract::MAX_ENTRIES`.
 const MAX_LISTING_ENTRIES: usize = 1_000_000;
 /// Entries buffered between the listing reader thread and the collecting loop. Bounded so a fast
@@ -187,11 +191,49 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         let mut raw: Vec<u8> = Vec::new();
         let mut parser = ListingParser::default();
         let mut total: usize = 0;
+        // How one line ended: its newline arrived, the stream ended cleanly (a pending partial
+        // line still feeds the parser, as a final `read_until` result did), the stream errored
+        // (the pending partial line is dropped, again as before), or a cap was crossed.
+        enum LineEnd {
+            Complete,
+            EofClean,
+            EofError,
+            TooLarge,
+        }
         loop {
             raw.clear();
-            match reader.read_until(b'\n', &mut raw) {
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Ok(0) | Err(_) => {
+            // Accumulate one line segment by segment, checking both caps as the buffer grows:
+            // `read_until` would otherwise buffer a no-newline stream without bound before the
+            // total cap was checked on its return.
+            let end = loop {
+                match reader.fill_buf() {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break LineEnd::EofError,
+                    Ok([]) => break LineEnd::EofClean,
+                    Ok(buf) => {
+                        let seg_end = buf
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map_or(buf.len(), |p| p + 1);
+                        total = total.saturating_add(seg_end);
+                        if total > LISTING_CAP || raw.len() + seg_end > LISTING_LINE_CAP {
+                            break LineEnd::TooLarge;
+                        }
+                        let complete = buf[seg_end - 1] == b'\n';
+                        raw.extend_from_slice(&buf[..seg_end]);
+                        reader.consume(seg_end);
+                        if complete {
+                            break LineEnd::Complete;
+                        }
+                    }
+                }
+            };
+            match end {
+                LineEnd::TooLarge => {
+                    let _ = tx.send(ListingLine::TooLarge);
+                    break;
+                }
+                LineEnd::EofError => {
                     if let Some(entry) = parser.finish()
                         && tx.send(ListingLine::Entry(entry)).is_err()
                     {
@@ -200,17 +242,23 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                     let _ = tx.send(ListingLine::Done);
                     break;
                 }
-                Ok(n) => {
-                    total += n;
-                    if total > LISTING_CAP {
-                        let _ = tx.send(ListingLine::TooLarge);
-                        break;
+                LineEnd::EofClean | LineEnd::Complete => {
+                    if !raw.is_empty() {
+                        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        if let Some(entry) = parser.feed(&String::from_utf8_lossy(line))
+                            && tx.send(ListingLine::Entry(entry)).is_err()
+                        {
+                            break;
+                        }
                     }
-                    let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if let Some(entry) = parser.feed(&String::from_utf8_lossy(line))
-                        && tx.send(ListingLine::Entry(entry)).is_err()
-                    {
+                    if matches!(end, LineEnd::EofClean) {
+                        if let Some(entry) = parser.finish()
+                            && tx.send(ListingLine::Entry(entry)).is_err()
+                        {
+                            break;
+                        }
+                        let _ = tx.send(ListingLine::Done);
                         break;
                     }
                 }
