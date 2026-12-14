@@ -268,31 +268,53 @@ fn component(value: u32, mask: u32) -> u8 {
     (((u64::from((value & mask) >> shift) * 255) + u64::from(max) / 2) / u64::from(max)) as u8
 }
 
+/// Per-channel scaling for masks wider than 8 bits, resolved once when [`Channels`] is built so the
+/// per-pixel path is a single match instead of a comparison against the channel maximum.
+#[derive(Clone, Copy)]
+enum ChannelScale {
+    /// Multiply-shift identity for 5- and 6-bit channels: `(value * mult + add) >> shift`.
+    Shift { mult: u32, add: u32, shift: u32 },
+    /// General scaling: `(value * 255 + half) / max`.
+    Division { max: u64, half: u64 },
+}
+
 /// Per-channel extraction arithmetic for one visual, computed once per frame instead of once per
-/// pixel: 8-bit channels need only a shift and mask, wider ones the scaling division.
+/// pixel: 8-bit channels need only a shift and mask, wider ones the precomputed scaling.
 #[derive(Clone, Copy)]
 struct Channels {
     masks: [u32; 3],
     shifts: [u32; 3],
-    maxes: [u64; 3],
-    halves: [u64; 3],
+    scales: [ChannelScale; 3],
     eight_bit: [bool; 3],
 }
 
 impl Channels {
     fn new(masks: [u32; 3]) -> Self {
         let mut shifts = [0u32; 3];
-        let mut maxes = [0u64; 3];
-        let mut halves = [0u64; 3];
+        let mut scales = [ChannelScale::Division { max: 0, half: 0 }; 3];
         let mut eight_bit = [false; 3];
         for (index, &mask) in masks.iter().enumerate() {
             if mask != 0 {
                 let shift = mask.trailing_zeros();
                 let max = mask >> shift;
                 shifts[index] = shift;
-                maxes[index] = u64::from(max);
-                halves[index] = u64::from(max) / 2;
                 eight_bit[index] = max == 0xff;
+                scales[index] = match max {
+                    31 => ChannelScale::Shift {
+                        mult: 527,
+                        add: 23,
+                        shift: 6,
+                    },
+                    63 => ChannelScale::Shift {
+                        mult: 259,
+                        add: 33,
+                        shift: 6,
+                    },
+                    max => ChannelScale::Division {
+                        max: u64::from(max),
+                        half: u64::from(max) / 2,
+                    },
+                };
             }
         }
         #[cfg(debug_assertions)]
@@ -315,8 +337,7 @@ impl Channels {
         Self {
             masks,
             shifts,
-            maxes,
-            halves,
+            scales,
             eight_bit,
         }
     }
@@ -338,10 +359,11 @@ impl Channels {
             0
         } else {
             let shifted = (value & mask) >> self.shifts[channel];
-            match self.maxes[channel] {
-                31 => ((shifted * 527 + 23) >> 6) as u8,
-                63 => ((shifted * 259 + 33) >> 6) as u8,
-                max => ((u64::from(shifted) * 255 + self.halves[channel]) / max) as u8,
+            match self.scales[channel] {
+                ChannelScale::Shift { mult, add, shift } => ((shifted * mult + add) >> shift) as u8,
+                ChannelScale::Division { max, half } => {
+                    ((u64::from(shifted) * 255 + half) / max) as u8
+                }
             }
         }
     }
