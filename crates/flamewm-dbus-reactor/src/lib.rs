@@ -38,6 +38,15 @@ const WAKE_PATH: &str = "/org/flamewm/DbusReactor";
 const WAKE_INTERFACE: &str = "org.flamewm.DbusReactor";
 const WAKE_MEMBER: &str = "Wake";
 
+/// Bound on the blocking `AddMatch`/`RemoveMatch` round-trip. Match registration is a local
+/// daemon operation, so a healthy bus answers immediately; the timeout only bounds how long a
+/// slow or hung daemon can stall the calling thread. `add_match` is reached from the reactor
+/// thread during an MPRIS reconnect (`MprisProvider::reconcile` -> `retry_if_due` ->
+/// `subscribe`), so this is also the worst-case WM main-loop stall per rule, not just a startup
+/// cost. Two seconds matches the tray's own `AddMatch` call and stays well below libdbus's
+/// 25 s default.
+const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. Only the pump's own unique name
 /// can deliver it in practice; the match is on the object, interface and member.
 fn is_own_wake(message: &Message) -> bool {
@@ -257,7 +266,9 @@ impl BusPump {
     ///
     /// The rule is confirmed by the bus before this returns (blocking reply, as
     /// [`Self::own_name`]), so no signal matching it can be missed between subscribing and the
-    /// first drain. The subscription lives exactly as long as its handle: dropping the handle
+    /// first drain. The call blocks the caller for at most [`MATCH_CALL_TIMEOUT`], which matters
+    /// when a reconnect runs on the reactor thread. The subscription lives exactly as long as its
+    /// handle: dropping the handle
     /// — or calling [`MatchSubscription::remove`] — sends `RemoveMatch`, so a hidden or
     /// replaced surface that drops its handle stops paying dispatch for every matching signal.
     /// Identical rules are refcounted by the daemon, so one handle dropping never unregisters
@@ -285,7 +296,7 @@ impl BusPump {
 fn blocking_match_call(channel: &Channel, member: &str, rule: &str) -> FlameResult<()> {
     let call = match_message(member, rule)?;
     channel
-        .send_with_reply_and_block(call, Duration::from_secs(5))
+        .send_with_reply_and_block(call, MATCH_CALL_TIMEOUT)
         .map(|_| ())
         .map_err(|error| FlameError::unavailable(format!("D-Bus {member} failed: {error}")))
 }
@@ -323,7 +334,8 @@ impl MatchSubscription {
         self.armed
     }
 
-    /// Unregisters the rule now (blocking `RemoveMatch` reply) and consumes the handle.
+    /// Unregisters the rule now (blocking `RemoveMatch` reply, bounded by
+    /// [`MATCH_CALL_TIMEOUT`]) and consumes the handle.
     ///
     /// The handle is disarmed before the round-trip, so a failed `RemoveMatch` is never retried by
     /// [`Drop`]: the daemon may have applied the call even though the reply was lost (timeout), and
