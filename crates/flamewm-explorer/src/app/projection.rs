@@ -1990,7 +1990,7 @@ impl ExplorerApp {
                 .join(" · ");
             doc.visible("openwith-section", !sections.is_empty())?;
             doc.text("openwith-section", sections)?;
-            let choices = chooser.page_choices();
+            let (choices, overscan) = chooser.page_choices_with_overscan();
             if choices.is_empty() {
                 // An empty list must say why, not present a blank dialog with only Cancel.
                 // Esc and the Cancel button both close the chooser (see chooser_action and the
@@ -2041,7 +2041,9 @@ impl ExplorerApp {
                         doc.text(&slot_ids.badge, badge.to_owned())?;
                     }
                     let icon_id = &slot_ids.icon;
-                    match choice.icon.as_ref() {
+                    // Resolve only this visible row; the chooser caches by desktop id and
+                    // theme generation, so paging back is free and off-screen rows are not decoded.
+                    match chooser.choice_icon(*index) {
                         Some(icon) => {
                             // Rows bind their icon by application id, so a slot reused for another app rebinds on change.
                             // A rejected raster hides the slot instead of aborting the projection: a failed bind must
@@ -2072,6 +2074,10 @@ impl ExplorerApp {
                 } else {
                     doc.visible(id, false)?;
                 }
+            }
+            // One overscan row only: the next page's first row is warmed, never the whole catalog.
+            if let Some(index) = overscan {
+                let _ = chooser.choice_icon(index);
             }
             doc.text(
                 "openwith-page",

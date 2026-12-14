@@ -55,7 +55,7 @@ pub struct ChooserIntent {
     pub desktop_id: String,
 }
 
-/// Straight RGBA8 application icon for one chooser row, decoded on the discovery worker.
+/// Straight RGBA8 application icon for one chooser row, decoded lazily for visible rows.
 #[derive(Clone, Debug)]
 pub struct ChoiceIcon {
     pub width: u32,
@@ -65,12 +65,64 @@ pub struct ChoiceIcon {
 
 pub const CHOICE_ICON_SIZE: u32 = 24;
 
+/// Byte budget for the rasters one chooser keeps resolved. A 24x24 RGBA8 row
+/// costs 2304 bytes, so the budget holds hundreds of rows: scrolling back is a
+/// cache hit, while an unbounded catalog is never decoded or retained.
+pub const CHOICE_ICON_BUDGET_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct AppChoice {
     pub entry: DesktopEntry,
     pub associated: bool,
     pub is_default: bool,
-    pub icon: Option<ChoiceIcon>,
+    /// Icon name/id from the desktop entry. The raster is resolved lazily, only
+    /// for rows projection actually shows; discovery never decodes an icon.
+    pub icon_name: String,
+}
+
+/// Cache identity for one resolved chooser icon. A theme switch changes the
+/// generation, so a stale raster is never shown for a new theme.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ChoiceIconKey {
+    desktop_id: String,
+    theme_generation: u64,
+}
+
+struct ChoiceIconSlot {
+    icon: Option<ChoiceIcon>,
+    bytes: usize,
+    used: u64,
+}
+
+struct ChoiceIconCache {
+    resolver: Option<IconResolver>,
+    theme_generation: u64,
+    slots: HashMap<ChoiceIconKey, ChoiceIconSlot>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl Default for ChoiceIconCache {
+    fn default() -> Self {
+        Self {
+            resolver: None,
+            theme_generation: 0,
+            slots: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for ChoiceIconCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ChoiceIconCache")
+            .field("theme_generation", &self.theme_generation)
+            .field("slots", &self.slots.len())
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppChoice {
@@ -92,6 +144,13 @@ pub struct OpenWithChooser {
     pub path: PathBuf,
     pub mime: String,
     pub generation: u64,
+    /// Packaged icon root captured at discovery so projection can build the
+    /// shared resolver without repeating the environment lookup.
+    packaged_root: PathBuf,
+    /// Lazily resolved row icons. Interior mutability keeps projection's
+    /// `&self` signature; the chooser is only touched from one thread at a
+    /// time, and dropping the chooser drops the cache (close cancellation).
+    icons: Mutex<ChoiceIconCache>,
     pub apps: Vec<AppChoice>,
     pub show_all: bool,
     pub page: usize,
@@ -131,6 +190,82 @@ impl OpenWithChooser {
             .map(|index| (index, &self.apps[index]))
             .collect()
     }
+    /// Resolves one row's raster on demand. Projection calls this only for the
+    /// rows it is about to bind, so off-screen rows cost nothing and a repeat
+    /// visit is a cache hit keyed by desktop id and theme generation.
+    pub fn choice_icon(&self, index: usize) -> Option<ChoiceIcon> {
+        let app = self.apps.get(index)?;
+        let mut cache = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = ChoiceIconKey {
+            desktop_id: app.entry.id().as_str().to_owned(),
+            theme_generation: cache.theme_generation,
+        };
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        if let Some(slot) = cache.slots.get_mut(&key) {
+            slot.used = clock;
+            return slot.icon.clone();
+        }
+        let generation = cache.theme_generation;
+        let resolver = cache.resolver.get_or_insert_with(|| {
+            IconResolver::from_environment_with_theme(&self.packaged_root, generation, None)
+        });
+        let icon = choice_icon(resolver, &app.icon_name);
+        let bytes = icon.as_ref().map_or(0, |icon| icon.pixels.len());
+        while cache.bytes.saturating_add(bytes) > CHOICE_ICON_BUDGET_BYTES {
+            let Some(oldest) = cache
+                .slots
+                .iter()
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = cache.slots.remove(&oldest) {
+                cache.bytes = cache.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        cache.bytes = cache.bytes.saturating_add(bytes);
+        cache.slots.insert(
+            key,
+            ChoiceIconSlot {
+                icon: icon.clone(),
+                bytes,
+                used: clock,
+            },
+        );
+        icon
+    }
+
+    /// Purges resolved icons when the icon theme generation changes, matching
+    /// the shared resolver's single purge point. A stale generation can never
+    /// serve an old raster.
+    pub fn set_icon_theme_generation(&self, generation: u64) {
+        let mut cache = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.theme_generation == generation {
+            return;
+        }
+        cache.theme_generation = generation;
+        cache.resolver = None;
+        cache.slots.clear();
+        cache.bytes = 0;
+    }
+
+    /// The visible page plus the first row of the next page, from one ordering
+    /// pass. Projection resolves the overscan row so a page step is a cache hit,
+    /// without re-sorting the catalog a second time per frame.
+    pub fn page_choices_with_overscan(&self) -> (Vec<(usize, &AppChoice)>, Option<usize>) {
+        let mut visible = self.visible_indices().into_iter();
+        let start = self.page.saturating_mul(CHOICE_ROWS);
+        let page = visible
+            .by_ref()
+            .skip(start)
+            .take(CHOICE_ROWS)
+            .map(|index| (index, &self.apps[index]))
+            .collect();
+        (page, visible.next())
+    }
+
     pub fn selected_choice(&self) -> Option<&AppChoice> {
         self.selected.and_then(|index| self.apps.get(index))
     }
@@ -518,7 +653,6 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
         .enumerate()
         .map(|(index, id)| (id, index))
         .collect::<HashMap<_, _>>();
-    let mut icons = IconResolver::from_environment_with_theme(packaged_root, 0, None);
     // One row per desktop id and per launchable program: duplicated rows for
     // the same entry (or a second entry launching the same command under the
     // same name) only clutter the chooser, so the first row in catalog
@@ -549,7 +683,7 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
             AppChoice {
                 associated,
                 is_default,
-                icon: choice_icon(&mut icons, entry.icon()),
+                icon_name: entry.icon().to_owned(),
                 entry: entry.clone(),
             }
         })
@@ -585,6 +719,8 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
         generation: DISCOVERY_GENERATION
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1),
+        packaged_root: packaged_root.to_path_buf(),
+        icons: Mutex::default(),
         apps,
         show_all,
         page: 0,
