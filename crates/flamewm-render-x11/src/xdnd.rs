@@ -358,6 +358,16 @@ struct Session {
     request: XdndRequest,
 }
 
+/// State kept after a hover-only session expired. `XdndPosition` carries neither the offer list
+/// nor, before `set_request`, the action, so a later position from the same source restores both
+/// from the last session instead of synthesizing defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Resume {
+    source: u64,
+    offer: Option<Offer>,
+    request: XdndRequest,
+}
+
 /// Longest a drop may wait for one converted selection before the target gives up and sends
 /// `XdndFinished(false)`. A source that never answers (blocked in its own event loop, or gone)
 /// must not hold the drop session open forever.
@@ -371,12 +381,18 @@ pub struct DropTarget {
     /// Hover-only target (the taskbar): positions and enter/leave still reach the owner, but every
     /// status reports "no accept" and every drop is refused, as KDE's taskbar does.
     hover_only: bool,
+    /// Last hover-only source/offer/request, kept across expiry so a re-entering position does not
+    /// lose them. Only written and read while `hover_only` is set.
+    resume: Option<Resume>,
 }
 
 impl DropTarget {
     /// Marks the target hover-only. Takes effect for the next `XdndPosition`.
     pub fn set_hover_only(&mut self, on: bool) {
         self.hover_only = on;
+        if !on {
+            self.resume = None;
+        }
     }
 
     /// Whether this target only previews drags (see [`Self::set_hover_only`]).
@@ -393,6 +409,10 @@ impl DropTarget {
 
     /// `XdndEnter` with any offer. Replies nothing; the first position reply carries status.
     pub fn enter_offer(&mut self, enter: &Enter, offer: Option<Offer>) {
+        if self.hover_only {
+            // A fresh enter is authoritative for the new drag.
+            self.resume = None;
+        }
         if negotiate_version(enter.version).is_none() {
             self.session = None;
             return;
@@ -409,13 +429,28 @@ impl DropTarget {
         });
     }
 
-    /// Records the action the source requested in its latest `XdndPosition`. Applies to the
-    /// current session only, so a drop reports the action the user released with.
+    /// Records the action the source requested in its latest `XdndPosition`, so a drop reports the
+    /// action the user released with. When a hover-only session already expired, the action is
+    /// kept for the `position` that re-enters it.
     pub fn set_request(&mut self, source: u64, request: XdndRequest) {
         if let Some(session) = self.session.as_mut()
             && session.source == source
         {
             session.request = request;
+            return;
+        }
+        if self.hover_only {
+            // The hover-only session may have expired before this position arrived; keep the
+            // action (and the last offer) so `position` re-enters with them instead of defaults.
+            let offer = self
+                .resume
+                .filter(|resume| resume.source == source)
+                .and_then(|resume| resume.offer);
+            self.resume = Some(Resume {
+                source,
+                offer,
+                request,
+            });
         }
     }
 
@@ -425,17 +460,18 @@ impl DropTarget {
         if self.session.is_none() && hover_only {
             // A hover-only session that expired may still have a live source: a later position is
             // fresh evidence that the drag is still over us, so re-enter instead of ignoring it.
-            // `XdndPosition` carries no offer list, but a hover-only target never converts or
-            // accepts a drop, so `offer: None` is equivalent to the offer from the original
-            // `XdndEnter`; a normal target still needs that `XdndEnter` and is not re-entered.
+            // `XdndPosition` carries neither the offer list nor the action, so restore the last
+            // session's offer and the request recorded by `set_request`; a normal target still
+            // needs its `XdndEnter` and is not re-entered.
+            let resume = self.resume.take().filter(|resume| resume.source == source);
             self.session = Some(Session {
                 source,
-                offer: None,
+                offer: resume.and_then(|resume| resume.offer),
                 position: (0, 0),
                 entered: false,
                 stage: Stage::Hover,
                 waiting_since: None,
-                request: XdndRequest::default(),
+                request: resume.map_or(XdndRequest::default(), |resume| resume.request),
             });
         }
         let Some(session) = self.session.as_mut() else {
@@ -466,6 +502,10 @@ impl DropTarget {
 
     /// `XdndLeave`.
     pub fn leave(&mut self, source: u64) -> Vec<DropEvent> {
+        // A leave ends the drag even when the hover-only session already expired.
+        if matches!(self.resume, Some(resume) if resume.source == source) {
+            self.resume = None;
+        }
         match &self.session {
             Some(session) if session.source == source && session.stage == Stage::Hover => {
                 self.session = None;
@@ -503,6 +543,14 @@ impl DropTarget {
         let Some(session) = self.session.take() else {
             return (Vec::new(), Vec::new());
         };
+        if self.hover_only && session.stage == Stage::Hover {
+            // Keep what a later position cannot carry, so a re-entering drag resumes it.
+            self.resume = Some(Resume {
+                source: session.source,
+                offer: session.offer,
+                request: session.request,
+            });
+        }
         match session.stage {
             // Hover has nothing to finish: clear the owner's highlight like a `Leave`, but send
             // no wire message (the target cannot send `XdndLeave`, and no `XdndDrop` happened).
@@ -530,6 +578,7 @@ impl DropTarget {
         }
         if self.hover_only {
             self.session = None;
+            self.resume = None;
             return vec![Reply::Finished {
                 source,
                 accepted: false,
