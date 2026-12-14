@@ -30,18 +30,35 @@ impl Default for IconDir {
     }
 }
 
+/// Ordering key preferring the smallest directory at or above `req` over
+/// every directory below it: a source at least the requested size is area
+/// downscaled to the exact raster (sharp), while a smaller source must be
+/// upscaled (blurry). Within the below tier the largest directory wins, so
+/// the shortfall is as small as possible. 0 is exact.
+fn prefer_at_least(req: u64, nominal: u64) -> u64 {
+    const BELOW_REQ: u64 = 1 << 32;
+    if nominal >= req {
+        nominal - req
+    } else {
+        BELOW_REQ.saturating_add(req - nominal)
+    }
+}
+
 impl IconDir {
     /// Distance from `requested` to this directory. Lower is better; 0 is exact.
+    /// Raster directories prefer the smallest size at or above the request
+    /// (see `prefer_at_least`); a scalable directory covering the request
+    /// renders at exactly that size and keeps distance 0.
     #[must_use]
     pub fn distance(&self, requested: u32) -> u64 {
         let req = u64::from(requested);
         let nominal = u64::from(self.size) * u64::from(self.scale.max(1));
         match self.dir_type {
-            IconDirType::Fixed => req.abs_diff(nominal),
+            IconDirType::Fixed => prefer_at_least(req, nominal),
             IconDirType::Scalable => {
                 let (mut lo, mut hi) = (u64::from(self.min_size), u64::from(self.max_size));
                 if lo == 0 && hi == 0 {
-                    return req.abs_diff(nominal);
+                    return prefer_at_least(req, nominal);
                 }
                 if lo > hi {
                     std::mem::swap(&mut lo, &mut hi);
@@ -52,16 +69,7 @@ impl IconDir {
                     req.saturating_sub(hi)
                 }
             }
-            IconDirType::Threshold => {
-                let t = u64::from(self.threshold);
-                if req.abs_diff(nominal) <= t {
-                    0
-                } else if req < nominal {
-                    nominal - t - req
-                } else {
-                    req - (nominal + t)
-                }
-            }
+            IconDirType::Threshold => prefer_at_least(req, nominal),
         }
     }
 }
