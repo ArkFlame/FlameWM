@@ -34,6 +34,60 @@ pub enum AudioRequest {
     DefaultOutput(AudioDefaultOutputAction),
 }
 
+/// Coalescing identity of a value-only request: which control of which target it sets.
+///
+/// Ordered requests have no key. Two requests with the same key set the same slider, so only the
+/// newest one needs to reach the helper. Fields are private so the encoding stays opaque to the
+/// queue owner; the ordering is only used to keep a `BTreeMap` deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RequestKey {
+    field: RequestField,
+    kind: TargetKind,
+    id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RequestField {
+    Volume,
+    Mute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TargetKind {
+    Sink,
+    Source,
+    Stream,
+}
+
+impl RequestKey {
+    const fn new(field: RequestField, target: AudioTarget) -> Self {
+        let (kind, id) = match target {
+            AudioTarget::Endpoint {
+                id,
+                kind: AudioEndpointKind::Sink,
+            } => (TargetKind::Sink, id),
+            AudioTarget::Endpoint {
+                id,
+                kind: AudioEndpointKind::Source,
+            } => (TargetKind::Source, id),
+            AudioTarget::Stream { id } => (TargetKind::Stream, id),
+        };
+        Self { field, kind, id }
+    }
+}
+
+impl AudioRequest {
+    /// The target this request only sets a value for, or `None` when its order matters.
+    #[must_use]
+    pub fn coalesce_key(&self) -> Option<RequestKey> {
+        match self {
+            Self::Volume(action) => Some(RequestKey::new(RequestField::Volume, action.target)),
+            Self::Mute(action) => Some(RequestKey::new(RequestField::Mute, action.target)),
+            Self::Get | Self::DefaultOutput(_) => None,
+        }
+    }
+}
+
 fn protocol_error(message: impl Into<String>) -> FlameError {
     FlameError::new(ErrorCode::InvalidArgument, message)
 }

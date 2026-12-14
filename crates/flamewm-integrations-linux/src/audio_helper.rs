@@ -8,11 +8,11 @@
 //! The window manager also sends one `get` at startup, so the helper is started once before the
 //! first user action; that is the only eager spawn.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use flamewm_api::system::{
@@ -21,7 +21,7 @@ use flamewm_api::system::{
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
-use crate::audio_protocol::{AudioRequest, SnapshotDecoder, encode_request};
+use crate::audio_protocol::{AudioRequest, RequestKey, SnapshotDecoder, encode_request};
 
 /// Executable name of the helper, installed next to the WM binary.
 pub const HELPER_BINARY: &str = "flamewm-audio-helper";
@@ -30,6 +30,11 @@ pub const HELPER_BINARY: &str = "flamewm-audio-helper";
 /// never a fixed short tick.
 const RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
 const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Cap on queued ordered requests. Value requests coalesce per target instead of queueing.
+const ORDERED_CAP: usize = 32;
+/// Cap on distinct targets with a pending value, so the latest-value map stays bounded too.
+const PENDING_VALUES_CAP: usize = 64;
 
 /// Delay before the next spawn after `failures` consecutive failures. Pure: 1 failure waits 1 s,
 /// 2 wait 2 s, 3 wait 4 s, 4 wait 8 s, 5 wait 16 s, and 6 or more wait the 30 s cap.
@@ -66,22 +71,203 @@ struct Process {
     failures: u8,
 }
 
+/// Per-target latest value or ordered action waiting for the writer thread.
+///
+/// A value request (volume or mute) replaces the pending value for the same target instead of
+/// queueing another line, so a burst of slider ticks keeps one entry per target and the newest
+/// value is never dropped. Ordered requests (snapshot, default output) stay FIFO and exactly once.
+#[derive(Default)]
+struct RequestQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    ordered: VecDeque<AudioRequest>,
+    latest: BTreeMap<RequestKey, VersionedRequest>,
+    next_version: u64,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VersionedRequest {
+    version: u64,
+    request: AudioRequest,
+}
+
+/// One request taken from the queue; `value` identifies the slot so a failed delivery can put the
+/// final value back without overwriting a newer one.
+#[derive(Clone, Copy)]
+struct Dequeued {
+    request: AudioRequest,
+    value: Option<(RequestKey, u64)>,
+}
+
+enum Pop {
+    Request(Dequeued),
+    Timeout,
+    Closed,
+}
+
+impl RequestQueue {
+    /// Queue one request. Blocks only when a cap is reached, never on the helper itself.
+    fn push(&self, request: AudioRequest) -> bool {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return false;
+        }
+        match request.coalesce_key() {
+            Some(key) => {
+                while !state.latest.contains_key(&key)
+                    && state.latest.len() >= PENDING_VALUES_CAP
+                    && !state.closed
+                {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                if state.closed {
+                    return false;
+                }
+                state.next_version = state.next_version.wrapping_add(1);
+                state.latest.insert(
+                    key,
+                    VersionedRequest {
+                        version: state.next_version,
+                        request,
+                    },
+                );
+            }
+            None => {
+                while state.ordered.len() >= ORDERED_CAP && !state.closed {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                if state.closed {
+                    return false;
+                }
+                state.ordered.push_back(request);
+            }
+        }
+        self.wake.notify_all();
+        true
+    }
+
+    /// Take the next request. With `hold_until`, waits for that instant first so a request queued
+    /// during a retry backoff is delivered after the backoff instead of being dropped.
+    fn pop(&self, hold_until: Option<std::time::Instant>) -> Pop {
+        let mut state = lock(&self.state);
+        if let Some(at) = hold_until {
+            loop {
+                if state.closed || std::time::Instant::now() >= at {
+                    break;
+                }
+                let timeout = at.saturating_duration_since(std::time::Instant::now());
+                state = self
+                    .wake
+                    .wait_timeout(state, timeout)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            if state.closed {
+                return Pop::Closed;
+            }
+            if state.is_empty() {
+                return Pop::Timeout;
+            }
+        }
+        loop {
+            if state.closed {
+                return Pop::Closed;
+            }
+            if let Some(item) = state.pop_next() {
+                self.wake.notify_all();
+                return Pop::Request(item);
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Put a request back after a failed delivery. A newer value for the same target wins.
+    fn requeue(&self, item: Dequeued) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        match item.value {
+            Some((key, version)) => {
+                let superseded = state
+                    .latest
+                    .get(&key)
+                    .is_some_and(|entry| entry.version > version);
+                if !superseded {
+                    state.latest.insert(
+                        key,
+                        VersionedRequest {
+                            version,
+                            request: item.request,
+                        },
+                    );
+                }
+            }
+            None => state.ordered.push_front(item.request),
+        }
+        self.wake.notify_all();
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.wake.notify_all();
+    }
+}
+
+impl QueueState {
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty() && self.latest.is_empty()
+    }
+
+    fn pop_next(&mut self) -> Option<Dequeued> {
+        if let Some(request) = self.ordered.pop_front() {
+            return Some(Dequeued {
+                request,
+                value: None,
+            });
+        }
+        let (&key, entry) = self.latest.iter().next()?;
+        let item = Dequeued {
+            request: entry.request,
+            value: Some((key, entry.version)),
+        };
+        self.latest.remove(&key);
+        Some(item)
+    }
+}
+
 /// Helper process state shared by the writer thread and the reader threads it starts.
 struct Core {
     program: PathBuf,
     args: Vec<String>,
     on_snapshot: Arc<Mutex<SnapshotCallback>>,
     process: Arc<Mutex<Process>>,
+    requests: Arc<RequestQueue>,
 }
 
 /// Lazily spawned audio helper; holds no libpulse state in the WM process.
 ///
 /// Requests are queued to one writer thread, so a caller (the WM control thread) never blocks on
-/// spawning the helper or on a full helper stdin pipe. FIFO order is preserved, so requests reach
-/// the helper in the order they were made.
+/// spawning the helper or on a full helper stdin pipe. Ordered requests keep FIFO order, while
+/// volume and mute requests coalesce to the latest value per target, so a slider burst cannot grow
+/// the queue without bound and the last value is still delivered.
 pub struct AudioHelper {
     core: Arc<Core>,
-    requests: Option<Sender<String>>,
+    requests: Option<Arc<RequestQueue>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -110,21 +296,22 @@ impl AudioHelper {
             last_published = Some(snapshot.clone());
             on_snapshot(snapshot);
         });
+        let requests = Arc::new(RequestQueue::default());
         let core = Arc::new(Core {
             program,
             args,
             on_snapshot: Arc::new(Mutex::new(deduped)),
             process: Arc::new(Mutex::new(Process::default())),
+            requests: Arc::clone(&requests),
         });
-        let (sender, receiver) = mpsc::channel::<String>();
         let writer_core = Arc::clone(&core);
         let writer = thread::Builder::new()
             .name("flamewm-audio-writer".to_owned())
-            .spawn(move || writer_core.run_writer(&receiver))
+            .spawn(move || writer_core.run_writer())
             .map_err(|error| FlameError::new(ErrorCode::IoFailure, error.to_string()))?;
         Ok(Self {
             core,
-            requests: Some(sender),
+            requests: Some(requests),
             writer: Some(writer),
         })
     }
@@ -149,11 +336,12 @@ impl AudioHelper {
     /// Queue one request for the writer thread. Never blocks on the helper; fails only when the
     /// writer has stopped.
     fn send(&self, request: &AudioRequest) -> FlameResult<()> {
-        self.requests
-            .as_ref()
-            .ok_or_else(writer_stopped)?
-            .send(encode_request(request))
-            .map_err(|_| writer_stopped())
+        let queue = self.requests.as_ref().ok_or_else(writer_stopped)?;
+        if queue.push(*request) {
+            Ok(())
+        } else {
+            Err(writer_stopped())
+        }
     }
 
     #[cfg(test)]
@@ -173,27 +361,25 @@ fn writer_stopped() -> FlameError {
 }
 
 impl Core {
-    /// Writer thread body: delivers queued lines in order until the queue is closed.
-    fn run_writer(&self, receiver: &Receiver<String>) {
+    /// Writer thread body: delivers queued lines until the queue is closed.
+    fn run_writer(&self) {
         loop {
             let retry_at = lock(&self.process).retry_at;
-            let line = match retry_at {
-                Some(at) => match receiver
-                    .recv_timeout(at.saturating_duration_since(std::time::Instant::now()))
-                {
-                    Ok(line) => line,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        encode_request(&AudioRequest::Get)
+            let item = match self.requests.pop(retry_at) {
+                Pop::Request(item) => item,
+                Pop::Timeout => {
+                    // The retry deadline passed with nothing queued: probe with a snapshot request.
+                    if let Err(error) = self.deliver(&encode_request(&AudioRequest::Get)) {
+                        eprintln!("flamewm-integrations-linux: audio request dropped: {error}");
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                },
-                None => match receiver.recv() {
-                    Ok(line) => line,
-                    Err(_) => break,
-                },
+                    continue;
+                }
+                Pop::Closed => break,
             };
-            if let Err(error) = self.deliver(&line) {
-                eprintln!("flamewm-integrations-linux: audio request dropped: {error}");
+            if let Err(error) = self.deliver(&encode_request(&item.request)) {
+                // Keep the request (the final value wins over older ones) for after the backoff.
+                eprintln!("flamewm-integrations-linux: audio request requeued: {error}");
+                self.requests.requeue(item);
             }
         }
         if let Some(session) = lock(&self.process).session.take() {
@@ -283,17 +469,14 @@ impl Core {
 impl Drop for AudioHelper {
     fn drop(&mut self) {
         // Kill the live helper first so a writer blocked on its stdin wakes with an error, then
-        // close the queue and join the writer.
+        // close the queue (waking any backoff wait) and join the writer.
         if let Some(session) = lock(&self.core.process).session.take() {
             retire(session.child);
         }
         self.requests.take();
+        self.core.requests.close();
         if let Some(writer) = self.writer.take() {
-            // A pending backoff wake holds the writer in recv_timeout. Closing the queue makes its
-            // next wake exit, so joining here would only stall shutdown until that one deadline.
-            if lock(&self.core.process).retry_at.is_none() {
-                let _ = writer.join();
-            }
+            let _ = writer.join();
         }
     }
 }
