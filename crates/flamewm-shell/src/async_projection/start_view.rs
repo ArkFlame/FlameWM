@@ -28,6 +28,18 @@ const START_SCROLL_MIN_THUMB_PX: f32 = 24.0;
 pub const START_FLYOUT_ROOT: &str = "start-flyout";
 /// Height reserved for the projected error line under the flyout rows.
 pub const START_STATUS_ROW_HEIGHT: f32 = 26.0;
+/// Logical (CSS) edge of a Start app-row icon; device px are derived with
+/// [`start_icon_device_px`] from the scale the Start surfaces live under.
+pub const START_ICON_PX: u32 = 20;
+
+/// Device-pixel app-row icon edge for a Start surface at effective output
+/// `scale` (the value `panel_ui_scale` returns for the output the Start
+/// group opens on, i.e. the scale the CSS 20px icon lives under). Identical
+/// to [`START_ICON_PX`] at 100%, mirroring `launcher_icon_device_px`.
+#[must_use]
+pub fn start_icon_device_px(scale: f32) -> u32 {
+    ((START_ICON_PX as f32 * scale).round() as u32).max(1)
+}
 
 /// Rail row of the category the flyout is top-aligned with. `None` means the flyout is closed:
 /// no category is open, the query is non-empty (results live in the rail), or nothing is listed.
@@ -186,7 +198,7 @@ fn bump_start_projection_epoch() -> u64 {
     START_PROJECTION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StartViewNote {
     last_view: Option<flamewm_shell_core::start_menu::StartView>,
     last_category: Option<StartCategory>,
@@ -194,6 +206,23 @@ pub struct StartViewNote {
     hover: crate::start::StartHoverGate,
     noted_epoch: u64,
     noted_generation: u64,
+    /// Device-pixel app-row icon edge recorded for the output the Start group
+    /// last opened on; [`START_ICON_PX`] until `set_icon_device_px` is called.
+    icon_device_px: u32,
+}
+
+impl Default for StartViewNote {
+    fn default() -> Self {
+        Self {
+            last_view: None,
+            last_category: None,
+            last_query: None,
+            hover: crate::start::StartHoverGate::default(),
+            noted_epoch: 0,
+            noted_generation: 0,
+            icon_device_px: START_ICON_PX,
+        }
+    }
 }
 
 impl StartViewNote {
@@ -240,6 +269,19 @@ impl StartViewNote {
     #[must_use]
     pub fn hover_generation(&self) -> u64 {
         self.noted_generation
+    }
+
+    /// Records the device-pixel icon edge for the output the Start group opens
+    /// on (derived via [`start_icon_device_px`]), so re-projections that carry
+    /// no output in scope reuse it instead of guessing a scale.
+    pub fn set_icon_device_px(&mut self, icon_device_px: u32) {
+        self.icon_device_px = icon_device_px.max(1);
+    }
+
+    /// The device-pixel icon edge recorded by [`Self::set_icon_device_px`].
+    #[must_use]
+    pub fn icon_device_px(&self) -> u32 {
+        self.icon_device_px.max(1)
     }
 }
 
@@ -340,6 +382,35 @@ pub fn project_start_rail(
     loader: Option<&mut IconLoader>,
     scroll_rows: usize,
 ) -> Result<(), String> {
+    project_start_rail_at(
+        document,
+        model,
+        category,
+        query,
+        session,
+        show_all_programs_button,
+        show_search_box,
+        loader,
+        scroll_rows,
+        START_ICON_PX,
+    )
+}
+
+/// [`project_start_rail`] requesting search-result icons at `icon_device_px`
+/// device pixels (see [`start_icon_device_px`]).
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_rail_at(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    show_all_programs_button: bool,
+    show_search_box: bool,
+    loader: Option<&mut IconLoader>,
+    scroll_rows: usize,
+    icon_device_px: u32,
+) -> Result<(), String> {
     crate::projection::project_start(
         document,
         model,
@@ -353,7 +424,7 @@ pub fn project_start_rail(
         return Ok(());
     }
     let rows = crate::projection::start_program_rows(model, category, query);
-    project_app_window(document, &rows, scroll_rows, loader)?;
+    project_app_window(document, &rows, scroll_rows, loader, icon_device_px)?;
     // The rail grows with the match count up to the eight visible slot rows; the CSS
     // max-height keeps the overflow scrollable inside the same column.
     let height = flamewm_shell_core::start_menu::start_menu_height(
@@ -383,6 +454,33 @@ pub fn project_start_flyout(
     scroll_rows: usize,
     status_row: bool,
 ) -> Result<(), String> {
+    project_start_flyout_at(
+        document,
+        model,
+        category,
+        query,
+        session,
+        loader,
+        scroll_rows,
+        status_row,
+        START_ICON_PX,
+    )
+}
+
+/// [`project_start_flyout`] requesting app-row icons at `icon_device_px`
+/// device pixels (see [`start_icon_device_px`]).
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_flyout_at(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    loader: Option<&mut IconLoader>,
+    scroll_rows: usize,
+    status_row: bool,
+    icon_device_px: u32,
+) -> Result<(), String> {
     // Search results are projected into the rail surface; the flyout keeps only category
     // entries (and the flat All Programs list), so it never becomes a second search column.
     let searching = !query.trim().is_empty();
@@ -395,7 +493,7 @@ pub fn project_start_flyout(
     };
     document.visible("start-applications", !searching && !rows.is_empty())?;
     if !searching {
-        project_app_window(document, &rows, scroll_rows, loader)?;
+        project_app_window(document, &rows, scroll_rows, loader, icon_device_px)?;
     }
     // The flyout is its own popup document: size its root to exactly its rows. The popup
     // measure clamps it to the work area and the list scrolls inside when capped.
@@ -482,8 +580,37 @@ pub fn project_start_scroll(
     scroll_rows: usize,
     loader: Option<&mut IconLoader>,
 ) -> Result<usize, String> {
+    project_start_scroll_at(
+        document,
+        model,
+        category,
+        query,
+        _session,
+        _show_all_programs_button,
+        _show_search_box,
+        scroll_rows,
+        loader,
+        START_ICON_PX,
+    )
+}
+
+/// [`project_start_scroll`] requesting app-row icons at `icon_device_px`
+/// device pixels (see [`start_icon_device_px`]).
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_scroll_at(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    _session: &SessionCapabilities,
+    _show_all_programs_button: bool,
+    _show_search_box: bool,
+    scroll_rows: usize,
+    loader: Option<&mut IconLoader>,
+    icon_device_px: u32,
+) -> Result<usize, String> {
     let rows = crate::projection::start_program_rows(model, category, query);
-    project_app_window(document, &rows, scroll_rows, loader)
+    project_app_window(document, &rows, scroll_rows, loader, icon_device_px)
 }
 
 /// Visible Start window: app rows with their icons and the scroll thumb. Returns the clamped
@@ -494,6 +621,7 @@ fn project_app_window(
     rows: &[ProgramRow<'_>],
     scroll_rows: usize,
     mut loader: Option<&mut IconLoader>,
+    icon_device_px: u32,
 ) -> Result<usize, String> {
     // Clamp here so the rows painted always match `start_scroll_rows` for slot mapping.
     let scroll_rows = crate::projection::start_scroll_step(
@@ -565,8 +693,8 @@ fn project_app_window(
                     &mut loader.as_deref_mut(),
                     IconTarget::StartSlot(index as u8),
                     &application.icon_name,
-                    20,
-                    20,
+                    icon_device_px,
+                    icon_device_px,
                 )?;
             }
             None => {

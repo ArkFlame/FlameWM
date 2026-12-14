@@ -1696,9 +1696,23 @@ fn project_panel_critical(
         })
     })
     .map_err(|error| format!("project panel: {error:?}"))?;
+    // Critical pre-open projection has no opener output and no icon loader;
+    // thread the primary panel's scale (records are primary-first) so the
+    // recorded edge matches the surface it will open on. No panel record
+    // keeps the 100% edge, exactly as before.
+    let icon_device_px = surfaces
+        .panel_outputs()
+        .first()
+        .and_then(|(_, output)| surfaces.placement_for_output(output))
+        .map(|placement| {
+            async_projection::start_icon_device_px(crate::runtime::panel_ui_scale(
+                placement.output.shell_scale_percent,
+            ))
+        })
+        .unwrap_or(async_projection::START_ICON_PX);
     runtime
         .with_document(surfaces.start, |document| {
-            async_projection::project_start_rail(
+            async_projection::project_start_rail_at(
                 document,
                 start_model,
                 start::StartCategory::All,
@@ -1708,12 +1722,13 @@ fn project_panel_critical(
                 false,
                 None,
                 0,
+                icon_device_px,
             )
         })
         .map_err(|error| format!("project start: {error:?}"))?;
     runtime
         .with_document(surfaces.start_flyout, |document| {
-            async_projection::project_start_flyout(
+            async_projection::project_start_flyout_at(
                 document,
                 start_model,
                 start::StartCategory::All,
@@ -1722,6 +1737,7 @@ fn project_panel_critical(
                 None,
                 0,
                 false,
+                icon_device_px,
             )
         })
         .map_err(|error| format!("project start flyout: {error:?}"))?;

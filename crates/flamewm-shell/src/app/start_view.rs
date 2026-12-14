@@ -140,6 +140,19 @@ impl ShellLoop {
         started: Instant,
     ) -> Result<bool, UiBackendError> {
         self.reset_start_view();
+        // Record this output's device-pixel icon edge before projecting, so
+        // re-projections that carry no output in scope reuse it (mirrors the
+        // launcher's `set_icon_device_px` in `project_launcher`).
+        if let Some(scale_percent) = self
+            .surfaces
+            .placement_for_output(output)
+            .map(|placement| placement.output.shell_scale_percent)
+        {
+            let icon_px = async_projection::start_icon_device_px(
+                flamewm_shell::runtime::panel_ui_scale(scale_percent),
+            );
+            self.start_view.set_icon_device_px(icon_px);
+        }
         // A fresh session opens at the top with no highlight. The caller resets these only after
         // this projection, so a scroll offset kept from the last session would paint one list
         // while the hit-test and launch index use another. A context-menu restore keeps its state.
@@ -228,8 +241,11 @@ impl ShellLoop {
         // Two popup documents: the rail keeps categories/search chrome, the flyout owns the
         // category app rows. Each surface measures its own intrinsic and is presented separately.
         let start_model = &self.start_model;
+        // No output in scope here: reuse the edge `open_start_surface` recorded
+        // for the output the group opened on (20px at 100% until then).
+        let icon_device_px = self.start_view.icon_device_px();
         runtime.with_document(self.surfaces.start, |document| {
-            async_projection::project_start_rail(
+            async_projection::project_start_rail_at(
                 document,
                 start_model,
                 category,
@@ -239,10 +255,11 @@ impl ShellLoop {
                 show_search_box,
                 rail_loader,
                 scroll_rows,
+                icon_device_px,
             )
         })?;
         runtime.with_document(self.surfaces.start_flyout, |document| {
-            async_projection::project_start_flyout(
+            async_projection::project_start_flyout_at(
                 document,
                 start_model,
                 category,
@@ -251,6 +268,7 @@ impl ShellLoop {
                 flyout_loader,
                 scroll_rows,
                 status_row,
+                icon_device_px,
             )
         })?;
         self.start_flyout_note.mark_projected(flyout_content);
@@ -610,8 +628,10 @@ impl ShellLoop {
         let loader = self.icon_loader.as_mut();
         let model = &self.start_model;
         let (category, query) = (self.start_category, &self.start_query);
+        // Wheel ticks carry no output: reuse the edge recorded at open.
+        let icon_device_px = self.start_view.icon_device_px();
         let clamped = runtime.with_document(self.surfaces.start_flyout, |document| {
-            async_projection::project_start_scroll(
+            async_projection::project_start_scroll_at(
                 document,
                 model,
                 category,
@@ -621,6 +641,7 @@ impl ShellLoop {
                 show_search_box,
                 scroll_rows,
                 loader,
+                icon_device_px,
             )
         })?;
         self.start_scroll = clamped;

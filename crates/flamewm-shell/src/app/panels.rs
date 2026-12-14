@@ -182,6 +182,25 @@ impl ShellLoop {
             // here and the projection, and `icon_loader` is a disjoint field.
             let show_all_programs_button = self.start_show_all_programs_button;
             let show_search_box = self.start_show_search_box;
+            // Refresh the recorded icon edge from the output the Start group is
+            // open on when a lease names it; otherwise reuse the stored edge.
+            if let Some(output) = self
+                .popup_session
+                .active()
+                .map(|lease| lease.output.clone())
+            {
+                if let Some(scale_percent) = self
+                    .surfaces
+                    .placement_for_output(&output)
+                    .map(|placement| placement.output.shell_scale_percent)
+                {
+                    let icon_px = async_projection::start_icon_device_px(
+                        flamewm_shell::runtime::panel_ui_scale(scale_percent),
+                    );
+                    self.start_view.set_icon_device_px(icon_px);
+                }
+            }
+            let icon_device_px = self.start_view.icon_device_px();
             let loader = self.icon_loader.as_mut();
             let searching = !self.start_query.trim().is_empty();
             let (rail_loader, flyout_loader) = if searching {
@@ -190,7 +209,7 @@ impl ShellLoop {
                 (None, loader)
             };
             let rail = runtime.with_document(self.surfaces.start, |document| {
-                async_projection::project_start_rail(
+                async_projection::project_start_rail_at(
                     document,
                     &self.start_model,
                     self.start_category,
@@ -200,11 +219,12 @@ impl ShellLoop {
                     show_search_box,
                     rail_loader,
                     self.start_scroll,
+                    icon_device_px,
                 )
             });
             let projected = match rail {
                 Ok(()) => runtime.with_document(self.surfaces.start_flyout, |document| {
-                    async_projection::project_start_flyout(
+                    async_projection::project_start_flyout_at(
                         document,
                         &self.start_model,
                         self.start_category,
@@ -213,6 +233,7 @@ impl ShellLoop {
                         flyout_loader,
                         self.start_scroll,
                         self.start_error.is_some(),
+                        icon_device_px,
                     )
                 }),
                 Err(error) => Err(error),
