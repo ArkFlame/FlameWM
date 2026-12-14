@@ -6,7 +6,7 @@
 use std::os::raw::c_int;
 
 use crate::ffi::dynamic_library::DynamicLibrary;
-use crate::xlib::{Display, Window};
+use crate::xlib::{Display, Window, x_error_seen, x_io_broken};
 
 pub(crate) const SHAPE_BOUNDING: c_int = 0;
 pub(crate) const SHAPE_INPUT: c_int = 2;
@@ -72,9 +72,24 @@ impl XShapeBridge {
     /// client-side X resource to release, but its dynamic symbols may still be
     /// used by Xlib's close-display teardown path.
     pub(crate) fn into_deferred_libraries(mut self) -> Vec<DynamicLibrary> {
+        let latched = self.latched();
         let library = self._library.take();
         drop(self);
+        if latched {
+            // The display owner skips XCloseDisplay on a latched connection:
+            // leak the handle rather than unload it before display teardown.
+            if let Some(library) = library {
+                std::mem::forget(library);
+            }
+            return Vec::new();
+        }
         library.into_iter().collect()
+    }
+
+    /// True when the connection is latched dead: no X call is safe and the
+    /// display owner skips `XCloseDisplay`, so native handles must be leaked.
+    fn latched(&self) -> bool {
+        x_io_broken() || x_error_seen()
     }
 
     /// Apply a rounded-rect bounding mask built from row spans.
@@ -167,6 +182,21 @@ impl XShapeBridge {
             )
         };
         Ok(())
+    }
+}
+
+impl Drop for XShapeBridge {
+    fn drop(&mut self) {
+        if self.latched() {
+            // A latched connection means the display owner skips XCloseDisplay.
+            // Keep libXext mapped like the other native backends; there is no
+            // Shape client-side resource to free either way.
+            if let Some(library) = self._library.take() {
+                std::mem::forget(library);
+            }
+        }
+        // Normal path: `_library` drops and unloads libXext; Shape owns no
+        // X resource of its own.
     }
 }
 
