@@ -19,20 +19,6 @@ pub struct UiDocument {
     keyboard_capture: Option<KeyboardCapture>,
 }
 
-/// Whether `id` already holds the exact geometry override a setter would write.
-/// A no-op write otherwise still resolves the id and opens the override hash-map
-/// entry in the document; pointer-motion projections repeat these on every event.
-fn geometry_override_unchanged(
-    document: &RuntimeDocument,
-    id: &str,
-    same: impl FnOnce(&flamewm_render_core::GeometryOverride) -> bool,
-) -> bool {
-    document
-        .node_by_id(id)
-        .and_then(|index| document.geometry_override(index))
-        .is_some_and(|entry| same(&entry))
-}
-
 pub struct UiDocumentView<'a> {
     pub(crate) document: &'a mut RuntimeDocument,
     /// Outgoing-drag request slot; `None` for windows without XDND.
@@ -215,6 +201,18 @@ pub trait UiDocumentAccess {
                 pixels,
             },
         )
+    }
+    /// Slice-backed twin of `image_rgba8_shared`: keeps an `Arc<[u8]>` without copying it when
+    /// the document supports the slice path. The default copies into a `Vec` and forwards.
+    fn image_rgba8_shared_slice(
+        &mut self,
+        id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+    ) -> Result<(), String> {
+        self.image_rgba8_shared(id, source, width, height, Arc::new(pixels.to_vec()))
     }
     /// Like `image_rgba8_shared`, for a fresh `Arc` each frame: the document treats a new handle as
     /// a change without comparing pixels. The default forwards to `image_rgba8_shared`.
@@ -399,20 +397,10 @@ impl UiDocument {
     }
 
     pub fn position(&mut self, id: &str, left: f32, top: f32) -> Result<(), String> {
-        if geometry_override_unchanged(&self.document, id, |entry| {
-            entry.left == Some(left) && entry.top == Some(top)
-        }) {
-            return Ok(());
-        }
         self.document.set_position_px(id, left, top)
     }
 
     pub fn size(&mut self, id: &str, width: f32, height: f32) -> Result<(), String> {
-        if geometry_override_unchanged(&self.document, id, |entry| {
-            entry.width == Some(width) && entry.height == Some(height)
-        }) {
-            return Ok(());
-        }
         self.document.set_size_px(id, width, height)
     }
 
@@ -515,6 +503,18 @@ macro_rules! document_access_methods {
         }
 
         #[allow(clippy::mut_mut)]
+        fn image_rgba8_shared_slice(
+            &mut self,
+            id: &str,
+            source: String,
+            width: u32,
+            height: u32,
+            pixels: Arc<[u8]>,
+        ) -> Result<(), String> {
+            replace_rgba8_shared_slice(&mut self.document, id, source, width, height, pixels)
+        }
+
+        #[allow(clippy::mut_mut)]
         fn image_rgba8_fresh_shared(
             &mut self,
             id: &str,
@@ -540,20 +540,10 @@ macro_rules! document_access_methods {
         }
 
         fn position(&mut self, id: &str, left: f32, top: f32) -> Result<(), String> {
-            if geometry_override_unchanged(&self.document, id, |entry| {
-                entry.left == Some(left) && entry.top == Some(top)
-            }) {
-                return Ok(());
-            }
             self.document.set_position_px(id, left, top)
         }
 
         fn size(&mut self, id: &str, width: f32, height: f32) -> Result<(), String> {
-            if geometry_override_unchanged(&self.document, id, |entry| {
-                entry.width == Some(width) && entry.height == Some(height)
-            }) {
-                return Ok(());
-            }
             self.document.set_size_px(id, width, height)
         }
 
@@ -777,6 +767,18 @@ fn replace_rgba8_shared(
 ) -> Result<(), String> {
     validate_dimensions(width, height, pixels.len())?;
     document.replace_image_for_node_shared(id, source, width, height, pixels)
+}
+
+fn replace_rgba8_shared_slice(
+    document: &mut RuntimeDocument,
+    id: &str,
+    source: String,
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+) -> Result<(), String> {
+    validate_dimensions(width, height, pixels.len())?;
+    document.replace_image_for_node_slice_shared(id, source, width, height, pixels)
 }
 
 fn replace_rgba8_fresh_shared(
