@@ -3492,11 +3492,17 @@ impl Drm {
                 // The full build is the expensive part of a paint: admit it against the rolling
                 // budget, and time the admitted ones so the next window sees their cost.
                 let started = Instant::now();
-                // A stale veil lane bypasses the budget: the defer arm would splice the cursor
-                // into the stale scene and draw the wrong veil for a paced cycle, and a veil
-                // flip is rare enough that one over-budget build beats a wrong frame. The build
-                // still records its cost below, so later admissions see the spent time.
+                // A stale veil lane bypasses the budget refusal: the defer arm would splice the
+                // cursor into the stale scene and draw the wrong veil for a paced cycle, and a
+                // veil flip is rare enough that one over-budget build beats a wrong frame. It
+                // still goes through `admit` (refusal ignored) so the build takes a window slot
+                // and anchors/resets the window like any other build; skipping `admit` entirely
+                // left cheap bypassed builds uncounted by the count cap and recorded their cost
+                // into an expired window the next admission would silently discard. The build
+                // also records its cost below, so later admissions see the spent time. Over-cap
+                // bypasses stay uncounted only where a gate is already saturated.
                 let admitted = if veil_stale {
+                    let _ = state.build_budget.admit(started);
                     Ok(())
                 } else {
                     state.build_budget.admit(started)
