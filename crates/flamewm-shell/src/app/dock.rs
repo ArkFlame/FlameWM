@@ -95,6 +95,25 @@ pub(crate) struct DockStage {
     layout_cache: Option<DockLayoutCache>,
 }
 
+impl DockStage {
+    /// Next gated catalog revalidation (`catalog_checked` + [`CATALOG_REFRESH_INTERVAL`]), for
+    /// `publish_wake` to arm. `None` while the dock is disabled, while the shared catalog is not
+    /// ready, or before the first enabled `sync_dock` stamps `catalog_checked` (that sync itself
+    /// revalidates, so no wake is owed yet).
+    ///
+    /// Tradeoff: demand-driven, like the clock — arming this costs one reactor wake (and its
+    /// stamp-stat pass in `sync_dock`) per interval on an otherwise idle desktop, but only while
+    /// the dock is enabled. Without it, an install/remove while idle stays invisible in pinned
+    /// slots until some unrelated event happens to tick.
+    pub(crate) fn next_deadline(&self, dock_enabled: bool) -> Option<std::time::Instant> {
+        if !dock_enabled || flamewm_applications::ready_shared_application_catalog().is_none() {
+            return None;
+        }
+        self.catalog_checked
+            .map(|checked| checked + CATALOG_REFRESH_INTERVAL)
+    }
+}
+
 /// Inputs that can change the dock layout or frame. Deliberately excludes the menu open state
 /// and the hovered slot: pointer motion with the menu open reuses the cached layout instead of
 /// rebuilding it, and a hover change only rewrites the two hovered icon nodes

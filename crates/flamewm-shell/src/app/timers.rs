@@ -726,6 +726,11 @@ impl ShellLoop {
         //   refusal and clear on success/failure; the arm implies pending.
         // - `weather_tray_retry`: due retries reset on success/new data or
         //   re-arm a bounded future backoff, disarming when spent.
+        // - dock catalog refresh: `tick` runs `sync_dock` before this publish, and a due
+        //   deadline makes that gated revalidation stamp `catalog_checked = now` (before the
+        //   scan, so even a scan error advances it), so the next candidate is a full interval
+        //   ahead — never a spin. A non-tick publish can clamp once to `now`; the wake it
+        //   forces runs that same stamping sync.
         // - `autohide` / `dock_bounce_deadline`: constructors only return
         //   `now + frame` or `None`, never a past instant; an arrived bounce
         //   returns `now` once and `tick_dock_bounce` clears it.
@@ -781,6 +786,14 @@ impl ShellLoop {
             self.dock_stage
                 .autohide
                 .and_then(|model| model.deadline(now)),
+            // Idle dock freshness: without this candidate the 5s-gated catalog revalidation in
+            // `sync_dock` waits for the next unrelated tick, so pinned icons can stay stale
+            // indefinitely on an idle desktop. One wake per interval while enabled+ready.
+            self.dock_stage
+                .next_deadline(flamewm_shell::dock::dock_enabled(
+                    self.settings_cache.as_ref(),
+                ))
+                .map(|at| at.max(now)),
             dock_bounce_deadline(
                 self.dock_bounce.map(|(_, bounce)| bounce),
                 self.dock_stage
