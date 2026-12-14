@@ -895,9 +895,27 @@ impl SurfaceRuntime {
     /// still re-proves liveness via the retained probe. Use `destroy` to
     /// drop the controller surface and both mirrors permanently.
     pub fn close_surface(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
-        self.controller
-            .close_surface(surface.0)
-            .map_err(UiBackendError::Renderer)
+        match self.controller.close_surface(surface.0) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A surface already destroyed controller-side (pump close
+                // path) reaches the closed postcondition -- nothing mapped
+                // remains and the retained probe proves it dead -- yet the
+                // controller's unknown-surface error would propagate and
+                // abort a teardown loop's remaining closes, leaking mapped
+                // surfaces until exit. Mirror `destroy`: probe-proven-dead
+                // is `Ok` (the probe also prunes this surface's mirrors and
+                // marks sibling mirrors for the next creation sweep); a
+                // still-live surface (e.g. present failure on a broken
+                // connection) keeps its error and its retained mirrors, so
+                // close still does not become destroy.
+                if self.retained_device_size(surface).is_err() {
+                    Ok(())
+                } else {
+                    Err(UiBackendError::Renderer(error))
+                }
+            }
+        }
     }
 
     /// Intrinsic outer size of one node in device pixels under finite device
