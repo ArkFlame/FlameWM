@@ -801,11 +801,17 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
         };
         let mut guard = lock(state);
         guard.decoding = None;
+        // A decode that finished after the active image moved on is dropped here, not only at its
+        // next cooperative check: the epoch no longer matches and it is not the new active image,
+        // so a late neighbour preview must not take a cache slot from the image the user now sees.
+        let superseded = guard.epoch != epoch && guard.active.as_deref() != Some(path.as_path());
         if let Ok((image, full)) = decoded {
-            if full {
-                guard.insert(&path, stamp, Arc::new(image));
-            } else {
-                guard.insert_preview(&path, stamp, Arc::new(image));
+            if !superseded {
+                if full {
+                    guard.insert(&path, stamp, Arc::new(image));
+                } else {
+                    guard.insert_preview(&path, stamp, Arc::new(image));
+                }
             }
         }
         ready.notify_all();
