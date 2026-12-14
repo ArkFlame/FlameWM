@@ -572,29 +572,17 @@ macro_rules! document_access_methods {
         }
 
         fn progress_fill(&mut self, id: &str, fill: Option<UiProgress>) -> Result<(), String> {
-            // A non-finite fraction must still reach the document setter so it
-            // returns exactly the same error as before the early-out.
-            if let Some(requested) = fill.filter(|fill| !fill.fraction.is_finite()) {
-                return self.document.set_progress_fill(
-                    id,
-                    Some(flamewm_render_core::ProgressFill {
-                        fraction: requested.fraction,
-                        color: requested.color.into(),
-                    }),
-                );
-            }
-            let next = fill.map(|fill| flamewm_render_core::ProgressFill {
-                fraction: fill.fraction.clamp(0.0, 1.0),
-                color: fill.color.into(),
-            });
-            if self
-                .document
-                .node_by_id(id)
-                .is_some_and(|index| self.document.progress_fill(index) == next)
-            {
-                return Ok(());
-            }
-            self.document.set_progress_fill(id, next)
+            // The document setter already rejects a non-finite fraction with the
+            // exact same error, clamps the fraction, and skips the dirty touch
+            // when the value is unchanged. Resolving the id here first only made
+            // it resolve twice, so hand the raw request straight to the setter.
+            self.document.set_progress_fill(
+                id,
+                fill.map(|fill| flamewm_render_core::ProgressFill {
+                    fraction: fill.fraction,
+                    color: fill.color.into(),
+                }),
+            )
         }
 
         fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String> {
