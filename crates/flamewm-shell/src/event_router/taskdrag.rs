@@ -67,9 +67,11 @@ impl ShellLoop {
             self.cancel_task_drag(runtime);
             return true;
         }
-        let slot = slot_of(action, "task.slot.");
         match event.action.phase {
             ActionPhase::Press => {
+                // Only the press arm reads the slot; parsing the action on every
+                // motion/release/hover would repeat that work for nothing.
+                let slot = slot_of(action, "task.slot.");
                 let primary = matches!(
                     PointerButton::from_raw_x(event.action.button),
                     PointerButton::Primary
