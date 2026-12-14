@@ -70,8 +70,11 @@ impl ListCache {
         Some(Arc::clone(v))
     }
 
-    /// Store a flat listing captured at `generation`; wraps it as a single page without
-    /// cloning any `Entry`. The streaming path uses [`Self::put_pages`] directly.
+    /// Test-support only: store a flat listing captured at `generation` as a single
+    /// page, moving (not cloning) its `Entry`s into that page. Retained solely so the
+    /// inline tests in this module compile unedited; it has no production callers.
+    /// Production code must use [`Self::put_pages`] with the `Arc` pages already
+    /// streamed to the UI.
     pub fn put(&mut self, key: String, entries: Vec<Entry>, generation: u64) {
         let pages = if entries.is_empty() {
             Vec::new()
