@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -165,6 +166,8 @@ pub fn list(archive: &Path) -> Result<Vec<Entry>> {
 enum ListingLine {
     Entry(Entry),
     TooLarge,
+    /// The reader thread panicked and was caught; the collector refuses the partial listing.
+    Failed,
     Done,
 }
 
@@ -184,75 +187,65 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
     let stdout = child.stdout.take().expect("stdout was piped");
     let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
+    let reader_tx = tx.clone();
     let reader = thread::spawn(move || {
-        let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
-        // `raw` is cleared and reused for every line; the parser consumes it by slice and copies
-        // out only the fields an entry retains, so a line never allocates on its way through.
-        let mut raw: Vec<u8> = Vec::new();
-        let mut parser = ListingParser::default();
-        let mut total: usize = 0;
-        // How one line ended: its newline arrived, the stream ended cleanly (a pending partial
-        // line still feeds the parser, as a final `read_until` result did), the stream errored
-        // (the pending partial line is dropped, again as before), or a cap was crossed.
-        enum LineEnd {
-            Complete,
-            EofClean,
-            EofError,
-            TooLarge,
-        }
-        loop {
-            raw.clear();
-            // Accumulate one line segment by segment, checking both caps as the buffer grows:
-            // `read_until` would otherwise buffer a no-newline stream without bound before the
-            // total cap was checked on its return.
-            let end = loop {
-                match reader.fill_buf() {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break LineEnd::EofError,
-                    Ok([]) => break LineEnd::EofClean,
-                    Ok(buf) => {
-                        let seg_end = buf
-                            .iter()
-                            .position(|&b| b == b'\n')
-                            .map_or(buf.len(), |p| p + 1);
-                        total = total.saturating_add(seg_end);
-                        if total > LISTING_CAP || raw.len() + seg_end > LISTING_LINE_CAP {
-                            break LineEnd::TooLarge;
-                        }
-                        let complete = buf[seg_end - 1] == b'\n';
-                        raw.extend_from_slice(&buf[..seg_end]);
-                        reader.consume(seg_end);
-                        if complete {
-                            break LineEnd::Complete;
+        // A panic in the parser must surface as a `Failed` event (hence an `ArchiveError` at the
+        // collector), not as default-hook stderr noise plus a bare disconnect. Under the release
+        // profile (`panic = "abort"` in the workspace `Cargo.toml`) a panic aborts before this
+        // can catch it; the wrapper still applies under unwind profiles (dev/test), and the
+        // collector's disconnect-without-`Done` arm is the backstop either way. The collector
+        // kills and joins the child on every failure path, this one included.
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            let tx = reader_tx;
+            let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
+            // `raw` is cleared and reused for every line; the parser consumes it by slice and copies
+            // out only the fields an entry retains, so a line never allocates on its way through.
+            let mut raw: Vec<u8> = Vec::new();
+            let mut parser = ListingParser::default();
+            let mut total: usize = 0;
+            // How one line ended: its newline arrived, the stream ended cleanly (a pending partial
+            // line still feeds the parser, as a final `read_until` result did), the stream errored
+            // (the pending partial line is dropped, again as before), or a cap was crossed.
+            enum LineEnd {
+                Complete,
+                EofClean,
+                EofError,
+                TooLarge,
+            }
+            loop {
+                raw.clear();
+                // Accumulate one line segment by segment, checking both caps as the buffer grows:
+                // `read_until` would otherwise buffer a no-newline stream without bound before the
+                // total cap was checked on its return.
+                let end = loop {
+                    match reader.fill_buf() {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break LineEnd::EofError,
+                        Ok([]) => break LineEnd::EofClean,
+                        Ok(buf) => {
+                            let seg_end = buf
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map_or(buf.len(), |p| p + 1);
+                            total = total.saturating_add(seg_end);
+                            if total > LISTING_CAP || raw.len() + seg_end > LISTING_LINE_CAP {
+                                break LineEnd::TooLarge;
+                            }
+                            let complete = buf[seg_end - 1] == b'\n';
+                            raw.extend_from_slice(&buf[..seg_end]);
+                            reader.consume(seg_end);
+                            if complete {
+                                break LineEnd::Complete;
+                            }
                         }
                     }
-                }
-            };
-            match end {
-                LineEnd::TooLarge => {
-                    let _ = tx.send(ListingLine::TooLarge);
-                    break;
-                }
-                LineEnd::EofError => {
-                    if let Some(entry) = parser.finish()
-                        && tx.send(ListingLine::Entry(entry)).is_err()
-                    {
+                };
+                match end {
+                    LineEnd::TooLarge => {
+                        let _ = tx.send(ListingLine::TooLarge);
                         break;
                     }
-                    let _ = tx.send(ListingLine::Done);
-                    break;
-                }
-                LineEnd::EofClean | LineEnd::Complete => {
-                    if !raw.is_empty() {
-                        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
-                        let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        if let Some(entry) = parser.feed(&String::from_utf8_lossy(line))
-                            && tx.send(ListingLine::Entry(entry)).is_err()
-                        {
-                            break;
-                        }
-                    }
-                    if matches!(end, LineEnd::EofClean) {
+                    LineEnd::EofError => {
                         if let Some(entry) = parser.finish()
                             && tx.send(ListingLine::Entry(entry)).is_err()
                         {
@@ -261,8 +254,32 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         let _ = tx.send(ListingLine::Done);
                         break;
                     }
+                    LineEnd::EofClean | LineEnd::Complete => {
+                        if !raw.is_empty() {
+                            let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                            let line = line.strip_suffix(b"\r").unwrap_or(line);
+                            if let Some(entry) = parser.feed(&String::from_utf8_lossy(line))
+                                && tx.send(ListingLine::Entry(entry)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if matches!(end, LineEnd::EofClean) {
+                            if let Some(entry) = parser.finish()
+                                && tx.send(ListingLine::Entry(entry)).is_err()
+                            {
+                                break;
+                            }
+                            let _ = tx.send(ListingLine::Done);
+                            break;
+                        }
+                    }
                 }
             }
+        }))
+        .is_err();
+        if panicked {
+            let _ = tx.send(ListingLine::Failed);
         }
     });
     let mut entries: Vec<Entry> = Vec::new();
@@ -295,6 +312,13 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                     "7z listing is larger than {} MiB; this archive is too large to list in full",
                     LISTING_CAP >> 20
                 ))));
+                let _ = child.kill();
+                break;
+            }
+            Ok(ListingLine::Failed) => {
+                failure = Some(ArchiveError::Io(io::Error::other(
+                    "7z listing reader panicked before the listing was complete",
+                )));
                 let _ = child.kill();
                 break;
             }
