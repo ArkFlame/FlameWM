@@ -230,9 +230,13 @@ pub(crate) fn apply_system_snapshot(
             snapshot.network_forget_confirmation = None;
         }
         snapshot.bluetooth_forget_confirmation = None;
-        // A held audio drag value belongs to the previous device mix; drop it
-        // rather than writing it into whatever device the new snapshot names.
-        if snapshot.system.audio != system.audio {
+        // A held audio drag value is keyed by the helper/server identity, not by the
+        // volume it writes: an ack of an earlier drag write shares the identity and
+        // must keep the newest held value, or the final pointer position is lost.
+        // Only a restarted helper or server invalidates the pending target.
+        if snapshot.system.audio.generation != system.audio.generation
+            || snapshot.system.audio.server_generation != system.audio.server_generation
+        {
             snapshot.audio_drag_pending = None;
         }
         if system.bluetooth.discovering {
@@ -248,7 +252,9 @@ pub(crate) fn apply_system_snapshot(
         snapshot.network_forget_confirmation = None;
     }
     snapshot.bluetooth_forget_confirmation = None;
-    if snapshot.system.audio != system.audio {
+    if snapshot.system.audio.generation != system.audio.generation
+        || snapshot.system.audio.server_generation != system.audio.server_generation
+    {
         snapshot.audio_drag_pending = None;
     }
     if system.bluetooth.discovering {
