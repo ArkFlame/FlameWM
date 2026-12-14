@@ -1417,7 +1417,20 @@ impl ExplorerApp {
                 }
             }
             WorkerResult::SearchTick => self.take_search_results(),
-            WorkerResult::Properties(result) => self.show_properties(result),
+            // The metadata read runs on a worker with no dialog open yet
+            // (`open_properties`), so a modal opened in that gap (Confirm,
+            // HostKey, Access) is live when this lands. `show_properties`
+            // replaces `self.dialog` unconditionally, which would silently
+            // drop that dialog's pending action or prompt. Drop the stale
+            // Ok like `transfer_checked` drops its stale answer; the Err
+            // arm only sets the status line and cannot clobber anything.
+            WorkerResult::Properties(result) => match result {
+                Ok(_) if self.dialog.is_some() => {
+                    self.model.status =
+                        "Properties cancelled: another operation started first".into();
+                }
+                other => self.show_properties(other),
+            },
             WorkerResult::SizeReady { path, bytes } => {
                 if let Some(Dialog::Properties { props, size, .. }) = self.dialog.as_mut()
                     && props.path == path
