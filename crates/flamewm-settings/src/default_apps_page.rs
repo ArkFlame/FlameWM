@@ -1,8 +1,14 @@
-//! Default Applications page: one row per MIME group, cycled through the installed handlers.
+//! Default Applications page: one row per MIME group with an explicit handler selector.
 //!
-//! A group's handlers are the visible desktop entries that declare its first MIME type. Choosing
-//! a handler writes only the group MIME types that handler declares, through the shared
-//! `mimeapps.list` facade, so unrelated defaults are never rewritten.
+//! A group's handlers are the visible desktop entries that declare its first MIME type. The
+//! explicit selector ([`selector_with`]) lists every installed, eligible handler for each MIME
+//! type in the group, reports the effective handler honestly, and confirms a choice for exactly
+//! one MIME type ([`confirm_mime_with`]) or for the MIME types a chosen handler supports
+//! ([`confirm_group_with`]) through the shared `mimeapps.list` facade. Unrelated defaults are
+//! never rewritten and selecting a default never launches a file.
+//!
+//! [`cycle`] is the legacy opaque action still used by the current callers; it is kept until the
+//! page is wired to the explicit selector.
 use flamewm_settings_core::xdg_applications::{ApplicationSettings, InstalledHandler};
 
 /// One Default Applications row: its label and the MIME types it governs, primary first.
@@ -80,6 +86,243 @@ pub fn labels_with(settings: &ApplicationSettings) -> Vec<String> {
             label_for(handlers, defaults.get(primary).map(String::as_str))
         })
         .collect()
+}
+
+/// One installed, eligible application offered for a MIME type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerChoice {
+    pub id: String,
+    pub name: String,
+}
+
+/// How a MIME type's effective default resolves, with failures kept visible to the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveHandler {
+    Handler { id: String, name: String },
+    NotSet,
+    Unavailable(String),
+}
+
+/// One MIME type row of a group's explicit selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeSelector {
+    pub mime: &'static str,
+    pub current: EffectiveHandler,
+    pub choices: Vec<HandlerChoice>,
+}
+
+impl MimeSelector {
+    /// Case-insensitive search over handler names and desktop IDs; an empty query lists all.
+    pub fn search(&self, query: &str) -> Vec<&HandlerChoice> {
+        let query = query.trim().to_lowercase();
+        self.choices
+            .iter()
+            .filter(|choice| {
+                query.is_empty()
+                    || choice.name.to_lowercase().contains(&query)
+                    || choice.id.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    fn current_id(&self) -> Option<&str> {
+        match &self.current {
+            EffectiveHandler::Handler { id, .. } => Some(id),
+            EffectiveHandler::NotSet | EffectiveHandler::Unavailable(_) => None,
+        }
+    }
+}
+
+/// Explicit selector for one Default Applications group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSelector {
+    pub label: &'static str,
+    pub mimes: Vec<MimeSelector>,
+}
+
+impl GroupSelector {
+    /// Every handler offered by any MIME type in the group, deduplicated by desktop ID.
+    pub fn choices(&self) -> Vec<HandlerChoice> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut choices = Vec::new();
+        for mime in &self.mimes {
+            for choice in &mime.choices {
+                if seen.insert(choice.id.as_str()) {
+                    choices.push(choice.clone());
+                }
+            }
+        }
+        choices
+    }
+
+    /// True when the group's MIME types do not all share one effective handler.
+    pub fn mixed(&self) -> bool {
+        let mut ids = self.mimes.iter().map(MimeSelector::current_id);
+        let first = ids.next().flatten();
+        ids.any(|id| id != first)
+    }
+}
+
+/// What a group-level choice changes, stated before and after confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupScope {
+    pub handler_id: String,
+    pub handler_name: String,
+    /// Group MIME types this handler opens and that are written.
+    pub changes: Vec<&'static str>,
+    /// Group MIME types this handler does not open; left untouched.
+    pub unsupported: Vec<&'static str>,
+}
+
+/// Build the explicit selector for `slot` from the current environment.
+///
+/// Each MIME type reads its installed handlers and effective default independently, so a read
+/// failure is shown on that row as [`EffectiveHandler::Unavailable`] instead of hiding the group.
+pub fn selector_with(settings: &ApplicationSettings, slot: usize) -> Result<GroupSelector, String> {
+    let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
+    let mut mimes = Vec::with_capacity(group.mimes.len());
+    for &mime in group.mimes {
+        let choices = match settings.installed_handlers(mime) {
+            Ok(handlers) => handlers
+                .into_iter()
+                .map(|handler| HandlerChoice {
+                    id: handler.id,
+                    name: handler.name,
+                })
+                .collect(),
+            Err(error) => {
+                mimes.push(MimeSelector {
+                    mime,
+                    current: EffectiveHandler::Unavailable(error.to_string()),
+                    choices: Vec::new(),
+                });
+                continue;
+            }
+        };
+        let current = match settings.default_application(mime) {
+            Ok(None) => EffectiveHandler::NotSet,
+            Ok(Some(id)) => {
+                let name = choices
+                    .iter()
+                    .find(|choice| choice.id == id)
+                    .map_or_else(|| id.clone(), |choice| choice.name.clone());
+                EffectiveHandler::Handler { id, name }
+            }
+            Err(error) => EffectiveHandler::Unavailable(error.to_string()),
+        };
+        mimes.push(MimeSelector {
+            mime,
+            current,
+            choices,
+        });
+    }
+    Ok(GroupSelector {
+        label: group.label,
+        mimes,
+    })
+}
+
+/// Selector for every group, read fresh so external `mimeapps.list` edits are reflected.
+pub fn selectors_with(settings: &ApplicationSettings) -> Vec<Result<GroupSelector, String>> {
+    (0..GROUPS.len())
+        .map(|slot| selector_with(settings, slot))
+        .collect()
+}
+
+/// Set the default handler for exactly one MIME type in `slot` and return its new state.
+///
+/// The MIME type must belong to the group and the handler must be installed for it. No file is
+/// opened; only the shared `mimeapps.list` facade is written.
+pub fn confirm_mime_with(
+    settings: &ApplicationSettings,
+    slot: usize,
+    mime: &str,
+    handler_id: &str,
+) -> Result<EffectiveHandler, String> {
+    let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
+    if !group.mimes.iter().any(|candidate| *candidate == mime) {
+        return Err(format!("{mime} is not part of {}", group.label));
+    }
+    let handler = settings
+        .installed_handlers(mime)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|handler| handler.id == handler_id)
+        .ok_or_else(|| format!("{handler_id} is not an installed handler for {mime}"))?;
+    settings
+        .set_default_application(mime, &handler.id)
+        .map_err(|error| error.to_string())?;
+    Ok(EffectiveHandler::Handler {
+        id: handler.id,
+        name: handler.name,
+    })
+}
+
+fn scope_with(
+    settings: &ApplicationSettings,
+    slot: usize,
+    handler_id: &str,
+) -> Result<GroupScope, String> {
+    let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
+    let mut handler_name = None;
+    let mut changes = Vec::new();
+    let mut unsupported = Vec::new();
+    for &mime in group.mimes {
+        let handlers = settings
+            .installed_handlers(mime)
+            .map_err(|error| error.to_string())?;
+        match handlers
+            .into_iter()
+            .find(|handler| handler.id == handler_id)
+        {
+            Some(handler) => {
+                handler_name.get_or_insert(handler.name);
+                changes.push(mime);
+            }
+            None => unsupported.push(mime),
+        }
+    }
+    let handler_name = handler_name
+        .ok_or_else(|| format!("{handler_id} does not open any {} MIME type", group.label))?;
+    Ok(GroupScope {
+        handler_id: handler_id.to_owned(),
+        handler_name,
+        changes,
+        unsupported,
+    })
+}
+
+/// Preview a group-level choice: which MIME types it writes and which it leaves alone.
+pub fn group_scope_with(
+    settings: &ApplicationSettings,
+    slot: usize,
+    handler_id: &str,
+) -> Result<GroupScope, String> {
+    scope_with(settings, slot, handler_id)
+}
+
+/// Apply a group-level choice to only the MIME types the handler opens.
+///
+/// Mixed existing defaults are narrowed per MIME type: types the handler does not declare keep
+/// their current association. A later write failure reports what was already applied.
+pub fn confirm_group_with(
+    settings: &ApplicationSettings,
+    slot: usize,
+    handler_id: &str,
+) -> Result<GroupScope, String> {
+    let scope = scope_with(settings, slot, handler_id)?;
+    let mut applied = Vec::new();
+    for &mime in &scope.changes {
+        match settings.set_default_application(mime, &scope.handler_id) {
+            Ok(()) => applied.push(mime),
+            Err(error) => {
+                return Err(format!(
+                    "applied {applied:?} but failed to set {mime}: {error}"
+                ));
+            }
+        }
+    }
+    Ok(scope)
 }
 
 #[cfg(test)]
