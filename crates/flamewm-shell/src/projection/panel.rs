@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use super::TASK_LINE_IDLE;
 use super::*;
 
 const TASK_SLOT_COUNT: usize = 8;
@@ -138,15 +139,6 @@ pub(crate) const TASK_NOT_RESPONDING: UiColor = UiColor {
     r: 0xef,
     g: 0x40,
     b: 0x48,
-    a: 0xff,
-};
-
-/// Idle task underline tint: the stylesheet's `--c-87919b` running-line token
-/// (`flamewm_skin::shell_tones`), shared with the async task-slot projection.
-pub(crate) const TASK_LINE_IDLE: UiColor = UiColor {
-    r: 0x87,
-    g: 0x91,
-    b: 0x9b,
     a: 0xff,
 };
 

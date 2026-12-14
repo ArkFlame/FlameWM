@@ -9,14 +9,7 @@ use flamewm_shell_core::TaskVisualState;
 
 use super::panel::PanelGeometryKey;
 use super::*;
-use crate::projection::TrayState;
-
-pub(super) const TASK_LINE_IDLE: UiColor = UiColor {
-    r: 135,
-    g: 145,
-    b: 155,
-    a: 255,
-};
+use crate::projection::{TrayState, TASK_LINE_IDLE};
 
 /// Icon lookup name for one task slot. A window with no desktop entry of
 /// its own resolves through a desktop entry whose `StartupWMClass` matches

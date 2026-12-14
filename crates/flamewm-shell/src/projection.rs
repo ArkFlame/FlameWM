@@ -31,6 +31,15 @@ pub(crate) const ACTIVE_TAB_FILL: UiColor = UiColor {
 /// Start category border.
 pub(crate) const ACCENT_OUTLINE_ALPHA: u8 = 0x99;
 
+/// Idle task underline tint: the stylesheet's `--c-87919b` running-line token
+/// (`flamewm_skin::shell_tones`), shared by the sync panel and async task-slot projections.
+pub(crate) const TASK_LINE_IDLE: UiColor = UiColor {
+    r: 0x87,
+    g: 0x91,
+    b: 0x9b,
+    a: 0xff,
+};
+
 #[cfg(test)]
 macro_rules! forward {
     ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
