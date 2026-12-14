@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::{DesktopAppId, FlameResult};
 
-use super::{ApplicationCatalog, spawn_with_startup, xdg_application_dirs};
+use super::{ApplicationCatalog, spawn_with_startup};
 
 pub const FLAMEWM_EXPLORER_ID: &str = "flamewm-explorer.desktop";
 const DIRECTORY_MIME: &str = "inode/directory";
@@ -114,13 +114,21 @@ pub fn decide_directory_handler(
 }
 
 fn installed_desktop_entry(id: &str) -> bool {
-    // Leave existence probing uncached: a directory stamp does not reliably signal nested
-    // entry creation/removal on every supported filesystem.
-    // `xdg_application_dirs()` already returns `.../applications` roots, so join the
-    // desktop-id filename directly instead of adding another `applications` segment.
-    xdg_application_dirs()
-        .iter()
-        .any(|dir| dir.join(id).is_file())
+    // Probe the same file-handler catalog `launch_desktop` launches from, not mere
+    // file existence: an installed entry whose `Exec` program is missing or
+    // non-executable (or whose `TryExec` fails, already filtered by the catalog)
+    // must fall back to `FlameWM` Explorer instead of failing the folder open.
+    // The catalog view is cached and stamp-validated, so this stays cheap.
+    let Ok(catalog) = ApplicationCatalog::discover_file_handlers() else {
+        return false;
+    };
+    catalog.find(&DesktopAppId::new(id)).is_ok_and(|entry| {
+        entry
+            .application
+            .argv
+            .first()
+            .is_some_and(|program| super::desktop_entry::try_exec_is_available(Some(program)))
+    })
 }
 
 fn read_mimeapps() -> Vec<Option<String>> {
