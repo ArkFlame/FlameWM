@@ -325,10 +325,10 @@ impl X11App {
         // exactly as before. Planning reads its own latch, which stays valid across Region frames.
         std::mem::take(&mut self.region_base_valid);
         let base_valid = std::mem::take(&mut self.region_plan_base_valid);
-        // Expose rectangles latched since the last redraw. They are not document damage: the
-        // scene is unchanged, so they are consumed once and either repainted exactly or folded
-        // into the Full path below.
-        let expose = self.pending_expose.take().unwrap_or(SurfaceDamage::None);
+        // Exact damage latched since the last redraw: Expose rectangles plus Region document/app
+        // damage forwarded by `redraw_if_dirty`. It is consumed once and either repainted exactly
+        // or folded into the Full path below.
+        let exact_damage = self.pending_expose.take().unwrap_or(SurfaceDamage::None);
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
         // Scratch buffers from the previous redraw: taken here, cleared by the `_into` fills, and handed
@@ -605,12 +605,13 @@ impl X11App {
                 scroll_fingerprint: scroll_fp,
             });
         }
-        // Expose has no document change of its own: when the retained scene is still the backbuffer
-        // (cache hit) and the planning base is valid, repaint exactly the exposed rects over the
-        // restored backdrop. Anything less certain keeps the Full path, which repaints every pixel.
+        // Exact damage has no unbounded document change of its own: when the retained scene is
+        // still the backbuffer (cache hit) and the planning base is valid, repaint exactly the
+        // damaged rects over the restored backdrop. Anything less certain keeps the Full path,
+        // which repaints every pixel.
         let mut expose_exact = false;
         match super::damage_plan::plan_expose_paint(
-            expose,
+            exact_damage,
             (self.width, self.height),
             base_valid,
             force_full,

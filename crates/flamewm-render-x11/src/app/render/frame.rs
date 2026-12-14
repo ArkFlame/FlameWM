@@ -98,6 +98,20 @@ impl X11App {
         // planner bounds them, so they must not disable the region path.
         let explicit_full = matches!(self.pending_damage, SurfaceDamage::Full);
         self.pending_damage = self.pending_damage.merge(doc_damage);
+        // Region damage is exact damage: hand it to the same planner as Expose, which proves the
+        // retained base and the unchanged scene and otherwise falls back to Full. Full damage stays
+        // on the Full path through `explicit_full` above. The planner consumes it with the Expose
+        // latch; `pending_damage` is still cleared below as before.
+        if matches!(
+            self.pending_damage,
+            SurfaceDamage::Region(_) | SurfaceDamage::Regions(_)
+        ) {
+            self.pending_expose = Some(
+                self.pending_expose
+                    .unwrap_or(SurfaceDamage::None)
+                    .merge(self.pending_damage),
+            );
+        }
         let input = std::mem::take(&mut self.input_repaint);
         // Paint staleness follows the canonical change mark: any tracked change (paint-only
         // included) invalidates the retained paint, while an unchanged mark may reuse it.

@@ -121,9 +121,9 @@ pub(crate) fn pixel_region(rect: Rect, viewport: (u32, u32)) -> Option<PixelRegi
     })
 }
 
-/// Exact device rects for latched Expose damage, clipped to the viewport. `SurfaceDamage::merge`
-/// already unions overlapping or touching rects, so the result is disjoint and the painter's
-/// overlap guard is never triggered by Expose input.
+/// Exact device rects for latched exact damage (Expose events and forwarded Region damage),
+/// clipped to the viewport. `SurfaceDamage::merge` already unions overlapping or touching rects,
+/// so the result is disjoint and the painter's overlap guard is never triggered by exact input.
 pub(crate) fn expose_regions(damage: SurfaceDamage, viewport: (u32, u32)) -> Vec<PixelRegion> {
     match damage {
         SurfaceDamage::None => Vec::new(),
@@ -133,7 +133,7 @@ pub(crate) fn expose_regions(damage: SurfaceDamage, viewport: (u32, u32)) -> Vec
             .iter()
             .filter_map(|rect| pixel_region(*rect, viewport))
             .collect(),
-        // The event loop never latches a Full expose; there are no exact rects to paint.
+        // Callers only forward exact damage; a Full latch has no exact rects to paint.
         SurfaceDamage::Full => Vec::new(),
     }
 }
@@ -146,11 +146,12 @@ pub(crate) fn bounding_region(regions: &[PixelRegion]) -> Option<PixelRegion> {
         .reduce(|union, region| merge_region(Some(union), region))
 }
 
-/// Chooses the Expose repaint. `scene_identical` is true only when the rebuilt command list is
-/// known equal to the backbuffer (a retained-paint cache hit); `base_valid` is the planning base
-/// latch and `region_enabled` the surface's region-paint opt-in. Anything not provably exact is
-/// `Full`: an Expose rect is repainted by replaying every content command over the restored
-/// backdrop, which equals a Full paint of that rect only when the rest of the frame is current.
+/// Chooses the exact-damage repaint (Expose or forwarded Region damage). `scene_identical` is true
+/// only when the rebuilt command list is known equal to the backbuffer (a retained-paint cache
+/// hit); `base_valid` is the planning base latch and `region_enabled` the surface's region-paint
+/// opt-in. Anything not provably exact is `Full`: an exact rect is repainted by replaying every
+/// content command over the restored backdrop, which equals a Full paint of that rect only when
+/// the rest of the frame is current.
 pub(crate) fn plan_expose_paint(
     damage: SurfaceDamage,
     viewport: (u32, u32),
