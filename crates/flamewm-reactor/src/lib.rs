@@ -191,8 +191,15 @@ impl Reactor {
         })
     }
 
+    /// Creates an owned wake slot that participates in [`Self::dispatch`] only while at least
+    /// one clone is held outside the reactor. Dropping the last outside clone retires the slot:
+    /// it is removed from the owned set (and its deadline stops pinning dispatch) no later than
+    /// the next dispatch or slot creation, so a replaced or hidden surface cannot leak a stale
+    /// subscription or keep waking the loop at its old deadline. The shared slot from
+    /// [`Self::wake_deadline`] is not owned and is unaffected.
     #[must_use]
     pub fn owned_wake_deadline(&mut self) -> WakeDeadline {
+        self.prune_dead_owned_wakes();
         let wake = WakeDeadline::with_dirty(Rc::clone(&self.wake_dirty));
         self.owned_wakes.push(wake.clone());
         // A new slot starts unset, but invalidating here keeps the invariant local to creation.
@@ -200,9 +207,29 @@ impl Reactor {
         wake
     }
 
+    /// Drops owned slots whose only remaining clone is the reactor's own entry.
+    ///
+    /// The reactor stores exactly one clone per owned slot, so `strong_count == 1` on the
+    /// slot's cell means every outside owner has dropped its handle (demand ended). Any
+    /// pruning invalidates the cached earliest deadline, because a retired slot's last value
+    /// must not survive as the dispatch bound. Slots are `Rc` (reactor-thread confined), so
+    /// the count is exact, never racy.
+    fn prune_dead_owned_wakes(&mut self) {
+        let before = self.owned_wakes.len();
+        self.owned_wakes
+            .retain(|slot| Rc::strong_count(&slot.at) > 1);
+        if self.owned_wakes.len() != before {
+            self.cached_wake = None;
+        }
+    }
+
     /// Earliest deadline across all slots, recomputed only after a slot write dirties the cache.
     /// Absolute deadlines stay valid until changed, so a clean cache never needs a clock read.
     fn earliest_wake(&mut self) -> Option<Instant> {
+        // Retire slots whose outside owners are gone before trusting the cache: a dropped
+        // handle never dirties the cache, so without this scan its deadline would pin
+        // dispatch until some other slot happened to change.
+        self.prune_dead_owned_wakes();
         if self.wake_dirty.get() || self.cached_wake.is_none() {
             self.wake_dirty.set(false);
             let earliest = earliest_deadline(
@@ -723,8 +750,8 @@ mod wake_tests {
 mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use super::*;
 
