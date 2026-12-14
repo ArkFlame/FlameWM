@@ -727,7 +727,13 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         // Surface events repeat while the pointer remains in one row. Keep this semantic
         // no-op ahead of the row-count scan, which walks the complete Start model.
+        // `start_highlight` is painted-slot memory only, so it must agree with the
+        // selection, which owns hover identity: a reset whose fallible reprojection
+        // stopped before the selection pass leaves the old painted slot paired with
+        // no selection, and trusting the paint alone would strand that row hovered
+        // visually but unselected (and strand a paint on a now-unselectable slot).
         if self.start_highlight == Some(slot)
+            && self.start_selection.highlighted() == Some(slot)
             && self.start_highlight_in_rail == !self.start_query.trim().is_empty()
         {
             return Ok(());
