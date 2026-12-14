@@ -17,32 +17,13 @@ fn paint_today(doc: &mut impl UiDocumentAccess, id: &str, on: bool) -> Result<()
     }
 }
 
-/// Everything the 42-cell Days grid paints depends on. The first weekday is a
-/// pure function of `(year, month)`, so it cannot differ while these fields match.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct GridKey {
-    year: i32,
-    month: u8,
-    today: (i32, u8, u8),
-}
-
-thread_local! {
-    /// Last Days grid written to this thread's calendar document, keyed by the
-    /// displayed month and today's date. The quick-control host keeps one calendar
-    /// document for the process lifetime (`HelperSurfaces`), so an unchanged key
-    /// means every cell already holds the projected text, marker and colors. The
-    /// midnight timer reprojects with a new `today`, which changes the key.
-    static CALENDAR_GRID: std::cell::RefCell<Option<(GridKey, std::rc::Rc<CalendarGrid>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 pub fn project_calendar(
     document: &mut impl UiDocumentAccess,
     state: &crate::calendar::CalendarState,
     today: (i32, u8, u8),
 ) -> Result<(), String> {
     // Adjacent-month cells render dim (cleared marker foreground).
-    use crate::calendar::{year_page_start, CalendarView};
+    use crate::calendar::{year_page_start, CalendarView, GridKey};
     const ADJACENT_FG: UiColor = UiColor {
         r: 98,
         g: 104,
@@ -84,22 +65,15 @@ pub fn project_calendar(
                 month: state.month,
                 today,
             };
-            // Clone the grid handle inside the borrow and paint outside it: the
-            // document writes below must never re-enter this cache's borrow.
-            let (grid, changed) = CALENDAR_GRID.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let changed = cache.as_ref().is_none_or(|(cached, _)| *cached != key);
-                if changed {
-                    let Some(grid) = state.grid(today) else {
-                        *cache = None;
-                        return Err("invalid calendar month".to_owned());
-                    };
-                    *cache = Some((key, std::rc::Rc::new(grid)));
-                }
-                let (_, grid) = cache.as_ref().expect("grid just cached");
-                Ok::<_, String>((std::rc::Rc::clone(grid), changed))
-            })?;
-            if changed {
+            if state.grid_cache.get() != Some(key) {
+                let Some(grid) = state.grid(today) else {
+                    state.grid_cache.set(None);
+                    return Err("invalid calendar month".to_owned());
+                };
+                // Cache before painting, matching the previous thread-local: a
+                // failed document write leaves the key cached, so the next
+                // projection with the same key does not repaint.
+                state.grid_cache.set(Some(key));
                 let (mut cell_id, mut marker, mut day_text) =
                     (String::new(), String::new(), String::new());
                 for (index, cell) in grid.cells.iter().enumerate() {

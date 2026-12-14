@@ -1,6 +1,8 @@
 //! Clock calendar popup view state. Date math is owned by `flamewm_shell_core`;
 //! this module only holds the Days/Months/Years presentation and its navigation.
 
+use std::cell::Cell;
+
 pub use flamewm_shell_core::{shift_month, CalendarCell, CalendarGrid, CalendarMonth};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11,15 +13,45 @@ pub enum CalendarView {
     Years,
 }
 
+/// Identity of the 42-cell Days grid last written to this popup's document.
+/// The first weekday is a pure function of `(year, month)` and the today marker
+/// of `today`, so an unchanged key means every cell already holds its projected
+/// text, marker and colors. The midnight timer reprojects with a new `today`,
+/// which changes the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GridKey {
+    pub(crate) year: i32,
+    pub(crate) month: u8,
+    pub(crate) today: (i32, u8, u8),
+}
+
 /// Popup state kept by the quick-control host. Benign system snapshots never
 /// touch it; only calendar actions change it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct CalendarState {
     pub view: CalendarView,
     pub year: i32,
     pub month: u8,
     pub selected: Option<(i32, u8, u8)>,
+    /// Days grid last painted into this popup's document. It shares the popup's
+    /// lifetime: the quick-control host owns one `CalendarState` per app
+    /// instance, and a fresh app or test starts empty, so a new document cannot
+    /// inherit another document's cached grid. This is cache, not identity: it
+    /// is excluded from equality so a projection never reads as a state change
+    /// and never schedules an extra wake.
+    pub(crate) grid_cache: Cell<Option<GridKey>>,
 }
+
+impl PartialEq for CalendarState {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.year == other.year
+            && self.month == other.month
+            && self.selected == other.selected
+    }
+}
+
+impl Eq for CalendarState {}
 
 impl CalendarState {
     /// Days view on the month of `today`, with today selected.
@@ -30,6 +62,7 @@ impl CalendarState {
             year: today.0,
             month: today.1,
             selected: Some(today),
+            grid_cache: Cell::new(None),
         }
     }
 
