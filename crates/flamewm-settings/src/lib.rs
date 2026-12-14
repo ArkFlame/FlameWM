@@ -198,6 +198,9 @@ pub struct SettingsApplication<T: ControlTransport> {
     section_revisions: std::cell::RefCell<std::collections::HashMap<&'static str, u64>>,
     /// Startup/Defaults XDG projections, reused across repaints until their stamp moves.
     xdg_cache: std::cell::RefCell<xdg_cache::XdgCache>,
+    /// Selected MIME row per Default Applications group. The template has one shared choice
+    /// list per group, so the last clicked MIME row owns it.
+    selected_mime: [usize; default_apps_page::GROUPS.len()],
 }
 
 /// Typed API key text not yet saved, with the inline message for the last Enter.

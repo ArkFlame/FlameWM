@@ -1,7 +1,6 @@
 //! Split from `lib.rs` (`app_impl_1`); see crate docs.
 
 use super::*;
-use std::cell::RefCell;
 
 /// Fixed inline slots of the Default Applications markup: MIME rows per group and handler
 /// choices projected for the selected MIME. Bounded so the template needs no dynamic nodes.
@@ -9,37 +8,10 @@ const DEFAULTS_MIME_SLOTS: usize = 4;
 const DEFAULTS_CHOICE_SLOTS: usize = 6;
 const DEFAULTS_GROUP_SLOTS: usize = crate::default_apps_page::GROUPS.len();
 
-thread_local! {
-    // Selected MIME row per Default Applications group. The template has one shared choice
-    // list per group, so the last clicked MIME row owns it. The Settings window is a process
-    // singleton; `new` resets this so a fresh app never inherits a selection.
-    static SELECTED_MIME: RefCell<[usize; DEFAULTS_GROUP_SLOTS]> =
-        RefCell::new([0; DEFAULTS_GROUP_SLOTS]);
-}
-
 /// Selected MIME row of group `slot`, clamped to `mime_count` (primary is row 0).
-fn selected_mime(slot: usize, mime_count: usize) -> usize {
-    SELECTED_MIME.with(|rows| {
-        let mut rows = rows.borrow_mut();
-        let selected = rows.get(slot).copied().unwrap_or(0);
-        if selected < mime_count {
-            selected
-        } else {
-            if let Some(row) = rows.get_mut(slot) {
-                *row = 0;
-            }
-            0
-        }
-    })
-}
-
-/// Retargets group `slot`'s choice list at MIME row `mime_slot`.
-fn select_mime(slot: usize, mime_slot: usize) {
-    SELECTED_MIME.with(|rows| {
-        if let Some(row) = rows.borrow_mut().get_mut(slot) {
-            *row = mime_slot;
-        }
-    });
+fn selected_mime(rows: &[usize; DEFAULTS_GROUP_SLOTS], slot: usize, mime_count: usize) -> usize {
+    let selected = rows.get(slot).copied().unwrap_or(0);
+    if selected < mime_count { selected } else { 0 }
 }
 
 /// Queues `value` as the latest write for `key`, replacing any earlier unacknowledged value.
@@ -82,7 +54,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     pub fn new(transport: T) -> Self {
-        SELECTED_MIME.with(|rows| rows.borrow_mut().fill(0));
         Self {
             client: SettingsClient::new(transport),
             wallpaper_chooser: None,
@@ -140,6 +111,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 render_backend_row::run_probe_child,
             ),
             xdg_cache: std::cell::RefCell::new(xdg_cache::XdgCache::default()),
+            selected_mime: [0; DEFAULTS_GROUP_SLOTS],
         }
     }
 
@@ -1346,6 +1318,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        let accent = self.accent()?;
         let mut cache = self.xdg_cache.borrow_mut();
         let selectors = cache.defaults_selectors();
         for slot in 0..crate::default_apps_page::GROUPS.len() {
@@ -1360,7 +1333,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             |mime| effective_handler_text(&mime.current),
                         ),
                     )?;
-                    let selected_row = selected_mime(slot, group.mimes.len());
+                    let selected_row = selected_mime(&self.selected_mime, slot, group.mimes.len());
                     for mime_slot in 0..DEFAULTS_MIME_SLOTS {
                         let id = format!("defaults-type-{slot}-{mime_slot}");
                         if let Some(mime) = group.mimes.get(mime_slot) {
@@ -1377,6 +1350,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                 } else {
                                     "false"
                                 },
+                            )?;
+                            highlight_segment(
+                                &mut *document,
+                                &id,
+                                mime_slot == selected_row,
+                                accent,
                             )?;
                         } else {
                             document.visible(&id, false)?;
@@ -1672,9 +1651,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::DefaultMimeConfirm { slot, choice } => {
                 let settings = application_settings()?;
                 let selector = default_apps_page::selector_with(&settings, slot)?;
+                let selected_row = selected_mime(&self.selected_mime, slot, selector.mimes.len());
                 let mime = selector
                     .mimes
-                    .get(selected_mime(slot, selector.mimes.len()))
+                    .get(selected_row)
                     .or_else(|| selector.mimes.first())
                     .ok_or("defaults row has no MIME type")?;
                 let handler = mime
@@ -1685,7 +1665,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.xdg_cache.borrow_mut().clear();
             }
             SettingsAction::DefaultMimeSelect { slot, mime_slot } => {
-                select_mime(slot, mime_slot);
+                if let Some(row) = self.selected_mime.get_mut(slot) {
+                    *row = mime_slot;
+                }
             }
             SettingsAction::DefaultGroupScope(slot) => {
                 let settings = application_settings()?;
