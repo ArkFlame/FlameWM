@@ -484,7 +484,9 @@ impl DropTarget {
         let Some(session) = self.session.as_mut() else {
             return Vec::new();
         };
-        if session.source != source {
+        // One drop per drag: a repeated `XdndDrop` while a conversion is pending must not
+        // restart the conversion or reset its stall deadline (`waiting_since`).
+        if session.source != source || session.stage != Stage::Hover {
             return Vec::new();
         }
         if self.hover_only {
