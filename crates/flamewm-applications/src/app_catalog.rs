@@ -42,18 +42,22 @@ impl ApplicationCatalog {
     /// Dock, drag, finder and control-service callers ask for this on every event.
     /// Reuse the parsed snapshot until an application dir or desktop file changes.
     pub fn discover() -> FlameResult<std::sync::Arc<Self>> {
-        Self::from_cached_dirs(&xdg_application_dirs(), false)
+        // The process-wide dir set is the same one `shared_application_catalog` and
+        // `from_dirs_shared` key their refresh on. Re-deriving it per call would allocate
+        // and, if the environment changed mid-process, split one logical root set across
+        // two cache entries.
+        Self::from_cached_dirs(cached_application_dirs(), false)
     }
 
     /// MIME choosers must also see `NoDisplay` and other-desktop handlers.
     /// This does not expose those entries in Start or the application menu.
     /// Handlers have their own view of the same parsed data.
     pub fn discover_file_handlers() -> FlameResult<std::sync::Arc<Self>> {
-        Self::from_cached_dirs(&xdg_application_dirs(), true)
+        Self::from_cached_dirs(cached_application_dirs(), true)
     }
 
     fn from_cached_dirs(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<Self>> {
-        discover_views(dirs, handlers)
+        discover_views(dirs, handlers, FILE_REVALIDATE_WINDOW, false)
     }
 
     pub fn from_dirs(dirs: &[PathBuf]) -> FlameResult<Self> {
@@ -69,10 +73,8 @@ impl ApplicationCatalog {
     /// no production watcher currently feeds [`SharedApplicationCatalog::invalidate_from_watch`],
     /// whose invalidation (when called) drops the same parsed entries every launcher reads.
     pub fn from_dirs_shared(dirs: &[PathBuf]) -> FlameResult<Arc<Self>> {
-        let mut refresh = discovery_cache_for(dirs)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        refresh.view(dirs, false, Duration::ZERO, false)
+        // Zero window: stat every stamp on every call, matching an uncached scan's freshness.
+        discover_views(dirs, false, Duration::ZERO, false)
     }
 
     pub(super) fn from_dirs_with_visibility(dirs: &[PathBuf], handlers: bool) -> FlameResult<Self> {
@@ -602,11 +604,16 @@ fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
     result
 }
 
-fn discover_views(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<ApplicationCatalog>> {
+fn discover_views(
+    dirs: &[PathBuf],
+    handlers: bool,
+    file_window: Duration,
+    force: bool,
+) -> FlameResult<Arc<ApplicationCatalog>> {
     discovery_cache_for(dirs)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .view(dirs, handlers, FILE_REVALIDATE_WINDOW, false)
+        .view(dirs, handlers, file_window, force)
 }
 
 #[cfg(test)]
