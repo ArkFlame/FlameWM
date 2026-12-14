@@ -7,6 +7,7 @@
 
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::time::Duration;
 
 pub use dbus::arg::messageitem::{MessageItem, MessageItemArray, MessageItemDict};
@@ -64,7 +65,11 @@ pub enum MessageDisposition {
 
 /// One libdbus connection whose I/O is driven by the engine's reactor.
 pub struct BusPump {
-    channel: Channel,
+    // Shared with each live `MatchSubscription` so dropping the last subscription handle can
+    // send `RemoveMatch` even if the pump owner went first (and releases the connection if it
+    // was the last reference). `Rc` confines pumps and subscriptions to the reactor thread,
+    // the same confinement as `flamewm-reactor`'s owned wakes.
+    channel: Rc<Channel>,
 }
 
 impl BusPump {
@@ -74,7 +79,9 @@ impl BusPump {
         let mut channel = Channel::get_private(kind.native()).map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
         ensure_watchable(&mut channel)?;
-        Ok(Self { channel })
+        Ok(Self {
+            channel: Rc::new(channel),
+        })
     }
 
     #[must_use]
@@ -89,7 +96,9 @@ impl BusPump {
         channel.register().map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
         ensure_watchable(&mut channel)?;
-        Ok(Self { channel })
+        Ok(Self {
+            channel: Rc::new(channel),
+        })
     }
 
     #[must_use]
@@ -242,6 +251,96 @@ impl BusPump {
             )));
         }
         Ok(())
+    }
+
+    /// Registers `rule` with the bus (`AddMatch`) and returns the owning subscription.
+    ///
+    /// The rule is confirmed by the bus before this returns (blocking reply, as
+    /// [`Self::own_name`]), so no signal matching it can be missed between subscribing and the
+    /// first drain. The subscription lives exactly as long as its handle: dropping the handle
+    /// — or calling [`MatchSubscription::remove`] — sends `RemoveMatch`, so a hidden or
+    /// replaced surface that drops its handle stops paying dispatch for every matching signal.
+    /// Identical rules are refcounted by the daemon, so one handle dropping never unregisters
+    /// a rule another live handle still owns. Lossless ordering is unchanged: signals already
+    /// queued by libdbus before removal are still visited by [`Self::on_ready`] turns, bounded
+    /// by `MAX_DISPATCH_PER_TURN` with the backlog wake re-arming the fd.
+    #[must_use = "dropping the subscription immediately sends RemoveMatch"]
+    pub fn add_match(&self, rule: &str) -> FlameResult<MatchSubscription> {
+        if rule.trim().is_empty() {
+            return Err(FlameError::new(
+                ErrorCode::InvalidArgument,
+                "D-Bus match rule must not be empty",
+            ));
+        }
+        blocking_match_call(&self.channel, "AddMatch", rule)?;
+        Ok(MatchSubscription {
+            channel: Rc::clone(&self.channel),
+            rule: rule.to_owned(),
+            armed: true,
+        })
+    }
+}
+
+/// Blocking `AddMatch`/`RemoveMatch` round-trip for `rule` on `channel`.
+fn blocking_match_call(channel: &Channel, member: &str, rule: &str) -> FlameResult<()> {
+    let call = match_message(member, rule)?;
+    channel
+        .send_with_reply_and_block(call, Duration::from_secs(5))
+        .map(|_| ())
+        .map_err(|error| FlameError::unavailable(format!("D-Bus {member} failed: {error}")))
+}
+
+/// Builds an `org.freedesktop.DBus` match-management call. Pure: no bus required.
+fn match_message(member: &str, rule: &str) -> FlameResult<Message> {
+    Message::new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        member,
+    )
+    .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))
+    .map(|message| message.append1(rule.to_owned()))
+}
+
+/// One bus match rule owned by its handle; see [`BusPump::add_match`].
+pub struct MatchSubscription {
+    channel: Rc<Channel>,
+    rule: String,
+    armed: bool,
+}
+
+impl MatchSubscription {
+    /// The exact rule registered with the bus.
+    #[must_use]
+    pub fn rule(&self) -> &str {
+        &self.rule
+    }
+
+    /// Whether the rule is still registered (false only after a successful
+    /// [`Self::remove`]; a dropped handle cannot be observed).
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Unregisters the rule now (blocking `RemoveMatch` reply) and consumes the handle.
+    /// On failure the handle stays armed, so the drop that follows retries best-effort.
+    pub fn remove(mut self) -> FlameResult<()> {
+        blocking_match_call(&self.channel, "RemoveMatch", &self.rule)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for MatchSubscription {
+    /// Best-effort non-blocking `RemoveMatch`: never panics, and a dead connection needs no
+    /// removal because the daemon discards its rules with the connection.
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(message) = match_message("RemoveMatch", &self.rule) {
+                let _ = self.channel.send(message);
+            }
+        }
     }
 }
 
