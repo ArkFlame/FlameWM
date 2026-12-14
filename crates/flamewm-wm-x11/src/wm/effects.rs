@@ -47,7 +47,9 @@ impl<C: Connection> Wm<'_, C> {
             );
             if !ok {
                 if commit.abort_on_grab_fail {
-                    self.abort_session_to_idle(client);
+                    // The failed grab never became ours, so the capture only cleaned up
+                    // its window: cancel the session without releasing a pointer grab.
+                    self.idle_session(client);
                 }
                 self.resize_probe = None;
                 return Ok(());
@@ -436,7 +438,7 @@ impl<C: Connection> Wm<'_, C> {
         cursor: flamewm_render_core::CursorKind,
     ) -> Result<bool, ReplyOrIdError> {
         let Some(grab_target) = self.live_pointer_grab_target(grab_window) else {
-            self.release_pointer();
+            self.release_capture_unmap();
             return Ok(false);
         };
         let capture = if let Some(existing) = self.registry.capture() {
@@ -493,14 +495,14 @@ impl<C: Connection> Wm<'_, C> {
         {
             Ok(reply) => reply,
             Err(error) => {
-                self.release_pointer();
+                self.release_capture_unmap();
                 return Err(error);
             }
         };
         if reply.status == GrabStatus::SUCCESS {
             Ok(true)
         } else {
-            self.release_pointer();
+            self.release_capture_unmap();
             flamewm_debug::emit(
                 flamewm_debug::WM_FRAME_GRAB_FAIL,
                 std::time::Duration::from_secs(1),
@@ -511,15 +513,23 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn abort_session_to_idle(&mut self, client: Window) {
+        self.idle_session(client);
+        self.release_pointer();
+    }
+
+    /// Cancels the interactive session and clears every gate it owns, but leaves the
+    /// pointer grab alone: the caller owns that native transaction. A cancelled
+    /// resize must not leave a stale gate for the next grab, including the deferred
+    /// configure batch, which would otherwise replay into a later session.
+    fn idle_session(&mut self, client: Window) {
         if let Some(session) = self.sessions.get_mut(&client) {
             session.session.cancel();
         }
         self.snap_preview.hide(self.conn);
-        // A cancelled resize must not leave a stale gate for the next grab.
         self.resize_configure_at = None;
+        self.resize_deferred = None;
         self.outline_raster.clear();
         self.outline_pending = None;
-        self.release_pointer();
     }
 
     /// One outline raster: record telemetry (free when debug is off), then present it.
