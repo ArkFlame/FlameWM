@@ -124,7 +124,7 @@ fn installed_desktop_entry(id: &str) -> bool {
     };
     catalog.find(&DesktopAppId::new(id)).is_ok_and(|entry| {
         exec_availability_program(&entry.application.argv)
-            .is_some_and(|program| super::desktop_entry::try_exec_is_available(Some(program)))
+            .is_some_and(|program| super::desktop_entry::try_exec_is_available(Some(&program)))
     })
 }
 
@@ -132,12 +132,12 @@ fn installed_desktop_entry(id: &str) -> bool {
 /// any leading `env` wrapper (`env VAR=value prog`, `env -i prog`, nested
 /// `env`), since probing bare `env` would pass whenever `env` exists even if
 /// the wrapped program is missing. `None` when `env` wraps no program.
-fn exec_availability_program(argv: &[String]) -> Option<&str> {
+fn exec_availability_program(argv: &[String]) -> Option<String> {
     let mut index = 0;
     while index < argv.len() {
         let program = argv[index].as_str();
         if program.rsplit('/').next().unwrap_or(program) != "env" {
-            return Some(program);
+            return Some(program.to_owned());
         }
         index += 1;
         while index < argv.len() {
@@ -152,11 +152,23 @@ fn exec_availability_program(argv: &[String]) -> Option<&str> {
             }
             if let Some(long) = token.strip_prefix("--") {
                 let (name, attached) = match long.split_once('=') {
-                    Some((name, _)) => (name, true),
-                    None => (long, false),
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
                 };
+                if name == "split-string" {
+                    // The split string's first token, not the following
+                    // argv element, is the program (or a further env wrapper).
+                    let string = match attached {
+                        Some(value) => value,
+                        None => {
+                            index += 1;
+                            argv.get(index)?.as_str()
+                        }
+                    };
+                    return split_string_program(string);
+                }
                 index += 1;
-                if !attached && matches!(name, "unset" | "chdir" | "split-string") {
+                if attached.is_none() && matches!(name, "unset" | "chdir") {
                     index += 1;
                 }
                 continue;
@@ -166,16 +178,30 @@ fn exec_availability_program(argv: &[String]) -> Option<&str> {
                 continue;
             }
             if token.starts_with('-') && token.len() > 1 {
-                // Short cluster: `i`/`0` take no argument; `u`/`C`/`S` take the
-                // rest of the token or, at the end of the cluster, the next one.
-                let cluster: Vec<char> = token[1..].chars().collect();
+                // Short cluster: `i`/`0` take no argument; `u`/`C` take the
+                // rest of the token or, at the end of the cluster, the next
+                // one. `S` likewise, but its argument is a string to split:
+                // the program is that string's first token, so `-Sprog` and
+                // `-S` `prog` both resolve inside the string rather than
+                // probing whatever argv element follows.
+                let cluster = &token[1..];
                 let mut takes_next = false;
+                let mut split_string = false;
                 let mut unknown = false;
-                for (position, flag) in cluster.iter().enumerate() {
+                for (position, flag) in cluster.char_indices() {
                     match flag {
                         'i' | '0' | '-' => {}
-                        'u' | 'C' | 'S' => {
-                            takes_next = position + 1 == cluster.len();
+                        'S' => {
+                            let rest = &cluster[position + flag.len_utf8()..];
+                            if !rest.is_empty() {
+                                return split_string_program(rest);
+                            }
+                            split_string = true;
+                            takes_next = true;
+                            break;
+                        }
+                        'u' | 'C' => {
+                            takes_next = position + flag.len_utf8() == cluster.len();
                             break;
                         }
                         _ => {
@@ -189,6 +215,9 @@ fn exec_availability_program(argv: &[String]) -> Option<&str> {
                 }
                 index += 1;
                 if takes_next {
+                    if split_string {
+                        return split_string_program(argv.get(index)?.as_str());
+                    }
                     index += 1;
                 }
                 continue;
@@ -197,6 +226,55 @@ fn exec_availability_program(argv: &[String]) -> Option<&str> {
         }
     }
     None
+}
+
+/// Program behind `env -S`/`--split-string`: tokenize the string the way
+/// `env` splits it (whitespace outside quotes, quote removal), then resolve
+/// those tokens recursively so nested `env` and assignments inside the
+/// string are handled. An unterminated quote yields `None`, keeping the
+/// safe fallback to `FlameWM` Explorer instead of probing a wrong program.
+fn split_string_program(string: &str) -> Option<String> {
+    let tokens = split_env_string(string)?;
+    exec_availability_program(&tokens)
+}
+
+fn split_env_string(string: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut chars = string.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\'' | '"' => {
+                has_token = true;
+                loop {
+                    match chars.next()? {
+                        quoted if quoted == character => break,
+                        '\\' if character == '"' => current.push(chars.next()?),
+                        quoted => current.push(quoted),
+                    }
+                }
+            }
+            '\\' => {
+                has_token = true;
+                current.push(chars.next()?);
+            }
+            character if character.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            character => {
+                has_token = true;
+                current.push(character);
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    Some(tokens)
 }
 
 fn is_env_assignment(token: &str) -> bool {
