@@ -342,26 +342,43 @@ impl WeatherHost {
         };
         if let Some(result) = polled {
             self.inflight = None;
-            let failed = result.is_err();
-            let previous = std::mem::replace(&mut self.state, WeatherState::Disabled);
-            // Same forecast as the shown one: keep it, so no projection or feed publish follows.
-            let unchanged = match (&previous, &result) {
-                (WeatherState::Ready(old), Ok(fresh)) => same_forecast(old, fresh),
-                _ => false,
-            };
-            self.state = if unchanged {
-                previous
-            } else {
-                previous.finish_refresh(result)
-            };
-            changed |= !unchanged;
-            if failed {
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.retry_at =
-                    Some(now + weather_retry_delay(self.consecutive_failures, WEATHER_RETRY_CAP));
-            } else {
+            // A worker result can outlive the location it was fetched for: the feed carries no
+            // settings generation, so a queued pre-pick snapshot must not overwrite the popup
+            // host's new location. Treat it as an inflight completion without applying it,
+            // clearing the same retry state as the location-change path in `apply_settings`.
+            let stale_location = matches!(
+                &result,
+                Ok(fresh) if self.settings.location.as_ref() != Some(&fresh.location)
+            );
+            if stale_location {
+                let next = self.state.clone().begin_refresh(&self.settings);
+                changed |= next != self.state;
+                self.state = next;
                 self.consecutive_failures = 0;
                 self.retry_at = None;
+            } else {
+                let failed = result.is_err();
+                let previous = std::mem::replace(&mut self.state, WeatherState::Disabled);
+                // Same forecast as the shown one: keep it, so no projection or feed publish follows.
+                let unchanged = match (&previous, &result) {
+                    (WeatherState::Ready(old), Ok(fresh)) => same_forecast(old, fresh),
+                    _ => false,
+                };
+                self.state = if unchanged {
+                    previous
+                } else {
+                    previous.finish_refresh(result)
+                };
+                changed |= !unchanged;
+                if failed {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    self.retry_at = Some(
+                        now + weather_retry_delay(self.consecutive_failures, WEATHER_RETRY_CAP),
+                    );
+                } else {
+                    self.consecutive_failures = 0;
+                    self.retry_at = None;
+                }
             }
         }
         // Opening the popup is only a visibility signal, not a request to bypass the
