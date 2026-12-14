@@ -1037,7 +1037,18 @@ pub fn run() -> Result<(), String> {
                         // terminally failed sampler's already-queued sample
                         // is not live, so keep the notice (the worker's
                         // result-lane report then overwrites it below).
-                        if !sampler_terminal_error_wake.load(Ordering::Relaxed)
+                        // The same applies with no terminal latch when no
+                        // live handle exists at accept time: the gate-delayed
+                        // respawn path above does not drop the dead worker's
+                        // queued snapshot (only an attempted spawn drops it),
+                        // so accepting it here updates the table without
+                        // making it live — the notice stays until the
+                        // respawned worker's first sample arrives under a
+                        // live handle. Statement-bound borrow, dropped
+                        // before the block, per the scrutinee rule above.
+                        let sampler_live = sampler_handle_wake.borrow().is_some();
+                        if sampler_live
+                            && !sampler_terminal_error_wake.load(Ordering::Relaxed)
                             && (app.message == SAMPLER_STOPPED
                                 || app.message == SAMPLER_UNAVAILABLE)
                         {
