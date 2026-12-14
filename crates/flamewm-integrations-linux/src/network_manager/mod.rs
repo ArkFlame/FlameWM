@@ -678,7 +678,9 @@ impl NetworkManagerProvider {
             },
         )?;
         if let Some(error) = parse_error.into_inner() {
-            return Err(error);
+            eprintln!(
+                "flamewm-integrations-linux: NetworkManager message failed to parse; collected events still dispatched: {error}"
+            );
         }
         // The snapshot can only change through a decoded event; a turn that decoded none skips the rebuild.
         let events = incoming.into_inner();
