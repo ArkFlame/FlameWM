@@ -991,6 +991,32 @@ pub fn project_start_highlight_delta(
     Ok(())
 }
 
+/// [`project_start_highlight_delta`] plus the open-category fill in one rail document
+/// pass: the highlight is written first, then an optional stale-category clear, then the
+/// fill, preserving the exact write order the separate borrows used. Callers use this
+/// only when both writes target the same rail document; a flyout highlight keeps its own
+/// borrow and [`project_open_category_fill`] runs on the rail separately.
+pub fn project_start_highlight_and_category_fill(
+    document: &mut impl UiDocumentAccess,
+    previous: Option<usize>,
+    next: Option<StartHighlight>,
+    stale_category: Option<StartCategory>,
+    category: StartCategory,
+    open_lit: bool,
+) -> Result<(), String> {
+    project_start_highlight_delta(document, previous, next)?;
+    if let Some(stale_category) = stale_category {
+        // Clear-only: an absent stale node cannot stay lit, so it reads as already
+        // cleared and the fill below still runs; every other clear error propagates.
+        if let Err(error) = project_open_category_fill(document, stale_category, false) {
+            if !is_missing_node_error(&error) {
+                return Err(error);
+            }
+        }
+    }
+    project_open_category_fill(document, category, open_lit)
+}
+
 /// Session-row node ids in `SessionRow` order (lock, logout, suspend, hibernate,
 /// reboot, shutdown); the index into this array is `SessionRow::index()`, which is
 /// what the caller passes, since the row type stays private to the app module.

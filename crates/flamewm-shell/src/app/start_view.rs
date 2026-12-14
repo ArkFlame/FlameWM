@@ -1065,12 +1065,59 @@ impl ShellLoop {
             }
             _ => flamewm_shell_core::selection::Highlight::Hover(index),
         });
+        // The open-category fill this pass may still owe the rail. It is decided before
+        // the highlight borrow so a rail highlight and that fill share one document pass
+        // instead of locking the rail twice (the fill's inputs never depend on the
+        // session write below).
+        let category = self.start_category;
+        let open_lit = highlighted.is_none()
+            && !in_rail
+            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
+        let was_open_lit = documents_rewritten
+            || previous.is_none()
+                && !self.start_highlight_in_rail
+                && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
+        let painted_category = self.painted_start_category;
+        let category_changed = painted_category != Some(category);
+        let stale_category = if documents_rewritten || category_fill_painted {
+            None
+        } else {
+            painted_category.filter(|previous| *previous != category)
+        };
+        let fill_needed = !category_fill_painted
+            && (documents_rewritten || category_changed || was_open_lit != open_lit);
         // Both-none writes nothing in the delta (and the cross-surface clear
         // above already ran), so skip entering the document at all. A
         // same-index row still repaints below: `start_highlight` stores no
         // kind, so a hover/keyboard swap on that row cannot be told apart
         // from an unchanged paint here.
-        if previous_on_new.is_some() || highlighted_kind.is_some() {
+        let rail_fill_combined = fill_needed
+            && new_surface == self.surfaces.start
+            && (previous_on_new.is_some() || highlighted_kind.is_some());
+        if rail_fill_combined {
+            // One rail borrow: the highlight delta, then the stale clear and the fill,
+            // the exact order the separate passes wrote them.
+            let painted = runtime.with_document(self.surfaces.start, |document| {
+                async_projection::project_start_highlight_and_category_fill(
+                    document,
+                    previous_on_new,
+                    highlighted_kind,
+                    stale_category,
+                    category,
+                    open_lit,
+                )
+            });
+            if let Err(error) = painted {
+                self.invalidate_start_paint_after_err();
+                // Same trust rule as a fill-only failure: a pending stale category stays
+                // stored so its clear is redone before the new fill on retry.
+                if stale_category.is_none() {
+                    self.painted_start_category = None;
+                }
+                return Err(error);
+            }
+            self.painted_start_category = Some(category);
+        } else if previous_on_new.is_some() || highlighted_kind.is_some() {
             let painted = runtime.with_document(new_surface, |document| {
                 async_projection::project_start_highlight_delta(
                     document,
@@ -1127,10 +1174,6 @@ impl ShellLoop {
         self.start_session_painted = self.start_session_highlight;
         // One selection visual at a time: the open category's rail fill steps aside while an app
         // row owns the highlight (keyboard or pointer) and returns once the highlight clears.
-        let category = self.start_category;
-        let open_lit = highlighted.is_none()
-            && !in_rail
-            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
         // The fill helper allocates its node id and writes background/border
         // on every call. On a delta-only pass the lit state derives from the
         // same painted index/rail/view it had at the last pass, so an unchanged
@@ -1141,59 +1184,46 @@ impl ShellLoop {
         // caller that mutated the category is caught by the mismatch below and
         // the fill is written for the new category. Query/view changes that
         // leave the category alone keep the stored value, so they still skip.
-        let was_open_lit = documents_rewritten
-            || previous.is_none()
-                && !self.start_highlight_in_rail
-                && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
         if category_fill_painted {
             // `project_start` painted the fill inside the rail borrow; record it so the
             // delta skip below sees the written state instead of rewriting it.
             self.painted_start_category = Some(category);
-        } else {
-            let painted_category = self.painted_start_category;
-            let category_changed = painted_category != Some(category);
-            if documents_rewritten || category_changed || was_open_lit != open_lit {
-                // On a delta-only category change the previous category's node was
-                // not rewritten, so its fill is still lit in the document: clear it
-                // before painting the new category, or both rows stay lit.
-                let stale_category = if documents_rewritten {
-                    None
-                } else {
-                    painted_category.filter(|previous| *previous != category)
-                };
-                let fill = runtime.with_document(self.surfaces.start, |document| {
-                    if let Some(stale_category) = stale_category {
-                        let cleared_stale = async_projection::project_open_category_fill(
-                            document,
-                            stale_category,
-                            false,
-                        );
-                        // Clear-only: an absent stale node cannot stay lit, so the
-                        // error is already-clear and the fill below still runs.
-                        // Without this, `painted_start_category` keeps the stale
-                        // value and every retry re-aborts on the same clear,
-                        // never reaching the new category's fill.
-                        if let Err(error) = cleared_stale {
-                            if !is_missing_node_error(&error) {
-                                return Err(error);
-                            }
+        } else if !rail_fill_combined && fill_needed {
+            // On a delta-only category change the previous category's node was
+            // not rewritten, so its fill is still lit in the document: clear it
+            // before painting the new category, or both rows stay lit.
+            let fill = runtime.with_document(self.surfaces.start, |document| {
+                if let Some(stale_category) = stale_category {
+                    let cleared_stale = async_projection::project_open_category_fill(
+                        document,
+                        stale_category,
+                        false,
+                    );
+                    // Clear-only: an absent stale node cannot stay lit, so the
+                    // error is already-clear and the fill below still runs.
+                    // Without this, `painted_start_category` keeps the stale
+                    // value and every retry re-aborts on the same clear,
+                    // never reaching the new category's fill.
+                    if let Err(error) = cleared_stale {
+                        if !is_missing_node_error(&error) {
+                            return Err(error);
                         }
                     }
-                    async_projection::project_open_category_fill(document, category, open_lit)
-                });
-                // A partial fill (background written, border rejected) must not be
-                // trusted by the skip above on the next delta-only pass. When no
-                // stale category is pending, dropping the stored category makes
-                // that pass see a mismatch and rewrite the fill; the document
-                // rewrite that usually triggers this case already cleared the old
-                // nodes. A pending stale category stays stored instead, so its
-                // clear is redone before the new fill on retry.
-                if fill.is_err() && stale_category.is_none() {
-                    self.painted_start_category = None;
                 }
-                fill?;
-                self.painted_start_category = Some(category);
+                async_projection::project_open_category_fill(document, category, open_lit)
+            });
+            // A partial fill (background written, border rejected) must not be
+            // trusted by the skip above on the next delta-only pass. When no
+            // stale category is pending, dropping the stored category makes
+            // that pass see a mismatch and rewrite the fill; the document
+            // rewrite that usually triggers this case already cleared the old
+            // nodes. A pending stale category stays stored instead, so its
+            // clear is redone before the new fill on retry.
+            if fill.is_err() && stale_category.is_none() {
+                self.painted_start_category = None;
             }
+            fill?;
+            self.painted_start_category = Some(category);
         }
         self.start_highlight = highlighted;
         self.start_highlight_in_rail = in_rail;
