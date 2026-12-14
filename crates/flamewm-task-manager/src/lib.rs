@@ -204,6 +204,13 @@ struct SamplerSpawn {
     gate: Arc<sample_gate::SampleGate>,
     hidden: Arc<AtomicBool>,
     unfocused: Arc<AtomicBool>,
+    /// Set by a worker that hits a non-`WouldBlock` wake-socket write error
+    /// just before breaking out: that exit is reported (via the result
+    /// channel), not transient, because the same socket is retained for
+    /// every respawn. Without this latch the drain would respawn the
+    /// worker at the 1 s gate only for it to fail the same write again.
+    /// Panics and unexpected disconnects never set it and still respawn.
+    terminal_error: Arc<AtomicBool>,
     /// Last spawn attempt (initial, retry, or respawn after a sampler death).
     /// The wake drain retries at most once per `SAMPLE_INTERVAL`, so a burst
     /// of wake-readable events — or a sampler that panics on every spawn —
@@ -286,6 +293,8 @@ pub fn run() -> Result<(), String> {
     // Set by FocusLost, cleared by the first input afterwards. Selects the slower cadence.
     let unfocused = Arc::new(AtomicBool::new(false));
     let worker_unfocused = Arc::clone(&unfocused);
+    let terminal_error = Arc::new(AtomicBool::new(false));
+    let worker_terminal_error = Arc::clone(&terminal_error);
     let event_unfocused = Arc::clone(&unfocused);
     // One sampler exists only while this window is open; never a permanent desktop daemon.
     // The spawn ingredients stay in `SamplerSpawn` so a failed attempt can be retried
@@ -300,6 +309,7 @@ pub fn run() -> Result<(), String> {
         gate: worker_gate,
         hidden: worker_hidden,
         unfocused: worker_unfocused,
+        terminal_error,
         last_spawn_attempt: None,
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -312,6 +322,7 @@ pub fn run() -> Result<(), String> {
         let worker_gate = Arc::clone(&state.gate);
         let worker_hidden = Arc::clone(&state.hidden);
         let worker_unfocused = Arc::clone(&state.unfocused);
+        let worker_terminal_error = Arc::clone(&state.terminal_error);
         std::thread::Builder::new()
             .name("flamewm-task-manager-sampler".into())
             .spawn(move || {
@@ -401,8 +412,28 @@ pub fn run() -> Result<(), String> {
                     if sender.try_send(snapshot).is_ok() {
                         match writer.write(&[1]) {
                             Ok(_) => (),
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                            Err(_) => break,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => {
+                                // Terminal for this window: the retained wake
+                                // socket is the same for every respawn, so a
+                                // respawn would only rewrite the failure at the
+                                // 1 s gate. Latch it, report via the result
+                                // lane (drained after the snapshot lane, so it
+                                // overwrites the stopped/unavailable notice),
+                                // and exit; the drain must not respawn.
+                                worker_terminal_error.store(true, Ordering::Relaxed);
+                                queue_pending_result(
+                                    &mut pending_results,
+                                    SAMPLER_UNAVAILABLE.into(),
+                                );
+                                let _ = flush_pending_results(&result_tx, &mut pending_results);
+                                break;
+                            }
                         }
                     }
                     // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
@@ -498,6 +529,7 @@ pub fn run() -> Result<(), String> {
             None
         }
     };
+    let sampler_terminal_error_wake = Arc::clone(&worker_terminal_error);
     let sampler_spawn_retry = Rc::new(RefCell::new(sampler_spawn));
     let sampler_handle = Rc::new(RefCell::new(worker));
     let queue = Rc::new(RefCell::new(receiver));
@@ -700,12 +732,18 @@ pub fn run() -> Result<(), String> {
             if sampler_missing {
                 let pending_state = sampler_spawn_wake.borrow_mut().take();
                 if let Some(mut state) = pending_state {
-                    let due = state
+                    if state.terminal_error.load(Ordering::Relaxed) {
+                        // Reported writer failure: drop the retained state
+                        // (do not restore it) so no respawn re-attempts the
+                        // same dead wake socket at the 1 s gate. The honest
+                        // stopped/unavailable message above stays (and the
+                        // worker's result-lane report, when delivered, lands
+                        // after it below). Panic/disconnect deaths never set
+                        // the latch and fall through to the respawn below.
+                    } else if state
                         .last_spawn_attempt
-                        .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-                    if !due {
-                        *sampler_spawn_wake.borrow_mut() = Some(state);
-                    } else {
+                        .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
+                    {
                         state.last_spawn_attempt = Some(Instant::now());
                         match spawn_sampler(&state) {
                             Ok(handle) => {
@@ -733,6 +771,8 @@ pub fn run() -> Result<(), String> {
                                 *sampler_spawn_wake.borrow_mut() = Some(state);
                             }
                         }
+                    } else {
+                        *sampler_spawn_wake.borrow_mut() = Some(state);
                     }
                 }
             }
@@ -758,8 +798,14 @@ pub fn run() -> Result<(), String> {
                         sampler_accepted_wake.set(true);
                         app.accept(snapshot);
                         // A live sample supersedes the stopped/unavailable
-                        // notice of a dead or not-yet-started sampler.
-                        if app.message == SAMPLER_STOPPED || app.message == SAMPLER_UNAVAILABLE {
+                        // notice of a dead or not-yet-started sampler. A
+                        // terminally failed sampler's already-queued sample
+                        // is not live, so keep the notice (the worker's
+                        // result-lane report then overwrites it below).
+                        if !sampler_terminal_error_wake.load(Ordering::Relaxed)
+                            && (app.message == SAMPLER_STOPPED
+                                || app.message == SAMPLER_UNAVAILABLE)
+                        {
                             app.message.clear();
                         }
                         changed = true;
