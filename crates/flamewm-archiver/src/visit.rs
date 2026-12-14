@@ -202,7 +202,11 @@ where
     Ok(())
 }
 
-fn zip_entry<R: Read>(file: &zip::read::ZipFile<'_, R>, encrypted: bool) -> Result<Entry> {
+/// Metadata of one zip entry, shared by the streaming visitor and single-open extraction.
+pub(crate) fn zip_entry<R: Read>(
+    file: &zip::read::ZipFile<'_, R>,
+    encrypted: bool,
+) -> Result<Entry> {
     let kind = if file.is_dir() {
         Kind::Dir
     } else if file

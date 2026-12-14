@@ -10,7 +10,7 @@ use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary, copy_tracked};
 use crate::safe_path;
-use crate::visit::{Entry, Kind, Listing, under_any, visit, visit_with_password};
+use crate::visit::{Entry, Kind, Listing, under_any, visit, visit_with_password, zip_entry};
 
 /// Most entries one archive may list before extraction refuses it.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -317,28 +317,6 @@ fn first_normal(path: &Path) -> Option<OsString> {
     path.components().find_map(|part| match part {
         std::path::Component::Normal(name) => Some(name.to_os_string()),
         _ => None,
-    })
-}
-
-/// Metadata of one zip entry, mirroring the streaming visitor. The zip path is opened here so the
-/// same handle can plan and extract; `visit.rs` is not owned by this change.
-fn zip_entry<R: Read>(file: &zip::read::ZipFile<'_, R>, encrypted: bool) -> Result<Entry> {
-    let kind = if file.is_dir() {
-        Kind::Dir
-    } else if file
-        .unix_mode()
-        .is_some_and(|mode| mode & 0o170_000 == 0o120_000)
-    {
-        Kind::Symlink
-    } else {
-        Kind::File
-    };
-    Ok(Entry {
-        path: PathBuf::from(file.name()?.as_ref()),
-        size: file.size(),
-        kind,
-        mode: file.unix_mode(),
-        encrypted,
     })
 }
 
