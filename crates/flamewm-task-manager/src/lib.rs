@@ -300,6 +300,13 @@ pub fn run() -> Result<(), String> {
     // Cloned before the UI takes the sender: the visibility handler nudges the sampler at once,
     // so a hide stops the current wait and an uncover samples immediately instead of up to 1 s later.
     let visibility_tx = action_tx.clone();
+    // Retained for teardown: `gate.wake()` below releases a sampler parked on
+    // the visibility condvar, but not one sleeping in `recv_timeout` on the
+    // action channel (up to `UNFOCUSED_INTERVAL`), so teardown needs its own
+    // sender clone to interrupt that wait; the event closure's clone is gone
+    // by then. Held for `run()`'s whole life, like the other senders, so it
+    // does not extend the channel's lifetime past the window.
+    let shutdown_tx = action_tx.clone();
     let mut app = Application::new(theme, action_tx);
     app.paint(&mut document)?;
     let (mut reader, mut writer) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -958,6 +965,15 @@ pub fn run() -> Result<(), String> {
     );
     running.store(false, Ordering::Relaxed);
     gate.wake();
+    // Interrupt a visible sampler sleeping in `recv_timeout` on the action
+    // channel, which the gate wake cannot reach: without this the join below
+    // waits out the remainder of its 1 s/3 s cadence. Safe in every sampler
+    // state: the pre-sample drain ignores `VisibilityChanged`; the timed wait
+    // rechecks `active` at its loop top and exits; and a sampler that instead
+    // enters `wait_visible` after this send still observes shutdown, because
+    // the gate checks `keep_running` before its first wait. `try_send` on the
+    // bounded channel never blocks teardown if the queue is full.
+    let _ = shutdown_tx.try_send(WorkerMsg::VisibilityChanged);
     let worker = sampler_handle.borrow_mut().take();
     if let Some(worker) = worker {
         // A panic in the sampler must not take the process down with it; report it once.
