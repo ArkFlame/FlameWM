@@ -39,11 +39,12 @@ pub struct Stats {
     pub written: u64,
     /// Frames discarded because the writer was busy, plus ticks skipped because capture was late.
     pub dropped: u64,
-    /// `stop` ended the final frame before it completed, so some of its bytes may
-    /// already be in the sink (or none, if stop landed before the first chunk): it is
-    /// excluded from `written`, and such a sink must be treated as mid-frame and dropped
-    /// (EOF discards the incomplete raw frame) rather than reused for another recording,
-    /// whose frames would start at the wrong offset.
+    /// `stop` ended the final frame after at least one byte of it reached the sink, so
+    /// some of its bytes are already there: it is excluded from `written`, and such a
+    /// sink must be treated as mid-frame and dropped (EOF discards the incomplete raw
+    /// frame) rather than reused for another recording, whose frames would start at
+    /// the wrong offset. A stop before the first successful chunk of the final frame
+    /// leaves `truncated` false: the sink is still on a frame boundary and reusable.
     pub truncated: bool,
 }
 
@@ -87,25 +88,33 @@ impl Drop for PermitGuard {
 
 /// Frame bytes are handed to the sink in bounded chunks so `stop` is re-checked between
 /// chunks instead of only between frames: a single `write_all` of a whole frame strands
-/// shutdown for as long as the sink stalls. Returns `Ok(false)` when `stop` ended the frame
-/// mid-write; the caller drops that frame uncounted, exactly like a stop seen before writing.
+/// shutdown for as long as the sink stalls. On `stop` it returns `Ok((false, bytes))`,
+/// where `bytes` is how much of this frame reached the sink before the stop was seen;
+/// the caller drops that frame uncounted either way, but only a nonzero `bytes` leaves
+/// the sink mid-frame (`Stats::truncated`). A full frame returns `Ok((true, len))`.
 /// A sink that accepts nothing for five seconds fails with `TimedOut`, matching
 /// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`. A blocking
 /// sink can still park inside one chunk `write` indefinitely; bounding that case needs a
 /// pollable non-blocking sink from the caller, which the `dyn Write` API cannot express.
-fn write_frame(sink: &mut dyn Write, mut bytes: &[u8], stop: &AtomicBool) -> io::Result<bool> {
+fn write_frame(
+    sink: &mut dyn Write,
+    mut bytes: &[u8],
+    stop: &AtomicBool,
+) -> io::Result<(bool, usize)> {
     const CHUNK: usize = 64 * 1024;
     const STALL: Duration = Duration::from_secs(5);
     let mut last_progress = Instant::now();
+    let mut written = 0usize;
     while !bytes.is_empty() {
         if stop.load(Ordering::Relaxed) {
-            return Ok(false);
+            return Ok((false, written));
         }
         let chunk = &bytes[..bytes.len().min(CHUNK)];
         match sink.write(chunk) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 bytes = &bytes[n..];
+                written += n;
                 last_progress = Instant::now();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -121,14 +130,16 @@ fn write_frame(sink: &mut dyn Write, mut bytes: &[u8], stop: &AtomicBool) -> io:
             Err(e) => return Err(e),
         }
     }
-    Ok(true)
+    Ok((true, written))
 }
 
 /// Records for `duration` (or until `stop` is set) at `fps`. `make_source` runs on the worker
 /// thread, so a source may own a non-`Send` resource such as an X connection. A stop landing
-/// mid-frame leaves the bytes already written in the sink as a partial final frame: it is
-/// excluded from `Stats::written` and reported as `Stats::truncated`, and the caller must
-/// discard the sink instead of reusing it for another recording.
+/// mid-frame after at least one byte of that frame reached the sink leaves a partial final
+/// frame: it is excluded from `Stats::written` and reported as `Stats::truncated`, and the
+/// caller must discard the sink instead of reusing it for another recording. A stop before
+/// the first successful chunk of the final frame leaves the sink on a frame boundary, so
+/// `truncated` stays false and the sink may be reused.
 pub fn run<S, F>(
     make_source: F,
     sink: &mut dyn Write,
@@ -240,15 +251,16 @@ where
             // before writing so one frame can be captured while this one is being encoded.
             permits.fetch_add(1, Ordering::SeqCst);
             match write_frame(sink, &frame.rgba, stop) {
-                // Stop landed mid-frame: drop the partial frame uncounted and unrecycled,
-                // matching the stop break above; the worker exits on the same flag. Bytes
-                // already in the sink stay there, so flag the sink as mid-frame (`truncated`)
-                // instead of reporting a clean end the caller could reuse the sink after.
-                Ok(false) => {
-                    truncated = true;
+                // Stop landed mid-frame: drop the frame uncounted and unrecycled, matching
+                // the stop break above; the worker exits on the same flag. Only bytes of
+                // this frame that already reached the sink leave it mid-frame, so flag
+                // `truncated` only when the stop came after a successful chunk; a stop
+                // before the first chunk wrote nothing and the sink is still reusable.
+                Ok((false, bytes_written)) => {
+                    truncated = bytes_written > 0;
                     break;
                 }
-                Ok(true) => {}
+                Ok((true, _)) => {}
                 Err(e) => {
                     write_error = Some(format!("encoder write failed: {e}"));
                     break;
