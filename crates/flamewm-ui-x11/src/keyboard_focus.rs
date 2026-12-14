@@ -49,9 +49,10 @@ impl KeyboardRouter {
         if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
             return vec![event];
         }
-        match route_focus(document, event.clone(), &mut self.layout_memo, viewport) {
+        // `route_focus` only ever returns the original key or a synthesized action, so the
+        // event can be moved in: matching on the variant replaces the old clone-and-compare.
+        match route_focus(document, event, &mut self.layout_memo, viewport) {
             None => Vec::new(),
-            Some(routed) if routed == event => vec![routed],
             Some(UiControllerEvent::Action(press)) => {
                 self.text_of_activating_press = true;
                 let release = UiActionEvent {
@@ -74,28 +75,6 @@ fn is_keyboard_text(event: &UiControllerEvent) -> bool {
         UiControllerEvent::Action(action)
             if action.action == KEYBOARD_INPUT_ACTION && action.text.is_some()
     )
-}
-
-/// Viewport from the document's compatibility mirror (`live_viewport`) plus the
-/// current UI scale, with the same root-style fallback as
-/// `surface_runtime::document_viewport`. This is the honest source available to
-/// the keyboard path until the render loop passes the retained surface rect.
-pub(crate) fn mirror_viewport(document: &flamewm_render_core::RuntimeDocument) -> Viewport {
-    let (width, height) = document.live_viewport().unwrap_or_else(|| {
-        let style = document.runtime_style_cow(
-            document.document.root,
-            flamewm_render_core::InteractionState::default(),
-        );
-        let px = |length: flamewm_render_core::Length, fallback: f32| match length {
-            flamewm_render_core::Length::Px(value) => value,
-            _ => fallback,
-        };
-        (
-            px(style.width, 1350.0).max(1.0),
-            px(style.height, 641.0).max(1.0),
-        )
-    });
-    Viewport::new(width, height, document.ui_scale())
 }
 
 /// Routes one controller event through the window's keyboard focus. The focused node lives on
@@ -260,7 +239,8 @@ mod tests {
         RuntimeDocument, Style,
     };
 
-    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, LayoutMemo, mirror_viewport};
+    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, LayoutMemo};
+    use crate::surface_runtime::document_viewport;
     use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyEvent, UiKeyPhase};
 
     /// Routes one event with a fresh layout memo; memo reuse itself is covered
@@ -269,11 +249,11 @@ mod tests {
         document: &mut RuntimeDocument,
         event: UiControllerEvent,
     ) -> Option<UiControllerEvent> {
-        let viewport = mirror_viewport(document);
+        let viewport = document_viewport(document);
         super::route_focus(document, event, &mut LayoutMemo::default(), viewport)
     }
 
-    /// Three-argument router seam for tests: reads the document mirror viewport.
+    /// Three-argument router seam for tests: reads the document-only viewport.
     impl KeyboardRouter {
         fn route_test(
             &mut self,
@@ -281,7 +261,7 @@ mod tests {
             event: UiControllerEvent,
             captured: bool,
         ) -> Vec<UiControllerEvent> {
-            let viewport = mirror_viewport(document);
+            let viewport = document_viewport(document);
             self.route(document, event, captured, viewport)
         }
     }
