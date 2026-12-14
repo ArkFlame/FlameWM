@@ -1953,8 +1953,9 @@ struct SceneCache {
     runs: Vec<render::ClientRun>,
     /// True when the build had a window or dock backdrop sampling the scene: a pixel-only patch is unsafe.
     sampled: bool,
-    /// Physical rect of each sampler above; a patch outside all of them stays legal.
-    sampled_rects: Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>,
+    /// Every recorded backdrop sampler (owner, element index, physical rect); a patch outside all
+    /// of them, or meeting only a sampler that cannot reach the changed window, stays legal.
+    samplers: Vec<render::SceneSampler>,
     /// Output physical size and scale the sampled rects (and the whole element list) were built
     /// under. A mode, resize, scale or hotplug transition that changes either makes those
     /// physical rects stale, so the scene is refused and rebuilt instead of being compared
@@ -1980,7 +1981,7 @@ struct SceneCache {
     /// (or the pixel window itself) leaves every output row untouched, yet changes which
     /// physical rects the cached scene sampled, or whether a window that now needs a
     /// backdrop sampled at all. Any such change mismatches here and forces a rebuild before
-    /// the fast gate can trust `sampled_rects`, whatever the scene-dirty classification of
+    /// the fast gate can trust the recorded samplers, whatever the scene-dirty classification of
     /// the transition that caused it. Compared element-wise, never hashed, like `layout`.
     windows: Vec<(
         crate::model::WindowId,
@@ -1996,13 +1997,13 @@ struct SceneCache {
     /// resize: those transitions can arrive with no scene request at all (an X11
     /// `configure_notify` for a Dock geometry change only refreshes struts, which
     /// the event-driven path skips), leaving the rows above still matching while
-    /// `sampled_rects` names the old Dock rect. Compared exactly, like `layout`.
+    /// sampler rect. Compared exactly, like `layout`.
     docks: Vec<((i32, i32, i32, i32), u32)>,
     /// `reduceTransparency` (flat glass) at build time. Every recording site is gated on it
     /// (`unmanaged_backdrop_tile` for Dock tiles, `window_needs_backdrop` for window backdrops,
     /// and `refresh_dock_backdrops` for the fallback sites), but neither snapshot above carries
     /// it and a flat flip only requests a redraw (`set_glass_fill` reports the fill, not the
-    /// flag), so without this row a flip would leave `sampled_rects` trusted under the new
+    /// flag), so without this row a flip would leave the sampler rows trusted under the new
     /// recording set. Compared exactly, like `layout`.
     flat: bool,
     /// The shared veil's packed stamp at build time ([`drm_blue_light_stamp`]): intensity in
@@ -2175,7 +2176,7 @@ fn scene_windows_snapshot(
 
 /// Owned snapshot of the Dock tiles that sample the scene, in `state.unmanaged` order.
 /// Mirrors the `dock_sites` filter in `render::dock_backdrop` (`!below`, strut present,
-/// mapped surface), so the rows cover every tile whose rect can land in `sampled_rects`
+/// mapped surface), so the rows cover every tile whose rect can land in a recorded sampler
 /// (a recorded Dock tile is `BackdropTile::Dock`, which is `!below` + strut by construction,
 /// and the fallback sites come from the same filter); a Dock that gained or lost a strut,
 /// moved, resized or closed changes the rows and mismatches the stamp. The remaining
@@ -2214,6 +2215,8 @@ fn scene_layout_snapshot(state: &State) -> Vec<(String, crate::model::Rect)> {
 /// window's own sampler, and every sampler below it, stay pixel-identical. Only samplers above it
 /// matter: window backdrops of windows higher in the bottom-to-top stack, and Dock tiles. (Popup
 /// and titlebar tiles sample only the desktop capture, never a window, so they are irrelevant.)
+/// Each sampler carries its owner, so the verdict is per exact sampler instead of per overlapping
+/// window above; a sampler without an owner stays conservative.
 fn backdrop_above_blocks(
     state: &State,
     scene: &SceneCache,
@@ -2221,45 +2224,70 @@ fn backdrop_above_blocks(
     changed: smithay::utils::Rectangle<i32, Physical>,
 ) -> bool {
     // A sampler with no recorded rect cannot be localized: keep the whole-scene refusal.
-    if scene.sampled_rects.is_empty() {
+    if scene.samplers.is_empty() {
         return true;
     }
-    let scale = state.output_scale();
+    // The changed window's position in the painted bottom-to-top stack. It left the stack between
+    // the build and this paint: nothing can be proven.
+    let Some(rank) = state.model.managed().iter().position(|m| m.id == window) else {
+        return true;
+    };
     let current = state.model.current_workspace();
-    let mut above = false;
-    let mut found = false;
-    for managed in state.model.managed() {
-        if managed.id == window {
-            found = true;
-            above = true;
+    // Absolute client-element span of the changed window when the cached scene still holds its
+    // run. An element after it is painted behind the client, so its sampler never read the
+    // changed pixels; this backs up the owner rows with the recorded paint order.
+    let changed_run = scene
+        .runs
+        .iter()
+        .find(|run| run.id == window)
+        .map(|run| render::absolute_run(*run, scene.cursor_len));
+    for sampler in &scene.samplers {
+        let above = match sampler.owner {
+            // A window's own backdrop captures the scene beneath it, never its own client.
+            render::SamplerOwner::Window(id) if id == window => false,
+            render::SamplerOwner::Window(id) => {
+                match state.model.managed().iter().position(|m| m.id == id) {
+                    Some(index) => {
+                        let managed = &state.model.managed()[index];
+                        // `managed()` is bottom-to-top: only rows after `window` are stacked
+                        // above it, and only a painted one can have emitted a sampler.
+                        index > rank
+                            && !managed.minimized
+                            && managed.workspace == current
+                            && state.window_wl_surface(id).is_some()
+                    }
+                    // The owner left the stack: ambiguous, refuse.
+                    None => true,
+                }
+            }
+            // A Dock is painted above the managed stack unless a fullscreen cover holds it back
+            // (`below` Docks sit under every window, so they can never reach it; a missing entry
+            // is ambiguous and stays conservative).
+            render::SamplerOwner::Dock(index) => {
+                state
+                    .unmanaged
+                    .get(index)
+                    .map_or(true, |entry| !entry.below)
+                    && crate::scene::fullscreen_cover_on(state, &state.output).is_none()
+            }
+            // No identity and no element index: refuse conservatively.
+            render::SamplerOwner::Unknown => true,
+        };
+        if !above {
             continue;
         }
-        // `managed()` is bottom-to-top: only rows after `window` are stacked above it, and only
-        // a painted one (visible workspace, not minimized, mapped) can have emitted a sampler.
-        if !above || managed.minimized || managed.workspace != current {
-            continue;
+        // Painted behind the changed window's client: it read none of the changed pixels. Sampler
+        // element indices are cursor-relative like the runs, so both are absolutized the same way.
+        if let (Some(element), Some(run)) = (sampler.element, changed_run.as_ref()) {
+            if element.saturating_add(scene.cursor_len) > run.end {
+                continue;
+            }
         }
-        if state.window_wl_surface(managed.id).is_none() {
-            continue;
-        }
-        if render::client_backdrop_rect(managed.rect.frame(), scale).overlaps(changed) {
+        if sampler.rect.overlaps(changed) {
             return true;
         }
     }
-    // The window left the stack between the build and this paint: nothing can be proven.
-    if !found {
-        return true;
-    }
-    // Dock tiles are cached per site. A Dock is painted above the managed stack unless a
-    // fullscreen cover holds it back (the walk then emits those Docks after every window), so only
-    // an uncovered stack can have a Dock sampler above `window`.
-    scene.docks.iter().any(|(rect, _)| {
-        render::client_backdrop_rect(
-            crate::model::Rect::new(rect.0, rect.1, rect.2, rect.3),
-            scale,
-        )
-        .overlaps(changed)
-    }) && crate::scene::fullscreen_cover_on(state, &state.output).is_none()
+    false
 }
 
 pub struct Drm {
@@ -3295,7 +3323,7 @@ impl Drm {
                                     );
                                     render::sampled_blocks(
                                         scene.sampled,
-                                        &scene.sampled_rects,
+                                        &scene.samplers,
                                         changed,
                                     ) && backdrop_above_blocks(
                                         state,
@@ -3774,6 +3802,7 @@ impl Drm {
                             state,
                             &mut self.renderer,
                             &mut elements,
+                            cursor_len,
                         );
                         state.build_budget.record(started.elapsed());
                         state.game_note_full(started);
@@ -3786,7 +3815,7 @@ impl Drm {
                                 .map(|run| render::relative_run(run, cursor_len))
                                 .collect(),
                             sampled: built.sampled,
-                            sampled_rects: built.sampled_rects,
+                            samplers: built.samplers,
                             size: output_size,
                             scale: state.output_scale(),
                             layout: scene_layout_snapshot(state),

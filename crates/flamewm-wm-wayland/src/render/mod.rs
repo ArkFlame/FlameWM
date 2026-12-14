@@ -791,16 +791,43 @@ pub(crate) struct ClientRun {
     pub(crate) end: usize,
 }
 
+/// Who emitted a scene sampler. The owner is the stack identity the fast-path gate compares: a
+/// backdrop samples only the scene beneath its site, so only a sampler owned by something stacked
+/// above the changed window can reach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SamplerOwner {
+    /// A managed window's own backdrop.
+    Window(crate::model::WindowId),
+    /// A Dock tile, by index into `State::unmanaged`.
+    Dock(usize),
+    /// A capture-built site the walk did not note (no stack identity available).
+    Unknown,
+}
+
+/// One recorded backdrop sampler: who owns it, where its elements start in the built list (absolute
+/// index, `None` when a capture-built site recorded only a rect), and the physical rect it samples.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneSampler {
+    pub(crate) owner: SamplerOwner,
+    pub(crate) element: Option<usize>,
+    pub(crate) rect: Rectangle<i32, Physical>,
+}
+
 /// What a full build records next to its elements: each window's client run, and whether anything in the
-/// scene samples the scene beneath it (a window or dock backdrop), with the physical rect of each such
-/// sampler. A pixel patch is unsafe only when the changed window's rect meets a sampled rect (or when a
-/// sampler was recorded without a rect, the conservative fallback): a side-by-side change far from every
-/// sampled backdrop leaves each cached backdrop pixel-identical, so the patch stays legal.
+/// scene samples the scene beneath it (a window or dock backdrop), with the owner, element index and
+/// physical rect of each such sampler. A pixel patch is unsafe only when the changed window's rect meets
+/// a sampler that can reach it (or when a sampler was recorded without a rect, the conservative
+/// fallback): a side-by-side change far from every reachable sampler leaves each cached backdrop
+/// pixel-identical, so the patch stays legal.
 #[derive(Default, Debug)]
 pub(crate) struct SceneRuns {
     pub(crate) runs: Vec<ClientRun>,
     pub(crate) sampled: bool,
-    pub(crate) sampled_rects: Vec<Rectangle<i32, Physical>>,
+    pub(crate) samplers: Vec<SceneSampler>,
+    /// Cursor slice length at build time. Sampler element indices are stored relative to it (like
+    /// `ClientRun`), so a cursor-only paint that swaps a cursor slice of another length keeps them
+    /// aligned with `absolute_run`.
+    cursor_len: usize,
     /// Absolute index range of the rubber band's elements. Empty when no band was emitted (hidden,
     /// locked, or no desktop slot in this walk).
     pub(crate) ring: std::ops::Range<usize>,
@@ -827,25 +854,33 @@ fn note_client_run(id: crate::model::WindowId, start: usize, end: usize) {
     });
 }
 
-fn note_scene_sampled(rect: Rectangle<i32, Physical>) {
+fn note_scene_sampled(owner: SamplerOwner, element: usize, rect: Rectangle<i32, Physical>) {
     SCENE_RUNS.with(|slot| {
         if let Some(recorded) = slot.borrow_mut().as_mut() {
+            let cursor_len = recorded.cursor_len;
             recorded.sampled = true;
-            recorded.sampled_rects.push(rect);
+            recorded.samplers.push(SceneSampler {
+                owner,
+                // Relative to the cursor slice, exactly like `ClientRun`: a cursor-only paint may
+                // splice a cursor slice of another length in front of every other element.
+                element: Some(element.saturating_sub(cursor_len)),
+                rect,
+            });
         }
     });
 }
 
 /// Whether a pixel change inside `changed` (physical px) can reach a pixel a sampled scene build
-/// read. `sampled` with no recorded rects keeps the old whole-scene refusal.
+/// read. `sampled` with no recorded samplers keeps the old whole-scene refusal.
 pub(crate) fn sampled_blocks(
     sampled: bool,
-    sampled_rects: &[Rectangle<i32, Physical>],
+    samplers: &[SceneSampler],
     changed: Rectangle<i32, Physical>,
 ) -> bool {
     sampled
-        && (sampled_rects.is_empty()
-            || sampled_rects.iter().any(|rect| {
+        && (samplers.is_empty()
+            || samplers.iter().any(|sampler| {
+                let rect = sampler.rect;
                 changed.loc.x < rect.loc.x + rect.size.w
                     && rect.loc.x < changed.loc.x + changed.size.w
                     && changed.loc.y < rect.loc.y + rect.size.h
@@ -1114,8 +1149,14 @@ pub(crate) fn build_elements_recorded(
     state: &State,
     renderer: &mut GlowRenderer,
     out: &mut Vec<Elem>,
+    cursor_len: usize,
 ) -> SceneRuns {
-    SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+    SCENE_RUNS.with(|slot| {
+        *slot.borrow_mut() = Some(SceneRuns {
+            cursor_len,
+            ..SceneRuns::default()
+        })
+    });
     build_elements_into(state, renderer, out);
     let mut recorded = SCENE_RUNS
         .with(|slot| slot.borrow_mut().take())
@@ -1128,14 +1169,23 @@ pub(crate) fn build_elements_recorded(
     if !decorations.docks.is_empty() {
         recorded.sampled = true;
         for site in decorations.docks.keys() {
-            let rect = match site {
-                BackdropSite::Dock((x, y, w, h)) => Some(Rect::new(*x, *y, *w, *h)),
-                BackdropSite::Window(id) => state.model.get(*id).map(|managed| managed.rect),
+            let (owner, rect) = match site {
+                BackdropSite::Dock((x, y, w, h)) => {
+                    (SamplerOwner::Unknown, Some(Rect::new(*x, *y, *w, *h)))
+                }
+                BackdropSite::Window(id) => (
+                    SamplerOwner::Window(*id),
+                    state.model.get(*id).map(|managed| managed.rect),
+                ),
             };
             if let Some(rect) = rect {
-                recorded
-                    .sampled_rects
-                    .push(client_backdrop_rect(rect, scale));
+                recorded.samplers.push(SceneSampler {
+                    owner,
+                    // A capture-built site is not in the walked element list: no index to prove
+                    // its stack position, so the gate falls back to the owner row alone.
+                    element: None,
+                    rect: client_backdrop_rect(rect, scale),
+                });
             }
         }
     }
@@ -1869,10 +1919,14 @@ fn scene_elements_with(
                                 BackdropTile::Dock => {
                                     // The blurred scene is only needed under the bar, not the strip.
                                     let bar = entry.visible_rect();
-                                    note_scene_sampled(client_backdrop_rect(
-                                        Rect::new(bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
-                                        scale,
-                                    ));
+                                    note_scene_sampled(
+                                        SamplerOwner::Dock(index),
+                                        out.len(),
+                                        client_backdrop_rect(
+                                            Rect::new(bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
+                                            scale,
+                                        ),
+                                    );
                                     out.extend(decorations.dock_backdrop(
                                         renderer,
                                         (bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
@@ -1972,7 +2026,11 @@ fn scene_elements_with(
                         if window_backdrop {
                             // A window backdrop samples the scene beneath it: a pixel-only patch whose
                             // rect meets this sampler's rect would leave it stale.
-                            note_scene_sampled(client_backdrop_rect(managed.rect, scale));
+                            note_scene_sampled(
+                                SamplerOwner::Window(id),
+                                out.len(),
+                                client_backdrop_rect(managed.rect, scale),
+                            );
                             out.extend(decorations.window_backdrop(
                                 renderer,
                                 id,
@@ -2307,7 +2365,12 @@ fn render_into(
                     )
                 } else {
                     let mut elements = cursor;
-                    let built = build_elements_recorded(state, backend.renderer(), &mut elements);
+                    let built = build_elements_recorded(
+                        state,
+                        backend.renderer(),
+                        &mut elements,
+                        cursor_len,
+                    );
                     let ring = SceneRing {
                         span: relative_span(built.ring, cursor_len),
                         key: ring_key(state),
