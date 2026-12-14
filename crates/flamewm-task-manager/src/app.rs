@@ -150,8 +150,10 @@ pub(super) struct Application {
     painted_rows: usize,
     /// Set by `set_viewport` when a resize maps to the current row count, consumed by the
     /// immediately following `forget_painted_rows` (the resize handler calls both back to
-    /// back): that resize moved no row, so the forget is skipped. Every other forget
-    /// caller (uncover) sees this clear and forgets in full.
+    /// back): that resize moved no row, so the forget is skipped. `paint` clears any token
+    /// it still holds on entry, so a caller that sets the viewport without the paired
+    /// forget can only lose the skip (a full forget later), never arm it for an unrelated
+    /// forget such as uncover. Every other forget caller sees this clear and forgets.
     sub_row_resize: bool,
     sort: Sort,
     descending: bool,
@@ -566,6 +568,12 @@ impl Application {
         }
     }
     pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        // Expire an unconsumed sub-row token: its paired forget belongs to the handler
+        // that set it, before this paint. Clearing here bounds the token to that handler
+        // even if a future caller paints without forgetting (and fails safe if a paint
+        // ever lands between `set_viewport` and its forget: a full forget, never a
+        // wrong skip).
+        self.sub_row_resize = false;
         let accent = accent_color(&self.theme);
         if std::mem::take(&mut self.theme_dirty) {
             self.paint_theme(doc, accent)?;
@@ -816,7 +824,8 @@ impl Application {
     /// after a shrink) on every resize-drag event would rewrite `None` over `None`.
     ///
     /// Exception: a resize that kept the row count (`sub_row_resize`, set by the
-    /// `set_viewport` the resize handler calls immediately before this) forgets nothing.
+    /// `set_viewport` the resize handler calls immediately before this) forgets nothing;
+    /// `paint` expires a still-armed token, so it can only ever skip that paired forget.
     /// Rows are fixed 30px flex slots in slot order (`.process-list`/`.row` in the
     /// template CSS), so a sub-row step changed no row's position, and the resize
     /// hand-off retains the same document — it relayouts it, it does not rebuild its
