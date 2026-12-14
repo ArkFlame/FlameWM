@@ -54,7 +54,9 @@ impl ExplorerApp {
                     .spawn(move || {
                         let mut wake = wake;
                         let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
-                        send_wake(
+                        // Undelivered only once the window is shutting down: no receiver is left
+                        // to clear `busy`, so there is nothing to report from this thread.
+                        let _delivered = send_wake(
                             &mut wake,
                             &tx,
                             WorkerResult::PermissionsFixed {
@@ -83,11 +85,19 @@ impl ExplorerApp {
                 };
                 self.busy = true;
                 self.model.status = format!("{} (waiting for authentication)…", fix.label());
-                aux_pool().submit(move || {
+                let submitted = aux_pool().submit_checked(move || {
                     let mut wake = wake;
                     let done = access::run_pkexec(fix, &diagnosis.path);
-                    send_wake(&mut wake, &tx, WorkerResult::Completed(done));
+                    // Undelivered only once the window is shutting down: no receiver is left to
+                    // clear `busy`, so there is nothing to report from this thread.
+                    let _delivered = send_wake(&mut wake, &tx, WorkerResult::Completed(done));
                 });
+                if let Err(error) = submitted {
+                    // No worker means no `Completed`: clear here or busy stays stuck.
+                    self.busy = false;
+                    self.model.status =
+                        format!("{} failed: could not start worker: {error}", fix.label());
+                }
             }
         }
     }

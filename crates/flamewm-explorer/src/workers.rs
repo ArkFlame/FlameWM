@@ -53,17 +53,27 @@ impl JobPool {
         Self { jobs }
     }
 
-    /// Queues `job`. When every worker is gone the job runs on its own thread, so no work is dropped.
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) {
+    /// Queues `job` and reports whether it will run. When every worker is gone the job runs on its
+    /// own thread; `Err` means that fallback thread could not start either, so the job was dropped.
+    /// A caller that raised a busy flag before submitting can clear it on `Err`.
+    pub(crate) fn submit_checked(
+        &self,
+        job: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
         let Err(mpsc::SendError(job)) = self.jobs.send(Box::new(job)) else {
-            return;
+            return Ok(());
         };
         // Every pooled worker is gone (a panic or a failed start). A job still has to run, but a
         // refused thread must not panic the UI thread on a desktop already out of resources.
-        if let Err(error) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("flamewm-explorer-job".into())
             .spawn(job)
-        {
+            .map(|_handle| ())
+    }
+
+    /// Queues `job`, reporting a dropped job once. See `submit_checked` for the failure case.
+    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        if let Err(error) = self.submit_checked(job) {
             static WARNED: OnceLock<()> = OnceLock::new();
             if WARNED.set(()).is_ok() {
                 eprintln!("flamewm-explorer: background job dropped: {error}");
