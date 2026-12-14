@@ -571,7 +571,16 @@ impl ExternalDrawableTarget {
         let drawable = self.drawable;
         // The X11 core copy path has no alpha blending. Reject unsupported paints
         // before creating a pixmap or altering the live destination drawable.
-        let cached_hit = self.image_cache.get(&key).copied();
+        let mut cached_hit = self.image_cache.get(&key).copied();
+        // A zero pixmap can never composite (BadDrawable); purge such an
+        // entry instead of reusing it forever so the next call retries.
+        if let Some(cached) = cached_hit {
+            if cached.pixmap == 0 {
+                self.image_cache.remove(&key);
+                self.image_lru.retain(|entry| entry != &key);
+                cached_hit = None;
+            }
+        }
         let mut built: Option<Vec<u32>> = None;
         if self.xrender.is_none() {
             if require_xrender {
@@ -626,6 +635,11 @@ impl ExternalDrawableTarget {
                     )
                 }
                 .map_err(|error| format!("external image cache: {error}"))?;
+                if fresh == 0 {
+                    return Err(
+                        "external image cache: XCreatePixmap returned null pixmap".to_string()
+                    );
+                }
                 let words = built.take().unwrap_or_else(argb);
                 // Core path already proved opacity above; XRender path scans once here.
                 let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
@@ -811,6 +825,9 @@ impl<'a> NativeDrawableRenderer<'a> {
                 .create_pixmap(self.app.display, root, w, h, depth, root_w, root_h)
         }
         .map_err(|error| format!("rgba_blit: {error}"))?;
+        if pixmap == 0 {
+            return Err("rgba_blit: XCreatePixmap returned null pixmap".to_string());
+        }
         let result = if core {
             unsafe {
                 upload_opaque_argb32_image(
