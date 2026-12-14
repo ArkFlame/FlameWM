@@ -565,7 +565,20 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 /// occupancy is derived from cached windows, panels app ids are blanked at the bus boundary while
 /// the session is locked without moving the host revision, settings derived keys may change without
 /// a bump). The full payload is kept, so an identical payload (revision included) is dropped and any
-/// real change is sent; this does not change delivery of the separate `SettingsChanged` event.
+/// real change is sent.
+///
+/// `SettingsChanged` stays never-coalesced: `(revision, keys)` does not cover the values. A derived
+/// key transaction (`wallpaperMeanRgb`) only bumps `change_generation`, so two different values
+/// share the same revision and the same key list, and a section reset can change many values with an
+/// empty key list. Dropping on that pair would lose a real state change; the authoritative snapshot
+/// is the separately deduped `SettingsSnapshotChanged`.
+///
+/// `DisplayTransactionChanged` stays never-coalesced: it is an ordered transaction lifecycle event
+/// (`transaction`, `state`, `deadline_ms`), not replaceable snapshot content. One transaction recurs
+/// as `pending` then a terminal state, with a moving deadline, and transaction ids are ordered; even
+/// an identical repeat may be a re-arm. It has no producer in this workspace, so there is no
+/// counter or generation to prove equality against. `ResourceStatusChanged` carries a complete
+/// verdict and is deduped by it.
 ///
 /// State lives per connection and is cleared on every `NameOwnerChanged`, so a fresh connection and
 /// any new or replaced subscriber receive their first snapshot.
