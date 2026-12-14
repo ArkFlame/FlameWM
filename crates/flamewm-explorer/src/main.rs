@@ -435,8 +435,13 @@ enum WorkerResult {
         path: PathBuf,
         failure: Option<String>,
     },
-    /// Remote file downloaded to the cache (`Ok`) or failed (`Err`).
-    RemoteDownloaded(Result<PathBuf, String>),
+    /// Remote file downloaded to the cache (`Ok`) or failed (`Err`); `local` is the
+    /// intended destination either way, so a late failure can be matched against the
+    /// in-flight download instead of clearing a newer one.
+    RemoteDownloaded {
+        local: PathBuf,
+        result: Result<(), String>,
+    },
     /// The listing needs the user first: an unknown host key or a failed sign-in.
     RemoteBlocked {
         generation: u64,
@@ -725,6 +730,13 @@ struct ExplorerApp {
     remote: RemoteFs,
     /// Cancels the streaming listing that is still running; replaced on the next listing.
     remote_cancel: Option<RemoteCancel>,
+    /// Identity `(url, local cache path, token)` of the in-flight cache download, if any.
+    /// The shared `remote_cancel` slot cannot prove its token belongs to a download of a
+    /// given URL to a given destination (listings, probes and remote ops share it), so a
+    /// same-URL re-open dedupes only against this state. The token clone lets the check
+    /// reject a transfer cancelled through the shared slot by a site that cannot clear
+    /// this field (e.g. a remote file-op supersede in `transfers.rs`).
+    remote_download: Option<(RemoteUrl, PathBuf, RemoteCancel)>,
     /// Recently visited remote URLs (no secrets), newest first, persisted in explorer.toml.
     remote_recent: Vec<String>,
 }
@@ -1365,13 +1377,17 @@ fn forward_download(
     tx: Sender<WorkerResult>,
     mut wake: UnixStream,
 ) {
-    let result: Result<PathBuf, String> = loop {
+    let result: Result<(), String> = loop {
         match transfers.recv() {
-            Ok(TransferEvent::Done { .. }) => break Ok(local.clone()),
+            Ok(TransferEvent::Done { .. }) => break Ok(()),
             Ok(TransferEvent::Progress { .. }) => {}
             Ok(TransferEvent::Failed(error)) => break Err(remote::describe(&error)),
             Err(_) => break Err("Download ended unexpectedly".into()),
         }
     };
-    send_wake(&mut wake, &tx, WorkerResult::RemoteDownloaded(result));
+    send_wake(
+        &mut wake,
+        &tx,
+        WorkerResult::RemoteDownloaded { local, result },
+    );
 }

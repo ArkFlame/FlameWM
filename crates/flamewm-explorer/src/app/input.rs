@@ -624,6 +624,7 @@ impl ExplorerApp {
         if let Some(remote) = self.remote_cancel.as_ref() {
             remote.cancel();
         }
+        self.remote_download = None;
         self.model.status = "Cancelling…".into();
         if let Some(snapshot) = self.progress.as_mut() {
             snapshot.state = JobState::Cancelling;
@@ -694,12 +695,11 @@ impl ExplorerApp {
                             .map(|(index, _)| index)
                             .collect::<Vec<_>>();
                         if !visible.is_empty() {
-                            let selected_position =
-                                visible.iter().position(|index| Some(*index) == chooser.selected);
+                            let selected_position = visible
+                                .iter()
+                                .position(|index| Some(*index) == chooser.selected);
                             let next = match selected_position {
-                                Some(position) if name == "down" => {
-                                    (position + 1) % visible.len()
-                                }
+                                Some(position) if name == "down" => (position + 1) % visible.len(),
                                 Some(position) => (position + visible.len() - 1) % visible.len(),
                                 None if name == "down" => 0,
                                 None => visible.len() - 1,
@@ -1266,9 +1266,31 @@ impl ExplorerApp {
                 }
                 Err(message) => self.model.status = message,
             },
-            WorkerResult::RemoteDownloaded(result) => match result {
-                Ok(local) => self.open(&local),
-                Err(message) => self.model.status = message,
+            WorkerResult::RemoteDownloaded { local, result } => match result {
+                Ok(()) => {
+                    // Clear only this transfer's identity: a stale completion for a
+                    // superseded destination must not drop a newer in-flight download.
+                    if self
+                        .remote_download
+                        .as_ref()
+                        .is_some_and(|(_, in_flight, _)| *in_flight == local)
+                    {
+                        self.remote_download = None;
+                    }
+                    self.open(&local)
+                }
+                Err(message) => {
+                    // As on the Ok arm: only this transfer's own failure clears its
+                    // identity, never a newer download superseding it.
+                    if self
+                        .remote_download
+                        .as_ref()
+                        .is_some_and(|(_, in_flight, _)| *in_flight == local)
+                    {
+                        self.remote_download = None;
+                    }
+                    self.model.status = message
+                }
             },
             WorkerResult::DirChanged(names) => {
                 // Deferred changes keep the dirty flag and their names: uncover, or the next listing,

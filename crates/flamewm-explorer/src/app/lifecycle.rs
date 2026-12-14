@@ -92,6 +92,7 @@ impl ExplorerApp {
             system_spent: None,
             remote: RemoteFs::new(RemoteConfig::default()),
             remote_cancel: None,
+            remote_download: None,
             remote_recent: prefs::load_recent(&prefs::config_dir()),
             deferred_transfer: None,
         };

@@ -262,6 +262,7 @@ impl ExplorerApp {
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
         }
+        self.remote_download = None;
         if let Some(url) = remote::url_of(&path) {
             self.watch = None;
             self.watched = None;
@@ -342,6 +343,24 @@ impl ExplorerApp {
             return;
         };
         let local = remote::cache_path(&remote::cache_root(), &url, url.file_name());
+        // Same-path re-open re-attaches instead of restarting: an unfinished download of
+        // this URL to this exact destination is still in flight, and its completion
+        // (`RemoteDownloaded(Ok(local))`) opens the local copy unconditionally, so this
+        // second open needs no new transfer or pending-open slot. A cancelled identity
+        // (superseded through the shared `remote_cancel` slot) is not in flight: drop it
+        // and fall through to a fresh start below.
+        if let Some((in_flight_url, in_flight_local, in_flight_token)) =
+            self.remote_download.as_ref()
+        {
+            if *in_flight_url == url && *in_flight_local == local && !in_flight_token.is_cancelled()
+            {
+                self.model.status = format!("Downloading {}…", url.file_name());
+                return;
+            }
+            if in_flight_token.is_cancelled() {
+                self.remote_download = None;
+            }
+        }
         if let Some(parent) = local.parent()
             && let Err(error) = fs::create_dir_all(parent)
         {
@@ -350,24 +369,15 @@ impl ExplorerApp {
         }
         // Keep the download's token in the slot the navigation-cancel sites already drain, so
         // navigating away cancels the transfer instead of leaving it pinned on a dead share.
-        //
-        // Same-path re-open deliberately restarts instead of re-attaching to the in-flight
-        // transfer. Completion routing would carry a re-attach: `forward_download` captures
-        // this `local` path and reports it as `RemoteDownloaded(Ok(local))`, whose handler
-        // unconditionally opens that path — there is no pending-open slot to overwrite, and
-        // `cache_path` hashes the full URL, so the same URL always maps to the same local
-        // destination. What is missing is identity state: `remote_cancel` holds only a bare
-        // token, shared with listings, host-key probes, and remote file operations, and the
-        // completion handler does not clear it, so this slot alone cannot prove the token
-        // belongs to an unfinished download of this URL to this destination. A future dedupe
-        // must first store that `(url, local)` identity at start and clear it on
-        // `RemoteDownloaded`; until then a repeated open cancels and restarts (no resume),
-        // bounded by the user re-clicking.
+        // A different URL/destination supersedes as before: the previous transfer is
+        // cancelled and its identity replaced below. `cache_path` hashes the full URL, so
+        // the identity stored here matches the destination this transfer writes.
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
         }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
+        self.remote_download = Some((url.clone(), local.clone(), cancel.clone()));
         let transfer = self.remote.download(&url, &local, &cancel);
         self.model.status = format!("Downloading {}…", url.file_name());
         remote_pool().submit(move || forward_download(local, transfer, tx, wake));
@@ -409,6 +419,7 @@ impl ExplorerApp {
         if let Some(cancel) = self.remote_cancel.take() {
             cancel.cancel();
         }
+        self.remote_download = None;
         self.pending_navigation = Some((generation, self.model.active, candidate));
         self.model.status = "Loading directory…".into();
         if self
@@ -501,6 +512,7 @@ impl ExplorerApp {
                 if let Some(previous) = self.remote_cancel.take() {
                     previous.cancel();
                 }
+                self.remote_download = None;
                 self.remote_cancel = Some(ops.token());
                 let Some((tx, mut wake)) = self
                     .events
