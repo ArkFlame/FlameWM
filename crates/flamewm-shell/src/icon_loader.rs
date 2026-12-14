@@ -24,8 +24,10 @@ fn refresh_icon_index(resolver: &mut IconResolver, rebuilder: &ThemeRebuilder) -
     let Some(next) = rebuilder.take() else {
         return false;
     };
-    let generation = next.generation;
     resolver.set_shared_index(next);
+    // Adopted from the index, the canonical generation, so one number feeds
+    // both the resolver caches and the worker→main snapshot below.
+    let generation = resolver.theme_generation();
     resolver.notify_theme_changed(generation);
     true
 }
@@ -268,6 +270,8 @@ pub struct IconLoader {
     req_tx: SyncSender<WorkerMsg>,
     res_rx: Receiver<IconResult>,
     wake_reader: UnixStream,
+    /// Request-invalidation epoch, not the theme generation: bumped on a theme
+    /// switch and when an index swap is observed, so in-flight replies go stale.
     generation: u64,
     pending: PendingSet,
     pub queue_full_drops: u64,
@@ -293,9 +297,11 @@ pub struct IconLoader {
     /// zero and no key is pending, `drain_ready` can skip the wake read and the channel probe. A
     /// theme switch keeps stale replies counted until they drain.
     replies_outstanding: usize,
-    /// Index swap count, bumped by the worker when it applies a rebuilt icon index.
+    /// Snapshot of the canonical icon theme generation after the worker's last
+    /// index swap. It crosses to the main thread, which has no resolver access.
     index_epoch: Arc<AtomicU64>,
-    /// Last index epoch this side acted on; `observe_index_change` compares against it.
+    /// Last canonical generation this side acted on; `observe_index_change`
+    /// compares against it.
     seen_index_epoch: u64,
 }
 
@@ -306,7 +312,7 @@ impl IconLoader {
     }
 
     /// Observes a swap of the worker's icon index since the last call. On a swap it starts a new
-    /// generation, the same contract as a theme switch: in-flight replies from the old index go
+    /// request epoch, the same contract as a theme switch: in-flight replies from the old index go
     /// stale and every view re-requests under the new one. Returns `true` once per swap. A tick
     /// with no swap costs one atomic load.
     pub fn observe_index_change(&mut self) -> bool {
@@ -372,9 +378,13 @@ impl IconLoader {
                                 if let Some(resolver) = resolver.as_mut() {
                                     last_index_check = Some(std::time::Instant::now());
                                     if refresh_icon_index(resolver, &rebuilder) {
-                                        // Same swap contract as the request path: bump before the
-                                        // main thread can observe it, then wake its tick.
-                                        worker_epoch.fetch_add(1, Ordering::Release);
+                                        // Same swap contract as the request path: publish the
+                                        // canonical generation before the main thread can observe
+                                        // it, then wake its tick.
+                                        worker_epoch.store(
+                                            resolver.shared_index().generation,
+                                            Ordering::Release,
+                                        );
                                         let _ = wake_writer.write_all(&[1]);
                                     }
                                 }
@@ -410,9 +420,11 @@ impl IconLoader {
                         if last_index_check.map_or(true, |last| last.elapsed() >= WATCH_INTERVAL) {
                             last_index_check = Some(std::time::Instant::now());
                             if refresh_icon_index(resolver, &rebuilder) {
-                                // Release pairs with the Acquire in `observe_index_change`. The bump
-                                // precedes the reply below, so the reply's own tick sees the swap.
-                                worker_epoch.fetch_add(1, Ordering::Release);
+                                // Release pairs with the Acquire in `observe_index_change`. The
+                                // canonical generation is published before the reply below, so the
+                                // reply's own tick sees the swap.
+                                worker_epoch
+                                    .store(resolver.shared_index().generation, Ordering::Release);
                             }
                         }
                         // Generic app miss must never rasterize brand artwork:

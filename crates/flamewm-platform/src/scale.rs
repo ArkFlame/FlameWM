@@ -12,6 +12,8 @@ pub const CACHE_GENERATIONS: u64 = 3;
 pub struct ScaleManager {
     scales: BTreeMap<OutputId, u16>,
     cache: BTreeMap<(i32, u16, u64), i32>,
+    /// Snapshot of the canonical icon theme generation
+    /// (`IconLookupIndex::generation`), set from `IconService::theme_generation`.
     theme_generation: u64,
 }
 
@@ -24,11 +26,15 @@ impl ScaleManager {
             .or_insert_with(|| scale_value(logical, scale))
     }
 
+    /// Adopts the canonical theme generation; cache entries keep the
+    /// generation they were computed under, so a change recomputes once and a
+    /// same-generation call stays a hit.
     pub fn set_theme_generation(&mut self, generation: u64) {
         self.theme_generation = generation;
         self.retire_old_generations();
     }
 
+    /// Adopted snapshot of the canonical theme generation.
     #[must_use]
     pub const fn theme_generation(&self) -> u64 {
         self.theme_generation

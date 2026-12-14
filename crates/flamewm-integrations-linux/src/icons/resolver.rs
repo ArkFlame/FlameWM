@@ -76,8 +76,11 @@ impl IconResolver {
         )
     }
 
-    /// Sets the shared index (service seam).
+    /// Sets the shared index (service seam) and adopts its canonical
+    /// [`IconLookupIndex::generation`]. Cache invalidation stays in
+    /// [`IconResolver::notify_theme_changed`], the single purge point.
     pub fn set_shared_index(&mut self, index: std::sync::Arc<IconLookupIndex>) {
+        self.theme_generation = index.generation;
         self.shared_index = index;
     }
 
@@ -132,7 +135,9 @@ impl IconResolver {
         if theme_names == self.theme_names {
             return false;
         }
-        let generation = self.theme_generation.saturating_add(1);
+        // Derive from the canonical index, not the adopted snapshot, so a
+        // worker that already adopted a newer index never reuses its number.
+        let generation = self.shared_index().generation.saturating_add(1);
         let index = std::sync::Arc::new(IconLookupIndex::build(
             &theme_names,
             &self.data_dirs,
@@ -144,11 +149,15 @@ impl IconResolver {
         true
     }
 
+    /// Adopts `theme_generation` and clears the generation-scoped caches once.
+    /// Production callers pass the canonical [`IconLookupIndex::generation`].
     pub fn notify_theme_changed(&mut self, theme_generation: u64) {
         self.theme_generation = theme_generation;
         self.theme_caches.note_generation_bump();
     }
 
+    /// Adopted snapshot of the canonical [`IconLookupIndex::generation`];
+    /// in production it equals `shared_index().generation`.
     #[must_use]
     pub const fn theme_generation(&self) -> u64 {
         self.theme_generation

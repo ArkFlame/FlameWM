@@ -24,12 +24,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Mirror of the shared icon theme generation for [`ParallelIconService::icon_key`],
-/// which stays a static constructor for its existing callers. Written only by
-/// [`ParallelIconService::refresh_theme`] on the UI thread.
+/// Snapshot of the canonical icon theme generation (`IconLookupIndex::generation`)
+/// for [`ParallelIconService::icon_key`], which stays a static constructor for its
+/// existing callers. It crosses the worker boundary into the static key path, so it
+/// is kept as a mirror: written only by the install paths below, from
+/// [`IconService::theme_generation`].
 static THEME_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Current icon theme generation; a change invalidates every projected tile.
+/// Current icon theme generation snapshot; a change invalidates every projected tile.
 pub fn theme_generation() -> u64 {
     THEME_GENERATION.load(Ordering::Acquire)
 }
@@ -252,8 +254,8 @@ impl ParallelIconService {
         }
         self.service.request_theme_change(wanted.clone());
         if let Some(next) = self.service.poll_theme_rebuild() {
-            let generation = self.service.install_theme_index(next);
-            THEME_GENERATION.store(generation, Ordering::Release);
+            self.service.install_theme_index(next);
+            THEME_GENERATION.store(self.service.theme_generation(), Ordering::Release);
         }
         self.service.shared_index().theme_names == wanted
     }
@@ -267,8 +269,8 @@ impl ParallelIconService {
         let Some(next) = self.service.poll_theme_rebuild() else {
             return false;
         };
-        let generation = self.service.install_theme_index(next);
-        THEME_GENERATION.store(generation, Ordering::Release);
+        self.service.install_theme_index(next);
+        THEME_GENERATION.store(self.service.theme_generation(), Ordering::Release);
         true
     }
 
@@ -332,6 +334,7 @@ impl ParallelIconService {
         }
         // The theme watch runs once per `sync_document`; `project_slots` only projects tiles
         // whose inputs changed, so a redundant per-row check would be paid on every changed tile.
+        // `THEME_GENERATION` is the canonical generation snapshot, so the key compares one number.
         let key = Self::icon_key_scaled(kind, icon_override, scale);
         match self.service.cached(&key) {
             Some(Ok(raster)) => apply_raster(document, index, kind, raster)?,
