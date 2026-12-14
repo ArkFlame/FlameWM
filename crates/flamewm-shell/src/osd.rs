@@ -99,6 +99,34 @@ impl Level {
             format!("{}%", self.volume)
         }
     }
+
+    /// Same text as [`Level::label`], written into `buf` instead of a fresh `String`: the OSD
+    /// paints on every key repeat, so it formats into stack storage and hands the document a
+    /// borrow, which only copies when the text actually changed. `buf` is four bytes, enough for
+    /// `"255%"` (the largest `u8` volume plus the percent sign).
+    fn label_ref(self, buf: &mut [u8; 4]) -> &str {
+        if self.muted {
+            return "Muted";
+        }
+        let mut value = u32::from(self.volume);
+        let mut divisor = 100;
+        let mut len = 0;
+        let mut started = false;
+        for _ in 0..3 {
+            let digit = (value / divisor) as u8;
+            value %= divisor;
+            if digit != 0 || started || divisor == 1 {
+                buf[len] = b'0' + digit;
+                len += 1;
+                started = true;
+            }
+            divisor /= 10;
+        }
+        buf[len] = b'%';
+        len += 1;
+        // Only ASCII digits and '%' were written, so the slice is valid UTF-8.
+        std::str::from_utf8(&buf[..len]).unwrap_or("")
+    }
 }
 
 /// One output as the OSD sees it: geometry, shell scale, and identity flags.
@@ -690,7 +718,8 @@ fn paint(
         Some(_) => {}
     }
     document.size("osd-fill", level.fill_width() as f32, TRACK_H as f32)?;
-    document.text("osd-text", level.label())
+    let mut label = [0u8; 4];
+    document.text_ref("osd-text", level.label_ref(&mut label))
 }
 
 /// Writes the three glyph visibilities as one group: exactly one is shown.
