@@ -24,7 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -67,10 +67,17 @@ const LISTING_QUEUE: usize = 64;
 const STDERR_CAP: usize = 64 << 10;
 /// Longest a tool probe may run before it is killed and treated as absent. A real binary answers
 /// a bare invocation (help text) far sooner; the bound exists so a hung or fake binary on `PATH`
-/// cannot block the caller forever — `find_tool` has no cancel token, and its `OnceLock` would
+/// cannot block the caller forever — `find_tool` has no cancel token, and its cache lock would
 /// also park every other thread waiting on the same probe. Two seconds per name (both names
-/// hung: four, plus one poll interval of overshoot) is the worst case, paid once per process.
+/// hung: four, plus one poll interval of overshoot) is the worst case for one probe round.
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a missing-tool result stays cached before the next call probes again. Caching the
+/// absence forever (the old `OnceLock<Option<_>>`) meant installing `p7zip` or fixing `PATH`
+/// while the process stayed open left every operation `Unsupported` until restart. Five seconds
+/// bounds the wasted re-probes (at most one spawn failure per name per window when the tool is
+/// genuinely absent) while picking a newly installed tool up promptly; a `PATH` change reprobes
+/// immediately regardless of this TTL, and a found tool stays cached until `PATH` changes.
+const TOOL_MISSING_TTL: Duration = Duration::from_secs(5);
 
 /// Probes one candidate name: spawns it bare (as `status()` did), then poll-waits like
 /// `run_capped` does. Any exit — success or not — counts as present, matching the old
@@ -111,16 +118,36 @@ fn tool_present(name: &str) -> bool {
 }
 
 /// Finds the first 7z binary on `PATH`. A missing tool is a clear error, never a silent fallback.
-/// The probe runs once per process: listing, extraction and creation all reuse the result.
+/// Listing, extraction and creation share one cache keyed by the current `PATH` value: a found
+/// tool is reused until `PATH` changes, and a missing tool is reused only for
+/// [`TOOL_MISSING_TTL`] so installing the tool or fixing `PATH` recovers without a restart. The
+/// lock is held across the probe so concurrent callers share one probe round instead of racing
+/// to spawn duplicates; a poisoned lock is recovered rather than failing every later call.
 fn find_tool() -> Result<PathBuf> {
-    static TOOL: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    TOOL.get_or_init(|| {
-        TOOL_NAMES
-            .iter()
-            .find_map(|name| tool_present(name).then(|| PathBuf::from(*name)))
-    })
-    .clone()
-    .ok_or_else(|| ArchiveError::Unsupported("7z archives need 7zz or 7z on PATH".to_owned()))
+    static TOOL: Mutex<Option<(OsString, Option<PathBuf>, Instant)>> = Mutex::new(None);
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let mut cache = TOOL.lock().unwrap_or_else(|poison| poison.into_inner());
+    // Outer `Some` = a reusable cached answer (inner `None` = tool missing, still within TTL).
+    let reusable = match cache.as_ref() {
+        Some((cached_path, cached, probed_at))
+            if *cached_path == path_env
+                && (cached.is_some() || probed_at.elapsed() < TOOL_MISSING_TTL) =>
+        {
+            Some(cached.clone())
+        }
+        _ => None,
+    };
+    let found = match reusable {
+        Some(cached) => cached,
+        None => {
+            let probed = TOOL_NAMES
+                .iter()
+                .find_map(|name| tool_present(name).then(|| PathBuf::from(*name)));
+            *cache = Some((path_env, probed.clone(), Instant::now()));
+            probed
+        }
+    };
+    found.ok_or_else(|| ArchiveError::Unsupported("7z archives need 7zz or 7z on PATH".to_owned()))
 }
 
 /// Output of one tool run: the first `stdout_cap` bytes of stdout, and whether more was produced.
