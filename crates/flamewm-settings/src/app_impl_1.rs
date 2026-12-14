@@ -8,10 +8,14 @@ const DEFAULTS_MIME_SLOTS: usize = 4;
 const DEFAULTS_CHOICE_SLOTS: usize = 6;
 const DEFAULTS_GROUP_SLOTS: usize = crate::default_apps_page::GROUPS.len();
 
+/// Clamps a MIME row to `mime_count`, falling back to the primary row 0 when out of range.
+fn clamp_mime_row(row: usize, mime_count: usize) -> usize {
+    if row < mime_count { row } else { 0 }
+}
+
 /// Selected MIME row of group `slot`, clamped to `mime_count` (primary is row 0).
 fn selected_mime(rows: &[usize; DEFAULTS_GROUP_SLOTS], slot: usize, mime_count: usize) -> usize {
-    let selected = rows.get(slot).copied().unwrap_or(0);
-    if selected < mime_count { selected } else { 0 }
+    clamp_mime_row(rows.get(slot).copied().unwrap_or(0), mime_count)
 }
 
 /// Queues `value` as the latest write for `key`, replacing any earlier unacknowledged value.
@@ -1687,8 +1691,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.xdg_cache.borrow_mut().clear();
             }
             SettingsAction::DefaultMimeSelect { slot, mime_slot } => {
+                // Validate against the live selector now, so an out-of-range row is never stored
+                // even before the next settle normalizes it. An unavailable selector keeps the
+                // row: there is no MIME count to clamp against, and settle re-checks later.
+                let mime_count = self
+                    .xdg_cache
+                    .borrow_mut()
+                    .defaults_selectors()
+                    .get(slot)
+                    .and_then(|selector| selector.as_ref().ok())
+                    .map(|group| group.mimes.len());
                 if let Some(row) = self.selected_mime.get_mut(slot) {
-                    *row = mime_slot;
+                    *row = mime_count.map_or(mime_slot, |count| clamp_mime_row(mime_slot, count));
                 }
             }
             SettingsAction::DefaultGroupScope(slot) => {
