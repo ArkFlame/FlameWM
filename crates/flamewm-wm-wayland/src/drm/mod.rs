@@ -2606,6 +2606,7 @@ fn arm_fence_repaint(
     let crtc = u32::from(out.crtc);
     let generation = out.generation;
     let again = Rc::clone(drm);
+    let idle_drm = Rc::clone(drm);
     match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
         let Ok(mut d) = again.try_borrow_mut() else {
             // Keep the source alive: its token stays recorded until it actually fires.
@@ -2640,6 +2641,14 @@ fn arm_fence_repaint(
                 out.output.name()
             );
             out.frames.defer_sync(0, &out.flips);
+            // The retry timer is armed only by a paint tail, and with no flip in flight no
+            // vblank will ever cause that paint: the debt above would strand until unrelated
+            // input. An idle callback needs no new source, so it cannot fail the way the timer
+            // just did; it runs the owed `render_all` after this dispatch, whose tail arms the
+            // bounded retry. With a flip in flight its vblank causes that paint instead.
+            if out.flips.is_empty() {
+                handle.insert_idle(move |state| render_all(state, &idle_drm));
+            }
         }
     }
 }
