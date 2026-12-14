@@ -750,6 +750,14 @@ fn project_start_power(
 
 type StartHighlight = flamewm_shell_core::selection::Highlight;
 
+/// Whether a document error is the `require_node` rejection of an absent node
+/// (`"no node with id '<id>'"`). Mirrors the app layer's helper in
+/// `app/start_view.rs`; duplicated here because the delta helpers live in
+/// this module and must not reach into the app module.
+fn is_missing_node_error(message: &str) -> bool {
+    message.starts_with("no node with id '")
+}
+
 /// Paints one row from the projection-owned style: hover wash, keyboard
 /// fill plus ring, or a full clear (fill and ring) when `highlight` is `None`.
 fn paint_start_row(
@@ -757,14 +765,41 @@ fn paint_start_row(
     node_id: &str,
     highlight: Option<StartHighlight>,
 ) -> Result<(), String> {
+    paint_start_row_inner(document, node_id, highlight, false)
+}
+
+/// [`paint_start_row`] with optional tolerance for a missing node on the
+/// *clear* writes only. When `tolerate_missing_clear` is set and
+/// `highlight` is `None`, each clear write (background, then border) that
+/// fails with the missing-node rejection is treated as already-clear and
+/// the next write still runs (it fails the same way and is likewise
+/// tolerated); any other error propagates. Paints (`Some`) always
+/// propagate every error, so a caller that stores the painted highlight
+/// only on `Ok` never records an unpainted row.
+fn paint_start_row_inner(
+    document: &mut impl UiDocumentAccess,
+    node_id: &str,
+    highlight: Option<StartHighlight>,
+    tolerate_missing_clear: bool,
+) -> Result<(), String> {
+    let tolerate = tolerate_missing_clear && highlight.is_none();
     let fill = crate::projection::start_row_fill(highlight).unwrap_or(UiColor {
         a: 0,
         ..crate::projection::task_accent()
     });
-    document.background(node_id, fill)?;
-    match crate::projection::start_row_ring(highlight) {
+    match document.background(node_id, fill) {
+        Ok(()) => {}
+        Err(error) if tolerate && is_missing_node_error(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let border = match crate::projection::start_row_ring(highlight) {
         Some(ring) => document.border(node_id, ring),
         None => document.border_clear(node_id),
+    };
+    match border {
+        Ok(()) => Ok(()),
+        Err(error) if tolerate && is_missing_node_error(&error) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -775,9 +810,20 @@ fn paint_start_slot(
     slot_id: &mut String,
     highlight: Option<StartHighlight>,
 ) -> Result<(), String> {
+    paint_start_slot_inner(document, index, slot_id, highlight, false)
+}
+
+/// [`paint_start_slot`] with the clear-tolerance of [`paint_start_row_inner`].
+fn paint_start_slot_inner(
+    document: &mut impl UiDocumentAccess,
+    index: usize,
+    slot_id: &mut String,
+    highlight: Option<StartHighlight>,
+    tolerate_missing_clear: bool,
+) -> Result<(), String> {
     slot_id.clear();
     let _ = write!(slot_id, "start-app-slot-{}", index + 1);
-    paint_start_row(document, slot_id, highlight)
+    paint_start_row_inner(document, slot_id, highlight, tolerate_missing_clear)
 }
 
 /// Paints the highlighted Start row (keyboard or hover); every other row is cleared.
@@ -846,7 +892,10 @@ pub fn project_start_highlight_delta(
     }
     let mut slot_id = String::with_capacity("start-app-slot-".len() + 2);
     if let Some(previous) = previous.filter(|index| Some(*index) != next_index) {
-        paint_start_slot(document, previous, &mut slot_id, None)?;
+        // Clear-only tolerance: the previous row's node may be absent after a
+        // document rewrite, in which case there is no stale fill to clear and
+        // the paint of the next row must still run. The paint below is strict.
+        paint_start_slot_inner(document, previous, &mut slot_id, None, true)?;
     }
     if let Some(index) = next_index {
         paint_start_slot(document, index, &mut slot_id, next)?;
@@ -909,7 +958,10 @@ pub fn project_start_session_delta(
     }
     if let Some(previous) = previous_index.filter(|index| Some(*index) != next_index) {
         if let Some(node_id) = START_SESSION_ROWS.get(previous) {
-            paint_start_row(document, node_id, None)?;
+            // Clear-only tolerance, as in `project_start_highlight_delta`:
+            // a missing previous node reads as already-clear; the strict
+            // paint of the next row below still propagates its errors.
+            paint_start_row_inner(document, node_id, None, true)?;
         }
     }
     if let Some(index) = next_index {
