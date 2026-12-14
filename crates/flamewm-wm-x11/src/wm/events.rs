@@ -104,7 +104,15 @@ impl<C: Connection> Wm<'_, C> {
             Event::MotionNotify(event) if event.event == self.screen().root => {}
             Event::MotionNotify(event) => self.handle_motion(event)?,
             Event::PropertyNotify(event) => {
-                self.forget_opacity_verdict(event.window, event.atom);
+                // `forget_opacity_verdict` is a no-op when no verdict is cached and the
+                // frame is not unredirected; repeated opacity rewrites skip its lookups.
+                if self
+                    .clients
+                    .get(&event.window)
+                    .is_some_and(|state| state.opaque_verdict.is_some() || state.unredirected)
+                {
+                    self.forget_opacity_verdict(event.window, event.atom);
+                }
                 self.handle_property(event.window, event.atom)?
             }
             // The WM owns the client's corner mask; a client that shapes itself must not keep it.
@@ -652,12 +660,19 @@ impl<C: Connection> Wm<'_, C> {
             && let Some(state) = self.clients.get(&window)
         {
             // The input flag can flip at runtime; the focus path re-reads it on next use.
-            state.input_hint.set(None);
+            // Already invalidated (`None`): clearing again changes nothing.
+            if state.input_hint.get().is_some() {
+                state.input_hint.set(None);
+            }
         }
         if atom == self.atoms.wm_protocols {
             // A client can add/remove WM_DELETE_WINDOW or WM_TAKE_FOCUS at runtime.
             if let Some(state) = self.clients.get(&window) {
-                state.protocols.borrow_mut().take();
+                // Already invalidated (`None`): taking again changes nothing.
+                let cached = state.protocols.borrow().is_some();
+                if cached {
+                    state.protocols.borrow_mut().take();
+                }
             }
             return Ok(());
         }
