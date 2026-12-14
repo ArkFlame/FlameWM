@@ -305,6 +305,13 @@ pub struct RuntimeDocument {
     /// Cached `(font_revision, font_layout_stamp)` pair. `None` until the first stamp or after
     /// `continue_counters_from` resets it. Clone copies it together with `font_revision`
     /// (derived `Clone`), so a clone shares the stamp value only while the revision matches.
+    /// Thread confinement is unchanged by this cache: `live_viewport` above is already a
+    /// `Cell` and `layout_patch`/`layout_memo`/`layout_font_state` are `RefCell`s, so
+    /// `RuntimeDocument` was already `!Sync`; a `Cell<Option<(u64, u64)>>` is `Send`, so
+    /// `Send` is unchanged too. Every production write to a stamp input (`ui_font_family`,
+    /// `ui_font_size_offset`, `ui_font_bold`, `ui_scale`, `text_families`) goes through a
+    /// setter that calls `bump_font_revision`; `new`/`continue_counters_from` start from a
+    /// reset cache. Do not add `Arc`/`Mutex` sharing of a document to rely on `Sync`.
     font_stamp_cache: std::cell::Cell<Option<(u64, u64)>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
     pub(super) id_index: Vec<u32>,
