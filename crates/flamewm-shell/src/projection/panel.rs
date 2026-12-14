@@ -1451,17 +1451,24 @@ thread_local! {
 /// (needed edge at most 64 for any sane factor) the cap is the legacy 64 px
 /// bound, while a higher device scale may raster up to 256 px instead of
 /// being clamped back to a blurry 64 px. A non-finite or non-positive
-/// factor or device scale falls back to the reference factor.
+/// factor or device scale falls back to the reference factor. Finite but
+/// out-of-range inputs are clamped before the multiply to the ranges their
+/// producers actually emit: `panel_ui_scale` yields 1.0..=2.0 (100..=200%
+/// in steps of 5, otherwise 100%) and `scale_for_height` yields
+/// `MIN_SCALE..=MAX_SCALE`, so a bogus output snapshot (e.g. a hotplug
+/// scale of 0 or a huge value) cannot saturate the `u32` cast or inflate
+/// the raster/cache key; the largest legitimate edge is
+/// 17 * 1.65 * 2.0 = 56.1 px, under the 64 px cap.
 #[must_use]
 fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     let factor = if factor.is_finite() && factor > 0.0 {
-        factor
+        factor.clamp(crate::taskbar_scale::MIN_SCALE, crate::taskbar_scale::MAX_SCALE)
     } else {
         1.0
     };
     let output_scale = f32::from_bits(device_scale_bits);
     let output_scale = if output_scale.is_finite() && output_scale > 0.0 {
-        output_scale
+        output_scale.clamp(1.0, 2.0)
     } else {
         1.0
     };
