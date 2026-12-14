@@ -642,8 +642,25 @@ impl SurfaceRuntime {
         surface: SurfaceHandle,
         apply: impl FnOnce(&mut UiDocumentView<'_>) -> Result<R, String>,
     ) -> Result<R, UiBackendError> {
-        let document = self.document_mut(surface)?;
-        apply(&mut UiDocumentView::from_runtime(document, None)).map_err(UiBackendError::Document)
+        let result = {
+            let document = self.document_mut(surface)?;
+            apply(&mut UiDocumentView::from_runtime(document, None))
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                // The closure may have mutated the document before failing.
+                // Setter writes bump the revisions in `LayoutKey`, but the
+                // view also exposes the raw document (`runtime_document`),
+                // whose direct field writes bump nothing, so do not rely on
+                // revision self-invalidation here: drop only the layout memo
+                // (the live branch of `invalidate_memo_after_query_error`
+                // keeps `requested_geometry` and leaves `mirror_prune_dirty`
+                // alone). The next layout query recomputes once.
+                self.invalidate_memo_after_query_error(surface);
+                Err(UiBackendError::Document(error))
+            }
+        }
     }
 
     pub(crate) fn document_mut(
