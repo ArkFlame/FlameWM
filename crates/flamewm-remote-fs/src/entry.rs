@@ -95,9 +95,23 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
         // the byte length of its target, and distinct splits give distinct target lengths, so
         // at most one split can match `size`. Pick that one; when none matches (a server
         // reporting some other size) keep the historical first-split reading.
+        //
+        // The byte-length proof assumes `name_raw` is the exact `ls` output. Callers that
+        // lossy-convert the listing bytes (`String::from_utf8_lossy` in `client.rs`) replace
+        // each invalid sequence with U+FFFD (3 bytes), inflating the measured target length:
+        // a non-true later split can then spuriously equal `size`. A genuine U+FFFD in a name
+        // is indistinguishable from that conversion at this `&str` layer, so suspect rows skip
+        // the size match and keep the first-split reading. Their reconstructed `name` also
+        // cannot equal the actual non-UTF8 remote name, so opening one fails not-found rather
+        // than silently following the link; the residual collision is a distinct remote file
+        // literally named with U+FFFD, which only a byte-preserving parse upstream can exclude.
         let mut chosen = None;
         let mut start = 0;
-        while let Some(rel) = name_raw[start..].find(" -> ") {
+        let lossy_suspect = name_raw.contains('\u{FFFD}');
+        while !lossy_suspect {
+            let Some(rel) = name_raw[start..].find(" -> ") else {
+                break;
+            };
             let idx = start + rel;
             if name_raw[idx + 4..].len() as u64 == size {
                 chosen = Some(idx);
