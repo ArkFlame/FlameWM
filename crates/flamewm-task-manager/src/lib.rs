@@ -406,10 +406,18 @@ pub fn run() -> Result<(), String> {
             // Detached on purpose: joining this thread would reintroduce the
             // unbounded connect wait. A refused spawn drops `reply_tx`, so the
             // receive below fails at once instead of waiting out the budget.
+            // `try_send`, mirroring the snapshot send below: this is the only
+            // send on a capacity-1 channel whose receiver lives in the outer
+            // thread, so while that receiver is alive the slot is empty and
+            // the send succeeds exactly as a blocking `send` would; if the
+            // outer thread has already timed out and dropped the receiver
+            // (or the slot were somehow full), the reply is best-effort —
+            // the painted defaults stay — and this detached thread exits
+            // instead of parking forever on a channel nobody will drain.
             let _ = std::thread::Builder::new()
                 .name("flamewm-taskmgr-settings-io".into())
                 .spawn(move || {
-                    let _ = reply_tx.send(initial_settings());
+                    let _ = reply_tx.try_send(initial_settings());
                 });
             // An inner-thread panic disconnects `reply_rx`, so the defaults
             // below already take the normal send+wake path. This guard covers
