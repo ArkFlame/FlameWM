@@ -105,6 +105,81 @@ pub fn entry_batch(
     Ok((entries, total))
 }
 
+/// Internal stop signal when the batch sink reports it no longer wants entries.
+const STREAM_STOP: &str = "\0flamewm-archiver-stream-stop";
+
+/// Streams every entry of `archive` in one pass, handing `sink` bounded batches of at
+/// most `limit` entries with the offset each batch starts at. Returns the total entry
+/// count, known only once the pass reaches the end of the archive. This is the window's
+/// listing path: a compressed tar is decoded through exactly once instead of being
+/// rescanned from the start for every load-more batch. `sink` returning `false` stops
+/// the walk early (the receiver is gone). The 7z core has no streaming reader, so that
+/// format falls back to its bounded `list`, chopped into the same batch sizes here.
+pub fn stream_entry_batches<F: FnMut(usize, Vec<Entry>) -> bool>(
+    archive: &Path,
+    limit: usize,
+    mut sink: F,
+) -> flamewm_archiver::Result<usize> {
+    let limit = limit.max(1);
+    if Format::detect(archive)? == Format::SevenZ {
+        let all = list(archive)?;
+        let total = all.len();
+        let mut offset = 0_usize;
+        let mut iter = all.into_iter();
+        loop {
+            let batch: Vec<Entry> = iter.by_ref().take(limit).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let len = batch.len();
+            let cont = sink(offset, batch);
+            offset += len;
+            if !cont {
+                break;
+            }
+        }
+        return Ok(total);
+    }
+    let mut batch: Vec<Entry> = Vec::with_capacity(limit);
+    let mut seen = 0_usize;
+    let mut next_offset = 0_usize;
+    let mut stopped = false;
+    let scanned = visit(archive, |entry, _| {
+        seen += 1;
+        if seen > MAX_LISTED_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_LISTED_ENTRIES} entries"
+            )));
+        }
+        batch.push(entry);
+        if batch.len() >= limit {
+            let taken = std::mem::take(&mut batch);
+            let len = taken.len();
+            let cont = sink(next_offset, taken);
+            next_offset += len;
+            if !cont {
+                stopped = true;
+                return Err(ArchiveError::Unsupported(STREAM_STOP.to_owned()));
+            }
+        }
+        Ok(())
+    });
+    if stopped && matches!(&scanned, Err(ArchiveError::Unsupported(text)) if text == STREAM_STOP) {
+        return Ok(seen);
+    }
+    scanned?;
+    if !batch.is_empty() {
+        let taken = std::mem::take(&mut batch);
+        let len = taken.len();
+        if !sink(next_offset, taken) {
+            return Ok(seen);
+        }
+        next_offset += len;
+    }
+    debug_assert_eq!(next_offset, seen);
+    Ok(seen)
+}
+
 /// Formatted lines for one streamed batch of `archive`; see [`entry_batch`].
 pub fn listing_batch(
     archive: &Path,

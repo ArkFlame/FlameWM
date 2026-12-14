@@ -151,10 +151,11 @@ thread_local! {
     static ROW_TEXT: RefCell<Vec<Option<RowText>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Paging bookkeeping for the loaded prefix in `App::entries`: the archive's exact total
-/// (counted by the first streaming scan, retained entries stay bounded) and whether a
-/// load-more batch is in flight. Keyed by archive path like the other paint caches, so a
-/// stale batch for a replaced archive cannot claim the new one's counts.
+/// Paging bookkeeping for the loaded prefix in `App::entries`: the entry count loaded
+/// so far (exact once the single streaming pass reaches the end) and whether that pass
+/// is still in flight. Batches stay bounded at `LISTING_BATCH`; retained entries grow
+/// to the full listing as the pass delivers them. Keyed by archive path like the other
+/// paint caches, so a stale batch for a replaced archive cannot claim the new counts.
 struct ListingState {
     archive: PathBuf,
     total: usize,
@@ -308,13 +309,20 @@ enum Reply {
         archive: PathBuf,
         result: Result<Vec<Entry>, String>,
     },
-    /// One streamed batch: `offset` entries were already loaded when it was requested
-    /// (0 for the first batch, which replaces the listing) and `total` is the archive's
-    /// full entry count, so paging never needs every entry retained.
+    /// One batch of the single streaming pass started by `App::open`: `offset` entries
+    /// were already loaded when it was sent (0 for the first batch, which replaces the
+    /// listing) and `total` is the count loaded so far, a lower bound that grows until
+    /// `ListingDone` reports the archive's exact entry count.
     ListedBatch {
         archive: PathBuf,
         offset: usize,
         entries: Vec<Entry>,
+        total: usize,
+    },
+    /// End-of-archive sentinel for the streaming pass: `total` is the exact entry
+    /// count, known only now that the single pass has walked the whole archive.
+    ListingDone {
+        archive: PathBuf,
         total: usize,
     },
     /// A load-more batch failed; the loaded prefix stays usable.
@@ -481,18 +489,40 @@ impl App {
             .spawn(move || {
                 flamewm_integrations_linux::background::lower_current_thread();
                 let mut wake = wake;
-                // First batch only, with the exact total from the same streaming pass:
-                // later batches stream in from `App::ensure_loaded` on page turns.
-                let reply = match crate::entry_batch(&archive, 0, crate::LISTING_BATCH, true) {
-                    Ok((entries, total)) => Reply::ListedBatch {
-                        archive: archive.clone(),
-                        offset: 0,
-                        entries,
-                        total,
+                // One streaming pass for the whole listing: batches of LISTING_BATCH
+                // go out over the reply channel as the walk reaches them, then a
+                // ListingDone sentinel carries the exact total. A compressed tar is
+                // decoded through once instead of once per load-more batch.
+                let mut sent_any = false;
+                let result = crate::stream_entry_batches(
+                    &archive,
+                    crate::LISTING_BATCH,
+                    |offset, entries| {
+                        let total = offset + entries.len();
+                        sent_any = true;
+                        let sent = tx
+                            .send(Reply::ListedBatch {
+                                archive: archive.clone(),
+                                offset,
+                                entries,
+                                total,
+                            })
+                            .is_ok();
+                        if sent {
+                            let _ = wake.write(&[1]);
+                        }
+                        sent
                     },
-                    Err(error) => Reply::Listed {
+                );
+                let reply = match result {
+                    Ok(total) => Reply::ListingDone { archive, total },
+                    Err(error) if !sent_any => Reply::Listed {
                         archive: archive.clone(),
                         result: Err(error.to_string()),
+                    },
+                    Err(error) => Reply::LoadFailed {
+                        archive: archive.clone(),
+                        error: error.to_string(),
                     },
                 };
                 if tx.send(reply).is_ok() {
@@ -712,7 +742,7 @@ impl App {
             "home" => self.page = 0,
             "end" => {
                 self.page = self.pages().saturating_sub(1);
-                // One batch per press: repeated End walks the loaded prefix to the total.
+                // The streaming pass is already walking toward the total on its own.
                 self.ensure_loaded(self.known_total());
             }
             _ => {}
@@ -737,13 +767,14 @@ impl App {
         } else if !forward && self.page > 0 {
             self.page -= 1;
         }
-        // The new page may sit past the loaded prefix; stream the next batch for it.
+        // The new page may sit past the loaded prefix; the stream will reach it.
         let need = (self.page + 1) * self.layout.rows;
         self.ensure_loaded(need);
     }
 
-    /// Exact entry count from the first batch scan, falling back to the loaded prefix
-    /// while none has arrived (or a fixture replaced `entries` directly).
+    /// Entry count loaded so far (exact once the streaming pass sends its
+    /// `ListingDone`), falling back to the loaded prefix while none has arrived
+    /// (or a fixture replaced `entries` directly).
     fn known_total(&self) -> usize {
         listing_state_for(self.archive.as_deref()).map_or(self.entries.len(), |(total, _)| total)
     }
@@ -752,50 +783,11 @@ impl App {
         self.known_total().div_ceil(self.layout.rows).max(1)
     }
 
-    /// Streams the next batch when `need` entries are not loaded yet. One batch in flight
-    /// at a time; selection indices stay valid because batches only append.
-    fn ensure_loaded(&mut self, need: usize) {
-        let Some(archive) = self.archive.clone() else {
-            return;
-        };
-        let loaded = self.entries.len();
-        let (total, loading) = listing_state_for(Some(&archive)).unwrap_or((loaded, false));
-        if loaded >= need || loading || loaded >= total {
-            return;
-        }
-        set_listing_state(&archive, total, true);
-        let Ok(wake) = self.wake.try_clone() else {
-            set_listing_state(&archive, total, false);
-            return;
-        };
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-archiver-list-more".into())
-            .spawn(move || {
-                flamewm_integrations_linux::background::lower_current_thread();
-                let mut wake = wake;
-                let reply = match crate::entry_batch(&archive, loaded, crate::LISTING_BATCH, false)
-                {
-                    Ok((entries, _scanned)) => Reply::ListedBatch {
-                        archive: archive.clone(),
-                        offset: loaded,
-                        entries,
-                        total,
-                    },
-                    Err(error) => Reply::LoadFailed {
-                        archive: archive.clone(),
-                        error: error.to_string(),
-                    },
-                };
-                if tx.send(reply).is_ok() {
-                    let _ = wake.write(&[1]);
-                }
-            });
-        if let Err(error) = spawned {
-            set_listing_state(&archive, total, false);
-            self.set_status(format!("Cannot load more: {error}"), true);
-        }
-    }
+    /// Paging needs no demand signal any more: `App::open`'s single streaming pass
+    /// delivers every batch until its `ListingDone` sentinel, so the loaded prefix
+    /// only ever grows on its own. Kept as the call sites' hook so a later demand
+    /// signal (backpressure, resume after `LoadFailed`) has one place to live.
+    fn ensure_loaded(&mut self, _need: usize) {}
 
     /// Applies a window size. A shorter list can leave the page past the last one, so it is clamped.
     fn resize(&mut self, width: u32, height: u32) {
@@ -853,14 +845,10 @@ impl App {
                 if self.archive.as_deref() != Some(archive.as_path()) {
                     return;
                 }
-                set_listing_state(&archive, total, false);
+                // Still streaming: `total` is only the count loaded so far and the
+                // ListingDone sentinel clears `loading` with the exact count.
+                set_listing_state(&archive, total, true);
                 if offset == 0 {
-                    let text = if total == 0 {
-                        String::from("Empty archive")
-                    } else {
-                        format!("{total} entries")
-                    };
-                    self.set_status(text, false);
                     self.entries = batch;
                     self.selected.clear();
                     self.page = 0;
@@ -868,7 +856,22 @@ impl App {
                     self.entries.extend(batch);
                 }
                 // A batch whose offset no longer matches the prefix is stale; dropping
-                // it keeps indices aligned, and the next page turn re-requests it.
+                // it keeps indices aligned with the streamed prefix.
+            }
+            Reply::ListingDone { archive, total } => {
+                if self.archive.as_deref() != Some(archive.as_path()) {
+                    return;
+                }
+                set_listing_state(&archive, total, false);
+                if total == 0 {
+                    // No batch ever arrived to replace the previous listing.
+                    self.entries.clear();
+                    self.selected.clear();
+                    self.page = 0;
+                    self.set_status("Empty archive", false);
+                } else {
+                    self.set_status(format!("{total} entries"), false);
+                }
             }
             Reply::LoadFailed { archive, error } => {
                 if self.archive.as_deref() != Some(archive.as_path()) {
