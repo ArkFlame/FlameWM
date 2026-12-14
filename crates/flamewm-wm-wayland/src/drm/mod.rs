@@ -2966,6 +2966,8 @@ impl Drm {
         #[cfg(feature = "multi-gpu")]
         {
             self.gpu.invalidate();
+            // The pool is gone with the session: cached cross-GPU MultiTextures belonged to it.
+            crate::dmabuf::invalidate_cache();
             // Logind revoked render cards with the session: give them back now and take fresh ones
             // on the next active paint. A stale GBM clone must never survive a VT switch.
             self.render_nodes.clear();
@@ -3060,6 +3062,7 @@ impl Drm {
             let first_signature = self.surface_signature == 0;
             let changed = self.surface_signature != 0 && signature != self.surface_signature;
             self.surface_signature = signature;
+            let pool_generation = self.gpu.generation();
             render::multi_gpu::refresh(
                 &mut self.gpu,
                 &mut self.render_nodes,
@@ -3070,6 +3073,11 @@ impl Drm {
                 true,
                 changed,
             );
+            // `refresh` invalidates the pool on a topology change or a lost node, and a successful
+            // build installs a new one: either changes the render node under cached imports.
+            if self.gpu.generation() != pool_generation {
+                crate::dmabuf::invalidate_cache();
+            }
             // The offload tranche needs the pool's render node, so it is installed once the pool exists
             // and again whenever the surface set changes (audit S3).
             #[cfg(feature = "multi-gpu")]
@@ -4606,6 +4614,8 @@ impl Drm {
             if offload_failed {
                 self.gpu.note_offload_failure(Instant::now());
                 self.render_nodes.clear();
+                // The pool was dropped: its cached cross-GPU MultiTextures must not be reused.
+                crate::dmabuf::invalidate_cache();
             }
             if !offload_painted {
                 render_and_record!(&mut self.renderer, elements);

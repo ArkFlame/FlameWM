@@ -263,6 +263,12 @@ fn lock_import_state() -> MutexGuard<'static, ImportState> {
 
 /// Drops every cached texture and fences late imports from the previous renderer device. Called
 /// when the EGL/renderer setup changes or the render node is refreshed.
+///
+/// Pairing invariant: `epoch` is the cache-side twin of `GpuRuntime::generation`. A `MultiTexture`
+/// is keyed by the Glow main device and the copy format, not by the pool that produced it, so every
+/// pool invalidation or rebuild that can change the render node must fence this cache as well.
+/// Clearing is idempotent: a second call only empties already-empty maps and bumps the epoch again,
+/// which is harmless because keys carry the epoch they were imported under.
 pub fn invalidate_cache() {
     let mut state = lock_import_state();
     state.epoch = state.epoch.wrapping_add(1);
