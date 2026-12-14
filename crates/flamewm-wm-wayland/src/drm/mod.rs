@@ -1933,7 +1933,7 @@ impl SceneCache {
                 .iter()
                 .zip(&state.layout_outputs)
                 .zip(&state.pointer_layout)
-                .all(|((saved_name, saved_rect), (name, rect))| {
+                .all(|(((saved_name, saved_rect), name), rect)| {
                     saved_name == name && saved_rect == rect
                 })
             && self
