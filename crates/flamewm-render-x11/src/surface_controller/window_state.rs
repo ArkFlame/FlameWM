@@ -1,5 +1,22 @@
 use super::*;
 
+/// Unmaps a popup and resets the shown/slide latch shared by every close path.
+/// Callers keep their own grab, slide, overlay and backbuffer cleanup in order.
+pub(super) fn unmap_and_reset(display: *mut Display, instance: &mut SurfaceInstance) {
+    unsafe {
+        // Immediate-close unmap is teardown-style fire-and-forget: no
+        // retained-state gate downstream depends on its status here.
+        // Requests are ordered, so a present after XUnmapWindow draws into
+        // an unmapped window: the server discards it unless backing store
+        // retains it, and this crate never reads that back. The flush is
+        // what submits the unmap; both close paths flush the same way.
+        XUnmapWindow(display, instance.app.window);
+        XFlush(display);
+    }
+    instance.shown = false;
+    instance.slide_drawn = None;
+}
+
 impl SurfaceController {
     /// Releases this popup's pointer grab and restores focus. Idempotent.
     pub(super) fn release_grab(&mut self, id: SurfaceId) -> Result<(), String> {
@@ -95,12 +112,7 @@ impl SurfaceController {
         self.release_grab(id)?;
         self.slides.cancel(key);
         let instance = self.instance_mut(id)?;
-        unsafe {
-            XUnmapWindow(display, instance.app.window);
-            XFlush(display);
-        }
-        instance.shown = false;
-        instance.slide_drawn = None;
+        unmap_and_reset(display, instance);
         // A popup closed mid-flight never reaches the landing that consumes `grab_pending`
         // (`slides.cancel` above drops that flight), so clear it or the next open grabs unasked.
         instance.grab_pending = false;

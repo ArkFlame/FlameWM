@@ -1,3 +1,4 @@
+use super::window_state::unmap_and_reset;
 use super::*;
 
 impl SurfaceController {
@@ -223,20 +224,9 @@ impl SurfaceController {
             id,
             &mut instance.app,
         );
-        unsafe {
-            // Immediate-close unmap is teardown-style fire-and-forget: no
-            // retained-state gate downstream depends on its status here.
-            // Requests are ordered, so a present after XUnmapWindow draws into
-            // an unmapped window: the server discards it unless backing store
-            // retains it, and this crate never reads that back. The flush is
-            // what submits the unmap; `hide_now` flushes the same way.
-            XUnmapWindow(display, instance.app.window);
-            XFlush(display);
-        }
         // The popup is unmapped here without a slide-out: drop slide bookkeeping so the next show
         // starts a fresh slide instead of taking the "already shown" path with no animation.
-        instance.shown = false;
-        instance.slide_drawn = None;
+        unmap_and_reset(display, instance);
         // No shape restore here: every show re-applies the base shape before mapping, and an
         // unmapped window's mask cannot change, so a full-apply latch stays truthful and a
         // clipped slide's cleared latch forces the next show to recompute.
