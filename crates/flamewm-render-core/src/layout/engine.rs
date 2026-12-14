@@ -369,8 +369,10 @@ impl<'a> Engine<'a> {
                 scrolls_on_main,
                 child_style.flex_grow.max(0.0),
                 // Keep the resolved style with the base facts so the placement pass below does
-                // not re-resolve the same node's style from the document a second time.
-                child_style.into_owned(),
+                // not re-resolve the same node's style from the document a second time. Keep the
+                // `Cow` as-is: `into_owned` would clone the whole `Style` for every inherited
+                // (borrowed) child, while the placement pass only ever reads it.
+                child_style,
             ));
         }
         if bases.is_empty() {
