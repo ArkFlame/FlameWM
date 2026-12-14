@@ -376,10 +376,15 @@ pub(super) fn project_panel_scoped_reporting(
         icon_cache.pager = None;
         icon_cache.cells = None;
     }
-    // Geometry runs before task slots: it publishes the taskbar scale factor
-    // for the new panel height, and the task layout captures that factor. A
-    // combined windows+panels pass would otherwise compare/apply the stale
-    // factor and retain cell sizes at the old geometry.
+    // Geometry runs first: it publishes the taskbar scale factor for the new
+    // panel height (`set_factor` runs even when its writes are retained), and
+    // every later pass reads that shared factor fresh at its own execution --
+    // task slots (`TaskLayout.scale`), the pager key (`factor_bits`), and the
+    // tray state (`scale_bits`, plus `panel_usage_fits` from the snapshot).
+    // Running any of them first would compare/apply the stale factor and
+    // retain sizes at the old geometry; dropping their retained keys above
+    // (and the tray key geometry rebuilds below) keeps retained equalities
+    // from masking that. The clock has no factor input and stays last/full.
     if scope.geometry {
         project_panel_geometry(document, view, &mut icon_cache.geometry)?;
     }
