@@ -743,6 +743,12 @@ impl<C: Connection> Wm<'_, C> {
         if (atom == self.atoms.motif_wm_hints || atom == self.atoms.gtk_frame_extents)
             && self.clients.contains_key(&window)
         {
+            // Unchanged raw payload (vs the manage/refresh-seeded cache):
+            // skip `refresh_decoration` and its pipelined pair-read entirely.
+            // A changed payload refreshes; that read re-seeds the cache.
+            if !self.decoration_hints_changed(window, atom) {
+                return Ok(());
+            }
             return self.refresh_decoration(window);
         }
         if atom == self.atoms.net_wm_state && self.clients.contains_key(&window) {

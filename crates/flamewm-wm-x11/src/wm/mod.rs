@@ -466,6 +466,16 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// Last `_NET_WM_WINDOW_TYPE` list observed per client, seeded at map time;
     /// a `PropertyNotify` whose fresh read equals it skips snapshot invalidation.
     net_wm_window_type_cache: RefCell<HashMap<Window, Vec<Atom>>>,
+    /// Last raw `_MOTIF_WM_HINTS` (CARDINAL[5]) and `_GTK_FRAME_EXTENTS`
+    /// (CARDINAL[4]) payloads read for a client, seeded by every
+    /// `read_decoration` (including the manage-time read). A `PropertyNotify`
+    /// whose fresh read of the notified property equals the cached payload
+    /// skips `refresh_decoration` entirely. Full-payload equality is
+    /// conservative: a change in a field the policy ignores still refreshes,
+    /// where `refresh_decoration`'s derived `Decoration` check then returns.
+    /// `WindowKind` is fixed at manage time, so equal raw hints imply an
+    /// equal derived decoration.
+    decoration_hints_cache: RefCell<HashMap<Window, (Option<Vec<u32>>, Option<Vec<u32>>)>>,
     /// Last `_NET_CLIENT_LIST` and `_NET_CLIENT_LIST_STACKING` pair published; skips identical re-publishes.
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
     /// Last wallpaper layout published on the root; skips identical re-publishes.

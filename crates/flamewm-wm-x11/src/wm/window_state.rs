@@ -53,6 +53,40 @@ impl<C: Connection> Wm<'_, C> {
     /// GTK3/4 CSD (Firefox, GNOME apps) report client-drawn frames; Flame adds
     /// no titlebar, border or resize handles for them.
     pub(super) fn read_decoration(&self, window: Window, kind: WindowKind) -> Decoration {
+        let (motif, gtk) = self.read_raw_decoration_hints(window);
+        // Seed/refresh the raw-hint cache from this authoritative read. The
+        // manage-time call is the seed, so a later unchanged `PropertyNotify`
+        // compares against it without any extra X request.
+        self.decoration_hints_cache
+            .borrow_mut()
+            .insert(window, (motif.clone(), gtk.clone()));
+        decoration_policy(&DecorationHints {
+            override_redirect: false,
+            kind,
+            motif_decorations: motif.as_deref().and_then(motif_decorations_field),
+            gtk_frame_extents: gtk.as_deref().and_then(gtk_frame_extents),
+        })
+    }
+
+    /// Fresh raw payloads of the notified hint property vs the cached ones.
+    /// Reads only that one property (not the pipelined pair), so an unchanged
+    /// notification costs one request instead of two plus the policy
+    /// derivation. A missing cache entry counts as changed: the refresh
+    /// seeds it. `read_cardinals` swallows reply errors as `None`, matching
+    /// the `None` an absent property yields in `read_raw_decoration_hints`.
+    pub(super) fn decoration_hints_changed(&self, client: Window, atom: Atom) -> bool {
+        let is_motif = atom == self.atoms.motif_wm_hints;
+        let fresh = self.read_cardinals(client, atom, if is_motif { 5 } else { 4 });
+        let cached = self
+            .decoration_hints_cache
+            .borrow()
+            .get(&client)
+            .map(|(motif, gtk)| if is_motif { motif } else { gtk })
+            .cloned();
+        cached.as_ref() != Some(&fresh)
+    }
+
+    fn read_raw_decoration_hints(&self, window: Window) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
         // Both hint requests are sent before either reply is awaited: one round trip, not two.
         let motif_cookie = self
             .conn
@@ -90,12 +124,7 @@ impl<C: Connection> Wm<'_, C> {
                     .value32()
                     .map(std::iter::Iterator::collect::<Vec<u32>>)
             });
-        decoration_policy(&DecorationHints {
-            override_redirect: false,
-            kind,
-            motif_decorations: motif.as_deref().and_then(motif_decorations_field),
-            gtk_frame_extents: gtk.as_deref().and_then(gtk_frame_extents),
-        })
+        (motif, gtk)
     }
 
     pub(super) fn read_cardinals(&self, window: Window, atom: Atom, len: u32) -> Option<Vec<u32>> {
