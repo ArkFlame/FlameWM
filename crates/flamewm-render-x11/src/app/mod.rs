@@ -1255,7 +1255,9 @@ fn forget_visual_alpha_masks_for_display(display: *mut Display) {
 }
 
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
-    if visual.is_null() {
+    // A null display cannot be queried (libXrender would dereference it);
+    // like a null visual, return 0 uncached before any cache or X query.
+    if display.is_null() || visual.is_null() {
         return 0;
     }
     // Per-visual results are cached process-wide: VisualIDs are assigned by
