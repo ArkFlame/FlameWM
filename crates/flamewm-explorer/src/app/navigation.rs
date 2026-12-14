@@ -521,9 +521,12 @@ impl ExplorerApp {
         };
         match &error {
             RemoteError::HostKeyUnknown { .. } => {
+                self.host_key_probe_gen = self.host_key_probe_gen.wrapping_add(1);
+                let generation = self.host_key_probe_gen;
                 self.model.status = "Checking the server's host key…".into();
                 self.dialog = Some(Dialog::HostKey {
                     url: url.clone(),
+                    probe_generation: generation,
                     prompt: None,
                 });
                 // The probe runs under a fresh token kept in the slot the navigation-cancel
@@ -549,7 +552,14 @@ impl ExplorerApp {
                 };
                 remote_pool().submit(move || {
                     let result = ops.probe_host_key(&url).map_err(|e| remote::describe(&e));
-                    if tx.send(WorkerResult::HostKeyProbed { url, result }).is_ok() {
+                    if tx
+                        .send(WorkerResult::HostKeyProbed {
+                            generation,
+                            url,
+                            result,
+                        })
+                        .is_ok()
+                    {
                         let _ = wake.write_all(&[1]);
                     }
                 });

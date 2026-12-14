@@ -1778,7 +1778,7 @@ impl ExplorerApp {
                 lines.clone(),
                 [Some("OK"), None, None, Some("Cancel")],
             ),
-            Dialog::HostKey { url, prompt } => match prompt {
+            Dialog::HostKey { url, prompt, .. } => match prompt {
                 Some(key) => (
                     "Trust this server?".into(),
                     vec![

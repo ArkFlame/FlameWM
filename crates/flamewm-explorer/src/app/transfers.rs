@@ -786,6 +786,7 @@ impl ExplorerApp {
                 Dialog::HostKey {
                     url,
                     prompt: Some(prompt),
+                    ..
                 },
                 "primary",
             ) => self.save_host_key(url, prompt),
