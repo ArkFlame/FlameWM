@@ -143,7 +143,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "No display selected",
             )?;
             document.size("display-scale-fill", 0.0, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
-            return document.position("display-scale-thumb", 0.0, 8.5);
+            return document.position("display-scale-thumb", 0.0, DISPLAY_SCALE_THUMB_TOP);
         };
         document.text("display-scale-value", format!("{value}%"))?;
         document.attribute("display-scale-track", "aria-disabled", "false")?;
@@ -162,7 +162,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             thumb + (GLASS_SLIDER_THUMB / 2.0) as f32,
             GLASS_SLIDER_TRACK_HEIGHT as f32,
         )?;
-        document.position("display-scale-thumb", thumb, 8.5)
+        document.position("display-scale-thumb", thumb, DISPLAY_SCALE_THUMB_TOP)
     }
 
     pub(crate) fn sync_appearance(

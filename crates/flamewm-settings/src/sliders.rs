@@ -136,12 +136,12 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     },
 ];
 
-/// Must match the `.slider-track` width in ui/settings.css.
+/// Must match `.slider-track` / `.slider-thumb` / `.slider-fill` in ui/settings.css.
 pub(crate) const GLASS_SLIDER_TRACK_WIDTH: f64 = 180.0;
-pub(crate) const GLASS_SLIDER_THUMB: f64 = 15.0;
-/// Track height and thumb top from `.slider-track` / `.slider-thumb` in ui/settings.css.
-pub(crate) const GLASS_SLIDER_TRACK_HEIGHT: f64 = 6.0;
-pub(crate) const GLASS_SLIDER_THUMB_TOP: f64 = 0.0;
+pub(crate) const GLASS_SLIDER_THUMB: f64 = 14.0;
+/// Fill height and thumb top from `.slider-fill` / `.slider-thumb` in ui/settings.css.
+pub(crate) const GLASS_SLIDER_TRACK_HEIGHT: f64 = 4.0;
+pub(crate) const GLASS_SLIDER_THUMB_TOP: f64 = 0.5;
 pub(crate) const GLASS_SLIDER_TRAVEL: f64 = GLASS_SLIDER_TRACK_WIDTH - GLASS_SLIDER_THUMB;
 
 /// Target of a WAI-ARIA slider key: arrows step by one unit, PageUp/PageDown by ten, Home and End
@@ -211,6 +211,8 @@ pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64
     Ok(raw.clamp(i128::from(slider.minimum), i128::from(slider.maximum)) as i64)
 }
 pub(crate) const DISPLAY_SCALE_SLIDER: &str = "slider.display-scale";
+/// Thumb top for the taller scale track, from `#display-scale-thumb` in ui/settings.css.
+pub(crate) const DISPLAY_SCALE_THUMB_TOP: f32 = 9.0;
 
 pub(crate) fn display_scale_from_slider(text: &str) -> Result<u16, String> {
     let fraction: f64 = text
