@@ -426,6 +426,14 @@ impl<C: Connection> Wm<'_, C> {
             self.set_fullscreen(client, false)?;
             self.minimize(client)?;
         }
+        // Both key feeds route presses to `switcher_key` while the switcher is open, so an
+        // escape chord never reaches here with a Held switcher grab. A Held grab would make
+        // the probe's own grab read as another client's, and its ungrab would release ours.
+        debug_assert_ne!(
+            self.switcher.hold(),
+            switcher::KeyboardHold::Held,
+            "fullscreen trap break probed the keyboard while the switcher held it"
+        );
         if !targets.is_empty() && self.keyboard_grabbed_by_other()? {
             for &client in targets {
                 self.close(client)?;
@@ -437,6 +445,13 @@ impl<C: Connection> Wm<'_, C> {
     /// Ctrl+Alt+Escape. The first press breaks the fullscreen client out and asks it to close.
     /// A second press within the window kills it when it still owns the keyboard.
     fn fullscreen_escape(&mut self) -> Result<(), ReplyError> {
+        // See `break_fullscreen_trap`: an open switcher never dispatches this chord, so the
+        // probe cannot run against the switcher's own Held grab.
+        debug_assert_ne!(
+            self.switcher.hold(),
+            switcher::KeyboardHold::Held,
+            "fullscreen escape probed the keyboard while the switcher held it"
+        );
         if let Some((client, since)) = self.escape_pending.take()
             && since.elapsed() < ESCAPE_KILL_WINDOW
             && self.clients.contains_key(&client)
