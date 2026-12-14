@@ -1212,6 +1212,39 @@ struct XRenderFormatProbe {
 }
 
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
+    if visual.is_null() {
+        return 0;
+    }
+    // Per-visual results are cached process-wide: VisualIDs are assigned by
+    // the server, stable for the connection's lifetime, and only finitely
+    // many visuals exist per connection, so the cache is bounded by the
+    // distinct (connection, visual) pairs ever queried and needs no
+    // eviction. The display pointer is part of the key so formats from one
+    // connection are never reused for a visual of another. A null format
+    // (a visual with no alpha) is cached as a 0 entry, distinct from a
+    // function-resolution failure below, which is process-wide, logged
+    // once, and not stored per visual. The lock is held only for lookup
+    // and insertion, never across the XRender call.
+    #[repr(C)]
+    struct VisualProbe {
+        visualid: c_ulong,
+    }
+    // SAFETY: `visual` is a valid `Visual` for `display` (the only caller
+    // passes a visual matched/defaulted from that display); `visualid` is
+    // the first field of libX11's documented `Visual` layout.
+    let visual_id = unsafe { (*(visual as *const VisualProbe)).visualid };
+    let key = (display as usize, visual_id);
+    static MASK_BY_VISUAL: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, c_ulong), u32>>> =
+        std::sync::OnceLock::new();
+    let cache = MASK_BY_VISUAL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(mask) = cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return mask;
+    }
     // `open_nodelete` loads libXrender with explicit
     // `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` (retaining the handle instead
     // where NODELETE is unavailable): NOW resolves relocations at load, LOCAL
@@ -1227,8 +1260,8 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     // failure): `new_surface` is the only caller, so on a healthy install
     // this saves one dlopen/dlsym pair per surface, and on a broken install
     // (libXrender missing) it replaces a silent dlopen retry on every
-    // surface with one logged failure. The per-visual format query below
-    // is purposely not cached, since the mask depends on `visual`.
+    // surface with one logged failure. Per-visual results are cached
+    // above, so the format query below runs at most once per visual.
     type FindFn = unsafe extern "C" fn(*mut Display, *mut Visual) -> *mut XRenderFormatProbe;
     static FIND_VISUAL_FORMAT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let address = *FIND_VISUAL_FORMAT.get_or_init(|| {
@@ -1257,11 +1290,16 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     // library stays mapped as above. `usize` is also pointer-sized.
     let func: FindFn = unsafe { std::mem::transmute_copy(&address) };
     let format = unsafe { func(display, visual) };
-    if format.is_null() {
+    let mask = if format.is_null() {
         0
     } else {
         unsafe { u32::from((*format).direct.alpha_mask) }
-    }
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, mask);
+    mask
 }
 
 impl Drop for X11App {
