@@ -134,10 +134,15 @@ impl ShellLoop {
         self.settings_revision = next_revision(self.settings_revision, snapshot.revision);
         flamewm_ui_x11::apply_render_acceleration(snapshot);
         self.cursor_theme.sync_snapshot(snapshot);
-        self.weather
-            .apply_settings(flamewm_weather::weather::WeatherSettings::from_snapshot(
-                snapshot,
-            ));
+        let next_weather = flamewm_weather::weather::WeatherSettings::from_snapshot(snapshot);
+        // A location change invalidates the supervisor's replay cache: a host spawned or
+        // restarted later must not replay the previous city's feed. Drop it before the
+        // authoritative settings move, so the next tick's push repopulates it from the
+        // new location. Units or enabled-only changes keep the still-valid cache.
+        if self.weather.settings.location != next_weather.location {
+            self.quick_control.clear_weather();
+        }
+        self.weather.apply_settings(next_weather);
         self.weather
             .set_refresh_minutes(match snapshot.values.get("weatherRefreshMinutes") {
                 Some(flamewm_api::settings::SettingValue::Integer(minutes)) => Some(*minutes),
