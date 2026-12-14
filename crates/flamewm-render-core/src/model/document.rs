@@ -195,20 +195,47 @@ pub struct ProgressFill {
 
 /// Key of the document-owned layout memo: the layout-relevant revisions plus the viewport. Any
 /// change replaces the memo, so a stale layout is never read.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Viewport equality is by `==` or exact bits, not derived `f32` equality alone: a NaN
+/// viewport (a malformed caller extent) is unequal to itself under `==`, so a derived key
+/// would miss on every `cached_layout` call and force a full compute each time. Same-bits
+/// NaN now hits the memo; different NaN payloads still miss, and `-0.0 == 0.0` still hits,
+/// matching the layouts those extents produce. `of` additionally canonicalizes any NaN
+/// payload to `f32::NAN` and `-0.0` to `0.0`, so keys built through `of` compare equal
+/// across payload/sign spellings of the same extent. This extends hit semantics only; it
+/// never equates distinct finite extents, so a stale layout cannot be read.
+#[derive(Clone, Copy, Debug)]
 pub struct LayoutMemoKey {
     pub layout_revision: u64,
     pub geometry_revision: u64,
     pub viewport: (f32, f32),
 }
 
+impl PartialEq for LayoutMemoKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_revision == other.layout_revision
+            && self.geometry_revision == other.geometry_revision
+            && (self.viewport.0 == other.viewport.0
+                || self.viewport.0.to_bits() == other.viewport.0.to_bits())
+            && (self.viewport.1 == other.viewport.1
+                || self.viewport.1.to_bits() == other.viewport.1.to_bits())
+    }
+}
+
 impl LayoutMemoKey {
     #[must_use]
     pub fn of(document: &RuntimeDocument, viewport: (f32, f32)) -> Self {
+        fn canonical(extent: f32) -> f32 {
+            if extent.is_nan() {
+                f32::NAN
+            } else {
+                extent + 0.0
+            }
+        }
         Self {
             layout_revision: document.layout_revision,
             geometry_revision: document.geometry_revision,
-            viewport,
+            viewport: (canonical(viewport.0), canonical(viewport.1)),
         }
     }
 }
