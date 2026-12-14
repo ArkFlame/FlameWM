@@ -282,9 +282,9 @@ pub fn run() -> Result<(), String> {
     // from the wake drain (see there) instead of being one-shot for the process life.
     let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
     let spawn_state = SamplerSpawn {
-        sender: sender.clone(),
-        result_tx: result_tx.clone(),
-        action_rx: Arc::clone(&action_rx),
+        sender,
+        result_tx,
+        action_rx,
         writer,
         active,
         gate: worker_gate,
@@ -303,156 +303,158 @@ pub fn run() -> Result<(), String> {
         std::thread::Builder::new()
             .name("flamewm-task-manager-sampler".into())
             .spawn(move || {
-            let mut sampler = model::Sampler::default();
-            // Worker-local visible-row set (no lock needed: only this thread reads it at
-            // `collect_gated` and only this thread's recv loop writes it). `None` until the
-            // UI paints a non-empty viewport, preserving the all-details-needed behavior.
-            let mut visible_pids: Option<HashSet<u32>> = None;
-            let mut pending_results: VecDeque<String> = VecDeque::new();
-            'sampler: while active.load(Ordering::Relaxed) {
-                // Obscured: sleep with no timer until uncovered. Visible: sample at once.
-                if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
-                    break;
-                }
-                // A hide can land between the gate check and the walk. Re-read the mirrored
-                // flag so an obscured/minimized window pays no `/proc` pass on that race.
-                if worker_hidden.load(Ordering::Relaxed) {
-                    continue;
-                }
-                // Retry results an earlier full channel deferred; wake the UI again
-                // only when this turn actually delivered one. This top-of-loop retry
-                // cannot spin on a full channel: a turn is reached only via the sample
-                // deadline (1 s focused / 3 s unfocused), a distinct UI break event
-                // (refresh, focus regain, uncover), or the visibility gate, while the
-                // `Action`/`VisiblePids` wait arms stay in `recv_timeout` without
-                // re-entering here. While hidden the gate parks on its condvar with no
-                // timer, so pending results add no timed wakeups there either.
-                if flush_pending_results(&result_tx, &mut pending_results) {
-                    let _ = writer.write(&[1]);
-                }
-                // Drain, in channel order, everything queued during the previous walk (or
-                // while parked hidden, where the sleep loop never drains the channel) before
-                // this sample. Viewport updates gate it directly; a queued process operation
-                // must also run before it, not after: holding the first non-viewport message
-                // for the post-sample wait executed it one sample late and, for
-                // `RefreshNow`/`FocusRegained`, triggered a redundant extra walk. The gate
-                // and the mirrored hidden flag below remain the visibility authority, so a
-                // queued `VisibilityChanged` needs no action here beyond that recheck; the
-                // imminent sample itself fulfils a refresh/focus nudge. `execute()` still
-                // rechecks PID+start-time, so an operation whose target exited meanwhile is
-                // rejected there exactly as it was from the post-sample wait.
-                loop {
-                    match action_rx
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .try_recv()
-                    {
-                        Ok(WorkerMsg::VisiblePids(pids)) => {
-                            visible_pids = Some(pids.into_iter().collect());
-                        }
-                        Ok(WorkerMsg::Action(command)) => {
-                            queue_pending_result(&mut pending_results, command.execute());
-                            let _ = flush_pending_results(&result_tx, &mut pending_results);
-                            let _ = writer.write(&[1]);
-                        }
-                        Ok(
-                            WorkerMsg::VisibilityChanged
-                            | WorkerMsg::FocusRegained
-                            | WorkerMsg::RefreshNow,
-                        ) => {}
-                        Err(_) => break,
-                    }
-                }
-                // The drain waited on the channel, so a hide can have landed meanwhile.
-                if worker_hidden.load(Ordering::Relaxed) {
-                    continue;
-                }
-                // Gated collect: a hide landing mid-walk abandons the rest of the
-                // /proc pass instead of completing a sample that will be dropped.
-                let snapshot = sampler
-                    .collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|pid| {
-                        visible_pids.as_ref().map_or(true, |set| set.contains(&pid))
-                    });
-                // The hide can also land *during* the walk, after the flag check above. A sample
-                // completed once the window is obscured must not write the wake socket: that is
-                // the one residual reactor tick a hidden window could still cause. Drop it; the
-                // next visible sample refreshes the table and the graphs gain no hidden point.
-                if worker_hidden.load(Ordering::Relaxed) {
-                    continue;
-                }
-                if sender.try_send(snapshot).is_ok() {
-                    match writer.write(&[1]) {
-                        Ok(_) => (),
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                        Err(_) => break,
-                    }
-                }
-                // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
-                // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
-                let interval = if worker_unfocused.load(Ordering::Relaxed) {
-                    UNFOCUSED_INTERVAL
-                } else {
-                    SAMPLE_INTERVAL
-                };
-                let deadline = std::time::Instant::now() + interval;
-                loop {
-                    if !active.load(Ordering::Relaxed) {
+                let mut sampler = model::Sampler::default();
+                // Worker-local visible-row set (no lock needed: only this thread reads it at
+                // `collect_gated` and only this thread's recv loop writes it). `None` until the
+                // UI paints a non-empty viewport, preserving the all-details-needed behavior.
+                let mut visible_pids: Option<HashSet<u32>> = None;
+                let mut pending_results: VecDeque<String> = VecDeque::new();
+                'sampler: while active.load(Ordering::Relaxed) {
+                    // Obscured: sleep with no timer until uncovered. Visible: sample at once.
+                    if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
                         break;
                     }
-                    // The gate is the authority for visibility: never arm the 1 s channel timer
-                    // while hidden, even when a queued hide message was dropped by the bounded
-                    // channel. Parking here keeps an obscured window at zero timed wakeups.
+                    // A hide can land between the gate check and the walk. Re-read the mirrored
+                    // flag so an obscured/minimized window pays no `/proc` pass on that race.
                     if worker_hidden.load(Ordering::Relaxed) {
-                        if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
-                            break 'sampler;
-                        }
-                        break;
+                        continue;
                     }
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
+                    // Retry results an earlier full channel deferred; wake the UI again
+                    // only when this turn actually delivered one. This top-of-loop retry
+                    // cannot spin on a full channel: a turn is reached only via the sample
+                    // deadline (1 s focused / 3 s unfocused), a distinct UI break event
+                    // (refresh, focus regain, uncover), or the visibility gate, while the
+                    // `Action`/`VisiblePids` wait arms stay in `recv_timeout` without
+                    // re-entering here. While hidden the gate parks on its condvar with no
+                    // timer, so pending results add no timed wakeups there either.
+                    if flush_pending_results(&result_tx, &mut pending_results) {
+                        let _ = writer.write(&[1]);
                     }
-                    // Only this worker ever locks the receiver, so holding the guard
-                    // across the timed wait blocks nobody in the UI.
-                    let received = action_rx
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .recv_timeout(remaining);
-                    match received {
-                        // Process operations may block, but only on this sampler worker.
-                        // The caller-selected PID/start-time pair is checked by the operation.
-                        Ok(WorkerMsg::Action(command)) => {
-                            queue_pending_result(&mut pending_results, command.execute());
-                            let _ = flush_pending_results(&result_tx, &mut pending_results);
-                            let _ = writer.write(&[1]);
-                        }
-                        // A hide interrupts the wait at once and parks with no timer; an uncover
-                        // releases the same wait, so the next sample is taken now, not up to 1 s
-                        // later. The gate has no clock and the graph gains no fake samples.
-                        Ok(WorkerMsg::VisibilityChanged) => {
-                            if worker_hidden.load(Ordering::Relaxed) {
-                                if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
-                                    break 'sampler;
-                                }
-                                // Uncovered after a real pause: sample now. A stale show message
-                                // that arrives while already visible just leaves the wait running.
-                                break;
+                    // Drain, in channel order, everything queued during the previous walk (or
+                    // while parked hidden, where the sleep loop never drains the channel) before
+                    // this sample. Viewport updates gate it directly; a queued process operation
+                    // must also run before it, not after: holding the first non-viewport message
+                    // for the post-sample wait executed it one sample late and, for
+                    // `RefreshNow`/`FocusRegained`, triggered a redundant extra walk. The gate
+                    // and the mirrored hidden flag below remain the visibility authority, so a
+                    // queued `VisibilityChanged` needs no action here beyond that recheck; the
+                    // imminent sample itself fulfils a refresh/focus nudge. `execute()` still
+                    // rechecks PID+start-time, so an operation whose target exited meanwhile is
+                    // rejected there exactly as it was from the post-sample wait.
+                    loop {
+                        match action_rx
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .try_recv()
+                        {
+                            Ok(WorkerMsg::VisiblePids(pids)) => {
+                                visible_pids = Some(pids.into_iter().collect());
                             }
+                            Ok(WorkerMsg::Action(command)) => {
+                                queue_pending_result(&mut pending_results, command.execute());
+                                let _ = flush_pending_results(&result_tx, &mut pending_results);
+                                let _ = writer.write(&[1]);
+                            }
+                            Ok(
+                                WorkerMsg::VisibilityChanged
+                                | WorkerMsg::FocusRegained
+                                | WorkerMsg::RefreshNow,
+                            ) => {}
+                            Err(_) => break,
                         }
-                        // Input after a focus loss: take the sample now instead of waiting out the
-                        // slow unfocused interval.
-                        Ok(WorkerMsg::FocusRegained | WorkerMsg::RefreshNow) => break,
-                        // Viewport moved: record the new set and keep waiting out the
-                        // deadline; the next scheduled sample applies it.
-                        Ok(WorkerMsg::VisiblePids(pids)) => {
-                            visible_pids = Some(pids.into_iter().collect());
+                    }
+                    // The drain waited on the channel, so a hide can have landed meanwhile.
+                    if worker_hidden.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    // Gated collect: a hide landing mid-walk abandons the rest of the
+                    // /proc pass instead of completing a sample that will be dropped.
+                    let snapshot = sampler
+                        .collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|pid| {
+                            visible_pids.as_ref().map_or(true, |set| set.contains(&pid))
+                        });
+                    // The hide can also land *during* the walk, after the flag check above. A sample
+                    // completed once the window is obscured must not write the wake socket: that is
+                    // the one residual reactor tick a hidden window could still cause. Drop it; the
+                    // next visible sample refreshes the table and the graphs gain no hidden point.
+                    if worker_hidden.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if sender.try_send(snapshot).is_ok() {
+                        match writer.write(&[1]) {
+                            Ok(_) => (),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                            Err(_) => break,
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        // The UI side is gone: exit now instead of arming a final timed sleep.
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'sampler,
+                    }
+                    // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
+                    // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
+                    let interval = if worker_unfocused.load(Ordering::Relaxed) {
+                        UNFOCUSED_INTERVAL
+                    } else {
+                        SAMPLE_INTERVAL
+                    };
+                    let deadline = std::time::Instant::now() + interval;
+                    loop {
+                        if !active.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // The gate is the authority for visibility: never arm the 1 s channel timer
+                        // while hidden, even when a queued hide message was dropped by the bounded
+                        // channel. Parking here keeps an obscured window at zero timed wakeups.
+                        if worker_hidden.load(Ordering::Relaxed) {
+                            if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
+                                break 'sampler;
+                            }
+                            break;
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        // Only this worker ever locks the receiver, so holding the guard
+                        // across the timed wait blocks nobody in the UI.
+                        let received = action_rx
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .recv_timeout(remaining);
+                        match received {
+                            // Process operations may block, but only on this sampler worker.
+                            // The caller-selected PID/start-time pair is checked by the operation.
+                            Ok(WorkerMsg::Action(command)) => {
+                                queue_pending_result(&mut pending_results, command.execute());
+                                let _ = flush_pending_results(&result_tx, &mut pending_results);
+                                let _ = writer.write(&[1]);
+                            }
+                            // A hide interrupts the wait at once and parks with no timer; an uncover
+                            // releases the same wait, so the next sample is taken now, not up to 1 s
+                            // later. The gate has no clock and the graph gains no fake samples.
+                            Ok(WorkerMsg::VisibilityChanged) => {
+                                if worker_hidden.load(Ordering::Relaxed) {
+                                    if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed))
+                                    {
+                                        break 'sampler;
+                                    }
+                                    // Uncovered after a real pause: sample now. A stale show message
+                                    // that arrives while already visible just leaves the wait running.
+                                    break;
+                                }
+                            }
+                            // Input after a focus loss: take the sample now instead of waiting out the
+                            // slow unfocused interval.
+                            Ok(WorkerMsg::FocusRegained | WorkerMsg::RefreshNow) => break,
+                            // Viewport moved: record the new set and keep waiting out the
+                            // deadline; the next scheduled sample applies it.
+                            Ok(WorkerMsg::VisiblePids(pids)) => {
+                                visible_pids = Some(pids.into_iter().collect());
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            // The UI side is gone: exit now instead of arming a final timed sleep.
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break 'sampler,
+                        }
                     }
                 }
-            }
             })
     };
     // A refused sampler thread leaves an empty table; the window still runs instead of the
@@ -538,6 +540,9 @@ pub fn run() -> Result<(), String> {
             None
         }
     };
+    let sampler_handle_wake = Rc::clone(&sampler_handle);
+    let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
+    let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
     let fd = reader.as_raw_fd();
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         document,
@@ -625,6 +630,44 @@ pub fn run() -> Result<(), String> {
         move |doc| {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
+            // Bounded sampler respawn: while no spawn has ever succeeded, retry at
+            // most once per wake-drain invocation. Wake drains are driven only by
+            // the existing wake sources (the wake socket and settings fd readable
+            // events the reactor already polls); no timer or thread is added, so
+            // while unavailable the attempt rate is bounded by that wake rate and
+            // each attempt fails fast when threads are exhausted. Keeping the
+            // state only on failure preserves sampler-teardown disconnect
+            // detection, and a successful spawn re-arms the once-per-streak log.
+            let sampler_missing = sampler_handle_wake.borrow().is_none();
+            if sampler_missing {
+                let pending_state = sampler_spawn_wake.borrow_mut().take();
+                if let Some(state) = pending_state {
+                    match spawn_sampler(&state) {
+                        Ok(handle) => {
+                            *sampler_handle_wake.borrow_mut() = Some(handle);
+                            sampler_spawn_warned_wake.set(false);
+                            sampler_accepted_wake.set(false);
+                            if app.message == SAMPLER_UNAVAILABLE {
+                                app.message.clear();
+                                changed = true;
+                            }
+                        }
+                        Err(error) => {
+                            if !sampler_spawn_warned_wake.get() {
+                                sampler_spawn_warned_wake.set(true);
+                                eprintln!(
+                                    "flamewm-task-manager: sampler worker could not start: {error}"
+                                );
+                            }
+                            if app.message != SAMPLER_UNAVAILABLE {
+                                app.message = SAMPLER_UNAVAILABLE.into();
+                                changed = true;
+                            }
+                            *sampler_spawn_wake.borrow_mut() = Some(state);
+                        }
+                    }
+                }
+            }
             // Drain the initial result even when superseded so it is never reconsidered,
             // but apply it only if no live watcher snapshot has been stored yet.
             if let Ok(snapshot) = settings_rx.try_recv() {
@@ -678,6 +721,7 @@ pub fn run() -> Result<(), String> {
     );
     running.store(false, Ordering::Relaxed);
     gate.wake();
+    let worker = sampler_handle.borrow_mut().take();
     if let Some(worker) = worker {
         // A panic in the sampler must not take the process down with it; report it once.
         if worker.join().is_err() {
