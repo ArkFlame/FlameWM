@@ -1496,13 +1496,17 @@ impl State {
 
     /// True when every fullscreen window fills exactly its owning output. The paint call site does not
     /// name the window, so the check covers all fullscreen windows: any inexact one refuses the fast path.
+    /// A suspended window owns no live output (the model suspends it when its owner leaves the layout),
+    /// so it covers nothing and must not block: comparing its kept rect with the primary fallback would
+    /// refuse forever after an output loss. It is still painted, so the sampler gate keeps covering it.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn game_fullscreen_all_exact(&self) -> bool {
         self.model.fullscreen_windows().all(|window| {
-            window
-                .fullscreen_owner
-                .as_deref()
-                .is_some_and(|owner| self.output_rect_on(owner) == window.rect)
+            window.fullscreen_phase == crate::model::FullscreenPhase::Suspended
+                || window
+                    .fullscreen_owner
+                    .as_deref()
+                    .is_some_and(|owner| self.output_rect_on(owner) == window.rect)
         })
     }
 
