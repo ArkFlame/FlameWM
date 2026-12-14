@@ -136,9 +136,21 @@ struct OutputRasterKey {
     dim_percent: u8,
 }
 
-/// Bound on retained wallpaper rasters. One entry per source and output size; the least recently
-/// used entry is evicted, so a changing monitor layout cannot grow the cache without limit.
+/// Count bound on retained wallpaper rasters. One entry per source and output size; the least
+/// recently used entry is evicted, so a changing monitor layout cannot grow the cache without
+/// limit. The byte budget below is the tighter bound for large outputs.
 const MAX_OUTPUT_RASTERS: usize = 8;
+
+/// Byte budget for retained wallpaper rasters, measured as the sum of each entry's
+/// `pixels.len()`. A 3840x2160 output is `3840 * 2160 * 4` = 31.6 MiB, so 128 MiB keeps the common
+/// single-output raster plus a few smaller ones, while the count cap alone could retain
+/// 8 * 31.6 MiB = 253 MiB of 4K rasters. Whichever bound is reached first evicts.
+const MAX_OUTPUT_RASTER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Resident bytes of a cache slice: the exact raster allocations retained, excluding the key.
+fn retained_bytes(cache: &[(OutputRasterKey, RuntimeImage)]) -> usize {
+    cache.iter().map(|(_, image)| image.pixels.len()).sum()
+}
 
 static OUTPUT_RASTERS: OnceLock<std::sync::Mutex<Vec<(OutputRasterKey, RuntimeImage)>>> =
     OnceLock::new();
@@ -182,7 +194,15 @@ fn cached_cover(
     let mut cache = output_rasters()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= MAX_OUTPUT_RASTERS {
+    // LRU admission: the vector is ordered oldest -> newest, and a hit is reinserted at the end.
+    // Drop the oldest entry until both the count cap and the byte budget admit the new raster.
+    // The newest raster is always admitted: when it alone exceeds the budget it evicts everything
+    // else and stays cached, so the common single-output case never pays a second decode.
+    let incoming = image.pixels.len();
+    while !cache.is_empty()
+        && (cache.len() >= MAX_OUTPUT_RASTERS
+            || retained_bytes(&cache).saturating_add(incoming) > MAX_OUTPUT_RASTER_BYTES)
+    {
         cache.remove(0);
     }
     cache.push((key, image.clone()));
