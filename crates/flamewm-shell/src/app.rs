@@ -97,6 +97,10 @@ pub(crate) struct ShellLoop {
     pub(crate) start_session_highlight: Option<start_view::SessionHighlight>,
     /// Session highlight last painted into the flyout document, for the paint delta.
     pub(crate) start_session_painted: Option<start_view::SessionHighlight>,
+    /// Category last painted into the rail's open-category fill, for the paint delta.
+    /// `None` until the first fill write and after a Start session ends, so the next
+    /// projection repaints instead of trusting a fill from a closed session.
+    pub(crate) painted_start_category: Option<StartCategory>,
     /// First visible Start application row (rows, not pixels); clamped at use.
     pub(crate) start_scroll: usize,
     pub(crate) desktop_hidden: Vec<flamewm_api::WindowRef>,
@@ -322,6 +326,7 @@ impl ShellLoop {
             start_highlight_in_rail: false,
             start_session_highlight: None,
             start_session_painted: None,
+            painted_start_category: None,
             start_scroll: 0,
             desktop_hidden: Vec::new(),
             launcher: Default::default(),

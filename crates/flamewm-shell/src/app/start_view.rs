@@ -161,6 +161,10 @@ impl ShellLoop {
             self.start_selection.reset();
             self.start_session_highlight = None;
             self.start_session_painted = None;
+            // A closed session's painted category must not let the reopen skip its
+            // fill: clearing here (the session boundary `end_start_session` leads
+            // to) makes the fresh projection repaint it.
+            self.painted_start_category = None;
             // `start_highlight` is deliberately kept: the selection pass below clears the slot
             // it painted through its delta. Forgetting it here would strand that fill on a slot
             // the fresh projection has already rebound to another application.
@@ -1043,18 +1047,36 @@ impl ShellLoop {
             && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
         // The fill helper allocates its node id and writes background/border
         // on every call. On a delta-only pass the lit state derives from the
-        // same painted index/rail/view it had at the last pass (category and
-        // view changes always flow through a full reprojection), so an
-        // unchanged state needs no rewrite; after a document rewrite the
-        // rail repainted the fill and this pass must clear or restore it.
+        // same painted index/rail/view it had at the last pass, so an unchanged
+        // state needs no rewrite; after a document rewrite the rail repainted
+        // the fill and this pass must clear or restore it. The painted category
+        // is stored alongside, so the skip no longer depends on every caller
+        // routing a category change through a full reprojection: a delta-only
+        // caller that mutated the category is caught by the mismatch below and
+        // the fill is written for the new category. Query/view changes that
+        // leave the category alone keep the stored value, so they still skip.
         let was_open_lit = documents_rewritten
             || previous.is_none()
                 && !self.start_highlight_in_rail
                 && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
-        if documents_rewritten || was_open_lit != open_lit {
+        let painted_category = self.painted_start_category;
+        let category_changed = painted_category != Some(category);
+        if documents_rewritten || category_changed || was_open_lit != open_lit {
+            // On a delta-only category change the previous category's node was
+            // not rewritten, so its fill is still lit in the document: clear it
+            // before painting the new category, or both rows stay lit.
+            let stale_category = if documents_rewritten {
+                None
+            } else {
+                painted_category.filter(|previous| *previous != category)
+            };
             runtime.with_document(self.surfaces.start, |document| {
+                if let Some(stale_category) = stale_category {
+                    async_projection::project_open_category_fill(document, stale_category, false)?;
+                }
                 async_projection::project_open_category_fill(document, category, open_lit)
             })?;
+            self.painted_start_category = Some(category);
         }
         self.start_highlight = highlighted;
         self.start_highlight_in_rail = in_rail;
