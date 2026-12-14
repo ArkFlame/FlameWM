@@ -4,8 +4,11 @@ use chrono::{Local, TimeZone};
 use flamewm_ui_x11::UiDocumentAccess;
 use flamewm_usage::{reset_countdown, ProviderSnapshot, ProviderState, UsageProvider};
 
-/// Usable track width in px: 300 px card minus 16 px side padding on each side.
-const USAGE_TRACK_WIDTH: f32 = 268.0;
+/// Usable track width in px: `.usage-popup` (ui/shell/flamewm.css) is
+/// `width:300px; box-sizing:border-box; padding:17px`, and the shared
+/// `.tray-popup` rule adds `border:1px`; `.usage-track` is `width:100%`, so
+/// content width = 300 - 2*17 - 2*1 = 264.
+const USAGE_TRACK_WIDTH: f32 = 264.0;
 const USAGE_FILL_HEIGHT: f32 = 6.0;
 
 /// Element-id slug for a provider row (`usage-<slug>-*`), matching `ui/shell/usage.html`.
