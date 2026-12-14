@@ -4,8 +4,9 @@
 //! only. The data reader passed to the callback is streamed; nothing is buffered per archive.
 //! Compressed tars share one tar path: only the decoder placed under `tar::Archive` differs.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use bzip2::read::BzDecoder;
@@ -90,6 +91,68 @@ pub fn list(archive: &Path) -> Result<Vec<Entry>> {
         Ok(())
     })?;
     Ok(entries)
+}
+
+/// Identity of the archive file when a listing was produced. Reusing a listing is only safe while
+/// the file still has this identity, so a changed archive falls back to a fresh scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl SourceStamp {
+    fn of(path: &Path) -> Result<Self> {
+        Ok(Self::from_meta(&fs::metadata(path)?))
+    }
+
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|meta| Self::from_meta(&meta) == *self)
+    }
+}
+
+/// A bounded listing together with the archive identity it was read from. Extraction may reuse the
+/// entries instead of visiting the archive a second time to plan, when the identity still matches.
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    stamp: SourceStamp,
+}
+
+impl Listing {
+    pub(crate) fn matches(&self, archive: &Path) -> bool {
+        self.stamp.matches(archive)
+    }
+}
+
+/// Like `list`, but also records the archive identity before and after the read. Returns an error
+/// when the archive changed while it was being listed, so the entries always describe one state.
+pub fn list_stamped(archive: &Path) -> Result<Listing> {
+    let stamp = SourceStamp::of(archive)?;
+    let entries = list(archive)?;
+    if !stamp.matches(archive) {
+        return Err(ArchiveError::Io(std::io::Error::other(
+            "archive changed while it was being listed",
+        )));
+    }
+    Ok(Listing { entries, stamp })
 }
 
 /// True when `path` equals or lies under one of `roots`.

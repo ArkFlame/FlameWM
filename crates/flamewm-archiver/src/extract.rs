@@ -9,7 +9,7 @@ use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary, copy_tracked};
 use crate::safe_path;
-use crate::visit::{Entry, Kind, under_any, visit, visit_with_password};
+use crate::visit::{Entry, Kind, Listing, under_any, visit, visit_with_password};
 
 /// Most entries one archive may list before extraction refuses it.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -32,7 +32,25 @@ pub fn extract(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
-    extract_with_password(archive, dest, selection, None, cancel, sink)
+    extract_planned(archive, dest, selection, None, None, cancel, sink)
+}
+
+/// Extracts `archive` using an already validated [`Listing`] for the planning pass.
+///
+/// When the archive still has the identity the listing was read from, the pre-scan is skipped:
+/// the archive is read once for the listing and once for the data writes, instead of three
+/// times. A changed archive falls back to the normal pre-scan, so extraction results are the
+/// same. 7z is the documented exception: its tool re-lists internally, so `listing` is only
+/// used to choose the destination by the caller.
+pub fn extract_listed(
+    archive: &Path,
+    dest: &Path,
+    selection: &[PathBuf],
+    listing: &Listing,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> Result<Summary> {
+    extract_planned(archive, dest, selection, None, Some(listing), cancel, sink)
 }
 
 /// Extracts `archive` like `extract`, unlocking encrypted zip entries with `password`.
@@ -45,6 +63,18 @@ pub fn extract_with_password(
     dest: &Path,
     selection: &[PathBuf],
     password: Option<&str>,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> Result<Summary> {
+    extract_planned(archive, dest, selection, password, None, cancel, sink)
+}
+
+fn extract_planned(
+    archive: &Path,
+    dest: &Path,
+    selection: &[PathBuf],
+    password: Option<&str>,
+    listing: Option<&Listing>,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
@@ -71,36 +101,15 @@ pub fn extract_with_password(
         .collect::<Vec<_>>();
     let nothing_selected = roots.is_empty() && !selection.is_empty();
 
-    // Pre-scan streams entries and discards their data: only the totals are kept, so a
-    // million-entry archive costs O(1) memory here instead of a full `Vec<Entry>`. Every
-    // name is still validated (and an encrypted selection still rejected) before any write.
-    let mut entries_total = 0usize;
-    let mut bytes_total = 0u64;
-    let mut listed = 0usize;
-    visit(archive, |entry, _data| {
-        if cancel.is_cancelled() {
-            return Err(ArchiveError::Cancelled);
+    // The identity is rechecked immediately before the entries are reused. This is not atomic
+    // with the write pass, exactly like the existing pre-scan is not atomic with it: the write
+    // pass still sanitises every name and budgets every byte as it goes.
+    let (entries_total, bytes_total) = match listing.filter(|listing| listing.matches(archive)) {
+        Some(listing) => {
+            plan_listing(&listing.entries, &roots, nothing_selected, password, cancel)?
         }
-        listed += 1;
-        if listed > MAX_ENTRIES {
-            return Err(ArchiveError::Unsupported(format!(
-                "archive has more than {MAX_ENTRIES} entries"
-            )));
-        }
-        let Some(rel) = safe_path::sanitize(&entry.path)? else {
-            return Ok(());
-        };
-        if is_selected(&rel, &roots, nothing_selected) {
-            if entry.encrypted && password.is_none() {
-                return Err(ArchiveError::PasswordRequired);
-            }
-            entries_total += 1;
-            if entry.kind == Kind::File {
-                bytes_total += entry.size;
-            }
-        }
-        Ok(())
-    })?;
+        None => prescan(archive, &roots, nothing_selected, password, cancel)?,
+    };
 
     // Only a destination this call creates is removed again when the job does not finish, so a
     // cancel never deletes a directory the user already had. Removal refuses a non-empty
@@ -159,6 +168,82 @@ fn is_selected(rel: &Path, roots: &[PathBuf], nothing_selected: bool) -> bool {
     } else {
         roots.is_empty() || under_any(rel, roots)
     }
+}
+
+/// Streams entries and discards their data: only the totals are kept, so a million-entry archive
+/// costs O(1) memory here instead of a full `Vec<Entry>`. Every name is still validated (and an
+/// encrypted selection still rejected) before any write.
+fn prescan(
+    archive: &Path,
+    roots: &[PathBuf],
+    nothing_selected: bool,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(usize, u64)> {
+    let mut entries_total = 0usize;
+    let mut bytes_total = 0u64;
+    let mut listed = 0usize;
+    visit(archive, |entry, _data| {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        listed += 1;
+        if listed > MAX_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_ENTRIES} entries"
+            )));
+        }
+        let Some(rel) = safe_path::sanitize(&entry.path)? else {
+            return Ok(());
+        };
+        if is_selected(&rel, roots, nothing_selected) {
+            if entry.encrypted && password.is_none() {
+                return Err(ArchiveError::PasswordRequired);
+            }
+            entries_total += 1;
+            if entry.kind == Kind::File {
+                bytes_total += entry.size;
+            }
+        }
+        Ok(())
+    })?;
+    Ok((entries_total, bytes_total))
+}
+
+/// Same validation and totals as `prescan`, computed from a retained listing instead of a second
+/// archive read. The listing is bounded by `visit::MAX_LISTED_ENTRIES`, which equals `MAX_ENTRIES`.
+fn plan_listing(
+    entries: &[Entry],
+    roots: &[PathBuf],
+    nothing_selected: bool,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(usize, u64)> {
+    if entries.len() > MAX_ENTRIES {
+        return Err(ArchiveError::Unsupported(format!(
+            "archive has more than {MAX_ENTRIES} entries"
+        )));
+    }
+    let mut entries_total = 0usize;
+    let mut bytes_total = 0u64;
+    for entry in entries {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let Some(rel) = safe_path::sanitize(&entry.path)? else {
+            continue;
+        };
+        if is_selected(&rel, roots, nothing_selected) {
+            if entry.encrypted && password.is_none() {
+                return Err(ArchiveError::PasswordRequired);
+            }
+            entries_total += 1;
+            if entry.kind == Kind::File {
+                bytes_total += entry.size;
+            }
+        }
+    }
+    Ok((entries_total, bytes_total))
 }
 
 /// Per-extraction write state: the last parent prepared, and the free-space budget.

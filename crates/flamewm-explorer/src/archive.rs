@@ -106,8 +106,13 @@ pub fn is_native_archive(path: &Path) -> bool {
 /// Top-level names an archive writes, from its raw entry paths (the first normal component).
 #[must_use]
 pub fn top_level_names(entries: &[PathBuf]) -> Vec<OsString> {
+    top_level_names_from(entries.iter().map(PathBuf::as_path))
+}
+
+/// `top_level_names` over borrowed paths, so a retained listing is read without cloning it.
+fn top_level_names_from<'a>(entries: impl IntoIterator<Item = &'a Path>) -> Vec<OsString> {
     let mut names: Vec<OsString> = entries
-        .iter()
+        .into_iter()
         .filter_map(|entry| {
             entry.components().find_map(|part| match part {
                 std::path::Component::Normal(name) => Some(name.to_os_string()),
@@ -176,9 +181,8 @@ pub fn extract_here(
     let dir = archive
         .parent()
         .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-    let entries = flamewm_archiver::list(archive).map_err(|error| archive_text(&error))?;
-    let paths: Vec<PathBuf> = entries.into_iter().map(|entry| entry.path).collect();
-    let top = top_level_names(&paths);
+    let listing = flamewm_archiver::list_stamped(archive).map_err(|error| archive_text(&error))?;
+    let top = top_level_names_from(listing.entries.iter().map(|entry| entry.path.as_path()));
     let dest = extract_here_destination(archive, &dir, &top);
     // Extracting in place writes straight into the archive's folder; a failed run must not leave a
     // half-written tree there, so its top-level names are removed again (they were all absent before).
@@ -220,7 +224,8 @@ pub fn extract_here(
             finished: &finished,
             changed: &changed,
         };
-        let result = flamewm_archiver::extract(archive, &dest, &[], &token, progress);
+        let result =
+            flamewm_archiver::extract_listed(archive, &dest, &[], &listing, &token, progress);
         drop(stop);
         match result {
             Ok(_) => Ok(dest.clone()),
