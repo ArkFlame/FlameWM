@@ -1944,12 +1944,7 @@ impl ExplorerApp {
                 doc.text("openwith-title", format!("No app can open {filename}"))?;
                 doc.text(
                     "openwith-mime",
-                    if chooser.apps.is_empty() {
-                        format!(
-                            "{} — no application can open this type of file. Press Esc or Cancel to close",
-                            chooser.mime
-                        )
-                    } else if chooser.show_all {
+                    if chooser.apps.is_empty() || chooser.show_all {
                         format!(
                             "{} — no application can open this type of file. Press Esc or Cancel to close",
                             chooser.mime
