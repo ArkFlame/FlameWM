@@ -11,7 +11,8 @@
 //! refusal sets the `degraded` flag; nothing panics.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -29,15 +30,19 @@ use flamewm_api::resource_status::{
 };
 use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
 use flamewm_platform::resource_journal::{Journal, SessionMarker};
-use flamewm_platform::resource_lease::{AppliedLease, Property, Value, encode_lease};
+use flamewm_platform::resource_lease::{
+    AppliedLease, MAX_LEASE_MEMBERS, MemberIdentity, Property, Value, encode_lease,
+};
 
-use crate::process_identity::is_app_scope;
+use crate::process_identity::{is_app_scope, read_identity};
 use crate::resource_backend::{
     Completion, NoopResourceBackend, Op, Outcome, OwnedUnit, QUOTA_UNSET, ReadAccess, Reason,
     ResourceBackend, Ticket, UnitId as ScopeName, UnitProps,
 };
 use crate::resource_capabilities;
-use crate::resource_facts::{LinuxFactSource, TrackedUnit, isolated_member, read_usage};
+use crate::resource_facts::{
+    LinuxFactSource, TrackedUnit, cgroup_dir, isolated_member, read_usage,
+};
 use crate::resource_supervisor::{Authority, Refusal, Refused, restore_stale, supervise};
 use crate::resource_sweep_io::{SystemdSweepIo, current_boot_id};
 use crate::resource_systemd_backend::SystemdResourceBackend;
@@ -67,6 +72,8 @@ const RETRY_BACKOFF_MS: u64 = 5_000;
 const SECOND_USEC: u64 = 1_000_000;
 /// Smallest `CPUQuotaPerSecUSec` systemd accepts.
 const MIN_QUOTA_PER_SEC_USEC: u64 = 1_000;
+/// Byte cap on one `cgroup.procs` read while capturing a lease's member incarnations.
+const MEMBERS_MAX_BYTES: u64 = 4_096;
 
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
@@ -1555,15 +1562,59 @@ fn record_line(
     token: u64,
     now_ms: u64,
 ) -> Option<String> {
-    encode_lease(&AppliedLease {
+    let mut members = lease_members(unit);
+    let mut lease = AppliedLease {
         unit: unit.clone(),
         property,
         original,
         applied,
+        members: Vec::new(),
         generation: unit.generation,
         session_token: token,
         applied_at_ms: now_ms,
-    })
+    };
+    // The record's byte budget is shared with the unit text, so keep only the members that fit.
+    // Dropping every member reproduces the legacy record, which never fails for a valid unit.
+    loop {
+        lease.members.clone_from(&members);
+        if let Some(line) = encode_lease(&lease) {
+            return Some(line);
+        }
+        members.pop()?;
+    }
+}
+
+/// Captures the live member incarnations of a leased unit's cgroup, bounded to
+/// [`MAX_LEASE_MEMBERS`]. Unreadable entries are skipped, so a race with an exiting process only
+/// drops that member.
+fn lease_members(unit: &UnitId) -> Vec<MemberIdentity> {
+    let Some(directory) = cgroup_dir(&unit.cgroup_identity) else {
+        return Vec::new();
+    };
+    let Ok(file) = File::open(directory.join("cgroup.procs")) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if file
+        .take(MEMBERS_MAX_BYTES)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    // A cap can split the last line, so only complete lines are parsed.
+    let text = text.rfind('\n').map_or("", |end| &text[..=end]);
+    text.lines()
+        .take(MAX_LEASE_MEMBERS)
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .filter_map(|pid| read_identity(pid).ok())
+        .filter_map(|identity| {
+            Some(MemberIdentity {
+                pid: u32::try_from(identity.pid).ok()?,
+                start_time: identity.start_time_ticks,
+            })
+        })
+        .collect()
 }
 
 /// Atomically replaces one journal record, keeping every other record. Returns false on any
