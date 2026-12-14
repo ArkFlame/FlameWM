@@ -6,42 +6,6 @@ use x11rb::protocol::xproto::ImageFormat;
 /// file; this module only caches whether the gate is configured at all.
 const OUTLINE_TUNE_ENV: &str = "FLAMEWM_OUTLINE_TUNE";
 
-/// The renderer paint path's only synchronous drawable-validity probe:
-/// `external_drawable_depth` (flamewm-render-x11) returns exactly this
-/// `String` when its `XGetGeometry` on the retargeted frame fails, which on
-/// a live connection means the frame was destroyed first (BadDrawable).
-/// Every other `paint_cached` failure is validation, an unavailable
-/// backend, or the renderer's `XFlush` latch — connection-level, never a
-/// destroyed-window race: libX11 protocol errors on the renderer connection
-/// are swallowed by its ignore-handler and never reach this `String`, so no
-/// other source here can carry an `ErrorKind`.
-const DESTROYED_DRAWABLE_PROBE: &str = "XGetGeometry failed for core-X11 drawable depth";
-
-/// Classify a `paint_cached` `String` error for the WM-connection error
-/// channel. The depth probe maps to `X11Error(Drawable)` so
-/// `ignore_destroyed_window_race` can filter it at its refresh site; the
-/// renderer connection exposes no sequence number, so `sequence` stays 0.
-/// On a dead connection the probe fails identically and is misread as a
-/// race, but the trailing renderer `flush` still surfaces the dead
-/// connection as `ConnectionError` there, and synchronous callers propagate
-/// either variant unchanged. All other sources keep the existing
-/// `ConnectionError` mapping (fatal-not-race, as before).
-fn paint_reply_error(error: String, frame: Window) -> ReplyError {
-    if error == DESTROYED_DRAWABLE_PROBE {
-        return ReplyError::X11Error(x11rb::x11_utils::X11Error {
-            error_kind: ErrorKind::Drawable,
-            error_code: 9,
-            sequence: 0,
-            bad_value: frame,
-            minor_opcode: 0,
-            major_opcode: 14,
-            extension_name: None,
-            request_name: Some("GetGeometry"),
-        });
-    }
-    ReplyError::from(std::io::Error::other(error))
-}
-
 /// Pure gate over a cached environment value: a tune is configured only for a non-empty path.
 #[must_use]
 pub(crate) fn outline_tune_configured(value: Option<&std::ffi::OsStr>) -> bool {
@@ -319,7 +283,7 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(renderer) = self.renderer.as_ref() {
             let mut renderer = renderer.borrow_mut();
             let painted = if defer_flush {
-                runtime.paint_cached_deferred(
+                runtime.paint_cached_deferred_typed(
                     &mut renderer,
                     u64::from(frame),
                     (outer.x, outer.y),
@@ -328,7 +292,7 @@ impl<C: Connection> Wm<'_, C> {
                     client_edges.as_ref(),
                 )
             } else {
-                runtime.paint_cached(
+                runtime.paint_cached_typed(
                     &mut renderer,
                     u64::from(frame),
                     (outer.x, outer.y),
@@ -338,23 +302,26 @@ impl<C: Connection> Wm<'_, C> {
                 )
             };
             if let Err(error) = painted {
-                // Propagate instead of reporting success: every synchronous caller
-                // already `?`s this error (the icon-completion caller discards it,
-                // which is its resilience intent), so a failed paint — including
-                // the renderer's internal flush — ends the turn like the other flush
-                // sites instead of leaving a dark, apparently-painted titlebar. The
+                // Propagate the typed error instead of reporting success:
+                // the destroyed-drawable race arrives as `X11Error(Drawable)`
+                // for `ignore_destroyed_window_race` sites to filter, and
+                // every synchronous caller already `?`s this error (the
+                // icon-completion caller discards it, which is its resilience
+                // intent), so a failed paint — including the renderer's
+                // internal flush — ends the turn like the other flush sites
+                // instead of leaving a dark, apparently-painted titlebar. The
                 // painted marker stays unstamped, so a retry rebuilds. Log here only
                 // on this synchronous path: the deferred path's caller
                 // (`flush_pending_chrome_paints`) records the same error through its
                 // keyed log-once, and logging here too would double-log and spam per
                 // retry; synchronous callers discard or exit on the error, so this
-                // line plus the `io::Error::other` text is their only record.
+                // line plus the error text is their only record.
                 if !defer_flush {
                     eprintln!(
                         "FLAMEWM_CHROME_PAINT_FAILED frame={frame} client={client} reason={error}"
                     );
                 }
-                return Err(paint_reply_error(error, frame));
+                return Err(error);
             }
         }
         Ok(())

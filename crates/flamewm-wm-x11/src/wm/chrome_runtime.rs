@@ -15,17 +15,20 @@ use flamewm_skin::recipes::decoration::ChromeTokens;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
 
-/// The renderer path's only synchronous drawable-validity probe (same
-/// boundary string `wm::paint` classifies): a libX11 `XGetGeometry` failure
-/// on the retargeted frame, which on a live connection means the frame was
-/// destroyed first. The renderer API returns `String`, not `ReplyError`, so
-/// this exact text is the typed/nontyped boundary encoding.
+/// The renderer path's only synchronous drawable-validity probe: a libX11
+/// `XGetGeometry` failure on the retargeted frame, which on a live
+/// connection means the frame was destroyed first. The renderer API returns
+/// `String`, not `ReplyError`, so this exact text is the one place where the
+/// renderer boundary is classified into the typed channel.
 const DESTROYED_DRAWABLE_PROBE: &str = "XGetGeometry failed for core-X11 drawable depth";
 
-/// Typed internal form of a renderer `String` error: the destroyed-drawable
-/// probe becomes a `Drawable` `X11Error`; every other source (validation,
-/// unavailable backend, the `XFlush` latch) stays a `ConnectionError`,
-/// matching `wm::paint::paint_reply_error`.
+/// Typed form of a renderer `String` error: the destroyed-drawable probe
+/// becomes a `Drawable` `X11Error`; every other source (validation,
+/// unavailable backend, the `XFlush` latch) stays a `ConnectionError`.
+/// On a dead connection the probe fails identically and is misread as a
+/// race, but the trailing renderer `flush` still surfaces the dead
+/// connection as a `ConnectionError` there, and synchronous callers
+/// propagate either variant unchanged.
 fn paint_reply_error(error: String, frame_xid: u64) -> ReplyError {
     if error == DESTROYED_DRAWABLE_PROBE {
         return ReplyError::X11Error(x11rb::x11_utils::X11Error {
@@ -40,24 +43,6 @@ fn paint_reply_error(error: String, frame_xid: u64) -> ReplyError {
         });
     }
     ReplyError::from(std::io::Error::other(error))
-}
-
-/// Boundary-preserving inverse of [`paint_reply_error`] for the public
-/// `String` wrappers: the typed destroyed-drawable race re-encodes to the
-/// exact probe text so `wm::paint` classifies it identically, and a
-/// `ConnectionError` from `io::Error::other(..)` renders back to its text.
-fn paint_error_string(error: ReplyError) -> String {
-    match error {
-        ReplyError::X11Error(ref x11)
-            if x11.error_kind == ErrorKind::Drawable
-                && x11.error_code == 9
-                && x11.request_name == Some("GetGeometry") =>
-        {
-            DESTROYED_DRAWABLE_PROBE.to_string()
-        }
-        ReplyError::ConnectionError(ref io_error) => io_error.to_string(),
-        other => other.to_string(),
-    }
 }
 
 /// Cached identity inputs owned outside paint (manage/property paths). `Arc<str>` makes the
@@ -214,8 +199,11 @@ impl ChromeRuntime {
     }
 
     /// Paint bridge: execute the cached scene against the external renderer.
-    /// Cached rasters only; no X round-trips, catalog, or decode work.
-    pub fn paint_cached(
+    /// Cached rasters only; no X round-trips, catalog, or decode work. The
+    /// destroyed-drawable race reaches the caller typed as an `X11Error`
+    /// (`ErrorKind::Drawable`), so refresh sites can filter it with
+    /// `ignore_destroyed_window_race` instead of matching probe text.
+    pub(crate) fn paint_cached_typed(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
         frame_xid: u64,
@@ -223,8 +211,8 @@ impl ChromeRuntime {
         root: (u32, u32),
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
-    ) -> Result<(), String> {
-        self.paint_cached_typed(
+    ) -> Result<(), ReplyError> {
+        self.paint_cached_inner(
             renderer,
             frame_xid,
             origin,
@@ -233,14 +221,13 @@ impl ChromeRuntime {
             client_edges,
             false,
         )
-        .map_err(paint_error_string)
     }
 
-    /// Like [`Self::paint_cached`] but the partial path skips its `flush`:
-    /// the caller flushes the renderer once after the whole batch. Requests
-    /// stay ordered on the renderer's connection, so per-client pixels are
-    /// unchanged. The full path gates its flush on the same flag.
-    pub fn paint_cached_deferred(
+    /// Like [`Self::paint_cached_typed`] but the partial path skips its
+    /// `flush`: the caller flushes the renderer once after the whole batch.
+    /// Requests stay ordered on the renderer's connection, so per-client
+    /// pixels are unchanged. The full path gates its flush on the same flag.
+    pub(crate) fn paint_cached_deferred_typed(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
         frame_xid: u64,
@@ -248,8 +235,8 @@ impl ChromeRuntime {
         root: (u32, u32),
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
-    ) -> Result<(), String> {
-        self.paint_cached_typed(
+    ) -> Result<(), ReplyError> {
+        self.paint_cached_inner(
             renderer,
             frame_xid,
             origin,
@@ -258,10 +245,9 @@ impl ChromeRuntime {
             client_edges,
             true,
         )
-        .map_err(paint_error_string)
     }
 
-    fn paint_cached_typed(
+    fn paint_cached_inner(
         &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
         frame_xid: u64,
