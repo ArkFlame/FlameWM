@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::create::collect;
+use crate::edit::count_inputs;
 use crate::error::{ArchiveError, Result};
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
@@ -442,7 +442,10 @@ fn create_with(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
-    let (sources, skipped) = collect(inputs)?;
+    // The 7z tool walks the filesystem itself from the top-level names, so creation never
+    // needs a retained `Vec<Source>`: a streaming count supplies only the summary totals
+    // (and the same walk errors / skipped symlink and special-node count as `collect`).
+    let totals = count_inputs(inputs)?;
     let folder_of = |input: &Path| {
         input
             .parent()
@@ -489,23 +492,17 @@ fn create_with(
     }
     fs::rename(&partial, &out_abs)?;
 
-    let mut summary = Summary {
-        skipped,
-        ..Summary::default()
+    let summary = Summary {
+        files: totals.files,
+        dirs: totals.dirs,
+        skipped: totals.skipped,
+        bytes: totals.bytes,
     };
-    for source in &sources {
-        if source.is_dir {
-            summary.dirs += 1;
-        } else {
-            summary.files += 1;
-            summary.bytes += source.size;
-        }
-    }
     sink(Progress {
         bytes_done: summary.bytes,
         bytes_total: summary.bytes,
-        entries_done: sources.len(),
-        entries_total: sources.len(),
+        entries_done: totals.entries,
+        entries_total: totals.entries,
     });
     Ok(summary)
 }
