@@ -28,14 +28,28 @@ pub const HELPER_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// or stalls after the password, is cut off here so the dialog cannot hang on it.
 pub const HELPER_CONVERSATION_LIMIT: Duration = Duration::from_secs(120);
 
+/// One helper conversation's shared lifecycle. The pipe callback advances it; the answer and
+/// conversation timers and the external cancel read it. `finished` is the single stale-kill
+/// guard: it is set before the helper is reaped, so a late timer or cancel never signals a pid
+/// that may already belong to another process.
 struct ActiveAuth {
     cookie: String,
-    kill: Rc<KillHandle>,
-    finished: Rc<Cell<bool>>,
+    kill: KillHandle,
+    finished: Cell<bool>,
+}
+
+impl ActiveAuth {
+    /// Stops the helper only while it is still running. A settled conversation has already been
+    /// (or is being) reaped, so its pid must not be signalled again.
+    fn kill_if_running(&self) {
+        if !self.finished.get() {
+            let _ = self.kill.kill();
+        }
+    }
 }
 
 std::thread_local! {
-    static ACTIVE_AUTH: RefCell<Option<ActiveAuth>> = const { RefCell::new(None) };
+    static ACTIVE_AUTH: RefCell<Option<Rc<ActiveAuth>>> = const { RefCell::new(None) };
 }
 
 fn cancelled(cookie: &str) -> bool {
@@ -60,17 +74,20 @@ fn clear_active(cookie: &str) {
 /// Shared by the UI cancel and the bus dismiss (`PolkitDialog::remove`), so every way a prompt
 /// leaves the dialog stops its helper.
 pub(crate) fn cancel_running(cookie: &str) {
-    ACTIVE_AUTH.with(|active| {
-        if let Some(auth) = active
-            .borrow_mut()
-            .as_mut()
-            .filter(|auth| auth.cookie == cookie)
-        {
-            auth.finished.set(true);
-            let _ = auth.kill.kill();
+    // Take the conversation out first: `cancelled` then reports true, so the pipe callback cannot
+    // settle it a second time. Timers keep their own `Rc` and see the same `finished` guard.
+    let active = ACTIVE_AUTH.with(|active| {
+        let mut active = active.borrow_mut();
+        if active.as_ref().is_some_and(|auth| auth.cookie == cookie) {
+            active.take()
+        } else {
+            None
         }
     });
-    clear_active(cookie);
+    if let Some(auth) = active {
+        auth.finished.set(true);
+        let _ = auth.kill.kill();
+    }
 }
 
 /// Starts the real helper for `submission` and answers it on the reactor.
@@ -164,47 +181,29 @@ where
 {
     let cookie = submission.cookie.clone();
     let pipe = spawn(&cookie)?;
-    let auth_cookie = cookie.clone();
-    // Every kill goes through `finished` first: it is set when the helper settles, before the pipe
-    // is reaped, so a reaped process pid is never signalled by a late timer.
-    let kill = Rc::new(pipe.kill_handle()?);
-    let finished = Rc::new(Cell::new(false));
-    let limit_guard = Rc::clone(&finished);
-    let limit_kill = Rc::clone(&kill);
+    // One owner for the helper's lifecycle: kill handle, stale-kill guard and cookie. The timers,
+    // the external cancel and the pipe callback all share this `Rc`.
+    let auth = Rc::new(ActiveAuth {
+        cookie: cookie.clone(),
+        kill: pipe.kill_handle()?,
+        finished: Cell::new(false),
+    });
+    let limit_auth = Rc::clone(&auth);
     reactor
-        .register_timer(conversation_limit, move || {
-            if !limit_guard.get() {
-                let _ = limit_kill.kill();
-            }
-        })
+        .register_timer(conversation_limit, move || limit_auth.kill_if_running())
         .map(|_| ())
         .map_err(|error| io::Error::other(format!("arm polkit conversation limit: {error}")))?;
-    let answer_kill = Rc::clone(&kill);
-    let mut settle = settle;
-    let mut settle_once = {
-        let finished = Rc::clone(&finished);
-        move |cookie: &str, outcome: AuthOutcome| {
-            finished.set(true);
-            clear_active(cookie);
-            settle(cookie, outcome);
-        }
-    };
     let mut pending = Some(submission);
     let mut conversation = HelperConversation::default();
     let handle = reactor.clone();
-    let callback_finished = Rc::clone(&finished);
+    let callback_auth = Rc::clone(&auth);
     reactor
         .register_child_pipe(pipe, move |_fd, pipe: &mut ChildPipe, _| {
             let step = match drive(pipe, &mut conversation) {
                 Ok(step) => step,
                 Err(error) => {
                     eprintln!("flamewm-shell: polkit helper read failed: {error}");
-                    let _ = pipe.kill();
-                    // Non-blocking: a helper still running is handed to the reactor's detached reaper on drop.
-                    let _ = pipe.try_reap();
-                    if !cancelled(&cookie) {
-                        settle_once(&cookie, AuthOutcome::Failed);
-                    }
+                    finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
                     return FdAction::Remove;
                 }
             };
@@ -217,41 +216,24 @@ where
                             .is_ok_and(|text| pipe.write_line(text).is_ok())
                     });
                     if !answered {
-                        let _ = pipe.kill();
-                        // Non-blocking: a helper still running is handed to the reactor's detached reaper on drop.
-                        let _ = pipe.try_reap();
-                        if !cancelled(&cookie) {
-                            settle_once(&cookie, AuthOutcome::Failed);
-                        }
+                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
                         return FdAction::Remove;
                     }
                     conversation.answered();
-                    let guard = Rc::clone(&callback_finished);
-                    let timer_kill = Rc::clone(&answer_kill);
+                    let timer_auth = Rc::clone(&callback_auth);
                     let armed = handle.register_timer(answer_timeout, move || {
-                        // Only a helper that is still pending is killed; a finished one may have
-                        // been reaped, and its pid could then belong to another process.
-                        if !guard.get() {
-                            let _ = timer_kill.kill();
-                        }
+                        // Only a helper still pending is killed; a finished one may have been
+                        // reaped, and its pid could then belong to another process.
+                        timer_auth.kill_if_running();
                     });
                     if armed.is_err() {
-                        let _ = pipe.kill();
-                        // Non-blocking: a helper still running is handed to the reactor's detached reaper on drop.
-                        let _ = pipe.try_reap();
-                        if !cancelled(&cookie) {
-                            settle_once(&cookie, AuthOutcome::Failed);
-                        }
+                        finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &mut settle);
                         return FdAction::Remove;
                     }
                     FdAction::Continue
                 }
                 HelperStep::Done(outcome) => {
-                    // Non-blocking: a helper still running is handed to the reactor's detached reaper on drop.
-                    let _ = pipe.try_reap();
-                    if !cancelled(&cookie) {
-                        settle_once(&cookie, outcome);
-                    }
+                    finish_helper(pipe, &callback_auth, outcome, false, &mut settle);
                     FdAction::Remove
                 }
             }
@@ -259,17 +241,36 @@ where
         .map(|_| ())
         .map_err(|error| {
             // The pipe is gone and its pid may be reclaimed: no timer may signal it any more.
-            finished.set(true);
+            auth.finished.set(true);
             io::Error::other(format!("register polkit helper: {error}"))
         })?;
     ACTIVE_AUTH.with(|active| {
-        *active.borrow_mut() = Some(ActiveAuth {
-            cookie: auth_cookie,
-            kill,
-            finished: Rc::clone(&finished),
-        });
+        *active.borrow_mut() = Some(auth);
     });
     Ok(())
+}
+
+/// One cleanup path for every terminal branch of a helper conversation: optionally stop the
+/// helper, set the stale-kill guard, reap without waiting, and settle once unless the prompt was
+/// cancelled or replaced by another.
+fn finish_helper(
+    pipe: &mut ChildPipe,
+    auth: &ActiveAuth,
+    outcome: AuthOutcome,
+    kill: bool,
+    settle: &mut impl FnMut(&str, AuthOutcome),
+) {
+    if kill {
+        let _ = pipe.kill();
+    }
+    // Guard before the reap: after this no timer or cancel may signal the pid.
+    auth.finished.set(true);
+    // Non-blocking: a helper still running is handed to the reactor's detached reaper on drop.
+    let _ = pipe.try_reap();
+    if !cancelled(&auth.cookie) {
+        clear_active(&auth.cookie);
+        settle(&auth.cookie, outcome);
+    }
 }
 
 /// Cancels the active prompt: a running helper is killed and reaped, the pending call gets
