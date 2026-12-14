@@ -305,7 +305,17 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 let _ = child.try_wait();
                 wait = (wait * 2).min(POLL_MAX);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // `Done` is the only success terminator; a disconnect means the reader ended
+                // without sending it (for example, a panic). The child may already have exited
+                // successfully, so its status cannot prove the listing was complete: refuse the
+                // partial entries instead of presenting a truncated listing as whole.
+                failure = Some(ArchiveError::Io(io::Error::other(
+                    "7z listing reader terminated before the listing was complete",
+                )));
+                let _ = child.kill();
+                break;
+            }
         }
     }
     drop(rx);
