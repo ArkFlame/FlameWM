@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::env;
+use std::fmt;
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -44,6 +45,58 @@ pub struct ExternalDecorationRenderer {
     /// Last cursor kind defined per window, re-defined after a theme reload.
     defined_cursors: Vec<(u64, CursorKind)>,
 }
+
+/// Typed error returned by [`ExternalDecorationRenderer::flush`].
+///
+/// `IoBroken` is the fatal connection failure libX11 reports through a zero
+/// `XFlush` status and/or the IO-error latch; `Message` carries any other
+/// renderer string error unchanged. `Display` for `IoBroken` reproduces the
+/// text the former `String` error carried, so stringified logging is stable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlushError {
+    /// `XFlush` failed: zero status and/or the IO-error latch is set.
+    IoBroken {
+        /// Raw `XFlush` return status (libX11 returns 1 on success).
+        status: i32,
+        /// Whether the libX11 IO-error latch was tripped.
+        io_broken: bool,
+    },
+    /// Any other flush failure, preserved as its original message.
+    Message(String),
+}
+
+impl FlushError {
+    /// Whether this is the fatal broken-connection variant.
+    #[must_use]
+    pub fn is_io_broken(&self) -> bool {
+        matches!(self, Self::IoBroken { .. })
+    }
+
+    /// Collapse into the plain message carried by the legacy `String` error.
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::IoBroken { status, io_broken } => {
+                Self::IoBroken { status, io_broken }.to_string()
+            }
+            Self::Message(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for FlushError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IoBroken { status, io_broken } => write!(
+                f,
+                "chrome renderer flush failed: XFlush status {status}, io_broken {io_broken}"
+            ),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for FlushError {}
 
 /// Re-defines each `(window, kind)` through `define`, stopping at the first
 /// window that fails to resolve a cursor.
@@ -378,16 +431,14 @@ impl ExternalDecorationRenderer {
     /// libX11's `XFlush` returns 1 on success (`.vendor/libx11/src/Flush.c`);
     /// a dead connection instead trips the IO-error latch, so failure is
     /// a zero status and/or [`x_io_broken`].
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), FlushError> {
         if self.display.is_null() {
             return Ok(());
         }
         let status = unsafe { XFlush(self.display) };
-        if status == 0 || x_io_broken() {
-            return Err(format!(
-                "chrome renderer flush failed: XFlush status {status}, io_broken {}",
-                x_io_broken()
-            ));
+        let io_broken = x_io_broken();
+        if status == 0 || io_broken {
+            return Err(FlushError::IoBroken { status, io_broken });
         }
         Ok(())
     }
