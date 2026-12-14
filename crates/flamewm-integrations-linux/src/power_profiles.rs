@@ -31,6 +31,9 @@ const PROFILE_KEY: &str = "Profile";
 /// A `GetAll` reply that takes longer than this is treated as lost: the pending
 /// serial is dropped so the next refresh burst can re-read instead of wedging.
 const GET_ALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A `Set` reply that takes longer than this is treated as lost: the in-flight
+/// write is released so a queued set can proceed and a later set is not blocked.
+const SET_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use flamewm_api::system::{PowerProfile, PowerProfilesSnapshot};
 
@@ -215,6 +218,64 @@ impl RequestState {
     }
 }
 
+/// Single owner of the `Set(ActiveProfile)` write lifecycle.
+///
+/// Kept separate from [`RequestState`]: a read and a write may be in flight at
+/// the same time and settle independently. `queued` keeps only the last profile
+/// requested while a write is outstanding (last-wins), so a burst never grows
+/// the in-flight set beyond one write plus one queued intent. The published
+/// active profile is never updated from here; only a reply or signal changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    /// Nothing in flight.
+    Idle,
+    /// A `Set` is in flight.
+    Pending {
+        serial: u32,
+        generation: u64,
+        since: Instant,
+        /// The last profile requested while this write was outstanding.
+        queued: Option<PowerProfile>,
+    },
+}
+
+impl WriteState {
+    /// Records a requested profile. Returns it when nothing is in flight, so the
+    /// caller sends it now; otherwise it replaces the queued intent (last-wins).
+    fn request(&mut self, profile: PowerProfile) -> Option<PowerProfile> {
+        match self {
+            Self::Idle => Some(profile),
+            Self::Pending { queued, .. } => {
+                *queued = Some(profile);
+                None
+            }
+        }
+    }
+
+    /// Releases the in-flight slot and returns the queued profile, if any.
+    fn settle(&mut self) -> Option<PowerProfile> {
+        let queued = match *self {
+            Self::Pending { queued, .. } => queued,
+            Self::Idle => None,
+        };
+        *self = Self::Idle;
+        queued
+    }
+
+    /// Whether `serial` is the reply the in-flight write waits for.
+    fn is_pending_for(self, serial: u32) -> bool {
+        matches!(self, Self::Pending { serial: pending, .. } if pending == serial)
+    }
+
+    /// Generation captured when the in-flight write was sent.
+    fn pending_generation(self) -> Option<u64> {
+        match self {
+            Self::Pending { generation, .. } => Some(generation),
+            Self::Idle => None,
+        }
+    }
+}
+
 /// Fail-soft profile facade on the system bus. Read via `refresh`; write via `set_active`.
 pub struct PowerProfilesProvider {
     pump: Option<BusPump>,
@@ -222,7 +283,7 @@ pub struct PowerProfilesProvider {
     service: usize,
     request: RequestState,
     generation: u64,
-    pending_set: Option<u32>,
+    write: WriteState,
     snapshot: PowerProfilesSnapshot,
     /// Bumped only when the published snapshot content changes. Read via [`Self::revision`].
     revision: u64,
@@ -246,7 +307,7 @@ impl PowerProfilesProvider {
             service: 0,
             request: RequestState::Idle,
             generation: 0,
-            pending_set: None,
+            write: WriteState::Idle,
             snapshot: PowerProfilesSnapshot::default(),
             revision: 0,
             started: false,
@@ -275,7 +336,7 @@ impl PowerProfilesProvider {
     pub fn stop(&mut self) {
         self.started = false;
         self.request = RequestState::Idle;
-        self.pending_set = None;
+        self.write = WriteState::Idle;
         self.retry_at = None;
         self.failures = 0;
     }
@@ -337,6 +398,9 @@ impl PowerProfilesProvider {
                     self.refresh();
                 } else {
                     self.pump = None;
+                    // No bus means no reply can arrive: release the write slot
+                    // so a post-reconnect set is sent instead of queued forever.
+                    self.write = WriteState::Idle;
                     self.schedule_retry(now);
                 }
             }
@@ -406,10 +470,26 @@ impl PowerProfilesProvider {
 
     /// Sets `ActiveProfile` when the service is present and advertises `profile`. The published
     /// state changes only when the service confirms it through `PropertiesChanged`.
+    ///
+    /// One write is in flight at a time; a second request while pending replaces the queued
+    /// intent (last-wins) instead of sending another message. A lost reply is abandoned after
+    /// [`SET_TIMEOUT`] so the queued write still runs.
     pub fn set_active(&mut self, profile: PowerProfile) -> FlameResult<()> {
         if !self.snapshot.tile_visible() || !self.snapshot.profiles.contains(&profile) {
             return Err(FlameError::unavailable("power profile not offered"));
         }
+        if self.pump.is_none() {
+            return Err(FlameError::unavailable("system bus unavailable"));
+        }
+        match self.write.request(profile) {
+            Some(profile) => self.send_set(profile),
+            None => Ok(()),
+        }
+    }
+
+    /// Sends one `Set` and records its reply lifecycle. Send/construct failures degrade to
+    /// unavailable, matching `flush_refresh`.
+    fn send_set(&mut self, profile: PowerProfile) -> FlameResult<()> {
         let pump = self
             .pump
             .as_ref()
@@ -423,8 +503,27 @@ impl PowerProfilesProvider {
         )
         .map_err(|error| FlameError::invalid(format!("Set message: {error}")))?;
         set.append_items(&[interface, property, value]);
-        self.pending_set = Some(pump.send(set)?);
+        let serial = pump.send(set)?;
+        self.write = WriteState::Pending {
+            serial,
+            generation: self.generation,
+            since: Instant::now(),
+            queued: None,
+        };
         Ok(())
+    }
+
+    /// Sends the queued write after a settle, if the service still offers it.
+    fn send_queued(&mut self, queued: Option<PowerProfile>) {
+        let Some(profile) = queued else {
+            return;
+        };
+        if !self.snapshot.tile_visible() || !self.snapshot.profiles.contains(&profile) {
+            return;
+        }
+        if self.send_set(profile).is_err() {
+            self.mark_unavailable();
+        }
     }
 
     #[must_use]
@@ -455,6 +554,13 @@ impl PowerProfilesProvider {
             && since.elapsed() >= GET_ALL_TIMEOUT
         {
             self.request = RequestState::Ready;
+        }
+        // A Set reply that never arrives must not block the queued write forever.
+        if let WriteState::Pending { since, .. } = self.write
+            && since.elapsed() >= SET_TIMEOUT
+        {
+            let queued = self.write.settle();
+            self.send_queued(queued);
         }
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
@@ -487,12 +593,18 @@ impl PowerProfilesProvider {
                     }
                 }
                 Event::Reply {
-                    serial,
-                    is_error: true,
-                    ..
-                } if self.pending_set == Some(serial) => {
-                    self.pending_set = None;
-                    self.refresh();
+                    serial, is_error, ..
+                } if self.write.is_pending_for(serial) => {
+                    let Some(pending_generation) = self.write.pending_generation() else {
+                        continue;
+                    };
+                    let queued = self.write.settle();
+                    // A reply addressed to a previous service owner cannot
+                    // confirm this write; the slot is already released above.
+                    if pending_generation == self.generation && is_error {
+                        self.refresh();
+                    }
+                    self.send_queued(queued);
                 }
                 Event::Reply { .. } => {}
                 Event::Changed { items } => {
@@ -511,12 +623,20 @@ impl PowerProfilesProvider {
                     {
                         if new_owner.is_empty() {
                             self.request = RequestState::Idle;
+                            // The owner is gone: its pending write and queued
+                            // intent cannot be delivered, and a late reply must
+                            // not be mistaken for a write to a new owner.
+                            self.write = WriteState::Idle;
                             self.mark_unavailable();
                         } else {
                             self.generation = self.generation.wrapping_add(1);
                             // A reply addressed to the previous owner cannot
                             // satisfy this refresh; release its single-flight slot.
                             self.request = RequestState::Ready;
+                            // Same for the write slot: the new owner's offered
+                            // profiles are unknown until the refresh replies, so
+                            // the queued intent is dropped rather than guessed.
+                            self.write = WriteState::Idle;
                         }
                     }
                 }
