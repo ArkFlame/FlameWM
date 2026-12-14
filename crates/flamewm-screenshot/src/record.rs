@@ -250,6 +250,15 @@ where
         let mut written = 0u64;
         let mut truncated = false;
         let mut write_error = None;
+        // Exit paths for the queued frame (channel capacity one, so at most one):
+        // deadline, source end or worker exit drops the sender and `recv` below
+        // still yields that frame first, so it is written and counted before the
+        // disconnect `Err` ends the loop. `stop` (top of loop, after `recv`, or
+        // mid-`write_frame`) discards it uncounted by design; after a truncated
+        // frame a queued successor must also be discarded, since writing it
+        // would start at the wrong offset in a mid-frame sink. Frames before a
+        // truncated frame were already written and counted in earlier iterations.
+        // A write error likewise discards the queued successor: the sink failed.
         loop {
             if stop.load(Ordering::Relaxed) {
                 break;
