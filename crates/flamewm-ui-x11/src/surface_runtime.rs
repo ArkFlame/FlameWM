@@ -115,13 +115,12 @@ impl From<String> for UiBackendError {
     }
 }
 
-/// Combined mirror count at which the periodic creation prune stops
-/// doubling its threshold. At or above this count each sweep advances the
-/// threshold by one cap-width (`live + cap`) instead of doubling, so a
-/// creation eventually re-sweeps even when pump-close deaths were never
-/// queried (no probe-proven death ever sets `mirror_prune_dirty`); a
-/// sweep that drops the count below the cap re-arms doubling from the
-/// post-prune count.
+/// Floor for the post-sweep threshold gap (`next_mirror_prune_at - live`).
+/// The gap is `max(live, MIRROR_PRUNE_THRESHOLD_CAP)`: at least one
+/// cap-width so a never-queried pump-close death (which sets no
+/// `mirror_prune_dirty`) is eventually swept, and at least `live` so each
+/// sweep costs O(1) amortized per new mirror instead of O(live/cap), which
+/// summed to O(surfaces^2) retained reads above the cap.
 const MIRROR_PRUNE_THRESHOLD_CAP: usize = 1024;
 
 pub struct SurfaceRuntime {
@@ -133,12 +132,12 @@ pub struct SurfaceRuntime {
     /// intrinsic-size queries while its validity key still matches.
     layout_memos: HashMap<SurfaceHandle, LayoutMemo>,
     /// Combined mirror count at/after which the next creation re-probes for
-    /// controller-side deaths. Doubles after every full prune below
-    /// `MIRROR_PRUNE_THRESHOLD_CAP` and advances by one cap-width at/above
-    /// it, so a creation burst probes O(1) amortized per new mirror
-    /// instead of rescanning every live handle at every creation
-    /// (O(surfaces^2) retained reads), while still eventually sweeping
-    /// never-queried pump-close deaths above the cap.
+    /// controller-side deaths. Set after every full prune to
+    /// `live + max(live, MIRROR_PRUNE_THRESHOLD_CAP)`, so a creation burst
+    /// probes O(1) amortized per new mirror instead of rescanning every live
+    /// handle at every creation (O(surfaces^2) retained reads), while the
+    /// cap-width floor still eventually sweeps never-queried pump-close
+    /// deaths.
     next_mirror_prune_at: usize,
     /// Set when a retained/document probe proves a controller-side death
     /// (pump close path): sibling surfaces may have died in the same batch
@@ -731,11 +730,11 @@ impl SurfaceRuntime {
     /// O(surfaces^2) retained reads (each is a controller hash lookup plus
     /// origin/field reads, no syscall). A full probe therefore runs only
     /// when a probe-proven abnormal death set `mirror_prune_dirty`, or when
-    /// the combined mirror count reaches `next_mirror_prune_at`, which
-    /// doubles after each full probe below `MIRROR_PRUNE_THRESHOLD_CAP`
-    /// (total burst probes O(surfaces)) and advances by one cap-width
-    /// at/above it, so unqueried pump-close deaths above the cap are swept
-    /// after at most one cap-width of further mirrored creations even
+    /// the combined mirror count reaches `next_mirror_prune_at`, which is
+    /// `live + max(live, MIRROR_PRUNE_THRESHOLD_CAP)` after each full probe:
+    /// at least a cap-width gap below the cap (bounded sweep latency) and at
+    /// least `live` at/above it (O(1) amortized probes, total O(surfaces)),
+    /// so unqueried pump-close deaths are still swept eventually even
     /// though no probe ever proved them.
     /// Delay is safe: ids are never reused, and every mirror read path
     /// (`retained_device_size`, `document_mut`, the repeat-geometry hit)
@@ -778,23 +777,21 @@ impl SurfaceRuntime {
             .requested_geometry
             .len()
             .saturating_add(self.layout_memos.len());
-        // Doubling below the cap; at/above it advance by one cap-width.
-        // Pinning at `usize::MAX` (the previous behavior) left only the
+        // Gap is `max(live, cap)`: below the cap a constant cap-width keeps
+        // sweep latency bounded; at/above it a live-proportional gap keeps
+        // the amortized probe cost O(1) per creation (a constant cap-width
+        // gap against an O(live) sweep summed to O(surfaces^2) probes).
+        // Pinning at `usize::MAX` (the earlier behavior) left only the
         // dirty flag able to sweep, but a pump-close death that is never
-        // queried sets no dirty flag, so dead mirrors above the cap were
-        // never pruned: creations never reached the threshold and each
-        // dead handle lingered until it was queried, explicitly
-        // destroyed, or the runtime dropped. Advancing by one cap-width
-        // keeps the sweep amortized (one O(live) probe per cap-width of
-        // growth, not per creation) while guaranteeing a creation-triggered
-        // sweep. Saturating arithmetic keeps the threshold clear of
-        // overflow, and a prune that lowers the count below the cap
-        // re-arms doubling from the post-prune count.
-        self.next_mirror_prune_at = if live >= MIRROR_PRUNE_THRESHOLD_CAP {
-            live.saturating_add(MIRROR_PRUNE_THRESHOLD_CAP)
-        } else {
-            live.saturating_mul(2).max(1)
-        };
+        // queried sets no dirty flag, so dead mirrors were never pruned:
+        // creations never reached the threshold and each dead handle
+        // lingered until it was queried, explicitly destroyed, or the
+        // runtime dropped. Saturating arithmetic keeps the threshold clear
+        // of overflow, and a prune that lowers the count re-arms the gap
+        // from the post-prune count.
+        self.next_mirror_prune_at = live
+            .saturating_add(live.max(MIRROR_PRUNE_THRESHOLD_CAP))
+            .max(1);
     }
 
     /// Retained-live device size from the native owner, if the surface exists.
