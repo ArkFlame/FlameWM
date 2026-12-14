@@ -2025,7 +2025,9 @@ fn scene_docks_snapshot(state: &State) -> Vec<((i32, i32, i32, i32), u32)> {
     state
         .unmanaged
         .iter()
-        .filter(|entry| !entry.below && entry.strut.is_some() && entry.surface.wl_surface().is_some())
+        .filter(|entry| {
+            !entry.below && entry.strut.is_some() && entry.surface.wl_surface().is_some()
+        })
         .map(|entry| {
             let rect = entry.visible_rect();
             (
