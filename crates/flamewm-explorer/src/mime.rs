@@ -372,6 +372,71 @@ fn file_catalog(lookup: &mut FileLookup) -> Result<Arc<ApplicationCatalog>, Stri
     Ok(catalog)
 }
 
+/// Program an `Exec=` line launches: its first token, unwrapping a leading
+/// `env` (and any `VAR=value` assignments after it) and surrounding quotes.
+fn exec_program(exec: &str) -> Option<String> {
+    // Quote-aware tokenizing: a launcher path may contain spaces when quoted.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = exec.chars();
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' if quoted => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            '"' => quoted = !quoted,
+            char if char.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            char => current.push(char),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut tokens = tokens.into_iter();
+    let first = tokens.next()?;
+    if first != "env" {
+        return Some(first);
+    }
+    tokens.find(|token| !token.contains('=') && !token.starts_with('-'))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether `program` resolves to a runnable file: absolute/relative paths
+/// directly, bare names through `PATH`. A desktop entry catalogued without a
+/// usable `TryExec` otherwise shows up here and only fails when launched.
+fn program_available(program: &str, path_cache: &mut HashMap<String, bool>) -> bool {
+    *path_cache.entry(program.to_owned()).or_insert_with(|| {
+        if program.contains('/') {
+            is_executable_file(Path::new(program))
+        } else {
+            std::env::var_os("PATH")
+                .map(|path| {
+                    std::env::split_paths(&path).any(|dir| {
+                        let candidate = if dir.as_os_str().is_empty() {
+                            PathBuf::from(program)
+                        } else {
+                            dir.join(program)
+                        };
+                        is_executable_file(&candidate)
+                    })
+                })
+                .unwrap_or(false)
+        }
+    })
+}
+
 pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, String> {
     let mut lookup = match take_lookup(&LAST_LOOKUP, &path) {
         Some(lookup) => lookup,
@@ -389,9 +454,28 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
         .map(|(index, id)| (id, index))
         .collect::<HashMap<_, _>>();
     let mut icons = IconResolver::from_environment_with_theme(packaged_root, 0, None);
+    // One row per desktop id and per launchable program: duplicated rows for
+    // the same entry (or a second entry launching the same command under the
+    // same name) only clutter the chooser, so the first row in catalog
+    // precedence order wins. Entries whose program is gone are dropped here
+    // instead of failing after the user picks them.
+    let mut seen_ids = HashSet::new();
+    let mut seen_launches = HashSet::new();
+    let mut program_cache = HashMap::new();
     let mut apps = catalog
         .entries()
         .iter()
+        .filter(|entry| {
+            let program = exec_program(entry.exec());
+            program
+                .as_deref()
+                .is_some_and(|program| program_available(program, &mut program_cache))
+                && seen_ids.insert(entry.id().as_str().to_owned())
+                && seen_launches.insert((
+                    entry.exec().trim().to_owned(),
+                    entry.name().trim().to_lowercase(),
+                ))
+        })
         .map(|entry| {
             // An explicit user-selected default should remain visible even when the
             // third-party launcher omitted MimeType= (xdg-mime only writes defaults).
@@ -456,19 +540,41 @@ pub fn local_file_uri(path: &Path) -> String {
     encoded
 }
 
+/// Reports whether an Exec line has a real file field code, and whether any such code needs a URI.
+/// `%%` is an escaped literal percent sign, so the character after it is not a field code:
+/// a substring search would mistake `%%f` for `%f` and pass a literal `%f` to the application.
+fn exec_file_codes(exec: &str) -> (bool, bool) {
+    let mut chars = exec.chars();
+    let (mut any, mut needs_uri) = (false, false);
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('f' | 'F') => any = true,
+            Some('u' | 'U') => {
+                any = true;
+                needs_uri = true;
+            }
+            _ => {}
+        }
+    }
+    (any, needs_uri)
+}
+
 pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
-    if !["%f", "%F", "%u", "%U"]
-        .iter()
-        .any(|code| entry.exec().contains(code))
-    {
+    let (has_file_code, needs_uri) = exec_file_codes(entry.exec());
+    if !has_file_code {
         return Err("This application has no file argument in its desktop launcher".into());
     }
     // The existing shared .desktop launcher handles quoting and field codes;
     // never execute an arbitrary desktop Exec line through a shell.
-    let target = if entry.exec().contains("%u") || entry.exec().contains("%U") {
+    let target = if needs_uri {
         local_file_uri(path)
     } else {
-        path.to_string_lossy().into_owned()
+        path.to_str()
+            .ok_or("This file path is not valid UTF-8 and cannot be passed to the application")?
+            .to_owned()
     };
     entry
         .launch(&ApplicationLaunchOptions {
