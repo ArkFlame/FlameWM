@@ -26,7 +26,11 @@ const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
 /// First wait between two checks of a running child. Short, so a quick tool returns at once.
 const POLL_FIRST: Duration = Duration::from_millis(5);
 /// Longest wait between two checks. The wait doubles up to this cap, so a long job wakes about
-/// five times a second instead of forty, and cancel still takes effect within one cap.
+/// five times a second instead of forty, and cancel still takes effect within one cap. That cap
+/// is the worst-case cancel latency while the child is live: once the poll notices, both runners
+/// below `kill()` the child before anything joins its pipe threads, and `Child::kill` sends
+/// SIGKILL on Unix, which cannot be blocked or caught. The only unbounded residue is `wait()`
+/// reaping a child stuck in uninterruptible kernel sleep (D-state), bounded by the kernel.
 const POLL_MAX: Duration = Duration::from_millis(200);
 /// Read size for each child pipe. Matches the copy buffer so the tool's output is drained in
 /// large reads rather than 8 KiB ones.
@@ -79,6 +83,8 @@ fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken)
 
 /// Runs the tool to completion, polling `cancel`. Keeps at most `stdout_cap` bytes of stdout and keeps
 /// draining the rest so the child can never block on a full pipe. A non-zero exit is an error.
+/// On cancel the child is killed and reaped without joining the drain threads first, so they
+/// cannot delay the kill; detached, they end when the killed child's pipes reach EOF.
 fn run_capped(
     tool: &Path,
     args: &[OsString],
@@ -342,6 +348,12 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
             }
         }
     }
+    // Every failure arm above killed the child before breaking, so no join below can wait on a
+    // live writer: dropping the receiver unblocks a reader parked in `send`, and killing the
+    // child closes its stdout write end so a reader parked in `fill_buf` sees EOF. Reaping with
+    // `wait()` before joining the reader therefore only waits for the kernel to report a death
+    // already requested (or a natural exit after `Done`), never for the child to produce output;
+    // a descendant inheriting the stdout pipe is outside the tool's own behaviour.
     drop(rx);
     let status = child.wait();
     let _ = reader.join();
