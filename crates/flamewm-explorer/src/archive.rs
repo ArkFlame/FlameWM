@@ -188,6 +188,18 @@ pub fn extract_here(
     let finished = AtomicBool::new(false);
     let wake = Mutex::new(());
     let changed = std::sync::Condvar::new();
+    // Stops the watcher on every exit path, including a panic while extracting: the scoped thread
+    // is joined before this function returns, so it must always be told to finish.
+    struct StopWatcher<'a> {
+        finished: &'a AtomicBool,
+        changed: &'a std::sync::Condvar,
+    }
+    impl Drop for StopWatcher<'_> {
+        fn drop(&mut self) {
+            self.finished.store(true, Ordering::SeqCst);
+            self.changed.notify_one();
+        }
+    }
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !finished.load(Ordering::SeqCst) {
@@ -204,9 +216,12 @@ pub fn extract_here(
                     .expect("archive cancel watcher mutex poisoned");
             }
         });
+        let stop = StopWatcher {
+            finished: &finished,
+            changed: &changed,
+        };
         let result = flamewm_archiver::extract(archive, &dest, &[], &token, progress);
-        finished.store(true, Ordering::SeqCst);
-        changed.notify_one();
+        drop(stop);
         match result {
             Ok(_) => Ok(dest.clone()),
             Err(error) => {
