@@ -1044,6 +1044,16 @@ pub(super) fn execute() -> Result<(), String> {
                 // failures are logged above. Returning the tick error aborts
                 // the loop, so the skipped tick_tray re-arm and any badge wake
                 // published above are never consumed by a later wait.
+                // Partial-tick audit (E390): a tick that fails halfway leaves
+                // the snapshot a plain older-or-newer value, never a torn
+                // invariant, and every read above tolerates either: `snapshot()`
+                // returns the always-initialized snapshot field, the audio,
+                // power, and Bluetooth reads copy or count plain fields, the
+                // network read matches on the kind enum with a wildcard arm,
+                // `settings_cache` reaches consumers only as `Option<&..>`
+                // (`sync_settings` returns on `None`), and `game_mode.active()`
+                // is a plain flag. No read unwraps an `Option` that only a
+                // successful tick would set, and none indexes a collection.
                 if let Some(error) = tick_error {
                     return Err(error);
                 }
