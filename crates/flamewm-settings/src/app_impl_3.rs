@@ -226,25 +226,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let ratio = (value - slider.minimum) as f64 / (slider.maximum - slider.minimum) as f64;
         let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
         let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
-        let label = if slider.key == "glassBlurPx" {
-            format!("{value} px")
-        } else {
-            format!("{value}%")
-        };
-        document.text(&format!("{}-value", slider.slug), label)?;
+        let label = slider.unit.label(value);
+        document.text(&format!("{}-value", slider.slug), label.clone())?;
         let track = format!("{}-track", slider.slug);
         document.attribute(&track, "aria-valuemin", &slider.minimum.to_string())?;
         document.attribute(&track, "aria-valuemax", &slider.maximum.to_string())?;
         document.attribute(&track, "aria-valuenow", &value.to_string())?;
-        document.attribute(
-            &track,
-            "aria-valuetext",
-            &if slider.key == "glassBlurPx" {
-                format!("{value} px")
-            } else {
-                format!("{value}%")
-            },
-        )?;
+        document.attribute(&track, "aria-valuetext", &label)?;
         document.size(
             &format!("{}-fill", slider.slug),
             fill_width as f32,
@@ -1015,22 +1003,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         for row in INTEGER_STEPPERS {
             if let Some(value) = integer(row.key) {
-                let label = if row.key == "screensaverRibbonWidthTenths" {
-                    format!("{:.1} px", value as f64 / 10.0)
-                } else if row.key == "windowMargin" {
-                    format!("{value} px")
-                } else if matches!(row.key, "nightShiftStart" | "nightShiftEnd") {
-                    // Both are minutes after midnight, shown as the clock time the schedule uses.
-                    flamewm_api::blue_light::format_minutes(u32::try_from(value).unwrap_or(0))
-                } else if matches!(
-                    row.key,
-                    "blueLightFilter" | "textScalePercent" | "widgetOpacityPercent"
-                ) {
-                    format!("{value}%")
-                } else {
-                    value.to_string()
-                };
-                document.text(&format!("{}-value", row.slug), label)?;
+                document.text(&format!("{}-value", row.slug), row.unit.label(value))?;
             }
         }
         // Night Shift owns three dependent rows: the schedule switch needs Night Shift, and the

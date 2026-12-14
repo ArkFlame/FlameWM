@@ -1,14 +1,16 @@
 //! Split from `lib.rs` (`sliders`); see crate docs.
 
+use crate::tables::ValueUnit;
 use flamewm_settings_core::{DISPLAY_SCALE_MIN, DISPLAY_SCALE_STEP};
 
 pub(crate) const ANIMATION_SPEED_SLIDER: &str = "slider.animation-speed";
 
-/// One range slider: its drag action, the integer-valued percent or px key it writes, its
-/// inclusive range, and the HTML slug of its value text, fill and thumb nodes.
+/// One range slider: its drag action, the integer-valued key it writes, the unit its value pill
+/// shows, its inclusive range, and the HTML slug of its value text, fill and thumb nodes.
 pub(crate) struct GlassSlider {
     pub(crate) action: &'static str,
     pub(crate) key: &'static str,
+    pub(crate) unit: ValueUnit,
     pub(crate) minimum: i64,
     pub(crate) maximum: i64,
     pub(crate) slug: &'static str,
@@ -18,6 +20,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.glass-opacity",
         key: "glassOpacityPercent",
+        unit: ValueUnit::Percent,
         minimum: 4,
         maximum: 100,
         slug: "glass-opacity",
@@ -25,6 +28,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.glass-blur",
         key: "glassBlurPx",
+        unit: ValueUnit::Pixels,
         minimum: 0,
         maximum: 54,
         slug: "glass-blur",
@@ -32,6 +36,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.taskbar-opacity",
         key: "taskbarOpacityPercent",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 75,
         slug: "taskbar-opacity",
@@ -39,6 +44,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.surface-opacity",
         key: "surfaceOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "surface-opacity",
@@ -46,6 +52,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.surface-outline-opacity",
         key: "surfaceOutlineOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "surface-outline-opacity",
@@ -53,6 +60,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.surface-blur",
         key: "surfaceBlurPercent",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "surface-blur",
@@ -60,6 +68,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.dock-surface-opacity",
         key: "dock.surfaceOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "dock-surface-opacity",
@@ -67,6 +76,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.dock-surface-blur",
         key: "dock.surfaceBlurPercent",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "dock-surface-blur",
@@ -74,6 +84,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.accent-opacity",
         key: "accentOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "accent-opacity",
@@ -81,6 +92,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.blue-light",
         key: "blueLightFilter",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "blue-light",
@@ -88,6 +100,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.window-outline-opacity",
         key: "windowOutlineOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "window-outline-opacity",
@@ -95,6 +108,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.widget-opacity",
         key: "widgetOpacityPercent",
+        unit: ValueUnit::Percent,
         minimum: 20,
         maximum: 100,
         slug: "widget-opacity",
@@ -102,6 +116,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.lock-bg-blur",
         key: "lockBackgroundBlurPercent",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "lock-bg-blur",
@@ -109,6 +124,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.lock-bg-dim",
         key: "lockBackgroundDimPercent",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 80,
         slug: "lock-bg-dim",
@@ -116,6 +132,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.selection-opacity",
         key: "DesktopSelectionFillOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 60,
         slug: "selection-opacity",
@@ -123,6 +140,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.snap-opacity",
         key: "WindowSnapPreviewFillOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 60,
         slug: "snap-opacity",
@@ -130,6 +148,7 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
     GlassSlider {
         action: "slider.dock-outline-opacity",
         key: "dock.surfaceOutlineOpacity",
+        unit: ValueUnit::Percent,
         minimum: 0,
         maximum: 100,
         slug: "dock-outline-opacity",

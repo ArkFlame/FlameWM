@@ -35,20 +35,52 @@ pub(crate) fn wallpaper_fit_label(value: &str) -> String {
     label.to_owned()
 }
 
-/// A stepper row: its HTML slug (`settings.<slug>.up|down`), the integer key it writes, and the
-/// step size and inclusive bounds.
+/// How a numeric setting is shown in its value pill. One table owns every suffix and scale, so a
+/// row's displayed text cannot drift from the unit of the value it writes.
+#[derive(Clone, Copy)]
+pub(crate) enum ValueUnit {
+    /// Bare integer.
+    Count,
+    /// Whole percent.
+    Percent,
+    /// Whole pixels.
+    Pixels,
+    /// Tenths of a pixel, shown with one decimal.
+    TenthsPixels,
+    /// Minutes after midnight, shown as the clock time the schedule uses.
+    ClockMinutes,
+}
+
+impl ValueUnit {
+    pub(crate) fn label(self, value: i64) -> String {
+        match self {
+            Self::Count => value.to_string(),
+            Self::Percent => format!("{value}%"),
+            Self::Pixels => format!("{value} px"),
+            Self::TenthsPixels => format!("{:.1} px", value as f64 / 10.0),
+            Self::ClockMinutes => {
+                flamewm_api::blue_light::format_minutes(u32::try_from(value).unwrap_or(0))
+            }
+        }
+    }
+}
+
+/// A stepper row: its HTML slug (`settings.<slug>.up|down`), the integer key it writes, the unit
+/// its value pill shows, and the step size and inclusive bounds.
 pub(crate) struct IntegerStepper {
     pub(crate) slug: &'static str,
     pub(crate) key: &'static str,
+    pub(crate) unit: ValueUnit,
     pub(crate) step: i64,
     pub(crate) minimum: i64,
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 16] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
+        unit: ValueUnit::Count,
         step: 2,
         minimum: 0,
         maximum: 32,
@@ -56,20 +88,15 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "surface-padding",
         key: "surfacePaddingPx",
+        unit: ValueUnit::Count,
         step: 2,
         minimum: 0,
         maximum: 24,
     },
     IntegerStepper {
-        slug: "widget-opacity",
-        key: "widgetOpacityPercent",
-        step: 5,
-        minimum: 20,
-        maximum: 100,
-    },
-    IntegerStepper {
         slug: "dock-surface-outline-width",
         key: "dock.surfaceOutlineWidth",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 1,
         maximum: 4,
@@ -77,6 +104,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "text-scale",
         key: "textScalePercent",
+        unit: ValueUnit::Percent,
         step: 5,
         minimum: 100,
         maximum: 200,
@@ -84,6 +112,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "window-margin",
         key: "windowMargin",
+        unit: ValueUnit::Pixels,
         step: 1,
         minimum: 0,
         maximum: 32,
@@ -91,6 +120,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "surface-outline-width",
         key: "surfaceOutlineWidth",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 1,
         maximum: 4,
@@ -98,6 +128,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "window-outline-width",
         key: "windowOutlineWidth",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 1,
         maximum: 4,
@@ -105,6 +136,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "taskbar-floating-margin",
         key: "taskbarFloatingMargin",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 0,
         maximum: 32,
@@ -112,6 +144,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "taskbar-floating-radius",
         key: "taskbarFloatingRadius",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 0,
         maximum: 24,
@@ -119,6 +152,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "screensaver-after-lock",
         key: "screensaverAfterLockMinutes",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 0,
         maximum: 60,
@@ -126,6 +160,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "screensaver-ribbons",
         key: "screensaverNumRibbons",
+        unit: ValueUnit::Count,
         step: 1,
         minimum: 1,
         maximum: 12,
@@ -133,6 +168,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "screensaver-ribbon-width",
         key: "screensaverRibbonWidthTenths",
+        unit: ValueUnit::TenthsPixels,
         step: 5,
         minimum: 20,
         maximum: 280,
@@ -140,6 +176,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "screensaver-display-off",
         key: "screensaverDisplayOffMinutes",
+        unit: ValueUnit::Count,
         step: 5,
         minimum: 0,
         maximum: 240,
@@ -147,35 +184,16 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "idle-display-off",
         key: "idleDisplayOffMinutes",
+        unit: ValueUnit::Count,
         step: 5,
         minimum: 0,
         maximum: 240,
-    },
-    IntegerStepper {
-        slug: "lock-bg-blur",
-        key: "lockBackgroundBlurPercent",
-        step: 5,
-        minimum: 0,
-        maximum: 100,
-    },
-    IntegerStepper {
-        slug: "lock-bg-dim",
-        key: "lockBackgroundDimPercent",
-        step: 5,
-        minimum: 0,
-        maximum: 80,
-    },
-    IntegerStepper {
-        slug: "blue-light",
-        key: "blueLightFilter",
-        step: 5,
-        minimum: 0,
-        maximum: 100,
     },
     // The schedule times move in ten-minute steps, the granularity a desktop night shift needs.
     IntegerStepper {
         slug: "night-shift-start",
         key: "nightShiftStart",
+        unit: ValueUnit::ClockMinutes,
         step: 10,
         minimum: 0,
         maximum: 1_439,
@@ -183,6 +201,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "night-shift-end",
         key: "nightShiftEnd",
+        unit: ValueUnit::ClockMinutes,
         step: 10,
         minimum: 0,
         maximum: 1_439,
