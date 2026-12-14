@@ -161,6 +161,10 @@ pub enum IconRole {
     Power,
     Session,
     Trash,
+    /// Wireless radio off (software switch or hardware/rfkill block); theme
+    /// name `network-wireless-disabled`. Distinct from `NetworkOffline`
+    /// (radio on, not connected) and from the `Wifi*` strength tiers.
+    WifiDisabled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

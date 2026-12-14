@@ -35,12 +35,24 @@ impl StatusViews {
             network: NetworkView {
                 visible: network_visible,
                 enabled: system.network.availability == ServiceAvailability::Available,
-                icon: match system.network.kind {
-                    NetworkKind::Wired => IconRole::NetworkWired,
-                    NetworkKind::Wireless => super::wifi_icon(system.network.strength_percent),
-                    NetworkKind::Disconnected
-                    | NetworkKind::Connecting
-                    | NetworkKind::Unavailable => IconRole::NetworkOffline,
+                // Radio off (NM `WirelessEnabled=false`, airplane mode, or a
+                // hardware/rfkill block) wins over strength tiers and the
+                // offline glyph: a stale `Wireless` kind must not read as
+                // connected. Wired stays wired when only Wi-Fi is off.
+                icon: if system.network.kind != NetworkKind::Wired
+                    && (!system.network.wifi_enabled || !system.network.wifi_hardware_enabled)
+                {
+                    IconRole::WifiDisabled
+                } else {
+                    match system.network.kind {
+                        NetworkKind::Wired => IconRole::NetworkWired,
+                        NetworkKind::Wireless => {
+                            super::wifi_icon(system.network.strength_percent)
+                        }
+                        NetworkKind::Disconnected
+                        | NetworkKind::Connecting
+                        | NetworkKind::Unavailable => IconRole::NetworkOffline,
+                    }
                 },
                 label: text(network_visible, &system.network.label),
                 strength_percent: system.network.strength_percent.min(100),
