@@ -884,6 +884,10 @@ pub fn project_open_category_fill(
 /// keyboard fill and ring instead of stranding the old hover style). An
 /// out-of-range next index paints nothing, mirroring `project_start_highlight`
 /// (which clears every slot and reports `Ok`) and `project_start_session_delta`.
+/// A missing next node is likewise a skipped paint, not an error: the row is
+/// not displayed on this document, so returning `Err` would strand the caller
+/// (which stores the painted highlight only on `Ok`) retrying the same paint
+/// on every projection. Every other paint error still propagates.
 pub fn project_start_highlight_delta(
     document: &mut impl UiDocumentAccess,
     previous: Option<usize>,
@@ -904,7 +908,14 @@ pub fn project_start_highlight_delta(
         paint_start_slot_inner(document, previous, &mut slot_id, None, true)?;
     }
     if let Some(index) = next_index.filter(|index| *index < START_APP_SLOT_COUNT) {
-        paint_start_slot(document, index, &mut slot_id, next)?;
+        // Missing next node = row not displayed (see doc comment): skip the
+        // paint with `Ok` so the caller can store the highlight instead of
+        // retrying this same `Err` on every projection.
+        match paint_start_slot(document, index, &mut slot_id, next) {
+            Ok(()) => {}
+            Err(error) if is_missing_node_error(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -951,7 +962,8 @@ pub fn project_start_session_highlight(
 /// painted from its kind. The next row is repainted even when its index is
 /// unchanged, so a hover/keyboard kind swap on the same row cannot strand the
 /// old style. `previous` is the highlight last painted by the caller;
-/// `None`/`None` writes nothing.
+/// `None`/`None` writes nothing. A missing next node (or an out-of-range next
+/// index) skips the paint with `Ok`, as in `project_start_highlight_delta`.
 pub fn project_start_session_delta(
     document: &mut impl UiDocumentAccess,
     previous: Option<StartHighlight>,
@@ -968,14 +980,21 @@ pub fn project_start_session_delta(
     if let Some(previous) = previous_index.filter(|index| Some(*index) != next_index) {
         if let Some(node_id) = START_SESSION_ROWS.get(previous) {
             // Clear-only tolerance, as in `project_start_highlight_delta`:
-            // a missing previous node reads as already-clear; the strict
-            // paint of the next row below still propagates its errors.
+            // a missing previous node reads as already-clear.
             paint_start_row_inner(document, node_id, None, true)?;
         }
     }
     if let Some(index) = next_index {
         if let Some(node_id) = START_SESSION_ROWS.get(index) {
-            paint_start_row(document, node_id, next)?;
+            // Missing next node = row not displayed, as in
+            // `project_start_highlight_delta`: skip with `Ok` instead of
+            // stranding the caller retrying the same `Err`; any other
+            // paint error still propagates.
+            match paint_start_row(document, node_id, next) {
+                Ok(()) => {}
+                Err(error) if is_missing_node_error(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
