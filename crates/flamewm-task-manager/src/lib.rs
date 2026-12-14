@@ -230,7 +230,13 @@ pub fn run() -> Result<(), String> {
                     continue;
                 }
                 // Retry results an earlier full channel deferred; wake the UI again
-                // only when this turn actually delivered one.
+                // only when this turn actually delivered one. This top-of-loop retry
+                // cannot spin on a full channel: a turn is reached only via the sample
+                // deadline (1 s focused / 3 s unfocused), a distinct UI break event
+                // (refresh, focus regain, uncover), or the visibility gate, while the
+                // `Action`/`VisiblePids` wait arms stay in `recv_timeout` without
+                // re-entering here. While hidden the gate parks on its condvar with no
+                // timer, so pending results add no timed wakeups there either.
                 if flush_pending_results(&result_tx, &mut pending_results) {
                     let _ = writer.write(&[1]);
                 }
