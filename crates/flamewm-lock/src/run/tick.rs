@@ -137,10 +137,13 @@ impl LockLoop {
             // stay past-due in the reactor (zero-timeout dispatch) with no consumer.
             self.display_on_pending = false;
             self.set_display_retry_deadline(None);
-            self.destroy_surfaces(runtime)?;
-            // The surfaces and their copied pixels are gone; release the decoded source rasters
-            // so the lock process does not keep them alive in its static caches after unlock.
+            let destroyed = self.destroy_surfaces(runtime);
+            // The surfaces and their copied pixels are gone (destroy_surfaces attempts every
+            // surface before returning its first error); release the decoded source rasters
+            // whether that error occurred, so they are not kept alive after unlock. The error
+            // still propagates below, and the release is a cheap cache clear.
             crate::document::release_wallpaper_caches();
+            destroyed?;
             return Ok(());
         }
         let verdicts = std::mem::take(&mut *self.visibility_inbox.borrow_mut());
