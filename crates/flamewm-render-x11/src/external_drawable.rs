@@ -56,6 +56,51 @@ struct ExternalImageKey {
     palette: [u8; 4],
 }
 
+/// RAII owner for a transient pixmap between checked create and its
+/// single paint/free. Covers every exit — upload `Err`, blit `Err`,
+/// early return, and panic unwinding — where manual frees would miss
+/// the panic path. `free_pixmap` is idempotent via the allocator
+/// registry, and `disarm` (cached insert) makes the drop a no-op.
+/// Safety: the allocator and display outlive the guard (both are owned
+/// by the caller frame, dropped only after locals), painting is
+/// single-threaded, and no code frees the pixmap behind the guard's
+/// back while it is armed (eviction only runs after `disarm`).
+struct TransientPixmapGuard {
+    allocator: *mut X11ResourceAllocator,
+    display: *mut Display,
+    pixmap: Pixmap,
+    bytes: usize,
+}
+
+impl TransientPixmapGuard {
+    fn new(
+        allocator: *mut X11ResourceAllocator,
+        display: *mut Display,
+        pixmap: Pixmap,
+        bytes: usize,
+    ) -> Self {
+        Self {
+            allocator,
+            display,
+            pixmap,
+            bytes,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pixmap = 0;
+    }
+}
+
+impl Drop for TransientPixmapGuard {
+    fn drop(&mut self) {
+        if self.pixmap != 0 && !self.allocator.is_null() && !self.display.is_null() {
+            // SAFETY: per struct contract; caller frame owns both pointers.
+            unsafe { (*self.allocator).free_pixmap(self.display, self.pixmap, self.bytes) };
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExternalCachedImage {
     pixmap: Pixmap,
@@ -609,6 +654,9 @@ impl ExternalDrawableTarget {
         // `transient` is set when the fresh pixmap exceeds the whole byte cap:
         // caching it would make `enforce_image_limits` evict it (and the rest
         // of the cache) just to fail the blit. Paint it once, then free it.
+        // Armed only for an over-cap transient pixmap, which must live
+        // through the blit below; a cached pixmap is disarmed at insert.
+        let mut transient_guard: Option<TransientPixmapGuard> = None;
         let (pixmap, transient) = match cached_hit {
             Some(cached) => {
                 image_lru_touch(&mut self.image_lru, key);
@@ -640,6 +688,14 @@ impl ExternalDrawableTarget {
                         "external image cache: XCreatePixmap returned null pixmap".to_string()
                     );
                 }
+                // Free-on-drop from here until ownership transfers to the
+                // cache (disarmed below) or the transient guard.
+                let mut guard = TransientPixmapGuard::new(
+                    ptr::addr_of_mut!(self.allocator),
+                    view_display,
+                    fresh,
+                    bytes,
+                );
                 let words = built.take().unwrap_or_else(argb);
                 // Core path already proved opacity above; XRender path scans once here.
                 let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
@@ -672,12 +728,15 @@ impl ExternalDrawableTarget {
                     }
                 };
                 if let Err(error) = upload {
-                    unsafe { self.allocator.free_pixmap(view_display, fresh, bytes) };
+                    drop(guard);
                     return Err(error);
                 }
                 if bytes > EXTERNAL_IMAGE_CACHE_MAX_BYTES {
+                    transient_guard = Some(guard);
                     (fresh, Some(bytes))
                 } else {
+                    // Cache takes ownership; eviction may now free it.
+                    guard.disarm();
                     self.image_cache.insert(
                         key,
                         ExternalCachedImage {
@@ -722,8 +781,8 @@ impl ExternalDrawableTarget {
             };
             Ok(())
         };
-        if let Some(bytes) = transient {
-            unsafe { self.allocator.free_pixmap(view_display, pixmap, bytes) };
+        if transient.is_some() {
+            drop(transient_guard.take());
         }
         result
     }
@@ -828,6 +887,14 @@ impl<'a> NativeDrawableRenderer<'a> {
         if pixmap == 0 {
             return Err("rgba_blit: XCreatePixmap returned null pixmap".to_string());
         }
+        // Free-on-drop covers upload/blit Err and panic unwinding;
+        // the explicit drops below keep the free on the same paths as before.
+        let guard = TransientPixmapGuard::new(
+            ptr::addr_of_mut!(self.app.allocator),
+            self.app.display,
+            pixmap,
+            bytes,
+        );
         let result = if core {
             unsafe {
                 upload_opaque_argb32_image(
@@ -844,11 +911,7 @@ impl<'a> NativeDrawableRenderer<'a> {
             unsafe { self.app.upload_argb32_pub(pixmap, &argb, w, h) }
         };
         if let Err(error) = result {
-            unsafe {
-                self.app
-                    .allocator
-                    .free_pixmap(self.app.display, pixmap, bytes)
-            };
+            drop(guard);
             return Err(error);
         }
         let dx = dest.x.round() as i32;
@@ -872,11 +935,7 @@ impl<'a> NativeDrawableRenderer<'a> {
             };
             Ok(())
         };
-        unsafe {
-            self.app
-                .allocator
-                .free_pixmap(self.app.display, pixmap, bytes)
-        };
+        drop(guard);
         blit
     }
 
