@@ -36,7 +36,10 @@ pub struct Stats {
     /// Frames the worker actually grabbed: incremented only after the source returns
     /// `Some(frame)`, never for a tick skipped while the hand-off slot was busy. A frame
     /// grabbed while `stop` landed is counted here even though it is then discarded
-    /// without being sent, so `captured` is a grab count, not a hand-off count.
+    /// without being sent, so `captured` is a grab count, not a hand-off count. The same
+    /// holds for a grab that straddles the recording deadline: the worker only re-checks
+    /// `stop`/`pipeline_stop` after the grab, so the frame is queued and counted here,
+    /// and the writer then discards it before its first chunk (see `dropped`).
     pub captured: u64,
     /// Frames the writer wrote in full. Incremented only after `write_frame` completes a
     /// whole frame; a partial final frame is counted in `captured` but never here. Every
@@ -49,8 +52,16 @@ pub struct Stats {
     /// successor captured and queued while a truncated final frame was being written), so
     /// neither `captured == written + dropped` nor "`truncated` implies
     /// `captured == written + 1`" holds in general. On a plain deadline expiry with no stop
-    /// or write error, the writer drains the queued frame before returning, so
-    /// `captured == written` and `truncated` is false.
+    /// or write error, a queued frame received before the deadline is written and counted,
+    /// so then `captured == written` and `truncated` is false; but a frame grabbed and
+    /// queued before the deadline yet received after it is aborted by `write_frame` before
+    /// its first chunk, discarded uncounted (in `captured`, not `written`, not `dropped`)
+    /// with `truncated` still false. That discard is by design, not an accounting leak:
+    /// `Image` carries no capture timestamp and `FrameSource` returns a bare `Image`, so
+    /// the writer cannot tell a grab that completed before the deadline from one that
+    /// straddled it, and the deadline is a write-side bound -- no frame bytes are written
+    /// at or after it. Flushing such a frame would also re-open the unbounded trickle
+    /// write past the deadline that `write_frame`'s deadline check exists to close.
     pub dropped: u64,
     /// `stop` ended the final frame after at least one byte of it reached the sink, so
     /// some of its bytes are already there: it is excluded from `written`, and such a
@@ -368,7 +379,10 @@ where
             // deadline, source end or worker exit drops the sender and `recv` below
             // still yields that frame first, so it is written and counted before the
             // disconnect `Err` ends the loop -- unless the deadline already passed, in
-            // which case `write_frame` aborts it before its first chunk (see below).
+            // which case `write_frame` aborts it before its first chunk (see below). That
+            // abort is the deadline acting as a write-side bound: frames carry no capture
+            // timestamp, so a frame whose grab completed before the deadline but which is
+            // received after it is discarded exactly like one whose grab straddled it.
             // `stop` (top of loop, after `recv`, or mid-`write_frame`) discards it
             // uncounted by design; after a truncated
             // frame a queued successor must also be discarded, since writing it
