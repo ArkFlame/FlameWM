@@ -157,14 +157,17 @@ impl RemoteOps for CancellableRemoteOps {
 /// would wait for the current file to finish. Events keep their order and the terminal
 /// event/disconnect semantics are unchanged; the forwarder exits on upstream disconnect
 /// (which follows the terminal event) or when the consumer goes away. If the thread cannot
-/// be spawned the returned receiver disconnects at once (the transfer still runs on
-/// `cancel`, but its events are lost) and the caller reports the ended-transfer error.
+/// be spawned the returned receiver gets one explicit `TransferEvent::Failed(
+/// ConnectionLost)` at once and the transfer token is cancelled (the upstream `events`
+/// receiver was moved into the dropped spawn closure), so callers report a failure
+/// rather than having to infer one from a bare disconnect.
 fn bridge_cancel(
     ops_token: RemoteCancel,
     cancel: &RemoteCancel,
     events: Receiver<TransferEvent>,
 ) -> Receiver<TransferEvent> {
     let (tx, rx): (Sender<TransferEvent>, Receiver<TransferEvent>) = channel();
+    let bridge_tx = tx.clone();
     let transfer_cancel = cancel.clone();
     let spawned = std::thread::Builder::new()
         .name("remote-cancel-bridge".into())
@@ -172,7 +175,7 @@ fn bridge_cancel(
             loop {
                 match events.recv_timeout(Duration::from_millis(25)) {
                     Ok(event) => {
-                        if tx.send(event).is_err() {
+                        if bridge_tx.send(event).is_err() {
                             return;
                         }
                     }
@@ -189,8 +192,13 @@ fn bridge_cancel(
         Ok(_) => rx,
         Err(error) => {
             eprintln!("remote cancel bridge unavailable: {error}");
-            // `events` was moved into the failed spawn closure and dropped with it; the
-            // transfer itself still runs on `cancel`, but no events can be forwarded.
+            // Stop the orphaned transfer and fail explicitly: forwarding is impossible
+            // (`events` was dropped with the failed closure), so a bare disconnect must
+            // never be the only signal that this transfer did not complete.
+            cancel.cancel();
+            let _ = tx.send(TransferEvent::Failed(Error::ConnectionLost(format!(
+                "remote cancel bridge unavailable: {error}"
+            ))));
             rx
         }
     }
