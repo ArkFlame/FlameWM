@@ -576,11 +576,15 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
             .ok_or("This file path is not valid UTF-8 and cannot be passed to the application")?
             .to_owned()
     };
-    entry
-        .launch(&ApplicationLaunchOptions {
-            uris: vec![target],
-            extra_args: vec![],
-        })
+    let options = ApplicationLaunchOptions {
+        uris: vec![target],
+        extra_args: vec![],
+    };
+    // The file-handler view shares the process-wide in-flight owner: the same
+    // desktop id launching elsewhere is coalesced instead of spawning twice.
+    flamewm_applications::shared_application_catalog()
+        .launch_coalesced(entry.id(), || entry.launch(&options))
+        .unwrap_or(Ok(()))
         .map_err(|error| error.to_string())
 }
 

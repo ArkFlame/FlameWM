@@ -544,8 +544,13 @@ pub(crate) fn open_item_inner(
             let entry = DesktopEntry::from_file(path)
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or_else(|| format!("desktop entry is not launchable: {}", path.display()))?;
-            entry
-                .launch(&ApplicationLaunchOptions::default())
+            // Same process-wide in-flight owner as the other launch paths, keyed by
+            // the entry's desktop id, so a duplicate activation is coalesced.
+            flamewm_applications::shared_application_catalog()
+                .launch_coalesced(entry.id(), || {
+                    entry.launch(&ApplicationLaunchOptions::default())
+                })
+                .unwrap_or(Ok(()))
                 .map_err(|error| format!("{error:?}"))
         }
         LauncherOpen::RegularFile if kind == DesktopItemKind::Directory => {
