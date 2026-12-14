@@ -2120,10 +2120,13 @@ fn on_render_fence(
         out.render_fence_deadline = None;
         out.frames.wake_keep_flips();
     }
-    let readiness = if decision == Decision::Present {
-        Readiness::Signaled
-    } else {
-        Readiness::Errored
+    // `Lost` is device evidence, not a fence error: keep it distinct so the held frame is
+    // dropped without being queued, and the loss stays visible instead of reading as a
+    // one-frame glitch the repaint path silently papers over.
+    let readiness = match decision {
+        Decision::Present => Readiness::Signaled,
+        Decision::Lost => Readiness::Lost,
+        _ => Readiness::Errored,
     };
     resolve_held_frame(d, index, drm, readiness);
 }

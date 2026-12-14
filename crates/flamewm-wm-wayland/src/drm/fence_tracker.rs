@@ -80,10 +80,12 @@ pub(crate) fn classify_errno(errno: i32) -> FencePoll {
 
 /// Whether `decision` ends the watch of the frame in flight. Only terminal outcomes remove the
 /// source and repaint the output; `Wait`, `Retry` and the stale or idle answers keep the state.
+/// `Late` is terminal too: `on_vblank` has already cleared the pending entry when it returns it,
+/// so a caller that kept the source would leave an orphaned watch with no tracker entry behind.
 pub(crate) fn is_terminal(decision: Decision) -> bool {
     matches!(
         decision,
-        Decision::Present | Decision::Errored | Decision::Lost
+        Decision::Present | Decision::Late | Decision::Errored | Decision::Lost
     )
 }
 
@@ -122,6 +124,10 @@ struct Pending {
 pub(crate) struct FenceTracker {
     generation: u64,
     max_late_retries: u32,
+    /// Next watch identity. Tokens are unique per `begin` even inside one generation, so a
+    /// readiness redelivered after a supersede (the loop re-delivers a borrowed-device wake
+    /// on a timer) can never alias the watch that replaced it.
+    next_frame: u64,
     pending: Option<Pending>,
 }
 
@@ -130,6 +136,7 @@ impl FenceTracker {
         Self {
             generation: 0,
             max_late_retries,
+            next_frame: 1,
             pending: None,
         }
     }
@@ -145,9 +152,17 @@ impl FenceTracker {
         self.pending.map(|pending| pending.target)
     }
 
-    /// Starts tracking `frame`, due on vblank `target`. A frame still in flight is superseded: its
-    /// token becomes `Stale`, and its watch must be removed by the caller.
-    pub(crate) fn begin(&mut self, frame: u64, target: Vblank) -> FenceToken {
+    /// Starts tracking a frame, due on vblank `target`. A frame still in flight is superseded: its
+    /// token becomes `Stale`, and its watch must be removed by the caller. The tracker assigns the
+    /// watch identity itself (`_frame` is accepted for call-site compatibility and ignored): the
+    /// production caller passes a placeholder, and a placeholder shared by two watches in one
+    /// generation would let a stale callback present the superseding watch's held frame.
+    pub(crate) fn begin(&mut self, _frame: u64, target: Vblank) -> FenceToken {
+        let frame = self.next_frame;
+        self.next_frame = self.next_frame.wrapping_add(1);
+        if self.next_frame == 0 {
+            self.next_frame = 1;
+        }
         let token = FenceToken {
             generation: self.generation,
             frame,

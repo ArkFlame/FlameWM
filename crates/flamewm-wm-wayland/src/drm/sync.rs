@@ -341,8 +341,13 @@ pub(super) enum Readiness {
     /// The hung-fence guard fired first. The fence is still unsignaled, so the held frame must not be
     /// queued (an atomic commit cannot be retracted once it carries an in-fence). The output repaints once.
     Hung,
-    /// The fence errored or the device is gone: the held frame is never submitted.
+    /// The fence errored: the held frame is never submitted, but the device stays usable.
     Errored,
+    /// The fence reported device-gone evidence (`FencePoll::DeviceLost`), which the tracker
+    /// already answered by bumping its generation: the held frame is never submitted either,
+    /// and this stays distinguishable from a plain fence error so the caller does not treat
+    /// a dead device as a one-frame glitch to repaint over.
+    Lost,
 }
 
 /// What a finished watch does with the frame it still holds.
@@ -358,7 +363,9 @@ pub(super) enum HeldFrame {
 /// in-fences are allowed. Errored and hung fences, and in-fences refused by policy (`must_wait`), repaint.
 pub(super) const fn held_frame_action(readiness: Readiness, must_wait: bool) -> HeldFrame {
     match (readiness, must_wait) {
-        (Readiness::Errored | Readiness::Hung, _) | (_, true) => HeldFrame::Repaint,
+        (Readiness::Errored | Readiness::Hung | Readiness::Lost, _) | (_, true) => {
+            HeldFrame::Repaint
+        }
         (Readiness::Signaled, false) => HeldFrame::Queue,
     }
 }
