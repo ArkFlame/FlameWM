@@ -220,6 +220,7 @@ pub fn note_loader_stats(loader: &IconLoader) {
         (stale_counter(), loader.stale_drops),
         (high_counter(), loader.high_enqueued),
         (coalesced_counter(), loader.coalesced),
+        (cap_deferred_counter(), loader.cap_deferred),
     ];
     for (counter, n) in bumps {
         if n > 0 {

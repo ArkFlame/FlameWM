@@ -279,7 +279,8 @@ pub struct IconLoader {
     pub coalesced: u64,
     /// Requests dropped because their target already held `PENDING_PER_TARGET_CAP` keys in
     /// flight. Kept apart from [`Self::coalesced`] because nothing was deduped: the key was
-    /// never tracked, and it is re-requested once a slot frees. Not published yet.
+    /// never tracked, and it is re-requested once a slot frees. Published separately as
+    /// `shell.icon.cap_deferred`.
     pub cap_deferred: u64,
     /// Visible requests refused by a full worker queue; their keys stay
     /// pending and are re-issued by `flush_retries` on the next drain.

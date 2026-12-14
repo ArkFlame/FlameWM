@@ -18,5 +18,6 @@ counter! {
     queue_full_counter = "shell.icon.queue_full";
     high_counter = "shell.icon.high";
     coalesced_counter = "shell.icon.coalesced";
+    cap_deferred_counter = "shell.icon.cap_deferred";
     fallback_counter = "shell.icon.empty_placeholder";
 }
