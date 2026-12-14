@@ -926,6 +926,29 @@ impl ShellLoop {
         }
     }
 
+    /// Un-trusts the painted caches an aborted pass may not have repainted onto a
+    /// rewritten document, so the delta retry repaints instead of skipping on a
+    /// store that still claims the pre-rewrite paint. A stored category equal to
+    /// the current one drops to `None` (the same rule the fill error below
+    /// applies); a stored older category stays, so its stale clear is redone.
+    /// A session row already stored as current flips kind, so the retry's
+    /// painted-vs-current gate repaints that row (the delta repaints a
+    /// same-index row regardless of kind, and the row needs no clear). A
+    /// session store that differs from current already forces the repaint.
+    fn invalidate_start_paint_after_err(&mut self) {
+        if self.painted_start_category == Some(self.start_category) {
+            self.painted_start_category = None;
+        }
+        if self.start_session_painted == self.start_session_highlight {
+            if let Some(painted) = self.start_session_painted {
+                self.start_session_painted = Some(match painted.kind {
+                    SessionHighlightKind::Hover => SessionHighlight::keyboard(painted.row),
+                    SessionHighlightKind::Keyboard => SessionHighlight::hover(painted.row),
+                });
+            }
+        }
+    }
+
     pub(super) fn project_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -984,9 +1007,13 @@ impl ShellLoop {
             previous
         } else {
             if previous.is_some() {
-                runtime.with_document(old_surface, |document| {
+                let cleared = runtime.with_document(old_surface, |document| {
                     async_projection::project_start_highlight_delta(document, previous, None)
-                })?;
+                });
+                if let Err(error) = cleared {
+                    self.invalidate_start_paint_after_err();
+                    return Err(error);
+                }
             }
             None
         };
@@ -1004,13 +1031,17 @@ impl ShellLoop {
         // kind, so a hover/keyboard swap on that row cannot be told apart
         // from an unchanged paint here.
         if previous_on_new.is_some() || highlighted_kind.is_some() {
-            runtime.with_document(new_surface, |document| {
+            let painted = runtime.with_document(new_surface, |document| {
                 async_projection::project_start_highlight_delta(
                     document,
                     previous_on_new,
                     highlighted_kind,
                 )
-            })?;
+            });
+            if let Err(error) = painted {
+                self.invalidate_start_paint_after_err();
+                return Err(error);
+            }
         }
         // A capability change (or a view/category/query change) can hide the
         // highlighted row in the flyout rewrite above: drop its identity here
@@ -1036,13 +1067,17 @@ impl ShellLoop {
         if documents_rewritten || self.start_session_painted != self.start_session_highlight {
             let session_painted = self.start_session_painted.map(|row| row.highlight());
             let session_current = self.start_session_highlight.map(|row| row.highlight());
-            runtime.with_document(self.surfaces.start_flyout, |document| {
+            let painted = runtime.with_document(self.surfaces.start_flyout, |document| {
                 async_projection::project_start_session_delta(
                     document,
                     session_painted,
                     session_current,
                 )
-            })?;
+            });
+            if let Err(error) = painted {
+                self.invalidate_start_paint_after_err();
+                return Err(error);
+            }
         }
         self.start_session_painted = self.start_session_highlight;
         // One selection visual at a time: the open category's rail fill steps aside while an app
