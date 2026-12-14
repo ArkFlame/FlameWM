@@ -552,9 +552,14 @@ fn is_snapshot_signal(signal: &ControlSignal) -> bool {
 
 /// Payloads already written on this bus connection, per signal family.
 ///
-/// Topology, system, weather and shortcuts carry a revision that moves exactly when their content
-/// changes, so a repeated revision is dropped before encoding. A no-op shortcut mutation commits
-/// nothing and keeps its revision, so it publishes nothing. Window, workspace, display, panels and
+/// System, weather and shortcuts carry a revision that moves exactly when their content changes, so
+/// a repeated revision is dropped before encoding. A no-op shortcut mutation commits nothing and
+/// keeps its revision, so it publishes nothing. `TopologyChanged` carries only the display
+/// compare-and-swap generation derived from the RandR config timestamp, not the display service's
+/// strict content revision, so an equal generation does not prove equal topology (timestamp
+/// granularity); the signal has no other payload to compare, so it is always forwarded like the
+/// other legacy revision signals. The authoritative topology payload is `DisplaysSnapshotChanged`,
+/// which is compared structurally below. Window, workspace, display, panels and
 /// settings snapshots are compared structurally against the last payload written: their revisions
 /// do not cover the whole content (window snapshots carry a max `state_generation`, workspace
 /// occupancy is derived from cached windows, panels app ids are blanked at the bus boundary while
@@ -570,7 +575,6 @@ struct PublishedState {
     /// Full panels payload behind `panels`: lock redaction blanks app ids without moving the host
     /// revision, so the revision alone would drop the lock/unlock snapshot as a repeat.
     panels_payload: Option<flamewm_api::panels::PanelsSnapshot>,
-    topology: Option<u64>,
     system: Option<u64>,
     weather: Option<u64>,
     shortcuts: Option<u64>,
@@ -590,7 +594,6 @@ impl PublishedState {
                 self.panels == Some(snapshot.revision)
                     && self.panels_payload.as_ref() == Some(snapshot)
             }
-            ControlSignal::TopologyChanged { generation } => self.topology == Some(*generation),
             ControlSignal::SystemSnapshotChanged { snapshot } => {
                 self.system == Some(snapshot.revision)
             }
@@ -620,7 +623,6 @@ impl PublishedState {
                 self.panels = Some(snapshot.revision);
                 self.panels_payload = Some(snapshot.clone());
             }
-            ControlSignal::TopologyChanged { generation } => self.topology = Some(*generation),
             ControlSignal::SystemSnapshotChanged { snapshot } => {
                 self.system = Some(snapshot.revision);
             }
