@@ -8,8 +8,9 @@ use flamewm_ui_x11::UiDocumentAccess;
 
 /// Rows in the popup, matching `ui/shell/clipboard.html`.
 pub const CLIPBOARD_ROWS: usize = 8;
-/// Row pitch, shared with the Launcher's list styling (`ui/shell/flamewm.css`).
-const CLIPBOARD_ROW_HEIGHT: i32 = 36;
+/// Row pitch, matching `.launcher-row` and `.launcher-highlight` (`height:40px`) in
+/// `ui/shell/flamewm.css`; the clipboard list reuses the Launcher's row styling.
+const CLIPBOARD_ROW_HEIGHT: i32 = 40;
 /// Fixed node ids per visible slot; `project` reuses these instead of formatting ids per row
 /// on every projection.
 const ROW_IDS: [&str; CLIPBOARD_ROWS] = [
