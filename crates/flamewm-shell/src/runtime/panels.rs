@@ -526,10 +526,10 @@ impl ShellSurfaces {
             let panel = record.placement.panel.geometry;
             let output = record.placement.output.geometry;
             let edge = record.placement.panel.edge;
-            let max_inset = (FLOATING_MARGIN_MAX_LOGICAL
-                * i32::from(record.placement.output.shell_scale_percent)
-                + 99)
-                / 100;
+            let effective_percent = (panel_ui_scale(record.placement.output.shell_scale_percent)
+                * 100.0)
+                .round() as u32;
+            let max_inset = (FLOATING_MARGIN_MAX_LOGICAL * effective_percent as i32 + 99) / 100;
             let consistent = edge_geometry_consistent(edge, panel, output, max_inset);
             debug_assert!(
                 consistent,

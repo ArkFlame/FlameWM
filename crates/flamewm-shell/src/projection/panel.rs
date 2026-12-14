@@ -1013,7 +1013,8 @@ pub(crate) fn task_slot_capacity_for_panel(
 
 /// Cells for a bar of `length_px` device px; the output's shell scale maps it to CSS px first.
 pub(crate) fn task_slot_capacity_for_length(length_px: i32, scale_percent: u16) -> usize {
-    let css = length_px as f32 * 100.0 / f32::from(scale_percent.max(1));
+    let effective_percent = (crate::runtime::panel_ui_scale(scale_percent) * 100.0).round() as u32;
+    let css = length_px as f32 * 100.0 / f32::from(effective_percent);
     let cells = (css - scaled(TASK_CHROME_RESERVED_PX)) / scaled(TASK_SLOT_WIDTH);
     (cells.max(0.0) as usize).min(TASK_CELL_CAPACITY_MAX)
 }
