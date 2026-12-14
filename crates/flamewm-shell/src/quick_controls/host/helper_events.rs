@@ -439,11 +439,10 @@ pub fn route_helper_event(
                 return true;
             }
             "network.disconnect" => {
+                // Cancel the pending secret prompt, then fall through to the shared
+                // labelled network-action dispatch below so a refused enqueue still
+                // yields one visible terminal outcome instead of being dropped.
                 cancel_network_secret(snapshot, dispatcher);
-                if let Some(request) = helper_control_request(action, snapshot) {
-                    crate::control_actions::enqueue_action(dispatcher, request);
-                }
-                return true;
             }
             value if value.starts_with("network.saved.forget.") => {
                 let slot = value["network.saved.forget.".len()..]
