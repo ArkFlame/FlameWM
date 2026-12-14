@@ -904,7 +904,9 @@ pub fn project_start_highlight_delta(
     if let Some(previous) = previous.filter(|index| Some(*index) != next_index) {
         // Clear-only tolerance: the previous row's node may be absent after a
         // document rewrite, in which case there is no stale fill to clear and
-        // the paint of the next row must still run. The paint below is strict.
+        // the paint of the next row must still run. The paint below tolerates
+        // a missing next node (skip with `Ok`, see the doc comment); only
+        // non-missing-node paint errors propagate.
         paint_start_slot_inner(document, previous, &mut slot_id, None, true)?;
     }
     if let Some(index) = next_index.filter(|index| *index < START_APP_SLOT_COUNT) {
