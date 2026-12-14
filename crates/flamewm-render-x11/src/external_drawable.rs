@@ -598,6 +598,10 @@ impl ExternalDrawableTarget {
     /// Persistent cache: same content/size/palette reuses the cached
     /// 32-bit pixmap (zero reupload); the upload happens once per key.
     /// Live paint API unchanged: callers pass the same RGBA8 inputs.
+    /// On `Err` (including a hit entry evicted by cap enforcement in
+    /// `blit_cached_argb32`) nothing was composited: the destination
+    /// still holds the previous frame. Callers must propagate the
+    /// error and must not flush-and-mark shown/ready on it.
     pub fn blit_rgba(
         &mut self,
         rgba8: &[u8],
@@ -921,6 +925,9 @@ impl<'a> NativeDrawableRenderer<'a> {
     /// 0x00000000, compositing is PictOpOver per SurfaceAlphaMode.
     /// Transient pixmap goes through the checked allocator (validated +
     /// trapped create, accounted free); errors free before returning.
+    /// Every failure is returned as `Err` with nothing composited, so
+    /// callers must gate flush/shown markers on `Ok`, never on a
+    /// log-and-continue path.
     pub fn rgba_blit(
         &mut self,
         rgba8: &[u8],
