@@ -1368,9 +1368,15 @@ fn scanout_candidate(
         // strip uncovered, so the primary plane cannot map 1:1 onto the CRTC. Same rule the
         // borderless cover (`scanout_overlay_veto::scanout_candidate`) and the hidden-layer test
         // (`scanout_hidden_layer::hidden_by_fullscreen`) already use.
-        covers_output: top
-            .as_ref()
-            .is_some_and(|top| top.window.rect == output_rect),
+        //
+        // The window rect is not the drawn surface rect: under Fit/Integer fullscreen scaling the
+        // client is letterboxed inside its window, leaving bars, so the primary plane cannot map it
+        // 1:1 either. `window_fit` is the one fit decision render, input and the scene already read;
+        // only a non-letterboxed fit (or the plain 1:1 path) actually covers the output.
+        covers_output: top.as_ref().is_some_and(|top| {
+            top.window.rect == output_rect
+                && !state.window_fit(top.id).is_some_and(|fit| fit.letterboxed)
+        }),
         same_transform: output.current_transform() == Transform::Normal,
         no_scaling: output.current_scale().fractional_scale() == 1.0,
         // Every item above the candidate in this output's own paint order vetoes scanout:
