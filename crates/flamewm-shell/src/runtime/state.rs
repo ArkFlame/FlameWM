@@ -168,6 +168,11 @@ impl ShellRuntime {
         self.reconcile_dirty()
     }
 
+    /// Always-initialized snapshot: `new` requires a complete
+    /// [`ShellSnapshot`] and there is no lazy-initialization path, so this
+    /// never reads an uninitialized or partially constructed value.
+    /// Writers replace whole fields through `Rc::make_mut` on this same
+    /// thread, so a read here never observes a torn field update.
     #[must_use]
     pub fn snapshot(&self) -> &ShellSnapshot {
         &self.snapshot
