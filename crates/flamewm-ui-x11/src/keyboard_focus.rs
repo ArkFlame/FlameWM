@@ -4,7 +4,8 @@
 //! them. The `lib.rs` facade keeps the public API and calls the router through a typed seam.
 
 use flamewm_render_core::layout::Viewport;
-use flamewm_ui_document::focus::{FocusKey, FocusOwner, action_for};
+use flamewm_render_core::{ChangeMark, LayoutChange};
+use flamewm_ui_document::focus::{FocusKey, FocusOrder, FocusOwner, action_for};
 
 use crate::surface_runtime::LayoutMemo;
 use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyPhase};
@@ -15,13 +16,47 @@ use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyPhase};
 const KEYBOARD_INPUT_ACTION: &str = "keyboard.input";
 
 /// Turns controller events into the events a window handler receives while keyboard focus is on.
-/// Keeps one bit of state: whether the next typed text belongs to a key press that focus consumed.
+/// Keeps the focus owner and its cached traversal order across presses, plus whether the next
+/// typed text belongs to a key press that focus consumed.
 #[derive(Debug, Default)]
 pub(crate) struct KeyboardRouter {
     text_of_activating_press: bool,
     /// Last layout used by the focus-reveal walk, reused while the document
     /// revisions and viewport are unchanged.
     layout_memo: LayoutMemo,
+    /// Focus state kept across key presses instead of rebuilt from the document each time.
+    focus: FocusOwner,
+    /// Focusable order cached against the document change mark.
+    order: FocusOrderCache,
+}
+
+/// Cached focus traversal order. Visibility mutations bump either the layout revision
+/// (`set_visible`'s full path) or the geometry revision (isolated absolute box), never the
+/// paint revision, so `Unchanged` and `Paint` both prove the order is still valid. That
+/// matters because moving focus itself is paint-only: invalidating on it would rebuild the
+/// order on every Tab. `Geometry` is treated conservatively because it may hide a subtree.
+#[derive(Debug, Default)]
+struct FocusOrderCache {
+    mark: Option<ChangeMark>,
+    order: FocusOrder,
+}
+
+impl FocusOrderCache {
+    fn order(&mut self, document: &flamewm_render_core::RuntimeDocument) -> &FocusOrder {
+        let valid = self.mark.is_some_and(|mark| {
+            matches!(
+                document.change_since(mark),
+                LayoutChange::Unchanged | LayoutChange::Paint
+            )
+        });
+        if !valid {
+            self.order = FocusOrder::build(&document.document, |index| {
+                document.is_effectively_visible(index)
+            });
+            self.mark = Some(document.change_mark());
+        }
+        &self.order
+    }
 }
 
 /// Events produced by one routing pass. The common paths (pass-through, captured keys,
@@ -106,7 +141,14 @@ impl KeyboardRouter {
         }
         // `route_focus` only ever returns the original key or a synthesized action, so the
         // event can be moved in: matching on the variant replaces the old clone-and-compare.
-        match route_focus(document, event, &mut self.layout_memo, viewport) {
+        match route_focus_with(
+            document,
+            event,
+            &mut self.layout_memo,
+            viewport,
+            &mut self.focus,
+            &mut self.order,
+        ) {
             None => RoutedEvents::Empty,
             Some(UiControllerEvent::Action(press)) => {
                 self.text_of_activating_press = true;
@@ -156,6 +198,26 @@ fn route_focus(
     layout: &mut LayoutMemo,
     viewport: Viewport,
 ) -> Option<UiControllerEvent> {
+    // Fresh state: the stateless entry points (tests, the focus probe) keep the exact
+    // per-press behavior; the router's persistent path goes through `route_focus_with`.
+    route_focus_with(
+        document,
+        event,
+        layout,
+        viewport,
+        &mut FocusOwner::default(),
+        &mut FocusOrderCache::default(),
+    )
+}
+
+fn route_focus_with(
+    document: &mut flamewm_render_core::RuntimeDocument,
+    event: UiControllerEvent,
+    layout: &mut LayoutMemo,
+    viewport: Viewport,
+    owner: &mut FocusOwner,
+    order: &mut FocusOrderCache,
+) -> Option<UiControllerEvent> {
     let UiControllerEvent::Key(key) = &event else {
         return Some(event);
     };
@@ -164,10 +226,15 @@ fn route_focus(
     }
     let traversal = matches!(key.key.as_str(), "Tab" | "ISO_Left_Tab");
     let shift = key.modifiers.iter().any(|modifier| modifier == "Shift");
-    let mut owner = FocusOwner::default();
+    // The document stays the focus authority (pointer focus can move it between keys);
+    // syncing is O(1) and keeps the persistent owner exact.
     owner.set(&document.document, document.focus());
-    let visible = |index: u32| document.is_effectively_visible(index);
-    match owner.handle_key_where(&document.document, &key.key, shift, visible) {
+    let routed = if traversal {
+        owner.handle_key_in_order(&key.key, shift, order.order(document))
+    } else {
+        owner.handle_key_where(&document.document, &key.key, shift, |_| true)
+    };
+    match routed {
         FocusKey::Moved => {
             document.set_focus(owner.focus());
             reveal_focus(document, layout, viewport);

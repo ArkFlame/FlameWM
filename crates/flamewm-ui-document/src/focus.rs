@@ -77,6 +77,101 @@ pub fn next_focusable_where(
     }
 }
 
+/// Document-order list of the nodes that can currently take focus, with a node-index to
+/// position map so Tab is O(1) once the order is built. The owner of the document revision
+/// that produced it decides when to rebuild; this type only answers traversal.
+#[derive(Clone, Debug, Default)]
+pub struct FocusOrder {
+    indices: Vec<u32>,
+    /// `rank[index]` is `indices` position + 1 for a node in the order, or 0 otherwise.
+    rank: Vec<u32>,
+}
+
+impl FocusOrder {
+    /// Collect every focusable node `visible` accepts, in document order.
+    #[must_use]
+    pub fn build(document: &CompiledDocument, visible: impl Fn(u32) -> bool) -> Self {
+        let mut indices = Vec::new();
+        let mut rank = vec![0; document.nodes.len()];
+        for (index, node) in document.nodes.iter().enumerate() {
+            let index = index as u32;
+            if is_focusable(node) && visible(index) {
+                rank[index as usize] = indices.len() as u32 + 1;
+                indices.push(index);
+            }
+        }
+        Self { indices, rank }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Next node after `current` in this order, wrapping (before it when `reverse`).
+    /// Mirrors [`next_focusable_where`] for a `current` the order contains. A `current` that
+    /// is focusable but filtered out (hidden) falls back to the document-order insertion
+    /// point, so the traversal matches the uncached scan exactly.
+    #[must_use]
+    pub fn next(&self, current: Option<u32>, reverse: bool) -> Option<u32> {
+        let count = self.indices.len();
+        if count == 0 {
+            return None;
+        }
+        let Some(index) = current else {
+            return Some(if reverse {
+                self.indices[count - 1]
+            } else {
+                self.indices[0]
+            });
+        };
+        let position = self.rank.get(index as usize).copied().unwrap_or(0);
+        if position != 0 {
+            // The uncached scan never revisits `current`, so a lone node has no successor.
+            if count == 1 {
+                return None;
+            }
+            let position = position as usize - 1;
+            let next = if reverse {
+                if position == 0 {
+                    count - 1
+                } else {
+                    position - 1
+                }
+            } else if position + 1 == count {
+                0
+            } else {
+                position + 1
+            };
+            return Some(self.indices[next]);
+        }
+        // `current` is not in the order (focused but hidden): the order is sorted, so the
+        // nearest candidate before/after its document position is one binary search away.
+        if reverse {
+            let before = self.indices.partition_point(|&candidate| candidate < index);
+            Some(if before == 0 {
+                self.indices[count - 1]
+            } else {
+                self.indices[before - 1]
+            })
+        } else {
+            let after = self
+                .indices
+                .partition_point(|&candidate| candidate <= index);
+            Some(if after == count {
+                self.indices[0]
+            } else {
+                self.indices[after]
+            })
+        }
+    }
+}
+
 /// Result of routing one key press through the focus owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusKey {
@@ -129,15 +224,34 @@ impl FocusOwner {
     ) -> FocusKey {
         match key {
             "Tab" | "ISO_Left_Tab" => {
-                let next = next_focusable_where(document, self.focus, shift, visible);
-                let changed = next != self.focus;
-                self.focus = next;
-                if changed {
-                    FocusKey::Moved
-                } else {
-                    FocusKey::Ignored
-                }
+                self.move_to(next_focusable_where(document, self.focus, shift, visible))
             }
+            _ => self.handle_non_traversal(key),
+        }
+    }
+
+    /// [`Self::handle_key`] over a prebuilt [`FocusOrder`], so Tab does not rescan the
+    /// document on every press. Traversal semantics are identical to
+    /// [`Self::handle_key_where`] with the same visible set.
+    pub fn handle_key_in_order(&mut self, key: &str, shift: bool, order: &FocusOrder) -> FocusKey {
+        match key {
+            "Tab" | "ISO_Left_Tab" => self.move_to(order.next(self.focus, shift)),
+            _ => self.handle_non_traversal(key),
+        }
+    }
+
+    fn move_to(&mut self, next: Option<u32>) -> FocusKey {
+        let changed = next != self.focus;
+        self.focus = next;
+        if changed {
+            FocusKey::Moved
+        } else {
+            FocusKey::Ignored
+        }
+    }
+
+    fn handle_non_traversal(&mut self, key: &str) -> FocusKey {
+        match key {
             "Return" | "Enter" | "KP_Enter" | "space" | "Space" | " " => match self.focus {
                 Some(index) => FocusKey::Activate(index),
                 None => FocusKey::Ignored,
