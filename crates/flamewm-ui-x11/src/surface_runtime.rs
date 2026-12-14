@@ -346,6 +346,11 @@ impl SurfaceRuntime {
         // dispatch. Traced requests still go through so the log keeps the
         // caller's correlated stages.
         if trace.is_none() && self.requested_geometry.get(&surface.0.get()) == Some(&request) {
+            // The controller can destroy a surface without pruning this
+            // runtime's mirrors (pump close path), so a repeat hit must
+            // still prove the surface is live before reporting Ok.
+            self.retained_device_size(surface)
+                .map_err(UiBackendError::Renderer)?;
             return Ok(());
         }
         let role_label = self
@@ -803,7 +808,7 @@ impl SurfaceRuntime {
         max_device_h: f32,
         measure: impl FnOnce(&RuntimeDocument, f32, f32) -> Result<(f32, f32), String>,
     ) -> Result<(f32, f32), UiBackendError> {
-        let scale = self.surface_ui_scale(surface).unwrap_or(1.0);
+        let scale = self.surface_ui_scale(surface)?;
         let (max_logical_w, max_logical_h) =
             device_constraint_to_logical(max_device_w, max_device_h, scale)
                 .map_err(UiBackendError::Document)?;
