@@ -594,8 +594,16 @@ pub fn main() -> Result<(), String> {
                 // next (None clears the slot). A motion inside the frame interval is applied on
                 // the wake, so the last position always lands.
                 if !widgets::is_obscured(&state) {
-                    state.marquee.flush_pending();
-                    if let Err(error) = apply_pending_rubber(document, &mut state) {
+                    // Both owners read the clock before checking for work. A deferred band
+                    // rect exists exactly when `next_flush_at` is armed, and a rubber point is
+                    // only meaningful while one is pending, so an ordinary motion flush skips
+                    // both clock reads instead of paying them for nothing.
+                    if state.marquee.next_flush_at().is_some() {
+                        state.marquee.flush_pending();
+                    }
+                    if state.rubber_pending.is_some()
+                        && let Err(error) = apply_pending_rubber(document, &mut state)
+                    {
                         eprintln!("desktop: rubber update failed (continuing): {error}");
                     }
                     let rubber_live =
