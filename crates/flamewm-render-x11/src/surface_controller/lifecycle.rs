@@ -143,17 +143,18 @@ impl SurfaceController {
                 .redraw(&instance.document)
                 .map_err(mark_x_error)?;
         }
+        let map_status = unsafe { XMapWindow(self.display, window) };
+        x_request_checked(map_status, "XMapWindow")?;
+        if surface_role_needs_popup_raise(role) {
+            raise_above_taskbars(
+                self.display,
+                window,
+                raise_targets(role, &self.taskbar_windows()),
+            );
+        }
         unsafe {
-            XMapWindow(self.display, window);
-            if surface_role_needs_popup_raise(role) {
-                raise_above_taskbars(
-                    self.display,
-                    window,
-                    raise_targets(role, &self.taskbar_windows()),
-                );
-            }
             instance.app.present_scene().map_err(mark_x_error)?;
-            XFlush(self.display);
+            flush_checked(self.display)?;
         }
         self.windows.insert(window, id);
         self.surfaces.insert(id, instance);
