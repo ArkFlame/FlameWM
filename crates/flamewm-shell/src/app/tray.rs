@@ -25,6 +25,19 @@ impl ShellLoop {
         if stale_open {
             if let Err(error) = self.close_transients(runtime) {
                 eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                // The shared transaction can abort before it ever hides the
+                // task-menu surface (overflow state, or an earlier surface in
+                // its hide order). Clearing `context_menu` here would orphan
+                // that still-mapped popup: with no state left, the game-exit
+                // tick makes no further close attempt, so the ghost would sit
+                // over the desktop until the next click or menu open. Make one
+                // targeted attempt at the menu surface itself before clearing;
+                // if the renderer refuses that too, the next open still closes
+                // transients first and an outside release still routes through
+                // `CloseContextMenu`, which hides the surface unconditionally.
+                if let Err(error) = self.surfaces.close_context_menu(runtime) {
+                    eprintln!("flamewm-shell: tray menu surface close failed: {error:?}");
+                }
                 // Do not retry a close whose transaction failed on every gated tick.
                 // The renderer may still own it, but this menu is no longer actionable.
                 self.context_menu = None;
