@@ -807,6 +807,57 @@ pub struct SharedApplicationCatalog {
     refresh: Arc<Mutex<CatalogRefresh>>,
     /// Bumped (under the `current` write lock) every time a new snapshot is published.
     revision: std::sync::atomic::AtomicU64,
+    /// One launch per application id at a time; see [`LaunchInFlight`].
+    launch_in_flight: LaunchInFlight,
+}
+
+/// Coalesces concurrent launches of one application: a second activation while the first is
+/// still spawning is dropped instead of starting a second process. Entries are keyed by
+/// application id and carry a generation token, so a finishing launch clears only its own entry.
+#[derive(Debug, Default)]
+struct LaunchInFlight {
+    entries: Mutex<BTreeMap<DesktopAppId, u64>>,
+    next_generation: std::sync::atomic::AtomicU64,
+}
+
+impl LaunchInFlight {
+    /// `None` when the same application is already launching.
+    fn begin(&self, id: &DesktopAppId) -> Option<LaunchPermit<'_>> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.contains_key(id) {
+            return None;
+        }
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        entries.insert(id.clone(), generation);
+        Some(LaunchPermit {
+            owner: self,
+            id: id.clone(),
+            generation,
+        })
+    }
+}
+
+/// Clears its in-flight entry on drop, so a failed launch never leaves the application blocked.
+struct LaunchPermit<'a> {
+    owner: &'a LaunchInFlight,
+    id: DesktopAppId,
+    generation: u64,
+}
+
+impl Drop for LaunchPermit<'_> {
+    fn drop(&mut self) {
+        let mut entries = self
+            .owner
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if entries.get(&self.id) == Some(&self.generation) {
+            entries.remove(&self.id);
+        }
+    }
 }
 
 /// A coalesced batch from a catalog filesystem watcher. No production caller currently
@@ -831,7 +882,14 @@ impl SharedApplicationCatalog {
             current: RwLock::new(Arc::new(catalog)),
             refresh: Arc::default(),
             revision: std::sync::atomic::AtomicU64::new(0),
+            launch_in_flight: LaunchInFlight::default(),
         }
+    }
+
+    /// Starts one launch for `app`, or returns `None` when the same application is already
+    /// launching. The permit clears the entry on completion, error or unwind.
+    fn begin_launch(&self, app: &DesktopAppId) -> Option<LaunchPermit<'_>> {
+        self.launch_in_flight.begin(app)
     }
 
     #[must_use]
@@ -970,6 +1028,7 @@ pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
             // no production watcher calls `invalidate_from_watch` today.
             refresh: discovery_cache_for(cached_application_dirs()),
             revision: std::sync::atomic::AtomicU64::new(0),
+            launch_in_flight: LaunchInFlight::default(),
         };
         let _ = shared.refresh_if_dirs_changed(cached_application_dirs());
         shared
@@ -1053,6 +1112,11 @@ pub fn launch_application_resolved(
     app: &DesktopAppId,
     options: &ApplicationLaunchOptions,
 ) -> FlameResult<()> {
+    // One process per activation: a duplicate activation for the same app while the first
+    // launch is still in flight (double click, Enter repeat, queued request) is coalesced.
+    let Some(_launch) = shared_application_catalog().begin_launch(app) else {
+        return Ok(());
+    };
     with_application_entry(app, |entry| {
         let argv = entry.argv(options)?;
         launch_argv_for_app(&argv, &entry.application, entry.startup_notify)

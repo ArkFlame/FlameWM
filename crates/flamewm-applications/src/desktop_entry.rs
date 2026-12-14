@@ -192,7 +192,13 @@ impl DesktopEntry {
     }
 
     pub fn argv(&self, options: &ApplicationLaunchOptions) -> FlameResult<Vec<String>> {
-        let argv = expand_exec_with_path(&self.exec, &self.application, &self.path, options)?;
+        // `application.argv` is the canonical tokenization made when the entry was parsed.
+        let argv = expand_exec_tokens(
+            &self.application.argv,
+            &self.application,
+            &self.path,
+            options,
+        )?;
         if self.terminal {
             terminal::wrap_terminal_entry(&argv)
         } else {

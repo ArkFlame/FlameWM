@@ -64,6 +64,17 @@ pub(super) fn expand_exec_with_path(
     options: &ApplicationLaunchOptions,
 ) -> FlameResult<Vec<String>> {
     let tokens = tokenize_exec(exec)?;
+    expand_exec_tokens(&tokens, app, desktop_path, options)
+}
+
+/// Expands field codes over Exec tokens that were already tokenized for the catalog entry.
+/// The desktop-entry parse owns tokenization; launching must not parse the same Exec again.
+pub(super) fn expand_exec_tokens(
+    tokens: &[String],
+    app: &DesktopApplication,
+    desktop_path: &Path,
+    options: &ApplicationLaunchOptions,
+) -> FlameResult<Vec<String>> {
     let mut argv = Vec::new();
     for token in tokens {
         let mut output = String::new();
@@ -89,7 +100,7 @@ pub(super) fn expand_exec_with_path(
                     }
                 }
                 Some(code @ ('F' | 'U')) => {
-                    if token != format!("%{code}") {
+                    if token.as_str() != format!("%{code}") {
                         return Err(FlameError::invalid(
                             "list Exec field code must be standalone",
                         ));
