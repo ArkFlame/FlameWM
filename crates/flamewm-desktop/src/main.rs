@@ -56,6 +56,45 @@ use flamewm_ui_x11::{
     run_with_controller_events_role_with_presses_and_reactor_geometry,
 };
 
+/// Per-turn bound on wake bytes drained when they outlive their results. The queue
+/// capacity is far smaller, so this only caps pathological leftovers; the next turn
+/// continues if the pipe is still readable.
+const WAKE_DRAIN_SLACK: u32 = 256;
+
+enum WakeByte {
+    Byte,
+    Empty,
+    Closed,
+}
+
+/// Duplicate the wake pipe read end so the callback can drain debris without
+/// owning (or closing) the descriptor the reactor registered. Identical semantics
+/// live in flamewm-shell/src/startup.rs; the two crates cannot share a helper.
+fn clone_wake_reader(fd: std::os::fd::RawFd) -> Option<std::fs::File> {
+    use std::os::fd::AsFd;
+    let borrowed = flamewm_reactor::BorrowedRawFd(fd);
+    Some(std::fs::File::from(
+        borrowed.as_fd().try_clone_to_owned().ok()?,
+    ))
+}
+
+fn read_wake_byte(reader: &Option<std::fs::File>) -> WakeByte {
+    use std::io::Read;
+    let Some(file) = reader else {
+        return WakeByte::Empty;
+    };
+    let mut handle = &*file;
+    let mut byte = [0_u8; 1];
+    loop {
+        match handle.read(&mut byte) {
+            Ok(0) => return WakeByte::Closed,
+            Ok(_) => return WakeByte::Byte,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return WakeByte::Empty,
+        }
+    }
+}
+
 macro_rules! cached {
     ($ty:ident, $name:expr) => {{
         static CELL: ::std::sync::OnceLock<$ty> = ::std::sync::OnceLock::new();
@@ -392,12 +431,30 @@ pub fn main() -> Result<(), String> {
         .clone_from(&workspace_mutations);
     if let Some(dispatcher) = workspace_mutations.as_ref() {
         let dispatcher = Arc::clone(dispatcher);
+        let wake_reader = clone_wake_reader(dispatcher.wake_fd());
         let mean_state = std::rc::Rc::clone(&state_cell);
         let registration = reactor.register_raw_fd_with_action(
             dispatcher.wake_fd(),
             calloop::Interest::READ,
             move |_, _| {
-                while let Some(result) = dispatcher.try_recv_result() {
+                // Byte-per-result accounting: one wake byte per queued result is the
+                // steady state, but a leftover byte (an interrupted drain, a shutdown
+                // remnant) can outlive its result and keep this level-triggered fd
+                // readable forever. Read one byte only after the result queue drained
+                // empty, and drain again after every byte, so a result pushed in
+                // between is still consumed here instead of losing its wake.
+                let mut slack = WAKE_DRAIN_SLACK;
+                loop {
+                    let Some(result) = dispatcher.try_recv_result() else {
+                        if slack == 0 {
+                            break;
+                        }
+                        match read_wake_byte(&wake_reader) {
+                            WakeByte::Byte => slack -= 1,
+                            WakeByte::Empty | WakeByte::Closed => break,
+                        }
+                        continue;
+                    };
                     {
                         let mut state = mean_state.borrow_mut();
                         let state = &mut *state;

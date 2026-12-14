@@ -16,6 +16,45 @@ const BADGE_STABLE_AFTER: Duration = Duration::from_secs(30);
 type BadgeObserver = Rc<RefCell<launch_feedback::LaunchFeedback>>;
 type BadgeLinkRef = Rc<RefCell<BadgeLink>>;
 
+/// Per-turn bound on wake bytes drained when they outlive their results. The queue
+/// capacity is far smaller, so this only caps pathological leftovers; the next turn
+/// continues if the pipe is still readable.
+const WAKE_DRAIN_SLACK: u32 = 256;
+
+enum WakeByte {
+    Byte,
+    Empty,
+    Closed,
+}
+
+/// Duplicate the wake pipe read end so the callback can drain debris without
+/// owning (or closing) the descriptor the reactor registered. Identical semantics
+/// live in flamewm-desktop/src/main.rs; the two crates cannot share a helper.
+fn clone_wake_reader(fd: std::os::fd::RawFd) -> Option<std::fs::File> {
+    use std::os::fd::AsFd;
+    let borrowed = flamewm_reactor::BorrowedRawFd(fd);
+    Some(std::fs::File::from(
+        borrowed.as_fd().try_clone_to_owned().ok()?,
+    ))
+}
+
+fn read_wake_byte(reader: &Option<std::fs::File>) -> WakeByte {
+    use std::io::Read;
+    let Some(file) = reader else {
+        return WakeByte::Empty;
+    };
+    let mut handle = &*file;
+    let mut byte = [0_u8; 1];
+    loop {
+        match handle.read(&mut byte) {
+            Ok(0) => return WakeByte::Closed,
+            Ok(_) => return WakeByte::Byte,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return WakeByte::Empty,
+        }
+    }
+}
+
 /// Owns the launch-feedback observer for the shell's lifetime.
 ///
 /// `current` is the only owner of a live connection. The reactor fd source holds a `Weak` link
@@ -529,17 +568,34 @@ pub(super) fn execute() -> Result<(), String> {
     if let Some(dispatcher) = state.borrow().dispatcher.as_ref() {
         let watch_fd = dispatcher.wake_fd();
         let wake_dispatcher = Arc::clone(dispatcher);
+        let wake_reader = clone_wake_reader(watch_fd);
         let mutation_state = Rc::clone(&state);
         reactor
             .register_raw_fd_with_action(watch_fd, calloop::Interest::READ, move |_, _| {
-                flamewm_shell::control_actions::drain_results_with_settings(
-                    Some(&wake_dispatcher),
-                    |snapshot| {
-                        mutation_state
-                            .borrow_mut()
-                            .apply_settings_snapshot(&snapshot);
-                    },
-                );
+                // Byte-per-result accounting: one wake byte per queued result is the
+                // steady state, but a leftover byte (an interrupted drain, a shutdown
+                // remnant) can outlive its result and keep this level-triggered fd
+                // readable forever. Read one byte only after the result queue drained
+                // empty, and drain again after every byte, so a result pushed in
+                // between is still consumed here instead of losing its wake.
+                let mut slack = WAKE_DRAIN_SLACK;
+                loop {
+                    flamewm_shell::control_actions::drain_results_with_settings(
+                        Some(&wake_dispatcher),
+                        |snapshot| {
+                            mutation_state
+                                .borrow_mut()
+                                .apply_settings_snapshot(&snapshot);
+                        },
+                    );
+                    if slack == 0 {
+                        break;
+                    }
+                    match read_wake_byte(&wake_reader) {
+                        WakeByte::Byte => slack -= 1,
+                        WakeByte::Empty | WakeByte::Closed => break,
+                    }
+                }
                 flamewm_reactor::FdAction::Continue
             })
             .map_err(|error| format!("register mutation result source: {error}"))?;
