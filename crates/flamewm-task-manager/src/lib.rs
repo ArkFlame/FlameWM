@@ -923,13 +923,16 @@ pub fn run() -> Result<(), String> {
                         // here (`sampler_missing` holds, and a dead handle
                         // was joined above), so this cannot discard a fresh
                         // sample from the worker about to be spawned. The
-                        // drained entry is requeued only if the spawn
-                        // fails, preserving the previous failure behavior.
-                        let mut stale = wake_queue
+                        // drained entry stays dropped on spawn failure too:
+                        // requeueing it would let the snapshot drain below
+                        // accept it in this same wake, clearing the notice
+                        // just set above and flipping later wakes to the
+                        // "stopped, showing the last sample" message on the
+                        // strength of a sample never legitimately accepted.
+                        let _ = wake_queue
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .try_recv()
-                            .ok();
+                            .try_recv();
                         match spawn_sampler(&state) {
                             Ok(handle) => {
                                 *sampler_handle_wake.borrow_mut() = Some(handle);
@@ -943,9 +946,6 @@ pub fn run() -> Result<(), String> {
                                 }
                             }
                             Err(error) => {
-                                if let Some(snapshot) = stale.take() {
-                                    let _ = state.sender.try_send(snapshot);
-                                }
                                 if !sampler_spawn_warned_wake.get() {
                                     sampler_spawn_warned_wake.set(true);
                                     eprintln!(
