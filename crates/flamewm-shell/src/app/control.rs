@@ -120,8 +120,16 @@ impl ShellLoop {
     /// sets `start_open` before projecting, bypassing it: without this reset
     /// at the session boundary its projection would repaint the previous
     /// session's highlight. Context-menu restore never ends the session, so
-    /// it keeps its state. `start_highlight` stays: the fresh projection's
-    /// delta clears the slot it painted.
+    /// it keeps its state. `start_highlight` stays: it is painted-slot memory,
+    /// never the selection source. Every fresh open resets `start_selection`
+    /// before projecting (the toggle Open/Transfer arms and the post-open
+    /// reset above, `SelectStartCategory`, and `open_start_surface`'s
+    /// fresh-session block), so the selection pass derives `highlighted` as
+    /// `None` regardless of the app now occupying the old index; the kept
+    /// slot is consumed only as the delta's previous-to-clear and then
+    /// overwritten with that `None`. Resetting it here would strand that
+    /// clear instead. Session rows need no such slot memory: their identity
+    /// is the stable row enum, repainted by node id.
     fn reset_closed_start_markers(&mut self) {
         self.start_session_highlight = None;
         self.start_session_painted = None;
