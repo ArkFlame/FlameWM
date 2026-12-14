@@ -1283,9 +1283,30 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.sync_cursor_theme();
         self.reconcile_pages();
         self.prepare_font_scan();
+        self.normalize_selected_mimes();
         self.sync(document)?;
         self.note_settled();
         Ok(())
+    }
+
+    /// Drops a selected MIME row the refreshed selector no longer has, so a list that grows
+    /// later cannot revive it. Only the `&mut` projection paths call this: the `&self` read
+    /// clamps for display and must not write. Reading selectors only while the page is visible
+    /// matches `sync_defaults_selectors`, so other pages pay nothing.
+    fn normalize_selected_mimes(&mut self) {
+        if self.client.ui().page != SettingsPage::Defaults {
+            return;
+        }
+        let selectors = self.xdg_cache.borrow_mut().defaults_selectors();
+        for (slot, selector) in selectors.iter().enumerate() {
+            let Ok(group) = selector else {
+                continue;
+            };
+            let row = selected_mime(&self.selected_mime, slot, group.mimes.len());
+            if let Some(selected) = self.selected_mime.get_mut(slot) {
+                *selected = row;
+            }
+        }
     }
 
     /// Records that the current cache is projected, so an identical read can be skipped. A hidden
@@ -1464,6 +1485,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             accent.map(flamewm_ui_x11::on_accent_color),
         )?;
         self.sync_page_visibility(document)?;
+        self.normalize_selected_mimes();
         if self.client.ui().page == SettingsPage::Fonts {
             self.sync_font_picker(document)?;
         }
