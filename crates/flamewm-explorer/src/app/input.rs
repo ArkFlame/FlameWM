@@ -616,6 +616,14 @@ impl ExplorerApp {
         }
         self.finish_task_progress();
         self.cancel.cancel();
+        // Remote jobs (NewFolder/Rename/Delete, and the remote leg of Copy) do not
+        // honour `self.cancel`; their token clone lives in the `remote_cancel`
+        // slot. Cancelling it stops the worker at its next blocking-call check.
+        // When no remote job is running this only cancels a still-streaming
+        // listing/probe token in the same slot, which the cancel intent covers.
+        if let Some(remote) = self.remote_cancel.as_ref() {
+            remote.cancel();
+        }
         self.model.status = "Cancelling…".into();
         if let Some(snapshot) = self.progress.as_mut() {
             snapshot.state = JobState::Cancelling;

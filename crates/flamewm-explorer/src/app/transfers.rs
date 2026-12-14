@@ -551,14 +551,17 @@ impl ExplorerApp {
             self.model.status = "File operation already in progress".into();
             return false;
         }
-        if self
-            .tx
-            .send(WorkerJob::Remote {
-                fs: self.remote.clone(),
-                op,
-            })
-            .is_ok()
-        {
+        // Fresh cancellable wrapper per job: its token clone goes into the
+        // `remote_cancel` slot that `cancel_job` and the navigation-supersede
+        // sites already drain, so cancelling/navigation stops this job too.
+        // The previous slot occupant (a listing or probe token) is cancelled
+        // first, mirroring the host-key probe's handoff in navigation.rs.
+        let ops = Arc::new(remote::CancellableRemoteOps::new(self.remote.clone()));
+        if let Some(previous) = self.remote_cancel.take() {
+            previous.cancel();
+        }
+        self.remote_cancel = Some(ops.token());
+        if self.tx.send(WorkerJob::Remote { fs: ops, op }).is_ok() {
             self.busy = true;
             self.model.status = status.into();
             true

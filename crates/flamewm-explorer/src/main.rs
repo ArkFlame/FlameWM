@@ -278,8 +278,10 @@ enum WorkerJob {
     Undo,
     Redo,
     /// Work on a remote folder. Blocking ssh calls run here, never on the UI thread.
+    /// `fs` is the job's cancellable ops wrapper: the UI keeps a clone of its token
+    /// (in `remote_cancel`), so cancel/navigation can stop this job in flight.
     Remote {
-        fs: RemoteFs,
+        fs: Arc<remote::CancellableRemoteOps>,
         op: RemoteOp,
     },
 }
@@ -453,27 +455,32 @@ enum WorkerResult {
     },
 }
 /// Runs one remote operation on the file worker and reports it through the same result paths as local work.
-fn remote_job(fs: &RemoteFs, op: RemoteOp, wake: &mut UnixStream, result: &Sender<WorkerResult>) {
-    // One cancellable wrapper per job: the token starts fresh (and is renewed explicitly,
-    // since a cancelled wrapper stays cancelled until renewed) so every blocking call below
-    // goes through the cancel-aware remote entry points.
-    let ops = remote::CancellableRemoteOps::new(fs.clone());
+fn remote_job(
+    ops: &remote::CancellableRemoteOps,
+    op: RemoteOp,
+    wake: &mut UnixStream,
+    result: &Sender<WorkerResult>,
+) {
+    // Use the wrapper carried with the job (built on the UI thread, whose token clone
+    // `cancel_job`/navigation can cancel). Renew at job start: this job gets fresh token
+    // state even if a previous job's cancel landed on the shared slot, without
+    // resurrecting that previous job — each queued job carries its own wrapper/token.
     ops.renew_cancel();
     match op {
         RemoteOp::NewFolder { parent } => {
-            let done = remote::new_folder(&ops, &parent)
+            let done = remote::new_folder(ops, &parent)
                 .map(|name| format!("Created {name}"))
                 .map_err(|e| remote::describe(&e));
             send_wake(wake, result, WorkerResult::Completed(done));
         }
         RemoteOp::Rename { from, to } => {
-            let done = remote::rename_item(&ops, &from, &to)
+            let done = remote::rename_item(ops, &from, &to)
                 .map(|()| "Renamed".to_owned())
                 .map_err(|e| remote::describe(&e));
             send_wake(wake, result, WorkerResult::Completed(done));
         }
         RemoteOp::Delete { urls } => {
-            let report = remote::delete_items(&ops, &urls);
+            let report = remote::delete_items(ops, &urls);
             send_wake(
                 wake,
                 result,
@@ -494,18 +501,14 @@ fn remote_job(fs: &RemoteFs, op: RemoteOp, wake: &mut UnixStream, result: &Sende
                 cancel.clone(),
                 snapshot_sink(result, wake),
             );
-            let report = run_transfer(&mut reporter, &cancel, |reporter| {
-                remote::copy_items(
-                    &ops,
-                    &sources,
-                    &directory,
-                    &cancel,
-                    &mut |event| match event {
+            let report =
+                run_transfer(&mut reporter, &cancel, |reporter| {
+                    remote::copy_items(ops, &sources, &directory, &cancel, &mut |event| match event
+                    {
                         CopyEvent::Total(bytes) => reporter.set_totals(bytes, sources.len() as u64),
                         CopyEvent::Progress(bytes) => TransferSink::bytes(reporter, bytes),
-                    },
-                )
-            });
+                    })
+                });
             send_wake(
                 wake,
                 result,
