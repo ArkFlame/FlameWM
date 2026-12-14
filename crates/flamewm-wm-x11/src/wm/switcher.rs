@@ -907,9 +907,13 @@ impl<C: Connection> Wm<'_, C> {
             .get(&target)
             .is_some_and(|state| state.minimized)
         {
-            self.restore_minimized(target)?;
+            // `restore_minimized` maps the frame and then focuses and raises the target itself
+            // (or leaves both to the restore flight's end state), so a following `focus` would
+            // repeat the configure ABOVE, the root tree read and the active/client-list publishes.
+            self.restore_minimized(target)
+        } else {
+            self.focus(target)
         }
-        self.focus(target)
     }
 
     /// Drops windows unmanaged while the switcher is open. Returns `false` once the session has
