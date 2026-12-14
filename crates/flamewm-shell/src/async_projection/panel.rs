@@ -376,11 +376,15 @@ pub(super) fn project_panel_scoped_reporting(
         icon_cache.pager = None;
         icon_cache.cells = None;
     }
-    if scope.task_slots {
-        project_task_slots_async(document, view, loader, icon_cache)?;
-    }
+    // Geometry runs before task slots: it publishes the taskbar scale factor
+    // for the new panel height, and the task layout captures that factor. A
+    // combined windows+panels pass would otherwise compare/apply the stale
+    // factor and retain cell sizes at the old geometry.
     if scope.geometry {
         project_panel_geometry(document, view, &mut icon_cache.geometry)?;
+    }
+    if scope.task_slots {
+        project_task_slots_async(document, view, loader, icon_cache)?;
     }
     if scope.pager {
         project_pager_async(document, view.snapshot, &mut icon_cache.pager)?;
