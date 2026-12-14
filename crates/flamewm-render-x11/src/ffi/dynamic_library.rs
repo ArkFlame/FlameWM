@@ -1,4 +1,6 @@
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 
@@ -9,6 +11,13 @@ const RTLD_NODELETE: c_int = 0x1000;
 pub(crate) struct DynamicLibrary {
     handle: *mut c_void,
     close_on_drop: bool,
+    // `UnsafeCell` makes this handle `!Sync` (while keeping `Send`): bridges
+    // store function pointers resolved from this library next to the handle
+    // and call them through `&self`, so no other thread may hold a shared
+    // reference to a bridge while the owning thread drops the handle and
+    // `dlclose` unmaps the code being called. Moving the handle to another
+    // thread stays allowed because ownership of the drop moves with it.
+    _not_sync: PhantomData<UnsafeCell<()>>,
 }
 
 impl DynamicLibrary {
@@ -35,6 +44,7 @@ impl DynamicLibrary {
                 return Ok(Self {
                     handle,
                     close_on_drop,
+                    _not_sync: PhantomData,
                 });
             }
         }
