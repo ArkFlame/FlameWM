@@ -723,11 +723,14 @@ impl ExternalDrawableTarget {
         unsafe { bridge.apply_rounded_mask(self.drawable, &spans) }
     }
 
-    pub fn flush(&self) {
+    /// Checked paint tail: queued XRender/core requests only become
+    /// caller-visible success when the flush itself succeeds, so a
+    /// retained shown/ready marker must gate on this `Ok`.
+    pub fn flush(&self) -> Result<(), String> {
         if self.session.is_null() {
-            return;
+            return Ok(());
         }
-        unsafe { XFlush((*self.session).display) };
+        crate::surface_controller::flush_checked(unsafe { (*self.session).display })
     }
 }
 
@@ -865,9 +868,10 @@ impl<'a> NativeDrawableRenderer<'a> {
         unsafe { self.app.refresh_shape_mask(document) };
     }
 
-    /// Flush the display connection.
-    pub fn flush(&mut self) {
-        unsafe { XFlush(self.app.display) };
+    /// Checked paint tail: callers must gate any retained shown/ready
+    /// marker on this `Ok`, not on the void-returning paint calls alone.
+    pub fn flush(&mut self) -> Result<(), String> {
+        crate::surface_controller::flush_checked(self.app.display)
     }
 }
 
