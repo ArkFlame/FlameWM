@@ -936,8 +936,37 @@ pub(crate) fn extract_with(
     fs::create_dir_all(dest)?;
     // Unique per call (pid + shared sequence via `unique_partial_path`), so concurrent
     // extracts to the same destination never share a stage: the guard's removal below
-    // can only clear this call's own staging tree.
-    let stage = unique_partial_path(&dest.join("flamewm-7z-stage"));
+    // can only clear this call's own staging tree. A stale leftover from a dead process
+    // whose pid was reused (with the sequence restarted at 0) can still collide with
+    // the first candidate, so regenerate on `AlreadyExists` a bounded number of times
+    // instead of failing the whole extract.
+    let mut stage = None;
+    for _attempt in 0..3 {
+        let candidate = unique_partial_path(&dest.join("flamewm-7z-stage"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                stage = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                if created {
+                    let _ = fs::remove_dir_all(dest);
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    let Some(stage) = stage else {
+        if created {
+            let _ = fs::remove_dir_all(dest);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "7z staging directory already exists",
+        )
+        .into());
+    };
     // Removes the staging tree on drop, including a panic unwinding through
     // `stage_and_move` (e.g. the progress sink in its move loop), which would
     // otherwise skip the explicit removal below and orphan the stage in dest.
@@ -997,7 +1026,8 @@ fn stage_and_move(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
-    fs::create_dir(stage)?;
+    // `stage` was already created empty by the caller (see the bounded
+    // unique-allocation loop there); extracting into it must not recreate it.
     let mut out_flag = OsString::from("-o");
     out_flag.push(stage);
     let args = [
