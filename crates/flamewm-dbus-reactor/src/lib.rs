@@ -149,10 +149,20 @@ impl BusPump {
                     self.send(reply)?;
                 }
                 MessageDisposition::Unhandled => {
-                    if let Some(reply) = default_reply(&message) {
-                        self.channel.send(reply).map_err(|()| {
-                            FlameError::new(ErrorCode::IoFailure, "D-Bus default reply send failed")
-                        })?;
+                    // `default_reply` (dbus 0.9) does not honour `NO_REPLY_EXPECTED`, so a
+                    // no-reply call would still get an `UnknownMethod` error. Our backlog wake is
+                    // sent no-reply; if its sender check ever fails it falls through to the
+                    // handler, and replying there would be a protocol violation. Spoofed
+                    // no-reply calls are ignored the same way.
+                    if !message.get_no_reply() {
+                        if let Some(reply) = default_reply(&message) {
+                            self.channel.send(reply).map_err(|()| {
+                                FlameError::new(
+                                    ErrorCode::IoFailure,
+                                    "D-Bus default reply send failed",
+                                )
+                            })?;
+                        }
                     }
                 }
             }
