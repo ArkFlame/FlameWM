@@ -108,9 +108,12 @@ pub(super) struct GridRow {
     /// Each covering pane's row and rectangle, top to bottom in pane order.
     inputs: Vec<(Row, Rect)>,
     row: Row,
+    /// Whether `inputs` differs from the previous frame, so `row` must be recomposed.
+    changed: bool,
 }
 
 /// Whether two input lists compose to the same row: the same pane-row allocations at the same rectangles.
+#[cfg(test)]
 fn same_inputs(old: &[(Row, Rect)], new: &[(Row, Rect)]) -> bool {
     old.len() == new.len()
         && old
@@ -259,17 +262,33 @@ impl App {
     fn grid_frame(&mut self, banner: usize, rows: &mut Vec<Row>) {
         let height = self.grid_rows.saturating_sub(banner);
         let (cursor_shape, grid_rect) = (self.cursor_shape(), self.grid_rect());
-        // Per-row input lists live across frames: after the first frame their slow growth is paid once, so an idle,
-        // scrolling or flooding repaint allocates nothing for the lists themselves.
+        // Per-row input lists live across frames: the previous list is consumed in order while the new one is built,
+        // so an unchanged row moves its handles instead of cloning and dropping them, and the lists keep their
+        // capacity.
         let mut inputs = std::mem::take(&mut self.grid_inputs);
+        let mut composed = std::mem::take(&mut self.grid_composed);
         if inputs.len() > height {
             inputs.truncate(height);
         }
         while inputs.len() < height {
             inputs.push(Vec::new());
         }
-        for row_inputs in &mut inputs {
-            row_inputs.clear();
+        if composed.len() > height {
+            composed.truncate(height);
+        }
+        while composed.len() < height {
+            composed.push(GridRow {
+                inputs: Vec::new(),
+                row: Row::from(Vec::new()),
+                changed: false,
+            });
+        }
+        // Reversed, the previous list pops from its first entry, so each new input is compared with the one it
+        // replaces. The entry holds the scratch vector the new list is built into.
+        for (entry, previous) in composed.iter_mut().zip(inputs.iter_mut()) {
+            std::mem::swap(&mut entry.inputs, previous);
+            previous.reverse();
+            entry.inputs.clear();
         }
         let mut cache = std::mem::take(&mut self.pane_runs);
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -293,9 +312,21 @@ impl App {
                     .enumerate()
                     .take(rect.rows)
                 {
-                    if let Some(target) = inputs.get_mut(rect.y0 + offset) {
-                        target.push((line.clone(), rect));
-                    }
+                    let at = rect.y0 + offset;
+                    let Some((grid, previous)) = composed.get_mut(at).zip(inputs.get_mut(at))
+                    else {
+                        continue;
+                    };
+                    let old = previous.pop();
+                    let same = old
+                        .as_ref()
+                        .is_some_and(|(old, old_rect)| Arc::ptr_eq(old, line) && *old_rect == rect);
+                    grid.changed |= !same;
+                    // A matching input keeps the previous allocation: move it instead of cloning.
+                    grid.inputs.push(match old {
+                        Some(pair) if same => pair,
+                        _ => (line.clone(), rect),
+                    });
                 }
             }
             // A pane in another tab keeps its baked rows: switching back reuses them instead of
@@ -304,25 +335,14 @@ impl App {
             // by the open panes.
         }
         self.pane_runs = cache;
-        // The composed rows are updated in place, so the old allocations serve the new frame. A row whose inputs are
-        // the same allocation at the same rectangle keeps its composed row untouched.
-        let mut composed = std::mem::take(&mut self.grid_composed);
-        if composed.len() > height {
-            composed.truncate(height);
-        }
-        while composed.len() < height {
-            composed.push(GridRow {
-                inputs: Vec::new(),
-                row: Row::from(Vec::new()),
-            });
-        }
-        for (entry, row_inputs) in composed.iter_mut().zip(inputs.iter_mut()) {
-            if !same_inputs(&entry.inputs, row_inputs) {
-                entry.row = compose_row(row_inputs);
-                // Keep the freshly built list in the entry and the old one as next frame's scratch: both keep their
-                // capacity, so neither is reallocated.
-                std::mem::swap(&mut entry.inputs, row_inputs);
-                row_inputs.clear();
+        // A row whose inputs are the same handles at the same rectangles keeps its composed row untouched. A
+        // leftover previous input means the list shrank, which is a change too.
+        for (entry, previous) in composed.iter_mut().zip(inputs.iter_mut()) {
+            entry.changed |= !previous.is_empty();
+            if entry.changed {
+                let row = compose_row(&entry.inputs);
+                entry.row = row;
+                entry.changed = false;
             }
         }
         // Append into the caller's row buffer: the composed rows are handles to shared run slices, so this copies no
