@@ -455,7 +455,10 @@ pub fn run() -> Result<(), String> {
                     // queued `VisibilityChanged` needs no action here beyond that recheck; the
                     // imminent sample itself fulfils a refresh/focus nudge. `execute()` still
                     // rechecks PID+start-time, so an operation whose target exited meanwhile is
-                    // rejected there exactly as it was from the post-sample wait.
+                    // rejected there exactly as it was from the post-sample wait. Once teardown
+                    // has begun (`active` false) a queued operation is dropped, not executed:
+                    // the process is exiting, so a partial signal during shutdown is worse
+                    // than none, and dropping keeps the drain (and the join) prompt.
                     loop {
                         // Bind the result so the receiver guard drops at this
                         // statement: a `match` scrutinee temporary would stay
@@ -471,16 +474,19 @@ pub fn run() -> Result<(), String> {
                                 visible_pids = Some(pids.into_iter().collect());
                             }
                             Ok(WorkerMsg::Action(command)) => {
-                                queue_pending_result(&mut pending_results, command.execute());
-                                let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                if write_wake_byte(&writer) {
-                                    worker_terminal_error.store(true, Ordering::Relaxed);
-                                    queue_pending_result(
-                                        &mut pending_results,
-                                        SAMPLER_UNAVAILABLE.into(),
-                                    );
+                                if active.load(Ordering::Relaxed) {
+                                    queue_pending_result(&mut pending_results, command.execute());
                                     let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                    break 'sampler;
+                                    if write_wake_byte(&writer) {
+                                        worker_terminal_error.store(true, Ordering::Relaxed);
+                                        queue_pending_result(
+                                            &mut pending_results,
+                                            SAMPLER_UNAVAILABLE.into(),
+                                        );
+                                        let _ =
+                                            flush_pending_results(&result_tx, &mut pending_results);
+                                        break 'sampler;
+                                    }
                                 }
                             }
                             Ok(
@@ -494,6 +500,13 @@ pub fn run() -> Result<(), String> {
                     // The drain waited on the channel, so a hide can have landed meanwhile.
                     if worker_hidden.load(Ordering::Relaxed) {
                         continue;
+                    }
+                    // Teardown landed during the drain: exit instead of paying
+                    // one more `/proc` walk for a window that is closing. (A
+                    // walk already in progress when teardown begins is the
+                    // only walk the join can still wait out.)
+                    if !active.load(Ordering::Relaxed) {
+                        break;
                     }
                     // Gated collect: a hide landing mid-walk abandons the rest of the
                     // /proc pass instead of completing a sample that will be dropped.
@@ -571,17 +584,23 @@ pub fn run() -> Result<(), String> {
                         match received {
                             // Process operations may block, but only on this sampler worker.
                             // The caller-selected PID/start-time pair is checked by the operation.
+                            // After teardown begins the operation is dropped instead: the
+                            // loop-top `active` check then exits promptly, with no result
+                            // flush or wake byte for a UI that is already closing.
                             Ok(WorkerMsg::Action(command)) => {
-                                queue_pending_result(&mut pending_results, command.execute());
-                                let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                if write_wake_byte(&writer) {
-                                    worker_terminal_error.store(true, Ordering::Relaxed);
-                                    queue_pending_result(
-                                        &mut pending_results,
-                                        SAMPLER_UNAVAILABLE.into(),
-                                    );
+                                if active.load(Ordering::Relaxed) {
+                                    queue_pending_result(&mut pending_results, command.execute());
                                     let _ = flush_pending_results(&result_tx, &mut pending_results);
-                                    break 'sampler;
+                                    if write_wake_byte(&writer) {
+                                        worker_terminal_error.store(true, Ordering::Relaxed);
+                                        queue_pending_result(
+                                            &mut pending_results,
+                                            SAMPLER_UNAVAILABLE.into(),
+                                        );
+                                        let _ =
+                                            flush_pending_results(&result_tx, &mut pending_results);
+                                        break 'sampler;
+                                    }
                                 }
                             }
                             // A hide interrupts the wait at once and parks with no timer; an uncover
@@ -972,7 +991,12 @@ pub fn run() -> Result<(), String> {
     // rechecks `active` at its loop top and exits; and a sampler that instead
     // enters `wait_visible` after this send still observes shutdown, because
     // the gate checks `keep_running` before its first wait. `try_send` on the
-    // bounded channel never blocks teardown if the queue is full.
+    // bounded channel never blocks teardown if the queue is full; a full
+    // queue needs no wake regardless, because the sampler's next receive (the
+    // pre-sample drain or the timed wait) returns a queued message at once,
+    // both `Action` arms now drop the operation instead of executing it once
+    // `running` is false, and the post-drain / wait-loop-top checks then exit
+    // — at most one walk already in progress remains for the join to wait out.
     let _ = shutdown_tx.try_send(WorkerMsg::VisibilityChanged);
     let worker = sampler_handle.borrow_mut().take();
     if let Some(worker) = worker {
