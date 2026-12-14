@@ -92,6 +92,16 @@ pub fn task_icon_px(output: Option<&flamewm_api::display::OutputSnapshot>) -> u3
     (TASK_ICON_LOGICAL_PX * scale).round() as u32
 }
 
+/// Output device-scale bits for the tray retained key: the scale stage of
+/// [`task_icon_px`], i.e. `runtime::panel_ui_scale` of the output's
+/// `shell_scale_percent`. `None` (no output in view) is 100%, identical to
+/// the legacy `1.0f32.to_bits()` the no-output entry point passes.
+#[must_use]
+fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
+    crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent))
+        .to_bits()
+}
+
 /// Maps the panel's logical (settings) height to the CSS height of the bar.
 /// A zero logical size falls back to the stylesheet default so 100% output
 /// stays identical to the 44px layout.
@@ -930,7 +940,13 @@ pub fn project_panel(
     )?;
 
     project_clock(document)?;
-    project_status_tray(document, &snapshot.system, view.items, Some(usage_fits))?;
+    project_status_tray_with_device_scale(
+        document,
+        &snapshot.system,
+        view.items,
+        Some(usage_fits),
+        tray_device_scale_bits(view.output),
+    )?;
     project_element_backgrounds(
         document,
         view.items,
@@ -1426,7 +1442,8 @@ thread_local! {
 }
 
 /// Raster edge for the Wi-Fi tray glyph at taskbar `factor` and output
-/// device scale (`device_scale_bits`, `1.0` on the legacy sync path): the
+/// device scale (`device_scale_bits`, `1.0` only on the no-output legacy
+/// entry point): the
 /// same `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes
 /// the `tray-wifi` node to (the second factor stage of
 /// `task_icon_device_px`), scaled to device px, rounded and capped. The cap
@@ -1558,16 +1575,37 @@ pub(crate) fn apply_tray_state(
 }
 
 /// Projects only the status tray and clock button. The async partial update
-/// path shares this routine without touching task or pager nodes.
+/// path shares this routine without touching task or pager nodes. No output
+/// is in view here, so the device scale is 100% (`tray_device_scale_bits(None)`);
+/// the sync panel pass, whose `PanelView` carries the output, calls
+/// [`project_status_tray_with_device_scale`] with the real scale instead.
 pub(crate) fn project_status_tray(
     document: &mut impl UiDocumentAccess,
     system: &flamewm_api::system::SystemSnapshot,
     items: TaskbarItems,
     usage_fits: Option<bool>,
 ) -> Result<(), String> {
+    project_status_tray_with_device_scale(
+        document,
+        system,
+        items,
+        usage_fits,
+        tray_device_scale_bits(None),
+    )
+}
+
+/// [`project_status_tray`] with an explicit output device scale, mirroring
+/// the async tray pass's `tray_device_scale_bits` threading.
+pub(crate) fn project_status_tray_with_device_scale(
+    document: &mut impl UiDocumentAccess,
+    system: &flamewm_api::system::SystemSnapshot,
+    items: TaskbarItems,
+    usage_fits: Option<bool>,
+    device_scale_bits: u32,
+) -> Result<(), String> {
     apply_tray_state(
         document,
-        &tray_state(system, items, usage_fits, 1.0f32.to_bits()),
+        &tray_state(system, items, usage_fits, device_scale_bits),
     )
 }
 
