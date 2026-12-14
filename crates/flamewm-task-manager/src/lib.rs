@@ -180,10 +180,6 @@ pub fn run() -> Result<(), String> {
             // `collect_gated` and only this thread's recv loop writes it). `None` until the
             // UI paints a non-empty viewport, preserving the all-details-needed behavior.
             let mut visible_pids: Option<HashSet<u32>> = None;
-            // One non-`VisiblePids` message held back by the pre-sample drain below: it keeps
-            // its place ahead of everything still queued and is replayed at the top of the
-            // post-sample wait, so draining the viewport set never reorders operations.
-            let mut deferred: Option<WorkerMsg> = None;
             'sampler: while active.load(Ordering::Relaxed) {
                 // Obscured: sleep with no timer until uncovered. Visible: sample at once.
                 if !worker_gate.wait_visible(|| active.load(Ordering::Relaxed)) {
@@ -194,20 +190,31 @@ pub fn run() -> Result<(), String> {
                 if worker_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
-                // Apply viewport updates queued during the previous walk (or while parked
-                // hidden, where the sleep loop never drains the channel) before gating this
-                // sample on them; otherwise the first sample after an uncover probes detail
-                // for the stale painted set and defers the rows actually on screen. The first
-                // non-viewport message stops the drain and is deferred, preserving order.
-                while deferred.is_none() {
+                // Drain, in channel order, everything queued during the previous walk (or
+                // while parked hidden, where the sleep loop never drains the channel) before
+                // this sample. Viewport updates gate it directly; a queued process operation
+                // must also run before it, not after: holding the first non-viewport message
+                // for the post-sample wait executed it one sample late and, for
+                // `RefreshNow`/`FocusRegained`, triggered a redundant extra walk. The gate
+                // and the mirrored hidden flag below remain the visibility authority, so a
+                // queued `VisibilityChanged` needs no action here beyond that recheck; the
+                // imminent sample itself fulfils a refresh/focus nudge. `execute()` still
+                // rechecks PID+start-time, so an operation whose target exited meanwhile is
+                // rejected there exactly as it was from the post-sample wait.
+                loop {
                     match action_rx.try_recv() {
                         Ok(WorkerMsg::VisiblePids(pids)) => {
                             visible_pids = Some(pids.into_iter().collect());
                         }
-                        Ok(message) => {
-                            deferred = Some(message);
-                            break;
+                        Ok(WorkerMsg::Action(command)) => {
+                            let _ = result_tx.try_send(command.execute());
+                            let _ = writer.write(&[1]);
                         }
+                        Ok(
+                            WorkerMsg::VisibilityChanged
+                            | WorkerMsg::FocusRegained
+                            | WorkerMsg::RefreshNow,
+                        ) => {}
                         Err(_) => break,
                     }
                 }
@@ -260,11 +267,7 @@ pub fn run() -> Result<(), String> {
                     if remaining.is_zero() {
                         break;
                     }
-                    // Replay the message the pre-sample drain held back before waiting again.
-                    let received = match deferred.take() {
-                        Some(message) => Ok(message),
-                        None => action_rx.recv_timeout(remaining),
-                    };
+                    let received = action_rx.recv_timeout(remaining);
                     match received {
                         // Process operations may block, but only on this sampler worker.
                         // The caller-selected PID/start-time pair is checked by the operation.
