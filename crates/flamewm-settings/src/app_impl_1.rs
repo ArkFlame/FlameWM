@@ -658,13 +658,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.request_settings_refresh(document)?;
         }
         let snapshot = outcome?;
-        // The revision moves only on a real settings change, so a read that returns the revision
-        // already cached carries no new input: adopting it must not walk the whole document. A
-        // missing cache or a newer revision still settles; a stale one is refused by `adopt`.
+        // A revision alone does not identify content: a restarted service can republish a
+        // revision with different values. Compare the cached snapshot too, so an equal revision
+        // with changed content still settles. The comparison runs once per completed read, not
+        // per tick, and the setting map is small. A missing cache or a newer revision still
+        // settles; a stale one is refused by `adopt`.
         let unchanged = self
             .client
             .settings()
-            .is_some_and(|current| current.revision == snapshot.revision);
+            .is_some_and(|current| *current == snapshot);
         if self.client.adopt_settings(snapshot) && !unchanged && !self.is_obscured() {
             self.settle(document)?;
         }
