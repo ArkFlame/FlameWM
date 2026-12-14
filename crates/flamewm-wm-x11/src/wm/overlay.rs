@@ -139,8 +139,7 @@ impl<C: Connection> Wm<'_, C> {
         let mut overlay = match opened {
             Ok(overlay) => overlay,
             Err(error) => {
-                if hide {
-                    let _ = self.conn.map_window(frame);
+                if hide && self.conn.map_window(frame).is_ok() {
                     if let Some(state) = self.clients.get_mut(&client) {
                         state.frame_mapped = true;
                     }
@@ -158,8 +157,7 @@ impl<C: Connection> Wm<'_, C> {
         // Map and paint the first frame before the caller hides the client, so the overlay
         // takes over the window's pixels with no empty frame in between.
         if let Err(error) = overlay.paint(animation::overlay_t(0.0, mirrored)) {
-            if hide {
-                let _ = self.conn.map_window(frame);
+            if hide && self.conn.map_window(frame).is_ok() {
                 if let Some(state) = self.clients.get_mut(&client) {
                     state.frame_mapped = true;
                 }

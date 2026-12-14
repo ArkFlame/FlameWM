@@ -197,8 +197,8 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn.map_window(state.frame)?;
                 state.frame_mapped = true;
             } else {
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 self.conn.unmap_window(state.frame)?;
+                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
             }
         }
@@ -262,8 +262,8 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn.map_window(state.frame)?;
                 state.frame_mapped = true;
             } else {
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 self.conn.unmap_window(state.frame)?;
+                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
             }
         }
@@ -286,8 +286,8 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.map_window(state.frame)?;
             state.frame_mapped = true;
         } else {
-            state.ignore_unmap = state.ignore_unmap.saturating_add(1);
             self.conn.unmap_window(state.frame)?;
+            state.ignore_unmap = state.ignore_unmap.saturating_add(1);
             state.frame_mapped = false;
         }
         self.release_hidden_active(client, visible)
@@ -343,8 +343,8 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn.map_window(frame)?;
                 state.frame_mapped = true;
             } else {
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 self.conn.unmap_window(frame)?;
+                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
             }
         }

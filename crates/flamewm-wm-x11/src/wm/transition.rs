@@ -121,10 +121,10 @@ impl<C: Connection> Wm<'_, C> {
             if let Some(state) = self.clients.get_mut(&client)
                 && state.frame_mapped
             {
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
                 let frame = state.frame;
                 self.conn.unmap_window(frame)?;
+                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+                state.frame_mapped = false;
             }
         }
         Ok(true)
@@ -181,8 +181,8 @@ impl<C: Connection> Wm<'_, C> {
                 return Ok(());
             }
             let frame = state.frame;
-            state.frame_mapped = true;
             self.conn.map_window(frame)?;
+            state.frame_mapped = true;
         }
         Ok(())
     }
