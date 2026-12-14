@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
-use crate::writer::{Writer, partial_path};
+use crate::writer::{Writer, unique_partial_path};
 
 /// One item to store: where it lives on disk and the name it gets inside the archive.
 #[derive(Clone, Debug)]
@@ -71,7 +71,10 @@ fn create_inner(
     // directory): the spool lives on disk next to the `.partial` archive. Totals can
     // no longer drift from the written entries under concurrent mutation; a file
     // deleted after pass 1 still fails at `File::open` in the write pass.
-    let partial = partial_path(out);
+    let partial = unique_partial_path(out);
+    // Unique per invocation: removal only clears a pid/sequence collision with a leftover
+    // from a dead process, never a live peer's partial (mirrors `sevenz`).
+    let _ = fs::remove_file(&partial);
     let spool = spool_path_for(&partial);
     // Removes the spool on every exit (success, error, and panic unwinding
     // through `count_and_spool`/`write_walk`, e.g. a writer panic in

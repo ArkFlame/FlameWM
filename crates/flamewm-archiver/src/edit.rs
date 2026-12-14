@@ -14,7 +14,7 @@ use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
 use crate::safe_path::sanitize;
 use crate::visit::{Entry, Kind, list, under_any, visit};
-use crate::writer::{Writer, partial_path};
+use crate::writer::{Writer, unique_partial_path};
 
 /// Removes every entry equal to or under one of `names` (archive-relative paths).
 pub fn remove(
@@ -83,7 +83,10 @@ fn rewrite(
     }
 
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
-    let partial = partial_path(archive);
+    let partial = unique_partial_path(archive);
+    // Unique per invocation: removal only clears a pid/sequence collision with a leftover
+    // from a dead process, never a live peer's partial (mirrors `sevenz`).
+    let _ = fs::remove_file(&partial);
     let mut summary = Summary {
         skipped,
         ..Summary::default()

@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bzip2::Compression as BzLevel;
 use bzip2::write::BzEncoder;
@@ -181,6 +182,27 @@ pub fn partial_path(out: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     out.with_file_name(format!(".{name}.partial"))
+}
+
+/// Per-process sequence making each publish partial unique, so concurrent operations on the
+/// same destination never share (and truncate) one partial path; each rename then publishes
+/// one intact archive, last writer winning atomically.
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sibling partial path unique to this operation: the shared [`partial_path`] name with a
+/// `.{pid}.{seq}` component inserted before the trailing `.partial` suffix. The UI serializes
+/// jobs, but these are public library entry points, so same-destination concurrency gets
+/// intact archives instead of a mixed one. Crashed operations leave `.*.partial` siblings a
+/// user or a future glob cleanup can still find by that suffix. Mirrors `sevenz`.
+pub fn unique_partial_path(out: &Path) -> PathBuf {
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = partial_path(out);
+    let stem = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = stem.strip_suffix(".partial").unwrap_or(&stem).to_owned();
+    base.with_file_name(format!("{stem}.{}.{}.partial", std::process::id(), seq))
 }
 
 fn tar_header(kind: tar::EntryType, size: u64, mode: u32) -> tar::Header {
