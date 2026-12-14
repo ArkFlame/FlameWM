@@ -368,16 +368,20 @@ pub(crate) fn glass_flat() -> bool {
     GLASS_FLAT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Exact blue-light veil key for the winit scene cache: the intensity bits plus the
-/// veil-suppressed flag. The veil element's colour is a pure function of the intensity
-/// (`flamewm_api::blue_light::overlay_rgba`), and the settings mirror writes the intensity
-/// straight into `State` with no model-revision or stamp-generation bump, so the reuse gate
-/// compares this key exactly (the `flat` backstop precedent) instead of trusting that every
-/// write also funnels through `scene_dirty`.
+/// Exact blue-light veil key for the winit scene cache: the intensity plus the
+/// veil-suppressed flag, in disjoint lanes so the packing is injective. The veil element's
+/// colour is a pure function of the intensity (`flamewm_api::blue_light::overlay_rgba`), and
+/// the settings mirror writes the intensity straight into `State` with no model-revision or
+/// stamp-generation bump, so the reuse gate compares this key exactly (the `flat` backstop
+/// precedent) instead of trusting that every write also funnels through `scene_dirty`.
+///
+/// The intensity (`u8` today) occupies the low lane and the suppressed flag sits at bit 32,
+/// so no intensity bit can ever alias the flag: an `OR` at bit 8 would be invisible whenever
+/// the intensity itself had bit 8 set.
 fn blue_light_stamp(state: &State) -> u64 {
     u64::from(state.blue_light_intensity)
         | if state.blue_light_veil_suppressed {
-            1 << 8
+            1u64 << 32
         } else {
             0
         }
