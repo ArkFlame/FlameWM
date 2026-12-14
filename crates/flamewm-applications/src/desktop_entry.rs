@@ -447,6 +447,12 @@ pub(super) fn parse_desktop_entry(
 pub(super) struct ParsedDesktopEntry {
     visibility: BTreeMap<String, String>,
     entry: FlameResult<Option<DesktopEntry>>,
+    /// Last TryExec probe for this entry: (probe time, effective PATH for a
+    /// bare program, cwd where the probe resolves a relative path, result).
+    /// `catalog_entries` calls `entry()` for every cached parsed entry on
+    /// every catalog build, so an uncached probe re-stats every TryExec
+    /// candidate (and re-reads PATH) per build, not per rebuild.
+    try_exec_probe: Mutex<Option<(Instant, Option<OsString>, Option<PathBuf>, bool)>>,
 }
 
 impl ParsedDesktopEntry {
@@ -454,7 +460,7 @@ impl ParsedDesktopEntry {
         if (!handlers
             && (is_true(self.visibility.get("NoDisplay"))
                 || !desktop_environment_matches(&self.visibility)))
-            || !try_exec_is_available(self.visibility.get("TryExec"))
+            || !self.try_exec_is_available_cached()
         {
             return Ok(None);
         }
@@ -462,6 +468,65 @@ impl ParsedDesktopEntry {
             .as_ref()
             .map(Option::as_ref)
             .map_err(Clone::clone)
+    }
+
+    /// `try_exec_is_available` memoized for this entry, keyed by the exact
+    /// inputs its probe reads: the effective PATH (bare programs; still read
+    /// at call time, so a PATH change re-probes immediately) and the cwd
+    /// where a relative path or PATH component resolves against it. The
+    /// result expires with `PATH_INDEX_TTL`, the same bound at which the
+    /// PATH index snapshot is rebuilt, so a program installed mid-session
+    /// is seen within that bound. No lock is held across the probe.
+    fn try_exec_is_available_cached(&self) -> bool {
+        let Some(value) = self.visibility.get("TryExec") else {
+            return true;
+        };
+        let program = value.trim();
+        if program.is_empty() {
+            return false;
+        }
+        let paths = if program.contains('/') {
+            None
+        } else {
+            Some(
+                std::env::var_os("PATH")
+                    .unwrap_or_else(|| OsStr::new("/bin:/usr/bin").to_os_string()),
+            )
+        };
+        let cwd = if let Some(paths) = &paths {
+            normalized_path_dirs(paths)
+                .any(|dir| !dir.is_absolute())
+                .then(|| std::env::current_dir().ok())
+                .flatten()
+        } else if Path::new(program).is_relative() {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        let now = Instant::now();
+        {
+            let guard = self
+                .try_exec_probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, cached_paths, cached_cwd, result)) = guard.as_ref()
+                && now.saturating_duration_since(*at) < PATH_INDEX_TTL
+                && cached_paths == &paths
+                && cached_cwd == &cwd
+            {
+                return *result;
+            }
+        }
+        let result = match &paths {
+            Some(paths) => try_exec_in(paths, program),
+            None => try_exec_is_available(self.visibility.get("TryExec")),
+        };
+        let mut guard = self
+            .try_exec_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((now, paths, cwd, result));
+        result
     }
 }
 
@@ -487,7 +552,11 @@ pub(super) fn read_parsed_desktop_entry(
         .filter_map(|key| values.remove_entry(key))
         .collect();
     let entry = build_desktop_entry(path, id, values);
-    Ok(Some(ParsedDesktopEntry { visibility, entry }))
+    Ok(Some(ParsedDesktopEntry {
+        visibility,
+        entry,
+        try_exec_probe: Mutex::new(None),
+    }))
 }
 
 fn build_desktop_entry(
