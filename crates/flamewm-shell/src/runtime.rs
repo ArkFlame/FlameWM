@@ -475,6 +475,16 @@ fn panel_context_is_current(placement: &PanelPlacementContext, snapshot: &ShellS
 /// without walking `OutputSnapshot` strings and the `modes` vector; the
 /// full derived equality below remains the fallback that catches any
 /// identity or mode-list change behind otherwise-equal scalars.
+///
+/// `shell_scale_percent` deliberately invalidates: the preserve path in
+/// `resync_panel_geometry` only refreshes the lease generations and
+/// resyncs the panels (`sync_panel_ui_scale` in `runtime/panels.rs`
+/// reapplies the scale to panel surfaces only), while popup surfaces are
+/// rescaled and refitted only on their open/refit paths
+/// (`open_start_group_on`/`resize_start_group_for_output` in
+/// `runtime/start_status.rs`). Closing on a scale-only change therefore
+/// recreates the popup at the new scale on its next open instead of
+/// preserving it at the stale scale.
 fn popup_context_unchanged(current: &PanelPlacementContext, next: &PanelPlacementContext) -> bool {
     let (out, next_out) = (&current.output, &next.output);
     let (panel, next_panel) = (&current.panel, &next.panel);
