@@ -1252,10 +1252,23 @@ impl ExplorerApp {
                     }
                 }
                 Err(message) => {
-                    if matches!(self.dialog, Some(Dialog::HostKey { .. })) {
+                    // Only a failure for the host this dialog is still open for
+                    // may close it and take the status line. A probe superseded
+                    // by navigation to another remote returns its cancel/error
+                    // here after the new host's dialog has opened; applying it
+                    // would close that unrelated dialog and overwrite its
+                    // status. Launch always opens the matching dialog first
+                    // (navigation.rs `remote_blocked`), so with no matching
+                    // dialog the user has already dismissed or left this probe
+                    // and its late failure is stale, mirroring the `Ok` arm.
+                    let open_for_url = matches!(
+                        self.dialog,
+                        Some(Dialog::HostKey { url: open, .. }) if open.to_string() == url.to_string()
+                    );
+                    if open_for_url {
                         self.dialog = None;
+                        self.model.status = message;
                     }
-                    self.model.status = message;
                 }
             },
             WorkerResult::HostKeyTrusted { url, result } => match result {
