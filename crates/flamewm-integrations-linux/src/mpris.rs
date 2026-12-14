@@ -11,7 +11,8 @@ use dbus::{Message, MessageType};
 use flamewm_api::system::{MediaSnapshot, PlaybackState, SystemAction};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{
-    BusKind, BusPump, BusWatch, DormantWatch, MatchSubscription, MessageDisposition,
+    BusKind, BusPump, BusWatch, DormantWatch, MatchCallOutcome, MatchSubscription,
+    MessageDisposition,
 };
 use flamewm_integrations_core::mpris::{MediaIntent, MprisController, PlayerInfo};
 
@@ -48,6 +49,9 @@ pub fn retry_delay(failures: u32) -> Duration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MprisProviderState {
     Disconnected,
+    /// Match rules are queued; the provider waits for the daemon's acknowledgment before it
+    /// relies on them or requests the player list.
+    Subscribing,
     Started,
 }
 
@@ -207,19 +211,17 @@ impl MprisProvider {
 
     fn subscribe(&mut self) -> FlameResult<()> {
         if !self.matches.is_empty() {
-            // Already subscribed on this connection; re-adding would drop (unregister) the
-            // live rules first and open a signal gap.
-            self.state = MprisProviderState::Started;
-            self.failures = 0;
+            // Already requested on this connection; re-adding would drop (unregister) the live
+            // rules first and open a signal gap.
             return Ok(());
         }
         let Some(pump) = self.pump.as_ref() else {
             return Err(FlameError::unavailable("MPRIS session bus unavailable"));
         };
-        // `add_match` confirms each rule with a blocking reply before returning its handle, so
-        // both rules are live before `ListNames` is sent. Handles are collected locally: on any
-        // failure they drop here (non-blocking `RemoveMatch`) instead of leaking a partial
-        // subscription, and signals queued meanwhile stay in libdbus for `on_ready` to drain.
+        // `add_match` only queues each rule; `poll_subscription` waits for both acknowledgments
+        // before sending `ListNames`, so no matching signal is missed. Handles are collected
+        // locally: on a synchronous send failure they drop here (non-blocking `RemoveMatch`)
+        // instead of leaking a partial subscription.
         let mut matches = Vec::with_capacity(2);
         matches.push(pump.add_match(
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
@@ -228,12 +230,52 @@ impl MprisProvider {
             "type='signal',sender='org.mpris.MediaPlayer2',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
         )?);
         self.matches = matches;
-        self.queue_list_names()?;
-        self.state = MprisProviderState::Started;
-        // Only a successful subscribe ends the failure streak. Resetting on bus connect
-        // alone would cap a repeatedly failing subscribe at the 2s floor forever.
-        self.failures = 0;
+        self.state = MprisProviderState::Subscribing;
         Ok(())
+    }
+
+    /// Advances the asynchronous match registration. `ListNames` is queued exactly once, only
+    /// after both rules are acknowledged; an error or timeout tears the connection down and arms
+    /// the ordinary backoff retry. Never blocks.
+    fn poll_subscription(&mut self) {
+        let now = Instant::now();
+        let (ready, failure) = {
+            let Some(pump) = self.pump.as_ref() else {
+                return;
+            };
+            pump.poll_match_calls(now);
+            let mut ready = !self.matches.is_empty();
+            let mut failure = None;
+            for subscription in &self.matches {
+                match subscription.poll(now) {
+                    MatchCallOutcome::Pending => ready = false,
+                    MatchCallOutcome::Ready => {}
+                    MatchCallOutcome::Failed(error) => failure = Some(error),
+                    MatchCallOutcome::Expired => {
+                        failure = Some("match call timed out".to_owned());
+                    }
+                }
+            }
+            (ready, failure)
+        };
+        if let Some(error) = failure {
+            eprintln!("flamewm: MPRIS subscribe failed: {error}");
+            self.drop_connection();
+            self.schedule_retry();
+            return;
+        }
+        if ready && self.state != MprisProviderState::Started {
+            if let Err(error) = self.queue_list_names() {
+                eprintln!("flamewm: MPRIS list-names failed: {error}");
+                self.drop_connection();
+                self.schedule_retry();
+                return;
+            }
+            self.state = MprisProviderState::Started;
+            // Only a successful subscribe ends the failure streak. Resetting on bus connect
+            // alone would cap a repeatedly failing subscribe at the 2s floor forever.
+            self.failures = 0;
+        }
     }
 
     fn try_connect(&mut self) {
@@ -293,10 +335,14 @@ impl MprisProvider {
         self.changed_pending = true;
     }
 
-    /// Time until the next reconnect attempt. `None` while connected or when `start()` was never
-    /// requested. The WM arms this as a reactor wake and calls [`Self::retry_if_due`] when it fires.
+    /// Time until the next reconnect attempt or pending match-call expiry. `None` while connected
+    /// with no pending acknowledgment, or when `start()` was never requested. The WM arms this as
+    /// a reactor wake and calls [`Self::reconcile`] when it fires.
     #[must_use]
     pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
+        if let Some(deadline) = self.pump.as_ref().and_then(BusPump::next_match_deadline) {
+            return Some(deadline.saturating_duration_since(now));
+        }
         if self.pump.is_some() {
             return None;
         }
@@ -366,6 +412,9 @@ impl MprisProvider {
     /// Reconcile a coalesced property update using the core controller's deterministic active-player
     /// policy. The native event has already supplied the player values.
     pub fn reconcile(&mut self) -> bool {
+        // Advance pending match acknowledgments first: an expired or rejected registration
+        // tears the connection down and arms the retry that `retry_if_due` below may run.
+        self.poll_subscription();
         // `retry_if_due` has no WM caller: the runtime only arms the
         // `next_retry_in` wake and calls this every turn, so an armed offline
         // retry would otherwise never run (and the past-deadline wake would
@@ -452,6 +501,7 @@ impl MprisProvider {
         for event in incoming {
             self.apply(event)?;
         }
+        self.poll_subscription();
         let reconciled = self.reconcile_controller();
         self.changed_pending |= reconciled;
         Ok(count)

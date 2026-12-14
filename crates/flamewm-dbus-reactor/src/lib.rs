@@ -5,10 +5,12 @@
 //! After each turn it re-reads `watch()` and adjusts the engine registration if libdbus changed the
 //! read/write interest.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use dbus::arg::messageitem::{MessageItem, MessageItemArray, MessageItemDict};
 /// Lazy argument walking (`Message::iter_init`) for callers that must not decode a whole reply.
@@ -38,13 +40,12 @@ const WAKE_PATH: &str = "/org/flamewm/DbusReactor";
 const WAKE_INTERFACE: &str = "org.flamewm.DbusReactor";
 const WAKE_MEMBER: &str = "Wake";
 
-/// Bound on the blocking `AddMatch`/`RemoveMatch` round-trip. Match registration is a local
-/// daemon operation, so a healthy bus answers immediately; the timeout only bounds how long a
-/// slow or hung daemon can stall the calling thread. `add_match` is reached from the reactor
-/// thread during an MPRIS reconnect (`MprisProvider::reconcile` -> `retry_if_due` ->
-/// `subscribe`), so this is also the worst-case WM main-loop stall per rule, not just a startup
-/// cost. Two seconds matches the tray's own `AddMatch` call and stays well below libdbus's
-/// 25 s default.
+/// Expiry bound on an asynchronous `AddMatch`/`RemoveMatch` acknowledgment. Match registration is
+/// a local daemon operation, so a healthy bus answers immediately; this bound only decides when a
+/// pending request is reported [`MatchCallOutcome::Expired`] instead of waiting forever. It never
+/// blocks the reactor thread: [`BusPump::add_match`] only queues the call, and
+/// [`BusPump::poll_match_calls`] expires stale entries once per turn. Two seconds matches the
+/// tray's own `AddMatch` call and stays well below libdbus's 25 s default.
 const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bound on the blocking `RequestName` round-trip in [`BusPump::own_name`]. Claiming a
@@ -88,6 +89,9 @@ pub struct BusPump {
     // was the last reference). `Rc` confines pumps and subscriptions to the reactor thread,
     // the same confinement as `flamewm-reactor`'s owned wakes.
     channel: Rc<Channel>,
+    // One owner for the serial -> completion map of pending match calls. Shared with the
+    // subscriptions so an explicit or drop-time `RemoveMatch` is acknowledged the same way.
+    calls: Rc<MatchCalls>,
 }
 
 impl BusPump {
@@ -99,6 +103,7 @@ impl BusPump {
         ensure_watchable(&mut channel)?;
         Ok(Self {
             channel: Rc::new(channel),
+            calls: Rc::new(MatchCalls::default()),
         })
     }
 
@@ -116,6 +121,7 @@ impl BusPump {
         ensure_watchable(&mut channel)?;
         Ok(Self {
             channel: Rc::new(channel),
+            calls: Rc::new(MatchCalls::default()),
         })
     }
 
@@ -142,6 +148,13 @@ impl BusPump {
             visited += 1;
             if is_own_wake(&message, self.unique_name()) {
                 continue;
+            }
+            // Match-call replies are pump bookkeeping, never caller traffic: acknowledge them
+            // here so a subscription can observe Ready/Failed without blocking.
+            if let Some(reply_serial) = message.get_reply_serial() {
+                if self.calls.complete(reply_serial, &message) {
+                    continue;
+                }
             }
             match handler(&message) {
                 MessageDisposition::Handled => {}
@@ -286,14 +299,16 @@ impl BusPump {
         Ok(())
     }
 
-    /// Registers `rule` with the bus (`AddMatch`) and returns the owning subscription.
+    /// Requests registration of `rule` with the bus (`AddMatch`) and returns the owning
+    /// subscription.
     ///
-    /// The rule is confirmed by the bus before this returns (blocking reply, as
-    /// [`Self::own_name`]), so no signal matching it can be missed between subscribing and the
-    /// first drain. The call blocks the caller for at most [`MATCH_CALL_TIMEOUT`], which matters
-    /// when a reconnect runs on the reactor thread. The subscription lives exactly as long as its
-    /// handle: dropping the handle
-    /// — or calling [`MatchSubscription::remove`] — sends `RemoveMatch`, so a hidden or
+    /// The call only queues the request: it never blocks the reactor thread waiting for the
+    /// daemon's reply. [`MatchSubscription::poll`] reports the acknowledgment, bounded by
+    /// [`MATCH_CALL_TIMEOUT`] from the request. Callers that must not miss a signal between
+    /// subscribing and the first drain wait for `Ready` before relying on the rule.
+    ///
+    /// The subscription lives exactly as long as its handle: dropping the handle
+    /// — or calling [`MatchSubscription::remove`] — queues `RemoveMatch`, so a hidden or
     /// replaced surface that drops its handle stops paying dispatch for every matching signal.
     /// Identical rules are refcounted by the daemon, so one handle dropping never unregisters
     /// a rule another live handle still owns. Lossless ordering is unchanged: signals already
@@ -307,22 +322,31 @@ impl BusPump {
                 "D-Bus match rule must not be empty",
             ));
         }
-        blocking_match_call(&self.channel, "AddMatch", rule)?;
+        let serial = self.send(match_message("AddMatch", rule)?)?;
+        let add = self
+            .calls
+            .register(serial, Instant::now() + MATCH_CALL_TIMEOUT);
         Ok(MatchSubscription {
             channel: Rc::clone(&self.channel),
+            calls: Rc::clone(&self.calls),
             rule: rule.to_owned(),
             armed: true,
+            add,
         })
     }
-}
 
-/// Blocking `AddMatch`/`RemoveMatch` round-trip for `rule` on `channel`.
-fn blocking_match_call(channel: &Channel, member: &str, rule: &str) -> FlameResult<()> {
-    let call = match_message(member, rule)?;
-    channel
-        .send_with_reply_and_block(call, MATCH_CALL_TIMEOUT)
-        .map(|_| ())
-        .map_err(|error| FlameError::unavailable(format!("D-Bus {member} failed: {error}")))
+    /// Expires pending `AddMatch`/`RemoveMatch` acknowledgments older than
+    /// [`MATCH_CALL_TIMEOUT`]. Never blocks; the reactor calls it once per turn.
+    pub fn poll_match_calls(&self, now: Instant) {
+        self.calls.expire(now);
+    }
+
+    /// Earliest deadline among pending match calls. The reactor can arm a wake for it so
+    /// [`MATCH_CALL_TIMEOUT`] expires even when the bus is silent.
+    #[must_use]
+    pub fn next_match_deadline(&self) -> Option<Instant> {
+        self.calls.next_deadline()
+    }
 }
 
 /// Builds an `org.freedesktop.DBus` match-management call. Pure: no bus required.
@@ -337,11 +361,118 @@ fn match_message(member: &str, rule: &str) -> FlameResult<Message> {
     .map(|message| message.append1(rule.to_owned()))
 }
 
+/// Completion of one asynchronous `AddMatch`/`RemoveMatch` round-trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchCallOutcome {
+    /// Queued; the daemon has not replied yet.
+    Pending,
+    /// The daemon acknowledged the call.
+    Ready,
+    /// The daemon rejected the call, with its error text.
+    Failed(String),
+    /// No reply arrived within [`MATCH_CALL_TIMEOUT`].
+    Expired,
+}
+
+/// One pending match-call acknowledgment, shared between the pump's serial map and its handle.
+struct MatchCall {
+    outcome: Rc<RefCell<MatchCallOutcome>>,
+    deadline: Instant,
+}
+
+impl MatchCall {
+    fn poll(&self, now: Instant) -> MatchCallOutcome {
+        let mut outcome = self.outcome.borrow_mut();
+        if *outcome == MatchCallOutcome::Pending && now >= self.deadline {
+            *outcome = MatchCallOutcome::Expired;
+        }
+        (*outcome).clone()
+    }
+
+    fn local_failure(deadline: Instant, message: String) -> Self {
+        Self {
+            outcome: Rc::new(RefCell::new(MatchCallOutcome::Failed(message))),
+            deadline,
+        }
+    }
+}
+
+/// The pump's serial -> completion map. Replies are matched by `get_reply_serial` in
+/// [`BusPump::on_ready`]; the map is also the single place that expires stale entries.
+#[derive(Default)]
+struct MatchCalls {
+    pending: RefCell<BTreeMap<u32, MatchCall>>,
+}
+
+impl MatchCalls {
+    fn register(&self, serial: u32, deadline: Instant) -> MatchCall {
+        let call = MatchCall {
+            outcome: Rc::new(RefCell::new(MatchCallOutcome::Pending)),
+            deadline,
+        };
+        self.pending.borrow_mut().insert(
+            serial,
+            MatchCall {
+                outcome: Rc::clone(&call.outcome),
+                deadline,
+            },
+        );
+        call
+    }
+
+    /// Completes the call owning `serial` from `reply`. Returns whether this map owned the
+    /// serial, so the pump can keep the reply away from the general handler.
+    fn complete(&self, serial: u32, reply: &Message) -> bool {
+        let call = self.pending.borrow_mut().remove(&serial);
+        let Some(call) = call else {
+            return false;
+        };
+        *call.outcome.borrow_mut() = if reply.msg_type() == MessageType::Error {
+            MatchCallOutcome::Failed(
+                reply
+                    .get_items()
+                    .into_iter()
+                    .find_map(|item| match item {
+                        MessageItem::Str(text) => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "D-Bus match call failed".to_owned()),
+            )
+        } else {
+            MatchCallOutcome::Ready
+        };
+        true
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending
+            .borrow()
+            .values()
+            .map(|call| call.deadline)
+            .min()
+    }
+
+    fn expire(&self, now: Instant) {
+        self.pending.borrow_mut().retain(|_, call| {
+            if now < call.deadline {
+                return true;
+            }
+            let mut outcome = call.outcome.borrow_mut();
+            if *outcome == MatchCallOutcome::Pending {
+                *outcome = MatchCallOutcome::Expired;
+            }
+            false
+        });
+    }
+}
+
 /// One bus match rule owned by its handle; see [`BusPump::add_match`].
 pub struct MatchSubscription {
     channel: Rc<Channel>,
+    calls: Rc<MatchCalls>,
     rule: String,
     armed: bool,
+    add: MatchCall,
 }
 
 impl MatchSubscription {
@@ -358,16 +489,40 @@ impl MatchSubscription {
         self.armed
     }
 
-    /// Unregisters the rule now (blocking `RemoveMatch` reply, bounded by
-    /// [`MATCH_CALL_TIMEOUT`]) and consumes the handle.
+    /// Polls the `AddMatch` acknowledgment without blocking. Reports [`MatchCallOutcome::Expired`]
+    /// once [`MATCH_CALL_TIMEOUT`] has elapsed without a reply.
+    #[must_use]
+    pub fn poll(&self, now: Instant) -> MatchCallOutcome {
+        self.add.poll(now)
+    }
+
+    /// Queues `RemoveMatch` now and consumes the handle, returning its acknowledgment. Never
+    /// blocks.
     ///
-    /// The handle is disarmed before the round-trip, so a failed `RemoveMatch` is never retried by
-    /// [`Drop`]: the daemon may have applied the call even though the reply was lost (timeout), and
-    /// a retry would decrement the refcount of an identical rule another live handle still owns.
-    /// A rule left registered by such an ambiguous failure lives only as long as the connection.
-    pub fn remove(mut self) -> FlameResult<()> {
+    /// The handle is disarmed before the send, so a failed or unanswered `RemoveMatch` is never
+    /// retried by [`Drop`]: the daemon may have applied the call even though the reply was lost
+    /// (timeout), and a retry would decrement the refcount of an identical rule another live
+    /// handle still owns. A rule left registered by such an ambiguous failure lives only as long
+    /// as the connection.
+    #[must_use = "dropping the removal discards its acknowledgment"]
+    pub fn remove(mut self) -> MatchRemoval {
         self.armed = false;
-        blocking_match_call(&self.channel, "RemoveMatch", &self.rule)
+        MatchRemoval {
+            call: self.begin_remove(),
+        }
+    }
+
+    fn begin_remove(&self) -> MatchCall {
+        let deadline = Instant::now() + MATCH_CALL_TIMEOUT;
+        match match_message("RemoveMatch", &self.rule) {
+            Ok(message) => match self.channel.send(message) {
+                Ok(serial) => self.calls.register(serial, deadline),
+                Err(()) => {
+                    MatchCall::local_failure(deadline, "D-Bus RemoveMatch send failed".to_owned())
+                }
+            },
+            Err(error) => MatchCall::local_failure(deadline, error.to_string()),
+        }
     }
 }
 
@@ -376,10 +531,22 @@ impl Drop for MatchSubscription {
     /// removal because the daemon discards its rules with the connection.
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(message) = match_message("RemoveMatch", &self.rule) {
-                let _ = self.channel.send(message);
-            }
+            self.armed = false;
+            let _ = self.begin_remove();
         }
+    }
+}
+
+/// Acknowledgment of an explicit [`MatchSubscription::remove`].
+pub struct MatchRemoval {
+    call: MatchCall,
+}
+
+impl MatchRemoval {
+    /// Polls the `RemoveMatch` acknowledgment without blocking.
+    #[must_use]
+    pub fn poll(&self, now: Instant) -> MatchCallOutcome {
+        self.call.poll(now)
     }
 }
 
