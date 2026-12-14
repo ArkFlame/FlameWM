@@ -634,12 +634,17 @@ impl SurfaceController {
                 // between the mask reset and the next paint/compositor turn. The
                 // checked status only inspects the queued request, so the XSync
                 // below still orders the unmap before the shape restore. Its status
-                // is intentionally discarded (ordering only, no state recorded from
-                // it); a broken connection latches and is surfaced by the final
-                // `flush_checked` at the end of this function.
+                // is checked too: the retained-state updates below (`shown`,
+                // shape restore, backbuffer release) must not be recorded when the
+                // sync failed (status 0), or a dead connection would silently
+                // continue with the shape restored on an unordered unmap. A zero
+                // status also poisons the X-error latch via `x_request_checked`;
+                // a broken connection that latches instead is still surfaced by
+                // the final `flush_checked` at the end of this function.
                 let unmap_status = unsafe { XUnmapWindow(display, window) };
                 x_request_checked(unmap_status, "XUnmapWindow")?;
-                unsafe { XSync(display, 0) };
+                let sync_status = unsafe { XSync(display, 0) };
+                x_request_checked(sync_status, "XSync")?;
                 instance.shown = false;
                 instance.slide_drawn = None;
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
