@@ -444,7 +444,7 @@ impl ChromeRuntime {
                 if !defer_flush {
                     renderer
                         .flush()
-                        .map_err(|error| paint_reply_error(error, frame_xid))?;
+                        .map_err(|error| paint_reply_error(error.into_message(), frame_xid))?;
                 }
                 Ok(())
             })();
