@@ -585,14 +585,18 @@ impl Application {
         if std::mem::take(&mut self.theme_dirty) {
             self.paint_theme(doc, accent)?;
         }
-        if std::mem::take(&mut self.metrics_dirty) {
-            self.paint_metrics(doc)?;
-        }
-        let dirty = std::mem::replace(&mut self.graphs_dirty, [false; 3]);
-        if dirty.iter().any(|&card| card) {
-            self.paint_graphs(doc, dirty)?;
-        }
+        // The per-sample metrics text and graph rasters are invisible while the window is
+        // hidden, so their dirty flags are kept and the uncover paint emits them once. Only
+        // the table was gated before, so a hidden window still formatted every metric cell
+        // and redrew three graph rasters per accepted sample.
         if self.window_visible {
+            if std::mem::take(&mut self.metrics_dirty) {
+                self.paint_metrics(doc)?;
+            }
+            let dirty = std::mem::replace(&mut self.graphs_dirty, [false; 3]);
+            if dirty.iter().any(|&card| card) {
+                self.paint_graphs(doc, dirty)?;
+            }
             self.paint_table(doc, accent)?;
         }
         self.paint_menus(doc)
