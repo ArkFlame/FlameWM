@@ -123,6 +123,15 @@ pub struct SurfaceRuntime {
     /// Last whole-document layout per surface, reused by the rect and
     /// intrinsic-size queries while its validity key still matches.
     layout_memos: HashMap<SurfaceHandle, LayoutMemo>,
+    /// Combined mirror count at/after which the next creation re-probes for
+    /// controller-side deaths. Doubles after every full prune, so a creation
+    /// burst probes O(1) amortized per new mirror instead of rescanning every
+    /// live handle at every creation (O(surfaces^2) retained reads).
+    next_mirror_prune_at: usize,
+    /// Set when a retained/document probe proves a controller-side death
+    /// (pump close path): sibling surfaces may have died in the same batch
+    /// without being queried, so the next creation prunes unconditionally.
+    mirror_prune_dirty: bool,
 }
 
 impl SurfaceRuntime {
@@ -137,6 +146,8 @@ impl SurfaceRuntime {
             controller: SurfaceController::new().map_err(UiBackendError::Renderer)?,
             requested_geometry: HashMap::new(),
             layout_memos: HashMap::new(),
+            next_mirror_prune_at: 0,
+            mirror_prune_dirty: false,
         })
     }
     /// Opt-in for surfaces created afterwards: wheel ticks also reach the node under the
@@ -586,6 +597,9 @@ impl SurfaceRuntime {
         match self.controller.document_mut(surface.0) {
             Ok(document) => Ok(document),
             Err(error) => {
+                // Same batch-death concern as `retained_device_size`:
+                // force the next creation prune to sweep siblings.
+                self.mirror_prune_dirty = true;
                 self.prune_mirrors(surface);
                 Err(UiBackendError::Document(error))
             }
@@ -605,7 +619,24 @@ impl SurfaceRuntime {
     /// roundtrip; runs only on surface creation, off every hot path. Without
     /// a further creation the entries still leak until this runtime drops,
     /// bounded by the surfaces created in the session.
+    ///
+    /// Creation-burst amortization: a startup burst creates surfaces
+    /// sequentially, so probing every mirrored handle at every creation is
+    /// O(surfaces^2) retained reads (each is a controller hash lookup plus
+    /// origin/field reads, no syscall). A full probe therefore runs only
+    /// when a probe-proven abnormal death set `mirror_prune_dirty`, or when
+    /// the combined mirror count reaches `next_mirror_prune_at`, which
+    /// doubles after each full probe (total burst probes O(surfaces)).
+    /// Delay is safe: ids are never reused, and every mirror read path
+    /// (`retained_device_size`, `document_mut`, the repeat-geometry hit)
+    /// re-proves liveness and prunes on error before trusting an entry, so
+    /// a stale mirror can only linger as bounded memory, never as a hit.
     fn prune_dead_mirrors(&mut self) {
+        let mirrored = self.requested_geometry.len() + self.layout_memos.len();
+        if !self.mirror_prune_dirty && mirrored < self.next_mirror_prune_at {
+            return;
+        }
+        self.mirror_prune_dirty = false;
         // Probe the controller directly (not `retained_device_size`, whose
         // Err arm prunes): this path prunes exactly once per dead handle
         // via the leaf `prune_mirrors`, so there is no recursion.
@@ -621,6 +652,8 @@ impl SurfaceRuntime {
                 self.prune_mirrors(handle);
             }
         }
+        let live = self.requested_geometry.len() + self.layout_memos.len();
+        self.next_mirror_prune_at = live.saturating_mul(2).max(1);
     }
 
     /// Retained-live device size from the native owner, if the surface exists.
@@ -640,7 +673,10 @@ impl SurfaceRuntime {
                 // can never be read successfully again, so prune them here
                 // instead of stranding one entry per bypassed destroy. Ids
                 // are monotonic (never reused), so this bounds the leak
-                // rather than guarding a recycled-id read.
+                // rather than guarding a recycled-id read. The death may be
+                // one of a controller-side batch, so force the next creation
+                // prune to also sweep never-queried siblings.
+                self.mirror_prune_dirty = true;
                 self.prune_mirrors(surface);
                 Err(error)
             }
