@@ -202,14 +202,29 @@ pub fn spawn_owner(path: &Path, temporary: bool) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(err)?;
-    wait_ready(
+    let result = wait_ready(
         &conn,
         selection,
         previous,
         &mut child,
         Instant::now() + READY_TIMEOUT,
         xfixes,
-    )
+    );
+    if result.is_err() {
+        // The parent abandons this copy on error (its caller propagates), so a helper
+        // that is still running must not outlive the failure and claim the selection
+        // late. An already-exited helper was reaped by `try_wait` inside `wait_ready`:
+        // signalling its (possibly recycled) pid would be wrong, so only a child
+        // confirmed still running here is killed and reaped.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    // On success the child is deliberately detached: by dropping the handle without
+    // killing, the surviving owner keeps serving the selection after this short-lived
+    // parent exits and the helper is reparented.
+    result
 }
 
 #[cfg(test)]
