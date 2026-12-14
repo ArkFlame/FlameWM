@@ -763,6 +763,25 @@ impl SurfaceRuntime {
             .map(|rect| (rect.width, rect.height))
     }
 
+    /// Error arm shared by the layout queries (`node_global_rect`,
+    /// `document_intrinsic_size`). They enter the memo map before calling
+    /// the controller's `with_document_text_measure`, so a document error
+    /// must not strand the entry it just inserted (or a stale cached
+    /// layout) for this handle. Re-prove liveness through
+    /// `retained_device_size`: on Err that probe has already pruned both
+    /// mirrors and set `mirror_prune_dirty` (dead surface, sibling sweep
+    /// armed), so nothing more is owed. On Ok the surface is live but its
+    /// document access failed, so drop only the layout memo -- never
+    /// `requested_geometry`, and no `mirror_prune_dirty`, since a live
+    /// surface is no evidence of a controller-side batch death. The next
+    /// query re-inserts and recomputes, so this costs one layout, never a
+    /// stale hit (the memo key-validates in `LayoutMemo::layout` regardless).
+    fn invalidate_memo_after_query_error(&mut self, surface: SurfaceHandle) {
+        if self.retained_device_size(surface).is_ok() {
+            self.layout_memos.remove(&surface);
+        }
+    }
+
     /// Full retained rect companion to `retained_device_size`: same
     /// liveness proof and dead-mirror pruning, but keeps the origin so
     /// callers can compare the whole rect, not just the size.
@@ -815,10 +834,11 @@ impl SurfaceRuntime {
             Ok(rect) => rect,
             Err(error) => {
                 // The memo entry above was inserted before this call, so a
-                // dead-surface error must probe-prune it (as in
+                // document error must probe-prune it (as in
                 // `move_resize_traced`) instead of stranding it; a live
-                // surface keeps its key-validated memo.
-                let _ = self.retained_device_size(surface).err();
+                // surface drops only its memo entry (see
+                // `invalidate_memo_after_query_error`).
+                self.invalidate_memo_after_query_error(surface);
                 return Err(error);
             }
         };
@@ -1058,10 +1078,11 @@ impl SurfaceRuntime {
             Ok(extent) => extent,
             Err(error) => {
                 // The memo entry above was inserted before this call, so a
-                // dead-surface error must probe-prune it (as in
+                // document error must probe-prune it (as in
                 // `move_resize_traced`) instead of stranding it; a live
-                // surface keeps its key-validated memo.
-                let _ = self.retained_device_size(surface).err();
+                // surface drops only its memo entry (see
+                // `invalidate_memo_after_query_error`).
+                self.invalidate_memo_after_query_error(surface);
                 return Err(error);
             }
         };
