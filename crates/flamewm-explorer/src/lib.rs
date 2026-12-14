@@ -394,7 +394,9 @@ impl Tab {
     /// list is not in that order the listing is replaced instead of merged. Selection is reconciled
     /// against the new rows. Returns true when any row changed or was added or removed.
     pub fn apply_refresh(&mut self, items: Vec<Entry>, sort: view::ColumnSort) -> bool {
-        let changed=if !view::is_sorted_by(&self.entries,sort) || !view::is_sorted_by(&items,sort) {
+        // `self.sorted` is the maintained invariant that `entries` is already in `sort` order, so the
+        // on-screen side needs no full comparator pass here; the fresh listing still does.
+        let changed=if !self.sorted || !view::is_sorted_by(&items,sort) {
             self.set_entries(items);
             true
         } else {
