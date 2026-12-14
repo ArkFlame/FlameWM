@@ -13,7 +13,9 @@
 //! for a tree this code never creates would only trade the direct handle for a pgid race. A
 //! hypothetical descendant that nevertheless inherited a pipe write end cannot stall a cancel:
 //! the pipes are non-blocking, the drain readers abandon them once the owner flags them closed
-//! (`drain_closed`, and the listing reader's `WouldBlock` arm), dropping the read ends, so a
+//! (`drain_closed` and the listing reader check the flag after every segment, not only on
+//! `WouldBlock`, so a descendant that keeps writing cannot keep them reading), dropping the
+//! read ends, so a
 //! descendant still writing to one dies by `SIGPIPE`. That bounds any pipe-inheriting descendant;
 //! work it might do elsewhere is outside a tree direct exec never spawns.
 
@@ -180,9 +182,10 @@ fn set_nonblocking<Fd>(_fd: &Fd) {}
 /// Runs the tool to completion, polling `cancel`. Keeps at most `stdout_cap` bytes of stdout and keeps
 /// draining the rest so the child can never block on a full pipe. A non-zero exit is an error.
 /// On cancel the child is killed and reaped without joining the drain threads first, so they
-/// cannot delay the kill; detached, they end when the killed child's pipes reach EOF or when the
-/// closed flag below is set and a poll finds no data left, so a pipe inherited by a descendant
-/// cannot keep a detached drain alive (or delay a join after a natural exit) past that point.
+/// cannot delay the kill; detached, they end when the killed child's pipes reach EOF, on
+/// `WouldBlock` once the closed flag below is set, or after at most one further segment once it
+/// is set (see [`try_drain_closed`]), so a pipe inherited by a descendant cannot keep a detached
+/// drain alive (or delay a join after a natural exit) past that point.
 fn run_capped(
     tool: &Path,
     args: &[OsString],
@@ -249,8 +252,10 @@ fn run_capped(
         if let Some(status) = status {
             // The child is gone, so everything it wrote is already in the pipes: flagging the
             // drains closed lets a poll that finds the pipe empty (a descendant still holds the
-            // write end, so EOF never comes) end the join instead of waiting for that EOF. Data
-            // still buffered is drained first, because the flag is only consulted on `WouldBlock`.
+            // write end, so EOF never comes) end the join instead of waiting for that EOF. The
+            // flag is also consulted after every segment, so a descendant that keeps writing
+            // (never `WouldBlock`) ends the drain after at most one further segment; the segment
+            // in hand is kept, anything still buffered beyond it is discarded.
             pipes_closed.store(true, Ordering::Release);
             let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
             if status.success() {
@@ -290,10 +295,12 @@ pub(crate) fn drain<R: Read + Send + 'static>(pipe: R, cap: usize) -> JoinHandle
 }
 
 /// Like [`drain`], but a pipe made non-blocking with [`set_nonblocking`] must not park this thread
-/// past the point where the owner has flagged `closed`: on `WouldBlock` (no data buffered right
-/// now) the thread re-checks the flag instead of blocking in `read` for an EOF that a descendant
-/// inheriting the write end may never deliver. Buffered data is read first, so flagging closed
-/// after the child exits never truncates what the child itself wrote.
+/// past the point where the owner has flagged `closed`. The flag is checked after every segment
+/// read, not only on `WouldBlock` (no data buffered right now): a descendant inheriting the
+/// write end that keeps writing without ever letting the pipe empty would otherwise keep this
+/// loop reading indefinitely (output already bounded by `cap`, but time was not). Once the flag
+/// is observed the segment in hand is kept and the loop breaks, so abandonment is bounded by one
+/// segment of reads past the flag being set; anything still buffered beyond it is discarded.
 fn drain_closed<R: Read + Send + 'static>(
     pipe: R,
     cap: usize,
@@ -324,6 +331,13 @@ fn try_drain_closed<R: Read + Send + 'static>(
                         captured.truncated = true;
                     }
                     captured.bytes.extend_from_slice(&chunk[..room.min(n)]);
+                    // Per-segment abandonment: checked here, not only on `WouldBlock`, so a
+                    // writer that never lets the pipe empty cannot keep this loop alive past
+                    // the flag. The segment just read is already captured above; the loop ends
+                    // before reading another.
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -389,8 +403,9 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     let stdout = child.stdout.take().expect("stdout was piped");
     set_nonblocking(&stdout);
     // Set by the collector once the child has exited and a grace poll has passed without `Done`
-    // (or on any abort), so the reader stops at the next empty poll instead of waiting for an EOF
-    // a descendant holding the write end may never deliver.
+    // (or on any abort), so the reader stops at its next segment — empty poll or not — instead
+    // of waiting for an EOF (or a `WouldBlock`) a descendant holding the write end may never
+    // deliver.
     let reader_closed = Arc::new(AtomicBool::new(false));
     let reader_flag = Arc::clone(&reader_closed);
     let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
@@ -419,9 +434,10 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 EofClean,
                 EofError,
                 TooLarge,
-                /// The collector flagged closed while the (non-blocking) pipe was empty: the child
-                /// has exited but no EOF arrived, so a descendant holds the write end. The pending
-                /// partial line, if any, is the child's own tail and is fed like a clean EOF.
+                /// The collector flagged closed (on an empty poll, or per segment below): the
+                /// child has exited or the listing was aborted, but no EOF arrived, so a
+                /// descendant may hold the write end. The remainder — the pending partial line
+                /// and anything still buffered — is discarded, not fed to the parser.
                 Abandoned,
             }
             loop {
@@ -441,6 +457,14 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         Err(_) => break LineEnd::EofError,
                         Ok([]) => break LineEnd::EofClean,
                         Ok(buf) => {
+                            // Per-segment abandonment: checked here, not only on `WouldBlock`,
+                            // so a descendant writing continuously (never letting the pipe
+                            // empty) cannot keep this loop reading — and the collector waiting
+                            // on its join — indefinitely under `LISTING_CAP`. The segment in
+                            // hand is discarded unfed; abandonment is bounded by its size.
+                            if closed.load(Ordering::Acquire) {
+                                break LineEnd::Abandoned;
+                            }
                             let seg_end = buf
                                 .iter()
                                 .position(|&b| b == b'\n')
@@ -472,7 +496,13 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         let _ = tx.send(ListingLine::Done);
                         break;
                     }
-                    LineEnd::EofClean | LineEnd::Complete | LineEnd::Abandoned => {
+                    // Abandoned discards the pending partial line and the segment that tripped
+                    // the flag: nothing further is fed, only the terminator is reported.
+                    LineEnd::Abandoned => {
+                        let _ = tx.send(ListingLine::Done);
+                        break;
+                    }
+                    LineEnd::EofClean | LineEnd::Complete => {
                         if !raw.is_empty() {
                             let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
                             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -482,7 +512,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                                 break;
                             }
                         }
-                        if matches!(end, LineEnd::EofClean | LineEnd::Abandoned) {
+                        if matches!(end, LineEnd::EofClean) {
                             if let Some(entry) = parser.finish()
                                 && tx.send(ListingLine::Entry(entry)).is_err()
                             {
@@ -560,9 +590,9 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 // once; the poll bounds how long an idle cancel can go unnoticed, and one grace
                 // interval past the exit the same poll abandons the wait. A descendant that
                 // inherited the stdout write end keeps the pipe open with no EOF, and the reader
-                // (non-blocking, see its `WouldBlock` arm) then sees the closed flag at its next
-                // empty poll — having first drained everything the child itself wrote, which is
-                // already buffered in the pipe at exit. The entries collected so far and the
+                // (non-blocking) then sees the closed flag at its next segment — empty poll or
+                // not (see the per-segment check) — having first had the grace interval to drain
+                // everything the child itself wrote at exit. The entries collected so far and the
                 // reaped child status are the result; no thread is joined while it can still be
                 // parked in a read.
                 if child.try_wait().ok().flatten().is_some() {
@@ -594,8 +624,8 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // live writer owned by the child: dropping the receiver unblocks a reader parked in `send`,
     // and killing the child closes its stdout write end so a reader parked in `fill_buf` sees
     // EOF. A descendant that inherited a pipe write end defeats both, so both reader threads are
-    // also flagged closed first: their pipes are non-blocking, and on `WouldBlock` they stop after
-    // draining what is buffered. Reaping below therefore never waits for output: failure arms
+    // also flagged closed first: their pipes are non-blocking, and they stop on `WouldBlock` or
+    // after at most one further segment once the flag is set. Reaping below therefore never waits for output: failure arms
     // reaped a death already requested, and the `Done` case polls with a kill bound (see there).
     reader_closed.store(true, Ordering::Release);
     stderr_closed.store(true, Ordering::Release);
