@@ -561,7 +561,12 @@ impl SurfaceController {
         let root = self.root_window();
         let dock = self.dock_rect();
         let taskbars = self.taskbar_windows();
-        for (id, instance) in self.surfaces.iter_mut() {
+        // Single exit funnel for loop errors: `break` drops the `iter_mut`
+        // borrow, so the clear below can reach every surface. A `?` here
+        // would skip the tail clear and retain `slide_drawn` positions whose
+        // queued moves never reached the server.
+        let mut loop_error: Option<String> = None;
+        'slides: for (id, instance) in self.surfaces.iter_mut() {
             let key = id.get();
             let (Some(active), Some(progress)) =
                 (self.slides.kind(key), self.slides.progress(key, now))
@@ -588,16 +593,22 @@ impl SurfaceController {
                     }
                     // Map and present the real popup, then drop the overlay: same turn, no gap.
                     // SAFETY: the window is this controller's live child of the root.
-                    let map_status = unsafe { XMapWindow(display, instance.app.window) };
-                    x_request_checked(map_status, "XMapWindow")?;
-                    let raise_status = raise_above_taskbars(
-                        display,
-                        instance.app.window,
-                        raise_targets(instance.role, &taskbars),
-                    );
-                    x_request_checked(raise_status, "XRaiseWindow")?;
-                    unsafe { instance.app.present_scene().map_err(mark_x_error)? };
-                    flush_checked(display)?;
+                    let map_result = (|| -> Result<(), String> {
+                        let map_status = unsafe { XMapWindow(display, instance.app.window) };
+                        x_request_checked(map_status, "XMapWindow")?;
+                        let raise_status = raise_above_taskbars(
+                            display,
+                            instance.app.window,
+                            raise_targets(instance.role, &taskbars),
+                        );
+                        x_request_checked(raise_status, "XRaiseWindow")?;
+                        unsafe { instance.app.present_scene().map_err(mark_x_error) }?;
+                        flush_checked(display)
+                    })();
+                    if let Err(error) = map_result {
+                        loop_error = Some(error);
+                        break 'slides;
+                    }
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
                         // SAFETY: the window was just mapped; display/root are live.
@@ -619,7 +630,10 @@ impl SurfaceController {
             let (x, y) = landing_frame_origin(instance.origin, size, active.edge, progress);
             if instance.slide_drawn != Some((x, y)) {
                 let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
-                x_request_checked(status, "XMoveResizeWindow")?;
+                if let Err(error) = x_request_checked(status, "XMoveResizeWindow") {
+                    loop_error = Some(error);
+                    break 'slides;
+                }
                 instance.slide_drawn = Some((x, y));
             }
             // Shape is updated EVEN when the rounded popup did not move a pixel this
@@ -634,7 +648,10 @@ impl SurfaceController {
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
                 let raise_status =
                     raise_above_taskbars(display, window, raise_targets(instance.role, &taskbars));
-                x_request_checked(raise_status, "XRaiseWindow")?;
+                if let Err(error) = x_request_checked(raise_status, "XRaiseWindow") {
+                    loop_error = Some(error);
+                    break 'slides;
+                }
             } else {
                 // Never restore the full shape while still mapped: that exposes a final
                 // un-clipped frame in front of the dock for one X server composite.
@@ -650,10 +667,16 @@ impl SurfaceController {
                 // status also poisons the X-error latch via `x_request_checked`;
                 // a broken connection that latches instead is still surfaced by
                 // the final `flush_checked` at the end of this function.
-                let unmap_status = unsafe { XUnmapWindow(display, window) };
-                x_request_checked(unmap_status, "XUnmapWindow")?;
-                let sync_status = unsafe { XSync(display, 0) };
-                x_request_checked(sync_status, "XSync")?;
+                let unmap_result = (|| -> Result<(), String> {
+                    let unmap_status = unsafe { XUnmapWindow(display, window) };
+                    x_request_checked(unmap_status, "XUnmapWindow")?;
+                    let sync_status = unsafe { XSync(display, 0) };
+                    x_request_checked(sync_status, "XSync")
+                })();
+                if let Err(error) = unmap_result {
+                    loop_error = Some(error);
+                    break 'slides;
+                }
                 instance.shown = false;
                 instance.slide_drawn = None;
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
@@ -674,6 +697,16 @@ impl SurfaceController {
                     );
                 }
             }
+        }
+        if let Some(error) = loop_error {
+            // Mirrors the tail-flush clear below: any `slide_drawn` recorded
+            // this call (or retained for a surface whose move was queued
+            // behind the failing request) describes a position the server
+            // never received. Clear all so the next frame re-issues its move.
+            for instance in self.surfaces.values_mut() {
+                instance.slide_drawn = None;
+            }
+            return Err(error);
         }
         // Every finished entry on a live surface was landed by the loop above. What remains
         // finished is an orphan whose surface was destroyed mid-slide; drop it so it cannot
