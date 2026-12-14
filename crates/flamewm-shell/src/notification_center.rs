@@ -458,6 +458,31 @@ pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
     out
 }
 
+/// Only the focus-ring nodes for `view`, in the same order and with the same ids as
+/// [`nodes_with_focus`]. A focus move changes nothing but the ring, so the host writes these
+/// instead of rebuilding and re-clipping the whole row model.
+#[must_use]
+pub fn focus_nodes(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
+    let ids = center_ids();
+    let mut out = Vec::with_capacity(MAX_GROUP_SLOTS * MAX_ITEM_SLOTS);
+    // Tab-order index of the first row of the current group, matching `nodes_with_focus`.
+    let mut base = 0;
+    for (group_slot, item_ids) in ids.items.iter().enumerate() {
+        let shown = view
+            .groups
+            .get(group_slot)
+            .map_or(0, |group| group.items.len());
+        for (item_slot, item_id) in item_ids.iter().enumerate() {
+            out.push(visible(
+                item_id.focus.as_str(),
+                item_slot < shown && focus == Some(base + item_slot),
+            ));
+        }
+        base += shown;
+    }
+    out
+}
+
 /// Rows across all shown groups, in Tab order.
 #[must_use]
 pub fn item_count(view: &CenterView) -> usize {

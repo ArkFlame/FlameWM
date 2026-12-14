@@ -876,9 +876,8 @@ impl NotificationHost {
             }
             notification_center::KeyAction::Focus(index) => {
                 self.center_focus = Some(index);
-                self.center_revision = None;
-                // A focus move never changes which notifications are active.
-                if let Err(error) = self.refresh_center(runtime, None) {
+                // A focus move changes only the ring: reuse the projected row model.
+                if let Err(error) = self.focus_center(runtime) {
                     eprintln!("flamewm-shell: notification center update failed: {error}");
                 }
             }
@@ -894,6 +893,25 @@ impl NotificationHost {
             }
         }
         true
+    }
+
+    /// Repaints only the focus ring after a focus move. The row model is unchanged, so it is
+    /// reused from the last projection instead of rebuilding and re-clipping every row.
+    fn focus_center(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        let Some(center) = self.center else {
+            return Ok(());
+        };
+        let nodes = notification_center::focus_nodes(&self.center_view, self.center_focus);
+        runtime
+            .with_document(center, |document| {
+                for node in &nodes {
+                    if let notification_center::Node::Visible { id, shown } = node {
+                        document.visible(id, *shown)?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("project notification center focus: {error:?}"))
     }
 
     /// Re-projects the center only when it is open and something changed since the last
