@@ -335,6 +335,9 @@ struct Lease {
     restored: bool,
     /// The encoded journal record for the current `original` and `target`.
     line: String,
+    /// Member incarnations captured once when the lease began, reused when a retarget rewrites
+    /// `line` so that no extra cgroup read is needed.
+    members: Vec<MemberIdentity>,
     /// Earliest millisecond at which a refused weight write may be submitted again.
     retry_after_ms: u64,
 }
@@ -1072,7 +1075,7 @@ impl Runner {
         let Some(token) = token.filter(|_| unlimited && owned) else {
             return self.refuse_quota(unit);
         };
-        let Some(line) = quota_line(unit, per_second, token, now_ms) else {
+        let Some(line) = quota_line(unit, per_second, &lease_members(unit), token, now_ms) else {
             return self.refuse_quota(unit);
         };
         if !swap_record(self.journal.as_ref(), &self.boot_id, None, Some(&line)) {
@@ -1202,7 +1205,8 @@ impl Runner {
             self.defer_lease(unit, now_ms);
             return;
         };
-        let Some(line) = weight_line(&unit, original, target, token, now_ms) else {
+        let members = lease_members(&unit);
+        let Some(line) = weight_line(&unit, original, target, &members, token, now_ms) else {
             self.degraded.store(true, Ordering::Release);
             self.defer_lease(unit, now_ms);
             return;
@@ -1217,6 +1221,7 @@ impl Runner {
                     confirmed: None,
                     restored: false,
                     line,
+                    members,
                     retry_after_ms: 0,
                 },
             );
@@ -1294,7 +1299,8 @@ impl Runner {
                 }
                 (Some(weight), Some(lease)) => {
                     if lease.target != weight {
-                        let Some(line) = weight_line(&id, lease.original, weight, token, now_ms)
+                        let Some(line) =
+                            weight_line(&id, lease.original, weight, &lease.members, token, now_ms)
                         else {
                             self.degraded.store(true, Ordering::Release);
                             continue;
@@ -1527,6 +1533,7 @@ fn weight_line(
     unit: &UnitId,
     original: Option<u16>,
     applied: u16,
+    members: &[MemberIdentity],
     token: u64,
     now_ms: u64,
 ) -> Option<String> {
@@ -1535,6 +1542,7 @@ fn weight_line(
         Property::CpuWeight,
         weight_value(original),
         Value::U64(u64::from(applied)),
+        members,
         token,
         now_ms,
     )
@@ -1542,27 +1550,36 @@ fn weight_line(
 
 /// Encodes the journal record for one quota lease. The original state is always unset, because a
 /// cap is only ever taken from an unlimited unit.
-fn quota_line(unit: &UnitId, per_second_usec: u64, token: u64, now_ms: u64) -> Option<String> {
+fn quota_line(
+    unit: &UnitId,
+    per_second_usec: u64,
+    members: &[MemberIdentity],
+    token: u64,
+    now_ms: u64,
+) -> Option<String> {
     record_line(
         unit,
         Property::CpuQuota,
         Value::Unset,
         Value::U64(per_second_usec),
+        members,
         token,
         now_ms,
     )
 }
 
-/// Encodes one lease record from its property, original and applied values.
+/// Encodes one lease record from its property, original and applied values. `members` are the
+/// member incarnations captured by the caller.
 fn record_line(
     unit: &UnitId,
     property: Property,
     original: Value,
     applied: Value,
+    members: &[MemberIdentity],
     token: u64,
     now_ms: u64,
 ) -> Option<String> {
-    let mut members = lease_members(unit);
+    let mut members = members.to_vec();
     let mut lease = AppliedLease {
         unit: unit.clone(),
         property,
