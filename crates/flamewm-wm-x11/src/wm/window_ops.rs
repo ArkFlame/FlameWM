@@ -64,8 +64,10 @@ impl<C: Connection> Wm<'_, C> {
         self.focus_with_stacking(client, false)
     }
 
-    /// Re-sends X input focus to the already-active client without restacking or
-    /// protocol traffic. A no-op for clients that are hidden on the current workspace.
+    /// Re-sends X input focus to the already-active client without restacking. A
+    /// no-op for clients that are hidden on the current workspace. Honors ICCCM
+    /// 4.1.7: a no-input `WM_TAKE_FOCUS` client gets the protocol message instead
+    /// of a forced `SetInputFocus`.
     pub(super) fn reassert_input_focus(&mut self, client: Window) -> Result<(), ReplyError> {
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
@@ -73,9 +75,27 @@ impl<C: Connection> Wm<'_, C> {
         if !state.visible_on(self.current_workspace) {
             return Ok(());
         }
-        self.conn
-            .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
+        let delivery = self.focus_delivery_for(client)?;
+        if delivery.set_input_focus {
+            self.conn
+                .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
+        } else if delivery.send_take_focus {
+            self.send_protocol(client, self.atoms.wm_take_focus)?;
+        }
         Ok(())
+    }
+
+    /// ICCCM 4.1.7 focus delivery for `client`, from the cached `WM_PROTOCOLS`
+    /// and `WM_HINTS` input flag. Shared by activation and press reassertion so
+    /// both obey the same protocol policy.
+    fn focus_delivery_for(&self, client: Window) -> Result<take_focus::FocusDelivery, ReplyError> {
+        let has_take_focus = self.supports_protocol(client, self.atoms.wm_take_focus)?;
+        Ok(take_focus::focus_delivery(
+            has_take_focus
+                .then(|| self.read_input_hint(client))
+                .flatten(),
+            has_take_focus,
+        ))
     }
 
     pub(super) fn focus_with_stacking(
@@ -97,13 +117,7 @@ impl<C: Connection> Wm<'_, C> {
         if !state.visible_on(self.current_workspace) {
             return Ok(());
         }
-        let has_take_focus = self.supports_protocol(client, self.atoms.wm_take_focus)?;
-        let delivery = take_focus::focus_delivery(
-            has_take_focus
-                .then(|| self.read_input_hint(client))
-                .flatten(),
-            has_take_focus,
-        );
+        let delivery = self.focus_delivery_for(client)?;
         if delivery.set_input_focus {
             self.conn
                 .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
