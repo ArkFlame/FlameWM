@@ -152,6 +152,11 @@ impl NotificationHistory {
         // entry. Neither is persisted, so neither can affect the text budget or eviction replay.
         view.image = None;
         view.icon_name = None;
+        // Retain only what persistence keeps, so the stored text and [`entry_text_bytes`] agree:
+        // an unbounded raw field would be counted at the capped size but retained in full.
+        truncate_persisted(&mut view.app_name);
+        truncate_persisted(&mut view.summary);
+        truncate_persisted(&mut view.body);
         let bytes = entry_text_bytes(&view);
         while !self.entries.is_empty()
             && (self.entries.len() == self.capacity
@@ -291,7 +296,8 @@ impl NotificationHistory {
 /// Largest history file read at startup; anything bigger is treated as corrupt and ignored.
 pub const MAX_HISTORY_FILE_BYTES: u64 = 512 * 1024;
 const HISTORY_HEADER: &str = "flamewm-notification-history 1";
-/// Per-field character cap applied when persisting, bounding each record line.
+/// Per-field character cap applied when persisting and when retaining entry text, bounding each
+/// record line and keeping `text_bytes` exact.
 const MAX_PERSISTED_TEXT_CHARS: usize = 2048;
 /// Mute names are capped shorter so the whole mute set fits beside the entries in one file.
 const MAX_PERSISTED_MUTE_CHARS: usize = 255;
@@ -710,6 +716,15 @@ fn parse_urgency(code: &str) -> Option<NotificationUrgency> {
         "n" => Some(NotificationUrgency::Normal),
         "c" => Some(NotificationUrgency::Critical),
         _ => None,
+    }
+}
+
+/// Truncates `value` in place to at most `MAX_PERSISTED_TEXT_CHARS` characters, on a character
+/// boundary. This is the same prefix [`escape`] persists, so the retained field and the counted
+/// persisted bytes match exactly (escaping is applied to the same characters either way).
+fn truncate_persisted(value: &mut String) {
+    if let Some((end, _)) = value.char_indices().nth(MAX_PERSISTED_TEXT_CHARS) {
+        value.truncate(end);
     }
 }
 
