@@ -6,7 +6,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use std::fs;
 use std::io;
@@ -158,6 +158,15 @@ impl RemoteOps for CancellableRemoteOps {
 /// itself) is retried until sent instead.
 const BRIDGE_EVENT_BOUND: usize = 16;
 
+/// Deadline for retrying one terminal `Done`/`Failed` against a full bridge queue.
+/// A live consumer drains the bounded queue promptly (`drive` polls at 50 ms and
+/// only forwards progress), so 30 s (the remote-fs chunk timeout order) is ample
+/// for a slow-but-live consumer; past it the consumer is wedged, the already-
+/// finished transfer's result is unreachable, and the bridge abandons the event,
+/// cancels the transfer token and exits instead of polling forever. An ops cancel
+/// (checked every 5 ms retry) or a dropped receiver still abandons it sooner.
+const TERMINAL_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Forwards one transfer's events while linking the wrapper's ops token to the caller's
 /// per-transfer token: the transfer honours only `cancel`, so without this bridge an ops
 /// cancel landing mid-transfer (the pre-start check in `download`/`upload` already ran)
@@ -168,8 +177,10 @@ const BRIDGE_EVENT_BOUND: usize = 16;
 /// dropped (superseded by the next one, and the terminal event carries the final count)
 /// rather than letting a fast producer outrun a slow consumer without limit, while
 /// `Done`/`Failed` are retried with `try_send` so a completion or error is never dropped
-/// for a live consumer, yet a wedged consumer cannot park this thread forever once the
-/// ops token is cancelled. If the thread cannot be spawned the returned receiver gets one explicit `TransferEvent::Failed(
+/// for a live consumer, yet a wedged consumer cannot park this thread forever: an ops
+/// cancel abandons it at the next retry, a dropped receiver disconnects it, and in
+/// either case (or when [`TERMINAL_RETRY_DEADLINE`] passes with neither) the transfer
+/// token is cancelled and this thread exits. If the thread cannot be spawned the returned receiver gets one explicit `TransferEvent::Failed(
 /// ConnectionLost)` at once and the transfer token is cancelled (the upstream `events`
 /// receiver was moved into the dropped spawn closure), so callers report a failure
 /// rather than having to infer one from a bare disconnect.
@@ -190,26 +201,34 @@ fn bridge_cancel(
                         Ok(()) | Err(TrySendError::Full(_)) => {}
                         Err(TrySendError::Disconnected(_)) => return,
                     },
-                    Ok(mut event) => loop {
-                        // The remote-fs producer sends on an unbounded channel, so it
-                        // never parks here; only this dedicated bridge thread can wait
-                        // for bridge space. Retry instead of a blocking send so an ops
-                        // cancel can abandon a terminal event whose consumer is wedged
-                        // (never receiving and never dropping its receiver); without a
-                        // cancel the event is still never dropped for a live consumer.
-                        match bridge_tx.try_send(event) {
-                            Ok(()) => break,
-                            Err(TrySendError::Disconnected(_)) => return,
-                            Err(TrySendError::Full(returned)) => {
-                                event = returned;
-                                if ops_token.is_cancelled() {
-                                    transfer_cancel.cancel();
-                                    return;
+                    Ok(mut event) => {
+                        let deadline = Instant::now() + TERMINAL_RETRY_DEADLINE;
+                        loop {
+                            // The remote-fs producer sends on an unbounded channel, so it
+                            // never parks here; only this dedicated bridge thread can wait
+                            // for bridge space. Retry instead of a blocking send so an ops
+                            // cancel can abandon a terminal event whose consumer is wedged
+                            // (never receiving and never dropping its receiver); the
+                            // deadline bounds the same case when no cancel ever comes
+                            // (a live consumer drains within it, so its event is still
+                            // never dropped). Abandoning cancels the transfer token,
+                            // matching the ops-cancel exit; the producer has already
+                            // sent this terminal event, so cancelling is normally a
+                            // no-op there and only releases this thread.
+                            match bridge_tx.try_send(event) {
+                                Ok(()) => break,
+                                Err(TrySendError::Disconnected(_)) => return,
+                                Err(TrySendError::Full(returned)) => {
+                                    event = returned;
+                                    if ops_token.is_cancelled() || Instant::now() >= deadline {
+                                        transfer_cancel.cancel();
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
                                 }
-                                std::thread::sleep(Duration::from_millis(5));
                             }
                         }
-                    },
+                    }
                     Err(RecvTimeoutError::Timeout) => {
                         if ops_token.is_cancelled() {
                             transfer_cancel.cancel();
