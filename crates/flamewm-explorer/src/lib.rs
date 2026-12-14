@@ -249,13 +249,15 @@ fn entry_matches(entry: &Entry, query: &str) -> bool {
     contains_lower(&entry.name, query)
 }
 
-/// Filtered row indexes into `Tab::entries` for one listing revision and one query, in list order.
+/// Filtered row indexes into `Tab::entries` for one query and one structure epoch, in list order.
+/// `scanned` is the entries prefix already tested: a streamed append only tests the new suffix.
 #[derive(Clone, Debug)]
-struct FilterIndex { revision: u64, query: String, rows: Vec<usize> }
+struct FilterIndex { epoch: u64, query: String, scanned: usize, rows: Vec<usize> }
 
-/// Row index of each path for one listing revision. Built on first lookup after a mutation.
+/// Row index of each path for one structure epoch. `scanned` is the entries prefix already mapped,
+/// so appends only insert the new rows. Built on first lookup after a non-append mutation.
 #[derive(Clone, Debug)]
-struct PathIndex { revision: u64, rows: HashMap<PathBuf, usize> }
+struct PathIndex { epoch: u64, scanned: usize, rows: HashMap<PathBuf, usize> }
 
 /// One rubber-band drag. `base` is the selection frozen at press; `applied` is the window band last
 /// written on top of it, with the state it was cut from (the basis that decides incremental or full).
@@ -284,8 +286,12 @@ pub struct Tab {
     /// (the UI restores it when the chunk provably continues the order) and one full sort at the end
     /// of the listing sets it again.
     pub sorted: bool,
-    /// Bumped by every entries mutation; with the query it keys `filter_cache`.
+    /// Bumped by every entries mutation; keys the projection cache.
     revision: u64,
+    /// Bumped when entries change in a way `filter_cache` and `path_index` cannot extend: a
+    /// replacement, reorder, removal or rename. Appends keep it (the prefix is unchanged) and a
+    /// facts batch keeps it unless a row's name changed, so streaming extends the scanned prefix.
+    structure_epoch: u64,
     filter_cache: RefCell<Option<FilterIndex>>,
     path_index: RefCell<Option<PathIndex>>,
     /// Live rubber-band drag state; `None` outside a drag.
@@ -294,14 +300,16 @@ pub struct Tab {
     pub band_epoch: u64,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
         Self { history:self.history.clone(), cursor:self.cursor, ..Self::new(self.path().to_path_buf()) }
     }
     /// Replaces the listing; the filtered-count cache is invalidated.
-    pub fn set_entries(&mut self, items: Vec<Entry>) { self.entries=items; self.sorted=false; self.revision+=1; }
+    pub fn set_entries(&mut self, items: Vec<Entry>) { self.entries=items; self.sorted=false; self.revision+=1; self.structure_epoch+=1; }
+    /// Appends a streamed chunk. Existing rows keep their order and identity, so the structure
+    /// epoch is kept and the match/path indexes extend over the new suffix only.
     pub fn extend_entries(&mut self, items: Vec<Entry>) { self.entries.extend(items); self.sorted=false; self.revision+=1; }
     /// Installs facts the worker filled for rows of this listing. A `(index, row)` lands on its index
     /// when the path still matches; rows that moved since the batch was cut are found by path in one pass.
@@ -311,6 +319,7 @@ impl Tab {
     fn apply_facts_for_sort(&mut self, facts: Vec<(usize, Entry)>, sort: view::ColumnSort) -> bool {
         let mut applied = false;
         let mut sort_key_changed = false;
+        let mut name_changed = false;
         let mut moved = std::collections::HashMap::new();
         let changes_sort_key = |row: &Entry, fact: &Entry| {
             row.directory != fact.directory
@@ -326,16 +335,23 @@ impl Tab {
                 Some(row) if row.path == fact.path => {
                     applied = true;
                     sort_key_changed |= changes_sort_key(row, &fact);
+                    name_changed |= row.name != fact.name;
                     *row = fact;
                 }
                 _ => { moved.insert(fact.path.clone(), fact); }
             }
         }
         if !moved.is_empty() {
-            for row in &mut self.entries {
-                if let Some(fact) = moved.remove(&row.path) {
+            // Resolve moved rows through the path index (one build at most) instead of scanning
+            // every entry: paths and positions are unchanged by facts, so the index stays valid.
+            let resolved: Vec<(usize, Entry)> = moved.into_iter()
+                .filter_map(|(path, fact)| self.entry_row_of(&path).map(|row| (row, fact)))
+                .collect();
+            for (row, fact) in resolved {
+                if let Some(row) = self.entries.get_mut(row) {
                     applied = true;
                     sort_key_changed |= changes_sort_key(row, &fact);
+                    name_changed |= row.name != fact.name;
                     *row = fact;
                 }
             }
@@ -345,12 +361,15 @@ impl Tab {
                 self.sorted=false;
             }
             self.revision+=1;
+            // Facts keep every path and row position and only touch the fields the match index does
+            // not read (it tests `name`), so the index stays valid unless a name actually changed.
+            if name_changed { self.structure_epoch+=1; }
         }
         sort_key_changed
     }
-    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.revision+=1; }
+    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
-    pub fn release_entries(&mut self) { self.entries=Vec::new(); self.sorted=true; self.revision+=1; }
+    pub fn release_entries(&mut self) { self.entries=Vec::new(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
     /// Applies a complete, already sorted listing onto the rows a tab already shows. Rows are matched
     /// by path (their stable id), so the common watcher event — nothing changed — keeps every `Entry`,
     /// the revision and the projection caches keyed on it (row labels, thumbnail pass). Only added,
@@ -363,7 +382,7 @@ impl Tab {
             true
         } else {
             let changed=merge_refresh(&mut self.entries,items,sort);
-            if changed { self.revision+=1; }
+            if changed { self.revision+=1; self.structure_epoch+=1; }
             changed
         };
         self.reconcile_selection();
@@ -668,32 +687,45 @@ impl Tab {
     }
     fn entry_row_of(&self, path:&Path) -> Option<usize> {
         let mut slot=self.path_index.borrow_mut();
-        if slot.as_ref().is_none_or(|index| index.revision != self.revision) {
+        let reusable=slot.as_ref().is_some_and(|index|
+            index.epoch==self.structure_epoch&&index.scanned<=self.entries.len());
+        if !reusable {
             let mut rows=HashMap::with_capacity(self.entries.len());
             for (row,entry) in self.entries.iter().enumerate() {
                 rows.entry(entry.path.clone()).or_insert(row);
             }
-            *slot=Some(PathIndex{revision:self.revision,rows});
+            *slot=Some(PathIndex{epoch:self.structure_epoch,scanned:self.entries.len(),rows});
+        } else if let Some(index)=slot.as_mut() {
+            for (row,entry) in self.entries.iter().enumerate().skip(index.scanned) {
+                index.rows.entry(entry.path.clone()).or_insert(row);
+            }
+            index.scanned=self.entries.len();
         }
         slot.as_ref().and_then(|index|index.rows.get(path).copied())
     }
     pub fn filtered_count(&self) -> usize {
         // No query: every entry is a row, which keeps the count O(1) while a 100k-row listing is
-        // still streaming in (each batch bumps the revision) and on every full projection.
+        // still streaming in (each batch appends) and on every full projection.
         if self.search.is_empty() {return self.entries.len();}
         self.with_matches(<[usize]>::len)
     }
-    /// Runs `f` over the filtered row indexes for the current revision and query. The index is
-    /// rebuilt whenever either differs: every listing mutation bumps `revision`, and the query is
-    /// compared in full, so a stale index is never read.
+    /// Runs `f` over the filtered row indexes for the current structure epoch and query. A query
+    /// change or any non-append mutation rebuilds the index; appends only test the new suffix, so
+    /// streaming a listing under an active query costs O(chunk) per chunk instead of O(listing).
     fn with_matches<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
         let mut slot=self.filter_cache.borrow_mut();
-        let fresh=slot.as_ref().is_some_and(|index|
-            index.revision==self.revision&&index.query==self.search);
-        if !fresh {
+        let reusable=slot.as_ref().is_some_and(|index|
+            index.epoch==self.structure_epoch&&index.query==self.search
+                &&index.scanned<=self.entries.len());
+        if !reusable {
             let rows=self.entries.iter().enumerate()
                 .filter(|(_,entry)|entry_matches(entry,&self.search)).map(|(row,_)|row).collect();
-            *slot=Some(FilterIndex{revision:self.revision,query:self.search.clone(),rows});
+            *slot=Some(FilterIndex{epoch:self.structure_epoch,query:self.search.clone(),scanned:self.entries.len(),rows});
+        } else if let Some(index)=slot.as_mut() {
+            for (row,entry) in self.entries.iter().enumerate().skip(index.scanned) {
+                if entry_matches(entry,&self.search) { index.rows.push(row); }
+            }
+            index.scanned=self.entries.len();
         }
         match slot.as_ref() {
             Some(index)=>f(&index.rows),
@@ -706,6 +738,7 @@ impl Tab {
         view::sort_entries(&mut self.entries, sort);
         self.sorted=true;
         self.revision+=1;
+        self.structure_epoch+=1;
     }
 }
 
