@@ -33,11 +33,24 @@ pub trait FrameSource {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Frames the worker actually grabbed.
+    /// Frames the worker actually grabbed: incremented only after the source returns
+    /// `Some(frame)`, never for a tick skipped while the hand-off slot was busy. A frame
+    /// grabbed while `stop` landed is counted here even though it is then discarded
+    /// without being sent, so `captured` is a grab count, not a hand-off count.
     pub captured: u64,
-    /// Frames the writer accepted.
+    /// Frames the writer wrote in full. Incremented only after `write_frame` completes a
+    /// whole frame; a partial final frame is counted in `captured` but never here. Every
+    /// written frame was captured first, so `written <= captured` always holds.
     pub written: u64,
-    /// Frames discarded because the writer was busy, plus ticks skipped because capture was late.
+    /// Scheduled ticks skipped without capturing: the writer still owned the hand-off slot,
+    /// or capture ran late and the missed ticks were skipped. This does not count frames
+    /// that were grabbed but never fully written (see the `captured` note, a writer receipt
+    /// that raced `stop`, a frame left queued in the hand-off channel at `stop`, or a
+    /// successor captured and queued while a truncated final frame was being written), so
+    /// neither `captured == written + dropped` nor "`truncated` implies
+    /// `captured == written + 1`" holds in general. On a plain deadline expiry with no stop
+    /// or write error, the writer drains the queued frame before returning, so
+    /// `captured == written` and `truncated` is false.
     pub dropped: u64,
     /// `stop` ended the final frame after at least one byte of it reached the sink, so
     /// some of its bytes are already there: it is excluded from `written`, and such a
@@ -45,6 +58,8 @@ pub struct Stats {
     /// frame) rather than reused for another recording, whose frames would start at
     /// the wrong offset. A stop before the first successful chunk of the final frame
     /// leaves `truncated` false: the sink is still on a frame boundary and reusable.
+    /// When true, the partial frame is in `captured` but not `written`
+    /// (`written < captured`); it does not by itself fix the size of that gap.
     pub truncated: bool,
 }
 

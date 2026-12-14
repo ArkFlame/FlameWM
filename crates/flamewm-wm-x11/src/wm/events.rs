@@ -10,7 +10,10 @@ thread_local! {
     /// Clients whose title or icon changed in this event-batch drain. Chrome state is
     /// updated synchronously per notify; only the repaint coalesces to the batch
     /// boundary, so a title+icon pair (or two title rewrites) paints the frame once
-    /// with the final identity instead of once per notify.
+    /// with the final identity instead of once per notify. The list holds ids only,
+    /// never a paint payload: a stale id left by a dropped `Wm` on this thread is
+    /// flushed by a later `Wm`, but it merely repaints the current state of a
+    /// coincidentally equal window id (or skips when unmanaged), never stale chrome.
     static CHROME_PAINT_PENDING: std::cell::RefCell<Vec<Window>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -503,13 +506,18 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn commit_super_tap(&mut self) {
         let outcome = self.super_tap.commit();
         self.apply_super_tap(outcome);
-        self.flush_pending_chrome_paints();
+        // Reconcile before flushing chrome paints: it reads only authoritative root
+        // properties (never chrome state), and count adoption rewrites per-client
+        // workspace assignment and frame visibility. Flushing first would paint a
+        // frame under its pre-reconcile assignment for one batch. A failed reconcile
+        // still falls through to the flush, as before.
         if let Err(error) = self.reconcile_pending_workspace_metadata() {
             log_once(
                 &WORKSPACE_METADATA_RECONCILE_LOG,
                 &format!("workspace metadata reconcile failed: {error}"),
             );
         }
+        self.flush_pending_chrome_paints();
     }
 
     /// Schedules the frame repaint for a title/icon change at the batch boundary.

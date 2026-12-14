@@ -155,7 +155,7 @@ impl RemoteOps for CancellableRemoteOps {
 /// total }`, no data chunks) and each progress replaces the previous one, so a slow
 /// consumer never needs a backlog: dropping progress past this depth loses nothing, and
 /// the terminal `Done`/`Failed` (which `drive` always honours, reporting final bytes
-/// itself) is sent blocking instead.
+/// itself) is retried until sent instead.
 const BRIDGE_EVENT_BOUND: usize = 16;
 
 /// Forwards one transfer's events while linking the wrapper's ops token to the caller's
@@ -167,8 +167,9 @@ const BRIDGE_EVENT_BOUND: usize = 16;
 /// is bounded ([`BRIDGE_EVENT_BOUND`]): a `Progress` event arriving while it is full is
 /// dropped (superseded by the next one, and the terminal event carries the final count)
 /// rather than letting a fast producer outrun a slow consumer without limit, while
-/// `Done`/`Failed` use a blocking send so a completion or error is never dropped. If the
-/// thread cannot be spawned the returned receiver gets one explicit `TransferEvent::Failed(
+/// `Done`/`Failed` are retried with `try_send` so a completion or error is never dropped
+/// for a live consumer, yet a wedged consumer cannot park this thread forever once the
+/// ops token is cancelled. If the thread cannot be spawned the returned receiver gets one explicit `TransferEvent::Failed(
 /// ConnectionLost)` at once and the transfer token is cancelled (the upstream `events`
 /// receiver was moved into the dropped spawn closure), so callers report a failure
 /// rather than having to infer one from a bare disconnect.
@@ -189,11 +190,26 @@ fn bridge_cancel(
                         Ok(()) | Err(TrySendError::Full(_)) => {}
                         Err(TrySendError::Disconnected(_)) => return,
                     },
-                    Ok(event) => {
-                        if bridge_tx.send(event).is_err() {
-                            return;
+                    Ok(mut event) => loop {
+                        // The remote-fs producer sends on an unbounded channel, so it
+                        // never parks here; only this dedicated bridge thread can wait
+                        // for bridge space. Retry instead of a blocking send so an ops
+                        // cancel can abandon a terminal event whose consumer is wedged
+                        // (never receiving and never dropping its receiver); without a
+                        // cancel the event is still never dropped for a live consumer.
+                        match bridge_tx.try_send(event) {
+                            Ok(()) => break,
+                            Err(TrySendError::Disconnected(_)) => return,
+                            Err(TrySendError::Full(returned)) => {
+                                event = returned;
+                                if ops_token.is_cancelled() {
+                                    transfer_cancel.cancel();
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                         }
-                    }
+                    },
                     Err(RecvTimeoutError::Timeout) => {
                         if ops_token.is_cancelled() {
                             transfer_cancel.cancel();
