@@ -36,7 +36,9 @@ pub const ROWS: usize = 8;
 /// Logical row height. Must match `.launcher-row` in `flamewm.css`.
 pub const ROW_HEIGHT: i32 = 40;
 pub const CARD_WIDTH: i32 = 420;
-/// Device-independent row icon edge; matches `.launcher-row img` (20px) in `flamewm.css`.
+/// Logical (CSS) row icon edge; matches `.launcher-row img` (20px) in `flamewm.css`.
+/// The raster request multiplies this by the card's effective output scale
+/// ([`switcher_icon_device_px`]) so the device rect is not upscaled at >100%.
 pub const SWITCHER_ICON_PX: u32 = 20;
 /// Gap above the row list (`.launcher-list` margin) plus the card padding and border.
 const LIST_GAP: i32 = 6;
@@ -623,9 +625,10 @@ impl SwitcherController {
             let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
+        let icon_px = switcher_icon_device_px(scale);
         runtime.with_document(surface, |document| {
             if rows_changed {
-                paint(document, frame, previous, icons)
+                paint_scaled(document, frame, previous, icons, icon_px)
             } else {
                 // Same rows: only the highlight moved, so the row nodes keep what they show.
                 paint_highlight(document, frame)
@@ -716,11 +719,32 @@ fn shown_preview(previous: Option<&SwitcherFrame>, slot: usize) -> Option<&Switc
     previous.previews.get(index).and_then(Option::as_ref)
 }
 
+/// Device-pixel row icon edge for the card at effective output `scale` (the
+/// value `apply_output_scale` returned in `paint_and_show`, i.e. the scale the
+/// CSS 20px icon lives under). Identical to [`SWITCHER_ICON_PX`] at 100%.
+#[must_use]
+fn switcher_icon_device_px(scale: f32) -> u32 {
+    ((SWITCHER_ICON_PX as f32 * scale).round() as u32).max(1)
+}
+
+/// 100%-scale paint entry retained for the row tests below; production goes
+/// through [`paint_scaled`] with the card's effective output scale.
+#[cfg(test)]
 fn paint(
     document: &mut impl UiDocumentAccess,
     frame: &SwitcherFrame,
     previous: Option<&SwitcherFrame>,
     icons: SwitcherIcons<'_>,
+) -> Result<(), String> {
+    paint_scaled(document, frame, previous, icons, SWITCHER_ICON_PX)
+}
+
+fn paint_scaled(
+    document: &mut impl UiDocumentAccess,
+    frame: &SwitcherFrame,
+    previous: Option<&SwitcherFrame>,
+    icons: SwitcherIcons<'_>,
+    icon_px: u32,
 ) -> Result<(), String> {
     paint_highlight(document, frame)?;
     let SwitcherIcons {
@@ -777,8 +801,8 @@ fn paint(
                         &mut loader,
                         IconTarget::SwitcherRow(row as u8),
                         &name,
-                        SWITCHER_ICON_PX,
-                        SWITCHER_ICON_PX,
+                        icon_px,
+                        icon_px,
                     )?;
                 }
             }
