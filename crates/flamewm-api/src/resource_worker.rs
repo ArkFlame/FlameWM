@@ -1,6 +1,8 @@
 //! Caller-driven coordination of resource policy and sampling.
 
-use crate::resource_policy::{Policy, ResourcePlan, SessionId, WindowResourceSnapshot};
+use crate::resource_policy::{
+    Policy, PriorityClass, ResourcePlan, SessionId, WindowResourceSnapshot,
+};
 use crate::resource_sampler::{self, Decision, Input, SamplerState, Stamp};
 
 /// Resource control preferences.
@@ -107,7 +109,13 @@ impl Coordinator {
             {
                 return Vec::new();
             }
-            context.active &= plan.fullscreen_active && !plan.units.is_empty();
+            // Quota sampling is gated on an actual fullscreen boost target, not the
+            // app-identity-free presentation bit: an opted-out, excluded or untouchable
+            // fullscreen window must not open the quota lane for other units.
+            context.active &= plan
+                .units
+                .values()
+                .any(|unit| unit.class == PriorityClass::FullscreenBoost);
             context.quota_opt_in &= self.prefs.quota_opt_in;
             for unit in &mut context.units {
                 if let Some(desired) = plan.units.get(&unit.key) {
