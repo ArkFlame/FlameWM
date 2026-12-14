@@ -754,6 +754,15 @@ impl<C: Connection> Wm<'_, C> {
             // WM_CLASS identity is cached at manage time (manage.rs), so this notify
             // issues one blocking read (the icon) instead of two.
             let (icon, fallback) = self.read_native_frame_icon(client_id);
+            // Clients rewrite the same icon (e.g. on focus changes); an unchanged
+            // payload keeps pending catalog work and skips the chrome repaint.
+            if self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.icon == icon && client.icon_fallback == fallback)
+            {
+                return Ok(());
+            }
             self.deferred_icon_jobs.remove(&client_id);
             for requesters in self.icon_requests.values_mut() {
                 requesters.retain(|(id, _)| *id != client_id);
@@ -778,12 +787,34 @@ impl<C: Connection> Wm<'_, C> {
             self.paint_chrome(client_id)?;
         } else if atom == AtomEnum::WM_TRANSIENT_FOR.into() {
             let transient_for = self.read_transient_for(client_id)?;
+            // An unchanged parent changes no stacking/modal ordering: skip the
+            // snapshot invalidation. The fresh read above stays authoritative.
+            if self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.transient_for == transient_for)
+            {
+                return Ok(());
+            }
             if let Some(client) = self.clients.get_mut(&client_id) {
                 client.transient_for = transient_for;
             }
             self.mark_windows();
         } else if atom == AtomEnum::WM_NORMAL_HINTS.into() {
             let hints = self.read_hints(client_id);
+            // IceWM guards this the same way (wmclient.cc: old != new before
+            // updateMwmHints): identical hints relayout nothing.
+            if self
+                .clients
+                .get(&client_id)
+                .is_none_or(|client| client.hints == hints)
+                && self
+                    .sessions
+                    .get(&client_id)
+                    .is_none_or(|session| session.hints == hints)
+            {
+                return Ok(());
+            }
             if let Some(client) = self.clients.get_mut(&client_id) {
                 client.hints = hints;
             }
