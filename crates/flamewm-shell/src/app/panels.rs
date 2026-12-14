@@ -435,6 +435,55 @@ impl ShellLoop {
             self.surfaces
                 .popup_context_unchanged(&lease.output, snapshot)
         });
+        // Scale-only preserve (Start only): `popup_context_unchanged`
+        // rejects on `shell_scale_percent`, losing the session (query,
+        // scroll) when the user merely changes the DPI scale percent.
+        // Preserve instead when that percent is the sole topology trigger
+        // for the lease output: every other output field must match the
+        // retained placement exactly, and the panel's edge, logical size
+        // and visibility must match too. Panel geometry/window are exempt
+        // because the platform derives them from the scale (thickness and
+        // floating inset are logical-to-physical at the new percent); the
+        // context sync below recomputes them before any refit. Any mixed
+        // change (mode, rotation, output geometry, edge, logical size,
+        // modes list, ...) keeps the conservative close below.
+        let scale_only_start_popup = active_popup.as_ref().is_some_and(|lease| {
+            lease.kind == flamewm_shell_core::popup_session::PopupKind::Start
+                && self.start_open
+                && self
+                    .surfaces
+                    .placement_for_output(&lease.output)
+                    .is_some_and(|placement| {
+                        let next_output = snapshot
+                            .displays
+                            .outputs
+                            .iter()
+                            .find(|output| output.id == lease.output);
+                        let next_panel = snapshot
+                            .panels
+                            .panels
+                            .iter()
+                            .find(|panel| panel.output == lease.output);
+                        match (next_output, next_panel) {
+                            (Some(output), Some(panel)) => {
+                                output.shell_scale_percent != placement.output.shell_scale_percent
+                                    && output.connector == placement.output.connector
+                                    && output.edid_identity == placement.output.edid_identity
+                                    && output.connected == placement.output.connected
+                                    && output.primary == placement.output.primary
+                                    && output.geometry == placement.output.geometry
+                                    && output.current_mode == placement.output.current_mode
+                                    && output.modes == placement.output.modes
+                                    && output.rotation == placement.output.rotation
+                                    && panel.edge == placement.panel.edge
+                                    && panel.logical_size == placement.panel.logical_size
+                                    && panel.visible == placement.panel.visible
+                            }
+                            _ => false,
+                        }
+                    })
+        });
+        let preserve_popup = preserve_popup || scale_only_start_popup;
         let untracked_popup_open = active_popup.is_none()
             && (self.surfaces.is_start_group_open()
                 || self.surfaces.is_media_open()
@@ -509,6 +558,16 @@ impl ShellLoop {
                         tray.borrow().forget_panel_documents();
                     }
                 }
+                // The scale-only preserve above assumed this sync lands
+                // the new placement; a refusal leaves the popup at the
+                // stale scale, so fall back to the conservative close.
+                if scale_only_start_popup {
+                    if let Err(error) = self.close_transients(runtime) {
+                        eprintln!("flamewm-shell: close affected popup failed: {error:?}");
+                    }
+                    self.end_start_session();
+                    self.context_menu = None;
+                }
                 return false;
             }
             Err(error) => {
@@ -544,6 +603,14 @@ impl ShellLoop {
                     if let Some(tray) = self.tray.as_ref() {
                         tray.borrow().forget_panel_documents();
                     }
+                }
+                // Same stale-scale fallback as the `Ok(false)` arm.
+                if scale_only_start_popup {
+                    if let Err(error) = self.close_transients(runtime) {
+                        eprintln!("flamewm-shell: close affected popup failed: {error:?}");
+                    }
+                    self.end_start_session();
+                    self.context_menu = None;
                 }
                 return false;
             }
@@ -647,6 +714,17 @@ impl ShellLoop {
             }
         }
         self.project_tray_panels(runtime);
+        if scale_only_start_popup {
+            // Both `resync_panel_geometry` callers sit in
+            // `refresh_dynamic` above its Start block, so marking the
+            // icons stale makes that block run in this same refresh: it
+            // recomputes the icon edge from the now-synced lease
+            // placement, reprojects rail and flyout (query/scroll kept,
+            // because `end_start_session` never ran) and calls
+            // `refit_start_surface`, which reapplies the new scale to
+            // both Start surfaces and refits them.
+            self.start_icons_stale = true;
+        }
         flamewm_debug::emit(
             flamewm_debug::DebugEventId("shell.panel.resync"),
             Duration::from_millis(500),
