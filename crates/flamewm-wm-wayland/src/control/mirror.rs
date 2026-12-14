@@ -334,6 +334,10 @@ impl Service {
             let blue_light = resolve_at(config, now_minutes()).intensity;
             if state.blue_light_intensity != blue_light {
                 state.blue_light_intensity = blue_light;
+                // The intensity is a lane of the DRM scene cache's veil stamp, so an
+                // intensity-only change must bump the generation like the flat-glass flip
+                // below; otherwise the generation-equal fast path would trust the stale veil.
+                state.bump_stamp_generation();
                 state.request_redraw();
             }
         }
