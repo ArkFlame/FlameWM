@@ -148,6 +148,15 @@ impl SleepEvent {
             Self::Resumed
         }
     }
+
+    /// The control signal for a completed resume edge. `Prepare` carries none: consumers
+    /// invalidate probes only once the machine is back, never on the way into suspend.
+    fn control_signal(self) -> Option<flamewm_control_wire::ControlSignal> {
+        match self {
+            Self::Prepare => None,
+            Self::Resumed => Some(flamewm_control_wire::ControlSignal::SessionResumed),
+        }
+    }
 }
 
 /// A session lock request from logind: `Session.Lock` (`loginctl lock-session`) or `Session.Unlock`
@@ -171,6 +180,14 @@ impl SessionLockEvent {
             _ => None,
         }
     }
+
+    /// The control signal for this lock transition.
+    fn control_signal(self) -> flamewm_control_wire::ControlSignal {
+        match self {
+            Self::Lock => flamewm_control_wire::ControlSignal::SessionLocked,
+            Self::Unlock => flamewm_control_wire::ControlSignal::SessionUnlocked,
+        }
+    }
 }
 
 /// Signal sink shared between the bus callbacks and the [`LogindSession`]; only ever appended to or
@@ -191,6 +208,16 @@ pub(crate) type SleepQueue = Queue<SleepEvent>;
 /// Session lock requests (`Session.Lock` / `Session.Unlock`), kept apart from device and sleep events.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) type SessionLockQueue = Queue<SessionLockEvent>;
+/// Lifecycle control signals derived from drained transitions, for the control publisher.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) type LifecycleQueue = Queue<flamewm_control_wire::ControlSignal>;
+
+/// Last lifecycle edge handed to [`LifecycleQueue`], so a repeated request is not a transition.
+#[derive(Default)]
+struct LifecycleState {
+    locked: bool,
+    suspended: bool,
+}
 
 impl<T> Queue<T> {
     fn new() -> Self {
@@ -490,6 +517,8 @@ pub struct LogindSession {
     events: EventQueue,
     sleep: SleepQueue,
     locks: SessionLockQueue,
+    lifecycle: LifecycleQueue,
+    lifecycle_state: Rc<RefCell<LifecycleState>>,
 }
 
 fn device_numbers(path: &Path) -> Result<(u32, u32), LogindError> {
@@ -883,6 +912,8 @@ impl LogindSession {
             events,
             sleep,
             locks,
+            lifecycle: LifecycleQueue::new(),
+            lifecycle_state: Rc::new(RefCell::new(LifecycleState::default())),
         })
     }
 
@@ -1131,14 +1162,54 @@ impl LogindSession {
     /// Drains the `PrepareForSleep` notifications seen since the last call, in order. Sleep is not a
     /// device pause: nothing here needs an acknowledgement.
     pub fn take_sleep_events(&self) -> Vec<SleepEvent> {
-        self.sleep.drain()
+        let events = self.sleep.drain();
+        for event in &events {
+            let mut state = self.lifecycle_state.borrow_mut();
+            match event {
+                SleepEvent::Prepare => state.suspended = true,
+                SleepEvent::Resumed if state.suspended => {
+                    state.suspended = false;
+                    // The resume edge is complete at drain time; publish exactly once for it.
+                    drop(state);
+                    if let Some(signal) = event.control_signal() {
+                        self.lifecycle.push(signal);
+                    }
+                    continue;
+                }
+                SleepEvent::Resumed => {}
+            }
+        }
+        events
+    }
+
+    /// Drains the lifecycle control signals queued by [`Self::take_session_lock_events`] and
+    /// [`Self::take_sleep_events`], in transition order. The control publisher emits each one;
+    /// subscribing alone never queues a signal, so a reconnect cannot replay a stale edge.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn take_pending_lifecycle_signals(
+        &self,
+    ) -> Vec<flamewm_control_wire::ControlSignal> {
+        self.lifecycle.drain()
     }
 
     /// Drains the `Session.Lock` / `Session.Unlock` requests seen since the last call, in order. The
     /// request only reports logind's ask; whether to act on it is the compositor's decision.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn take_session_lock_events(&self) -> Vec<SessionLockEvent> {
-        self.locks.drain()
+        let events = self.locks.drain();
+        for event in &events {
+            let signal = {
+                let mut state = self.lifecycle_state.borrow_mut();
+                let target = matches!(event, SessionLockEvent::Lock);
+                if state.locked == target {
+                    continue;
+                }
+                state.locked = target;
+                event.control_signal()
+            };
+            self.lifecycle.push(signal);
+        }
+        events
     }
 
     /// Gives one device back to logind (`ReleaseDevice`), by its `dev_t`.

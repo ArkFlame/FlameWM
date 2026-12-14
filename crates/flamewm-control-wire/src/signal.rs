@@ -82,6 +82,13 @@ pub enum ControlSignal {
     ResourceStatusChanged {
         fullscreen_active: Option<bool>,
     },
+    /// Logind reported the session locked (`Session.Lock`). Unit payload, like the toggle requests.
+    SessionLocked,
+    /// Logind reported the session unlocked (`Session.Unlock`).
+    SessionUnlocked,
+    /// `PrepareForSleep(false)`: the machine resumed from sleep. Published once per resume, never
+    /// for the prepare edge.
+    SessionResumed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +177,21 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
         ControlSignal::ClipboardHistoryRequested => WireSignal {
             interface: IFACE_ROOT.to_owned(),
             member: "ClipboardHistoryRequested".to_owned(),
+            args: Vec::new(),
+        },
+        ControlSignal::SessionLocked => WireSignal {
+            interface: IFACE_ROOT.to_owned(),
+            member: "SessionLocked".to_owned(),
+            args: Vec::new(),
+        },
+        ControlSignal::SessionUnlocked => WireSignal {
+            interface: IFACE_ROOT.to_owned(),
+            member: "SessionUnlocked".to_owned(),
+            args: Vec::new(),
+        },
+        ControlSignal::SessionResumed => WireSignal {
+            interface: IFACE_ROOT.to_owned(),
+            member: "SessionResumed".to_owned(),
             args: Vec::new(),
         },
         ControlSignal::WindowSwitcherChanged {
@@ -330,6 +352,18 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
         (IFACE_ROOT, "ClipboardHistoryRequested") => {
             expect_arity(call, 0)?;
             Ok(ControlSignal::ClipboardHistoryRequested)
+        }
+        (IFACE_ROOT, "SessionLocked") => {
+            expect_arity(call, 0)?;
+            Ok(ControlSignal::SessionLocked)
+        }
+        (IFACE_ROOT, "SessionUnlocked") => {
+            expect_arity(call, 0)?;
+            Ok(ControlSignal::SessionUnlocked)
+        }
+        (IFACE_ROOT, "SessionResumed") => {
+            expect_arity(call, 0)?;
+            Ok(ControlSignal::SessionResumed)
         }
         (IFACE_ROOT, "WindowSwitcherChanged") => {
             expect_arity(call, 4)?;

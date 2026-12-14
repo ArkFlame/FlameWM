@@ -1631,6 +1631,17 @@ fn register_signal_source(
                         // Cached for the next game-mode tick; `None` reverts it to the window scan.
                         state.game_mode.set_scheduler_verdict(*fullscreen_active);
                     }
+                    // Session lifecycle edges (lock, unlock, resume) can change what the
+                    // kwallet/keyring/kde/breeze/gtk3 probes resolve to; drop the cached
+                    // answers once per edge, never on unrelated signals.
+                    if matches!(
+                        signal,
+                        ControlSignal::SessionLocked
+                            | ControlSignal::SessionUnlocked
+                            | ControlSignal::SessionResumed
+                    ) {
+                        flamewm_session_core::invalidate_session_probes();
+                    }
                     state.note_signal(&signal);
                 })
             };
