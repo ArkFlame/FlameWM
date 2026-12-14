@@ -283,11 +283,14 @@ pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
 /// taken (fail-open: a miss resolves to the same value an uncached probe
 /// would return, never to a fabricated one).
 pub fn invalidate_session_probes() {
-    let mut cache = lock_or_recover(session_probe_cache());
-    cache.kwallet = None;
-    cache.gnome_keyring = None;
-    cache.kde_plugin = None;
-    cache.breeze_scheme = None;
+    {
+        let mut cache = lock_or_recover(session_probe_cache());
+        cache.kwallet = None;
+        cache.gnome_keyring = None;
+        cache.kde_plugin = None;
+        cache.breeze_scheme = None;
+    }
+    crate::appearance::invalidate_gtk3_theme_probe();
 }
 
 /// Resolve only when the request differs from the applied theme. A confirmed steady request
