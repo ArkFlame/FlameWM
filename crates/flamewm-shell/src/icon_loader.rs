@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 
 use flamewm_integrations_linux::icon_service::ThemeRebuilder;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize, Rgb8Raster};
@@ -127,6 +127,11 @@ const RETRY_CAP: usize = 64;
 /// Upper bound on coalesced in-flight keys per target. A slot holds a handful of name and size
 /// variants at once; the cap only bites if worker replies stall, and bounds the per-target `Vec`.
 const PENDING_PER_TARGET_CAP: usize = 32;
+/// Idle watch cadence. While the loader worker lives it re-checks the icon theme watch this often
+/// even with no request: a warm cache would otherwise check only on the next request, and an
+/// external theme file change under an unchanged icon name would go unseen until a miss. The
+/// check is a few stats plus mtime compares on the rebuilder thread, so 5s is cheap.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconTarget {
@@ -337,7 +342,28 @@ impl IconLoader {
                     let mut theme_name = initial_theme;
                     let mut resolver: Option<IconResolver> = None;
                     let rebuilder = ThemeRebuilder::new();
-                    while let Ok(msg) = req_rx.recv() {
+                    // Bounded idle wait instead of a blocking `recv`: every `WATCH_INTERVAL`
+                    // without a message re-checks the theme watch, so a warm cache (no request)
+                    // still notices an external theme file change. This arms once per idle wait,
+                    // never storms (the wake byte is written only on an actual index swap), and
+                    // disarms when the loader drops its sender (`Disconnected`), so no shutdown
+                    // flag or second thread is needed. A request still refreshes first, below.
+                    loop {
+                        let msg = match req_rx.recv_timeout(WATCH_INTERVAL) {
+                            Ok(msg) => msg,
+                            Err(RecvTimeoutError::Timeout) => {
+                                if let Some(resolver) = resolver.as_mut()
+                                    && refresh_icon_index(resolver, &rebuilder)
+                                {
+                                    // Same swap contract as the request path: bump before the
+                                    // main thread can observe it, then wake its tick.
+                                    worker_epoch.fetch_add(1, Ordering::Release);
+                                    let _ = wake_writer.write_all(&[1]);
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        };
                         let req = match msg {
                             WorkerMsg::Icon(req) => req,
                             // Off the UI thread: the index scan runs here.
@@ -395,7 +421,9 @@ impl IconLoader {
             #[allow(clippy::items_after_statements)]
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
-                eprintln!("flamewm-shell: icon worker could not start; the shell runs without themed icons");
+                eprintln!(
+                    "flamewm-shell: icon worker could not start; the shell runs without themed icons"
+                );
             }
             return None;
         }
@@ -833,15 +861,16 @@ mod tests {
             height: 20,
         }))
         .expect("first send fits");
-        assert!(tx
-            .try_send(WorkerMsg::Icon(IconRequest {
+        assert!(
+            tx.try_send(WorkerMsg::Icon(IconRequest {
                 target: IconTarget::StartSlot(1),
                 generation: 1,
                 name: "b".to_owned(),
                 width: 20,
                 height: 20,
             }))
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
