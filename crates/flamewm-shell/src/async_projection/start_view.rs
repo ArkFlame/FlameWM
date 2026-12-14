@@ -755,9 +755,15 @@ type StartHighlight = flamewm_shell_core::selection::Highlight;
 /// showing the stale fill a clear targets, so for a clear-only pass the error
 /// reads as already-clear; any other error still aborts the pass. This is the
 /// crate's canonical helper: the app layer (`app/start_view.rs`) imports it
-/// instead of mirroring it here.
+/// instead of mirroring it here. The match is anchored at both ends to the
+/// exact producer format (prefix, quote-free id, closing quote, nothing
+/// after), so a longer error that merely starts with the prefix is not
+/// tolerated.
 pub(crate) fn is_missing_node_error(message: &str) -> bool {
-    message.starts_with("no node with id '")
+    message
+        .strip_prefix("no node with id '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .is_some_and(|id| !id.contains('\''))
 }
 
 /// Paints one row from the projection-owned style: hover wash, keyboard
