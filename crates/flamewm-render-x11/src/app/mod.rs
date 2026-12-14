@@ -1278,8 +1278,21 @@ fn compositor_detection_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32
     COMPOSITOR_BY_DISPLAY_SCREEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// `(compositor_backdrop, compositor)` for `screen`, querying the server
-/// only on the first surface created on this display.
+/// `(compositor_backdrop, compositor)` for `screen`.
+///
+/// Asymmetric staleness: a `true` component is sticky for this display's
+/// lifetime and cleared only by the purge in
+/// `forget_visual_alpha_masks_for_display` (on app drop / `new_surface`
+/// error), so a compositor stopping after detection is not noticed until
+/// then — accepted, as for the visual-mask cache. A `false` component is
+/// not trusted: it is re-probed on every surface creation and merged
+/// monotonically (`cached | fresh`), so a compositor or backdrop that
+/// starts after the first surface is picked up by the next surface
+/// instead of stranding it on the opaque/shape fallback. Surface
+/// creation is rare (never per frame), so the re-probe cost when a
+/// component is still false — one property read plus one selection-owner
+/// query, each at most a couple of roundtrips — is negligible; once both
+/// components are `true` no query runs at all.
 ///
 /// # Safety
 ///
@@ -1300,8 +1313,8 @@ unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window)
             .get(&key)
             .copied()
     };
-    if let Some(detection) = cached {
-        return detection;
+    if cached == Some((true, true)) {
+        return (true, true);
     }
     // SAFETY: forwarded from this function's contract.
     let backdrop = unsafe { window_material::read_compositor_backdrop(display, root) };
@@ -1310,12 +1323,17 @@ unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window)
     let atom = unsafe { XInternAtom(display, name.as_ptr(), 1) };
     let compositor =
         atom != 0 && unsafe { crate::xlib_ext::XGetSelectionOwner(display, atom) } != 0;
-    let detection = (backdrop, compositor);
-    cache
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(key, detection);
-    detection
+    // Monotone per component: a previously observed `true` stays cached
+    // (see the staleness note above); a `false` yields to the fresh probe.
+    let (cached_backdrop, cached_compositor) = cached.unwrap_or((false, false));
+    let detection = (cached_backdrop || backdrop, cached_compositor || compositor);
+    // Merge under the lock too: a concurrent probe may have stored a
+    // `true` component after our snapshot, and overwriting it would
+    // regress a sticky component.
+    let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    let entry = guard.entry(key).or_insert((false, false));
+    *entry = (entry.0 || detection.0, entry.1 || detection.1);
+    *entry
 }
 
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
