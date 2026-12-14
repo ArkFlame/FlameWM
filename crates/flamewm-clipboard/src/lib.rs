@@ -39,8 +39,21 @@ use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, Property};
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-/// Upper bound for one `get_files` call, across all targets and INCR chunks.
+/// Upper bound for one `get_files` call to reach a target's answer (its
+/// `SelectionNotify` and any non-INCR value), shared across fallback targets.
+/// An INCR transfer that has answered may run past this: see
+/// `INCR_IDLE_TIMEOUT`/`INCR_MAX_LIFETIME`.
 const GET_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an INCR transfer may go without a chunk before it is refused.
+/// Each chunk read refreshes it, so a slowly-chunking owner making steady
+/// progress is not cut off by `GET_TIMEOUT`. Mirrors `owner.rs`'s
+/// `TRANSFER_IDLE_TIMEOUT`, so the reader gives up no later than the owner
+/// itself would drop a stalled transfer.
+const INCR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Absolute cap on one INCR transfer's lifetime, from its first chunk,
+/// however steadily it progresses. Mirrors `owner.rs`'s
+/// `TRANSFER_MAX_LIFETIME`: a trickling owner cannot pin the reader forever.
+const INCR_MAX_LIFETIME: Duration = Duration::from_secs(30);
 /// Largest value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
 const MAX_READ_BYTES: usize = 1 << 20;
 /// Request length in 32-bit units for a `limit`-byte cap: enough to see one byte past the cap, so an
@@ -240,7 +253,11 @@ impl Requester {
     }
 
     /// Requests `target` from `selection`; `None` when refused, absent, or past `deadline`.
-    /// A value larger than `limit` bytes is refused, and the transfer stops once it exceeds `limit`.
+    /// `deadline` bounds reaching the owner's answer; once an INCR transfer is
+    /// under way it is instead bounded by chunk idleness and the absolute cap
+    /// in `INCR_IDLE_TIMEOUT`/`INCR_MAX_LIFETIME`, so steady chunk progress is
+    /// not refused merely for passing `deadline`. A value larger than `limit`
+    /// bytes is refused, and the transfer stops once it exceeds `limit`.
     fn read_selection(
         &self,
         selection: Atom,
@@ -280,20 +297,27 @@ impl Requester {
         // ICCCM INCR: each chunk is announced by NewValue; reading it deletes it, which
         // asks the owner for the next one. An empty chunk ends the transfer. Once a chunk is
         // refused, the rest is drained without being kept, so the owner reaches its empty chunk
-        // (or the deadline passes) instead of waiting on a property nobody deletes.
+        // (or the transfer deadline passes) instead of waiting on a property nobody deletes.
+        // From here the caller's `deadline` no longer applies: `idle_deadline` is refreshed
+        // by each chunk read, and `absolute_deadline` caps the transfer's total lifetime.
+        let started = Instant::now();
+        let mut idle_deadline = started + INCR_IDLE_TIMEOUT;
+        let absolute_deadline = started + INCR_MAX_LIFETIME;
         let mut data = Vec::new();
         let mut refused = false;
         loop {
+            let transfer_deadline = idle_deadline.min(absolute_deadline);
             // A stream whose chunks are always already buffered never reaches the deadline
             // check inside `next_event`, so a never-terminating owner could keep this loop
-            // (in particular the refused drain below) running past `deadline` forever.
-            if Instant::now() >= deadline {
+            // (in particular the refused drain below) running past its deadline forever:
+            // the absolute cap bounds even that case, idle refresh notwithstanding.
+            if Instant::now() >= transfer_deadline {
                 self.release()?;
                 return Ok(None);
             }
             let ready = next_event(
                 &self.conn,
-                deadline,
+                transfer_deadline,
                 |event| matches!(event, Event::PropertyNotify(p) if p.window == self.window && p.atom == self.data && p.state == Property::NEW_VALUE),
             )?;
             if ready.is_none() {
@@ -310,6 +334,9 @@ impl Requester {
                 limit.saturating_sub(data.len())
             };
             let reply = self.take_property(AtomEnum::ANY, read_units(remaining))?;
+            // A chunk was read: the owner is making progress, so its idle
+            // window restarts. `absolute_deadline` still caps the total.
+            idle_deadline = Instant::now() + INCR_IDLE_TIMEOUT;
             if reply.bytes_after != 0 {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
