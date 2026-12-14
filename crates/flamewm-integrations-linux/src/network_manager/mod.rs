@@ -722,6 +722,12 @@ impl NetworkManagerProvider {
             active_wifi.map_or_else(String::new, |wifi| wifi.active_access_point.clone());
         self.status.snapshot.interface =
             active_wifi.map_or_else(String::new, |wifi| wifi.interface.clone());
+        // Signal strength is the connected AP's own `Strength` property, read from the cached
+        // AP properties. No connected AP (or its properties not read yet) reports 0; the
+        // strongest scanned AP must never pose as the connection's strength.
+        self.status.snapshot.strength_percent = active_wifi
+            .and_then(|wifi| self.access_points.get(&wifi.active_access_point))
+            .map_or(0, |ap| ap.strength_percent.min(100));
         // The header depends on the connected AP, so it must follow every change to the active
         // path. Recomputing it only when access points publish left "Not connected" stuck when the
         // primary connection arrived after the last AP reply.
@@ -777,19 +783,8 @@ impl NetworkManagerProvider {
         });
         self.status.visible_access_points = access_points;
         self.refresh_header_label();
-        let active = self.status.snapshot.active_access_point_path.clone();
-        let connected = (!active.is_empty())
-            .then(|| {
-                self.status
-                    .visible_access_points
-                    .iter()
-                    .find(|ap| ap.path == active)
-            })
-            .flatten();
-        // Nothing connected: the strongest AP stays in the list; the header makes no claim.
-        self.status.snapshot.strength_percent = connected
-            .or_else(|| self.status.visible_access_points.first())
-            .map_or(0, |ap| ap.strength_percent);
+        // `refresh_active_access_point` above already set `strength_percent` from the
+        // connected AP's cached properties (0 when nothing is connected).
         self.publish_status();
     }
 
