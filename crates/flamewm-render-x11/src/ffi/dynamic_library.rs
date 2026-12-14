@@ -41,12 +41,30 @@ impl DynamicLibrary {
         Err(format!("unable to load any of: {}", names.join(", ")))
     }
 
+    /// # Safety
+    ///
+    /// `T` must be a function-pointer type (or another pointer-sized `Copy`
+    /// type for which every non-NULL pointer bit pattern is valid) whose C
+    /// signature matches the named symbol, and `name` must name a function,
+    /// not a data object: `dlsym` returns the object's address for data, so
+    /// reading it as a function pointer would be invalid. The returned
+    /// pointer refers to code inside this library, so the caller must keep
+    /// the library mapped (hold this handle, `mem::forget` it, or use
+    /// [`Self::open_nodelete`]) for as long as the pointer can be called.
     pub(crate) unsafe fn symbol<T: Copy>(&self, name: &'static [u8]) -> Result<T, String> {
-        debug_assert_eq!(name.last().copied(), Some(0));
+        // Runtime check, not only a debug assertion: a name that is empty,
+        // unterminated, or contains an interior NUL would make `dlsym` read
+        // past the intended string or resolve a truncated symbol name.
+        if name.last().copied() != Some(0) || name[..name.len().saturating_sub(1)].contains(&0) {
+            return Err(format!(
+                "dynamic symbol name is not a single NUL-terminated string: {:?}",
+                String::from_utf8_lossy(name)
+            ));
+        }
         // SAFETY: `dlerror` takes no arguments; it only clears thread-local dl state.
         unsafe { dlerror() };
-        // SAFETY: `self.handle` is a live `dlopen` handle owned until drop, and the
-        // caller guarantees `name` is NUL-terminated per this function's contract.
+        // SAFETY: `self.handle` is a live `dlopen` handle owned until drop, and
+        // `name` was just checked to be a single NUL-terminated string.
         let raw = unsafe { dlsym(self.handle, name.as_ptr() as *const c_char) };
         // SAFETY: `dlerror` takes no arguments; it only reads thread-local dl state.
         let error = unsafe { dlerror() };
