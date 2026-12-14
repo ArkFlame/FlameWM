@@ -283,9 +283,14 @@ impl ShellLoop {
             // `tick_tray`'s gated close, and the edge also gates off the clock,
             // weather and usage wake candidates, so no later tick is guaranteed
             // to retry it. A failed close leaves the kind `TrayItem`, so
-            // `tick_tray` (which runs after this tick) retries once; its
-            // gated failure clears `context_menu`, bounding this to the
-            // edge attempt plus one retry with no per-tick spam.
+            // `tick_tray` (run after this tick and the sync steps in
+            // `startup.rs`) retries once while game mode stays active;
+            // its gated failure clears
+            // `context_menu`, bounding this to the edge attempt plus one
+            // retry with no per-tick spam. If this tick fails after the
+            // edge (skipping `tick_tray`) and game mode exits before a
+            // retry, both gates stay inactive and the menu simply remains
+            // as an ordinary desktop menu: still only the one attempt.
             let stale_open = self.game_mode.active()
                 && matches!(
                     self.context_menu.as_ref().map(|state| &state.kind),
