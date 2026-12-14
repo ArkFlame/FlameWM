@@ -284,6 +284,13 @@ impl Requester {
         let mut data = Vec::new();
         let mut refused = false;
         loop {
+            // A stream whose chunks are always already buffered never reaches the deadline
+            // check inside `next_event`, so a never-terminating owner could keep this loop
+            // (in particular the refused drain below) running past `deadline` forever.
+            if Instant::now() >= deadline {
+                self.release()?;
+                return Ok(None);
+            }
             let ready = next_event(
                 &self.conn,
                 deadline,
