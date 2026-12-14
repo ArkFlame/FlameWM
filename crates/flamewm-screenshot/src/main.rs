@@ -460,6 +460,7 @@ fn record_video(
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
         .spawn()
     {
         Ok(child) => EncoderChild { child, armed: true },
