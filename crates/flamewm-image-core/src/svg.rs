@@ -31,6 +31,11 @@ fn finite_size(tree: &resvg::usvg::Tree) -> Result<(f32, f32), String> {
 }
 
 /// Returns natural (intrinsic) SVG dimensions rounded up to whole pixels.
+///
+/// This only parses the tree; it allocates no raster and applies no pixel
+/// budget, so callers must not treat the result as a safe allocation size.
+/// [`render`] and [`render_with_color_scheme`] enforce that budget on their
+/// explicit target before parsing or allocating.
 pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
     let tree = resvg::usvg::Tree::from_data_nested(bytes, &resvg::usvg::Options::default())
         .map_err(|error| error.to_string())?;
@@ -39,11 +44,20 @@ pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
 }
 
 /// Renders SVG to an exact target size, preserving alpha.
+///
+/// The target is gated by `check_size_limits` against
+/// `crate::MAX_DECODE_PIXELS` before the tree is parsed or any raster is
+/// allocated, so even a caller that passes the natural size of an oversized
+/// SVG cannot force an allocation beyond that budget (`width * height * 4`
+/// bytes). The intrinsic size itself is never rasterised.
 pub fn render(bytes: &[u8], width: u32, height: u32) -> Result<RgbaImage, String> {
     render_inner(bytes, width, height, None)
 }
 
 /// Renders SVG with a semantic color scheme overriding `ColorScheme-*`.
+///
+/// The target budget is the same as [`render`]: `crate::MAX_DECODE_PIXELS`
+/// rejected via `check_size_limits` before parsing or allocation.
 pub fn render_with_color_scheme(
     bytes: &[u8],
     width: u32,
