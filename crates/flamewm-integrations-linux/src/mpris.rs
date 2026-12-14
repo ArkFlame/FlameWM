@@ -10,7 +10,9 @@ use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
 use flamewm_api::system::{MediaSnapshot, PlaybackState, SystemAction};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
+use flamewm_dbus_reactor::{
+    BusKind, BusPump, BusWatch, DormantWatch, MatchSubscription, MessageDisposition,
+};
 use flamewm_integrations_core::mpris::{MediaIntent, MprisController, PlayerInfo};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -29,7 +31,6 @@ const GET_ALL: &str = "GetAll";
 const MAX_TRACKED_PLAYERS: usize = 32;
 /// Longest title, artist or identity kept, in characters.
 const MAX_PLAYER_TEXT_CHARS: usize = 256;
-const ADD_MATCH: &str = "AddMatch";
 /// Reconnect schedule while the session bus is absent or lost after `start()`. The first retry
 /// waits `RETRY_FLOOR`, each failure doubles it, and it never waits longer than `RETRY_CAP`. At the
 /// cap an absent bus costs one reactor wake per five minutes, not a poll.
@@ -51,7 +52,6 @@ pub enum MprisProviderState {
 }
 
 enum PendingRequest {
-    AddMatch,
     ListNames,
     NameOwner {
         player: String,
@@ -117,6 +117,10 @@ pub struct MprisProvider {
     /// Consecutive failed connects or losses since the last successful connect.
     failures: u32,
     controller: MprisController,
+    /// Live bus match rules for this connection, in registration order. Dropping a handle sends a
+    /// non-blocking `RemoveMatch`; cleared by [`Self::drop_connection`] on every teardown path
+    /// (stop, lost bus, failed (re)subscribe), so rules never outlive their connection here.
+    matches: Vec<MatchSubscription>,
     players: BTreeMap<String, PlayerInfo>,
     owners: BTreeMap<String, String>,
     pending_players: BTreeMap<String, PendingPlayer>,
@@ -144,6 +148,7 @@ impl MprisProvider {
             retry_at: None,
             failures: 0,
             controller: MprisController::default(),
+            matches: Vec::new(),
             players: BTreeMap::new(),
             owners: BTreeMap::new(),
             pending_players: BTreeMap::new(),
@@ -189,12 +194,27 @@ impl MprisProvider {
     }
 
     fn subscribe(&mut self) -> FlameResult<()> {
-        self.add_match(
+        if !self.matches.is_empty() {
+            // Already subscribed on this connection; re-adding would drop (unregister) the
+            // live rules first and open a signal gap.
+            self.state = MprisProviderState::Started;
+            return Ok(());
+        }
+        let Some(pump) = self.pump.as_ref() else {
+            return Err(FlameError::unavailable("MPRIS session bus unavailable"));
+        };
+        // `add_match` confirms each rule with a blocking reply before returning its handle, so
+        // both rules are live before `ListNames` is sent. Handles are collected locally: on any
+        // failure they drop here (non-blocking `RemoveMatch`) instead of leaking a partial
+        // subscription, and signals queued meanwhile stay in libdbus for `on_ready` to drain.
+        let mut matches = Vec::with_capacity(2);
+        matches.push(pump.add_match(
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
-        )?;
-        self.add_match(
+        )?);
+        matches.push(pump.add_match(
             "type='signal',sender='org.mpris.MediaPlayer2',interface='org.freedesktop.DBus.Properties',path='/org/mpris/MediaPlayer2',member='PropertiesChanged'",
-        )?;
+        )?);
+        self.matches = matches;
         self.queue_list_names()?;
         self.state = MprisProviderState::Started;
         Ok(())
@@ -237,6 +257,10 @@ impl MprisProvider {
     /// Tears down the live connection and player state; keeps `wanted` for the next connect.
     fn drop_connection(&mut self) {
         self.dead_pump = self.pump.take();
+        // Handles drop here (not via `remove()`): teardown/owner-loss paths must not block on a
+        // reply, possibly from a lost bus. Each drop sends a best-effort non-blocking
+        // `RemoveMatch`; if the connection is dead the daemon discards the rules anyway.
+        self.matches.clear();
         self.state = MprisProviderState::Disconnected;
         self.pending.clear();
         self.pending_players.clear();
@@ -409,13 +433,6 @@ impl MprisProvider {
         Ok(count)
     }
 
-    fn add_match(&mut self, rule: &str) -> FlameResult<()> {
-        let message = Message::new_method_call(DBUS_SERVICE, DBUS_ROOT, DBUS_INTERFACE, ADD_MATCH)
-            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(rule.to_owned());
-        self.queue(message, PendingRequest::AddMatch)
-    }
-
     fn queue_list_names(&mut self) -> FlameResult<()> {
         let message =
             Message::new_method_call(DBUS_SERVICE, DBUS_ROOT, DBUS_INTERFACE, "ListNames")
@@ -504,11 +521,6 @@ impl MprisProvider {
         };
         if is_error {
             match request {
-                PendingRequest::AddMatch => {
-                    return Err(FlameError::unavailable(
-                        "MPRIS D-Bus match subscription failed",
-                    ));
-                }
                 PendingRequest::ListNames => return Ok(()),
                 PendingRequest::NameOwner { player } => {
                     self.remove_player(&player);
@@ -522,7 +534,7 @@ impl MprisProvider {
             }
         }
         match request {
-            PendingRequest::AddMatch | PendingRequest::Action => Ok(()),
+            PendingRequest::Action => Ok(()),
             PendingRequest::ListNames => {
                 for player in names_from_reply(&items)? {
                     self.queue_name_owner(player)?;
@@ -966,6 +978,7 @@ mod tests {
             retry_at: None,
             failures: 0,
             controller: MprisController::default(),
+            matches: Vec::new(),
             players: BTreeMap::new(),
             owners: BTreeMap::new(),
             pending_players: BTreeMap::new(),
