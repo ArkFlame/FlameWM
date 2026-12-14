@@ -1597,6 +1597,12 @@ fn attach_control_bus_async(
                         .borrow_mut()
                         .apply_bus_bootstrap(snapshot, settings);
                     if let Some(client) = client_slot.borrow_mut().take() {
+                        // The old source is gone; until the new one reports, the window scan
+                        // decides instead of a stale fullscreen verdict keeping game mode on.
+                        wake_state
+                            .borrow_mut()
+                            .game_mode
+                            .set_scheduler_verdict(None);
                         if let Err(error) =
                             register_signal_source(&wake_reactor, &wake_state, client, &wake_retry)
                         {
@@ -1674,6 +1680,11 @@ fn register_signal_source(
             let outcome = {
                 let guard = slot.borrow();
                 let Some(client) = guard.as_ref() else {
+                    // The source is already gone; do not keep a stale verdict.
+                    signal_state
+                        .borrow_mut()
+                        .game_mode
+                        .set_scheduler_verdict(None);
                     return flamewm_reactor::FdAction::Remove;
                 };
                 client.on_ready(|signal: ControlSignal| {
@@ -1699,6 +1710,12 @@ fn register_signal_source(
             match outcome {
                 Ok(_) => flamewm_reactor::FdAction::Continue,
                 Err(error) => {
+                    // The source is being retired; a stale verdict would keep game mode
+                    // suspended until a fresh source reports, so fall back to the scan now.
+                    signal_state
+                        .borrow_mut()
+                        .game_mode
+                        .set_scheduler_verdict(None);
                     eprintln!("flamewm-shell: control signal source failed: {error}");
                     // The fd is level-triggered: a dead bus would keep it readable and spin the
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
