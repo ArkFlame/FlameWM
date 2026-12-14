@@ -90,14 +90,14 @@ impl Service {
         let mut sent = true;
         if let Err(error) = self
             .server
-            .emit_signal(&ControlSignal::SystemSnapshotChanged { snapshot })
+            .emit_signal_owned(ControlSignal::SystemSnapshotChanged { snapshot })
         {
             eprintln!("flamewm-wayland: system signal failed: {error}");
             sent = false;
         }
         if let Err(error) = self
             .server
-            .emit_signal(&ControlSignal::SystemChanged { revision })
+            .emit_signal_owned(ControlSignal::SystemChanged { revision })
         {
             eprintln!("flamewm-wayland: system revision signal failed: {error}");
             sent = false;
@@ -175,7 +175,7 @@ impl Service {
         let before = std::mem::replace(&mut *self.published.borrow_mut(), windows.clone());
         let sent = match self
             .server
-            .emit_signal(&ControlSignal::WindowsSnapshotChanged { revision, windows })
+            .emit_signal_owned(ControlSignal::WindowsSnapshotChanged { revision, windows })
         {
             Ok(()) => true,
             Err(error) => {
@@ -241,14 +241,14 @@ impl Service {
         let mut sent = true;
         if let Err(error) = self
             .server
-            .emit_signal(&ControlSignal::WorkspacesSnapshotChanged { snapshot })
+            .emit_signal_owned(ControlSignal::WorkspacesSnapshotChanged { snapshot })
         {
             eprintln!("flamewm-wayland: workspace signal failed: {error}");
             sent = false;
         }
         if let Err(error) = self
             .server
-            .emit_signal(&ControlSignal::WorkspacesChanged { revision })
+            .emit_signal_owned(ControlSignal::WorkspacesChanged { revision })
         {
             eprintln!("flamewm-wayland: workspace signal failed: {error}");
             sent = false;
@@ -303,7 +303,7 @@ impl Service {
         };
         let sent = match self
             .server
-            .emit_signal(&ControlSignal::PanelsSnapshotChanged { snapshot })
+            .emit_signal_owned(ControlSignal::PanelsSnapshotChanged { snapshot })
         {
             Ok(()) => true,
             Err(error) => {

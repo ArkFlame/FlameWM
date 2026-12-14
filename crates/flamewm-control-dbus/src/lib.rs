@@ -130,7 +130,7 @@ impl ControlServer {
                             pending.push(signal);
                         }
                     } else {
-                        publish_signal(pump, published, &signal)?;
+                        publish_signal_owned(pump, published, signal)?;
                     }
                 }
                 Ok(())
@@ -146,7 +146,7 @@ impl ControlServer {
             MessageDisposition::Handled
         })?;
         for signal in pending_snapshots.into_inner() {
-            publish_signal(pump, published, &signal)?;
+            publish_signal_owned(pump, published, signal)?;
         }
         // Trailing delivery: only the newest staged marquee rect per sender reaches the host once
         // this drain ends, so a burst of updates costs one dispatch and the band never lags a drag.
@@ -171,13 +171,25 @@ impl ControlServer {
 
     pub fn emit_signal(&self, signal: &ControlSignal) -> FlameResult<()> {
         publish_signal(&self.pump, &self.published, signal)?;
+        self.emit_resource_status();
+        Ok(())
+    }
+
+    /// Owned counterpart of [`Self::emit_signal`]: the signal moves into the payload cache instead
+    /// of being deep-cloned there, so a producer that already owns its value saves one copy.
+    pub fn emit_signal_owned(&self, signal: ControlSignal) -> FlameResult<()> {
+        publish_signal_owned(&self.pump, &self.published, signal)?;
+        self.emit_resource_status();
+        Ok(())
+    }
+
+    fn emit_resource_status(&self) {
         // The signal has already been sent; a failed status publish is logged, not returned.
         if let Err(error) =
             publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
         {
             eprintln!("flamewm: resource status publish failed: {error}");
         }
-        Ok(())
     }
 
     /// Re-emits `ResourceStatus` only when the runner stored a new verdict since the last sync. The
@@ -643,11 +655,12 @@ impl PublishedState {
     }
 
     /// Remembers `signal` as the payload now on the wire. Called only after its send succeeded.
-    fn record(&mut self, signal: &ControlSignal) {
+    /// Takes the signal by value so the cached copy is moved, not cloned.
+    fn record(&mut self, signal: ControlSignal) {
         match signal {
             ControlSignal::PanelsSnapshotChanged { snapshot } => {
                 self.panels = Some(snapshot.revision);
-                self.panels_payload = Some(snapshot.clone());
+                self.panels_payload = Some(snapshot);
             }
             ControlSignal::SystemSnapshotChanged { snapshot } => {
                 self.system = Some(snapshot.revision);
@@ -655,17 +668,17 @@ impl PublishedState {
             ControlSignal::WeatherFeedChanged { snapshot } => {
                 self.weather = Some(snapshot.revision);
             }
-            ControlSignal::ShortcutsChanged { revision } => self.shortcuts = Some(*revision),
+            ControlSignal::ShortcutsChanged { revision } => self.shortcuts = Some(revision),
             ControlSignal::SettingsSnapshotChanged { snapshot } => {
-                self.settings = Some(snapshot.clone());
+                self.settings = Some(snapshot);
             }
-            ControlSignal::WindowsSnapshotChanged { .. } => self.windows = Some(signal.clone()),
-            ControlSignal::WorkspacesSnapshotChanged { .. } => {
-                self.workspaces = Some(signal.clone());
+            signal @ ControlSignal::WindowsSnapshotChanged { .. } => self.windows = Some(signal),
+            signal @ ControlSignal::WorkspacesSnapshotChanged { .. } => {
+                self.workspaces = Some(signal);
             }
-            ControlSignal::DisplaysSnapshotChanged { .. } => self.displays = Some(signal.clone()),
+            signal @ ControlSignal::DisplaysSnapshotChanged { .. } => self.displays = Some(signal),
             ControlSignal::ResourceStatusChanged { fullscreen_active } => {
-                self.resource = Some(*fullscreen_active);
+                self.resource = Some(fullscreen_active);
             }
             _ => {}
         }
@@ -679,6 +692,21 @@ fn publish_signal(
     signal: &ControlSignal,
 ) -> FlameResult<()> {
     publish_with(published, signal, || send_signal(pump, signal))
+}
+
+/// Owned counterpart of [`publish_signal`]: the repeat check runs against the previous cache
+/// before the signal is moved, and a repeat drops the owned value without encoding or sending.
+fn publish_signal_owned(
+    pump: &BusPump,
+    published: &RefCell<PublishedState>,
+    signal: ControlSignal,
+) -> FlameResult<()> {
+    if published.borrow().is_repeat(&signal) {
+        return Ok(());
+    }
+    send_signal(pump, &signal)?;
+    published.borrow_mut().record(signal);
+    Ok(())
 }
 
 /// Publishes the WM's resource status verdict when it differs from the last one written on this
@@ -696,10 +724,10 @@ fn publish_resource_status(
         .snapshot()
         .ok()
         .map(|status| status.fullscreen_active());
-    publish_signal(
+    publish_signal_owned(
         pump,
         published,
-        &ControlSignal::ResourceStatusChanged { fullscreen_active },
+        ControlSignal::ResourceStatusChanged { fullscreen_active },
     )
 }
 
@@ -714,7 +742,7 @@ fn publish_with(
         return Ok(());
     }
     send()?;
-    published.borrow_mut().record(signal);
+    published.borrow_mut().record(signal.clone());
     Ok(())
 }
 

@@ -665,7 +665,7 @@ impl Service {
                 entries: Vec::new(),
             },
         };
-        if let Err(error) = self.server.emit_signal(&signal) {
+        if let Err(error) = self.server.emit_signal_owned(signal) {
             eprintln!("flamewm-wayland: switcher signal failed: {error}");
         }
     }

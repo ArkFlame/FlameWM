@@ -128,11 +128,24 @@ pub(super) fn register_status_wake(
 /// Emits one control signal when the bus is connected. A failed write drops the link so the
 /// backoff reconnects it; it never stops the WM.
 pub(super) fn emit_control(control: &ControlSlot, signal: &ControlSignal) {
+    with_control(control, |server| server.emit_signal(signal));
+}
+
+/// Owned counterpart of [`emit_control`]: the signal moves into the payload cache instead of being
+/// deep-cloned there, for callers that already own their value.
+pub(super) fn emit_control_owned(control: &ControlSlot, signal: ControlSignal) {
+    with_control(control, |server| server.emit_signal_owned(signal));
+}
+
+fn with_control(
+    control: &ControlSlot,
+    emit: impl FnOnce(&ControlServer) -> flamewm_api::FlameResult<()>,
+) {
     let server = control.borrow().clone();
     let Some(server) = server else {
         return;
     };
-    if let Err(error) = server.emit_signal(signal) {
+    if let Err(error) = emit(&server) {
         eprintln!("flamewm: control D-Bus emit failed, reconnecting: {error}");
         *control.borrow_mut() = None;
     }
@@ -189,8 +202,8 @@ pub(super) fn register_control(
                 if panels != panels_before {
                     signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
                 }
-                for signal in &signals {
-                    emit_control(&slot, signal);
+                for signal in signals {
+                    emit_control_owned(&slot, signal);
                 }
                 FdAction::Continue
             }
