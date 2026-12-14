@@ -439,8 +439,10 @@ struct ActionRoute<F> {
     keyboard_focus: bool,
     keyboard_capture: Option<KeyboardCapture>,
     file_drag: Option<flamewm_render_x11::FileDragSlot>,
-    /// Retained surface viewport, set by the render loop. `None` until that loop
-    /// feeds it, in which case delivery reads the document's compatibility mirror.
+    /// Retained surface viewport, when a caller has one. The reactor loop in
+    /// this module only receives a `WindowGeometrySlot` (the pending geometry
+    /// *request*, not the retained rect), so it cannot populate this; delivery
+    /// falls back to `surface_runtime::document_viewport`.
     viewport: Option<Viewport>,
     /// The newest pure motion of the current X batch, not yet delivered to the owner.
     pending_motion: Option<flamewm_render_core::ActionEvent>,
@@ -489,11 +491,13 @@ where
             .is_some_and(|capture| capture());
         let viewport = self
             .viewport
-            .unwrap_or_else(|| keyboard_focus::mirror_viewport(document));
-        let events = self.keyboard.route(document, event, captured, viewport);
-        for event in &events {
+            .unwrap_or_else(|| surface_runtime::document_viewport(document));
+        let events = self
+            .keyboard
+            .route_events(document, event, captured, viewport);
+        for event in events {
             (self.on_event)(
-                event,
+                &event,
                 &mut UiDocumentView::from_runtime(document, self.file_drag.clone()),
             )?;
         }

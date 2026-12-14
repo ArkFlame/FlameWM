@@ -24,9 +24,106 @@ pub(crate) struct KeyboardRouter {
     layout_memo: LayoutMemo,
 }
 
+/// Events produced by one routing pass. The common paths (pass-through, captured keys,
+/// a single synthesized event) stay inline; only a full activation press/release pair
+/// needs the heap-backed `Many`.
+#[derive(Debug)]
+pub(crate) enum RoutedEvents {
+    Empty,
+    One(UiControllerEvent),
+    Many(Vec<UiControllerEvent>),
+}
+
+/// Owning iterator for [`RoutedEvents`], so delivery can consume the batch without
+/// re-allocating a `Vec` for single-event paths.
+#[derive(Debug)]
+pub(crate) enum RoutedEventsIntoIter {
+    Empty,
+    One(Option<UiControllerEvent>),
+    Many(std::vec::IntoIter<UiControllerEvent>),
+}
+
+impl Iterator for RoutedEventsIntoIter {
+    type Item = UiControllerEvent;
+
+    fn next(&mut self) -> Option<UiControllerEvent> {
+        match self {
+            Self::Empty => None,
+            Self::One(event) => event.take(),
+            Self::Many(events) => events.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(event) => (
+                usize::from(event.is_some()),
+                Some(usize::from(event.is_some())),
+            ),
+            Self::Many(events) => events.size_hint(),
+        }
+    }
+}
+
+impl IntoIterator for RoutedEvents {
+    type Item = UiControllerEvent;
+    type IntoIter = RoutedEventsIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => RoutedEventsIntoIter::Empty,
+            Self::One(event) => RoutedEventsIntoIter::One(Some(event)),
+            Self::Many(events) => RoutedEventsIntoIter::Many(events.into_iter()),
+        }
+    }
+}
+
 impl KeyboardRouter {
     /// `captured` windows (an open text field, an armed recorder) keep every key. Focus activation
     /// becomes a press and release pair: archiver acts on press, Settings acts on release.
+    pub(crate) fn route_events(
+        &mut self,
+        document: &mut flamewm_render_core::RuntimeDocument,
+        event: UiControllerEvent,
+        captured: bool,
+        viewport: Viewport,
+    ) -> RoutedEvents {
+        if matches!(event, UiControllerEvent::Key(_)) {
+            self.text_of_activating_press = false;
+        }
+        if self.text_of_activating_press && is_keyboard_text(&event) {
+            self.text_of_activating_press = false;
+            return RoutedEvents::Empty;
+        }
+        if captured {
+            return RoutedEvents::One(event);
+        }
+        // `route_focus` only transforms Key+Press. Moving other events straight through
+        // avoids cloning their action/text/drag payloads on every pointer event.
+        if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
+            return RoutedEvents::One(event);
+        }
+        // `route_focus` only ever returns the original key or a synthesized action, so the
+        // event can be moved in: matching on the variant replaces the old clone-and-compare.
+        match route_focus(document, event, &mut self.layout_memo, viewport) {
+            None => RoutedEvents::Empty,
+            Some(UiControllerEvent::Action(press)) => {
+                self.text_of_activating_press = true;
+                let release = UiActionEvent {
+                    phase: UiActionPhase::Release,
+                    ..press.clone()
+                };
+                RoutedEvents::Many(vec![
+                    UiControllerEvent::Action(press),
+                    UiControllerEvent::Action(release),
+                ])
+            }
+            Some(other) => RoutedEvents::One(other),
+        }
+    }
+
+    /// Collecting wrapper kept for callers (tests) that expect a `Vec`.
     pub(crate) fn route(
         &mut self,
         document: &mut flamewm_render_core::RuntimeDocument,
@@ -34,38 +131,9 @@ impl KeyboardRouter {
         captured: bool,
         viewport: Viewport,
     ) -> Vec<UiControllerEvent> {
-        if matches!(event, UiControllerEvent::Key(_)) {
-            self.text_of_activating_press = false;
-        }
-        if self.text_of_activating_press && is_keyboard_text(&event) {
-            self.text_of_activating_press = false;
-            return Vec::new();
-        }
-        if captured {
-            return vec![event];
-        }
-        // `route_focus` only transforms Key+Press. Moving other events straight through
-        // avoids cloning their action/text/drag payloads on every pointer event.
-        if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
-            return vec![event];
-        }
-        // `route_focus` only ever returns the original key or a synthesized action, so the
-        // event can be moved in: matching on the variant replaces the old clone-and-compare.
-        match route_focus(document, event, &mut self.layout_memo, viewport) {
-            None => Vec::new(),
-            Some(UiControllerEvent::Action(press)) => {
-                self.text_of_activating_press = true;
-                let release = UiActionEvent {
-                    phase: UiActionPhase::Release,
-                    ..press.clone()
-                };
-                vec![
-                    UiControllerEvent::Action(press),
-                    UiControllerEvent::Action(release),
-                ]
-            }
-            Some(other) => vec![other],
-        }
+        self.route_events(document, event, captured, viewport)
+            .into_iter()
+            .collect()
     }
 }
 
