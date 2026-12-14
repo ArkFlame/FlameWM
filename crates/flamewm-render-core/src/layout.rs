@@ -15,7 +15,7 @@ pub struct LayoutBox {
     pub rect: Rect,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LayoutResult {
     pub boxes: Vec<LayoutBox>,
     /// Content extent per node in surface coordinates (viewport origin +
@@ -188,17 +188,46 @@ impl LayoutEngine {
         viewport_height: f32,
         interaction: InteractionState,
     ) -> LayoutResult {
+        let mut buffers = LayoutResult::default();
+        Self::compute_with(
+            document,
+            viewport_width,
+            viewport_height,
+            interaction,
+            &mut buffers,
+        );
+        buffers
+    }
+
+    /// [`compute`] into caller-owned buffers. The memo owner keeps one
+    /// `LayoutResult` per document and reuses its boxes/contents/z-order
+    /// allocations on every recompute instead of reallocating them; every
+    /// field is overwritten, so the result is exactly what `compute` returns.
+    /// Buffers still borrowed by a consumer cannot be passed here (`&mut`).
+    pub fn compute_with(
+        document: &RuntimeDocument,
+        viewport_width: f32,
+        viewport_height: f32,
+        interaction: InteractionState,
+        buffers: &mut LayoutResult,
+    ) {
         LAYOUT_PASSES.with(|passes| passes.set(passes.get() + 1));
         // Full layout is the sync point: no isolated geometry move is pending against it.
         *document.layout_patch.borrow_mut() = Some(BTreeSet::new());
-        let mut boxes = vec![LayoutBox::default(); document.document.nodes.len()];
-        if document.document.nodes.is_empty() {
-            return LayoutResult {
-                boxes,
-                contents: Vec::new(),
-                revision: document.revision(),
-                z_order: Vec::new(),
-            };
+        let LayoutResult {
+            boxes,
+            contents,
+            z_order,
+            revision,
+        } = buffers;
+        let count = document.document.nodes.len();
+        boxes.clear();
+        boxes.resize(count, LayoutBox::default());
+        contents.clear();
+        z_order.clear();
+        if count == 0 {
+            *revision = document.revision();
+            return;
         }
         // The pass memo outlives the layout walk so the scroll probe below can reuse it: both
         // measure the same document under the same interaction, so an entry measured at the same
@@ -207,7 +236,7 @@ impl LayoutEngine {
             let mut engine = Engine {
                 document,
                 interaction,
-                boxes: &mut boxes,
+                boxes: boxes.as_mut_slice(),
                 measures: Default::default(),
             };
             engine.layout_node(
@@ -222,7 +251,7 @@ impl LayoutEngine {
             engine.measures
         };
         // Content extent: intrinsic measure unconstrained on the scroll axis.
-        let mut contents = vec![Rect::default(); document.document.nodes.len()];
+        contents.resize(count, Rect::default());
         // One probe for every scrolling node. Measurement reads only the document and the
         // constraint, so a memo shared across probes returns exactly the size a fresh memo would,
         // while nested scroll containers stop re-measuring a subtree already measured above.
@@ -276,7 +305,7 @@ impl LayoutEngine {
                 height: content_h,
             };
         }
-        let mut z_order: Vec<u32> = (0..document.document.nodes.len() as u32).collect();
+        z_order.extend(0..document.document.nodes.len() as u32);
         if let Some(z_indices) = document.effective_z_indices() {
             // Identity is already ascending by (z, index) when effective z never
             // decreases in document order (e.g. overrides set in document order,
@@ -289,12 +318,7 @@ impl LayoutEngine {
                 z_order.sort_unstable_by_key(|&index| (z_indices[index as usize], index));
             }
         }
-        LayoutResult {
-            boxes,
-            contents,
-            revision: document.revision(),
-            z_order,
-        }
+        *revision = document.revision();
     }
 }
 

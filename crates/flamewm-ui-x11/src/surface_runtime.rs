@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 
-use flamewm_render_core::RuntimeDocument;
+use flamewm_render_core::{LayoutChange, RuntimeDocument};
 use flamewm_render_x11::backdrop::LiveSurfaceFrame;
 use flamewm_render_x11::{
     GeometryTrace, RawPressObservation, SurfaceConfig as RenderSurfaceConfig, SurfaceController,
@@ -643,50 +643,40 @@ impl SurfaceRuntime {
     ) -> Result<R, UiBackendError> {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let document = self.document_mut(surface)?;
-            Ok(apply(&mut UiDocumentView::from_runtime(document, None)))
+            let mark = document.change_mark();
+            let value = apply(&mut UiDocumentView::from_runtime(&mut *document, None));
+            // Classify once, before the borrow ends: the document is the canonical
+            // owner of the change counters, so no caller re-derives invalidation.
+            Ok((document.change_since(mark), value))
         }));
-        let result = match caught {
+        let (change, value) = match caught {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Err(error),
             Err(payload) => {
-                // A panic after direct-field mutation unwinds past both
-                // arms below, so drop the memo here before resuming it:
-                // liveness was proved by `document_mut` at entry, hence
-                // the Ok arm's live-branch remove with no probe.
+                // A panic after direct-field mutation unwinds past the change
+                // result, so keep the safety drop here before resuming:
+                // liveness was proved by `document_mut` at entry, hence the
+                // silent remove with no probe.
                 self.layout_memos.remove(&surface);
                 std::panic::resume_unwind(payload)
             }
         };
-        match result {
+        match value {
             Ok(value) => {
-                // The Ok arm has the same silent-write hole as the Err arm:
-                // the view exposes the raw document (`runtime_document`),
-                // whose public fields (`document`, `variable_values`,
-                // `text_overrides`) can be written directly without bumping
-                // any revision in `LayoutKey`, so a setter-free Ok closure
-                // could leave a stale layout memo that the next layout query
-                // would hit. Drop only the memo entry here too: liveness was
-                // already proved by `document_mut` above and the closure
-                // holds no handle that can destroy the surface, so the
-                // retained-size probe the Err arm needs is skipped.
-                // `requested_geometry` and `mirror_prune_dirty` stay
-                // untouched, matching the Err arm's live branch. Closures
-                // that only used layout-affecting setters already bust the
-                // key, so their next query recomputes once either way;
-                // paint-only or read-only closures pay that one recompute
-                // instead of risking a stale hit.
-                self.layout_memos.remove(&surface);
+                // One invalidation policy per logical action, from the document's
+                // classification. Paint provably leaves boxes untouched, and
+                // Geometry/Structure already change `LayoutKey` (so the entry can
+                // never hit); only an Unchanged batch keeps the conservative drop,
+                // because a closure can still write the raw document fields the
+                // view exposes without bumping any revision.
+                if change == LayoutChange::Unchanged {
+                    self.layout_memos.remove(&surface);
+                }
                 Ok(value)
             }
             Err(error) => {
-                // The closure may have mutated the document before failing.
-                // Setter writes bump the revisions in `LayoutKey`, but the
-                // view also exposes the raw document (`runtime_document`),
-                // whose direct field writes bump nothing, so do not rely on
-                // revision self-invalidation here: drop only the layout memo
-                // (the live branch of `invalidate_memo_after_query_error`
-                // keeps `requested_geometry` and leaves `mirror_prune_dirty`
-                // alone). The next layout query recomputes once.
+                // The closure may have mutated the document before failing, and a
+                // partial batch has no trustworthy classification: keep the drop.
                 self.invalidate_memo_after_query_error(surface);
                 Err(UiBackendError::Document(error))
             }
@@ -1236,15 +1226,20 @@ fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
     )
 }
 
-/// Layout at the document-space extent; the uncached primitive behind `LayoutMemo`.
-pub(crate) fn default_layout(document: &RuntimeDocument) -> flamewm_render_core::LayoutResult {
+/// Layout at the document-space extent into caller-owned buffers; the
+/// uncached primitive behind `LayoutMemo`. Reuses the memo's vectors.
+pub(crate) fn default_layout_into(
+    document: &RuntimeDocument,
+    layout: &mut flamewm_render_core::LayoutResult,
+) {
     let (width, height) = document_space_extent(document);
-    flamewm_render_core::LayoutEngine::compute(
+    flamewm_render_core::LayoutEngine::compute_with(
         document,
         width,
         height,
         flamewm_render_core::InteractionState::default(),
-    )
+        layout,
+    );
 }
 
 /// Validity key for a retained layout: the document revisions that can move
@@ -1305,17 +1300,22 @@ impl LayoutMemo {
         // One capture, taken before any recompute and stored with its result:
         // `valid` + a second capture here guarded nothing, as no document
         // mutation can intervene between back-to-back calls on this thread
-        // and `default_layout` only reads the document (`&self` compute).
+        // and `default_layout_into` only reads the document (`&self` compute).
         let key = LayoutKey::capture(document);
         let stale = self.entry.as_ref().is_none_or(|(cached, _)| *cached != key);
         if stale {
-            // Drop the stale entry before computing: if `default_layout`
-            // panics, the memo is left invalid (`None`) instead of retaining
-            // a superseded layout whose key a later document state could
-            // revert-match. The next call always recomputes.
-            self.entry = None;
-            let computed = default_layout(document);
-            self.entry = Some((key, computed));
+            // Take the superseded entry before computing so a panic leaves the
+            // memo invalid (`None`) instead of retaining a layout whose key a
+            // later state could revert-match; the vectors themselves are reused,
+            // since `compute_with` overwrites every field.
+            let mut layout = self
+                .entry
+                .take()
+                .map_or_else(flamewm_render_core::LayoutResult::default, |(_, layout)| {
+                    layout
+                });
+            default_layout_into(document, &mut layout);
+            self.entry = Some((key, layout));
         }
         &self.entry.as_ref().expect("layout memo was just filled").1
     }

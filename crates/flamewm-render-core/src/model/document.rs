@@ -246,6 +246,29 @@ struct LayoutMemo {
     layout: LayoutResult,
 }
 
+/// Compact classification of what a batch of mutations changed, reported by the document
+/// (the canonical owner of the change counters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutChange {
+    /// No tracked change at all.
+    Unchanged,
+    /// Paint-only change: retained layout is still valid.
+    Paint,
+    /// Isolated geometry change: retained layout can be patched in place.
+    Geometry,
+    /// Layout-affecting change: a full compute is required.
+    Structure,
+}
+
+/// Snapshot of the change counters, taken before a batch of mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeMark {
+    revision: u64,
+    layout_revision: u64,
+    geometry_revision: u64,
+    font_revision: u64,
+}
+
 /// Exact snapshot of every document-owned input that changes text metrics: the global font
 /// family, size offset, bold default and UI scale, plus each per-element text family slot
 /// (requested name and resolved family). The setters for the family inputs do not bump
@@ -490,6 +513,36 @@ impl RuntimeDocument {
         self.revision
     }
 
+    /// Snapshots the change counters before a batch of mutations; pair with
+    /// [`Self::change_since`].
+    #[must_use]
+    pub fn change_mark(&self) -> ChangeMark {
+        ChangeMark {
+            revision: self.revision,
+            layout_revision: self.layout_revision,
+            geometry_revision: self.geometry_revision,
+            font_revision: self.font_revision,
+        }
+    }
+
+    /// Classifies the tracked mutations since `mark`. The document is the canonical owner of
+    /// these counters, so callers keep one invalidation rule instead of re-deriving it from
+    /// individual revisions. `Structure` also covers font changes: they move text metrics
+    /// without necessarily bumping `layout_revision`.
+    #[must_use]
+    pub fn change_since(&self, mark: ChangeMark) -> LayoutChange {
+        if self.layout_revision != mark.layout_revision || self.font_revision != mark.font_revision
+        {
+            LayoutChange::Structure
+        } else if self.geometry_revision != mark.geometry_revision {
+            LayoutChange::Geometry
+        } else if self.revision != mark.revision {
+            LayoutChange::Paint
+        } else {
+            LayoutChange::Unchanged
+        }
+    }
+
     /// Starts this document's change counters past `previous`, so revision-keyed caches cannot
     /// match a document that replaced `previous` in the same window.
     pub fn continue_counters_from(&mut self, previous: &Self) {
@@ -626,15 +679,20 @@ impl RuntimeDocument {
             let hit = fonts_match && memo.as_ref().is_some_and(|memo| memo.key == key);
             if !hit {
                 let font_layout_state = self.font_layout_state();
-                *memo = Some(LayoutMemo {
-                    key,
-                    layout: crate::layout::LayoutEngine::compute(
-                        self,
-                        viewport.0,
-                        viewport.1,
-                        crate::InteractionState::default(),
-                    ),
-                });
+                // Reuse the superseded layout's vectors: `compute_with` overwrites every
+                // field, so the result is identical while boxes/contents/z-order keep
+                // their capacity across recomputes.
+                let mut layout = memo
+                    .take()
+                    .map_or_else(LayoutResult::default, |memo| memo.layout);
+                crate::layout::LayoutEngine::compute_with(
+                    self,
+                    viewport.0,
+                    viewport.1,
+                    crate::InteractionState::default(),
+                    &mut layout,
+                );
+                *memo = Some(LayoutMemo { key, layout });
                 *self.layout_font_state.borrow_mut() = Some(font_layout_state);
             }
         }
