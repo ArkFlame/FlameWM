@@ -1079,8 +1079,32 @@ pub fn run() -> Result<(), String> {
                 }
             }
             while let Ok(message) = result_rx.try_recv() {
-                app.message = message;
-                changed = true;
+                // Per-kind staleness at this drain. Action results are
+                // ungated: they report an operation this worker actually
+                // executed, the worker-local pending queue dies with its
+                // generation, and only results already flushed to this
+                // shared channel survive — truthful whenever applied, and
+                // carrying no generation tag to gate on. The terminal
+                // `SAMPLER_UNAVAILABLE` report is gated like the
+                // notice-clear above: a producer sets the terminal latch
+                // before queueing it and then exits, so with a live handle
+                // held and the latch clear, a queued report cannot come
+                // from the live generation — it is a dead generation's,
+                // flushed to the shared channel before its death and
+                // drained only after a respawn success above replaced it.
+                // Applying it would paint the dead sampler's verdict over
+                // live painting state. With no live handle, or the latch
+                // set, the report is current and applies as before; a
+                // live generation that later fails terminally queues its
+                // own report then. Statement-bound borrow, dropped before
+                // the assignment, per the scrutinee rule above.
+                let stale_terminal = message == SAMPLER_UNAVAILABLE
+                    && sampler_handle_wake.borrow().is_some()
+                    && !sampler_terminal_error_wake.load(Ordering::Relaxed);
+                if !stale_terminal {
+                    app.message = message;
+                    changed = true;
+                }
             }
             if changed {
                 app.paint(doc)?;
