@@ -157,6 +157,37 @@ pub(super) fn record_binding(target: IconTarget, name: &str, w: u32, h: u32, gen
     }
 }
 
+/// Validate-and-refresh in one lock: when the live binding already names this
+/// exact key (name, width, height) under `generation`, update only its view
+/// epoch in place and return `true`. This is the common projection case, so it
+/// avoids the second lock, the key `String` allocation and the map insert that
+/// `shows_key` + `record_binding` used to take. A miss returns `false` and
+/// leaves the binding untouched for the caller to paint and re-record.
+pub(super) fn refresh_binding(
+    target: IconTarget,
+    name: &str,
+    w: u32,
+    h: u32,
+    generation: u64,
+) -> bool {
+    let epoch = epoch_for_target(target);
+    let Ok(mut bindings) = bindings().lock() else {
+        return false;
+    };
+    let Some(binding) = bindings.get_mut(&(target, w)) else {
+        return false;
+    };
+    if binding.generation != generation
+        || binding.key.0 != name
+        || binding.key.1 != w
+        || binding.key.2 != h
+    {
+        return false;
+    }
+    binding.view_epoch = epoch;
+    true
+}
+
 /// Verify-then-apply one worker completion against the live binding.
 /// The caller inserts the raster into the icon cache first (cache is
 /// view-independent); this only gates node mutation. On match: mutates
@@ -177,17 +208,19 @@ pub fn apply_icon_result(
     if !target_in_range(target) {
         return Ok(false);
     }
-    let expected = IconBinding {
-        key: (name.to_owned(), w, h),
-        target,
-        generation,
-        view_epoch: epoch_for_target(target),
-    };
-    let matches = bindings()
-        .lock()
-        .ok()
-        .and_then(|bindings| bindings.get(&(target, w)).cloned())
-        .is_some_and(|current| current == expected);
+    let expected_epoch = epoch_for_target(target);
+    // Compare the live binding field by field: no per-result key allocation and
+    // no full binding clone just to test equality.
+    let matches = bindings().lock().ok().is_some_and(|bindings| {
+        bindings.get(&(target, w)).is_some_and(|current| {
+            current.target == target
+                && current.generation == generation
+                && current.view_epoch == expected_epoch
+                && current.key.0 == name
+                && current.key.1 == w
+                && current.key.2 == h
+        })
+    });
     if !matches {
         stale_counter().increment();
         return Ok(false);
@@ -311,16 +344,18 @@ pub(crate) fn schedule_visible_reporting_cache(
     h: u32,
 ) -> Result<bool, String> {
     if let Some(hit) = cached_image(name, w, h) {
-        if !loader
-            .as_deref()
-            .is_some_and(|loader| shows_key(target, name, w, h, loader.generation()))
-        {
+        let generation = loader.as_deref().map(IconLoader::generation);
+        // One lock proves the key current and refreshes its view epoch. Only a
+        // changed key needs the paint and the full re-record below.
+        let current =
+            generation.is_some_and(|generation| refresh_binding(target, name, w, h, generation));
+        if !current {
             paint_raster(document, icon_id, hit)?;
-        }
-        // The node now shows this key: bind it so a late completion for an
-        // earlier key cannot overwrite it.
-        if let Some(loader) = loader.as_deref_mut() {
-            record_binding(target, name, w, h, loader.generation());
+            // The node now shows this key: bind it so a late completion for an
+            // earlier key cannot overwrite it.
+            if let Some(generation) = generation {
+                record_binding(target, name, w, h, generation);
+            }
         }
         return Ok(true);
     }
@@ -337,8 +372,8 @@ pub(crate) fn schedule_visible_reporting_cache(
     // returning so a completion for an unchanged row remains applicable.
     if let Some(loader) = loader.as_deref_mut() {
         let generation = loader.generation();
-        if loader.is_pending(target, name, w, h) && shows_key(target, name, w, h, generation) {
-            record_binding(target, name, w, h, generation);
+        if loader.is_pending(target, name, w, h) && refresh_binding(target, name, w, h, generation)
+        {
             return Ok(false);
         }
     }
