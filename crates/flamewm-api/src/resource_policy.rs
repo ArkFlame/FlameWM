@@ -460,6 +460,7 @@ impl Policy {
                     deadline = Some(deadline.map_or(due, |previous| previous.min(due)));
                 }
                 target.class = old.class;
+                target.cap_eligible &= target.class == PriorityClass::Background;
             }
         }
         self.current = desired.units.clone();
