@@ -1,4 +1,5 @@
 use super::raw_keys::is_escape_chord;
+use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
@@ -619,7 +620,7 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn.map_window(client.frame)?;
             }
             if let Some(state) = self.clients.get_mut(&event.window) {
-                state.frame_mapped = true;
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
             }
             if !already_mapped_visible {
                 self.request_client_list_publish();
@@ -752,7 +753,7 @@ impl<C: Connection> Wm<'_, C> {
             // visibility delta would skip a remap (and its publish) forever.
             // Clearing a just-remapped frame only costs one extra map/publish.
             if window != client_id && client.frame == window {
-                client.frame_mapped = false;
+                set_frame_mapped(client, false, FrameMapReason::ExpectedUnmap);
             }
             return Ok(());
         }
@@ -762,7 +763,7 @@ impl<C: Connection> Wm<'_, C> {
             && let Some(state) = self.clients.get_mut(&client_id)
             && state.frame == window
         {
-            state.frame_mapped = false;
+            set_frame_mapped(state, false, FrameMapReason::ExternalUnmap);
         }
         self.cancel_open_for(client_id)?;
         if window == client_id {

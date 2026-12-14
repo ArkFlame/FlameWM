@@ -1,3 +1,4 @@
+use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 
 impl<C: Connection> Wm<'_, C> {
@@ -78,8 +79,7 @@ impl<C: Connection> Wm<'_, C> {
         if hide {
             self.conn.unmap_window(frame).map_err(|e| e.to_string())?;
             if let Some(state) = self.clients.get_mut(&client) {
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
             self.conn.flush().map_err(|e| e.to_string())?;
         }
@@ -141,7 +141,7 @@ impl<C: Connection> Wm<'_, C> {
             Err(error) => {
                 if hide && self.conn.map_window(frame).is_ok() {
                     if let Some(state) = self.clients.get_mut(&client) {
-                        state.frame_mapped = true;
+                        set_frame_mapped(state, true, FrameMapReason::MapRequested);
                     }
                 }
                 return Err(error);
@@ -159,7 +159,7 @@ impl<C: Connection> Wm<'_, C> {
         if let Err(error) = overlay.paint(animation::overlay_t(0.0, mirrored)) {
             if hide && self.conn.map_window(frame).is_ok() {
                 if let Some(state) = self.clients.get_mut(&client) {
-                    state.frame_mapped = true;
+                    set_frame_mapped(state, true, FrameMapReason::MapRequested);
                 }
             }
             return Err(error);

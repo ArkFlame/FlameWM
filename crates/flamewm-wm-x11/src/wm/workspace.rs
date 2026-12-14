@@ -1,3 +1,4 @@
+use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use flamewm_api::workspace::MAX_WORKSPACES;
 
@@ -195,11 +196,10 @@ impl<C: Connection> Wm<'_, C> {
             changed = true;
             if should_map {
                 self.conn.map_window(state.frame)?;
-                state.frame_mapped = true;
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
             } else {
                 self.conn.unmap_window(state.frame)?;
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
         }
         workspace_counters().visibility.increment();
@@ -260,11 +260,10 @@ impl<C: Connection> Wm<'_, C> {
             };
             if should_map {
                 self.conn.map_window(state.frame)?;
-                state.frame_mapped = true;
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
             } else {
                 self.conn.unmap_window(state.frame)?;
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
         }
         Ok(())
@@ -284,11 +283,10 @@ impl<C: Connection> Wm<'_, C> {
         };
         if should_map {
             self.conn.map_window(state.frame)?;
-            state.frame_mapped = true;
+            set_frame_mapped(state, true, FrameMapReason::MapRequested);
         } else {
             self.conn.unmap_window(state.frame)?;
-            state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-            state.frame_mapped = false;
+            set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
         }
         self.release_hidden_active(client, visible)
     }
@@ -341,11 +339,10 @@ impl<C: Connection> Wm<'_, C> {
             let frame = state.frame;
             if should_map {
                 self.conn.map_window(frame)?;
-                state.frame_mapped = true;
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
             } else {
                 self.conn.unmap_window(frame)?;
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
         }
         Ok(())

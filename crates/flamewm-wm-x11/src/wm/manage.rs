@@ -1,3 +1,4 @@
+use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 
 impl<C: Connection> Wm<'_, C> {
@@ -600,6 +601,8 @@ impl<C: Connection> Wm<'_, C> {
             minimized: false,
             sticky: false,
             ignore_unmap: 1,
+            // Initialized Unmapped; every later change goes through
+            // `window_ops::set_frame_mapped`.
             frame_mapped: false,
             kind,
             hover_control: None,
@@ -687,7 +690,7 @@ impl<C: Connection> Wm<'_, C> {
         }
         self.conn.map_window(frame)?;
         if let Some(state) = self.clients.get_mut(&window) {
-            state.frame_mapped = true;
+            set_frame_mapped(state, true, FrameMapReason::MapRequested);
         }
         self.mark_windows();
         self.request_client_list_publish();

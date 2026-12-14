@@ -1,5 +1,57 @@
 use super::*;
 
+/// Why the frame's server-side mapped state changes. Every write to
+/// `ManagedClient::frame_mapped` in the WM modules goes through
+/// [`set_frame_mapped`], which keeps the expected-unmap count paired with the
+/// request that produced the notify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameMapReason {
+    /// A `MapWindow` request succeeded.
+    MapRequested,
+    /// An `UnmapWindow` request succeeded: exactly one `UnmapNotify` follows.
+    UnmapRequested,
+    /// The expected `UnmapNotify` arrived; its count was consumed by the caller.
+    ExpectedUnmap,
+    /// An `UnmapNotify` arrived with no expected count: the server withdrew the frame.
+    ExternalUnmap,
+    /// The frame is already unmapped and no request or notify is involved.
+    KnownUnmapped,
+}
+
+/// Single authority for `ManagedClient::frame_mapped`.
+///
+/// `UnmapRequested` adds the one `UnmapNotify` the WM must expect; it is the
+/// only place a count is added, so a stale count cannot outlive a request.
+/// `MapRequested` is idempotent because a repeat `MapRequest` for an
+/// already-mapped frame still issues `MapWindow`.
+pub(super) fn set_frame_mapped(state: &mut ManagedClient, mapped: bool, reason: FrameMapReason) {
+    if mapped {
+        debug_assert_eq!(
+            reason,
+            FrameMapReason::MapRequested,
+            "only a successful map request can mark a frame mapped"
+        );
+        state.frame_mapped = true;
+        return;
+    }
+    match reason {
+        FrameMapReason::UnmapRequested => {
+            debug_assert!(
+                state.frame_mapped,
+                "unmapping an already-unmapped frame would strand an ignore_unmap count"
+            );
+            state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+        }
+        FrameMapReason::ExpectedUnmap
+        | FrameMapReason::ExternalUnmap
+        | FrameMapReason::KnownUnmapped => {}
+        FrameMapReason::MapRequested => {
+            debug_assert!(mapped, "a map request cannot clear frame_mapped");
+        }
+    }
+    state.frame_mapped = false;
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn focus(&mut self, client: Window) -> Result<(), ReplyError> {
         self.focus_with_stacking(client, true)
@@ -235,8 +287,7 @@ impl<C: Connection> Wm<'_, C> {
             }
             if state.frame_mapped {
                 self.conn.unmap_window(state.frame)?;
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
             state.minimized = true;
         }
@@ -329,10 +380,10 @@ impl<C: Connection> Wm<'_, C> {
         if visible {
             self.conn.map_window(frame)?;
             if let Some(state) = self.clients.get_mut(&client) {
-                state.frame_mapped = true;
+                set_frame_mapped(state, true, FrameMapReason::MapRequested);
             }
         } else if let Some(state) = self.clients.get_mut(&client) {
-            state.frame_mapped = false;
+            set_frame_mapped(state, false, FrameMapReason::KnownUnmapped);
         }
         if let Some(state) = self.clients.get_mut(&client) {
             state.minimized = false;

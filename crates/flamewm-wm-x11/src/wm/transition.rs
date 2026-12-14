@@ -1,3 +1,4 @@
+use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 
 /// Frame geometry (root `x, y, w, h`) an overlay was frozen at when it started to linger.
@@ -123,8 +124,7 @@ impl<C: Connection> Wm<'_, C> {
             {
                 let frame = state.frame;
                 self.conn.unmap_window(frame)?;
-                state.ignore_unmap = state.ignore_unmap.saturating_add(1);
-                state.frame_mapped = false;
+                set_frame_mapped(state, false, FrameMapReason::UnmapRequested);
             }
         }
         Ok(true)
@@ -182,7 +182,7 @@ impl<C: Connection> Wm<'_, C> {
             }
             let frame = state.frame;
             self.conn.map_window(frame)?;
-            state.frame_mapped = true;
+            set_frame_mapped(state, true, FrameMapReason::MapRequested);
         }
         Ok(())
     }
