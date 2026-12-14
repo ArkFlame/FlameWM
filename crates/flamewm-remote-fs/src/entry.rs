@@ -88,9 +88,29 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str) -> Option<Entry>
     // Only symlinks carry a ` -> target` suffix; scanning every file name for it costs time on
     // large listings for nothing.
     let (name, link_target) = if kind == Kind::Symlink {
-        match name_raw.split_once(" -> ") {
-            Some((n, t)) => (n, Some(t.to_string())),
-            None => (name_raw, None),
+        // Neither the name nor the target is escaped by `ls` here (the client sends no
+        // `--quoting-style` and sets no `QUOTING_STYLE`, so names pass through raw), and either
+        // side may itself contain ` -> `: with no known name (unlike the stat path) a fixed
+        // first- or last-split is wrong for one of those. But `ls` reports a symlink's size as
+        // the byte length of its target, and distinct splits give distinct target lengths, so
+        // at most one split can match `size`. Pick that one; when none matches (a server
+        // reporting some other size) keep the historical first-split reading.
+        let mut chosen = None;
+        let mut start = 0;
+        while let Some(rel) = name_raw[start..].find(" -> ") {
+            let idx = start + rel;
+            if name_raw[idx + 4..].len() as u64 == size {
+                chosen = Some(idx);
+                break;
+            }
+            start = idx + 1;
+        }
+        match chosen {
+            Some(idx) => (&name_raw[..idx], Some(name_raw[idx + 4..].to_string())),
+            None => match name_raw.split_once(" -> ") {
+                Some((n, t)) => (n, Some(t.to_string())),
+                None => (name_raw, None),
+            },
         }
     } else {
         (name_raw, None)
