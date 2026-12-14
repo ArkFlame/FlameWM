@@ -642,9 +642,21 @@ impl SurfaceRuntime {
         surface: SurfaceHandle,
         apply: impl FnOnce(&mut UiDocumentView<'_>) -> Result<R, String>,
     ) -> Result<R, UiBackendError> {
-        let result = {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let document = self.document_mut(surface)?;
-            apply(&mut UiDocumentView::from_runtime(document, None))
+            Ok(apply(&mut UiDocumentView::from_runtime(document, None)))
+        }));
+        let result = match caught {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => return Err(error),
+            Err(payload) => {
+                // A panic after direct-field mutation unwinds past both
+                // arms below, so drop the memo here before resuming it:
+                // liveness was proved by `document_mut` at entry, hence
+                // the Ok arm's live-branch remove with no probe.
+                self.layout_memos.remove(&surface);
+                std::panic::resume_unwind(payload)
+            }
         };
         match result {
             Ok(value) => {
