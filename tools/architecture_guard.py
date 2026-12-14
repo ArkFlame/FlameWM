@@ -654,6 +654,14 @@ def j11_violations(root):
                 and "pub fn scene_for" in chrome_runtime
                 and "pub fn paint_cached" in chrome_runtime
             )
+            or (
+                # Typed paint wrappers (V25-03aa): same frame-engine owner,
+                # ReplyError-typed instead of String errors.
+                "runtime.scene_for" in chrome_body
+                and "runtime.paint_cached_typed" in chrome_body
+                and "pub fn scene_for" in chrome_runtime
+                and "fn paint_cached_typed" in chrome_runtime
+            )
         ):
             found.add((J11_FRAME_PATH_OWNER, "j11-g06-renderer-frame-path"))
     # J11-G07: retention cleanup defaults opt-out-on (checked in tools).
