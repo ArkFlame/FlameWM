@@ -774,10 +774,9 @@ impl X11App {
         unsafe { self.bind_presented_backbuffer_as_window_background()? };
         self.presented_size = Some((self.width, self.height));
         if self.role == X11WindowRole::Desktop {
-            // Incremental strips (cursor, marquee, selection toggles) repaint the same
-            // framebuffer in place; they must not publish a new desktop frame serial.
-            let incremental = matches!(&used, RedrawPlan::Region(_));
-            unsafe { self.publish_desktop_frame(incremental) };
+            // Repaints into the same framebuffer (incremental strips or a full repaint) must
+            // not publish a new desktop frame serial; the identity gate decides inside.
+            unsafe { self.publish_desktop_frame() };
         }
         // Single shape per changed frame, from retained commands.
         {

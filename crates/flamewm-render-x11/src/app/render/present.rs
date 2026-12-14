@@ -83,10 +83,12 @@ impl X11App {
     }
 
     /// Publishes the presented desktop frame on the root ([`crate::backdrop::DESKTOP_FRAME_PROPERTY`])
-    /// with the next present serial. A cursor, hover, marquee or selection-only repaint uses the
-    /// same backbuffer, origin and size: readers already hold that framebuffer, so no property is
-    /// written and no serial is burned. Only a new pixmap, move or resize publishes again.
-    pub(super) unsafe fn publish_desktop_frame(&mut self, incremental: bool) {
+    /// with the next present serial only when the payload identity (backbuffer, origin, size)
+    /// changed: a first publish, a new pixmap, a move or a resize. A cursor, hover, marquee or
+    /// selection-only repaint uses the same backbuffer, origin and size, so readers already hold
+    /// that framebuffer: no property is written and no serial is burned, whether the repaint was
+    /// incremental or full.
+    pub(super) unsafe fn publish_desktop_frame(&mut self) {
         // The root origin is queried on every publish: the desktop can move (XMoveResizeWindow)
         // without its backbuffer or size changing, and readers would then sample the wrong rect.
         let root = unsafe { XRootWindow(self.display, self.screen) };
@@ -115,9 +117,7 @@ impl X11App {
             }
         };
         let identity = (self.backbuffer, x, y, self.width, self.height);
-        if incremental
-            && !desktop_frame_identity_changed(self.published_desktop_frame_identity, identity)
-        {
+        if !desktop_frame_identity_changed(self.published_desktop_frame_identity, identity) {
             return;
         }
         let serial = self
