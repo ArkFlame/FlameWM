@@ -63,7 +63,27 @@ pub(crate) fn open_request(
     }
     let present_start = std::time::Instant::now();
     let _present = crate::runtime::shell_span("shell.quick.present").start();
-    present(runtime, surface).map_err(OpenFailure::refused)?;
+    // `present` maps the window before its last fallible turns (raise/present/flush),
+    // so an error can leave a mapped surface with `shown == false` and no open record.
+    // Roll it back exactly like a refused grab instead of leaking a stuck popup.
+    if let Err(error) = present(runtime, surface) {
+        drop(_present);
+        let rolled_back = match close_helper(runtime, surface) {
+            Ok(()) => true,
+            Err(close_error) => {
+                eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");
+                false
+            }
+        };
+        match surfaces.open {
+            Some(kind) if kind != request.kind => {}
+            _ => surfaces.open = None,
+        }
+        return Err(OpenFailure {
+            reason: error.to_string(),
+            rolled_back,
+        });
+    }
     let present_elapsed = present_start.elapsed();
     drop(_present);
     // DEBUG-ONLY: one observed root-rect probe after present. Normal mode
