@@ -292,19 +292,47 @@ pub fn run_pkexec(fix: Fix, path: &Path) -> Result<String, String> {
     let (uid, gid) = current_ids();
     let argv = pkexec_args(fix, path, uid, gid);
     let (program, rest) = argv.split_first().ok_or("empty command")?;
-    let status = Command::new(program)
+    let output = Command::new(program)
         .args(rest)
-        .status()
-        .map_err(|e| format!("{}: {e}", fix.label()))?;
-    if status.success() {
+        // Keep the child's stdin as before: a text polkit agent, if one is in use, prompts there.
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("{} could not start: {e}", fix.label()))?;
+    if output.status.success() {
         Ok(format!("{} done: {}", fix.label(), path.display()))
     } else {
         Err(format!(
-            "{} failed (exit {:?}): {}",
+            "{} failed for {}: {}",
             fix.label(),
-            status.code(),
-            path.display()
+            path.display(),
+            pkexec_failure(output.status.code(), &output.stderr)
         ))
+    }
+}
+
+/// One-line reason for a failed `pkexec` run. The helper's stderr is the only place the real cause
+/// appears ("Request dismissed", "Not authorized", a missing agent), so it is kept with control
+/// characters flattened and the text bounded. The exit code names the two documented cases: 126
+/// when authorization was refused or cancelled, 127 when pkexec or the command could not run.
+fn pkexec_failure(code: Option<i32>, stderr: &[u8]) -> String {
+    let detail: String = String::from_utf8_lossy(stderr)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let detail: String = detail.chars().take(240).collect();
+    let cause = match code {
+        Some(126) => Some("authentication was cancelled or not permitted"),
+        Some(127) => Some("pkexec or the command was not found"),
+        _ => None,
+    };
+    match (cause, detail.is_empty()) {
+        (Some(cause), true) => format!("{cause} (exit {code:?})"),
+        (Some(cause), false) => format!("{cause} (exit {code:?}): {detail}"),
+        (None, true) => format!("exit {code:?}"),
+        (None, false) => format!("exit {code:?}: {detail}"),
     }
 }
 
