@@ -148,14 +148,22 @@ mod popup_contract_tests {
     /// Real CSS intrinsic for each role. Start is the rail column: `.start-left-pane`
     /// (`width:255px`) with nine 32px category rows, the All Programs row and the 45px search
     /// field. The flyout is absolutely placed and the runtime projection widens the surface.
+    /// The popup roles reuse the sizes already owned by `flamewm-shell-core` where they
+    /// match the declaring document; the remaining values cite the document root directly.
     fn expected_intrinsic(role: PopupRole) -> Size {
         match role {
             PopupRole::Start => Size::new(255, 375),
-            PopupRole::Media => Size::new(310, 200),
-            PopupRole::Audio => Size::new(310, 220),
-            PopupRole::Network => Size::new(310, 260),
-            PopupRole::Calendar => Size::new(300, 320),
-            PopupRole::Battery => flamewm_shell_core::BATTERY_POPOVER_SIZE,
+            // ui/shell/flamewm.css:175 `.media-popup` width:276px height:80px.
+            PopupRole::Media => flamewm_shell_core::MEDIA_POPOVER_SIZE,
+            // ui/shell/audio.html:10 `.audio-popup` width:459px height:460px.
+            PopupRole::Audio => flamewm_shell_core::AUDIO_POPOVER_SIZE,
+            // ui/shell/network.html:9 `#wifi-popup` width:461px height:453px.
+            PopupRole::Network => flamewm_shell_core::NETWORK_POPOVER_SIZE,
+            // ui/shell/calendar.html:9 `#clock-popup` width:580px height:476px.
+            PopupRole::Calendar => Size::new(580, 476),
+            // ui/shell/battery.html:10 `.battery-popup` width:300px height:184px.
+            // `BATTERY_POPOVER_SIZE` (300x132) is stale and owns its own fix.
+            PopupRole::Battery => Size::new(300, 184),
             PopupRole::Weather => flamewm_shell_core::WEATHER_POPOVER_SIZE,
             PopupRole::Usage => flamewm_shell_core::USAGE_POPOVER_SIZE,
             PopupRole::Launcher | PopupRole::Clipboard => Size::new(600, 360),
