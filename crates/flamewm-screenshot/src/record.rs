@@ -39,6 +39,12 @@ pub struct Stats {
     pub written: u64,
     /// Frames discarded because the writer was busy, plus ticks skipped because capture was late.
     pub dropped: u64,
+    /// `stop` ended the final frame before it completed, so some of its bytes may
+    /// already be in the sink (or none, if stop landed before the first chunk): it is
+    /// excluded from `written`, and such a sink must be treated as mid-frame and dropped
+    /// (EOF discards the incomplete raw frame) rather than reused for another recording,
+    /// whose frames would start at the wrong offset.
+    pub truncated: bool,
 }
 
 pub fn frame_period(fps: u32) -> Duration {
@@ -119,7 +125,10 @@ fn write_frame(sink: &mut dyn Write, mut bytes: &[u8], stop: &AtomicBool) -> io:
 }
 
 /// Records for `duration` (or until `stop` is set) at `fps`. `make_source` runs on the worker
-/// thread, so a source may own a non-`Send` resource such as an X connection.
+/// thread, so a source may own a non-`Send` resource such as an X connection. A stop landing
+/// mid-frame leaves the bytes already written in the sink as a partial final frame: it is
+/// excluded from `Stats::written` and reported as `Stats::truncated`, and the caller must
+/// discard the sink instead of reusing it for another recording.
 pub fn run<S, F>(
     make_source: F,
     sink: &mut dyn Write,
@@ -213,6 +222,7 @@ where
         });
 
         let mut written = 0u64;
+        let mut truncated = false;
         let mut write_error = None;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -231,8 +241,13 @@ where
             permits.fetch_add(1, Ordering::SeqCst);
             match write_frame(sink, &frame.rgba, stop) {
                 // Stop landed mid-frame: drop the partial frame uncounted and unrecycled,
-                // matching the stop break above; the worker exits on the same flag.
-                Ok(false) => break,
+                // matching the stop break above; the worker exits on the same flag. Bytes
+                // already in the sink stay there, so flag the sink as mid-frame (`truncated`)
+                // instead of reporting a clean end the caller could reuse the sink after.
+                Ok(false) => {
+                    truncated = true;
+                    break;
+                }
                 Ok(true) => {}
                 Err(e) => {
                     write_error = Some(format!("encoder write failed: {e}"));
@@ -260,6 +275,7 @@ where
             captured,
             written,
             dropped,
+            truncated,
         })
     })
 }
