@@ -179,7 +179,6 @@ impl<'a> Engine<'a> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_node(
         &mut self,
         index: u32,
@@ -190,16 +189,32 @@ impl<'a> Engine<'a> {
         forced_w: Option<f32>,
         forced_h: Option<f32>,
     ) -> (f32, f32) {
-        let kind = self.document.document.nodes[index as usize].kind;
         let style = self.style(index);
+        self.layout_node_styled(index, x, y, avail_w, avail_h, forced_w, forced_h, &style)
+    }
+
+    /// [`layout_node`] with the caller's already-resolved style for `index`: each placement pass
+    /// resolves a child's style once and must not resolve it again inside the node walk.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_node_styled(
+        &mut self,
+        index: u32,
+        x: f32,
+        y: f32,
+        avail_w: f32,
+        avail_h: f32,
+        forced_w: Option<f32>,
+        forced_h: Option<f32>,
+        style: &Style,
+    ) -> (f32, f32) {
+        let kind = self.document.document.nodes[index as usize].kind;
         if style.display == Display::None {
             self.boxes[index as usize].rect = Rect::default();
             return (0.0, 0.0);
         }
 
         if kind == NodeKind::Text || kind == NodeKind::Image {
-            let (measured_w, measured_h) =
-                self.measure_node_styled(index, avail_w, avail_h, &style);
+            let (measured_w, measured_h) = self.measure_node_styled(index, avail_w, avail_h, style);
             let width =
                 forced_w.unwrap_or_else(|| style.width.resolve(avail_w).unwrap_or(measured_w));
             let height =
@@ -220,7 +235,7 @@ impl<'a> Engine<'a> {
         let measured = if explicit_width.is_some() && height.is_some() {
             (0.0, 0.0)
         } else {
-            self.measure_node_styled(index, avail_w, avail_h, &style)
+            self.measure_node_styled(index, avail_w, avail_h, style)
         };
         let mut width = explicit_width.unwrap_or(measured.0.min(avail_w));
         width = clamp_length(width, style.min_width, style.max_width, avail_w);
@@ -243,7 +258,7 @@ impl<'a> Engine<'a> {
                 children, content_x, content_y, content_w, content_h, style.gap,
             ),
             Display::Flex => {
-                self.layout_flex(children, content_x, content_y, content_w, content_h, &style)
+                self.layout_flex(children, content_x, content_y, content_w, content_h, style)
             }
         };
 
@@ -293,8 +308,15 @@ impl<'a> Engine<'a> {
             let child_w = (width - child_style.margin.horizontal()).max(0.0);
             let forced_w = child_style.width.resolve(width).or(Some(child_w));
             let forced_h = child_style.height.resolve(height);
-            let (actual_w, actual_h) = self.layout_node(
-                child, child_x, cursor_y, child_w, height, forced_w, forced_h,
+            let (actual_w, actual_h) = self.layout_node_styled(
+                child,
+                child_x,
+                cursor_y,
+                child_w,
+                height,
+                forced_w,
+                forced_h,
+                &child_style,
             );
             cursor_y += actual_h + child_style.margin.bottom;
             max_w = max_w.max(actual_w + child_style.margin.horizontal());
@@ -456,8 +478,16 @@ impl<'a> Engine<'a> {
             } else {
                 (x + cross_offset, y + cursor, Some(cross), Some(main))
             };
-            let (actual_w, actual_h) =
-                self.layout_node(child, child_x, child_y, width, height, forced_w, forced_h);
+            let (actual_w, actual_h) = self.layout_node_styled(
+                child,
+                child_x,
+                child_y,
+                width,
+                height,
+                forced_w,
+                forced_h,
+                &child_style,
+            );
             let actual_cross = if is_row { actual_h } else { actual_w };
             max_cross = max_cross.max(actual_cross + margin_cross_before + margin_cross_after);
             cursor += main + margin_main_after;
@@ -520,7 +550,7 @@ impl<'a> Engine<'a> {
                 .unwrap_or_else(|| right.map(|value| width - value - child_w).unwrap_or(0.0));
             let child_y = y + top
                 .unwrap_or_else(|| bottom.map(|value| height - value - child_h).unwrap_or(0.0));
-            self.layout_node(
+            self.layout_node_styled(
                 child,
                 child_x,
                 child_y,
@@ -528,6 +558,7 @@ impl<'a> Engine<'a> {
                 height,
                 Some(child_w),
                 Some(child_h),
+                &style,
             );
         }
     }
