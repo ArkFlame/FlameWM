@@ -1,7 +1,10 @@
 //! Off-thread decode and crop. One worker thread per viewer window blocks on its queue, so an idle
 //! viewer does no work. Loads run first, the latest viewport request runs next (older ones are
 //! dropped), and neighbour prefetches run last. Decoded images stay in a small cache keyed by
-//! path plus the file's mtime and length, so a file replaced on disk is re-decoded.
+//! path plus the file's mtime and length, so a file replaced on disk is re-decoded. A neighbour
+//! prefetch is only a bounded preview (longest edge [`PREFETCH_EDGE`]): it is never served as the
+//! active image, which is always decoded at full size when opened, so the background thread never
+//! builds a second full-size raster for an image the user may never visit.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -23,19 +26,28 @@ pub const MAX_PIXELS: u64 = flamewm_image_core::MAX_DECODE_PIXELS;
 /// Longest edge of a decoded raster. A 100 MP source would hold ~400 MiB of RGBA; decoding at
 /// this cap instead keeps one modest raster, without changing the natural size of small images.
 const MAX_DECODE_EDGE: u32 = 4096;
+/// Longest edge of a background neighbour preview. The preview only proves the neighbour opens
+/// quickly and warms its header/file stamp; at 512x512x4 it is at most ~1 MiB resident, against
+/// ~64 MiB for a full 4096-edge decode the user may never ask for.
+const PREFETCH_EDGE: u32 = 512;
 /// Decoded images kept: the current one and its two neighbours.
 const CACHE_SLOTS: usize = 3;
 
 /// Reduced decode dimensions from header dimensions, or `None` when the source is already within
-/// `MAX_DECODE_EDGE` and must be decoded at natural size so small images stay pixel-identical.
-fn decode_target(width: u64, height: u64) -> Option<(u32, u32)> {
+/// `edge` and must be decoded at natural size so small images stay pixel-identical.
+fn decode_target_at(width: u64, height: u64, edge: u32) -> Option<(u32, u32)> {
     let longest = width.max(height).max(1);
-    if longest <= u64::from(MAX_DECODE_EDGE) {
+    if longest <= u64::from(edge) {
         return None;
     }
-    let factor = f64::from(MAX_DECODE_EDGE) / longest as f64;
+    let factor = f64::from(edge) / longest as f64;
     let shrink = |edge: u64| ((edge as f64) * factor).round().max(1.0) as u32;
     Some((shrink(width), shrink(height)))
+}
+
+/// [`decode_target_at`] with the active-image cap ([`MAX_DECODE_EDGE`]).
+fn decode_target(width: u64, height: u64) -> Option<(u32, u32)> {
+    decode_target_at(width, height, MAX_DECODE_EDGE)
 }
 
 /// A visible part of the displayed image: top-left and size, in displayed-image pixels.
@@ -260,6 +272,27 @@ fn check_not_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
 /// A cancelled decode returns early, so a prefetch of an image the user has left never allocates
 /// its full raster.
 pub fn decode_file_until(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<RgbaImage, String> {
+    Ok(decode_file_bounded(path, cancelled, MAX_DECODE_EDGE)?.0)
+}
+
+/// A decode bounded to `edge`, for the prefetch thread. The returned flag is true only when the
+/// image was decoded at natural size (nothing was reduced), so only full-grade results may be
+/// served as the active image.
+pub type PreviewDecode = fn(&Path, &dyn Fn() -> bool) -> Result<(RgbaImage, bool), String>;
+
+fn decode_file_preview_until(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(RgbaImage, bool), String> {
+    decode_file_bounded(path, cancelled, PREFETCH_EDGE)
+}
+
+/// [`decode_file_until`] with the longest-edge cap `edge` instead of [`MAX_DECODE_EDGE`].
+fn decode_file_bounded(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    edge: u32,
+) -> Result<(RgbaImage, bool), String> {
     check_not_cancelled(cancelled)?;
     let meta = fs::metadata(path).map_err(|error| error.to_string())?;
     if !meta.is_file() {
@@ -282,17 +315,36 @@ pub fn decode_file_until(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Rg
     if declared.is_some_and(|(width, height)| width.saturating_mul(height) > MAX_PIXELS) {
         return Err("image has too many pixels to show".into());
     }
-    let reduced = declared.and_then(|(width, height)| decode_target(width, height));
+    let reduced = declared.and_then(|(width, height)| decode_target_at(width, height, edge));
     check_not_cancelled(cancelled)?;
-    let image = match reduced {
+    let (image, full) = match reduced {
         // Reduce at decode time: never build a full 100 MP RGBA just to scale it down afterwards.
-        Some((width, height)) => decode_bytes_at(&bytes, format, width, height, ScaleFilter::Area)?,
-        None => decode_bytes(&bytes, format)?,
+        Some((width, height)) => (
+            decode_bytes_at(&bytes, format, width, height, ScaleFilter::Area)?,
+            false,
+        ),
+        None => {
+            let natural = decode_bytes(&bytes, format)?;
+            if u64::from(natural.width) * u64::from(natural.height) > MAX_PIXELS {
+                return Err("image has too many pixels to show".into());
+            }
+            // No header dimensions (SVG, a malformed header): the natural decode is the only
+            // size source, so bound a preview by scaling it here rather than caching it whole.
+            if edge < MAX_DECODE_EDGE && natural.width.max(natural.height) > edge {
+                let (fit_w, fit_h) =
+                    flamewm_image_core::fit_within(natural.width, natural.height, edge, edge);
+                let scaled = scale_rgba(&natural, fit_w, fit_h, ScaleFilter::Area)
+                    .ok_or("requested size overflows")?;
+                (scaled, false)
+            } else {
+                (natural, true)
+            }
+        }
     };
     if u64::from(image.width) * u64::from(image.height) > MAX_PIXELS {
         return Err("image has too many pixels to show".into());
     }
-    Ok(image)
+    Ok((image, full))
 }
 
 /// Copies `rect` of a `display`-sized view of `base`, nearest-neighbour. `base` may be the source
@@ -377,6 +429,9 @@ struct Shared {
     /// Stamp of each cached path at decode time, longest-lived last with `cache`. Bounded
     /// together with `cache`: every eviction or retention below removes stamps in step.
     stamps: Vec<(PathBuf, FileStamp)>,
+    /// Cached paths holding only a bounded neighbour preview, not a full decode. Bounded
+    /// together with `cache`; a preview is discarded, never served, when its image is opened.
+    previews: Vec<PathBuf>,
     active: Option<PathBuf>,
     /// Bumped whenever the active image changes; an in-flight prefetch started under an older
     /// epoch is cancelled unless it now belongs to the active image.
@@ -415,9 +470,16 @@ impl Shared {
     fn remove(&mut self, path: &Path) {
         self.cache.retain(|(cached, _)| cached != path);
         self.stamps.retain(|(stamped, _)| stamped != path);
+        self.previews.retain(|preview| preview != path);
     }
 
     fn touch(&mut self, path: &Path, stamp: Option<FileStamp>) -> Option<Arc<RgbaImage>> {
+        // A preview is a thumbnail, not the image: drop it so the caller decodes at full size
+        // instead of showing a 512-edge raster at 100% zoom.
+        if self.previews.iter().any(|preview| preview == path) {
+            self.remove(path);
+            return None;
+        }
         if !self.fresh(path, stamp) {
             self.remove(path);
             return None;
@@ -430,7 +492,29 @@ impl Shared {
     }
 
     fn insert(&mut self, path: &Path, stamp: Option<FileStamp>, image: Arc<RgbaImage>) {
-        if self.cache.iter().any(|(cached, _)| cached == path) {
+        self.insert_graded(path, stamp, image, false);
+    }
+
+    /// Insert a neighbour preview. A full entry for the same path is never downgraded.
+    fn insert_preview(&mut self, path: &Path, stamp: Option<FileStamp>, image: Arc<RgbaImage>) {
+        self.insert_graded(path, stamp, image, true);
+    }
+
+    fn insert_graded(
+        &mut self,
+        path: &Path,
+        stamp: Option<FileStamp>,
+        image: Arc<RgbaImage>,
+        preview: bool,
+    ) {
+        let existing = self.cache.iter().position(|(cached, _)| cached == path);
+        if let Some(index) = existing {
+            let held_is_preview = self.previews.iter().any(|held| held == path);
+            // A full decode replaces a preview; a preview never replaces a full decode.
+            if held_is_preview && !preview {
+                self.cache[index].1 = image;
+                self.previews.retain(|held| held != path);
+            }
             if let Some(stamp) = stamp {
                 self.stamps.retain(|(stamped, _)| stamped != path);
                 self.stamps.push((path.to_path_buf(), stamp));
@@ -446,11 +530,15 @@ impl Shared {
                 Some(index) => {
                     let (evicted, _) = self.cache.remove(index);
                     self.stamps.retain(|(stamped, _)| *stamped != evicted);
+                    self.previews.retain(|held| *held != evicted);
                 }
                 None => break,
             }
         }
         self.cache.push((path.to_path_buf(), image));
+        if preview {
+            self.previews.push(path.to_path_buf());
+        }
         if let Some(stamp) = stamp {
             self.stamps.push((path.to_path_buf(), stamp));
         }
@@ -471,6 +559,13 @@ impl Worker {
     /// Starts the prefetch thread. It blocks on the queue while idle, so an idle viewer does no work.
     #[must_use]
     pub fn new(decode: Decode) -> Self {
+        Self::with_preview(decode, None)
+    }
+
+    /// [`Self::new`] with a bounded preview decoder for neighbour prefetches. `None` keeps the
+    /// legacy full-decode prefetch (tests inject gated decoders through it).
+    #[must_use]
+    pub fn with_preview(decode: Decode, preview: Option<PreviewDecode>) -> Self {
         let shared: SharedState = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let prefetch_state = Arc::clone(&shared);
         // Without the thread, prefetch is skipped: a neighbour is then decoded when it is opened.
@@ -478,7 +573,7 @@ impl Worker {
             .name("flamewm-imageviewer-prefetch".into())
             .spawn(move || {
                 flamewm_integrations_linux::background::lower_current_thread();
-                prefetch_loop(&prefetch_state, decode);
+                prefetch_loop(&prefetch_state, decode, preview);
             });
         Self {
             shared,
@@ -497,6 +592,7 @@ impl Worker {
             // A large decoded image must not stay resident after the user navigates on.
             state.cache.retain(|(cached, _)| cached == path);
             state.stamps.retain(|(stamped, _)| stamped == path);
+            state.previews.retain(|preview| preview == path);
             state.epoch += 1;
             self.reduced = None;
         }
@@ -580,7 +676,7 @@ fn prefetch_cancelled(state: &Mutex<Shared>, path: &Path, epoch: u64) -> bool {
 /// Prefetch thread body. A decode runs to completion once started, so a `Load` never waits for a
 /// queued prefetch; it waits only for the decode of the very image it asks for. Cancellation is
 /// cooperative: a prefetch of an image the user has navigated away from stops at its next stage.
-fn prefetch_loop(shared: &SharedState, decode: Decode) {
+fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDecode>) {
     let (state, ready) = &**shared;
     loop {
         let mut guard = lock(state);
@@ -603,11 +699,23 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
         let epoch = guard.epoch;
         drop(guard);
         // A prefetch that fails or is cancelled is silent: the image is decoded again when opened.
-        let decoded = decode(&path, &|| prefetch_cancelled(state, &path, epoch));
+        // With a preview decoder the background thread only builds a bounded thumbnail; a result
+        // decoded at natural size is full-grade and may be served directly.
+        let decoded = match preview {
+            Some(decode_preview) => {
+                decode_preview(&path, &|| prefetch_cancelled(state, &path, epoch))
+            }
+            None => decode(&path, &|| prefetch_cancelled(state, &path, epoch))
+                .map(|image| (image, true)),
+        };
         let mut guard = lock(state);
         guard.decoding = None;
-        if let Ok(image) = decoded {
-            guard.insert(&path, stamp, Arc::new(image));
+        if let Ok((image, full)) = decoded {
+            if full {
+                guard.insert(&path, stamp, Arc::new(image));
+            } else {
+                guard.insert_preview(&path, stamp, Arc::new(image));
+            }
         }
         ready.notify_all();
     }
@@ -615,7 +723,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
 
 /// Worker loop. Returns when the UI side drops its sender.
 pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream) {
-    let mut worker = Worker::new(decode_file_until);
+    let mut worker = Worker::with_preview(decode_file_until, Some(decode_file_preview_until));
     let mut load: Option<Job> = None;
     let mut view: Option<Job> = None;
     let mut listing: Option<PathBuf> = None;
