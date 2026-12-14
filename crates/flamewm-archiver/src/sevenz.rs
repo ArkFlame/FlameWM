@@ -200,14 +200,38 @@ fn run_capped(
     }
     let mut child = cmd.spawn()?;
     let pipes_closed = Arc::new(AtomicBool::new(false));
-    let stdout = child.stdout.take().map(|pipe| {
-        set_nonblocking(&pipe);
-        drain_closed(pipe, stdout_cap, Arc::clone(&pipes_closed))
-    });
-    let stderr = child.stderr.take().map(|pipe| {
-        set_nonblocking(&pipe);
-        drain_closed(pipe, STDERR_CAP, Arc::clone(&pipes_closed))
-    });
+    // The child exists before any thread here, so a drain-thread spawn failure must kill and
+    // reap it (and join a drain already started) instead of unwinding past it detached.
+    let stdout = match child.stdout.take() {
+        Some(pipe) => {
+            set_nonblocking(&pipe);
+            match try_drain_closed(pipe, stdout_cap, Arc::clone(&pipes_closed)) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ArchiveError::Io(err));
+                }
+            }
+        }
+        None => None,
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => {
+            set_nonblocking(&pipe);
+            match try_drain_closed(pipe, STDERR_CAP, Arc::clone(&pipes_closed)) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    pipes_closed.store(true, Ordering::Release);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout.and_then(|h| h.join().ok());
+                    return Err(ArchiveError::Io(err));
+                }
+            }
+        }
+        None => None,
+    };
     let mut wait = POLL_FIRST;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -259,11 +283,24 @@ pub(crate) fn drain<R: Read + Send + 'static>(pipe: R, cap: usize) -> JoinHandle
 /// inheriting the write end may never deliver. Buffered data is read first, so flagging closed
 /// after the child exits never truncates what the child itself wrote.
 fn drain_closed<R: Read + Send + 'static>(
-    mut pipe: R,
+    pipe: R,
     cap: usize,
     closed: Arc<AtomicBool>,
 ) -> JoinHandle<Captured> {
-    thread::spawn(move || {
+    try_drain_closed(pipe, cap, closed).expect("spawn drain thread")
+}
+
+/// Fallible [`drain_closed`] for the child-spawn sites: `thread::spawn` panics when the OS
+/// refuses a thread, which would unwind past a live child (its `Child` drop neither kills nor
+/// reaps it) and detach any drain already started. Callers instead kill and reap the child,
+/// flag the pipes closed, and join the drain that did start; on failure the closure (and its
+/// pipe) is dropped here.
+fn try_drain_closed<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+    closed: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<Captured>> {
+    thread::Builder::new().spawn(move || {
         let mut captured = Captured::default();
         let mut chunk = vec![0u8; PIPE_CHUNK];
         loop {
@@ -321,10 +358,22 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         .stderr(Stdio::piped())
         .spawn()?;
     let stderr_closed = Arc::new(AtomicBool::new(false));
-    let stderr = child.stderr.take().map(|pipe| {
-        set_nonblocking(&pipe);
-        drain_closed(pipe, STDERR_CAP, Arc::clone(&stderr_closed))
-    });
+    // As in `run_capped`: the child precedes every thread, so a thread-spawn failure kills and
+    // reaps it and joins any drain already started rather than unwinding past it detached.
+    let stderr = match child.stderr.take() {
+        Some(pipe) => {
+            set_nonblocking(&pipe);
+            match try_drain_closed(pipe, STDERR_CAP, Arc::clone(&stderr_closed)) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ArchiveError::Io(err));
+                }
+            }
+        }
+        None => None,
+    };
     let stdout = child.stdout.take().expect("stdout was piped");
     set_nonblocking(&stdout);
     // Set by the collector once the child has exited and a grace poll has passed without `Done`
@@ -334,7 +383,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     let reader_flag = Arc::clone(&reader_closed);
     let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
     let reader_tx = tx.clone();
-    let reader = thread::spawn(move || {
+    let reader = match thread::Builder::new().spawn(move || {
         // A panic in the parser must surface as a `Failed` event (hence an `ArchiveError` at the
         // collector), not as default-hook stderr noise plus a bare disconnect. Under the release
         // profile (`panic = "abort"` in the workspace `Cargo.toml`) a panic aborts before this
@@ -438,7 +487,18 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         if panicked {
             let _ = tx.send(ListingLine::Failed);
         }
-    });
+    }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            // The failed closure dropped `stdout`/`tx`. Flag the stderr drain closed, then
+            // kill and reap before joining it, mirroring the collector's failure arms below.
+            stderr_closed.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr.and_then(|h| h.join().ok());
+            return Err(ArchiveError::Io(err));
+        }
+    };
     let mut entries: Vec<Entry> = Vec::new();
     let mut failure: Option<ArchiveError> = None;
     let mut wait = POLL_FIRST;
