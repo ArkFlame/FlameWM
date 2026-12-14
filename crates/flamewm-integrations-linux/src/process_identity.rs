@@ -269,6 +269,13 @@ pub fn launcher_scope(pid: i32) -> Option<(String, String)> {
 }
 
 /// The verified launcher unit of a process, or `None` when its membership is unproven.
+///
+/// `generation` is always zero because this module reads no unit-incarnation identity: there is
+/// no systemd invocation id and the cgroup path is not stat'd, so any nonzero value would be
+/// invented rather than observed. Reuse of a launcher scope is instead bounded by its name,
+/// `flamewm-app-<compositor pid>-<sequence>.scope`, plus the exact unified cgroup path: a name can
+/// recur only after the compositor pid wraps within one boot. Consumers that need to tell two
+/// incarnations apart must not rely on `generation`; they must compare a live incarnation fact.
 #[must_use]
 pub fn window_unit(pid: i32) -> Option<UnitId> {
     launcher_scope(pid).map(|(unit, cgroup_identity)| UnitId {
