@@ -158,13 +158,40 @@ pub(crate) fn claim_tick(pending: &std::sync::atomic::AtomicBool) -> bool {
     !pending.swap(true, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Sends one result and wakes the UI. Returns false when the UI result channel is gone, so a
+/// worker can stop instead of finishing work nobody will ever see.
 pub(crate) fn send_wake(
     wake: &mut UnixStream,
     result: &Sender<WorkerResult>,
     message: WorkerResult,
-) {
-    if result.send(message).is_ok() {
+) -> bool {
+    let sent = result.send(message).is_ok();
+    if sent {
         wake_byte(wake);
+    }
+    sent
+}
+
+/// Builds the reporter sink: sends each accepted snapshot to the UI and wakes it. `cancel`, when
+/// given, is cancelled once the UI result channel is gone, so the job stops instead of running on
+/// for a closed window.
+fn snapshot_sink_impl(
+    result: &Sender<WorkerResult>,
+    wake: &UnixStream,
+    cancel: Option<&CancellationToken>,
+) -> impl FnMut(Snapshot) + Send + 'static {
+    let (result, wake, cancel) = (result.clone(), wake.try_clone().ok(), cancel.cloned());
+    move |snapshot: Snapshot| {
+        if result
+            .send(WorkerResult::Progress(Box::new(snapshot)))
+            .is_err()
+        {
+            if let Some(cancel) = &cancel {
+                cancel.cancel();
+            }
+        } else if let Some(wake) = wake.as_ref() {
+            wake_byte(wake);
+        }
     }
 }
 
@@ -173,16 +200,16 @@ pub(crate) fn snapshot_sink(
     result: &Sender<WorkerResult>,
     wake: &UnixStream,
 ) -> impl FnMut(Snapshot) + Send + 'static {
-    let (result, wake) = (result.clone(), wake.try_clone().ok());
-    move |snapshot: Snapshot| {
-        if result
-            .send(WorkerResult::Progress(Box::new(snapshot)))
-            .is_ok()
-            && let Some(wake) = wake.as_ref()
-        {
-            wake_byte(wake);
-        }
-    }
+    snapshot_sink_impl(result, wake, None)
+}
+
+/// Like `snapshot_sink`, but a dropped UI cancels the job through its own token.
+pub(crate) fn snapshot_sink_cancellable(
+    result: &Sender<WorkerResult>,
+    wake: &UnixStream,
+    cancel: &CancellationToken,
+) -> impl FnMut(Snapshot) + Send + 'static {
+    snapshot_sink_impl(result, wake, Some(cancel))
 }
 
 /// Counts the batch, then runs `body` with the terminal snapshot published from
@@ -294,14 +321,18 @@ pub(crate) fn scan_worker(
         let owed = changed.clone();
         let mut all = Vec::new();
         let mut first = true;
-        // A newer queued job cancels this scan and any metadata fill still running for it.
-        let mut newer_job = || {
-            if let Ok(newer) = rx.try_recv() {
+        // Set when a result could not be delivered: the UI is gone, so the scan stops at the next
+        // batch instead of reading a huge directory for nobody.
+        let mut dead = false;
+        // A newer queued job cancels this scan and any metadata fill still running for it. A
+        // disconnected queue means the explorer closed: cancel too, so the top `recv` returns.
+        let mut newer_job = || match rx.try_recv() {
+            Ok(newer) => {
                 next = Some(supersede_names(owed.clone(), newer));
                 true
-            } else {
-                false
             }
+            Err(mpsc::TryRecvError::Disconnected) => true,
+            Err(mpsc::TryRecvError::Empty) => false,
         };
         let streamed = list_directory_streamed_cancellable(
             &path,
@@ -312,7 +343,7 @@ pub(crate) fn scan_worker(
                 view::sort_entries(&mut batch, sort);
                 if stream {
                     all.extend(batch.iter().cloned());
-                    send_wake(
+                    let sent = send_wake(
                         &mut wake,
                         &result,
                         WorkerResult::ScanBatch {
@@ -323,10 +354,11 @@ pub(crate) fn scan_worker(
                         },
                     );
                     first = false;
+                    dead = !sent;
                 } else {
                     all.extend(batch);
                 }
-                true
+                !dead
             },
             &mut newer_job,
         );
@@ -353,7 +385,7 @@ pub(crate) fn scan_worker(
                         continue;
                     }
                     cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
-                    send_wake(
+                    if !send_wake(
                         &mut wake,
                         &result,
                         WorkerResult::Scanned {
@@ -361,9 +393,11 @@ pub(crate) fn scan_worker(
                             entries: Ok(all),
                             path,
                         },
-                    );
+                    ) {
+                        return;
+                    }
                 } else {
-                    send_wake(
+                    if !send_wake(
                         &mut wake,
                         &result,
                         WorkerResult::Scanned {
@@ -371,13 +405,15 @@ pub(crate) fn scan_worker(
                             entries: Ok(all.clone()),
                             path: path.clone(),
                         },
-                    );
+                    ) {
+                        return;
+                    }
                     // Visible-first: the window the UI last projected fills before the rest of the folder.
                     let filled = fill_entry_facts_cancellable(
                         &mut all,
                         visible_fact_window,
                         |facts| {
-                            send_wake(
+                            let sent = send_wake(
                                 &mut wake,
                                 &result,
                                 WorkerResult::Facts {
@@ -386,7 +422,8 @@ pub(crate) fn scan_worker(
                                     entries: facts,
                                 },
                             );
-                            true
+                            dead = !sent;
+                            sent
                         },
                         &mut newer_job,
                     );
@@ -394,17 +431,25 @@ pub(crate) fn scan_worker(
                     if filled {
                         cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
                     }
+                    if dead {
+                        return;
+                    }
                 }
             }
-            Err(error) => send_wake(
-                &mut wake,
-                &result,
-                WorkerResult::Scanned {
-                    generation,
-                    entries: Err(error),
-                    path,
-                },
-            ),
+            Err(error) => {
+                dead = !send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::Scanned {
+                        generation,
+                        entries: Err(error),
+                        path,
+                    },
+                );
+            }
+        }
+        if dead {
+            return;
         }
     }
 }
@@ -478,7 +523,7 @@ pub(crate) fn history_step(
 pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {
     for job in rx {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-            WorkerJob::Scan { .. } => {}
+            WorkerJob::Scan { .. } => true,
             WorkerJob::Transfer {
                 sources,
                 directory,
@@ -489,7 +534,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 let mut reporter = progress::Reporter::connected(
                     JobId::next(),
                     cancel.clone(),
-                    snapshot_sink(&result, &wake),
+                    snapshot_sink_cancellable(&result, &wake, &cancel),
                 );
                 reporter.announce(JobState::Counting);
                 let totals = if cancel.is_cancelled() {
@@ -512,7 +557,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         action: if move_it { "Moved" } else { "Copied" },
                         cut_sources: move_it.then_some(sources),
                     },
-                );
+                )
             }
             WorkerJob::Drop {
                 sources,
@@ -523,7 +568,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 let mut reporter = progress::Reporter::connected(
                     JobId::next(),
                     cancel.clone(),
-                    snapshot_sink(&result, &wake),
+                    snapshot_sink_cancellable(&result, &wake, &cancel),
                 );
                 reporter.announce(JobState::Counting);
                 let totals = if cancel.is_cancelled() {
@@ -546,7 +591,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         action: "Transferred",
                         cut_sources: None,
                     },
-                );
+                )
             }
             WorkerJob::Trash { paths } => {
                 let mut report = BatchReport::default();
@@ -568,7 +613,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         action: "Trashed",
                         cut_sources: None,
                     },
-                );
+                )
             }
             WorkerJob::Delete { paths } => {
                 // Permanent delete is only reached after the user confirms; nothing is journaled.
@@ -595,7 +640,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         action: "Deleted",
                         cut_sources: None,
                     },
-                );
+                )
             }
             WorkerJob::EmptyTrash { base } => {
                 let mut report = BatchReport::default();
@@ -613,7 +658,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         action: "Emptied Trash",
                         cut_sources: None,
                     },
-                );
+                )
             }
             WorkerJob::Restore { base, stored } => {
                 let found = trash::list(&base)
@@ -626,7 +671,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         .map_err(|e| e.to_string()),
                     None => Err("Item is no longer in the Trash".to_owned()),
                 };
-                send_wake(&mut wake, &result, WorkerResult::Completed(done));
+                send_wake(&mut wake, &result, WorkerResult::Completed(done))
             }
             WorkerJob::Create { directory } => {
                 let done = create_new_folder(&directory);
@@ -640,7 +685,7 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         done.map(|path| format!("Created {}", path.display()))
                             .map_err(|e| e.to_string()),
                     ),
-                );
+                )
             }
             WorkerJob::Rename { from, to } => {
                 let done = flamewm_desktop_core::file_actions::rename_entry_no_replace(&from, &to);
@@ -657,26 +702,37 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                         done.map(|()| "Renamed".to_owned())
                             .map_err(|e| e.to_string()),
                     ),
-                );
+                )
             }
             WorkerJob::Undo => {
                 let done = history_step(true, &mut trash_one);
-                send_wake(&mut wake, &result, WorkerResult::Completed(done));
+                send_wake(&mut wake, &result, WorkerResult::Completed(done))
             }
             WorkerJob::Redo => {
                 let done = history_step(false, &mut trash_one);
-                send_wake(&mut wake, &result, WorkerResult::Completed(done));
+                send_wake(&mut wake, &result, WorkerResult::Completed(done))
             }
-            WorkerJob::Remote { fs, op } => remote_job(&fs, op, &mut wake, &result),
+            WorkerJob::Remote { fs, op } => {
+                remote_job(&fs, op, &mut wake, &result);
+                true
+            }
         }));
-        if outcome.is_err() {
-            // A panicking job must not kill this worker or leave the UI busy forever: report the
-            // same terminal shape a failed job uses, then keep serving the queue.
-            send_wake(
-                &mut wake,
-                &result,
-                WorkerResult::Completed(Err("File worker stopped".to_owned())),
-            );
+        match outcome {
+            Ok(true) => {}
+            // The UI result channel is gone: no queued job can reach anyone, so stop instead of
+            // running work for a closed window.
+            Ok(false) => return,
+            Err(_) => {
+                // A panicking job must not kill this worker or leave the UI busy forever: report
+                // the same terminal shape a failed job uses, then keep serving the queue.
+                if !send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::Completed(Err("File worker stopped".to_owned())),
+                ) {
+                    return;
+                }
+            }
         }
     }
 }
