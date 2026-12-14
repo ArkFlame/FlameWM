@@ -115,10 +115,19 @@ impl LockState {
                 let delay = delay_after_failures(self.failures);
                 self.locked_until = (!delay.is_zero()).then(|| now + delay);
                 self.status = Status::Failed;
+                // PAM has already rejected this attempt, so retiring cached probes here
+                // cannot weaken the lock: the next attempt reprobes backend selection
+                // (kwallet, keyring, plugins) instead of reusing a decision that may have
+                // gone stale mid-session, e.g. a hardware key plugged in between retries.
+                // This runs once per completed attempt, bounded by the backoff above.
+                flamewm_session_core::invalidate_session_probes();
                 false
             }
             Outcome::Unavailable => {
                 self.status = Status::Unavailable;
+                // Same reprobe-on-next-attempt rule as `Denied`: an unavailable backend
+                // may become available (or the reverse) before the user retries.
+                flamewm_session_core::invalidate_session_probes();
                 false
             }
         }
