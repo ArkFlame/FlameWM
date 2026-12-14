@@ -85,6 +85,17 @@ pub struct TaskIconCache {
 /// unresponsive, skip-taskbar and attention; task id/app/kind/order; pinned
 /// apps; task progress; and the pressed slot. Borrowed comparison allocates
 /// nothing; the owned copy is built only when a changed pass commits.
+/// The shared taskbar factor is deliberately absent: it is derived only
+/// from this panel's height (`scale_for_height(panel.logical_size)`), so a
+/// height change arrives as `changed.panels`, whose geometry scope drops
+/// this key and bars the caller's skip before any pass reads the factor.
+/// In a non-geometry walk the scoped entry publishes this view's factor
+/// before task slots run, and the per-document `AppliedTasks.layout.scale`
+/// (compared by `applied_matches`) stores the factor each document was
+/// actually painted at, even when another panel's publish overwrote the
+/// global since. A global `factor_bits` here could not represent that:
+/// one key captured before the walk is committed to every panel document,
+/// whose heights (and therefore factors) may all differ.
 #[derive(Clone, PartialEq)]
 pub(crate) struct TaskCellsKey {
     windows: Vec<TaskWindowKey>,
