@@ -125,7 +125,8 @@ pub const GENERIC_APP_ICON: &str = "application-x-executable";
 /// Bound on visible requests waiting for worker queue capacity.
 const RETRY_CAP: usize = 64;
 /// Upper bound on coalesced in-flight keys per target. A slot holds a handful of name and size
-/// variants at once; the cap only bites if worker replies stall, and bounds the per-target `Vec`.
+/// variants at once; the cap only bites if worker replies stall, and bounds both the per-target
+/// `Vec` and the worker queue a repeated reprojection of an over-cap key could otherwise feed.
 const PENDING_PER_TARGET_CAP: usize = 32;
 /// Idle watch cadence. While the loader worker lives it re-checks the icon theme watch this often
 /// even with no request: a warm cache would otherwise check only on the next request, and an
@@ -220,14 +221,16 @@ impl PendingSet {
         })
     }
 
-    fn insert(&mut self, req: &IconRequest) {
+    /// Tracks `req` and returns `true`, or returns `false` when the target is at the cap. A cap
+    /// hit means the request must not be sent: the key is untracked, so its reply could not clear
+    /// it and every reprojection would enqueue another duplicate resolve for the same target.
+    fn insert(&mut self, req: &IconRequest) -> bool {
         let entries = self.by_target.entry(req.target).or_default();
         if entries.len() >= PENDING_PER_TARGET_CAP {
-            // Past the cap the key is not coalesced. Its reply still arrives and `remove` is a
-            // no-op for an absent key, so the only cost is one duplicate resolve.
-            return;
+            return false;
         }
         entries.push((req.name.clone(), req.width, req.height));
+        true
     }
 
     fn remove(&mut self, target: IconTarget, name: &str, width: u32, height: u32) {
@@ -485,10 +488,10 @@ impl IconLoader {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// Non-blocking request; queue-full and already-pending (target +
-    /// icon key) requests are dropped and counted. Pending dedupe keeps one
-    /// worker resolve per key; the result drain caches by key and marks only
-    /// dependent surfaces.
+    /// Non-blocking request; queue-full, already-pending (target + icon key)
+    /// and over-cap-target requests are dropped and counted. Pending dedupe
+    /// keeps one worker resolve per key; the result drain caches by key and
+    /// marks only dependent surfaces.
     pub fn request(&mut self, target: IconTarget, name: &str, width: u32, height: u32) {
         self.high_enqueued = self.high_enqueued.saturating_add(1);
         // Probe the pending set by reference: a repeated request for a still-visible slot is
@@ -498,7 +501,6 @@ impl IconLoader {
             self.coalesced = self.coalesced.saturating_add(1);
             return;
         }
-        flamewm_integrations_linux::icon_service::note_icon_request();
         let req = IconRequest {
             target,
             generation: self.generation,
@@ -506,7 +508,14 @@ impl IconLoader {
             width,
             height,
         };
-        self.pending.insert(&req);
+        if !self.pending.insert(&req) {
+            // The target already holds the cap in flight: dropping keeps the pending set (and so
+            // the worker queue) bounded. A queued sibling reply still reaches the caller through
+            // the binding/pending path, and this key is re-requested once a slot frees.
+            self.coalesced = self.coalesced.saturating_add(1);
+            return;
+        }
+        flamewm_integrations_linux::icon_service::note_icon_request();
         self.submit(req);
     }
 
