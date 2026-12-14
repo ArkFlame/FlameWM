@@ -540,11 +540,12 @@ impl<C: Connection> Wm<'_, C> {
     /// once, with its final title/icon. Clients unmanaged since scheduling skip.
     fn flush_pending_chrome_paints(&mut self) {
         let pending: Vec<Window> = CHROME_PAINT_PENDING.with(|pending| pending.take());
+        let had_pending = !pending.is_empty();
         for client in pending {
             if !self.clients.contains_key(&client) {
                 continue;
             }
-            match self.paint_chrome(client) {
+            match self.paint_chrome_deferred(client) {
                 Ok(()) => CHROME_PAINT_LAST_ERROR.with(|last| *last.borrow_mut() = None),
                 Err(error) => {
                     let message = error.to_string();
@@ -561,6 +562,11 @@ impl<C: Connection> Wm<'_, C> {
                     }
                 }
             }
+        }
+        // Deferred partial paints queued their requests unflushed; one flush
+        // at batch end sends them all. Full paints already flushed in render.
+        if had_pending && let Some(renderer) = self.renderer.as_ref() {
+            renderer.borrow().flush();
         }
     }
 

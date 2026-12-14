@@ -177,6 +177,51 @@ impl ChromeRuntime {
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
     ) -> Result<(), String> {
+        self.paint_cached_inner(
+            renderer,
+            frame_xid,
+            origin,
+            root,
+            paint_ring,
+            client_edges,
+            false,
+        )
+    }
+
+    /// Like [`Self::paint_cached`] but the partial path skips its `flush`:
+    /// the caller flushes the renderer once after the whole batch. Requests
+    /// stay ordered on the renderer's connection, so per-client pixels are
+    /// unchanged. The full path still flushes inside `frame::chrome::render`.
+    pub fn paint_cached_deferred(
+        &mut self,
+        renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
+        frame_xid: u64,
+        origin: (i32, i32),
+        root: (u32, u32),
+        paint_ring: bool,
+        client_edges: Option<&crate::frame::chrome::ClientEdges>,
+    ) -> Result<(), String> {
+        self.paint_cached_inner(
+            renderer,
+            frame_xid,
+            origin,
+            root,
+            paint_ring,
+            client_edges,
+            true,
+        )
+    }
+
+    fn paint_cached_inner(
+        &mut self,
+        renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
+        frame_xid: u64,
+        origin: (i32, i32),
+        root: (u32, u32),
+        paint_ring: bool,
+        client_edges: Option<&crate::frame::chrome::ClientEdges>,
+        defer_flush: bool,
+    ) -> Result<(), String> {
         let Some(scene) = self.scene.as_ref() else {
             return Ok(());
         };
@@ -353,7 +398,9 @@ impl ChromeRuntime {
                         }
                     }
                 }
-                renderer.flush();
+                if !defer_flush {
+                    renderer.flush();
+                }
                 Ok(())
             })();
             if result.is_ok()

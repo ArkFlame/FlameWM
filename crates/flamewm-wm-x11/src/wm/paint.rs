@@ -201,6 +201,17 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn paint_chrome(&mut self, client: Window) -> Result<(), ReplyError> {
+        self.paint_chrome_inner(client, false)
+    }
+
+    /// Batch variant: the partial paint path defers its flush to the caller,
+    /// which flushes the renderer once at batch end. Synchronous callers keep
+    /// [`Self::paint_chrome`] (immediate flush).
+    pub(super) fn paint_chrome_deferred(&mut self, client: Window) -> Result<(), ReplyError> {
+        self.paint_chrome_inner(client, true)
+    }
+
+    fn paint_chrome_inner(&mut self, client: Window, defer_flush: bool) -> Result<(), ReplyError> {
         // The ARGB ring (when a compositor can blend it) owns the outline for this frame; the
         // frame band ring is suppressed below so the two never stack.
         self.paint_outline_overlay(client);
@@ -268,14 +279,26 @@ impl<C: Connection> Wm<'_, C> {
         runtime.scene_for(&identity, chrome_state, icon);
         if let Some(renderer) = self.renderer.as_ref() {
             let mut renderer = renderer.borrow_mut();
-            if let Err(error) = runtime.paint_cached(
-                &mut renderer,
-                u64::from(frame),
-                (outer.x, outer.y),
-                root,
-                paint_ring,
-                client_edges.as_ref(),
-            ) {
+            let painted = if defer_flush {
+                runtime.paint_cached_deferred(
+                    &mut renderer,
+                    u64::from(frame),
+                    (outer.x, outer.y),
+                    root,
+                    paint_ring,
+                    client_edges.as_ref(),
+                )
+            } else {
+                runtime.paint_cached(
+                    &mut renderer,
+                    u64::from(frame),
+                    (outer.x, outer.y),
+                    root,
+                    paint_ring,
+                    client_edges.as_ref(),
+                )
+            };
+            if let Err(error) = painted {
                 // A failed chrome paint leaves the frame's dark background visible
                 // during resize/maximize. Surface the error instead of silently
                 // continuing as though the titlebar was painted successfully.
