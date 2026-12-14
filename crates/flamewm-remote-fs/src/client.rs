@@ -452,6 +452,36 @@ fn stat_entry(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<Entry, Error> {
         status: 0,
         message: "unparseable stat".into(),
     })?;
+    if e.kind == Kind::Symlink {
+        // `ls` prints a name or target containing a newline verbatim, so the first line alone
+        // truncates the target (and other control bytes are ambiguous at end of line, where
+        // `lines()` drops a trailing `\r`). Reject rather than return a silently wrong target,
+        // mirroring the HOME guard above; a tab survives because fields split only on spaces.
+        // Non-symlinks need no guard: size/mtime/mode precede the name and the name is replaced
+        // from the URL below, so a newline in their name cannot corrupt the result.
+        if text.lines().count() > 1 || line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(Error::Remote {
+                status: 0,
+                message: "unparseable stat".into(),
+            });
+        }
+        // The parser splits at the first ` -> `, so a link whose own name contains ` -> ` (spaces
+        // in the target are already kept intact) loses that prefix to its target. Recompute the
+        // target against the known URL name, which `stat` was asked for; keep the parsed target
+        // when the name does not match (e.g. `~` expands to the remote home path in `ls` output).
+        let known = url.file_name();
+        let raw = match &e.link_target {
+            Some(target) => format!("{} -> {}", e.name, target),
+            None => e.name.clone(),
+        };
+        if let Some(rest) = raw.strip_prefix(known) {
+            if let Some(target) = rest.strip_prefix(" -> ") {
+                e.link_target = Some(target.to_string());
+            } else if rest.is_empty() {
+                e.link_target = None;
+            }
+        }
+    }
     e.name = url.file_name().to_string();
     Ok(e)
 }
