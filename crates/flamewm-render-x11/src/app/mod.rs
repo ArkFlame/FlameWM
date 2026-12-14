@@ -561,9 +561,25 @@ impl X11App {
         };
         let supported_argb = argb_visual.and_then(|visual| {
             let mask = unsafe { visual_alpha_mask(display, visual) };
-            validate_argb32_visual(32, TRUE_COLOR_CLASS, mask)
-                .ok()
-                .map(|mode| (visual, mode))
+            match validate_argb32_visual(32, TRUE_COLOR_CLASS, mask) {
+                Ok(mode) => Some((visual, mode)),
+                Err(error) => {
+                    // A matched depth-32 TrueColor candidate whose alpha mask
+                    // is unavailable (no XRender format, including the cached
+                    // FindFn-resolution failure) degrades to the shape/opaque
+                    // fallback below; log that once instead of swallowing the
+                    // validate error silently. The default-visual fallback
+                    // intentionally never queries a mask.
+                    static ARGB_MASK_LOG: std::sync::Once = std::sync::Once::new();
+                    ARGB_MASK_LOG.call_once(|| {
+                        eprintln!(
+                            "FLAMEWM_RENDER_ALPHA_MASK unavailable reason={error}; \
+                             falling back to default visual (opaque/shape)"
+                        );
+                    });
+                    None
+                }
+            }
         });
         // Core X11 cannot blend an ARGB dock surface: choose an opaque visual up front
         // rather than producing a transparent/black panel after disabling XRender.
