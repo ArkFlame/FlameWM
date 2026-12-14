@@ -900,15 +900,13 @@ fn upload_job(
     let tmp = format!("{dst}.flamewm-part-{}-{nanos:x}", std::process::id());
     let total = std::fs::metadata(local)?.len();
     let mut src = File::open(local)?;
-    let mut proc = sh
-        .transport
-        .spawn(&key, &shell::write_atomic(&tmp, &dst), true)?;
+    let mut proc = sh.transport.spawn(&key, &shell::stream_to(&tmp), true)?;
     let mut buf = vec![0u8; COPY_BLOCK];
     let mut done = 0u64;
     let mut write_failed = false;
     let mut last_sent = 0u64;
     let mut last_tick = Instant::now();
-    let result = (|| -> Result<(), Error> {
+    let mut result = (|| -> Result<(), Error> {
         loop {
             if cancel.is_cancelled() {
                 proc.kill();
@@ -946,38 +944,56 @@ fn upload_job(
                 });
             }
         }
-        if done > last_sent {
-            let _ = tx.send(TransferEvent::Progress {
-                done,
-                total: Some(total),
-            });
-        }
         Ok(())
     })();
-    // A cancel that lands after the last chunk but before the remote sees EOF would otherwise
-    // still let `cat && mv` commit and report success. Kill first so the remote is never handed a
-    // clean EOF, and treat it as cancelled even when the write loop finished.
-    let cancelled = cancel.is_cancelled();
-    if cancelled {
+    // A cancel that lands after the last chunk must never reach the commit: kill before closing
+    // stdin so `cat` is not handed a clean EOF while a cancel is pending.
+    if result.is_ok() && cancel.is_cancelled() {
         proc.kill();
+        result = Err(Error::Cancelled);
     }
     proc.close_stdin();
     let (status, stderr) = proc.finish();
-    if result.is_ok() && !cancelled && status == 0 && !write_failed {
-        return Ok(done);
-    }
     // Best-effort cleanup of the remote temp file; the original destination is untouched.
-    let _ = sh.transport.run(
-        &key,
-        &shell::remove(&tmp, false),
-        sh.idle,
-        &Cancel::default(),
-    );
-    if cancelled && result.is_ok() {
+    let cleanup = || {
+        let _ = sh.transport.run(
+            &key,
+            &shell::remove(&tmp, false),
+            sh.idle,
+            &Cancel::default(),
+        );
+    };
+    if let Err(e) = result {
+        cleanup();
+        return Err(e);
+    }
+    if write_failed || status != 0 {
+        cleanup();
+        return Err(classify(status, &stderr, &key, &dst));
+    }
+    // Last check before the move. Once `mv` is issued it cannot be retracted, so the commit runs
+    // uncancelled: a complete file at `dst` is the correct outcome even if the user cancelled
+    // meanwhile, and the move's real status beats guessing. The commit is a second ssh command,
+    // but ControlMaster turns it into a mux channel on the existing connection, not a new session.
+    if cancel.is_cancelled() {
+        cleanup();
         return Err(Error::Cancelled);
     }
-    result?;
-    Err(classify(status, &stderr, &key, &dst))
+    if let Err(e) = sh
+        .transport
+        .run_checked(&key, &shell::commit_atomic(&tmp, &dst), &dst, sh.idle)
+    {
+        cleanup();
+        return Err(e);
+    }
+    // Report 100% only after the commit succeeded, mirroring `download_job`.
+    if done > last_sent {
+        let _ = tx.send(TransferEvent::Progress {
+            done,
+            total: Some(total),
+        });
+    }
+    Ok(done)
 }
 
 fn probe_host_key(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<HostKeyPrompt, Error> {

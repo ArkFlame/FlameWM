@@ -68,11 +68,18 @@ pub fn cat(path: &str) -> String {
     format!("cat -- {}", path_arg(path))
 }
 
-/// Write stdin to `tmp`, then atomically move it over `dst`.
+/// Stream stdin into `tmp`. The move over `dst` is a separate command ([`commit_atomic`]) so a
+/// cancel between the two phases can never commit a partial file.
 #[must_use]
-pub fn write_atomic(tmp: &str, dst: &str) -> String {
+pub fn stream_to(tmp: &str) -> String {
+    format!("cat > {}", path_arg(tmp))
+}
+
+/// Move a fully streamed `tmp` over `dst`.
+#[must_use]
+pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     let (t, d) = (path_arg(tmp), path_arg(dst));
-    format!("cat > {t} && mv -f -- {t} {d}")
+    format!("mv -f -- {t} {d}")
 }
 
 #[cfg(test)]
