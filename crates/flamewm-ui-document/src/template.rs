@@ -74,9 +74,7 @@ impl UiDocumentView<'_> {
     /// Replaces the window's document with `next` (for example a larger pool). The caller must rewrite every
     /// node it owns afterwards; the window keeps its size, input and drag state.
     pub fn replace_document(&mut self, next: UiDocument) {
-        let mut next = next.document;
-        next.continue_counters_from(self.document);
-        *self.document = next;
+        self.document.replace_compiled_document(next.document);
     }
 
     /// The document a backend paints for this event.

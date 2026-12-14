@@ -184,6 +184,20 @@ pub struct RuntimeImageOverride {
     pub revision: u64,
 }
 
+/// Slice-backed twin of [`RuntimeImageOverride`]: identical width/height/revision semantics,
+/// but the pixels are an `Arc<[u8]>` so a resolver raster already held as `Arc<[u8]>` reaches the
+/// document without a copy. A node owns at most one override: inserting into either table removes
+/// the node from the other, so the effective image and revision have a single owner per node (the
+/// slice table is read first if both ever hold an entry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeImageOverrideSlice {
+    pub source: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Arc<[u8]>,
+    pub revision: u64,
+}
+
 /// Determinate progress painted over a node's own background: a bar of `color` covering the
 /// left `fraction` of the node's box, drawn after the background and before the node's children.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -296,8 +310,8 @@ struct FontLayoutState {
 /// `LayoutMemo`'s `Vec`-backed `LayoutResult`), and `font_stamp_cache` stays valid only
 /// alongside the copied `font_revision` it was keyed on. Mutating a clone's memo therefore
 /// cannot invalidate or rewrite the source. The only shared allocations are the immutable
-/// `Arc<Style>`s in `document` and `Arc<Vec<u8>>` image overrides, neither of which is
-/// mutated through the `Arc` here, so sharing them cannot diverge document state.
+/// `Arc<Style>`s in `document` and the `Arc<Vec<u8>>`/`Arc<[u8]>` image overrides, none of
+/// which is mutated through the `Arc` here, so sharing them cannot diverge document state.
 #[derive(Clone, Debug)]
 pub struct RuntimeDocument {
     pub document: CompiledDocument,
@@ -315,6 +329,8 @@ pub struct RuntimeDocument {
     pub(super) pending_close: bool,
     pub(super) image_revision: FastMap<u16, u64>,
     pub(super) node_image_overrides: FastMap<u32, RuntimeImageOverride>,
+    /// Slice-backed twin of `node_image_overrides`; mutually exclusive per node.
+    pub(super) node_image_overrides_slice: FastMap<u32, RuntimeImageOverrideSlice>,
     pub(super) geometry_overrides: FastMap<u32, GeometryOverride>,
     pub(super) style_overrides: FastMap<u32, RuntimeStyleOverride>,
     /// Subtree alpha per node (see `set_group_opacity`); absent means 1.0.
@@ -386,41 +402,54 @@ pub struct RuntimeDocument {
     pub(super) attribute_overrides: FastMap<u32, BTreeMap<String, String>>,
 }
 
+/// Sorted node and variable indexes for `document`; the keys stay in `document`, only indices
+/// are stored here.
+fn build_indexes(document: &CompiledDocument) -> (Vec<u32>, Vec<u16>) {
+    let nodes = &document.nodes;
+    let mut id_index: Vec<u32> = (0..nodes.len() as u32)
+        .filter(|&index| !nodes[index as usize].id.is_empty())
+        .collect();
+    id_index.sort_by(|&a, &b| {
+        (*nodes[a as usize].id)
+            .cmp(&*nodes[b as usize].id)
+            .then(a.cmp(&b))
+    });
+    id_index.shrink_to_fit();
+    let variables = &document.variables;
+    let mut variable_index: Vec<u16> = (0..variables.len() as u16).collect();
+    variable_index.sort_by(|&a, &b| {
+        (*variables[a as usize].name)
+            .cmp(&*variables[b as usize].name)
+            .then(a.cmp(&b))
+    });
+    (id_index, variable_index)
+}
+
 impl RuntimeDocument {
     pub fn new(document: CompiledDocument) -> Result<Self, String> {
         document.validate()?;
-        let nodes = &document.nodes;
-        let mut id_index: Vec<u32> = (0..nodes.len() as u32)
-            .filter(|&index| !nodes[index as usize].id.is_empty())
-            .collect();
-        id_index.sort_by(|&a, &b| {
-            (*nodes[a as usize].id)
-                .cmp(&*nodes[b as usize].id)
-                .then(a.cmp(&b))
-        });
-        if let Some(pair) = id_index
-            .windows(2)
-            .find(|pair| nodes[pair[0] as usize].id == nodes[pair[1] as usize].id)
-        {
+        let runtime = Self::from_validated(document);
+        if let Some(pair) = runtime.id_index.windows(2).find(|pair| {
+            runtime.document.nodes[pair[0] as usize].id
+                == runtime.document.nodes[pair[1] as usize].id
+        }) {
             return Err(format!(
                 "duplicate runtime id '{}'",
-                nodes[pair[1] as usize].id
+                runtime.document.nodes[pair[1] as usize].id
             ));
         }
-        id_index.shrink_to_fit();
-        let variables = &document.variables;
-        let mut variable_index: Vec<u16> = (0..variables.len() as u16).collect();
-        variable_index.sort_by(|&a, &b| {
-            (*variables[a as usize].name)
-                .cmp(&*variables[b as usize].name)
-                .then(a.cmp(&b))
-        });
+        Ok(runtime)
+    }
+
+    /// Builds the runtime projection for an already validated compiled document.
+    fn from_validated(document: CompiledDocument) -> Self {
+        let (id_index, variable_index) = build_indexes(&document);
         let variable_values = document
             .variables
             .iter()
             .map(|variable| variable.default)
             .collect();
-        Ok(Self {
+        Self {
             document,
             variable_values,
             text_overrides: FastMap::default(),
@@ -431,6 +460,7 @@ impl RuntimeDocument {
             pending_close: false,
             image_revision: FastMap::default(),
             node_image_overrides: FastMap::default(),
+            node_image_overrides_slice: FastMap::default(),
             geometry_overrides: FastMap::default(),
             style_overrides: FastMap::default(),
             group_opacity: FastMap::default(),
@@ -460,7 +490,7 @@ impl RuntimeDocument {
             ui_text_shadow: true,
             ui_scale: 1.0,
             attribute_overrides: FastMap::default(),
-        })
+        }
     }
 
     /// Keyboard focus node owned by the window's focus owner (`None` when unfocused).
@@ -563,6 +593,19 @@ impl RuntimeDocument {
         *self.layout_font_state.get_mut() = None;
         // Force the next stamp to recompute from this document's live font fields.
         self.font_stamp_cache.set(None);
+    }
+
+    /// Replaces the compiled document with `next`, adopting a fresh runtime projection exactly
+    /// as constructing a document for it would: every node-local override (image, text,
+    /// geometry, style, visibility, scroll, ...), derived index and memo is dropped, so nothing
+    /// keyed by the old document's node indices can leak into the new one. The change counters
+    /// continue from the replaced document, so revision-keyed caches cannot match it.
+    ///
+    /// `next` must come from an already validated [`RuntimeDocument`] (its `document` field),
+    /// so it is not revalidated here.
+    pub fn replace_compiled_document(&mut self, next: CompiledDocument) {
+        let previous = std::mem::replace(self, Self::from_validated(next));
+        self.continue_counters_from(&previous);
     }
 
     /// Whether the current font inputs exactly equal a stored snapshot, without allocating:
@@ -906,41 +949,29 @@ impl RuntimeDocument {
         height: u32,
         rgba8: Arc<Vec<u8>>,
     ) -> Result<(), String> {
-        let index = self.require_node(node_id)?;
-        let node = &self.document.nodes[index as usize];
-        if node.kind != NodeKind::Image {
-            return Err(format!("node '{node_id}' is not an image node"));
-        }
-        if width == 0 || height == 0 {
-            return Err("image replacement dimensions must be non-zero".to_string());
-        }
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "image replacement dimensions overflow".to_string())?;
-        if rgba8.len() != expected {
-            return Err(format!(
-                "image replacement has {} bytes; expected {expected}",
-                rgba8.len()
-            ));
-        }
-        // One lookup serves the unchanged check and the next revision; the old code walked the
-        // override table three times per replaced image.
-        let existing = self.node_image_overrides.get(&index);
-        let same_box = existing.is_some_and(|entry| entry.width == width && entry.height == height);
-        let unchanged = existing.is_some_and(|entry| {
+        let index = self.require_image_override(node_id, width, height, rgba8.len())?;
+        // The owning table supplies the box and next revision; the unchanged check reads the
+        // Vec table only, since only a Vec-owned node can be unchanged here.
+        let (same_box, base_revision) = self
+            .node_image_override_meta(index)
+            .map_or((false, 0), |(w, h, revision)| {
+                (w == width && h == height, revision)
+            });
+        let unchanged = self.node_image_overrides.get(&index).is_some_and(|entry| {
             entry.width == width
                 && entry.height == height
                 && entry.source == source
                 && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
         });
-        let revision = existing.map_or(0, |entry| entry.revision).wrapping_add(1);
+        let revision = base_revision.wrapping_add(1);
         if unchanged {
             if let Some(entry) = self.node_image_overrides.get_mut(&index) {
                 entry.rgba8 = rgba8;
             }
             return Ok(());
         }
+        // One owner per node: the slice table must not keep a stale twin.
+        self.node_image_overrides_slice.remove(&index);
         self.node_image_overrides.insert(
             index,
             RuntimeImageOverride {
@@ -973,27 +1004,13 @@ impl RuntimeDocument {
         height: u32,
         rgba8: Arc<Vec<u8>>,
     ) -> Result<(), String> {
-        let index = self.require_node(node_id)?;
-        let node = &self.document.nodes[index as usize];
-        if node.kind != NodeKind::Image {
-            return Err(format!("node '{node_id}' is not an image node"));
-        }
-        if width == 0 || height == 0 {
-            return Err("image replacement dimensions must be non-zero".to_string());
-        }
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "image replacement dimensions overflow".to_string())?;
-        if rgba8.len() != expected {
-            return Err(format!(
-                "image replacement has {} bytes; expected {expected}",
-                rgba8.len()
-            ));
-        }
-        let existing = self.node_image_overrides.get(&index);
-        let same_box = existing.is_some_and(|entry| entry.width == width && entry.height == height);
-        let unchanged = existing.is_some_and(|entry| {
+        let index = self.require_image_override(node_id, width, height, rgba8.len())?;
+        let (same_box, base_revision) = self
+            .node_image_override_meta(index)
+            .map_or((false, 0), |(w, h, revision)| {
+                (w == width && h == height, revision)
+            });
+        let unchanged = self.node_image_overrides.get(&index).is_some_and(|entry| {
             entry.width == width
                 && entry.height == height
                 && entry.source == source
@@ -1002,7 +1019,9 @@ impl RuntimeDocument {
         if unchanged {
             return Ok(());
         }
-        let revision = existing.map_or(0, |entry| entry.revision).wrapping_add(1);
+        let revision = base_revision.wrapping_add(1);
+        // One owner per node: the slice table must not keep a stale twin.
+        self.node_image_overrides_slice.remove(&index);
         self.node_image_overrides.insert(
             index,
             RuntimeImageOverride {
@@ -1022,22 +1041,183 @@ impl RuntimeDocument {
         Ok(())
     }
 
-    /// Drops a node-local image override so the node falls back to its compiled asset.
-    pub fn clear_image_for_node(&mut self, node_id: &str) -> Result<(), String> {
-        let index = self.require_node(node_id)?;
-        if self.node_image_overrides.remove(&index).is_some() {
+    /// Slice-backed twin of [`Self::replace_image_for_node_shared`]: keeps a caller-held
+    /// `Arc<[u8]>` without copying it. Same box/revision/damage semantics and the same
+    /// one-owner rule (a Vec-backed entry for the node is dropped).
+    pub fn replace_image_for_node_slice_shared(
+        &mut self,
+        node_id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        rgba8: Arc<[u8]>,
+    ) -> Result<(), String> {
+        let index = self.require_image_override(node_id, width, height, rgba8.len())?;
+        let (same_box, base_revision) = self
+            .node_image_override_meta(index)
+            .map_or((false, 0), |(w, h, revision)| {
+                (w == width && h == height, revision)
+            });
+        let unchanged = self
+            .node_image_overrides_slice
+            .get(&index)
+            .is_some_and(|entry| {
+                entry.width == width
+                    && entry.height == height
+                    && entry.source == source
+                    && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
+            });
+        let revision = base_revision.wrapping_add(1);
+        if unchanged {
+            if let Some(entry) = self.node_image_overrides_slice.get_mut(&index) {
+                entry.rgba8 = rgba8;
+            }
+            return Ok(());
+        }
+        // One owner per node: drop any Vec-backed twin before taking ownership.
+        self.node_image_overrides.remove(&index);
+        self.node_image_overrides_slice.insert(
+            index,
+            RuntimeImageOverrideSlice {
+                source,
+                width,
+                height,
+                rgba8,
+                revision,
+            },
+        );
+        if same_box {
+            self.touch_node(index, DirtyReason::Paint, false);
+        } else {
             self.touch();
         }
         Ok(())
     }
 
-    /// Node-local override pixels (no per-call copies beyond borrow).
+    /// Like [`Self::replace_image_for_node_slice_shared`], for a fresh `Arc` each frame:
+    /// unchanged only when source, box and the very same allocation repeat.
+    pub fn replace_image_for_node_slice_fresh_shared(
+        &mut self,
+        node_id: &str,
+        source: String,
+        width: u32,
+        height: u32,
+        rgba8: Arc<[u8]>,
+    ) -> Result<(), String> {
+        let index = self.require_image_override(node_id, width, height, rgba8.len())?;
+        let (same_box, base_revision) = self
+            .node_image_override_meta(index)
+            .map_or((false, 0), |(w, h, revision)| {
+                (w == width && h == height, revision)
+            });
+        let unchanged = self
+            .node_image_overrides_slice
+            .get(&index)
+            .is_some_and(|entry| {
+                entry.width == width
+                    && entry.height == height
+                    && entry.source == source
+                    && Arc::ptr_eq(&entry.rgba8, &rgba8)
+            });
+        if unchanged {
+            return Ok(());
+        }
+        let revision = base_revision.wrapping_add(1);
+        // One owner per node: drop any Vec-backed twin before taking ownership.
+        self.node_image_overrides.remove(&index);
+        self.node_image_overrides_slice.insert(
+            index,
+            RuntimeImageOverrideSlice {
+                source,
+                width,
+                height,
+                rgba8,
+                revision,
+            },
+        );
+        if same_box {
+            self.touch_node(index, DirtyReason::Paint, false);
+        } else {
+            self.touch();
+        }
+        Ok(())
+    }
+
+    /// Resolves an image node and checks the override box/pixel length, the prologue shared by
+    /// every override setter.
+    fn require_image_override(
+        &self,
+        node_id: &str,
+        width: u32,
+        height: u32,
+        len: usize,
+    ) -> Result<u32, String> {
+        let index = self.require_node(node_id)?;
+        if self.document.nodes[index as usize].kind != NodeKind::Image {
+            return Err(format!("node '{node_id}' is not an image node"));
+        }
+        if width == 0 || height == 0 {
+            return Err("image replacement dimensions must be non-zero".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "image replacement dimensions overflow".to_string())?;
+        if len != expected {
+            return Err(format!(
+                "image replacement has {len} bytes; expected {expected}"
+            ));
+        }
+        Ok(index)
+    }
+
+    /// Box and revision of a node's override from whichever table owns it.
+    fn node_image_override_meta(&self, index: u32) -> Option<(u32, u32, u64)> {
+        if let Some(entry) = self.node_image_overrides_slice.get(&index) {
+            return Some((entry.width, entry.height, entry.revision));
+        }
+        self.node_image_overrides
+            .get(&index)
+            .map(|entry| (entry.width, entry.height, entry.revision))
+    }
+
+    /// Drops a node-local image override from either table so the node falls back to its
+    /// compiled asset.
+    pub fn clear_image_for_node(&mut self, node_id: &str) -> Result<(), String> {
+        let index = self.require_node(node_id)?;
+        let removed_vec = self.node_image_overrides.remove(&index).is_some();
+        let removed_slice = self.node_image_overrides_slice.remove(&index).is_some();
+        if removed_vec || removed_slice {
+            self.touch();
+        }
+        Ok(())
+    }
+
+    /// Node-local Vec-backed override pixels (no per-call copies beyond borrow). Slice-backed
+    /// nodes are read through [`Self::node_image_override_slice`]; one table owns a node.
     pub fn node_image_override(&self, index: u32) -> Option<&RuntimeImageOverride> {
         self.node_image_overrides.get(&index)
     }
 
+    /// Node-local slice-backed override pixels, when the slice table owns the node.
+    pub fn node_image_override_slice(&self, index: u32) -> Option<&RuntimeImageOverrideSlice> {
+        self.node_image_overrides_slice.get(&index)
+    }
+
     /// Effective image for a node: node-local override wins, else compiled asset.
     pub fn image_for_node(&self, index: u32) -> Option<NodeImage<'_>> {
+        if let Some(entry) = self.node_image_overrides_slice.get(&index) {
+            return Some((
+                self.document
+                    .nodes
+                    .get(index as usize)
+                    .and_then(|node| node.image),
+                entry.width,
+                entry.height,
+                entry.source.as_str(),
+                entry.rgba8.as_ref(),
+            ));
+        }
         if let Some(entry) = self.node_image_overrides.get(&index) {
             return Some((
                 self.document
@@ -1063,6 +1243,9 @@ impl RuntimeDocument {
 
     /// Per-node image revision: node-local counter when overridden, else legacy asset revision.
     pub fn image_revision_for_node(&self, index: u32) -> u64 {
+        if let Some(entry) = self.node_image_overrides_slice.get(&index) {
+            return entry.revision;
+        }
         if let Some(entry) = self.node_image_overrides.get(&index) {
             return entry.revision;
         }
