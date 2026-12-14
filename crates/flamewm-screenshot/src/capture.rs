@@ -258,6 +258,7 @@ pub fn root_bounds<C: Connection>(conn: &C, screen: usize) -> Rect {
     }
 }
 
+#[cfg(test)]
 fn component(value: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 0;
@@ -273,22 +274,32 @@ fn component(value: u32, mask: u32) -> u8 {
 struct Channels {
     masks: [u32; 3],
     shifts: [u32; 3],
+    maxes: [u64; 3],
+    halves: [u64; 3],
     eight_bit: [bool; 3],
 }
 
 impl Channels {
     fn new(masks: [u32; 3]) -> Self {
         let mut shifts = [0u32; 3];
+        let mut maxes = [0u64; 3];
+        let mut halves = [0u64; 3];
         let mut eight_bit = [false; 3];
         for (index, &mask) in masks.iter().enumerate() {
             if mask != 0 {
-                shifts[index] = mask.trailing_zeros();
-                eight_bit[index] = (mask >> shifts[index]) == 0xff;
+                let shift = mask.trailing_zeros();
+                let max = mask >> shift;
+                shifts[index] = shift;
+                maxes[index] = u64::from(max);
+                halves[index] = u64::from(max) / 2;
+                eight_bit[index] = max == 0xff;
             }
         }
         Self {
             masks,
             shifts,
+            maxes,
+            halves,
             eight_bit,
         }
     }
@@ -303,10 +314,14 @@ impl Channels {
     }
 
     fn channel(&self, value: u32, channel: usize) -> u8 {
+        let mask = self.masks[channel];
         if self.eight_bit[channel] {
-            ((value & self.masks[channel]) >> self.shifts[channel]) as u8
+            ((value & mask) >> self.shifts[channel]) as u8
+        } else if mask == 0 {
+            0
         } else {
-            component(value, self.masks[channel])
+            let shifted = (value & mask) >> self.shifts[channel];
+            ((u64::from(shifted) * 255 + self.halves[channel]) / self.maxes[channel]) as u8
         }
     }
 }
