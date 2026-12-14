@@ -111,6 +111,25 @@ impl<C: Connection> Wm<'_, C> {
         {
             self.update_demands_attention(client, |_| false)?;
         }
+        // EWMH activation of a window on another desktop must show that desktop
+        // first. The caller already applied the `_NET_ACTIVE_WINDOW` source
+        // indication policy (`focus_guard::active_request_may_focus`), so this
+        // only follows an activation the WM accepted. Hover focus never
+        // switches, and a sticky window is already visible everywhere.
+        // `switch_workspace` is the single authority for visibility, active
+        // window and publish; it restores the target desktop's remembered
+        // focus, which the rest of this function then overrides with `client`.
+        let switch_to = raise
+            .then(|| {
+                self.clients.get(&client).and_then(|state| {
+                    (!state.sticky && !state.minimized && state.workspace != self.current_workspace)
+                        .then_some(state.workspace)
+                })
+            })
+            .flatten();
+        if let Some(workspace) = switch_to {
+            self.switch_workspace(workspace)?;
+        }
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
         };
