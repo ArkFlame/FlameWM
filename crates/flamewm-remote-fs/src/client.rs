@@ -40,9 +40,14 @@ const MAX_LIST_ENTRIES: usize = 100_000;
 /// instead of growing without limit. Listings under the cap are unchanged; the cache's stricter
 /// per-listing entry cap still governs only retention, not live streaming.
 const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
-/// Largest symlink-name prefix accepted before the link marker. A longer run with no marker means
-/// the remote did not send the prefix at all, so the bytes are treated as ordinary listing rows.
-const MAX_LINK_PREFIX: usize = 1024 * 1024;
+/// Largest symlink-name prefix accepted before the link marker. The prefix holds one
+/// NUL-terminated name per directory symlink in the listing, so a legitimate prefix can reach
+/// the retained entry-name bytes ([`MAX_LIST_BYTES`]) plus one separator per entry
+/// ([`MAX_LIST_ENTRIES`]); a smaller cap declared such listings prefix-less, leaving their
+/// symlinks-to-directories unmarked (opening one then downloads instead of navigating). A run
+/// longer than this with no marker means the remote did not send the prefix at all, so the
+/// bytes are treated as ordinary listing rows.
+const MAX_LINK_PREFIX: usize = MAX_LIST_BYTES + MAX_LIST_ENTRIES;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -559,6 +564,8 @@ fn list_stream(
     let mut last = Instant::now();
     // Symlink names that point at directories; known once the prefix before the ls rows has arrived.
     let mut links: Option<HashSet<String>> = None;
+    // Bytes of `carry` already scanned for the link marker, so each read scans only new bytes.
+    let mut link_scan = 0usize;
     let mut start = 0usize;
     loop {
         if cancel.is_cancelled() {
@@ -570,7 +577,7 @@ fn list_stream(
                 last = Instant::now();
                 carry.extend_from_slice(&d);
                 if links.is_none() {
-                    links = split_link_prefix_bounded(&mut carry);
+                    links = split_link_prefix_bounded_from(&mut carry, &mut link_scan);
                     start = 0;
                 }
                 let Some(known) = links.as_ref() else {
@@ -673,9 +680,22 @@ fn parse_listing_line(line: &str) -> Option<Entry> {
 /// this, a remote that never sends the marker made `carry` grow with the whole listing, and every
 /// read rescanned it from the start.
 fn split_link_prefix_bounded(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
-    if let Some(names) = split_link_prefix(carry) {
+    let mut scanned = 0usize;
+    split_link_prefix_bounded_from(carry, &mut scanned)
+}
+
+/// As [`split_link_prefix_bounded`], resuming the marker search at `scanned` (one byte earlier,
+/// so a marker straddling the previous read is still found) instead of rescanning all of
+/// `carry` on every read: total scanning stays linear in the prefix size.
+fn split_link_prefix_bounded_from(
+    carry: &mut Vec<u8>,
+    scanned: &mut usize,
+) -> Option<HashSet<String>> {
+    let from = scanned.saturating_sub(1).min(carry.len());
+    if let Some(names) = split_link_prefix_from(carry, from) {
         return Some(names);
     }
+    *scanned = carry.len();
     (carry.len() > MAX_LINK_PREFIX).then(HashSet::new)
 }
 
@@ -718,8 +738,13 @@ fn ensure_listing_room_bytes(bytes: usize) -> Result<(), Error> {
 /// Splits the link prefix off `carry` (names up to [`shell::LINK_MARK`] followed by a newline).
 /// Returns `None` while the marker has not arrived; `carry` is untouched then.
 fn split_link_prefix(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
+    split_link_prefix_from(carry, 0)
+}
+
+/// As [`split_link_prefix`], but only searches for the marker at or after `from`.
+fn split_link_prefix_from(carry: &mut Vec<u8>, from: usize) -> Option<HashSet<String>> {
     let mark = [shell::LINK_MARK.as_bytes()[0], b'\n'];
-    let pos = carry.windows(2).position(|w| w == mark)?;
+    let pos = from + carry[from..].windows(2).position(|w| w == mark)?;
     let names = carry[..pos]
         .split(|&b| b == 0)
         .filter(|name| !name.is_empty())
