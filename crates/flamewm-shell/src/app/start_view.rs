@@ -449,7 +449,7 @@ impl ShellLoop {
                 // Keyboard movement takes ownership: a hovered row swaps its
                 // wash for the keyboard fill plus ring on the same row.
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
-                return self.project_start_selection(runtime);
+                return self.project_start_selection_inner(runtime, false);
             }
             self.start_session_highlight = None;
         }
@@ -485,7 +485,7 @@ impl ShellLoop {
             if let Some(row) = entry {
                 self.start_selection.reset();
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
-                return self.project_start_selection(runtime);
+                return self.project_start_selection_inner(runtime, false);
             }
         }
         let mut changed = false;
@@ -511,7 +511,7 @@ impl ShellLoop {
             changed = true;
         }
         if changed {
-            self.project_start_selection(runtime)?;
+            self.project_start_selection_inner(runtime, false)?;
         }
         Ok(())
     }
@@ -622,7 +622,7 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         let highlight_cleared = self.start_selection.reset();
         if !self.scroll_start_list(runtime, delta)? && highlight_cleared {
-            self.project_start_selection(runtime)?;
+            self.project_start_selection_inner(runtime, false)?;
         }
         Ok(())
     }
@@ -760,7 +760,7 @@ impl ShellLoop {
         // The pointer is over an app row: a session row no longer owns the highlight.
         self.start_session_highlight = None;
         if self.start_selection.hover(slot, count) {
-            self.project_start_selection(runtime)?;
+            self.project_start_selection_inner(runtime, false)?;
         }
         Ok(())
     }
@@ -808,7 +808,7 @@ impl ShellLoop {
         if self.start_session_row() != Some(row) {
             self.reset_start_selection(runtime)?;
             self.start_session_highlight = Some(SessionHighlight::hover(row));
-            self.project_start_selection(runtime)?;
+            self.project_start_selection_inner(runtime, false)?;
         }
         Ok(())
     }
@@ -843,7 +843,7 @@ impl ShellLoop {
         self.start_session_highlight = None;
         let had_highlight = self.start_selection.reset();
         if had_highlight || self.start_highlight.is_some() {
-            self.project_start_selection(runtime)?;
+            self.project_start_selection_inner(runtime, false)?;
         }
         Ok(())
     }
@@ -920,6 +920,19 @@ impl ShellLoop {
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
+        // The default for callers that just rewrote a Start document (full
+        // projection, scroll window, scale refresh): the fresh nodes carry no
+        // highlight fill, so the delta must repaint the current row even when
+        // it equals the last painted one. Delta-only callers (keyboard,
+        // hover, wheel, reset) use the inner pass with `false` instead.
+        self.project_start_selection_inner(runtime, true)
+    }
+
+    fn project_start_selection_inner(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        documents_rewritten: bool,
+    ) -> Result<(), UiBackendError> {
         // One row count serves the visible count (the same value `start_visible_count` derives);
         // the helper would count the Start list twice on every highlight change.
         let total = projection::start_program_row_count(
@@ -975,13 +988,20 @@ impl ShellLoop {
             }
             _ => flamewm_shell_core::selection::Highlight::Hover(index),
         });
-        runtime.with_document(new_surface, |document| {
-            async_projection::project_start_highlight_delta(
-                document,
-                previous_on_new,
-                highlighted_kind,
-            )
-        })?;
+        // Both-none writes nothing in the delta (and the cross-surface clear
+        // above already ran), so skip entering the document at all. A
+        // same-index row still repaints below: `start_highlight` stores no
+        // kind, so a hover/keyboard swap on that row cannot be told apart
+        // from an unchanged paint here.
+        if previous_on_new.is_some() || highlighted_kind.is_some() {
+            runtime.with_document(new_surface, |document| {
+                async_projection::project_start_highlight_delta(
+                    document,
+                    previous_on_new,
+                    highlighted_kind,
+                )
+            })?;
+        }
         // A capability change (or a view/category/query change) can hide the
         // highlighted row in the flyout rewrite above: drop its identity here
         // so the delta clears the painted row instead of repainting the now
@@ -999,17 +1019,21 @@ impl ShellLoop {
         // app slot above): `preserved_start_selection` never touches
         // `start_session_highlight`/`start_session_painted`, the row enum index
         // is scale-stable, and the delta repaints the current row by node id
-        // unconditionally after the flyout document is rewritten, so the
-        // highlight lands on the same row at the new scale.
-        let session_painted = self.start_session_painted.map(|row| row.highlight());
-        let session_current = self.start_session_highlight.map(|row| row.highlight());
-        runtime.with_document(self.surfaces.start_flyout, |document| {
-            async_projection::project_start_session_delta(
-                document,
-                session_painted,
-                session_current,
-            )
-        })?;
+        // after the flyout document is rewritten, so the highlight lands on the
+        // same row at the new scale. On a delta-only pass (no document rewrite)
+        // an unchanged painted identity — row and kind, both stored — skips the
+        // document entirely instead of repainting the same node.
+        if documents_rewritten || self.start_session_painted != self.start_session_highlight {
+            let session_painted = self.start_session_painted.map(|row| row.highlight());
+            let session_current = self.start_session_highlight.map(|row| row.highlight());
+            runtime.with_document(self.surfaces.start_flyout, |document| {
+                async_projection::project_start_session_delta(
+                    document,
+                    session_painted,
+                    session_current,
+                )
+            })?;
+        }
         self.start_session_painted = self.start_session_highlight;
         // One selection visual at a time: the open category's rail fill steps aside while an app
         // row owns the highlight (keyboard or pointer) and returns once the highlight clears.
@@ -1017,9 +1041,21 @@ impl ShellLoop {
         let open_lit = highlighted.is_none()
             && !in_rail
             && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
-        runtime.with_document(self.surfaces.start, |document| {
-            async_projection::project_open_category_fill(document, category, open_lit)
-        })?;
+        // The fill helper allocates its node id and writes background/border
+        // on every call. On a delta-only pass the lit state derives from the
+        // same painted index/rail/view it had at the last pass (category and
+        // view changes always flow through a full reprojection), so an
+        // unchanged state needs no rewrite; after a document rewrite the
+        // rail repainted the fill and this pass must clear or restore it.
+        let was_open_lit = documents_rewritten
+            || previous.is_none()
+                && !self.start_highlight_in_rail
+                && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
+        if documents_rewritten || was_open_lit != open_lit {
+            runtime.with_document(self.surfaces.start, |document| {
+                async_projection::project_open_category_fill(document, category, open_lit)
+            })?;
+        }
         self.start_highlight = highlighted;
         self.start_highlight_in_rail = in_rail;
         Ok(())
