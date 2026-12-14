@@ -6,54 +6,100 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
         let root = self.screen().root;
         let tree = self.conn.query_tree(root)?.reply()?;
-        let mut pending = Vec::with_capacity(tree.children.len());
+
+        // Pipeline the per-window round trips in sweeps so many managed windows cost a
+        // handful of reply waits instead of one per window: attributes for every child,
+        // then the window type for mapped children, then geometry for the kinds that adopt
+        // a frame. Adoption still runs afterwards in the original root-children order.
+        let mut attribute_cookies = Vec::with_capacity(tree.children.len());
         for window in tree.children {
             if window == self.support_window {
                 continue;
             }
-            pending.push((window, self.conn.get_window_attributes(window)?));
+            attribute_cookies.push((window, self.conn.get_window_attributes(window)?));
         }
-        for (window, attrs) in pending {
-            let Ok(attrs) = attrs.reply() else { continue };
-            if attrs.map_state != MapState::UNMAPPED {
-                let kind = match self.window_kind(window, attrs.override_redirect) {
-                    Ok(kind) => kind,
-                    Err(error) => {
-                        // The client can die between QueryTree and the type query; skip it
-                        // instead of failing the whole startup scan.
-                        ignore_destroyed_window_race(Err(error))?;
-                        continue;
-                    }
-                };
-                let outcome = match kind {
-                    WindowKind::Popup => {
-                        self.popup_windows.insert(window);
-                        self.conn
-                            .map_window(window)
-                            .map(|_| ())
-                            .map_err(ReplyOrIdError::from)
-                    }
-                    WindowKind::Desktop => self
-                        .map_unframed(window, StackMode::BELOW)
-                        .map_err(ReplyOrIdError::from),
-                    WindowKind::Dock => self.map_dock(window),
-                    WindowKind::Normal | WindowKind::Utility => {
-                        // Only full management places a frame or reads the client
-                        // size, so popups, desktops and docks above skip this
-                        // round trip entirely.
-                        let geometry = self.conn.get_geometry(window)?;
-                        let Ok(geometry) = geometry.reply() else {
-                            continue;
-                        };
-                        self.manage(window, &geometry, true, kind)
-                    }
-                };
-                // A client destroyed after the tree query is skipped; the scan keeps going.
-                match outcome {
-                    Ok(()) => {}
-                    Err(error) if is_destroyed_window_race(&error) => {}
-                    Err(error) => return Err(error),
+        let mut mapped = Vec::with_capacity(attribute_cookies.len());
+        for (window, attributes) in attribute_cookies {
+            let Ok(attributes) = attributes.reply() else {
+                continue;
+            };
+            if attributes.map_state != MapState::UNMAPPED {
+                mapped.push((window, attributes.override_redirect));
+            }
+        }
+        let mut type_cookies = Vec::with_capacity(mapped.len());
+        for (window, _) in &mapped {
+            type_cookies.push((
+                *window,
+                self.conn.get_property(
+                    false,
+                    *window,
+                    self.atoms.net_wm_window_type,
+                    AtomEnum::ATOM,
+                    0,
+                    16,
+                )?,
+            ));
+        }
+        let mut kinds = Vec::with_capacity(mapped.len());
+        for ((window, override_redirect), (_, types)) in mapped.into_iter().zip(type_cookies) {
+            let types = match types.reply() {
+                Ok(reply) => reply.value32().map_or_else(Vec::new, Iterator::collect),
+                Err(error) => {
+                    // The client can die between QueryTree and the type query; skip it
+                    // instead of failing the whole startup scan.
+                    ignore_destroyed_window_race(Err(error))?;
+                    continue;
                 }
+            };
+            kinds.push((window, classify(&self.atoms, &types, override_redirect)));
+        }
+        let mut geometry_cookies = Vec::with_capacity(kinds.len());
+        for (window, kind) in &kinds {
+            // Only full management places a frame or reads the client size, so popups,
+            // desktops and docks skip this round trip entirely.
+            let geometry = if matches!(*kind, WindowKind::Normal | WindowKind::Utility) {
+                Some(self.conn.get_geometry(*window)?)
+            } else {
+                None
+            };
+            geometry_cookies.push((*window, *kind, geometry));
+        }
+        // Consume the pipelined geometry replies before adoption so no connection borrow
+        // outlives the mutable adoption steps below.
+        let mut ready = Vec::with_capacity(geometry_cookies.len());
+        for (window, kind, geometry) in geometry_cookies {
+            ready.push((
+                window,
+                kind,
+                geometry.and_then(|cookie| cookie.reply().ok()),
+            ));
+        }
+        for (window, kind, geometry) in ready {
+            let outcome = match kind {
+                WindowKind::Popup => {
+                    self.popup_windows.insert(window);
+                    self.conn
+                        .map_window(window)
+                        .map(|_| ())
+                        .map_err(ReplyOrIdError::from)
+                }
+                WindowKind::Desktop => self
+                    .map_unframed(window, StackMode::BELOW)
+                    .map_err(ReplyOrIdError::from),
+                WindowKind::Dock => self.map_dock(window),
+                WindowKind::Normal | WindowKind::Utility => {
+                    let Some(geometry) = geometry else {
+                        continue;
+                    };
+                    self.manage(window, &geometry, true, kind)
+                }
+            };
+            // A client destroyed after the tree query is skipped; the scan keeps going.
+            match outcome {
+                Ok(()) => {}
+                Err(error) if is_destroyed_window_race(&error) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
