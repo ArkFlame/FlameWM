@@ -136,6 +136,9 @@ fn exec_availability_program(argv: &[String]) -> Option<String> {
     let mut index = 0;
     while index < argv.len() {
         let program = argv[index].as_str();
+        if program.trim().is_empty() {
+            return None;
+        }
         if program.rsplit('/').next().unwrap_or(program) != "env" {
             return Some(program.to_owned());
         }
