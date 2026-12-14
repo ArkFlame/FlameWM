@@ -240,6 +240,11 @@ const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
 /// timed-out inner thread stays parked in that connect until it returns and
 /// then drops its result on the closed channel; at most one such thread
 /// exists per run. Twice the reply timeout covers a normal local connect.
+/// That one parked thread cannot accumulate across openings: both entry
+/// points call `run()` once as the sole work of a dedicated process (the
+/// standalone binary and the `flamewm-apps` argv0 dispatch), and the shell
+/// launches that binary as a child process, so a parked thread dies with
+/// the process when the window closes rather than leaking per open.
 const SETTINGS_BUDGET: Duration = Duration::from_millis(500);
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
