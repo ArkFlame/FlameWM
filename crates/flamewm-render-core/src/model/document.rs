@@ -265,7 +265,7 @@ pub struct RuntimeDocument {
     /// Runtime progress fill per node (see `set_progress_fill`).
     pub(super) progress_fills: FastMap<u32, ProgressFill>,
     /// Per-element font family (Settings preview). Keyed by the element node index.
-    pub(super) text_families: FastMap<u32, TextFamilySlot>,
+    pub(super) text_families: BTreeMap<u32, TextFamilySlot>,
     pub(super) z_index_overrides: FastMap<u32, i32>,
     pub(super) scroll_offsets: FastMap<u32, ScrollState>,
     pub(super) pending_damage: SurfaceDamage,
@@ -362,7 +362,7 @@ impl RuntimeDocument {
             group_opacity: FastMap::default(),
             node_backdrops: FastMap::default(),
             progress_fills: FastMap::default(),
-            text_families: FastMap::default(),
+            text_families: BTreeMap::default(),
             z_index_overrides: FastMap::default(),
             scroll_offsets: FastMap::default(),
             pending_damage: SurfaceDamage::Full,
@@ -503,10 +503,10 @@ impl RuntimeDocument {
         mix(&mut hash, &self.ui_font_size_offset.to_bits().to_le_bytes());
         mix(&mut hash, &[u8::from(self.ui_font_bold)]);
         mix(&mut hash, &self.ui_scale.to_bits().to_le_bytes());
-        let mut slots: Vec<(&u32, &TextFamilySlot)> = self.text_families.iter().collect();
-        slots.sort_by_key(|(index, _)| **index);
-        mix(&mut hash, &(slots.len() as u64).to_le_bytes());
-        for (index, slot) in slots {
+        // `text_families` is a `BTreeMap`, so iteration is already in ascending
+        // index order -- the order the previous collect-and-sort produced.
+        mix(&mut hash, &(self.text_families.len() as u64).to_le_bytes());
+        for (index, slot) in &self.text_families {
             mix(&mut hash, &index.to_le_bytes());
             mix_str(&mut hash, &slot.requested);
             match &slot.family {
