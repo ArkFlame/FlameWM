@@ -737,6 +737,21 @@ impl ShellLoop {
             // because `end_start_session` never ran) and calls
             // `refit_start_surface`, which reapplies the new scale to
             // both Start surfaces and refits them.
+            //
+            // Deliberately not `reprime_icons_after_source_change`: a
+            // scale change is a size change, not a source change, and
+            // every icon key already carries the size. The projection
+            // cache is keyed `(name, (w, h))` (`icon_cache::cached_image`),
+            // task slots re-request in the geometry pass below because
+            // `TaskLayout` carries `scale` and per-slot `icon_px` (so
+            // `applied_matches` fails), and the tray `TrayState` carries
+            // `scale_bits`. Old-size rasters are therefore never reused,
+            // while clearing the cache would drop rasters still valid at
+            // unchanged sizes (another output's scale). `task_icon_prime_armed`
+            // only serves the loader-less startup projection, which this
+            // resync is not. Start alone needs this flag because its
+            // documents are not projected by `project_panels_partial` and
+            // the preserved session leaves no other path to reproject them.
             self.start_icons_stale = true;
         }
         flamewm_debug::emit(

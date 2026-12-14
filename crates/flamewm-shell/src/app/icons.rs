@@ -283,6 +283,8 @@ impl ShellLoop {
     /// The three mutations are sequential on this thread with no callback between
     /// them, so their relative order is not observable; the canonical order below
     /// matches the original index-swap site.
+    /// A scale change is not a source change and does not come here: size is part
+    /// of every icon key, so `resync_panel_geometry` only marks Start stale.
     pub(crate) fn reprime_icons_after_source_change(&mut self, forget_tray: bool) {
         if forget_tray {
             if let Some(tray) = self.tray.as_ref() {
