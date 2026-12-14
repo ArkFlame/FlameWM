@@ -261,12 +261,23 @@ fn lock_import_state() -> MutexGuard<'static, ImportState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Drops every cached texture and fences late imports from the previous renderer device. Called
-/// when the EGL/renderer setup changes or the render node is refreshed.
+/// Drops every cached texture and fences late imports from the previous renderer device.
+///
+/// Pool invalidation has one owner: `GpuRuntime`. Both `GpuRuntime::invalidate` and
+/// `GpuRuntime::install` (`render/multi_gpu.rs`) bump `GpuRuntime::generation` and call this
+/// function, so every path that drops or replaces the pool is fenced before a new import can use
+/// it: `refresh` -> `invalidate`/`build` -> `install`, `note_offload_failure`, and `quiesce` ->
+/// `invalidate`. Callers must not fence the pool again; a second call is only an idempotent epoch
+/// bump.
 ///
 /// Pairing invariant: `epoch` is the cache-side twin of `GpuRuntime::generation`. A `MultiTexture`
-/// is keyed by the Glow main device and the copy format, not by the pool that produced it, so every
-/// pool invalidation or rebuild that can change the render node must fence this cache as well.
+/// is keyed by the Glow main device and the copy format, not by the pool that produced it, so a
+/// pool identity change must fence this cache.
+///
+/// Non-pool identity changes call this directly: `init_with_render_node` and
+/// `refresh_feedback_with_render_node` fence an EGL/renderer or feedback change that no
+/// `GpuRuntime` transition covers.
+///
 /// Clearing is idempotent: a second call only empties already-empty maps and bumps the epoch again,
 /// which is harmless because keys carry the epoch they were imported under.
 pub fn invalidate_cache() {
