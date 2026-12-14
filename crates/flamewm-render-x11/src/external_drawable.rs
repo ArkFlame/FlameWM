@@ -753,8 +753,13 @@ impl ExternalDrawableTarget {
                     transient_guard = Some(guard);
                     (fresh, Some(bytes))
                 } else {
-                    // Cache takes ownership; eviction may now free it.
-                    guard.disarm();
+                    // Cache takes ownership only once the insert has
+                    // succeeded: disarming before it would leak the pixmap
+                    // if `insert` panicked (allocation) in between, while
+                    // leaving the guard armed past any later fallible step
+                    // (`image_lru_touch`, eviction) would double-free the
+                    // cached pixmap on unwind. So disarm immediately after
+                    // the insert, before anything that can panic or return.
                     self.image_cache.insert(
                         key,
                         ExternalCachedImage {
@@ -763,6 +768,7 @@ impl ExternalDrawableTarget {
                             opaque,
                         },
                     );
+                    guard.disarm();
                     image_lru_touch(&mut self.image_lru, key);
                     self.enforce_image_limits(view_display);
                     // The fresh pixmap may itself have been evicted under memory
