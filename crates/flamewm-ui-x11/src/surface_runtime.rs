@@ -747,13 +747,31 @@ impl SurfaceRuntime {
     }
 
     /// Node rect by string id from retained layout (root-space device rect).
+    /// `None` is the no-hit result: destroyed/unknown surface, unknown id,
+    /// no retained layout, or a degenerate (zero-area or non-finite) box.
+    /// Callers map `None` to their fallback (skip, clear, or default edge);
+    /// a degenerate box must never surface as `Some`, or it publishes as a
+    /// zero-size `_NET_WM_ICON_GEOMETRY`/pager cell or a phantom anchor
+    /// instead of clearing. Layout entrances returning `Result` bail on the
+    /// destroyed-surface error before any memo use; this `Option` query
+    /// keeps its no-hit contract for the shell publishers consuming it.
     #[must_use]
     pub fn node_device_rect_by_id(
         &self,
         surface: SurfaceHandle,
         id: &str,
     ) -> Option<flamewm_render_core::Rect> {
-        self.controller.node_device_rect_by_id(surface.0, id).ok()
+        self.controller
+            .node_device_rect_by_id(surface.0, id)
+            .ok()
+            .filter(|rect| {
+                rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.width.is_finite()
+                    && rect.height.is_finite()
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+            })
     }
 
     /// Retained intrinsic content size of the document root in device
