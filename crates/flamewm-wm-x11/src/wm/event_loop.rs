@@ -154,6 +154,9 @@ where
         let wait = wm.xres.cap_wait(wait);
         emit_resize_summary();
         emit_move_summary();
+        // A deferred client-list publish requested after the last drain (edge-drag or workspace
+        // ticks) must reach the root before this turn blocks, so nothing is stale across the wait.
+        wm.flush_client_list_publish()?;
         // Flush once per reactor turn.
         conn.flush()?;
         // Blocking wait: woken by X, provider, audio, or profiler sources.

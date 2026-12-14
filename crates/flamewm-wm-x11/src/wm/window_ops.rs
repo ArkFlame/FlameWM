@@ -94,7 +94,10 @@ impl<C: Connection> Wm<'_, C> {
             // so the root QueryTree behind the client list is skipped. Input focus was already
             // delivered per the take-focus policy above; SetInputFocus is not re-sent here.
             None if was_active => {}
-            None => self.publish_client_list()?,
+            // A non-raising focus changes neither client-list membership nor stacking, so defer
+            // to the event-batch boundary: a hover storm collapses to one root QueryTree instead
+            // of one per Enter event. `drain_pumped_events` flushes it, never stale beyond a batch.
+            None => self.request_client_list_publish(),
         }
         Ok(())
     }
@@ -335,6 +338,9 @@ impl<C: Connection> Wm<'_, C> {
             state.minimized = false;
         }
         self.mark_windows();
+        // Kept immediate rather than batched: this chain rolls `minimized` back on any publish
+        // failure, so the client-list publish must stay inside it. Restore is not a per-event hot
+        // path, so one root QueryTree here is cheaper than losing that rollback.
         let published = self
             .set_wm_state(client, WM_STATE_NORMAL)
             .and_then(|()| self.publish_window_state(client))

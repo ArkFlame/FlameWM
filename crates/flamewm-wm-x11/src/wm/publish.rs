@@ -272,6 +272,10 @@ impl<C: Connection> Wm<'_, C> {
             )?;
         }
         self.client_list_published = Some((client_list, windows));
+        // A root tree read after any earlier batch request already published its change, so the
+        // boundary flush would only re-derive identical content with a second QueryTree. Clearing
+        // here reuses the batch's tree; a later membership change re-sets the flag.
+        self.client_list_dirty = false;
         Ok(())
     }
 
