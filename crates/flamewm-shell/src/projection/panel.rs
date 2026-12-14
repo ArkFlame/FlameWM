@@ -102,6 +102,19 @@ fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>)
         .to_bits()
 }
 
+/// Effective shell-scale percent for `scale_percent`, derived from
+/// [`crate::runtime::panel_ui_scale`] so the 100..=200% in 5% steps guard
+/// (malformed values fall back to 100%) has this one owner in projection
+/// code. The float round-trip is exact for every input: `panel_ui_scale`
+/// yields `percent / 100.0` for an integer percent in 100..=200 or exactly
+/// `1.0` otherwise, and the correctly-rounded divide and multiply each err
+/// by under 2^-24 relative (at most ~1.2e-5 absolute at 200), far below the
+/// 0.5 needed for [`f32::round`] to restore the integer percent.
+#[must_use]
+fn effective_scale_percent(scale_percent: u16) -> u16 {
+    (crate::runtime::panel_ui_scale(scale_percent) * 100.0).round() as u16
+}
+
 /// Maps the panel's logical (settings) height to the CSS height of the bar.
 /// A zero logical size falls back to the stylesheet default so 100% output
 /// stays identical to the 44px layout.
@@ -516,11 +529,7 @@ pub fn taskbar_css_height(logical_size: u16) -> f32 {
 /// panel surface does when it applies its UI scale.
 #[must_use]
 pub fn taskbar_css_width(device_width: i32, scale_percent: u16) -> f32 {
-    let percent = if (100..=200).contains(&scale_percent) && scale_percent % 5 == 0 {
-        scale_percent
-    } else {
-        100
-    };
+    let percent = effective_scale_percent(scale_percent);
     device_width.max(0) as f32 * 100.0 / f32::from(percent)
 }
 
@@ -554,11 +563,7 @@ pub fn taskbar_css_offset(
     panel: &flamewm_api::panels::PanelSnapshot,
     scale_percent: u16,
 ) -> (f32, f32) {
-    let percent = if (100..=200).contains(&scale_percent) && scale_percent % 5 == 0 {
-        scale_percent
-    } else {
-        100
-    };
+    let percent = effective_scale_percent(scale_percent);
     let to_css = |device: i32| device.max(0) as f32 * 100.0 / f32::from(percent);
     let gap_x = (panel.geometry.x - panel.window.x).max(0);
     let gap_y = (panel.geometry.y - panel.window.y).max(0);
@@ -1013,7 +1018,7 @@ pub(crate) fn task_slot_capacity_for_panel(
 
 /// Cells for a bar of `length_px` device px; the output's shell scale maps it to CSS px first.
 pub(crate) fn task_slot_capacity_for_length(length_px: i32, scale_percent: u16) -> usize {
-    let effective_percent = (crate::runtime::panel_ui_scale(scale_percent) * 100.0).round() as u32;
+    let effective_percent = u32::from(effective_scale_percent(scale_percent));
     let css = length_px as f32 * 100.0 / f32::from(effective_percent);
     let cells = (css - scaled(TASK_CHROME_RESERVED_PX)) / scaled(TASK_SLOT_WIDTH);
     (cells.max(0.0) as usize).min(TASK_CELL_CAPACITY_MAX)
