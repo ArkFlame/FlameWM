@@ -111,6 +111,7 @@ PUSH 311-318: succeeded through `189514b` (snapshot equality guards, bootstrap p
 PUSH 319-326: succeeded through `08ddcd8` (geometry-before-tasks stale factor fix, pass ordering docs, scale factor Release/Acquire).
 PUSH 327-334: succeeded through `24e84ee` (OPEN WITH: exec-filter+dedupe list, %% escape field-code scanner, keyboard wrap+letter-jump, no-selection status, snapd catalog root). DEFERRED: discover() fixtures with fake Exec now filtered (need real stubs); mime.rs NN test noted earlier.
 PUSH 335-340: succeeded through `684b606` (Open With dialog rows 48px/description/Default badge, empty-state title, double-join probe fix, chooser geometry guards).
+PUSH 341-346: succeeded through `86c2f45` (directory handler catalog+executable probe, env unwrap incl -S tokenization).
 PUSH 327-332: succeeded through `d9fb76d` (scoped-entry factor publish, tray-scope check per-panel publish, factor ordering docs).
 PUSH 289-295: succeeded through `64d2cac` (tray gated close + failed-close clear, game-edge close, resync capture filter, badge ordering doc). Ember rate-limit errors on E359/E360 reassigned to Luna L519/L520.
 MODEL POLICY (user, latest): NO Luna. Muse Ember 1.1 Free only (opencode-go/muse-ember-1.1-free), available again. L519/L520 cancelled; respawned as E359/E360 Ember + E361-E363. Half/half policy superseded.
