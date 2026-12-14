@@ -344,7 +344,14 @@ impl ExplorerApp {
             self.model.status = format!("Cannot create download cache: {error}");
             return;
         }
-        let transfer = self.remote.download(&url, &local, &RemoteCancel::new());
+        // Keep the download's token in the slot the navigation-cancel sites already drain, so
+        // navigating away cancels the transfer instead of leaving it pinned on a dead share.
+        if let Some(previous) = self.remote_cancel.take() {
+            previous.cancel();
+        }
+        let cancel = RemoteCancel::new();
+        self.remote_cancel = Some(cancel.clone());
+        let transfer = self.remote.download(&url, &local, &cancel);
         self.model.status = format!("Downloading {}…", url.file_name());
         remote_pool().submit(move || forward_download(local, transfer, tx, wake));
     }
@@ -470,21 +477,27 @@ impl ExplorerApp {
                     url: url.clone(),
                     prompt: None,
                 });
+                // The probe runs under a fresh token kept in the slot the navigation-cancel
+                // sites drain, so leaving the folder (or abandoning this dialog path) cancels
+                // the queued/running probe instead of pinning a worker on a dead share.
+                let ops = remote::CancellableRemoteOps::new(self.remote.clone());
+                if let Some(previous) = self.remote_cancel.take() {
+                    previous.cancel();
+                }
+                self.remote_cancel = Some(ops.token());
                 let Some((tx, mut wake)) = self
                     .events
                     .as_ref()
                     .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
                 else {
+                    ops.cancel();
+                    self.remote_cancel = None;
                     self.dialog = None;
                     self.model.status = "Host key check needs the event loop".into();
                     return;
                 };
-                let fs = self.remote.clone();
                 remote_pool().submit(move || {
-                    let result = fs
-                        .probe_host_key(&url)
-                        .wait()
-                        .map_err(|e| remote::describe(&e));
+                    let result = ops.probe_host_key(&url).map_err(|e| remote::describe(&e));
                     if tx.send(WorkerResult::HostKeyProbed { url, result }).is_ok() {
                         let _ = wake.write_all(&[1]);
                     }

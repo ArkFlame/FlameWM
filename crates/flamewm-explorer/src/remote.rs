@@ -28,9 +28,20 @@ pub trait RemoteOps {
     fn mkdir(&self, url: &Url) -> Result<(), Error>;
     fn rename(&self, from: &Url, to: &Url) -> Result<(), Error>;
     fn remove(&self, url: &Url, recursive: bool) -> Result<(), Error>;
+    /// Resolve the remote home directory. No explorer caller resolves home yet; implementations
+    /// that support it must honour their cancel token (see [`RemoteOps::cancel`]).
+    #[allow(dead_code)]
+    fn home(&self, url: &Url) -> Result<Url, Error> {
+        Err(Error::UnsupportedProtocol("home"))
+    }
     /// Starts a download; the receiver ends with `TransferEvent::Done` or `Failed`.
     fn download(&self, url: &Url, local: &Path, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
+    /// Cancels the blocking calls in flight through this ops value. The default is a no-op for
+    /// ops values that hold no token (fakes, and the legacy `RemoteFs` impl below).
+    fn cancel(&self) {}
+    /// Installs a fresh, uncancelled token for the next operation. Default: no-op (see [`RemoteOps::cancel`]).
+    fn renew_cancel(&self) {}
 }
 
 impl RemoteOps for RemoteFs {
@@ -46,11 +57,93 @@ impl RemoteOps for RemoteFs {
     fn remove(&self, url: &Url, recursive: bool) -> Result<(), Error> {
         RemoteFs::remove(self, url, recursive).wait()
     }
+    fn home(&self, url: &Url) -> Result<Url, Error> {
+        RemoteFs::home(self, url).wait()
+    }
     fn download(&self, url: &Url, local: &Path, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
         RemoteFs::download(self, url, local, cancel)
     }
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
         RemoteFs::upload(self, local, url, cancel)
+    }
+}
+
+/// A `RemoteFs` plus the per-operation cancel token its blocking calls honour.
+///
+/// The token is created fresh by [`CancellableRemoteOps::new`] and [`RemoteOps::renew_cancel`],
+/// and cancelled by [`RemoteOps::cancel`] when the UI navigates away or closes the owning job.
+/// Clones of the token (see [`CancellableRemoteOps::token`]) observe the same cancellation, so a
+/// caller that keeps one can cancel work already queued behind other jobs. `RemoteFs` itself is
+/// shared and cloned across jobs, so the token must live here, not on it.
+#[allow(dead_code)]
+pub struct CancellableRemoteOps {
+    fs: RemoteFs,
+    cancel: std::sync::Mutex<RemoteCancel>,
+}
+
+#[allow(dead_code)]
+impl CancellableRemoteOps {
+    pub fn new(fs: RemoteFs) -> Self {
+        Self {
+            fs,
+            cancel: std::sync::Mutex::new(RemoteCancel::new()),
+        }
+    }
+
+    /// A handle to the current token; cancelling it cancels the operation in flight.
+    pub fn token(&self) -> RemoteCancel {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RemoteCancel> {
+        self.cancel.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fetch the host key for the trust dialog under the current token (see [`RemoteOps::cancel`]).
+    pub fn probe_host_key(&self, url: &Url) -> Result<flamewm_remote_fs::HostKeyPrompt, Error> {
+        self.fs
+            .probe_host_key_with_cancel(url, &self.token())
+            .wait()
+    }
+}
+
+impl RemoteOps for CancellableRemoteOps {
+    fn stat(&self, url: &Url) -> Result<RemoteEntry, Error> {
+        self.fs.stat_with_cancel(url, &self.token()).wait()
+    }
+    fn mkdir(&self, url: &Url) -> Result<(), Error> {
+        self.fs.mkdir_with_cancel(url, &self.token()).wait()
+    }
+    fn rename(&self, from: &Url, to: &Url) -> Result<(), Error> {
+        self.fs.rename_with_cancel(from, to, &self.token()).wait()
+    }
+    fn remove(&self, url: &Url, recursive: bool) -> Result<(), Error> {
+        self.fs
+            .remove_with_cancel(url, recursive, &self.token())
+            .wait()
+    }
+    fn home(&self, url: &Url) -> Result<Url, Error> {
+        self.fs.home_with_cancel(url, &self.token()).wait()
+    }
+    fn download(&self, url: &Url, local: &Path, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
+        // `download` is already the cancellable remote-fs entry point; an ops token cancelled
+        // before the transfer starts still stops it at the first queue/connect check.
+        if self.token().is_cancelled() {
+            cancel.cancel();
+        }
+        self.fs.download(url, local, cancel)
+    }
+    fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
+        if self.token().is_cancelled() {
+            cancel.cancel();
+        }
+        self.fs.upload(local, url, cancel)
+    }
+    fn cancel(&self) {
+        self.lock().cancel();
+    }
+    fn renew_cancel(&self) {
+        *self.lock() = RemoteCancel::new();
     }
 }
 
