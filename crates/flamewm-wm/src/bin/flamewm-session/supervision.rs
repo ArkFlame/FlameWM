@@ -214,6 +214,9 @@ pub(super) fn supervise(
                         unix_seconds_now(),
                     );
                     record_failure(&recovery.record);
+                    // New-owner transition: a replacement role must not reuse probe
+                    // decisions cached for the crashed owner.
+                    flamewm_session_core::invalidate_session_probes();
                     session_diagnostics::log(
                         role_label(role),
                         "restart budget exhausted; starting the fallback instead",
@@ -225,6 +228,9 @@ pub(super) fn supervise(
                     ))?;
                 }
                 SupervisorDecision::RestartAfter(delay) => {
+                    // Resume/new-owner transition: dependents respawned below must
+                    // reprobe instead of reusing pre-restart probe decisions.
+                    flamewm_session_core::invalidate_session_probes();
                     if index == 0 {
                         stop_dependents(children)?;
                     } else if index == 1 && children.len() > 2 {
@@ -333,6 +339,9 @@ pub(super) fn stop_dependents(children: &mut Vec<Running>) -> Result<(), String>
 }
 
 pub(super) fn stop_all(children: &mut Vec<Running>) -> Result<(), String> {
+    // Logout/teardown transition: retire cached probe decisions before any
+    // child is stopped, so nothing in teardown can reuse them for a successor.
+    flamewm_session_core::invalidate_session_probes();
     let mut failures = Vec::new();
     while let Some(mut child) = children.pop() {
         child.supervisor.request_stop();
