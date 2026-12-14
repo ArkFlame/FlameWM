@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::edit::count_inputs;
+use crate::create::count_inputs;
 use crate::error::{ArchiveError, Result};
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;

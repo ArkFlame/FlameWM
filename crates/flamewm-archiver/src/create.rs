@@ -117,16 +117,57 @@ pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
     Ok((sources, walk.skipped))
 }
 
+/// Exact per-kind totals from a metadata-only streaming walk; nothing per-file is retained.
+///
+/// Shared by `edit` (sizing added inputs) and `sevenz` (creation totals) so every caller counts
+/// inputs with the same [`Walk`] semantics as [`collect`].
+pub(crate) struct InputTotals {
+    pub(crate) bytes: u64,
+    pub(crate) entries: usize,
+    pub(crate) dirs: usize,
+    pub(crate) files: usize,
+    pub(crate) skipped: usize,
+}
+
+/// Counts `inputs` without retaining a `Vec<Source>`, using [`Walk`] directly: inputs in
+/// declaration order, depth-first, children ascending, symlinks and special nodes counted as
+/// skipped and never followed.
+pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
+    let walk = Walk::new(inputs)?;
+    let mut totals = InputTotals {
+        bytes: 0,
+        entries: 0,
+        dirs: 0,
+        files: 0,
+        skipped: 0,
+    };
+    for source in walk.by_ref() {
+        let source = source?;
+        totals.entries += 1;
+        if source.is_dir {
+            totals.dirs += 1;
+        } else {
+            totals.files += 1;
+            totals.bytes += source.size;
+        }
+    }
+    totals.skipped = walk.skipped;
+    Ok(totals)
+}
+
 /// Streaming walk: yields one `Source` at a time in input order, depth-first, with each
 /// directory's children in ascending name order. Only the stack (bounded by depth) and one
 /// directory's sorted children (bounded by that directory's width) are retained.
-struct Walk {
+///
+/// Shared with `edit` and `sevenz` creation/edit paths so entry order and skipped-entry
+/// counting for symlinks and special nodes stay identical to [`collect`].
+pub(crate) struct Walk {
     stack: Vec<(PathBuf, PathBuf)>,
-    skipped: usize,
+    pub(crate) skipped: usize,
 }
 
 impl Walk {
-    fn new(inputs: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn new(inputs: &[PathBuf]) -> Result<Self> {
         let mut stack = Vec::with_capacity(inputs.len());
         for input in inputs {
             let name = input

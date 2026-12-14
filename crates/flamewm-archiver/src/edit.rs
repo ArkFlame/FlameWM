@@ -6,10 +6,9 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::create::Source;
+use crate::create::{Walk, count_inputs};
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
@@ -164,108 +163,4 @@ fn write_rewrite(
         rep.finish_entry();
     }
     writer.finish()
-}
-
-/// Exact per-kind totals from a metadata-only streaming walk; nothing per-file is retained.
-pub(crate) struct InputTotals {
-    pub(crate) bytes: u64,
-    pub(crate) entries: usize,
-    pub(crate) dirs: usize,
-    pub(crate) files: usize,
-    pub(crate) skipped: usize,
-}
-
-/// Counts `inputs` without retaining a `Vec<Source>`. Errors and skipped symlinks/special
-/// nodes match `create::collect` because the walk below mirrors `create::Walk` (which is
-/// module-private there): inputs in declaration order, depth-first, children ascending.
-pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
-    let walk = Walk::new(inputs)?;
-    let mut totals = InputTotals {
-        bytes: 0,
-        entries: 0,
-        dirs: 0,
-        files: 0,
-        skipped: 0,
-    };
-    for source in walk.by_ref() {
-        let source = source?;
-        totals.entries += 1;
-        if source.is_dir {
-            totals.dirs += 1;
-        } else {
-            totals.files += 1;
-            totals.bytes += source.size;
-        }
-    }
-    totals.skipped = walk.skipped;
-    Ok(totals)
-}
-
-/// Streaming walk over `inputs`: one `Source` at a time, depth-first, children ascending by
-/// name. Retains only the stack (bounded by depth) and one sorted directory (bounded by width).
-struct Walk {
-    stack: Vec<(PathBuf, PathBuf)>,
-    skipped: usize,
-}
-
-impl Walk {
-    fn new(inputs: &[PathBuf]) -> Result<Self> {
-        let mut stack = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let name = input
-                .file_name()
-                .ok_or_else(|| ArchiveError::Unsupported(input.display().to_string()))?;
-            stack.push((input.clone(), PathBuf::from(name)));
-        }
-        stack.reverse();
-        Ok(Self { stack, skipped: 0 })
-    }
-}
-
-impl Iterator for Walk {
-    type Item = Result<Source>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((disk, name)) = self.stack.pop() {
-            let meta = match fs::symlink_metadata(&disk) {
-                Ok(meta) => meta,
-                Err(err) => return Some(Err(err.into())),
-            };
-            let file_type = meta.file_type();
-            let mode = meta.permissions().mode();
-            if file_type.is_dir() {
-                let children = match fs::read_dir(&disk)
-                    .and_then(|dir| dir.collect::<std::io::Result<Vec<_>>>())
-                {
-                    Ok(mut children) => {
-                        children.sort_by_key(fs::DirEntry::file_name);
-                        children
-                    }
-                    Err(err) => return Some(Err(err.into())),
-                };
-                for child in children.into_iter().rev() {
-                    self.stack
-                        .push((child.path(), name.join(child.file_name())));
-                }
-                return Some(Ok(Source {
-                    disk,
-                    name,
-                    is_dir: true,
-                    size: 0,
-                    mode,
-                }));
-            }
-            if file_type.is_file() {
-                return Some(Ok(Source {
-                    disk,
-                    name,
-                    is_dir: false,
-                    size: meta.len(),
-                    mode,
-                }));
-            }
-            self.skipped += 1;
-        }
-        None
-    }
 }
