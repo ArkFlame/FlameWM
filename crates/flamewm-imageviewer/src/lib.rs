@@ -419,9 +419,15 @@ impl App {
                     let dx = (event.x - last_x).round();
                     let dy = (event.y - last_y).round();
                     if dx != 0.0 || dy != 0.0 {
-                        self.offset = (self.offset.0 + dx as i64, self.offset.1 + dy as i64);
-                        self.drag = Some((last_x + dx, last_y + dy));
+                        let before = self.offset;
+                        self.offset = (before.0 + dx as i64, before.1 + dy as i64);
                         self.request_view()?;
+                        // `request_view` clamps the offset at the image edges. Advance the drag
+                        // anchor by the pan that was actually applied, not by the pointer delta,
+                        // so dragging past an edge and reversing moves the image immediately
+                        // instead of replaying the accumulated overshoot.
+                        let applied = (self.offset.0 - before.0, self.offset.1 - before.1);
+                        self.drag = Some((last_x + applied.0 as f32, last_y + applied.1 as f32));
                     }
                 }
                 return Ok(());
