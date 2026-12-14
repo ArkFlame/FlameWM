@@ -157,16 +157,28 @@ impl LockLoop {
     }
 
     pub(super) fn destroy_surfaces(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        // Teardown completeness over fail-fast: a transient per-surface error
+        // must not leak the remaining surfaces (or the fallback coverage
+        // surface). Destroy every surface, remember the first error, and
+        // return it only after the loop completes.
+        let mut first_error: Option<String> = None;
         for surface in &self.surfaces {
-            runtime
-                .destroy(surface.handle)
-                .map_err(|error| format!("destroy lock surface: {error:?}"))?;
+            if let Err(error) = runtime.destroy(surface.handle) {
+                if first_error.is_none() {
+                    first_error = Some(format!("destroy lock surface: {error:?}"));
+                }
+            }
         }
         if let Some(fallback) = self.fallback.as_ref() {
-            runtime
-                .destroy(fallback.handle)
-                .map_err(|error| format!("destroy lock coverage surface: {error:?}"))?;
+            if let Err(error) = runtime.destroy(fallback.handle) {
+                if first_error.is_none() {
+                    first_error = Some(format!("destroy lock coverage surface: {error:?}"));
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
