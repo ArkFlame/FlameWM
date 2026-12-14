@@ -860,11 +860,24 @@ fn callback_time() -> Duration {
 /// `Some(true)`: hidden (other workspace, minimised, over no output). A hidden client still gets its
 /// callback at the occluded cadence, so it stays live without rendering per refresh. `Some(false)`:
 /// seen and answered at its output's refresh.
-fn pass_answer(state: &State, id: WindowId, answer: Option<&[Rect]>) -> Option<bool> {
-    pass_plan(seen_frame(state, id), answer)
+fn pass_answer(state: &State, id: WindowId, home: Rect, answer: Option<&[Rect]>) -> Option<bool> {
+    // A known window is answered by its home output's pass, not by any output its frame happens to
+    // overlap: `send_frames_surface_tree` only answers a surface on its scan-out output, so a pass
+    // for another output must leave the callback for the home one. `home` replaces the frame in the
+    // pure plan; an unknown window (`Some(None)`) is still answered by every pass, and a hidden one
+    // (`None`) keeps its occluded-cadence liveness answer.
+    let seen = seen_frame(state, id).map(|frame| frame.map(|_| home));
+    pass_plan(seen, answer)
 }
 
-/// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer for the window.
+/// Layout rect of `surface`'s home output: the output whose refresh paces its callbacks and whose
+/// pass may answer them. An unmapped surface is homed on the primary.
+fn home_rect(state: &State, surface: &WlSurface) -> Rect {
+    state.output_rect_on(state.output_name_ref(surface))
+}
+
+/// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer with a known window's frame
+/// replaced by its home output rect.
 fn pass_plan(seen: Option<Option<Rect>>, answer: Option<&[Rect]>) -> Option<bool> {
     match seen {
         None => Some(true),
@@ -876,10 +889,10 @@ fn pass_plan(seen: Option<Option<Rect>>, answer: Option<&[Rect]>) -> Option<bool
 /// layout output), so it is skipped. `Some(None)`: a window the model does not know, always seen (the
 /// send path has never skipped one). `Some(Some(frame))`: seen at `frame`.
 ///
-/// Visible means overlapping any layout output, not only the primary one: `send_frames_surface_tree`
-/// is called with the primary output for every surface, so a window on a second output still needs
-/// its callbacks. Hidden windows are skipped because a frame callback unblocks the client's next
-/// commit, so an off-screen window would keep rasterising every refresh.
+/// Visible means overlapping any layout output, not only the primary one: the send path answers each
+/// surface on its home output, so a window on a second output still needs its callbacks. Hidden
+/// windows are skipped because a frame callback unblocks the client's next commit, so an off-screen
+/// window would keep rasterising every refresh.
 fn seen_frame(state: &State, id: WindowId) -> Option<Option<Rect>> {
     let current = state.model.current_workspace();
     let Some(window) = state.model.get(id) else {
@@ -956,10 +969,11 @@ fn owes_frame_callback(surface: &WlSurface) -> bool {
             .any(|(popup, _)| has_pending_frame_callback(popup.wl_surface()))
 }
 
-/// Every seen window that still holds a frame callback, as its frame (`None`: unknown window, which
-/// counts as overlapping every output). A scoped paint asks this so an output that is otherwise asleep
-/// is woken for exactly the callbacks it owes, and no other reason. Uses the same visibility rule as
-/// `send_frame_callbacks`, so the owed set and the answered set always agree.
+/// Every seen window that still holds a frame callback, as its home output's rect (`None`: unknown
+/// window, which counts as overlapping every output). A scoped paint asks this so an output that is
+/// otherwise asleep is woken for exactly the callbacks it owes, and no other reason. Uses the same
+/// visibility and ownership rules as `send_frame_callbacks`, so the owed set and the answered set
+/// always agree.
 pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
     let mut owed = Vec::new();
     for (id, top) in &state.toplevels {
@@ -967,18 +981,20 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
             continue;
         };
         if owes_frame_callback(top.wl_surface()) {
-            owed.push(frame);
+            // Wake the output that will answer it, not every output its frame overlaps: the send
+            // path answers a surface only on its home output (`home_rect`).
+            owed.push(frame.map(|_| home_rect(state, top.wl_surface())));
         }
     }
     for (id, window) in &state.x11 {
         let Some(frame) = seen_frame(state, *id) else {
             continue;
         };
-        if window
-            .wl_surface()
-            .is_some_and(|surface| owes_frame_callback(&surface))
-        {
-            owed.push(frame);
+        let Some(surface) = window.wl_surface() else {
+            continue;
+        };
+        if owes_frame_callback(&surface) {
+            owed.push(frame.map(|_| home_rect(state, &surface)));
         }
     }
     // Unmanaged windows are answered on every pass with no visibility check (`send_frame_callbacks`),
@@ -1031,7 +1047,7 @@ fn output_callbacks_allowed(state: &State, name: &str) -> bool {
 }
 
 /// Sends the frame callbacks this pass owes. `answer` is the set of output rects a scoped paint woke
-/// (`None`: every output, the full mirror). A window over an output outside `answer` keeps its
+/// (`None`: every output, the full mirror). A window homed on an output outside `answer` keeps its
 /// callback: that output is not woken for it, and the callback is answered by its own output's pass
 /// (`pending_callback_frames` wakes it for exactly this). Layer surfaces and the cursor frame are per
 /// primary output and always answered.
@@ -1108,10 +1124,10 @@ fn send_frame_callbacks_with(
     // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
     // output passed in, so a secondary-output window must not be sent against the primary.
     for (id, top) in &state.toplevels {
-        let Some(hidden) = pass_answer(state, *id, answer) else {
+        let surface = top.wl_surface();
+        let Some(hidden) = pass_answer(state, *id, home_rect(state, surface), answer) else {
             continue;
         };
-        let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
         let limited = hidden || throttled.contains(id);
         let throttle = toplevel_throttle(limited, output_millihertz(&on));
@@ -1134,8 +1150,10 @@ fn send_frame_callbacks_with(
         }
     }
     let managed_x11 = state.x11.iter().filter_map(|(id, window)| {
-        let hidden = pass_answer(state, *id, answer)?;
-        Some((hidden || throttled.contains(id), window.wl_surface()?))
+        let surface = window.wl_surface()?;
+        let home = home_rect(state, &surface);
+        let hidden = pass_answer(state, *id, home, answer)?;
+        Some((hidden || throttled.contains(id), surface, Some(home)))
     });
     // A Dock or below-window the scene hides under a fullscreen cover (`walk_scene_on` skips them once the
     // walk stops at the cover) gets the occluded cadence. The set is `handlers::surface_is_hidden`'s, and it
@@ -1146,9 +1164,18 @@ fn send_frame_callbacks_with(
     let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
         let surface = entry.surface.wl_surface()?;
         let hidden = (entry.kind == crate::xwayland::Kind::Dock || entry.below) && all_covered;
-        Some((hidden, surface))
+        Some((hidden, surface, None))
     });
-    for (is_covered, surface) in managed_x11.chain(unmanaged_x11) {
+    for (is_covered, surface, home) in managed_x11.chain(unmanaged_x11) {
+        // A visible managed surface is answered only on its home output's pass. A covered one keeps
+        // the occluded-cadence liveness answer on every pass, as a hidden window does. Unmanaged
+        // surfaces (`None`) keep their no-visibility-check answer.
+        if let Some(home) = home
+            && !is_covered
+            && !answered(Some(home), answer)
+        {
+            continue;
+        }
         if !has_pending_frame_callback(&surface) {
             continue;
         }
