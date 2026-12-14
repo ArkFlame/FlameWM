@@ -57,15 +57,25 @@ pub(crate) fn first_command_covers_surface(
     else {
         return false;
     };
-    if color.a != 255 || *radius > 0.0 {
+    if color.a != 255 || *radius != 0.0 {
         return false;
     }
     let rect = scale_rect(*rect, scale);
-    let x0 = rect.x.round() as i32;
-    let y0 = rect.y.round() as i32;
-    let x1 = x0.saturating_add(rect.width.round().max(0.0) as i32);
-    let y1 = y0.saturating_add(rect.height.round().max(0.0) as i32);
-    x0 <= 0 && y0 <= 0 && x1 >= width as i32 && y1 >= height as i32
+    // Exact-coverage proof without rounding, so no fractional edge is trusted to round into
+    // coverage. The XRender path composites the fill as an integer rect: `xrender_aa::
+    // fill_rounded_rect` rounds the origin and size to the nearest integer and, at radius 0,
+    // forwards them to `XRenderBackend::fill_rounded_rect` -> `fill_rect` -> `composite_fill`,
+    // a plain (un-antialiased) PictOpOver of that integer rect. Requiring the *unrounded*
+    // geometric rect to cover the surface is conservative under that rounding: `x <= 0`
+    // implies `round(x) <= 0`, and `x + w >= width` implies `round(x) + round(w) >= width`
+    // because each rounded edge moves by at most 0.5 (for the right edge, strictly less than
+    // 0.5 when the width is non-negative, which coverage forces), so the integer sum is at
+    // least `width`. A fractional origin alone (for example x = 0.4) is therefore never
+    // treated as covering.
+    rect.x <= 0.0
+        && rect.y <= 0.0
+        && rect.x + rect.width >= width as f32
+        && rect.y + rect.height >= height as f32
 }
 
 impl X11App {
