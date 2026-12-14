@@ -263,6 +263,7 @@ impl ExplorerApp {
             previous.cancel();
         }
         self.remote_download = None;
+        self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
         if let Some(url) = remote::url_of(&path) {
             self.watch = None;
             self.watched = None;
@@ -349,7 +350,7 @@ impl ExplorerApp {
         // unconditionally, so this second open needs no new transfer or pending-open slot. A cancelled identity
         // (superseded through the shared `remote_cancel` slot) is not in flight: drop it
         // and fall through to a fresh start below.
-        if let Some((in_flight_url, in_flight_local, in_flight_token)) =
+        if let Some((in_flight_url, in_flight_local, in_flight_token, _in_flight_gen)) =
             self.remote_download.as_ref()
         {
             if *in_flight_url == url && *in_flight_local == local && !in_flight_token.is_cancelled()
@@ -359,6 +360,7 @@ impl ExplorerApp {
             }
             if in_flight_token.is_cancelled() {
                 self.remote_download = None;
+                self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
             }
         }
         if let Some(parent) = local.parent()
@@ -377,7 +379,12 @@ impl ExplorerApp {
         }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
-        self.remote_download = Some((url.clone(), local.clone(), cancel.clone()));
+        self.remote_download = Some((
+            url.clone(),
+            local.clone(),
+            cancel.clone(),
+            self.remote_download_gen,
+        ));
         let transfer = self.remote.download(&url, &local, &cancel);
         self.model.status = format!("Downloading {}…", url.file_name());
         remote_pool().submit(move || forward_download(local, transfer, tx, wake));
@@ -420,6 +427,7 @@ impl ExplorerApp {
             cancel.cancel();
         }
         self.remote_download = None;
+        self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
         self.pending_navigation = Some((generation, self.model.active, candidate));
         self.model.status = "Loading directory…".into();
         if self
@@ -513,6 +521,7 @@ impl ExplorerApp {
                     previous.cancel();
                 }
                 self.remote_download = None;
+                self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
                 self.remote_cancel = Some(ops.token());
                 let Some((tx, mut wake)) = self
                     .events

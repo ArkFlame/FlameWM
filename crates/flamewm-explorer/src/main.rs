@@ -736,7 +736,13 @@ struct ExplorerApp {
     /// same-URL re-open dedupes only against this state. The token clone lets the check
     /// reject a transfer cancelled through the shared slot by a site that cannot clear
     /// this field (e.g. a remote file-op supersede in `transfers.rs`).
-    remote_download: Option<(RemoteUrl, PathBuf, RemoteCancel)>,
+    remote_download: Option<(RemoteUrl, PathBuf, RemoteCancel, u64)>,
+    /// Bumped on every explicit cancel/navigation supersede that clears
+    /// `remote_download`. A completion arriving untracked with this above zero
+    /// belongs to a transfer cancelled after its identity was cleared, so it
+    /// must not open; only a legacy untracked completion at generation zero
+    /// (no tracked download was ever cancelled in this session) still opens.
+    remote_download_gen: u64,
     /// Recently visited remote URLs (no secrets), newest first, persisted in explorer.toml.
     remote_recent: Vec<String>,
 }

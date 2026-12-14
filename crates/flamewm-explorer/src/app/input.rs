@@ -625,6 +625,7 @@ impl ExplorerApp {
             remote.cancel();
         }
         self.remote_download = None;
+        self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
         self.model.status = "Cancelling…".into();
         if let Some(snapshot) = self.progress.as_mut() {
             snapshot.state = JobState::Cancelling;
@@ -1276,12 +1277,18 @@ impl ExplorerApp {
                     // `open` spawns a fresh viewer/XDG handler per call rather
                     // than reusing one. A mismatched stale completion therefore
                     // clears nothing, opens nothing, and leaves the newer
-                    // transfer's status line alone.
-                    let is_current = self
-                        .remote_download
-                        .as_ref()
-                        .is_some_and(|(_, in_flight, _)| *in_flight == local);
-                    let untracked = self.remote_download.is_none();
+                    // transfer's status line alone. An untracked completion is
+                    // the legacy path only while no cancel/navigation supersede
+                    // has bumped the generation (gen == 0); after such a clear
+                    // it is indistinguishable from a cancelled-after-clear
+                    // transfer (its identity was already dropped), so opening
+                    // it would race the explicit cancel and must not happen.
+                    let is_current = self.remote_download.as_ref().is_some_and(
+                        |(_, in_flight, _, generation)| {
+                            *in_flight == local && *generation == self.remote_download_gen
+                        },
+                    );
+                    let untracked = self.remote_download.is_none() && self.remote_download_gen == 0;
                     if is_current {
                         self.remote_download = None;
                     }
@@ -1295,13 +1302,18 @@ impl ExplorerApp {
                     // failure for a superseded destination likewise must not
                     // overwrite the status line owned by the newer transfer; with
                     // no identity tracked (legacy/no-dedupe path) the failure is
-                    // still the latest word, so it is shown. The Ok arm applies
-                    // the same guard before opening the local copy.
-                    let is_current = self
-                        .remote_download
-                        .as_ref()
-                        .is_some_and(|(_, in_flight, _)| *in_flight == local);
-                    let untracked = self.remote_download.is_none();
+                    // still the latest word, so it is shown, but only as the same
+                    // legacy gen == 0 untracked case the Ok arm allows: after a
+                    // cancel/navigation bump an untracked failure belongs to a
+                    // cancelled-after-clear transfer and must not overwrite the
+                    // status line either. The Ok arm applies the same guard
+                    // before opening the local copy.
+                    let is_current = self.remote_download.as_ref().is_some_and(
+                        |(_, in_flight, _, generation)| {
+                            *in_flight == local && *generation == self.remote_download_gen
+                        },
+                    );
+                    let untracked = self.remote_download.is_none() && self.remote_download_gen == 0;
                     if is_current {
                         self.remote_download = None;
                     }
