@@ -3499,6 +3499,12 @@ impl Drm {
                 // The snapshot stays at the new pose even when the plan goes to the render path: that repaint draws
                 // `state.pointer`. Restoring `previous` made a return to the older pose plan Idle with the screen
                 // still showing the newer one (stuck cursor).
+                // A pose that needs no plane write is not in flight: drop the change so
+                // `arm_cursor_refresh` cannot re-arm its bounded timer at every vblank for a static
+                // pointer (V25-02ai). A bypassed plane move was already written synchronously.
+                if plan == cursor_plane::CursorPlan::Idle || plane_moved {
+                    out.cursor_change = CursorChange::None;
+                }
                 // An output still owed a callback or a retry keeps its paint: skipping it would stall the
                 // client waiting on that frame callback.
                 if (plan == cursor_plane::CursorPlan::Idle || plane_moved)
@@ -4177,6 +4183,11 @@ impl Drm {
                             note_frame_result(&result);
                             if result.cursor_element.is_some() {
                                 out.cursor_change = latch_cursor_change(out.cursor_change);
+                            } else if out.cursor_change == CursorChange::Scheduled {
+                                // Nothing reached the cursor plane: a software cursor is drawn in the
+                                // scene and a refused assignment is composited into the primary, so
+                                // no plane update is in flight for the refresh timer to wait on.
+                                out.cursor_change = CursorChange::None;
                             }
                             if scanout {
                                 match &result.primary_element {
