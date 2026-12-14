@@ -35,6 +35,22 @@ impl From<RuntimeImage> for IconRaster {
     }
 }
 
+/// Direct bridge from the resolver's raster: reuses its shared source name
+/// instead of round-tripping through `RuntimeImage` (`to_string` then
+/// `Arc::from`), which allocated and copied the name twice per icon result.
+/// Pixels stay straight RGBA8, exactly as the `RuntimeImage` path produced
+/// them; only the redundant source-name copy is removed.
+impl From<flamewm_integrations_linux::icons::Rgba8Raster> for IconRaster {
+    fn from(raster: flamewm_integrations_linux::icons::Rgba8Raster) -> Self {
+        Self {
+            source: raster.source,
+            width: raster.width,
+            height: raster.height,
+            pixels: Arc::new(raster.pixels.to_vec()),
+        }
+    }
+}
+
 pub(super) type SizeKey = (u32, u32);
 
 pub(super) struct IconCacheEntry {
