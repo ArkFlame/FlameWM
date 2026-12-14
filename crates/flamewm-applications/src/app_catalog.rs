@@ -453,7 +453,10 @@ fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Du
 /// costs one re-scan of the evicted entry only, not of every surviving entry. Entries are
 /// keyed by their exact root set, so dropping one cannot leave a stale view behind: the
 /// next call for that set builds a fresh refresh and rescans it, while survivors keep
-/// their own stamp/watcher validation.
+/// their own stamp/watcher validation. An evicted refresh still held by a
+/// `SharedApplicationCatalog` is expired (see `expire_evicted_refresh`), so its holder
+/// rescans on its next refresh instead of trusting a parsed cache the watcher can no
+/// longer reach through the map.
 const MAX_CACHED_ROOT_SETS: usize = 8;
 
 fn discovery_caches() -> &'static Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>> {
@@ -470,49 +473,76 @@ fn discovery_cache_order() -> &'static Mutex<Vec<Vec<PathBuf>>> {
     ORDER.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Expires an evicted refresh so any surviving holder (e.g. the process-wide
+/// `SharedApplicationCatalog`, whose `refresh` Arc is the map entry for its root set)
+/// rescans on its next refresh instead of reusing parsed entries that watcher
+/// invalidations routed through the map can no longer reach. Views are kept: the
+/// rebuild compares entries first, so an unchanged rescan still returns the same `Arc`.
+fn expire_evicted_refresh(refresh: &Mutex<CatalogRefresh>) {
+    let mut refresh = refresh.lock().unwrap_or_else(PoisonError::into_inner);
+    refresh.inputs = None;
+    refresh.parsed.clear();
+    refresh.validated = None;
+    refresh.dirty_views.fill(true);
+}
+
 fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
-    let mut caches = discovery_caches()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let mut order = discovery_cache_order()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    // Prune victims already gone from the map (e.g. a test reset cleared only the map).
-    order.retain(|root_set| caches.contains_key(root_set));
-    // Reconcile map keys missing from `order` at the front: their recency is
-    // unknown, so they are eviction candidates before any tracked entry,
-    // never evicted by lexicographic map order. After this, order and map
-    // hold the same key set (both production insert paths push `order`).
-    let missing: Vec<Vec<PathBuf>> = caches
-        .keys()
-        .filter(|root_set| !order.contains(*root_set))
-        .cloned()
-        .collect();
-    order.splice(0..0, missing);
-    debug_assert_eq!(order.len(), caches.len());
-    if caches.contains_key(dirs) {
-        // Touch: move to the most-recently-used end. At most `MAX_CACHED_ROOT_SETS`
-        // entries, so the linear move is negligible beside a directory scan.
-        if let Some(position) = order.iter().position(|root_set| root_set == dirs) {
-            let root_set = order.remove(position);
-            order.push(root_set);
+    // Evicted entries are expired after the map/order locks drop, keeping the
+    // map -> refresh lock ordering unchanged.
+    let (result, evicted) = {
+        let mut caches = discovery_caches()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut order = discovery_cache_order()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Prune victims already gone from the map (e.g. a test reset cleared only the map).
+        order.retain(|root_set| caches.contains_key(root_set));
+        // Reconcile map keys missing from `order` at the front: their recency is
+        // unknown, so they are eviction candidates before any tracked entry,
+        // never evicted by lexicographic map order. After this, order and map
+        // hold the same key set (both production insert paths push `order`).
+        let missing: Vec<Vec<PathBuf>> = caches
+            .keys()
+            .filter(|root_set| !order.contains(*root_set))
+            .cloned()
+            .collect();
+        order.splice(0..0, missing);
+        debug_assert_eq!(order.len(), caches.len());
+        let mut evicted = Vec::new();
+        if caches.contains_key(dirs) {
+            // Touch: move to the most-recently-used end. At most `MAX_CACHED_ROOT_SETS`
+            // entries, so the linear move is negligible beside a directory scan.
+            if let Some(position) = order.iter().position(|root_set| root_set == dirs) {
+                let root_set = order.remove(position);
+                order.push(root_set);
+            } else {
+                order.push(dirs.to_vec());
+            }
         } else {
+            while caches.len() >= MAX_CACHED_ROOT_SETS {
+                // Evict the least-recently-used entry; reconciliation above keeps
+                // `order` and the map in sync, so the front is always a map key.
+                let Some(victim) = order.first().cloned() else {
+                    break;
+                };
+                order.remove(0);
+                if let Some(evicted_refresh) = caches.remove(&victim) {
+                    evicted.push(evicted_refresh);
+                }
+            }
+            caches.insert(dirs.to_vec(), Arc::default());
             order.push(dirs.to_vec());
         }
-    } else {
-        while caches.len() >= MAX_CACHED_ROOT_SETS {
-            // Evict the least-recently-used entry; reconciliation above keeps
-            // `order` and the map in sync, so the front is always a map key.
-            let Some(victim) = order.first().cloned() else {
-                break;
-            };
-            order.remove(0);
-            caches.remove(&victim);
-        }
-        caches.insert(dirs.to_vec(), Arc::default());
-        order.push(dirs.to_vec());
+        (
+            Arc::clone(caches.get(dirs).expect("root set inserted above")),
+            evicted,
+        )
+    };
+    for refresh in &evicted {
+        expire_evicted_refresh(refresh);
     }
-    Arc::clone(caches.get(dirs).expect("root set inserted above"))
+    result
 }
 
 fn discover_views(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<ApplicationCatalog>> {
