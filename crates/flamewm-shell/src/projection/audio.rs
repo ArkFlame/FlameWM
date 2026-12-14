@@ -1,4 +1,3 @@
-use super::calendar::ACTIVE_TAB_FILL;
 use super::*;
 use crate::taskbar::status::audio::{AUDIO_THUMB_SIZE, AUDIO_TRACK_HEIGHT, AUDIO_TRACK_WIDTH};
 
@@ -254,10 +253,12 @@ pub fn project_audio_focus(
             for slot in 0..crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
                 paint(document, Some(slot), rows, accent, focus == Some(slot))?;
             }
-            if focus != Some(rows) {
-                document.border_clear("audio-raise-track")?;
-            } else if rows >= crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
-                paint(document, focus, rows, accent, true)?;
+            if rows >= crate::taskbar::status::audio::AUDIO_POPUP_ROWS {
+                if focus == Some(rows) {
+                    paint(document, focus, rows, accent, true)?;
+                } else {
+                    document.border_clear("audio-raise-track")?;
+                }
             }
         }
     }

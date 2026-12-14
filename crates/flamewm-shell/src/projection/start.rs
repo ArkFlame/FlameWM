@@ -298,7 +298,7 @@ pub fn start_row_ring(
 ) -> Option<UiColor> {
     match highlight {
         Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => Some(UiColor {
-            a: 0x99,
+            a: ACCENT_OUTLINE_ALPHA,
             ..task_accent()
         }),
         _ => None,
@@ -338,7 +338,13 @@ pub fn project_start(
         if selected {
             let accent = task_accent();
             document.background(&category_node, UiColor { a: 0x66, ..accent })?;
-            document.border(&category_node, UiColor { a: 0x99, ..accent })?;
+            document.border(
+                &category_node,
+                UiColor {
+                    a: ACCENT_OUTLINE_ALPHA,
+                    ..accent
+                },
+            )?;
         } else {
             document.background_clear(&category_node)?;
             document.border_clear(&category_node)?;

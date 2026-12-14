@@ -27,7 +27,7 @@ pub fn project_polkit(
             document.text(&id, choice.label.clone())?;
             document.visible(&id, true)?;
             if index == model.selected {
-                document.background(&id, super::calendar::ACTIVE_TAB_FILL)?;
+                document.background(&id, ACTIVE_TAB_FILL)?;
             } else {
                 document.background_clear(&id)?;
             }

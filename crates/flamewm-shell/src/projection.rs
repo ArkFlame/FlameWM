@@ -18,6 +18,19 @@ use crate::ShellSnapshot;
 use flamewm_shell_core::start_menu::{bucket_for_application, StartBucket};
 use flamewm_shell_core::{task_visual_states_on_output_and_workspace, StartModel};
 
+/// Opaque neutral fill of the active popup tab: one owner for the audio, calendar and
+/// polkit tab strips (previously defined in `calendar` and reached across modules).
+pub(crate) const ACTIVE_TAB_FILL: UiColor = UiColor {
+    r: 64,
+    g: 68,
+    b: 72,
+    a: 255,
+};
+
+/// Alpha of the accent outline shared by the Start keyboard focus ring and the selected
+/// Start category border.
+pub(crate) const ACCENT_OUTLINE_ALPHA: u8 = 0x99;
+
 #[cfg(test)]
 macro_rules! forward {
     ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {

@@ -95,17 +95,13 @@ pub fn project_usage(
     document.text("usage-updated", line)
 }
 
-/// Keyboard focus ring on the Close button: the live accent outline while focused, cleared
-/// otherwise. Precedent: `projection::audio::project_audio_focus`, the audio popup's focus ring.
+/// Keyboard focus ring on the Close button: delegates to the shared `paint_focus_ring`, the one
+/// owner of the popup focus outline.
 pub fn project_usage_focus(
     document: &mut impl UiDocumentAccess,
     focused: bool,
 ) -> Result<(), String> {
-    if focused {
-        document.border("usage-close", crate::projection::task_accent())
-    } else {
-        document.border_clear("usage-close")
-    }
+    super::paint_focus_ring(document, "usage-close", focused)
 }
 
 #[cfg(test)]

@@ -1,18 +1,12 @@
 use super::*;
 
-// Today: neutral translucent white circle on its marker (or Months/Years tile). Only the active
-// view tab carries the opaque neutral gray fill; the selected date/month/year has no fill.
+// Today: neutral translucent white circle on its marker (or Months/Years tile). The active view
+// tab fill is the shared `ACTIVE_TAB_FILL` token; the selected date/month/year has no fill.
 const TODAY_NEUTRAL: UiColor = UiColor {
     r: 255,
     g: 255,
     b: 255,
     a: 56,
-};
-pub(super) const ACTIVE_TAB_FILL: UiColor = UiColor {
-    r: 64,
-    g: 68,
-    b: 72,
-    a: 255,
 };
 
 fn paint_today(doc: &mut impl UiDocumentAccess, id: &str, on: bool) -> Result<(), String> {
