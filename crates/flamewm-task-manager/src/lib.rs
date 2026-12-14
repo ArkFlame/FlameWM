@@ -415,7 +415,7 @@ pub fn run() -> Result<(), String> {
     writer.set_nonblocking(true).map_err(|e| e.to_string())?;
     // The control-bus settings round trip runs on a worker: the window paints its default theme
     // first and the live snapshot is applied from the same wake socket as the samples.
-    let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    let (settings_tx, settings_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
     let mut settings_wake = writer.try_clone().map_err(|e| e.to_string())?;
     // Retained clone for the spawn-refusal branch below: the closure owns
     // `settings_wake`, so without this the refusal would drop it without a
@@ -427,7 +427,7 @@ pub fn run() -> Result<(), String> {
     let settings_worker = std::thread::Builder::new()
         .name("flamewm-taskmgr-settings".into())
         .spawn(move || {
-            let (reply_tx, reply_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
             // Detached on purpose: joining this thread would reintroduce the
             // unbounded connect wait. A refused spawn drops `reply_tx`, so the
             // receive below fails at once instead of waiting out the budget.
@@ -442,7 +442,11 @@ pub fn run() -> Result<(), String> {
             let _ = std::thread::Builder::new()
                 .name("flamewm-taskmgr-settings-io".into())
                 .spawn(move || {
-                    let _ = reply_tx.try_send(initial_settings());
+                    // Stamp at fetch completion: the drain compares stamps
+                    // across lanes so a slower older fetch arriving later
+                    // cannot overwrite a fresher snapshot (see the drain).
+                    let snapshot = initial_settings();
+                    let _ = reply_tx.try_send((Instant::now(), snapshot));
                 });
             // An inner-thread panic disconnects `reply_rx`, so the defaults
             // below already take the normal send+wake path. This guard covers
@@ -464,7 +468,7 @@ pub fn run() -> Result<(), String> {
             };
             let snapshot = reply_rx
                 .recv_timeout(SETTINGS_BUDGET)
-                .unwrap_or_else(|_| SettingsSnapshot::new(0));
+                .unwrap_or_else(|_| (Instant::now(), SettingsSnapshot::new(0)));
             if settings_tx.try_send(snapshot).is_ok() {
                 let _ = write_wake_byte(&wake.stream);
                 wake.armed = false;
@@ -878,6 +882,13 @@ pub fn run() -> Result<(), String> {
     let wake_queue = Rc::clone(&queue);
     let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let settings_incoming = Rc::clone(&incoming);
+    // Store time of the watcher snapshot in `incoming`, stamped by the
+    // watcher callback beside the store. The wake drain compares it with
+    // fetch-completion stamps from the initial/poll lanes so the lane that
+    // fetched or stored last paints, whichever drain order the lanes'
+    // wake bytes happen to produce.
+    let incoming_at = Rc::new(Cell::new(None::<Instant>));
+    let settings_incoming_at = Rc::clone(&incoming_at);
     // Set by the watcher callback the moment a live snapshot is stored. The detached
     // initial-settings worker may answer after that (its read started earlier, so its
     // snapshot can be older); the wake drain must then drop the initial result instead
@@ -893,7 +904,7 @@ pub fn run() -> Result<(), String> {
     let settings_watch_dead = Rc::new(Cell::new(false));
     let settings_watch_dead_watcher = Rc::clone(&settings_watch_dead);
     let settings_poll_in_flight = Arc::new(AtomicBool::new(false));
-    let (settings_poll_tx, settings_poll_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    let (settings_poll_tx, settings_poll_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
     let settings_poll_writer = writer.try_clone().ok();
     // No watcher retry is possible from either failure path below and neither
     // may fail silently: the reactor polls the fd handed over here, and a
@@ -912,6 +923,7 @@ pub fn run() -> Result<(), String> {
                     match signals.on_ready(|signal| {
                         if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
                             live_settings_watcher.set(true);
+                            settings_incoming_at.set(Some(Instant::now()));
                             *settings_incoming.borrow_mut() = Some(snapshot);
                         }
                     }) {
@@ -947,6 +959,14 @@ pub fn run() -> Result<(), String> {
     let settings_watch_dead_wake = Rc::clone(&settings_watch_dead);
     let settings_poll_in_flight_wake = Arc::clone(&settings_poll_in_flight);
     let settings_poll_last = Rc::new(Cell::new(None::<Instant>));
+    let incoming_at_wake = Rc::clone(&incoming_at);
+    // Fetch/store stamp of the theme the wake drain last painted, from any
+    // lane. A lane result stamped earlier than this was fetched (or, for
+    // the watcher, stored) before the painted snapshot, so applying it
+    // would repaint stale settings over fresher ones; the drain drops it
+    // instead. Stamp comparison, not revision ordering, is the gate, so a
+    // restarted service republishing a lower revision still applies.
+    let mut theme_stamp = None::<Instant>;
     let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
@@ -1214,12 +1234,15 @@ pub fn run() -> Result<(), String> {
             // receiver so later wakes never poll the dead channel again.
             let settings_received = settings_rx.as_ref().map(|rx| rx.try_recv());
             match settings_received {
-                Some(Ok(snapshot)) => {
-                    if !live_settings_wake.get() {
+                Some(Ok((stamp, snapshot))) => {
+                    if !live_settings_wake.get()
+                        && theme_stamp.is_none_or(|painted| stamp >= painted)
+                    {
                         doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
                         app.theme = snapshot;
                         app.theme_dirty = true;
                         changed = true;
+                        theme_stamp = Some(stamp);
                     }
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
@@ -1228,10 +1251,16 @@ pub fn run() -> Result<(), String> {
                 Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
             }
             if let Some(theme) = incoming.borrow_mut().take() {
-                doc.request_window_backdrop(Some(window_backdrop(&theme)));
-                app.theme = theme;
-                app.theme_dirty = true;
-                changed = true;
+                let stamp = incoming_at_wake.take();
+                if theme_stamp.is_none_or(|painted| stamp.is_none_or(|s| s >= painted)) {
+                    doc.request_window_backdrop(Some(window_backdrop(&theme)));
+                    app.theme = theme;
+                    app.theme_dirty = true;
+                    changed = true;
+                    if stamp.is_some() {
+                        theme_stamp = stamp;
+                    }
+                }
             }
             // Settings re-poll after watcher death (see the watcher block):
             // a watcher still routes snapshots through `incoming` above, so
@@ -1241,16 +1270,23 @@ pub fn run() -> Result<(), String> {
             // revision-bearing snapshot that differs from the painted theme
             // is applied; a bus-down poll can never paint the defaults over
             // a live theme, and a restarted service's lower revision still
-            // recovers because equality, not ordering, is the gate. Drained
-            // after `incoming` so a fresher poll wins over a queued watcher
-            // snapshot in the same wake.
+            // recovers because equality, not revision ordering, is the gate.
+            // The stamp is the second gate: a poll result stamped before
+            // the painted theme's stamp was fetched before that snapshot
+            // existed, so it is dropped as stale even when its values
+            // differ. Drained after `incoming` so a fresher poll wins over
+            // a queued watcher snapshot in the same wake.
             if let Some(rx) = &settings_poll_rx {
-                while let Ok(snapshot) = rx.try_recv() {
-                    if snapshot.revision > 0 && snapshot != app.theme {
+                while let Ok((stamp, snapshot)) = rx.try_recv() {
+                    if snapshot.revision > 0
+                        && snapshot != app.theme
+                        && theme_stamp.is_none_or(|painted| stamp >= painted)
+                    {
                         doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
                         app.theme = snapshot;
                         app.theme_dirty = true;
                         changed = true;
+                        theme_stamp = Some(stamp);
                     }
                 }
             }
@@ -1278,7 +1314,8 @@ pub fn run() -> Result<(), String> {
                             .name("flamewm-taskmgr-settings-repoll".into())
                             .spawn(move || {
                                 let _guard = SettingsPollGuard { stream, in_flight };
-                                let _ = poll_tx.try_send(initial_settings());
+                                let snapshot = initial_settings();
+                                let _ = poll_tx.try_send((Instant::now(), snapshot));
                             })
                             .is_ok();
                         if !spawned {
