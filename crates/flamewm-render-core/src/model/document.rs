@@ -476,6 +476,50 @@ impl RuntimeDocument {
         }
     }
 
+    /// Cheap fingerprint of the current font inputs, hashed from the live fields on demand.
+    /// Callers that retain a layout across frames (the X11 render path and the UI surface
+    /// runtime) put this stamp in their validity key: `set_ui_font_family` bumps no revision
+    /// and `set_text_family` is paint-only, so without it a font-only change would reuse a
+    /// layout measured under the old fonts and never reach the exact snapshot checks in
+    /// `cached_layout`/`patch_layout`. The stamp is computed from the live fields, never from
+    /// the stored snapshot, so it also changes when no snapshot exists yet (the direct-compute
+    /// path leaves the store empty). Strings enter with their lengths, so concatenation
+    /// cannot alias. A hash collision would only wrongly reuse a retained layout; the exact
+    /// snapshot checks still run whenever the key misses.
+    #[must_use]
+    pub fn font_layout_stamp(&self) -> u64 {
+        fn mix(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        fn mix_str(hash: &mut u64, value: &str) {
+            mix(hash, &(value.len() as u64).to_le_bytes());
+            mix(hash, value.as_bytes());
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        mix_str(&mut hash, &self.ui_font_family);
+        mix(&mut hash, &self.ui_font_size_offset.to_bits().to_le_bytes());
+        mix(&mut hash, &[u8::from(self.ui_font_bold)]);
+        mix(&mut hash, &self.ui_scale.to_bits().to_le_bytes());
+        let mut slots: Vec<(&u32, &TextFamilySlot)> = self.text_families.iter().collect();
+        slots.sort_by_key(|(index, _)| **index);
+        mix(&mut hash, &(slots.len() as u64).to_le_bytes());
+        for (index, slot) in slots {
+            mix(&mut hash, &index.to_le_bytes());
+            mix_str(&mut hash, &slot.requested);
+            match &slot.family {
+                Some(family) => {
+                    mix(&mut hash, &[1]);
+                    mix_str(&mut hash, family.name());
+                }
+                None => mix(&mut hash, &[0]),
+            }
+        }
+        hash
+    }
+
     /// Revision of the layout-relevant document state. Retained layout is valid while this is
     /// unchanged; paint-only mutations leave it alone.
     pub fn layout_revision(&self) -> u64 {

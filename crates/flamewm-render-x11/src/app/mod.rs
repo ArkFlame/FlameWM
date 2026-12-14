@@ -95,7 +95,9 @@ struct CachedImage {
 /// Retained paint cache entry: commands rendered once per layout
 /// revision; frames borrow without cloning.
 /// Inputs that determine retained layout geometry. Paint-only edits (colors) keep
-/// `layout_revision` unchanged, so they reuse layout; size, scale or any layout edit do not.
+/// `layout_revision` and the font stamp unchanged, so they reuse layout; size, scale, fonts
+/// or any layout edit do not. The font stamp covers the family setters, which bump neither
+/// revision (`set_ui_font_family` bumps nothing, `set_text_family` is paint-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutKey {
     pub(crate) layout_revision: u64,
@@ -103,6 +105,8 @@ pub(crate) struct LayoutKey {
     pub(crate) geometry_revision: u64,
     pub(crate) viewport: (u32, u32),
     pub(crate) scale_bits: u32,
+    /// `RuntimeDocument::font_layout_stamp` over the live font inputs at capture time.
+    pub(crate) font_stamp: u64,
 }
 
 #[derive(Clone, Debug)]

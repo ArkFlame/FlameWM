@@ -238,6 +238,7 @@ impl X11App {
             geometry_revision: document.geometry_revision(),
             viewport: (self.width, self.height),
             scale_bits: scale.to_bits(),
+            font_stamp: document.font_layout_stamp(),
         };
         let previous_key = self.cached_layout_key;
         // `LayoutKey` omits hover, so a `:hover` style that changes a box or text measure must
@@ -251,11 +252,14 @@ impl X11App {
             // retained layout, so patch its boxes in place. Otherwise recompute and fit scrolls.
             // A hover relayout never patches: `patch_layout` with no pending geometry reports
             // success and would keep the stale hover boxes.
+            // A font change goes straight to a full compute: patching would refuse on the exact
+            // snapshot check, but the stamp says so here without the refused-patch side effects.
             let same_base = !hover_relayout
                 && previous_key.is_some_and(|key| {
                     key.layout_revision == layout_key.layout_revision
                         && key.viewport == layout_key.viewport
                         && key.scale_bits == layout_key.scale_bits
+                        && key.font_stamp == layout_key.font_stamp
                 });
             // Layout widths are measured by this surface's Xft backend (same measure as paint).
             self.ensure_xft();

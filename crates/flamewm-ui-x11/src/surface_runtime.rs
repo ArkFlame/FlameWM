@@ -928,6 +928,10 @@ pub(crate) struct LayoutKey {
     geometry_revision: u64,
     viewport_bits: (u32, u32),
     scale_bits: u32,
+    /// `RuntimeDocument::font_layout_stamp` over the live font inputs at capture time. The
+    /// family setters bump neither revision, so without this a font-only change would reuse
+    /// a layout measured under the old fonts.
+    font_stamp: u64,
 }
 
 impl LayoutKey {
@@ -938,6 +942,7 @@ impl LayoutKey {
             geometry_revision: document.geometry_revision(),
             viewport_bits: (width.to_bits(), height.to_bits()),
             scale_bits: document.ui_scale().to_bits(),
+            font_stamp: document.font_layout_stamp(),
         }
     }
 }
@@ -1159,6 +1164,7 @@ mod intrinsic_tests {
             geometry_revision: 2,
             viewport_bits: (3, 4),
             scale_bits: 5,
+            font_stamp: 6,
         };
         assert_ne!(
             base,
