@@ -102,17 +102,29 @@ pub(crate) struct DockStage {
 
 impl DockStage {
     /// Next gated catalog revalidation (`catalog_checked` + [`CATALOG_REFRESH_INTERVAL`]), for
-    /// `publish_wake` to arm. `None` while the dock is disabled, while the shared catalog is not
-    /// ready, or before the first enabled `sync_dock` stamps `catalog_checked` (that sync itself
+    /// `publish_wake` to arm. `None` while the dock is disabled, or before the first enabled
+    /// `sync_dock` stamps `catalog_checked` once the catalog is ready (that sync itself
     /// revalidates, so no wake is owed yet).
     ///
     /// Tradeoff: demand-driven, like the clock — arming this costs one reactor wake (and its
     /// stamp-stat pass in `sync_dock`) per interval on an otherwise idle desktop, but only while
     /// the dock is enabled. Without it, an install/remove while idle stays invisible in pinned
     /// slots until some unrelated event happens to tick.
+    ///
+    /// While the shared catalog is not ready, arm a bounded poll one interval out instead of
+    /// `None`: the warm worker completes the `OnceLock` without writing any wake byte, so the
+    /// readiness transition is otherwise picked up only by an unrelated tick. The visible clock
+    /// bounds that wait to its next boundary (<=60s), but a hidden clock (or game mode) arms no
+    /// clock deadline, leaving the wait unbounded on an idle desktop. The poll tick itself does
+    /// no stat scan while not ready (the gated revalidation in `sync_dock` still requires a
+    /// ready catalog and retains the 5s throttle), so this costs one early-out tick per interval
+    /// only until readiness, after which the regular rescan deadline above takes over.
     pub(crate) fn next_deadline(&self, dock_enabled: bool) -> Option<std::time::Instant> {
-        if !dock_enabled || flamewm_applications::ready_shared_application_catalog().is_none() {
+        if !dock_enabled {
             return None;
+        }
+        if flamewm_applications::ready_shared_application_catalog().is_none() {
+            return Some(std::time::Instant::now() + CATALOG_REFRESH_INTERVAL);
         }
         self.catalog_checked
             .map(|checked| checked + CATALOG_REFRESH_INTERVAL)
