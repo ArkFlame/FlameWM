@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -41,6 +41,27 @@ use crate::visit::{Entry, Kind};
 use crate::writer::partial_path;
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
+/// Per-process sequence making each 7z create's sibling partial unique, so concurrent creates to
+/// the same destination never share (and truncate) one partial path; each rename then publishes
+/// one intact archive, last writer winning atomically.
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sibling partial path unique to this create invocation: the shared `partial_path` name with a
+/// `.{pid}.{seq}` component inserted before `.partial`. The UI runs one job at a time, but
+/// `create` is a public library entry point, so same-destination concurrency gets intact
+/// archives instead of a mixed one. No caller cleans up a fixed partial name (there is no glob
+/// cleanup in the crate), and crashed creates leave `.*.partial` siblings a user or a future
+/// glob cleanup can still find by that suffix.
+fn unique_partial_path(out_abs: &Path) -> PathBuf {
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = partial_path(out_abs);
+    let stem = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = stem.strip_suffix(".partial").unwrap_or(&stem).to_owned();
+    base.with_file_name(format!("{stem}.{}.{}.partial", std::process::id(), seq))
+}
 /// First wait between two checks of a running child. Short, so a quick tool returns at once.
 const POLL_FIRST: Duration = Duration::from_millis(5);
 /// Longest wait between two checks. The wait doubles up to this cap, so a long job wakes about
@@ -1121,8 +1142,10 @@ fn create_with(
         .collect::<Result<Vec<_>>>()?;
 
     // 7z updates an existing archive of the same name, so a stale partial is removed first.
+    // The path is unique per invocation (see `unique_partial_path`): removal only clears a
+    // pid/sequence collision with a leftover from a dead process, never a live peer's partial.
     let out_abs = std::path::absolute(out)?;
-    let partial = partial_path(&out_abs);
+    let partial = unique_partial_path(&out_abs);
     let _ = fs::remove_file(&partial);
     let mut args = vec![
         OsString::from("a"),
