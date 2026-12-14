@@ -757,6 +757,12 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         row: SessionRow,
     ) -> Result<(), UiBackendError> {
+        // A stale router event can name a row a capability change just hid
+        // (still in the pre-reprojection document): never let hover claim it,
+        // mirroring the `start_session_row` accessor filter for activation.
+        if !self.visible_start_session_rows().contains(&row) {
+            return Ok(());
+        }
         // A row already holding the highlight (hover, or keyboard ownership the
         // pointer has not taken back) is a no-op, ahead of any repaint.
         if self.start_session_row() != Some(row) {
