@@ -518,6 +518,23 @@ impl X11App {
         y: i32,
         initially_visible: bool,
     ) -> Result<Self, String> {
+        let result = unsafe { Self::new_surface_inner(display, config, x, y, initially_visible) };
+        if result.is_err() {
+            // No app exists to drop, so no Drop-time purge will run; the
+            // caller closes this display next and a reused address must
+            // not inherit entries cached here.
+            forget_visual_alpha_masks_for_display(display);
+        }
+        result
+    }
+
+    unsafe fn new_surface_inner(
+        display: *mut Display,
+        config: &X11Config,
+        x: i32,
+        y: i32,
+        initially_visible: bool,
+    ) -> Result<Self, String> {
         // Every app display gets the non-fatal protocol handler: a BadWindow from a reply to a
         // vanished peer (XDND source) must not exit the process. Idempotent per process.
         install_x_protocol_error_handler();
@@ -1211,16 +1228,43 @@ struct XRenderFormatProbe {
     colormap: c_ulong,
 }
 
+static MASK_BY_VISUAL: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, c_ulong), u32>>> =
+    std::sync::OnceLock::new();
+
+fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u32>> {
+    MASK_BY_VISUAL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Drop every cached alpha mask for `display`.
+///
+/// The cache keys on the raw Display pointer. Every owner drops its
+/// `X11App` before `XCloseDisplay` (runtime close sites and
+/// `SurfaceController::drop` both do), so purging here — plus on the
+/// `new_surface` error path, where no app exists to drop — runs before
+/// the address can be reused by a different server's Display, whose
+/// visual IDs could otherwise hit a stale format. Clearing while other
+/// apps still share the display is harmless: masks are only read during
+/// surface creation, so a later surface re-queries XRender. Mutex-only;
+/// safe on the broken-connection drop path.
+fn forget_visual_alpha_masks_for_display(display: *mut Display) {
+    let key = display as usize;
+    visual_mask_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|(cached_display, _), _| *cached_display != key);
+}
+
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     if visual.is_null() {
         return 0;
     }
     // Per-visual results are cached process-wide: VisualIDs are assigned by
     // the server, stable for the connection's lifetime, and only finitely
-    // many visuals exist per connection, so the cache is bounded by the
-    // distinct (connection, visual) pairs ever queried and needs no
-    // eviction. The display pointer is part of the key so formats from one
-    // connection are never reused for a visual of another. A null format
+    // many visuals exist per connection. The display pointer is part of
+    // the key so formats from one connection are never reused for a visual
+    // of another, and entries are purged when the display's apps drop (see
+    // `forget_visual_alpha_masks_for_display`) so a reused Display address
+    // cannot inherit them. A null format
     // (a visual with no alpha) is cached as a 0 entry, distinct from a
     // function-resolution failure below, which is process-wide, logged
     // once, and not stored per visual. The lock is held only for lookup
@@ -1234,9 +1278,7 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     // the first field of libX11's documented `Visual` layout.
     let visual_id = unsafe { (*(visual as *const VisualProbe)).visualid };
     let key = (display as usize, visual_id);
-    static MASK_BY_VISUAL: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, c_ulong), u32>>> =
-        std::sync::OnceLock::new();
-    let cache = MASK_BY_VISUAL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cache = visual_mask_cache();
     if let Some(mask) = cache
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -1304,6 +1346,10 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
 
 impl Drop for X11App {
     fn drop(&mut self) {
+        // Owners drop the app before XCloseDisplay; purge this display's
+        // cached alpha masks now so the freed address cannot be reused
+        // with stale entries. Mutex-only, safe on the broken path below.
+        forget_visual_alpha_masks_for_display(self.display);
         if x_io_broken() {
             // Broken-connection backstop mirrors SurfaceController::drop:
             // leak X-backed backends instead of issuing protocol calls
