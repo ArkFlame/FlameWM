@@ -123,12 +123,91 @@ fn installed_desktop_entry(id: &str) -> bool {
         return false;
     };
     catalog.find(&DesktopAppId::new(id)).is_ok_and(|entry| {
-        entry
-            .application
-            .argv
-            .first()
+        exec_availability_program(&entry.application.argv)
             .is_some_and(|program| super::desktop_entry::try_exec_is_available(Some(program)))
     })
+}
+
+/// Program whose availability decides an `Exec` probe: the real program behind
+/// any leading `env` wrapper (`env VAR=value prog`, `env -i prog`, nested
+/// `env`), since probing bare `env` would pass whenever `env` exists even if
+/// the wrapped program is missing. `None` when `env` wraps no program.
+fn exec_availability_program(argv: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < argv.len() {
+        let program = argv[index].as_str();
+        if program.rsplit('/').next().unwrap_or(program) != "env" {
+            return Some(program);
+        }
+        index += 1;
+        while index < argv.len() {
+            let token = argv[index].as_str();
+            if token == "--" {
+                index += 1;
+                break;
+            }
+            if is_env_assignment(token) {
+                index += 1;
+                continue;
+            }
+            if let Some(long) = token.strip_prefix("--") {
+                let (name, attached) = match long.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (long, false),
+                };
+                index += 1;
+                if !attached && matches!(name, "unset" | "chdir" | "split-string") {
+                    index += 1;
+                }
+                continue;
+            }
+            if token == "-" {
+                index += 1;
+                continue;
+            }
+            if token.starts_with('-') && token.len() > 1 {
+                // Short cluster: `i`/`0` take no argument; `u`/`C`/`S` take the
+                // rest of the token or, at the end of the cluster, the next one.
+                let cluster: Vec<char> = token[1..].chars().collect();
+                let mut takes_next = false;
+                let mut unknown = false;
+                for (position, flag) in cluster.iter().enumerate() {
+                    match flag {
+                        'i' | '0' | '-' => {}
+                        'u' | 'C' | 'S' => {
+                            takes_next = position + 1 == cluster.len();
+                            break;
+                        }
+                        _ => {
+                            unknown = true;
+                            break;
+                        }
+                    }
+                }
+                if unknown {
+                    break;
+                }
+                index += 1;
+                if takes_next {
+                    index += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
 }
 
 fn read_mimeapps() -> Vec<Option<String>> {
