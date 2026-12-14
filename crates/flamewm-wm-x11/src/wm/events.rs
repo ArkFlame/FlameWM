@@ -1206,7 +1206,9 @@ impl<C: Connection> Wm<'_, C> {
             if data[0] == WM_STATE_ICONIC {
                 return self.minimize(event.window);
             }
-            return self.restore_minimized(event.window);
+            // ICCCM 4.1.4 only specifies IconicState; NormalState is a de-facto
+            // deiconify request from the client itself, so it must not switch desktops.
+            return self.restore_minimized_in_place(event.window);
         }
         let data = event.data.as_data32();
         // `_NET_WM_PING` pong: the client answers on the root window with its own id in data[2].
@@ -1235,17 +1237,10 @@ impl<C: Connection> Wm<'_, C> {
             if self.clients.contains_key(&event.window)
                 && focus_guard::active_request_may_focus(data[0], recent_input)
             {
-                if self
-                    .clients
-                    .get(&event.window)
-                    .is_some_and(|state| state.minimized)
-                {
-                    // Restore retains the PlacementState, including Maximized.
-                    // A focus-only activation of an iconic client is not a restore.
-                    self.restore_minimized(event.window)?;
-                } else {
-                    self.focus(event.window)?;
-                }
+                // Source policy (EWMH): a pager always switches and focuses; an
+                // application activates only on the current desktop and otherwise asks
+                // for attention. Restore of an iconic client is handled inside.
+                self.focus_activation(event.window, data[0])?;
             } else if self.clients.contains_key(&event.window) {
                 // A blocked activation asks for attention instead of taking focus.
                 self.update_demands_attention(event.window, |_| true)?;

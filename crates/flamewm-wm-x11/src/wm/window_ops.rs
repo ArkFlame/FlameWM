@@ -53,6 +53,39 @@ pub(super) fn set_frame_mapped(state: &mut ManagedClient, mapped: bool, reason: 
     state.frame_map = FrameMap::Unmapped;
 }
 
+/// EWMH `_NET_ACTIVE_WINDOW` source indication for a normal application request.
+/// `focus_guard::SOURCE_PAGER` (2) is a pager/taskbar request; 0 means no information.
+const SOURCE_APPLICATION: u32 = 1;
+
+/// How an accepted `_NET_ACTIVE_WINDOW` request treats the target desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationPlan {
+    /// Focus and raise, switching to the target's desktop when it is elsewhere.
+    Activate,
+    /// Focus and raise; the target is already on the current desktop.
+    ActivateHere,
+    /// Leave the user's desktop alone and flag demands-attention instead.
+    Attention,
+}
+
+/// EWMH activation policy from the source indication.
+///
+/// A pager (2) is a direct user action, so it always switches desktops and focuses.
+/// Source 0 carries no information and comes from legacy tools that predate the
+/// indication; like xfwm4 (`netwm.c`, "pager or an older client"), it keeps the
+/// pager behavior. A normal application (1) must not pull the user to another
+/// desktop: it activates only when the target is already current and otherwise
+/// asks for attention.
+fn activation_plan(source: u32, on_current_desktop: bool) -> ActivationPlan {
+    if source == SOURCE_APPLICATION && !on_current_desktop {
+        ActivationPlan::Attention
+    } else if on_current_desktop {
+        ActivationPlan::ActivateHere
+    } else {
+        ActivationPlan::Activate
+    }
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn focus(&mut self, client: Window) -> Result<(), ReplyError> {
         self.focus_with_stacking(client, true)
@@ -186,6 +219,31 @@ impl<C: Connection> Wm<'_, C> {
             None => self.request_client_list_publish(),
         }
         Ok(())
+    }
+
+    /// EWMH `_NET_ACTIVE_WINDOW` activation, applying the source-indication policy.
+    /// Restores a minimized target, and for an application request on another desktop
+    /// flags `_NET_WM_STATE_DEMANDS_ATTENTION` instead of switching the user away.
+    pub(super) fn focus_activation(
+        &mut self,
+        client: Window,
+        source: u32,
+    ) -> Result<(), ReplyError> {
+        let Some((minimized, on_current)) = self.clients.get(&client).map(|state| {
+            (
+                state.minimized,
+                state.sticky || state.workspace == self.current_workspace,
+            )
+        }) else {
+            return Ok(());
+        };
+        match activation_plan(source, on_current) {
+            ActivationPlan::Attention => self.update_demands_attention(client, |_| true),
+            ActivationPlan::Activate | ActivationPlan::ActivateHere if minimized => {
+                self.restore_minimized(client)
+            }
+            ActivationPlan::Activate | ActivationPlan::ActivateHere => self.focus(client),
+        }
     }
 
     fn send_protocol(&self, client: Window, protocol: Atom) -> Result<(), ReplyError> {
@@ -355,6 +413,21 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn restore_minimized(&mut self, client: Window) -> Result<(), ReplyError> {
+        self.restore_minimized_with(client, true)
+    }
+
+    /// ICCCM 4.1.4 `WM_CHANGE_STATE(Normal)`: deiconify without switching the user's
+    /// desktop. A hidden target is restored on its own desktop and keeps the current
+    /// focus; a visible one still takes focus because that cannot switch desktops.
+    pub(super) fn restore_minimized_in_place(&mut self, client: Window) -> Result<(), ReplyError> {
+        self.restore_minimized_with(client, false)
+    }
+
+    fn restore_minimized_with(
+        &mut self,
+        client: Window,
+        allow_switch: bool,
+    ) -> Result<(), ReplyError> {
         trace_restore("restore.trace.wm.restore_minimized", || {
             format!(
                 "window={client} known={} minimized={:?} animator_running={:?}",
@@ -372,7 +445,7 @@ impl<C: Connection> Wm<'_, C> {
         // A client on another workspace has no visible restore: skip the overlay and only
         // clear its state, so no Restore overlay is created and left to linger.
         if !(state.sticky || state.workspace == self.current_workspace) {
-            return self.commit_restore(client);
+            return self.commit_restore_with(client, allow_switch);
         }
         let owned_by_flight = self.begin_transition(client, Effect::Restore)?;
         trace_restore("restore.trace.wm.begin_transition", || {
@@ -381,10 +454,18 @@ impl<C: Connection> Wm<'_, C> {
         if owned_by_flight {
             return Ok(());
         }
-        self.commit_restore(client)
+        self.commit_restore_with(client, allow_switch)
     }
 
     pub(super) fn commit_restore(&mut self, client: Window) -> Result<(), ReplyError> {
+        self.commit_restore_with(client, true)
+    }
+
+    fn commit_restore_with(
+        &mut self,
+        client: Window,
+        allow_switch: bool,
+    ) -> Result<(), ReplyError> {
         trace_restore("restore.trace.wm.commit_restore", || {
             format!("window={client}")
         });
@@ -431,7 +512,15 @@ impl<C: Connection> Wm<'_, C> {
         let published = self
             .set_wm_state(client, WM_STATE_NORMAL)
             .and_then(|()| self.publish_window_state(client))
-            .and_then(|()| self.focus(client))
+            .and_then(|()| {
+                // A visible restore cannot switch desktops; a hidden one may, unless the
+                // caller (WM_CHANGE_STATE Normal) asked to leave the desktop alone.
+                if allow_switch || visible {
+                    self.focus(client)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|()| {
                 let _ = self.conn.configure_window(
                     frame,
