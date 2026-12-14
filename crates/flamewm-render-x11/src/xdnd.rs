@@ -351,7 +351,8 @@ struct Session {
     position: (i32, i32),
     entered: bool,
     stage: Stage,
-    /// When the current `XConvertSelection` was issued. `None` while no conversion is pending.
+    /// When the current `XConvertSelection` was issued, or when a hover-only target last saw a
+    /// position. `None` while neither is pending.
     waiting_since: Option<Instant>,
     /// The action the source requested in its latest `XdndPosition`.
     request: XdndRequest,
@@ -396,13 +397,14 @@ impl DropTarget {
             self.session = None;
             return;
         }
+        let waiting_since = self.hover_only.then(Instant::now);
         self.session = Some(Session {
             source: enter.source,
             offer,
             position: (0, 0),
             entered: false,
             stage: Stage::Hover,
-            waiting_since: None,
+            waiting_since,
             request: XdndRequest::default(),
         });
     }
@@ -427,6 +429,12 @@ impl DropTarget {
             return (Vec::new(), Vec::new());
         }
         session.position = (x, y);
+        if hover_only {
+            // A hover-only target never converts, so a source that vanishes without `XdndLeave`
+            // or `XdndDrop` would otherwise leave the hover highlight stuck forever. Refresh the
+            // inactivity deadline instead of arming a timer per position.
+            session.waiting_since = Some(Instant::now());
+        }
         let event = if session.entered {
             DropEvent::Over { x, y }
         } else {
@@ -451,16 +459,23 @@ impl DropTarget {
         }
     }
 
-    /// When the pending conversion gives up, or `None` while no drop waits on its source.
+    /// When the pending conversion or hover inactivity gives up, or `None` while nothing waits.
     pub fn stall_deadline(&self) -> Option<Instant> {
-        self.session
-            .as_ref()?
+        let session = self.session.as_ref()?;
+        // A normal hover must survive a still pointer: only a hover-only target, which has no
+        // conversion or drop to complete, treats hover inactivity as stalled.
+        if session.stage == Stage::Hover && !self.hover_only {
+            return None;
+        }
+        session
             .waiting_since
             .map(|since| since + SELECTION_STAGE_TIMEOUT)
     }
 
-    /// Abandons a drop whose conversion has been pending past [`SELECTION_STAGE_TIMEOUT`]: the
-    /// session ends, the highlight clears, and the source is told the drop failed.
+    /// Abandons a pending conversion or an idle hover past [`SELECTION_STAGE_TIMEOUT`]: the
+    /// session ends, the highlight clears, and a dropped conversion tells the source it failed.
+    /// An idle hover sends nothing on the wire: only the source may send `XdndLeave`, and
+    /// `XdndFinished` is owed only after `XdndDrop`.
     pub fn expire_stalled(&mut self, now: Instant) -> (Vec<DropEvent>, Vec<Reply>) {
         match self.stall_deadline() {
             Some(deadline) if now >= deadline => self.fail_session(),
@@ -472,17 +487,18 @@ impl DropTarget {
         let Some(session) = self.session.take() else {
             return (Vec::new(), Vec::new());
         };
-        let events = match session.stage {
-            Stage::Hover => Vec::new(),
-            _ => vec![DropEvent::Leave],
-        };
-        (
-            events,
-            vec![Reply::Finished {
-                source: session.source,
-                accepted: false,
-            }],
-        )
+        match session.stage {
+            // Hover has nothing to finish: clear the owner's highlight like a `Leave`, but send
+            // no wire message (the target cannot send `XdndLeave`, and no `XdndDrop` happened).
+            Stage::Hover => (vec![DropEvent::Leave], Vec::new()),
+            _ => (
+                vec![DropEvent::Leave],
+                vec![Reply::Finished {
+                    source: session.source,
+                    accepted: false,
+                }],
+            ),
+        }
     }
 
     /// `XdndDrop`. Accepted drops start the first conversion; the caller continues in

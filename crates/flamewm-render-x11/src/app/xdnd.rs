@@ -493,14 +493,18 @@ impl X11App {
             if hover_only {
                 // Hover-only target: the entry under the pointer (strip included) is highlighted
                 // and named in the enter/over event, so the owner can activate it after a hold.
-                let hit = self.hit_test(document, x as f32, y as f32);
-                let target = hit
-                    .and_then(|index| document.document.nodes.get(index as usize))
-                    .map(|node| node.action.to_string())
-                    .filter(|action| !action.is_empty());
-                self.interaction.hover = hit;
-                self.mark_input_repaint();
-                emit_drag_events(events, document, on_action, target.as_deref())?;
+                // An expired session yields no event, so a late position cannot re-arm a stuck
+                // highlight without a deadline.
+                if !events.is_empty() {
+                    let hit = self.hit_test(document, x as f32, y as f32);
+                    let target = hit
+                        .and_then(|index| document.document.nodes.get(index as usize))
+                        .map(|node| node.action.to_string())
+                        .filter(|action| !action.is_empty());
+                    self.interaction.hover = hit;
+                    self.mark_input_repaint();
+                    emit_drag_events(events, document, on_action, target.as_deref())?;
+                }
             } else {
                 emit_drag_events(events, document, on_action, None)?;
             }
@@ -534,8 +538,9 @@ impl X11App {
         }
     }
 
-    /// Abandons a drop whose source never answered its conversion within the stage timeout, and
-    /// clears the hover highlight. Runs from the reactor wake that [`Self::xdnd_stall_wait`] armed.
+    /// Abandons a drop whose source never answered its conversion, or an idle hover-only target
+    /// whose source vanished, within the stage timeout, and clears the hover highlight. Runs from
+    /// the reactor wake that [`Self::xdnd_stall_wait`] armed.
     ///
     /// # Safety
     ///
@@ -557,11 +562,15 @@ impl X11App {
         let (events, replies) = state.target.expire_stalled(std::time::Instant::now());
         // SAFETY: replies and events reference this window's live display.
         unsafe { self.send_replies(&replies, atoms) };
+        // An expired hover ends locally exactly like a `Leave`; no wire message is sent because
+        // the target cannot send `XdndLeave` and no `XdndDrop` happened.
+        self.clear_drag_hover();
         emit_drag_events(events, document, on_action, None)
     }
 
-    /// Time left before a drop waiting on its source must be abandoned, or `None` when no drop is
-    /// waiting. The reactor wake uses it as a timeout, so a silent source cannot hold the drop open.
+    /// Time left before a drop waiting on its source, or an idle hover-only target, must be
+    /// abandoned, or `None` when nothing waits. The reactor wake uses it as a timeout, so neither a
+    /// silent source nor a vanished hover source can hold the session open.
     pub(crate) fn xdnd_stall_wait(&self) -> Option<std::time::Duration> {
         let deadline = self.xdnd.as_ref()?.target.stall_deadline()?;
         Some(deadline.saturating_duration_since(std::time::Instant::now()))
