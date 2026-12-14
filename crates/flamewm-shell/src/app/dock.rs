@@ -90,6 +90,11 @@ pub(crate) struct DockStage {
     pub(crate) catalog_revision: Option<u64>,
     /// Last gated stamp revalidation of the shared catalog (see `CATALOG_REFRESH_INTERVAL`).
     catalog_checked: Option<std::time::Instant>,
+    /// `Debug` text of the last `refresh_if_dirs_changed` failure already reported. The rescan
+    /// is timer-driven (every `CATALOG_REFRESH_INTERVAL` while enabled), so a persistent error
+    /// (e.g. a broken catalog dir) must log once per distinct error, not once per attempt
+    /// forever; cleared on success so a later recurrence logs again.
+    catalog_refresh_error: Option<String>,
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
@@ -506,10 +511,20 @@ impl ShellLoop {
             if let Some(shared) = flamewm_applications::ready_shared_application_catalog() {
                 // Stamp before the call so a persistent scan error cannot retry every tick.
                 self.dock_stage.catalog_checked = Some(now);
-                if let Err(error) =
-                    shared.refresh_if_dirs_changed(flamewm_applications::cached_application_dirs())
+                match shared
+                    .refresh_if_dirs_changed(flamewm_applications::cached_application_dirs())
                 {
-                    eprintln!("flamewm-shell: dock catalog rescan failed: {error:?}");
+                    Ok(()) => self.dock_stage.catalog_refresh_error = None,
+                    Err(error) => {
+                        // Log once per distinct error (see `catalog_refresh_error`): this
+                        // attempt recurs every `CATALOG_REFRESH_INTERVAL` while enabled, unlike
+                        // the event-driven rebuild failures below, which log per attempt.
+                        let text = format!("{error:?}");
+                        if self.dock_stage.catalog_refresh_error.as_deref() != Some(text.as_str()) {
+                            eprintln!("flamewm-shell: dock catalog rescan failed: {text}");
+                            self.dock_stage.catalog_refresh_error = Some(text);
+                        }
+                    }
                 }
             }
         }
