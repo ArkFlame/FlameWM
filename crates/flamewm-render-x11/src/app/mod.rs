@@ -1375,6 +1375,10 @@ unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window)
     if cached == Some((true, true)) {
         return (true, true);
     }
+    // No lock is held across the queries below: `cache_generation_for`
+    // dropped the generation guard on return and the lookup block above
+    // dropped the cache guard, so a concurrent purge or surface creation
+    // is not blocked for the duration of these X roundtrips.
     // SAFETY: forwarded from this function's contract.
     let backdrop = unsafe { window_material::read_compositor_backdrop(display, root) };
     let name =
