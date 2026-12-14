@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use crate::projection::ProgramRow;
 
-/// Pixel height of one Start application row in the virtual list.
-const START_APP_ROW_HEIGHT: u32 = 36;
 /// KDE-style rail geometry. The CSS uses the same numbers; the projection sizes each Start
 /// surface from them so both popups are exactly as tall as their content until the work-area cap.
 pub const START_COLUMN_WIDTH: f32 = 255.0;
+/// Viewport used to resolve compiled Start geometry. Start rows are fixed-height, so only the
+/// real surface width matters; the height just gives `max-height:100%` a finite box.
+const START_MEASURE_VIEWPORT: (f32, f32) = (START_COLUMN_WIDTH, 720.0);
 /// Gap between the rail and the flyout column, in logical px.
 pub const START_FLYOUT_GAP: f32 = 4.0;
 pub const START_CATEGORY_ROW_HEIGHT: f32 = 36.0;
@@ -39,6 +40,37 @@ pub const START_ICON_PX: u32 = 20;
 #[must_use]
 pub fn start_icon_device_px(scale: f32) -> u32 {
     ((START_ICON_PX as f32 * scale).round() as u32).max(1)
+}
+
+/// Resolved pitch of one Start row, in device px, from the first laid-out `.start-app` box
+/// (app slots, then session rows). The stylesheet owns the row height; the projection never
+/// re-encodes it. `None` only when the document currently has no visible Start row.
+fn start_app_row_height(document: &impl UiDocumentAccess) -> Option<u32> {
+    const ROW_IDS: [&str; 14] = [
+        "start-app-slot-1",
+        "start-app-slot-2",
+        "start-app-slot-3",
+        "start-app-slot-4",
+        "start-app-slot-5",
+        "start-app-slot-6",
+        "start-app-slot-7",
+        "start-app-slot-8",
+        "start-session-lock",
+        "start-session-logout",
+        "start-session-suspend",
+        "start-session-hibernate",
+        "start-session-reboot",
+        "start-session-shutdown",
+    ];
+    ROW_IDS
+        .into_iter()
+        .find_map(|id| {
+            document
+                .layout_box(id, START_MEASURE_VIEWPORT)
+                .map(|(_, _, _, height)| height.round())
+                .filter(|height| *height > 0.0)
+        })
+        .map(|height| height as u32)
 }
 
 /// Rail row of the category the flyout is top-aligned with. `None` means the flyout is closed:
@@ -427,10 +459,11 @@ pub fn project_start_rail_at(
     project_app_window(document, &rows, scroll_rows, loader, icon_device_px)?;
     // The rail grows with the match count up to the eight visible slot rows; the CSS
     // max-height keeps the overflow scrollable inside the same column.
+    let row_height = start_app_row_height(document).unwrap_or(0);
     let height = flamewm_shell_core::start_menu::start_menu_height(
         rows.len().min(START_APP_SLOT_COUNT),
-        START_APP_ROW_HEIGHT,
-        START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
+        row_height,
+        START_APP_SLOT_COUNT as u32 * row_height,
     ) as f32;
     document.size(
         crate::projection::START_SEARCH_RESULTS_NODE,
@@ -531,16 +564,17 @@ pub fn project_start_flyout_at(
     // The flyout is its own popup document: size its root to exactly its rows. The popup
     // measure clamps it to the work area and the list scrolls inside when capped.
     let app_rows = rows.len().min(START_APP_SLOT_COUNT);
+    let row_height = start_app_row_height(document).unwrap_or(0);
     let app_height = flamewm_shell_core::start_menu::start_menu_height(
         app_rows,
-        START_APP_ROW_HEIGHT,
-        START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
+        row_height,
+        START_APP_SLOT_COUNT as u32 * row_height,
     ) as f32;
     let session_rows = flyout_session_rows(model, category, query, session);
     let flyout_height = START_PANEL_BORDER * 2.0
         + START_PANEL_PADDING * 2.0
         + app_height
-        + session_rows as f32 * START_APP_ROW_HEIGHT as f32
+        + session_rows as f32 * row_height as f32
         + if status_row {
             START_STATUS_ROW_HEIGHT
         } else {
@@ -662,14 +696,15 @@ fn project_app_window(
         0,
         crate::projection::start_scroll_max(rows.len()),
     );
-    let scroll_px = u32::try_from(scroll_rows.saturating_mul(START_APP_ROW_HEIGHT as usize))
-        .unwrap_or(u32::MAX);
-    let (first, last) = flamewm_shell_core::status::visible_window(
-        rows.len(),
-        START_APP_ROW_HEIGHT,
-        320,
-        scroll_px,
+    let row_height = start_app_row_height(document).unwrap_or(0);
+    debug_assert!(
+        rows.is_empty() || row_height > 0,
+        "visible Start row must lay out"
     );
+    let scroll_px =
+        u32::try_from(scroll_rows.saturating_mul(row_height as usize)).unwrap_or(u32::MAX);
+    let (first, last) =
+        flamewm_shell_core::status::visible_window(rows.len(), row_height, 320, scroll_px);
     let window = rows.get(first..last.min(rows.len())).unwrap_or_default();
     let id_capacity = "start-app-slot-".len() + 2;
     let (mut button_id, mut label_id, mut icon_id) = (
@@ -743,7 +778,7 @@ fn project_app_window(
     match start_scroll_thumb_geometry(
         rows.len(),
         scroll_rows,
-        START_APP_SLOT_COUNT as f32 * START_APP_ROW_HEIGHT as f32,
+        START_APP_SLOT_COUNT as f32 * row_height as f32,
     ) {
         Some((top, height)) => {
             document.size(START_SCROLL_THUMB, START_SCROLL_THUMB_WIDTH_PX, height)?;
