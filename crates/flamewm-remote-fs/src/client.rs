@@ -897,7 +897,15 @@ fn upload_job(
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp = format!("{dst}.flamewm-part-{}-{nanos:x}", std::process::id());
+    // The temp must stay in `dst`'s directory so `path_arg` expands it the same way. For `dst == "~"`
+    // there is no trailing component to hang the suffix on: `~.flamewm-part-...` would be quoted
+    // literally instead of expanding HOME, so put the hidden temp inside `$HOME` itself.
+    let part = format!("flamewm-part-{}-{nanos:x}", std::process::id());
+    let tmp = if dst == "~" {
+        format!("~/.{part}")
+    } else {
+        format!("{dst}.{part}")
+    };
     let total = std::fs::metadata(local)?.len();
     let mut src = File::open(local)?;
     let mut proc = sh.transport.spawn(&key, &shell::stream_to(&tmp), true)?;
