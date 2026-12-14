@@ -70,6 +70,14 @@ impl ListCache {
         Some(Arc::clone(v))
     }
 
+    /// [`Self::get`] paired with the generation it was read at. Callers that replay the
+    /// returned pages must keep the cache lock until the last page is sent: otherwise an
+    /// [`Self::invalidate`] landing between the lookup and the replay would still replay
+    /// the previous generation's pages. The two values are read under the same lock.
+    pub fn get_for_replay(&mut self, key: &str) -> (Option<Arc<Vec<Arc<[Entry]>>>>, u64) {
+        (self.get(key), self.generation)
+    }
+
     /// Test-support only: store a flat listing captured at `generation` as a single
     /// page, moving (not cloning) its `Entry`s into that page. Retained solely so the
     /// inline tests in this module compile unedited; it has no production callers.

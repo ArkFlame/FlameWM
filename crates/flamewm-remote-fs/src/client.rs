@@ -497,19 +497,27 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
         return;
     }
     let cache_key = url.to_string();
-    let (hit, generation) = match sh.cache.lock() {
-        Ok(mut c) => (c.get(&cache_key), c.generation()),
+    // Hold the cache lock across the whole replay: the lookup, the generation that guards it
+    // and the page sends must stay atomic, or an invalidation landing in the window between
+    // them would still replay the previous generation's pages. The listing channel is
+    // unbounded std mpsc (`channel()`), so `send` only enqueues and never waits on the UI;
+    // holding the lock across it cannot block on backpressure.
+    let mut guard = sh.cache.lock();
+    let (hit, generation) = match guard.as_mut() {
+        Ok(c) => c.get_for_replay(&cache_key),
         Err(_) => (None, 0),
     };
     if let Some(pages) = hit {
         // Replay the retained page `Arc`s as-is: one refcount bump per page, no `Entry` clones.
         for page in pages.iter() {
             if cancel.is_cancelled() {
+                drop(guard);
                 let _ = tx.send(ListEvent::Failed(Error::Cancelled));
                 return;
             }
             let _ = tx.send(ListEvent::Chunk(Arc::clone(page)));
         }
+        drop(guard);
         // A cancel arriving after the final chunk must not complete the listing as success.
         if cancel.is_cancelled() {
             let _ = tx.send(ListEvent::Failed(Error::Cancelled));
@@ -519,6 +527,7 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
         let _ = tx.send(ListEvent::Done { total });
         return;
     }
+    drop(guard);
     match list_stream(sh, url, cancel, tx) {
         Ok(pages) => {
             let total: usize = pages.iter().map(|p| p.len()).sum();
