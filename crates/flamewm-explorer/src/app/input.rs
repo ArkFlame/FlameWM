@@ -210,6 +210,7 @@ impl ExplorerApp {
                 && e.phase == UiActionPhase::Release
                 && e.inside
             {
+                self.cancel_pending_host_key_probe();
                 self.dialog_action(slot);
             }
             return;
@@ -607,6 +608,24 @@ impl ExplorerApp {
         }
     }
 
+    /// Dismissing a HostKey dialog whose probe is still in flight (no prompt
+    /// yet) must stop the probe worker instead of letting it run to
+    /// completion for a dialog nobody can act on. The probe's token is the
+    /// one in the shared `remote_cancel` slot (installed by
+    /// `remote_blocked` at submit time); cancelling and clearing it makes
+    /// the worker exit at its next cancel check. The late completion is
+    /// still dropped by the generation+URL guard in the `HostKeyProbed`
+    /// handler, and a reopened dialog carries a newer generation, so this
+    /// only bounds the wasted work. A dialog that already shows its prompt
+    /// has a finished probe and is left alone.
+    pub(crate) fn cancel_pending_host_key_probe(&mut self) {
+        if matches!(self.dialog, Some(Dialog::HostKey { prompt: None, .. }))
+            && let Some(remote) = self.remote_cancel.take()
+        {
+            remote.cancel();
+        }
+    }
+
     /// The one cancel intent: the Cancel button, Escape, and closing the window all
     /// go through here. The UI only flips the token; the worker stops at its next
     /// chunk check and removes its staging output.
@@ -834,12 +853,16 @@ impl ExplorerApp {
                 .as_ref()
                 .map_or([None; 4], |dialog| Self::dialog_model(dialog).2);
             match name {
-                "escape" => self.dialog_action("cancel"),
+                "escape" => {
+                    self.cancel_pending_host_key_probe();
+                    self.dialog_action("cancel");
+                }
                 "tab" | "iso_left_tab" => {
                     self.step_dialog_focus(slots, shift || name == "iso_left_tab")
                 }
                 "return" | "enter" | "space" | " " => {
                     if let Some(index) = dialog_focus_slot(&slots, self.dialog_focus) {
+                        self.cancel_pending_host_key_probe();
                         self.dialog_action(DIALOG_SLOTS[index]);
                     }
                 }
@@ -1238,13 +1261,23 @@ impl ExplorerApp {
                     self.remote_blocked(path, error);
                 }
             }
-            WorkerResult::HostKeyProbed { url, result } => match result {
+            WorkerResult::HostKeyProbed {
+                generation,
+                url,
+                result,
+            } => match result {
                 Ok(prompt) => {
+                    // URL alone cannot tell this completion from a stale
+                    // cancelled probe for the same host arriving after a newer
+                    // dialog for that host opened; the generation captured at
+                    // submit time must match the open dialog's probe too.
                     if let Some(Dialog::HostKey {
                         url: open,
+                        probe_generation: open_generation,
                         prompt: slot,
                     }) = self.dialog.as_mut()
                         && open.to_string() == url.to_string()
+                        && *open_generation == generation
                     {
                         *slot = Some(prompt);
                         self.model.status =
@@ -1261,9 +1294,18 @@ impl ExplorerApp {
                     // (navigation.rs `remote_blocked`), so with no matching
                     // dialog the user has already dismissed or left this probe
                     // and its late failure is stale, mirroring the `Ok` arm.
+                    // The generation captured at submit time must also match
+                    // the open dialog's probe: a stale cancelled probe for
+                    // the same URL, superseded by a newer dialog for that
+                    // URL, must not close the newer dialog either.
                     let open_for_url = matches!(
                         self.dialog,
-                        Some(Dialog::HostKey { url: open, .. }) if open.to_string() == url.to_string()
+                        Some(Dialog::HostKey {
+                            url: open,
+                            probe_generation: open_generation,
+                            ..
+                        }) if open.to_string() == url.to_string()
+                            && open_generation == generation
                     );
                     if open_for_url {
                         self.dialog = None;
