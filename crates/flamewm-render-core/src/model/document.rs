@@ -216,7 +216,6 @@ impl LayoutMemoKey {
 #[derive(Clone, Debug)]
 struct LayoutMemo {
     key: LayoutMemoKey,
-    font_layout_state: FontLayoutState,
     layout: LayoutResult,
 }
 
@@ -226,9 +225,12 @@ struct LayoutMemo {
 /// `layout_revision` (`set_ui_font_family` bumps nothing, `set_text_family` is paint-only),
 /// so the memo and the isolated-geometry patch path compare this snapshot directly and
 /// recompute on a mismatch instead of reusing stale glyph advances. Exact stored values
-/// replace a hash fingerprint: a crafted name cannot collide into stale metrics. The
-/// snapshot is cloned only when a state is stored (a layout recompute or a refused patch);
-/// validity checks compare against it without allocating (see `font_layout_matches`).
+/// replace a hash fingerprint: a crafted name cannot collide into stale metrics. The single
+/// snapshot lives in `layout_font_state` and backs both validity checks, so it is built only
+/// when stored (a layout recompute or a refused patch), never cloned into the memo, and
+/// validity checks compare against it without allocating (see `font_layout_matches`). A
+/// refused patch stores the current snapshot and drops the memo, so a layout measured under
+/// older fonts can never validate against the updated snapshot.
 #[derive(Clone, Debug, PartialEq)]
 struct FontLayoutState {
     ui_font_family: String,
@@ -283,8 +285,9 @@ pub struct RuntimeDocument {
     /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
     /// recreated per callback, so the memo belongs to the document, not the view.
     layout_memo: RefCell<Option<LayoutMemo>>,
-    /// Exact font state at the last full compute or successful patch; `None` when unknown
-    /// (fresh or replaced document), which `patch_layout` treats as needing a full compute.
+    /// The single exact font snapshot: at the last full compute through `cached_layout`, or
+    /// stored by a font-refused `patch_layout` (which also drops `layout_memo`); `None` when
+    /// unknown (fresh or replaced document), which both paths treat as needing a full compute.
     layout_font_state: RefCell<Option<FontLayoutState>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
     pub(super) id_index: Vec<u32>,
@@ -485,14 +488,16 @@ impl RuntimeDocument {
         let key = LayoutMemoKey::of(self, viewport);
         {
             let mut memo = self.layout_memo.borrow_mut();
-            let hit = memo.as_ref().is_some_and(|memo| {
-                memo.key == key && self.font_layout_matches(&memo.font_layout_state)
-            });
+            let fonts_match = self
+                .layout_font_state
+                .borrow()
+                .as_ref()
+                .is_some_and(|stored| self.font_layout_matches(stored));
+            let hit = fonts_match && memo.as_ref().is_some_and(|memo| memo.key == key);
             if !hit {
                 let font_layout_state = self.font_layout_state();
                 *memo = Some(LayoutMemo {
                     key,
-                    font_layout_state: font_layout_state.clone(),
                     layout: crate::layout::LayoutEngine::compute(
                         self,
                         viewport.0,
@@ -529,6 +534,10 @@ impl RuntimeDocument {
             .is_some_and(|stored| self.font_layout_matches(stored));
         if !matches {
             *self.layout_font_state.borrow_mut() = Some(self.font_layout_state());
+            // The single snapshot now describes the current fonts, and the caller recomputes
+            // outside `cached_layout`; drop the memo measured under the older fonts so it
+            // cannot validate against the updated snapshot on a later `cached_layout`.
+            *self.layout_memo.borrow_mut() = None;
             *self.layout_patch.borrow_mut() = None;
             return false;
         }
