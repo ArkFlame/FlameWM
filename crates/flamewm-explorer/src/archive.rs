@@ -106,23 +106,7 @@ pub fn is_native_archive(path: &Path) -> bool {
 /// Top-level names an archive writes, from its raw entry paths (the first normal component).
 #[must_use]
 pub fn top_level_names(entries: &[PathBuf]) -> Vec<OsString> {
-    top_level_names_from(entries.iter().map(PathBuf::as_path))
-}
-
-/// `top_level_names` over borrowed paths, so a retained listing is read without cloning it.
-fn top_level_names_from<'a>(entries: impl IntoIterator<Item = &'a Path>) -> Vec<OsString> {
-    let mut names: Vec<OsString> = entries
-        .into_iter()
-        .filter_map(|entry| {
-            entry.components().find_map(|part| match part {
-                std::path::Component::Normal(name) => Some(name.to_os_string()),
-                _ => None,
-            })
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+    flamewm_archiver::top_level_names(entries.iter().map(PathBuf::as_path))
 }
 
 /// Where "Extract here" writes: `dir` itself when no top-level name exists there yet, otherwise a new
@@ -181,12 +165,6 @@ pub fn extract_here(
     let dir = archive
         .parent()
         .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-    let listing = flamewm_archiver::list_stamped(archive).map_err(|error| archive_text(&error))?;
-    let top = top_level_names_from(listing.entries.iter().map(|entry| entry.path.as_path()));
-    let dest = extract_here_destination(archive, &dir, &top);
-    // Extracting in place writes straight into the archive's folder; a failed run must not leave a
-    // half-written tree there, so its top-level names are removed again (they were all absent before).
-    let in_place = dest == dir;
     // The archiver polls its own token, so a watcher forwards the job's cancel intent to it.
     let token = flamewm_archiver::CancelToken::new();
     let finished = AtomicBool::new(false);
@@ -224,14 +202,27 @@ pub fn extract_here(
             finished: &finished,
             changed: &changed,
         };
-        let result =
-            flamewm_archiver::extract_listed(archive, &dest, &[], &listing, &token, progress);
+        // Extracting in place writes straight into the archive's folder; a failed run must not
+        // leave a half-written tree there, so its top-level names are removed again (they were all
+        // absent before). The destination policy runs inside the archiver's planning pass, so the
+        // chosen destination and names are recorded here for that cleanup.
+        let mut chosen: Vec<OsString> = Vec::new();
+        let mut chosen_dest: Option<PathBuf> = None;
+        let result = {
+            let mut choose = |top: &[OsString]| {
+                let dest = extract_here_destination(archive, &dir, top);
+                chosen = top.to_vec();
+                chosen_dest = Some(dest.clone());
+                dest
+            };
+            flamewm_archiver::extract_once(archive, &[], &mut choose, &token, progress)
+        };
         drop(stop);
         match result {
-            Ok(_) => Ok(dest.clone()),
+            Ok((dest, _)) => Ok(dest),
             Err(error) => {
-                if in_place {
-                    discard_in_place_output(&dir, &top);
+                if chosen_dest.as_deref() == Some(dir.as_path()) {
+                    discard_in_place_output(&dir, &chosen);
                 }
                 Err(archive_text(&error))
             }

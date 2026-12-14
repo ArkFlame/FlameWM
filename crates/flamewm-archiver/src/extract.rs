@@ -1,7 +1,8 @@
 //! Extraction with path-safety, selection and progress.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,51 @@ pub fn extract_with_password(
     extract_planned(archive, dest, selection, password, None, cancel, sink)
 }
 
+/// Extracts `archive` into a destination chosen by `choose`.
+///
+/// `choose` receives the archive's sorted, deduplicated top-level names, so the caller keeps its
+/// own destination policy, and returns the directory to extract into. For zip the archive is
+/// opened and its central directory read once: planning (name validation, encrypted-selection
+/// rejection, entry and byte totals) and extraction both run on the same `ZipArchive`, and the
+/// chosen destination is returned. Every other format keeps the `list_stamped` + `extract_listed`
+/// path, so 7z still lets its tool re-list internally.
+pub fn extract_once<F>(
+    archive: &Path,
+    selection: &[PathBuf],
+    choose: F,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, Summary)>
+where
+    F: FnOnce(&[OsString]) -> PathBuf,
+{
+    if Format::detect(archive)? == Format::Zip {
+        return extract_zip_once(archive, selection, choose, cancel, sink);
+    }
+    let listing = crate::visit::list_stamped(archive)?;
+    let top = top_level_names(listing.entries.iter().map(|entry| entry.path.as_path()));
+    let dest = choose(&top);
+    let summary = extract_planned(
+        archive,
+        &dest,
+        selection,
+        None,
+        Some(&listing),
+        cancel,
+        sink,
+    )?;
+    Ok((dest, summary))
+}
+
+/// Sorted, deduplicated first normal component of every raw entry path. Unsanitised names are
+/// used, like the listing a destination policy used to read, so the choice is unchanged.
+pub fn top_level_names<'a>(entries: impl IntoIterator<Item = &'a Path>) -> Vec<OsString> {
+    let mut names: Vec<OsString> = entries.into_iter().filter_map(first_normal).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn extract_planned(
     archive: &Path,
     dest: &Path,
@@ -89,17 +135,7 @@ fn extract_planned(
         // own created-destination cleanup), so dispatching here skips neither check.
         return crate::sevenz::extract(archive, dest, selection, cancel, sink);
     }
-    // Selected roots are compared against sanitised entry names, so they are sanitised the same
-    // way: `./docs` and `docs` both match an entry stored as `./docs/a.txt`. A non-empty selection
-    // that sanitises away entirely selects nothing, never everything.
-    let roots = selection
-        .iter()
-        .map(|root| safe_path::sanitize(root))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let nothing_selected = roots.is_empty() && !selection.is_empty();
+    let (roots, nothing_selected) = selection_roots(selection)?;
 
     // The identity is rechecked immediately before the entries are reused. This is not atomic
     // with the write pass, exactly like the existing pre-scan is not atomic with it: the write
@@ -131,12 +167,9 @@ fn extract_planned(
     let mut summary = Summary::default();
     let outcome = visit_with_password(archive, password, |entry: Entry, data: &mut dyn Read| {
         rep.check()?;
-        let Some(rel) = safe_path::sanitize(&entry.path)? else {
+        let Some(rel) = selected_rel(&entry, &roots, nothing_selected)? else {
             return Ok(());
         };
-        if !is_selected(&rel, &roots, nothing_selected) {
-            return Ok(());
-        }
         extract_one(dest, &rel, &entry, data, &mut rep, &mut summary, &mut state)?;
         rep.finish_entry();
         Ok(())
@@ -148,6 +181,165 @@ fn extract_planned(
             Err(err)
         }
     }
+}
+
+/// Zip-only single-open extraction: one `ZipArchive` is planned and then written from.
+///
+/// The first pass reads only the central directory `ZipArchive::new` already parsed: it validates
+/// every name, rejects a selected encrypted entry, totals the selected entries and collects the
+/// top-level names. Nothing is written before that pass finishes. The second pass re-reads the
+/// same in-memory directory by index and streams the selected data through the shared
+/// [`extract_one`] writer. Retained state is the top-level names, not the entry list.
+fn extract_zip_once<F>(
+    archive: &Path,
+    selection: &[PathBuf],
+    choose: F,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, Summary)>
+where
+    F: FnOnce(&[OsString]) -> PathBuf,
+{
+    let file = BufReader::new(File::open(archive)?);
+    let mut zip = zip::ZipArchive::new(file)?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(ArchiveError::Unsupported(format!(
+            "archive has more than {MAX_ENTRIES} entries"
+        )));
+    }
+    let (roots, nothing_selected) = selection_roots(selection)?;
+
+    let mut entries_total = 0usize;
+    let mut bytes_total = 0u64;
+    let mut top = Vec::new();
+    for index in 0..zip.len() {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let probe = zip.by_index_raw(index)?;
+        let entry = zip_entry(&probe, probe.encrypted())?;
+        drop(probe);
+        if let Some(name) = first_normal(&entry.path) {
+            top.push(name);
+        }
+        if selected_rel(&entry, &roots, nothing_selected)?.is_some() {
+            if entry.encrypted {
+                return Err(ArchiveError::PasswordRequired);
+            }
+            entries_total += 1;
+            if entry.kind == Kind::File {
+                bytes_total += entry.size;
+            }
+        }
+    }
+    top.sort();
+    top.dedup();
+    let dest = choose(&top);
+
+    let created = !dest.exists();
+    let mut state = WriteState {
+        ready_parent: None,
+        space: SpaceBudget::unlimited(),
+    };
+    if !nothing_selected {
+        safe_path::reject_symlinks(&dest, Path::new(""))?;
+        fs::create_dir_all(&dest)?;
+        state.space = SpaceBudget::new(available_bytes(&dest)?);
+    }
+    let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
+    let mut summary = Summary::default();
+    let outcome = (|| -> Result<()> {
+        for index in 0..zip.len() {
+            rep.check()?;
+            let probe = zip.by_index_raw(index)?;
+            let encrypted = probe.encrypted();
+            let entry = zip_entry(&probe, encrypted)?;
+            drop(probe);
+            let Some(rel) = selected_rel(&entry, &roots, nothing_selected)? else {
+                continue;
+            };
+            // The planning pass already rejected a selected encrypted entry; no password is
+            // possible on this path, so reaching one here means the archive changed.
+            if encrypted {
+                return Err(ArchiveError::PasswordRequired);
+            }
+            let mut data = zip.by_index(index)?;
+            extract_one(
+                &dest,
+                &rel,
+                &entry,
+                &mut data,
+                &mut rep,
+                &mut summary,
+                &mut state,
+            )?;
+            rep.finish_entry();
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok((dest, summary)),
+        Err(err) => {
+            remove_created_dest(&dest, created);
+            Err(err)
+        }
+    }
+}
+
+/// Selected roots compared against sanitised entry names are sanitised the same way: `./docs`
+/// and `docs` both match an entry stored as `./docs/a.txt`. A non-empty selection that sanitises
+/// away entirely selects nothing, never everything.
+fn selection_roots(selection: &[PathBuf]) -> Result<(Vec<PathBuf>, bool)> {
+    let roots = selection
+        .iter()
+        .map(|root| safe_path::sanitize(root))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let nothing_selected = roots.is_empty() && !selection.is_empty();
+    Ok((roots, nothing_selected))
+}
+
+/// Sanitises `entry` and returns its relative path only when the selection wants it.
+fn selected_rel(
+    entry: &Entry,
+    roots: &[PathBuf],
+    nothing_selected: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(rel) = safe_path::sanitize(&entry.path)? else {
+        return Ok(None);
+    };
+    Ok(is_selected(&rel, roots, nothing_selected).then_some(rel))
+}
+
+fn first_normal(path: &Path) -> Option<OsString> {
+    path.components().find_map(|part| match part {
+        std::path::Component::Normal(name) => Some(name.to_os_string()),
+        _ => None,
+    })
+}
+
+/// Metadata of one zip entry, mirroring the streaming visitor. The zip path is opened here so the
+/// same handle can plan and extract; `visit.rs` is not owned by this change.
+fn zip_entry<R: Read>(file: &zip::read::ZipFile<'_, R>, encrypted: bool) -> Result<Entry> {
+    let kind = if file.is_dir() {
+        Kind::Dir
+    } else if file
+        .unix_mode()
+        .is_some_and(|mode| mode & 0o170_000 == 0o120_000)
+    {
+        Kind::Symlink
+    } else {
+        Kind::File
+    };
+    Ok(Entry {
+        path: PathBuf::from(file.name()?.as_ref()),
+        size: file.size(),
+        kind,
+        mode: file.unix_mode(),
+        encrypted,
+    })
 }
 
 /// Removes a destination only when this call created it and it is now empty.
@@ -193,10 +385,7 @@ fn prescan(
                 "archive has more than {MAX_ENTRIES} entries"
             )));
         }
-        let Some(rel) = safe_path::sanitize(&entry.path)? else {
-            return Ok(());
-        };
-        if is_selected(&rel, roots, nothing_selected) {
+        if selected_rel(&entry, roots, nothing_selected)?.is_some() {
             if entry.encrypted && password.is_none() {
                 return Err(ArchiveError::PasswordRequired);
             }
@@ -230,10 +419,7 @@ fn plan_listing(
         if cancel.is_cancelled() {
             return Err(ArchiveError::Cancelled);
         }
-        let Some(rel) = safe_path::sanitize(&entry.path)? else {
-            continue;
-        };
-        if is_selected(&rel, roots, nothing_selected) {
+        if selected_rel(entry, roots, nothing_selected)?.is_some() {
             if entry.encrypted && password.is_none() {
                 return Err(ArchiveError::PasswordRequired);
             }
