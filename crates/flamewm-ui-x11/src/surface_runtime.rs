@@ -641,6 +641,21 @@ impl SurfaceRuntime {
         next
     }
 
+    /// Retained-live device size from the native owner, if the surface exists.
+    /// `ConfigureNotify` adopts the WM-driven size into retained state
+    /// immediately, but the document's `live_viewport` cell only refreshes at
+    /// the next redraw — after every queued event in the batch dispatches.
+    /// Layout queries in that window must therefore re-read the retained size
+    /// (a retained read, no X roundtrip or recompute) instead of trusting the
+    /// cell. `None` keeps the cell: the query then errors or falls back exactly
+    /// as before.
+    fn retained_device_size(&self, surface: SurfaceHandle) -> Option<(f32, f32)> {
+        self.controller
+            .surface_device_rect(surface.0)
+            .ok()
+            .map(|rect| (rect.width, rect.height))
+    }
+
     /// Global rect of one node (layout box in surface coordinates).
     /// Needs a display; queries the render-owned layout via redraw path.
     /// Returns the document-space box from the per-surface layout memo,
@@ -650,9 +665,11 @@ impl SurfaceRuntime {
         surface: SurfaceHandle,
         node: u32,
     ) -> Result<flamewm_render_core::Rect, UiBackendError> {
+        let retained = self.retained_device_size(surface);
         let memo = self.layout_memos.entry(surface.0.get()).or_default();
         self.controller
             .with_document_text_measure(surface.0, |document| {
+                sync_live_viewport(document, retained);
                 memo.layout(document)
                     .boxes
                     .get(node as usize)
@@ -827,10 +844,12 @@ impl SurfaceRuntime {
         &mut self,
         surface: SurfaceHandle,
     ) -> Result<(f32, f32), UiBackendError> {
+        let retained = self.retained_device_size(surface);
         let memo = self.layout_memos.entry(surface.0.get()).or_default();
         let extent = self
             .controller
             .with_document_text_measure(surface.0, |document| {
+                sync_live_viewport(document, retained);
                 memo.layout(document).content_extent(document.document.root)
             })
             .map_err(UiBackendError::Document)?;
@@ -886,6 +905,18 @@ fn logical_intrinsic_to_device(
         return Err("intrinsic size exceeds constraint".to_string());
     }
     Ok((device_w, device_h))
+}
+
+/// Record the retained device size as the logical live viewport, mirroring
+/// the render path (`width / scale`, `height / scale` before compute) so the
+/// memo's `LayoutKey` capture sees a post-resize extent and invalidates.
+/// Called by the layout-query entry points before `LayoutMemo::layout`;
+/// `None` leaves the cell untouched.
+fn sync_live_viewport(document: &RuntimeDocument, retained_device: Option<(f32, f32)>) {
+    if let Some((width, height)) = retained_device {
+        let scale = document.ui_scale();
+        document.set_live_viewport((width / scale, height / scale));
+    }
 }
 
 fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
