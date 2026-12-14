@@ -272,6 +272,10 @@ fn component(value: u32, mask: u32) -> u8 {
 /// per-pixel path is a single match instead of a comparison against the channel maximum.
 #[derive(Clone, Copy)]
 enum ChannelScale {
+    /// Empty mask: the channel contributes nothing.
+    Zero,
+    /// 8-bit channel: only a shift after masking.
+    EightBit { shift: u32 },
     /// Multiply-shift identity for 5- and 6-bit channels: `(value * mult + add) >> shift`.
     Shift { mult: u32, add: u32, shift: u32 },
     /// General scaling: `(value * 255 + half) / max`.
@@ -285,21 +289,19 @@ struct Channels {
     masks: [u32; 3],
     shifts: [u32; 3],
     scales: [ChannelScale; 3],
-    eight_bit: [bool; 3],
 }
 
 impl Channels {
     fn new(masks: [u32; 3]) -> Self {
         let mut shifts = [0u32; 3];
-        let mut scales = [ChannelScale::Division { max: 0, half: 0 }; 3];
-        let mut eight_bit = [false; 3];
+        let mut scales = [ChannelScale::Zero; 3];
         for (index, &mask) in masks.iter().enumerate() {
             if mask != 0 {
                 let shift = mask.trailing_zeros();
                 let max = mask >> shift;
                 shifts[index] = shift;
-                eight_bit[index] = max == 0xff;
                 scales[index] = match max {
+                    0xff => ChannelScale::EightBit { shift },
                     31 => ChannelScale::Shift {
                         mult: 527,
                         add: 23,
@@ -338,7 +340,6 @@ impl Channels {
             masks,
             shifts,
             scales,
-            eight_bit,
         }
     }
 
@@ -353,17 +354,16 @@ impl Channels {
 
     fn channel(&self, value: u32, channel: usize) -> u8 {
         let mask = self.masks[channel];
-        if self.eight_bit[channel] {
-            ((value & mask) >> self.shifts[channel]) as u8
-        } else if mask == 0 {
-            0
-        } else {
-            let shifted = (value & mask) >> self.shifts[channel];
-            match self.scales[channel] {
-                ChannelScale::Shift { mult, add, shift } => ((shifted * mult + add) >> shift) as u8,
-                ChannelScale::Division { max, half } => {
-                    ((u64::from(shifted) * 255 + half) / max) as u8
-                }
+        match self.scales[channel] {
+            ChannelScale::Zero => 0,
+            ChannelScale::EightBit { shift } => ((value & mask) >> shift) as u8,
+            ChannelScale::Shift { mult, add, shift } => {
+                let shifted = (value & mask) >> self.shifts[channel];
+                ((shifted * mult + add) >> shift) as u8
+            }
+            ChannelScale::Division { max, half } => {
+                let shifted = (value & mask) >> self.shifts[channel];
+                ((u64::from(shifted) * 255 + half) / max) as u8
             }
         }
     }
