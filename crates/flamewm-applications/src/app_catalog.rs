@@ -479,6 +479,17 @@ fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
         .unwrap_or_else(PoisonError::into_inner);
     // Prune victims already gone from the map (e.g. a test reset cleared only the map).
     order.retain(|root_set| caches.contains_key(root_set));
+    // Reconcile map keys missing from `order` at the front: their recency is
+    // unknown, so they are eviction candidates before any tracked entry,
+    // never evicted by lexicographic map order. After this, order and map
+    // hold the same key set (both production insert paths push `order`).
+    let missing: Vec<Vec<PathBuf>> = caches
+        .keys()
+        .filter(|root_set| !order.contains(*root_set))
+        .cloned()
+        .collect();
+    order.splice(0..0, missing);
+    debug_assert_eq!(order.len(), caches.len());
     if caches.contains_key(dirs) {
         // Touch: move to the most-recently-used end. At most `MAX_CACHED_ROOT_SETS`
         // entries, so the linear move is negligible beside a directory scan.
@@ -490,16 +501,12 @@ fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
         }
     } else {
         while caches.len() >= MAX_CACHED_ROOT_SETS {
-            // Evict a single least-recently-used entry per new root set. The map-key
-            // fallback covers an order queue that lost sync with the map.
-            let victim = order
-                .first()
-                .cloned()
-                .or_else(|| caches.keys().next().cloned());
-            let Some(victim) = victim else { break };
-            if order.first() == Some(&victim) {
-                order.remove(0);
-            }
+            // Evict the least-recently-used entry; reconciliation above keeps
+            // `order` and the map in sync, so the front is always a map key.
+            let Some(victim) = order.first().cloned() else {
+                break;
+            };
+            order.remove(0);
             caches.remove(&victim);
         }
         caches.insert(dirs.to_vec(), Arc::default());
@@ -525,7 +532,13 @@ thread_local! {
 
 #[cfg(test)]
 fn reset_discovery_caches() {
-    discovery_caches()
+    let mut caches = discovery_caches()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    caches.clear();
+    // Clear both sides under the map lock (map -> order, as in production)
+    // so a reset can never leave stale order entries behind.
+    discovery_cache_order()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
