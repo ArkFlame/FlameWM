@@ -7,9 +7,10 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,10 @@ const POLL_MAX: Duration = Duration::from_millis(200);
 /// Read size for each child pipe. Matches the copy buffer so the tool's output is drained in
 /// large reads rather than 8 KiB ones.
 const PIPE_CHUNK: usize = 64 * 1024;
-/// Largest `7z l` output kept for parsing (about a million entries). Larger listings are refused.
+/// Largest `7z l` output accepted for parsing. Larger listings abort the read and are refused.
 const LISTING_CAP: usize = 256 << 20;
+/// Largest number of entries a listing may contain, matching `extract::MAX_ENTRIES`.
+const MAX_LISTING_ENTRIES: usize = 1_000_000;
 /// Stderr kept for an error message; the rest is drained and dropped.
 const STDERR_CAP: usize = 64 << 10;
 
@@ -147,6 +150,14 @@ pub fn list(archive: &Path) -> Result<Vec<Entry>> {
     list_with(&find_tool()?, archive, &CancelToken::new())
 }
 
+/// One line of listing output from the reader thread, or the end of the stream. `TooLarge`
+/// means the byte cap was crossed mid-read and the reader stopped instead of buffering on.
+enum ListingLine {
+    Line(String),
+    TooLarge,
+    Done,
+}
+
 fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<Entry>> {
     let args = [
         OsString::from("l"),
@@ -154,79 +165,205 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         OsString::from("--"),
         archive.as_os_str().to_owned(),
     ];
-    let out = run_capped(tool, &args, None, cancel, LISTING_CAP)?;
-    if out.truncated {
-        // A partial listing would hide entries from the browser and from extraction checks, so refuse it.
+    let mut child = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
+        let mut raw: Vec<u8> = Vec::new();
+        let mut total: usize = 0;
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => {
+                    let _ = tx.send(ListingLine::Done);
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                    if total > LISTING_CAP {
+                        let _ = tx.send(ListingLine::TooLarge);
+                        break;
+                    }
+                    let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if tx
+                        .send(ListingLine::Line(
+                            String::from_utf8_lossy(line).into_owned(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    let _ = tx.send(ListingLine::Done);
+                    break;
+                }
+            }
+        }
+    });
+    let mut parser = ListingParser::default();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut failure: Option<ArchiveError> = None;
+    let mut wait = POLL_FIRST;
+    loop {
+        match rx.recv_timeout(wait) {
+            Ok(ListingLine::Line(line)) => {
+                if let Some(entry) = parser.feed(&line) {
+                    if entries.len() >= MAX_LISTING_ENTRIES {
+                        failure = Some(ArchiveError::Unsupported(format!(
+                            "archive has more than {MAX_LISTING_ENTRIES} entries"
+                        )));
+                        let _ = child.kill();
+                        break;
+                    }
+                    entries.push(entry);
+                }
+            }
+            Ok(ListingLine::TooLarge) => {
+                // A partial listing would hide entries from the browser and from extraction
+                // checks, so refuse it rather than parsing what arrived before the cap.
+                failure = Some(ArchiveError::Io(io::Error::other(format!(
+                    "7z listing is larger than {} MiB; this archive is too large to list in full",
+                    LISTING_CAP >> 20
+                ))));
+                let _ = child.kill();
+                break;
+            }
+            Ok(ListingLine::Done) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    failure = Some(ArchiveError::Cancelled);
+                    let _ = child.kill();
+                    break;
+                }
+                // Once the child has exited its pipe is at EOF, so just keep waiting for
+                // `Done`; the poll only bounds how long cancel can go unnoticed.
+                let _ = child.try_wait();
+                wait = (wait * 2).min(POLL_MAX);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(rx);
+    let status = child.wait();
+    let _ = reader.join();
+    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let status = status?;
+    if !status.success() {
         return Err(ArchiveError::Io(io::Error::other(format!(
-            "7z listing is larger than {} MiB; this archive is too large to list in full",
-            LISTING_CAP >> 20
+            "7z exited with {status}: {}",
+            String::from_utf8_lossy(&err.bytes).trim()
         ))));
     }
-    Ok(parse_listing(&out.text))
+    if let Some(entry) = parser.finish() {
+        if entries.len() >= MAX_LISTING_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_LISTING_ENTRIES} entries"
+            )));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// Parses `7z l -slt` output. Only the blocks after the separator line are entries.
 #[must_use]
 pub fn parse_listing(text: &str) -> Vec<Entry> {
+    let mut parser = ListingParser::default();
     let mut entries = Vec::new();
-    let mut in_entries = false;
-    let mut block: Vec<&str> = Vec::new();
-    for line in text.lines().chain(std::iter::once("")) {
-        if !in_entries {
-            in_entries = line.trim_end() == "----------";
-            continue;
+    for line in text.lines() {
+        if let Some(entry) = parser.feed(line) {
+            entries.push(entry);
         }
-        if line.trim().is_empty() {
-            if let Some(entry) = entry_from_block(&block) {
-                entries.push(entry);
-            }
-            block.clear();
-        } else {
-            block.push(line);
-        }
+    }
+    if let Some(entry) = parser.finish() {
+        entries.push(entry);
     }
     entries
 }
 
-fn entry_from_block(block: &[&str]) -> Option<Entry> {
-    let mut path = None;
-    let mut size = 0u64;
-    let mut attributes = "";
-    let mut folder = false;
-    for line in block {
-        let Some((key, value)) = line.split_once(" = ") else {
-            continue;
-        };
-        match key {
-            "Path" => path = Some(value),
-            "Size" => size = value.parse().unwrap_or(0),
-            "Attributes" => attributes = value,
-            "Folder" => folder = value == "+",
-            _ => {}
+/// Incremental `-slt` parser: one line in, at most one entry out. Only the fields an
+/// entry needs are kept, so neither the whole output nor a whole block is materialized.
+#[derive(Default)]
+struct ListingParser {
+    in_entries: bool,
+    path: Option<String>,
+    size: u64,
+    attributes: String,
+    folder: bool,
+}
+
+impl ListingParser {
+    fn feed(&mut self, line: &str) -> Option<Entry> {
+        if !self.in_entries {
+            self.in_entries = line.trim_end() == "----------";
+            return None;
+        }
+        if line.trim().is_empty() {
+            return self.take_entry();
+        }
+        if let Some((key, value)) = line.split_once(" = ") {
+            match key {
+                "Path" => self.path = Some(value.to_owned()),
+                "Size" => self.size = value.parse().unwrap_or(0),
+                "Attributes" => self.attributes = value.to_owned(),
+                "Folder" => self.folder = value == "+",
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn finish(&mut self) -> Option<Entry> {
+        if self.in_entries {
+            self.take_entry()
+        } else {
+            None
         }
     }
-    let unix = attributes
-        .split_whitespace()
-        .last()
-        .filter(|token| token.len() == 10 && token.is_ascii());
-    let windows_dir = attributes
-        .split_whitespace()
-        .next()
-        .is_some_and(|flags| flags.contains('D'));
-    let kind = match unix.map(|token| token.as_bytes()[0]) {
-        _ if folder || windows_dir => Kind::Dir,
-        Some(b'd') => Kind::Dir,
-        Some(b'l') => Kind::Symlink,
-        Some(b'-') | None => Kind::File,
-        Some(_) => Kind::Other,
-    };
-    Some(Entry {
-        path: PathBuf::from(path?),
-        size,
-        kind,
-        mode: unix.map(unix_bits),
-        encrypted: false,
-    })
+
+    fn take_entry(&mut self) -> Option<Entry> {
+        let path = self.path.take();
+        let attributes = std::mem::take(&mut self.attributes);
+        let (size, folder) = (self.size, self.folder);
+        self.size = 0;
+        self.folder = false;
+        let path = path?;
+        let unix = attributes
+            .split_whitespace()
+            .last()
+            .filter(|token| token.len() == 10 && token.is_ascii());
+        let windows_dir = attributes
+            .split_whitespace()
+            .next()
+            .is_some_and(|flags| flags.contains('D'));
+        let kind = match unix.map(|token| token.as_bytes()[0]) {
+            _ if folder || windows_dir => Kind::Dir,
+            Some(b'd') => Kind::Dir,
+            Some(b'l') => Kind::Symlink,
+            Some(b'-') | None => Kind::File,
+            Some(_) => Kind::Other,
+        };
+        Some(Entry {
+            path: PathBuf::from(path),
+            size,
+            kind,
+            mode: unix.map(unix_bits),
+            encrypted: false,
+        })
+    }
 }
 
 /// Permission bits from a `drwxr-xr-x` string. Set-id and sticky marks count as their base bit.
