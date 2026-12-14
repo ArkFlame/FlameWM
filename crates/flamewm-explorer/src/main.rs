@@ -1179,13 +1179,27 @@ fn run() -> Result<(), String> {
             // Every X wake (a pure window move included) lands here. Project only when something this
             // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
             let mut changed = snapshot_changed;
-            while let Ok(message) = results.try_recv() {
-                // Clear before the app reads search results, so a tick claimed after this point is sent again.
-                if matches!(message, WorkerResult::SearchTick) {
-                    tick_clear.store(false, Ordering::Release);
+            loop {
+                match results.try_recv() {
+                    Ok(message) => {
+                        // Clear before the app reads search results, so a tick claimed after this point is sent again.
+                        if matches!(message, WorkerResult::SearchTick) {
+                            tick_clear.store(false, Ordering::Release);
+                        }
+                        app.wake(message);
+                        changed = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // No worker can report again: a stuck busy flag would block every later action.
+                        if app.busy {
+                            app.busy = false;
+                            app.model.status = "File worker stopped".into();
+                            changed = true;
+                        }
+                        break;
+                    }
                 }
-                app.wake(message);
-                changed = true;
             }
             for rx in std::mem::take(&mut app.ark_extracts) {
                 match rx.try_recv() {

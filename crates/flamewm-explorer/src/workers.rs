@@ -477,7 +477,7 @@ pub(crate) fn history_step(
 }
 pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {
     for job in rx {
-        match job {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             WorkerJob::Scan { .. } => {}
             WorkerJob::Transfer {
                 sources,
@@ -668,6 +668,15 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 send_wake(&mut wake, &result, WorkerResult::Completed(done));
             }
             WorkerJob::Remote { fs, op } => remote_job(&fs, op, &mut wake, &result),
+        }));
+        if outcome.is_err() {
+            // A panicking job must not kill this worker or leave the UI busy forever: report the
+            // same terminal shape a failed job uses, then keep serving the queue.
+            send_wake(
+                &mut wake,
+                &result,
+                WorkerResult::Completed(Err("File worker stopped".to_owned())),
+            );
         }
     }
 }
