@@ -876,9 +876,11 @@ impl<C: Connection> Wm<'_, C> {
         // Abort any in-progress interaction through the reducer so session
         // teardown, ungrab, and snap-preview hide stay in one owner. Runs
         // before `clients.remove` because `controller_for` reads it.
+        let mut interaction_aborted = false;
         if let Some(controller) = self.controller_for(window)
             && !controller.session.is_idle()
         {
+            interaction_aborted = true;
             let (next, commit) = interaction::step(&controller, FrameEvent::Cancel);
             self.store_controller(window, &next);
             self.execute_effects(window, &commit)?;
@@ -915,6 +917,11 @@ impl<C: Connection> Wm<'_, C> {
             self.frame_to_client.remove(xid);
         }
         self.release_pointer();
+        // The pointer is already released above: clear the aborted session's gates
+        // through the shared cleanup without a second ungrab.
+        if interaction_aborted {
+            self.end_interaction_session(window, false);
+        }
         self.sessions.remove(&window);
         if self.active == Some(window) {
             self.active = None;

@@ -513,8 +513,17 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn abort_session_to_idle(&mut self, client: Window) {
+        self.end_interaction_session(client, true);
+    }
+
+    /// Ends any interaction session for `client` and clears every gate it owns. The
+    /// pointer grab is released only when `release_pointer` is set: callers that
+    /// already own the native ungrab pass `false`.
+    pub(crate) fn end_interaction_session(&mut self, client: Window, release_pointer: bool) {
         self.idle_session(client);
-        self.release_pointer();
+        if release_pointer {
+            self.release_pointer();
+        }
     }
 
     /// Cancels the interactive session and clears every gate it owns, but leaves the
