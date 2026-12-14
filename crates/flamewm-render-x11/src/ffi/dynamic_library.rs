@@ -4,6 +4,14 @@ use std::marker::PhantomData;
 use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 
+// Explicit visibility and binding flags for every load (see `loader_options`).
+// `RTLD_LOCAL` is 0, so omitting it would *happen* to mean LOCAL on glibc, but
+// leaving the choice implicit risks a future `RTLD_GLOBAL` edit interposing
+// libX11/libXrender/libXft internals into the application symbol namespace.
+// `RTLD_NOW` resolves all relocations (including transitive dependencies and
+// data/copy relocations that `dlsym` existence checks alone cannot validate)
+// at load time, turning a deferred PLT crash into a load error.
+const RTLD_LOCAL: c_int = 0;
 const RTLD_NOW: c_int = 2;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const RTLD_NODELETE: c_int = 0x1000;
@@ -33,6 +41,7 @@ impl DynamicLibrary {
     }
 
     fn open_with_flags(names: &[&str], flags: c_int, close_on_drop: bool) -> Result<Self, String> {
+        let mut last_error: Option<String> = None;
         for name in names {
             let Ok(c_name) = CString::new(*name) else {
                 // A name with an interior NUL cannot be loaded; try the next candidate.
@@ -47,8 +56,27 @@ impl DynamicLibrary {
                     _not_sync: PhantomData,
                 });
             }
+            // With `RTLD_NOW` a missing dependency or relocation fails here, at
+            // load time; surface the loader message instead of a bare list.
+            // SAFETY: `dlerror` only reads thread-local loader state; any
+            // non-NULL pointer is a NUL-terminated message valid until the
+            // next dl call on this thread, and it is copied out immediately.
+            let error = unsafe { dlerror() };
+            last_error = Some(if error.is_null() {
+                "dlopen failed without an error message".to_string()
+            } else {
+                unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned()
+            });
         }
-        Err(format!("unable to load any of: {}", names.join(", ")))
+        Err(match last_error {
+            Some(error) => format!(
+                "unable to load any of: {}; last error: {error}",
+                names.join(", ")
+            ),
+            None => format!("unable to load any of: {}", names.join(", ")),
+        })
     }
 
     /// # Safety
@@ -122,17 +150,20 @@ unsafe extern "C" {
 }
 
 fn loader_options(nodelete: bool) -> (c_int, bool) {
+    // Every site: `RTLD_NOW | RTLD_LOCAL` (never GLOBAL, so library internals
+    // cannot interpose application symbols; NOW so unresolved deps/data
+    // relocations fail at load, not at first PLT call).
     if !nodelete {
-        return (RTLD_NOW, true);
+        return (RTLD_NOW | RTLD_LOCAL, true);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        (RTLD_NOW | RTLD_NODELETE, true)
+        (RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE, true)
     }
     // RTLD_NODELETE is a GNU/Linux extension. On other targets retain the handle instead.
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
-        (RTLD_NOW, false)
+        (RTLD_NOW | RTLD_LOCAL, false)
     }
 }
 
