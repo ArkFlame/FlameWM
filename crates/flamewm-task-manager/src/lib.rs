@@ -516,6 +516,26 @@ pub fn run() -> Result<(), String> {
                     // stat, plus due status/cmdline probes) instead of the whole
                     // /proc pass. The loop lives in model.rs; this closure is the
                     // lib-owned half of that check.
+                    //
+                    // Teardown-join bound per ungated segment of that walk (all in
+                    // model.rs, past the entry check at its line 554; this crate
+                    // cannot inject a check into those internals, so each segment
+                    // must be finite on its own): the head reads (lines 560-565,
+                    // five fixed small /proc files, plus the once-only /etc/passwd
+                    // and auxv reads on the first sample) finish once started;
+                    // the discovery scan (lines 600-615) reads no file contents,
+                    // only directory names bounded by the /proc entry count; the
+                    // per-pid loop (line 621) rechecks the gate before every
+                    // `sample_task`, whose in-flight pid costs one stat read plus
+                    // the due status/cmdline probes, all kernel-generated procfs
+                    // files with no pipe, socket, lock or sleep waits; the tail
+                    // (lines 640-655: retain, depth assignment, hot-set rebuild)
+                    // is pure computation over the already-sampled rows. No
+                    // segment waits on anything unbounded, so a teardown landing
+                    // past the entry check costs at most the rest of the head,
+                    // the discovery scan and the pid in flight — never the
+                    // whole per-pid walk, which the gate abandons at its next
+                    // iteration.
                     let snapshot = sampler.collect_gated(
                         &|| {
                             worker_hidden.load(Ordering::Relaxed) || !active.load(Ordering::Relaxed)
