@@ -47,7 +47,9 @@ pub struct Stats {
     /// written frame was captured first, so `written <= captured` always holds.
     pub written: u64,
     /// Scheduled ticks skipped without capturing: the writer still owned the hand-off slot,
-    /// or capture ran late and the missed ticks were skipped. This does not count frames
+    /// or capture ran late and the missed ticks were skipped. Only ticks before the recording
+    /// deadline are counted: a grab that overshoots it does not inflate `dropped` with ticks
+    /// that were never scheduled. This does not count frames
     /// that were grabbed but never fully written (see the `captured` note, a writer receipt
     /// that raced `stop`, a frame left queued in the hand-off channel at `stop`, or a
     /// successor captured and queued while a truncated final frame was being written), so
@@ -364,7 +366,9 @@ where
                         }
                     } else {
                         // Capture ran late: skip the ticks already missed instead of bursting to catch up.
-                        while next <= now {
+                        // Ticks at or after the deadline are not scheduled frames of this recording,
+                        // so a long grab's overshoot must not inflate `dropped`.
+                        while next <= now && next < deadline {
                             next += period;
                             dropped += 1;
                         }
