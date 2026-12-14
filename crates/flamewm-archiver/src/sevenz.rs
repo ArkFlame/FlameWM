@@ -934,43 +934,11 @@ pub(crate) fn extract_with(
     let created = !dest.exists();
     safe_path::reject_symlinks(dest, Path::new(""))?;
     fs::create_dir_all(dest)?;
-    // Unique per call (pid + shared sequence via `unique_partial_path`), so concurrent
-    // extracts to the same destination never share a stage: the guard's removal below
-    // can only clear this call's own staging tree. A stale leftover from a dead process
-    // whose pid was reused (with the sequence restarted at 0) can still collide with
-    // the first candidate, so regenerate on `AlreadyExists` a bounded number of times
-    // instead of failing the whole extract.
-    let mut stage = None;
-    for _attempt in 0..3 {
-        let candidate = unique_partial_path(&dest.join("flamewm-7z-stage"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                stage = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                if created {
-                    let _ = fs::remove_dir_all(dest);
-                }
-                return Err(err.into());
-            }
-        }
-    }
-    let Some(stage) = stage else {
-        if created {
-            let _ = fs::remove_dir_all(dest);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "7z staging directory already exists",
-        )
-        .into());
-    };
-    // Removes the staging tree on drop, including a panic unwinding through
-    // `stage_and_move` (e.g. the progress sink in its move loop), which would
-    // otherwise skip the explicit removal below and orphan the stage in dest.
-    let _stage_guard = StageGuard(stage.clone());
+    // The guard is armed inside `allocate_stage` immediately on `create_dir`
+    // success, so no created stage is ever unguarded: a panic there cannot
+    // orphan it in `dest`, and a panic unwinding through `stage_and_move`
+    // (e.g. the progress sink in its move loop) is likewise covered.
+    let (stage, _stage_guard) = allocate_stage(dest, created)?;
     let result = stage_and_move(tool, archive, dest, &stage, &roots, progress, cancel, sink);
     let _ = fs::remove_dir_all(&stage);
     match result {
@@ -982,6 +950,42 @@ pub(crate) fn extract_with(
             Err(err)
         }
     }
+}
+
+/// Allocates the unique staging directory and returns it with its guard
+/// already armed, so there is no instant where the created directory is
+/// unguarded. Unique per call (pid + shared sequence via
+/// `unique_partial_path`), so concurrent extracts to the same destination
+/// never share a stage: the guard's removal can only clear this call's own
+/// staging tree. A stale leftover from a dead process whose pid was reused
+/// (with the sequence restarted at 0) can still collide with the first
+/// candidate, so regenerate on `AlreadyExists` a bounded number of times
+/// instead of failing the whole extract.
+fn allocate_stage(dest: &Path, created: bool) -> Result<(PathBuf, StageGuard)> {
+    for _attempt in 0..3 {
+        let candidate = unique_partial_path(&dest.join("flamewm-7z-stage"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                let guard = StageGuard(candidate.clone());
+                return Ok((candidate, guard));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                if created {
+                    let _ = fs::remove_dir_all(dest);
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    if created {
+        let _ = fs::remove_dir_all(dest);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "7z staging directory already exists",
+    )
+    .into())
 }
 
 /// Removes the 7z staging directory on drop (success is a no-op: it is
