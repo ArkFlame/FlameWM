@@ -16,7 +16,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -305,15 +305,21 @@ struct SamplerSpawn {
     /// of wake-readable events — or a sampler that panics on every spawn —
     /// cannot turn a failure into a spawn-syscall storm.
     last_spawn_attempt: Option<Instant>,
-    /// A one-shot sleeper thread is already pending to write the wake byte
-    /// that prompts the drain at/after the `SAMPLE_INTERVAL` gate. Set only
-    /// when that thread spawns, cleared when a gated spawn attempt consumes
-    /// the gate or when the wake-socket drain reads a byte (that read is
-    /// the sleeper byte leaving the socket, possibly a tick before the
-    /// gate check passes, so the consuming drain must re-arm); without it
-    /// every gated drain in a burst would arm another sleeper for the
-    /// same deadline.
-    retry_wake_scheduled: bool,
+    /// Count of pending one-shot sleeper threads (0 or 1): incremented
+    /// before a sleeper spawns, decremented by the sleeper itself just
+    /// before it writes its wake byte. Counting threads rather than a
+    /// bool cleared by any consumed wake batch matters when a stale
+    /// non-sleeper byte is read while a sleeper is still pending: the
+    /// old bool was cleared early, a second sleeper spawned, and with
+    /// the two bytes read in separate batches each drain re-armed one
+    /// more, conserving the duplicate forever (steady 2x 1 s drains,
+    /// extra settings/snapshot lanes included, while the sampler was
+    /// dead). The sleeper's own decrement-before-write cannot strand
+    /// the retry: its byte still prompts the drain that re-arms, and
+    /// a drain interposing in that window sees a replacement sleeper
+    /// already accounted. Decrementing after the write would race the
+    /// drain seeing count 1, skipping the re-arm, and exiting.
+    retry_sleepers: Arc<AtomicUsize>,
 }
 
 /// Arms the next sampler-retry wake: a detached thread sleeps `delay`, writes
@@ -323,22 +329,40 @@ struct SamplerSpawn {
 /// byte a failed or gate-deferred (re)spawn would wait indefinitely for an
 /// unrelated readable event (pointer events never reach the wake drain).
 /// At most one sleeper is pending per retry episode (see
-/// `SamplerSpawn::retry_wake_scheduled`); a refused sleeper spawn schedules
-/// nothing and leaves the prior wake-driven retry exactly as promptless-but-
-/// safe as before. The sleeper holds only a wake-socket clone and this
-/// bounded delay, so a window closed meanwhile costs one ignored write.
-fn schedule_retry_wake(writer: &UnixStream, delay: Duration) -> bool {
+/// `SamplerSpawn::retry_sleepers`): this no-ops while `pending` is
+/// nonzero, so no wake batch — sleeper or stale — can clear the dedupe
+/// early and proliferate sleepers. A refused sleeper spawn schedules
+/// nothing and leaves the prior wake-driven retry exactly as
+/// promptless-but-safe as before. The sleeper holds only a wake-socket
+/// clone, the shared count, and this bounded delay, so a window closed
+/// meanwhile costs one ignored write.
+fn schedule_retry_wake(writer: &UnixStream, delay: Duration, pending: &Arc<AtomicUsize>) -> bool {
+    if pending.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
     let writer = match writer.try_clone() {
         Ok(writer) => writer,
         Err(_) => return false,
     };
-    std::thread::Builder::new()
+    pending.fetch_add(1, Ordering::Relaxed);
+    let sleeper_pending = Arc::clone(pending);
+    let spawned = std::thread::Builder::new()
         .name("flamewm-task-manager-retry-wake".into())
         .spawn(move || {
             std::thread::sleep(delay);
+            // Release the slot before the byte, not after: the drain
+            // this byte prompts must be able to re-arm, and no other
+            // drain runs between here and the write except one an
+            // unrelated byte prompts, which then accounts its own
+            // replacement sleeper correctly (see the field doc).
+            sleeper_pending.fetch_sub(1, Ordering::Relaxed);
             let _ = write_wake_byte(&writer);
         })
-        .is_ok()
+        .is_ok();
+    if !spawned {
+        pending.fetch_sub(1, Ordering::Relaxed);
+    }
+    spawned
 }
 
 pub fn run() -> Result<(), String> {
@@ -473,7 +497,7 @@ pub fn run() -> Result<(), String> {
         terminal_error,
         exiting: sampler_exiting,
         last_spawn_attempt: None,
-        retry_wake_scheduled: false,
+        retry_sleepers: Arc::new(AtomicUsize::new(0)),
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
         let sender = state.sender.clone();
@@ -867,7 +891,6 @@ pub fn run() -> Result<(), String> {
     let mut settings_rx = Some(settings_rx);
     let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
-    let sampler_spawn_wake_drain = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
     let fd = reader.as_raw_fd();
     let outcome = run_with_controller_events_role_and_two_readable_fds(
@@ -887,25 +910,17 @@ pub fn run() -> Result<(), String> {
         fd,
         move || {
             let mut buffer = [0_u8; 128];
-            let mut read_any = false;
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => return UiWakeDrain::Retire,
-                    Ok(_) => read_any = true,
+                    Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        // A byte left the socket in this batch: if a retry
-                        // sleeper was pending, its byte is spent now, even
-                        // when this batch's drain still sees the gate closed
-                        // (sleep/gate tick race at the deadline). Clear the
-                        // dedupe flag so that drain re-arms for the remaining
-                        // interval instead of trusting a sleeper that has
-                        // already exited. While a sampler lives the retained
-                        // state is absent, so this is a no-op then.
-                        if read_any {
-                            if let Some(state) = sampler_spawn_wake_drain.borrow_mut().as_mut() {
-                                state.retry_wake_scheduled = false;
-                            }
-                        }
+                        // No dedupe state is cleared here: the pending
+                        // sleeper releases its slot itself, just before
+                        // writing its byte (see `schedule_retry_wake`),
+                        // so a stale non-sleeper byte in this batch
+                        // cannot clear the dedupe early and let this
+                        // drain spawn a duplicate sleeper.
                         return UiWakeDrain::Keep;
                     }
                     Err(_) => return UiWakeDrain::Retire,
@@ -1051,9 +1066,11 @@ pub fn run() -> Result<(), String> {
                         .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL)
                     {
                         state.last_spawn_attempt = Some(Instant::now());
-                        // This attempt consumes the gate, and any pending
-                        // retry sleeper's byte is the wake now being drained.
-                        state.retry_wake_scheduled = false;
+                        // This attempt consumes the gate. A still-pending
+                        // retry sleeper (count nonzero) is left alone: if
+                        // the spawn below fails, `schedule_retry_wake`
+                        // no-ops and that sleeper's byte retries at the
+                        // gate instead of a duplicate interval sleeper.
                         // Drop any snapshot queued by the previous sampler
                         // before spawning its replacement: accepting it
                         // below would paint pre-panic data as the respawned
@@ -1099,11 +1116,11 @@ pub fn run() -> Result<(), String> {
                                 // sampler lives to send the next one: arm the
                                 // retry wake for one interval from this
                                 // attempt (the gate just stamped above).
-                                if !state.retry_wake_scheduled
-                                    && schedule_retry_wake(&state.writer, SAMPLE_INTERVAL)
-                                {
-                                    state.retry_wake_scheduled = true;
-                                }
+                                let _ = schedule_retry_wake(
+                                    &state.writer,
+                                    SAMPLE_INTERVAL,
+                                    &state.retry_sleepers,
+                                );
                                 *sampler_spawn_wake.borrow_mut() = Some(state);
                             }
                         }
@@ -1118,11 +1135,8 @@ pub fn run() -> Result<(), String> {
                         // above and here) still schedules: the sleeper fires
                         // at once and that drain retries, instead of stranding
                         // the restore with no wake owed.
-                        if !state.retry_wake_scheduled
-                            && schedule_retry_wake(&state.writer, remaining)
-                        {
-                            state.retry_wake_scheduled = true;
-                        }
+                        let _ =
+                            schedule_retry_wake(&state.writer, remaining, &state.retry_sleepers);
                         *sampler_spawn_wake.borrow_mut() = Some(state);
                     }
                 }
