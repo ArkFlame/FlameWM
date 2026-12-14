@@ -503,21 +503,34 @@ pub fn run() -> Result<(), String> {
                     }
                     // Teardown landed during the drain: exit instead of paying
                     // one more `/proc` walk for a window that is closing. (A
-                    // walk already in progress when teardown begins is the
-                    // only walk the join can still wait out.)
+                    // walk already in progress when teardown begins abandons
+                    // at its next per-pid gate check; see below.)
                     if !active.load(Ordering::Relaxed) {
                         break;
                     }
                     // Gated collect: a hide landing mid-walk abandons the rest of the
                     // /proc pass instead of completing a sample that will be dropped.
-                    let snapshot = sampler
-                        .collect_gated(&|| worker_hidden.load(Ordering::Relaxed), &|pid| {
-                            visible_pids.as_ref().map_or(true, |set| set.contains(&pid))
-                        });
+                    // Teardown joins the gate for the same reason: `collect_gated`
+                    // (model.rs) rechecks this closure before each pid, so folding
+                    // `!active` in bounds the join wait to the pid in flight (one
+                    // stat, plus due status/cmdline probes) instead of the whole
+                    // /proc pass. The loop lives in model.rs; this closure is the
+                    // lib-owned half of that check.
+                    let snapshot = sampler.collect_gated(
+                        &|| {
+                            worker_hidden.load(Ordering::Relaxed) || !active.load(Ordering::Relaxed)
+                        },
+                        &|pid| visible_pids.as_ref().map_or(true, |set| set.contains(&pid)),
+                    );
                     // The hide can also land *during* the walk, after the flag check above. A sample
                     // completed once the window is obscured must not write the wake socket: that is
                     // the one residual reactor tick a hidden window could still cause. Drop it; the
                     // next visible sample refreshes the table and the graphs gain no hidden point.
+                    // Teardown mid-walk likewise returns the default snapshot from the
+                    // gate; exit here instead of queueing that empty sample.
+                    if !active.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if worker_hidden.load(Ordering::Relaxed) {
                         continue;
                     }
