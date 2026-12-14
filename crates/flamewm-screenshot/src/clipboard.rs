@@ -17,7 +17,10 @@ use x11rb::protocol::xproto::{Atom, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 const READY_TIMEOUT: Duration = Duration::from_millis(500);
-/// Only used when the kernel has no pidfd: the child exit is then sampled on this tick.
+/// Poll cap used when nothing in the wait can wake the poll for the state being
+/// sampled: without a pidfd the child's exit is sampled on this tick, and without
+/// XFixes no selection-ownership event is subscribed, so a claim can only be found
+/// by re-reading the owner on this tick.
 const NO_PIDFD_TICK: Duration = Duration::from_millis(10);
 const EXITED: &str = "clipboard owner exited before claiming selection";
 const NOT_READY: &str = "clipboard owner did not become ready";
@@ -92,8 +95,8 @@ fn deadline_remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 /// Blocks on the X socket and the child's pidfd instead of sleeping and re-polling the
-/// owner. The pidfd wakes us at once when the helper exits; without kernel pidfd support
-/// the X socket wait is capped so `child.try_wait()` still runs on a bounded tick.
+/// owner. The pidfd wakes us at once when the helper exits; the caller caps the wait
+/// when neither the pidfd nor an XFixes event can wake us for the sampled state.
 fn wait_fds(
     conn: &RustConnection,
     pidfd: Option<&OwnedFd>,
@@ -113,8 +116,11 @@ fn wait_fds(
 
 /// Event-driven wait. With XFixes the only roundtrips are the one initial owner read and
 /// the one-time watch setup; every later wake comes from a selection-change event or the
-/// child's pidfd. Without XFixes, fall back to bounded `get_selection_owner` checks on
-/// the same fd wait, with no sleeping between roundtrips.
+/// child's pidfd. Without XFixes nothing is subscribed (no XFixes input, and no core
+/// root event mask is selected), so no ownership event can wake this connection: the
+/// fd wait is capped at `NO_PIDFD_TICK` and each wake re-reads the owner, bounding
+/// claim detection to one tick instead of letting a present pidfd (which only reports
+/// the child's death) hold the wait open for the full remaining timeout.
 fn wait_ready(
     conn: &RustConnection,
     selection: Atom,
@@ -152,7 +158,10 @@ fn wait_ready(
             Readiness::Pending => {}
         }
         let remaining = deadline_remaining(deadline)?;
-        let timeout = if pidfd.is_some() {
+        // A full-length wait is sound only when both wakes exist: an XFixes event for
+        // a claim and the pidfd for the child's death. In the fallback the pidfd
+        // alone cannot report a claim, so cap the wait even when it is present.
+        let timeout = if xfixes && pidfd.is_some() {
             remaining
         } else {
             remaining.min(NO_PIDFD_TICK)
