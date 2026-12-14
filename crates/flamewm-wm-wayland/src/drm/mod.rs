@@ -2968,8 +2968,8 @@ impl Drm {
         let veil_suppressed =
             state.blue_light_intensity > 0 && !self.surfaces.is_empty() && every_warm_output_on_lut;
         let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
-        state.blue_light_veil_suppressed = veil_suppressed;
         if veil_changed {
+            state.blue_light_veil_suppressed = veil_suppressed;
             // The suppressed flag is a lane of the cached scene's veil. Bump like the mirror
             // intensity write so the generation fast path cannot skip the exact compare (which
             // now rows the whole packed stamp, intensity included); `veil_changed` also sets
