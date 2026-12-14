@@ -1252,7 +1252,11 @@ pub fn run() -> Result<(), String> {
             }
             if let Some(theme) = incoming.borrow_mut().take() {
                 let stamp = incoming_at_wake.take();
-                if theme_stamp.is_none_or(|painted| stamp.is_none_or(|s| s >= painted)) {
+                // The watcher callback stamps before storing (see its
+                // registration), so a `None` stamp here is unreachable
+                // today; treat it as oldest rather than applying it
+                // unconditionally over an already-painted theme.
+                if theme_stamp.is_none_or(|painted| stamp.is_some_and(|s| s >= painted)) {
                     doc.request_window_backdrop(Some(window_backdrop(&theme)));
                     app.theme = theme;
                     app.theme_dirty = true;
