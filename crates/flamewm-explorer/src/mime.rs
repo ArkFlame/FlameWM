@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_applications::{ApplicationCatalog, DesktopEntry};
 use flamewm_integrations_linux::icons::{IconResolver, IconSize};
+use flamewm_settings_core::xdg_applications::ApplicationSettings;
 
 pub const CHOICE_ROWS: usize = 6;
 
@@ -218,12 +219,14 @@ pub fn desktop_supports_mime(source: &str, mime: &str) -> bool {
 /// The MIME Apps spec distinguishes the association list from the default-app
 /// lookup. Desktop-specific files only supply defaults; only generic
 /// mimeapps.list files can add/remove associations.
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct AssociationChanges {
     added: Vec<String>,
     removed: Vec<String>,
 }
 
+#[cfg(test)]
 fn parse_association_changes(text: &str, mime: &str) -> AssociationChanges {
     let mut changes = AssociationChanges::default();
     let mut group = "";
@@ -257,61 +260,17 @@ fn parse_association_changes(text: &str, mime: &str) -> AssociationChanges {
     changes
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct AssociationLayer {
     mimeapps: PathBuf,
     applications: Option<PathBuf>,
 }
 
-fn xdg_dirs(variable: &str, fallback: &str) -> Vec<PathBuf> {
-    let raw = std::env::var(variable)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| fallback.to_owned());
-    raw.split(':')
-        .filter(|part| !part.is_empty())
-        .map(PathBuf::from)
-        .collect()
-}
-
-/// Files appear in the exact XDG precedence order, highest-priority first.
-/// Do not apply [Added/Removed Associations] from desktop-specific files.
-fn association_layers() -> Vec<AssociationLayer> {
-    let home =
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from);
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from);
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| home.join(".local/share"), PathBuf::from);
-    let mut layers = vec![AssociationLayer {
-        mimeapps: config_home.join("mimeapps.list"),
-        applications: None,
-    }];
-    layers.extend(
-        xdg_dirs("XDG_CONFIG_DIRS", "/etc/xdg")
-            .into_iter()
-            .map(|root| AssociationLayer {
-                mimeapps: root.join("mimeapps.list"),
-                applications: None,
-            }),
-    );
-    let data =
-        std::iter::once(data_home).chain(xdg_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
-    layers.extend(data.map(|root| {
-        let applications = root.join("applications");
-        AssociationLayer {
-            mimeapps: applications.join("mimeapps.list"),
-            applications: Some(applications),
-        }
-    }));
-    layers
-}
-
 /// Returns desktop IDs in association preference order. A higher-priority
 /// Removed entry suppresses a lower-priority declared MIME type; a lower-
 /// priority rule cannot override a higher-priority desktop file.
+#[cfg(test)]
 fn associated_ids(
     entries: &[DesktopEntry],
     mime: &str,
@@ -465,12 +424,11 @@ fn query_file(path: &Path) -> Result<FileLookup, String> {
     let default = if mime.is_empty() {
         String::new()
     } else {
-        xdg_query(&[
-            OsStr::new("query"),
-            OsStr::new("default"),
-            OsStr::new(&mime),
-        ])
-        .unwrap_or_default()
+        ApplicationSettings::from_environment()
+            .and_then(|settings| settings.default_application(&mime))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     };
     Ok(FileLookup {
         path: path.to_path_buf(),
@@ -566,7 +524,14 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
     }
     let default = lookup.default.clone();
     let catalog = file_catalog(&mut lookup)?;
-    let order = associated_ids(catalog.entries(), &lookup.mime, &association_layers());
+    let settings = ApplicationSettings::from_environment()
+        .map_err(|error| format!("Application settings unavailable: {error}"))?;
+    let order = settings
+        .installed_handlers(&lookup.mime)
+        .map_err(|error| format!("MIME handlers unavailable: {error}"))?
+        .into_iter()
+        .map(|handler| handler.id)
+        .collect::<Vec<_>>();
     let positions = order
         .into_iter()
         .enumerate()
@@ -711,7 +676,7 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Opens a file with its XDG default application (mimeapps.list via `xdg-mime`). Returns `Ok(false)` when
+/// Opens a file with its XDG default application (mimeapps.list via the settings facade). Returns `Ok(false)` when
 /// no default is configured or its desktop entry is missing, so the caller asks the user instead.
 /// Never falls back to a browser.
 pub fn open_with_default(path: &Path) -> Result<bool, String> {
@@ -739,32 +704,23 @@ pub fn open_with_default(path: &Path) -> Result<bool, String> {
 }
 
 pub fn set_default(mime: &str, desktop_id: &str) -> Result<(), String> {
-    use std::ffi::OsStr;
     if mime.is_empty() || !desktop_id.ends_with(".desktop") {
         return Err("Invalid MIME default request".into());
     }
-    let status = Command::new("xdg-mime")
-        .args([
-            OsStr::new("default"),
-            OsStr::new(desktop_id),
-            OsStr::new(mime),
-        ])
-        .status()
-        .map_err(|error| format!("Cannot save MIME default: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("xdg-mime default failed: {status}"))
-    }
+    ApplicationSettings::from_environment()
+        .and_then(|settings| settings.set_default_application(mime, desktop_id))
+        .map_err(|error| format!("Cannot save MIME default: {error}"))
 }
 
 /// Effective XDG default handler for `mime`; an empty string means none is set.
 pub fn effective_default(mime: &str) -> Result<String, String> {
-    use std::ffi::OsStr;
     if mime.is_empty() {
         return Err("No MIME type was detected".into());
     }
-    xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(mime)])
+    ApplicationSettings::from_environment()
+        .and_then(|settings| settings.default_application(mime))
+        .map(|default| default.unwrap_or_default())
+        .map_err(|error| format!("Cannot resolve MIME default: {error}"))
 }
 
 /// Whether a desktop entry declares `mime` in its main group.
