@@ -1191,8 +1191,12 @@ fn pointer_locked(state: &State) -> bool {
 /// Identity of the direct-scanout candidate on `output`: the fullscreen window's surface and the
 /// `wl_buffer` it currently holds, on plane 0, over the output rectangle. `None` when no window is a
 /// scanout candidate or its surface has no buffer attached.
-fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::ScanoutKey> {
-    let top = crate::scene::fullscreen_top_on(state, output)?;
+fn scanout_key(
+    state: &State,
+    top: Option<&crate::scene::FullscreenTop>,
+    rect: crate::model::Rect,
+) -> Option<failed_scanout::ScanoutKey> {
+    let top = top?;
     let surface = state.window_wl_surface(top.id)?;
     let buffer = with_states(&surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
@@ -1203,7 +1207,6 @@ fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::Scanout
             _ => None,
         }
     })?;
-    let rect = state.output_rect_on(&output.name());
     Some(failed_scanout::ScanoutKey {
         surface: u64::from(
             smithay::reexports::wayland_server::Resource::id(&surface).protocol_id(),
@@ -1236,7 +1239,10 @@ fn software_cursor_drawn_on(state: &State, output_rect: crate::model::Rect) -> b
         && pointer.y < f64::from(output_rect.y + output_rect.h + m)
 }
 
-fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
+fn scanout_candidate(
+    state: &State,
+    output: &Output,
+) -> (ScanoutEligibility, Option<failed_scanout::ScanoutKey>) {
     let top = crate::scene::fullscreen_top_on(state, output);
     let output_rect = state.output_rect_on(&output.name());
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
@@ -1336,7 +1342,7 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         top_panel_visible,
         overlay_veto,
     );
-    ScanoutEligibility {
+    let eligibility = ScanoutEligibility {
         overlay_veto,
         overlay_plane_requested,
         topmost_is_buffer: top
@@ -1379,7 +1385,10 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         // is actually drawn on this output. The hardware plane and a hidden pointer both leave the buffer clean.
         no_software_cursor: state.cursors.path() == crate::cursor::CursorPath::Hardware
             || !software_cursor_drawn_on(state, output_rect),
-    }
+    };
+    // The key is built from the same `top` and `output_rect` already walked for the eligibility
+    // facts, so the paint path walks the scene once per output instead of twice.
+    (eligibility, scanout_key(state, top.as_ref(), output_rect))
 }
 
 /// Named, observable seam for the per-paint dead-surface sweep. `paint` calls it so a test can
@@ -4262,12 +4271,11 @@ impl Drm {
             // Explicit sync is handled by the commit blocker: the surface's pending state is not
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
-            let candidate = scanout_candidate(state, &out.output);
+            let (candidate, candidate_key) = scanout_candidate(state, &out.output);
             let overlay_requested = candidate.overlay_plane_requested;
             if overlay_requested {
                 note_overlay_scanout_requested();
             }
-            let candidate_key = scanout_key(state, &out.output);
             // `None` when the frame may scan out, else the reason it may not (the hysteresis keeps it as the
             // exit reason, so no string is built on this path).
             let ineligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
