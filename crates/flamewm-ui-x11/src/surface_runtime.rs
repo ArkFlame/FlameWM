@@ -885,6 +885,15 @@ impl SurfaceRuntime {
 
     /// Close one surface in the same turn: ungrab-once + unmap +
     /// Expose-present. Delegates to the render-owned single-turn close.
+    ///
+    /// Close is not destroy: the controller retains the surface (and this
+    /// runtime retains its `requested_geometry`/`layout_memos` mirrors for
+    /// the handle) so the same handle can be reshown with no re-creation.
+    /// Controller close clears only shown/slide/overlay/grab state, never
+    /// geometry or document state, so retaining the mirrors is correct --
+    /// a repeat geometry request after reopen is still a native no-op and
+    /// still re-proves liveness via the retained probe. Use `destroy` to
+    /// drop the controller surface and both mirrors permanently.
     pub fn close_surface(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
         self.controller
             .close_surface(surface.0)
