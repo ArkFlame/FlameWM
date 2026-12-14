@@ -528,6 +528,13 @@ pub fn xdg_application_dirs() -> Vec<PathBuf> {
             dirs.push(path);
         }
     }
+    // Snapd exports desktop files here; keep it last so a snap entry never
+    // shadows a user or system entry with the same desktop id (the scan in
+    // `CatalogInputs::scan` keeps the first root that provides an id).
+    let snapd_applications = PathBuf::from("/var/lib/snapd/desktop/applications");
+    if !dirs.contains(&snapd_applications) {
+        dirs.push(snapd_applications);
+    }
     dirs
 }
 
