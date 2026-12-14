@@ -9,7 +9,9 @@
 //!
 //! Bounds: a write removes older entries for the same source path, then evicts least recently
 //! used entries (mtime; a hit refreshes it) until the directory is at most [`MAX_CACHE_BYTES`].
-//! The entry just written is never evicted.
+//! The entry just written is never evicted. Temp files left by an interrupted write are swept on
+//! that same scan once they are stale, and an entry that fails to read is removed instead of
+//! being retried on every access.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::RgbaImage;
 use crate::wallpaper::{WallpaperFit, check_cancelled, compose, compose_region_until};
@@ -28,6 +30,8 @@ const HEADER_LEN: usize = 16;
 pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Total entry budget for the decoded-wallpaper cache directory.
 const MAX_CACHE_ENTRIES: usize = 256;
+/// A temp file older than this is an orphan from a crashed writer, never an active write.
+const TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Decodes `path` to natural-size straight RGBA8, reusing a cached raster when its key matches.
 pub fn decode_file_cached(path: &Path) -> Result<RgbaImage, String> {
@@ -336,6 +340,30 @@ fn cache_dir() -> Option<PathBuf> {
 
 fn read_entry(entry: &Path) -> Option<RgbaImage> {
     let mut file = fs::File::open(entry).ok()?;
+    let opened = file.metadata().ok()?;
+    let image = read_entry_data(entry, &mut file, &opened);
+    if image.is_none() && fs::metadata(entry).is_ok_and(|current| same_file(&opened, &current)) {
+        // A failed read would be retried on every access. Remove it so the next decode rewrites
+        // it, but only while the path still names the file that failed: a concurrent writer may
+        // have renamed a fresh entry over it.
+        let _ = fs::remove_file(entry);
+    }
+    image
+}
+
+/// Whether two metadata snapshots name the same file.
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.len() == b.len() && a.modified().ok() == b.modified().ok()
+}
+
+fn read_entry_data(entry: &Path, file: &mut fs::File, opened: &fs::Metadata) -> Option<RgbaImage> {
     let mut header = [0u8; HEADER_LEN];
     file.read_exact(&mut header).ok()?;
     if &header[..8] != MAGIC {
@@ -343,7 +371,7 @@ fn read_entry(entry: &Path) -> Option<RgbaImage> {
     }
     let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
     let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
-    let expected = validated_raster_len(width, height, file.metadata().ok()?.len())?;
+    let expected = validated_raster_len(width, height, opened.len())?;
     // Read the raster directly into its final allocation: reading the whole file and then
     // draining the header shifted every pixel once.
     let mut bytes = vec![0u8; expected];
@@ -433,6 +461,7 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
         return;
     };
     let Ok(read) = fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for item in read.flatten() {
         let Ok(meta) = item.metadata() else { continue };
@@ -442,6 +471,17 @@ fn prune(dir: &Path, keep: &Path, max_bytes: u64) {
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
         if name.ends_with(".tmp") {
+            // A writer that crashed before its rename leaves a temp that nothing else removes
+            // and the byte budget never counted. Sweep stale temps on this same scan; a fresh
+            // temp belongs to an active writer.
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= TEMP_MAX_AGE);
+            if stale {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if obsolete_source_identity(&name, &keep_name) && fs::remove_file(&path).is_ok() {
