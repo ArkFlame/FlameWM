@@ -8,6 +8,10 @@ impl ExplorerApp {
         text: String,
         select: Option<(usize, usize)>,
     ) {
+        // A new rename starts clean: the previous attempt's refusal must not linger in the status strip.
+        if matches!(mode, EditMode::Rename | EditMode::PlaceName) {
+            self.activity = None;
+        }
         self.edit = Some(mode);
         match select {
             Some(range) => self.field.set_selected(text, range),
@@ -53,45 +57,66 @@ impl ExplorerApp {
     }
 
     /// Validates the typed name, then renames `path` through the remote client or the local file worker.
+    /// A refusal keeps the field and its target: the typed name is never lost and Enter retries.
     pub(crate) fn commit_rename(&mut self, path: PathBuf, content: &str) {
-        match flamewm_desktop_core::file_actions::validate_rename_name(content) {
-            Ok(name) => {
-                if path.file_name().map(|n| n.to_string_lossy().into_owned()) == Some(name.clone())
-                {
-                    return;
-                }
-                if self.refuse_if_busy() {
-                    return;
-                }
-                if let Some(from) = remote::url_of(&path) {
-                    match from.parent() {
-                        Some(parent) => {
-                            let to = parent.join(&name);
-                            self.send_remote(RemoteOp::Rename { from, to }, "Renaming…");
-                        }
-                        None => self.model.status = "Cannot rename this folder".into(),
-                    }
-                } else {
-                    let to = path.with_file_name(name);
-                    self.op_path = path
-                        .parent()
-                        .map(|p| (p.to_path_buf(), flamewm_explorer::access::Operation::Open));
-                    if self.tx.send(WorkerJob::Rename { from: path, to }).is_ok() {
-                        self.busy = true;
-                        self.model.status = "Renaming…".into();
-                    } else {
-                        self.model.status = "File worker unavailable".into();
-                    }
-                }
+        let name = match rename_name(content) {
+            Ok(name) => name,
+            Err(error) => {
+                self.activity = Some(error.clone());
+                self.model.status = error;
+                return;
             }
-            Err(e) => {
-                self.model.status = if e.message == "invalid rename name" {
-                    "Invalid file name: choose a name other than empty, '.', '..', '/', or NUL"
-                        .into()
-                } else {
-                    e.to_string()
-                };
+        };
+        if path.file_name().map(|n| n.to_string_lossy().into_owned()) == Some(name.clone()) {
+            self.activity = None;
+            self.model.status = "Name unchanged".into();
+            return;
+        }
+        if self.refuse_if_busy() {
+            return;
+        }
+        // Committing hides a previous refusal; a failure below is reported by the completion handler.
+        self.activity = None;
+        if let Some(from) = remote::url_of(&path) {
+            match from.parent() {
+                Some(parent) => {
+                    let to = parent.join(&name);
+                    self.send_remote(RemoteOp::Rename { from, to }, "Renaming…");
+                }
+                None => self.model.status = "Cannot rename this folder".into(),
+            }
+        } else {
+            let to = path.with_file_name(name);
+            self.op_path = path
+                .parent()
+                .map(|p| (p.to_path_buf(), flamewm_explorer::access::Operation::Open));
+            if self.tx.send(WorkerJob::Rename { from: path, to }).is_ok() {
+                self.busy = true;
+                self.model.status = "Renaming…".into();
+            } else {
+                self.model.status = "File worker unavailable".into();
             }
         }
     }
+}
+
+/// The rename validator plus the specific reason a name was refused, for the user-facing message.
+fn rename_name(content: &str) -> Result<String, String> {
+    flamewm_desktop_core::file_actions::validate_rename_name(content).map_err(|error| {
+        if error.message != "invalid rename name" {
+            return error.to_string();
+        }
+        let name = content.trim();
+        if name.is_empty() {
+            "Enter a file name".to_owned()
+        } else if name == "." || name == ".." {
+            format!("\"{name}\" is not a file name")
+        } else if name.contains('/') {
+            "A file name cannot contain \"/\"".to_owned()
+        } else if name.contains('\0') {
+            "A file name cannot contain a NUL character".to_owned()
+        } else {
+            "That file name is not allowed".to_owned()
+        }
+    })
 }

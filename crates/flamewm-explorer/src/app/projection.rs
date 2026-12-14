@@ -1529,15 +1529,22 @@ impl ExplorerApp {
                         doc.text_ref(&row.name, &entry.name)?;
                     }
                     // Inline rename: the name cell shows the field with its caret; a selected stem is highlighted.
+                    // While the rename runs the field is pending: it shows an ellipsis and stays highlighted,
+                    // so a second Enter is visibly a no-op instead of an optimistic success.
                     if matches!(self.edit, Some(EditMode::Rename))
                         && self.rename_target.as_ref() == Some(&entry.path)
                     {
                         doc.visible(&row.name, true)?;
                         doc.visible(&row.name_dim, false)?;
-                        doc.text_ref(&row.name, &self.field.display())?;
+                        let pending = self.busy;
+                        let mut shown = self.field.display();
+                        if pending {
+                            shown.push('…');
+                        }
+                        doc.text_ref(&row.name, &shown)?;
                         doc.background(
                             &row.name,
-                            if self.field.has_selection() {
+                            if pending || self.field.has_selection() {
                                 self.theme.selection_fill()
                             } else {
                                 self.theme.clear()
