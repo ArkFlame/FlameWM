@@ -3906,7 +3906,7 @@ impl Drm {
 
         // Covered skips the in-loop callback-before-wait sends left pending, across every draw pass of this
         // paint. The final callback pass below merges them in before it settles the rechecks.
-        let (draw_rejected, mut early_skips) =
+        let (draw_rejected, mut early_skips, mut queued_this_pass) =
             self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
         if draw_rejected {
             // The kernel rejected an atomic state. That is a leftover from whoever owned the CRTCs
@@ -3943,9 +3943,11 @@ impl Drm {
                             );
                         }
                     }
-                    let (retry_rejected, retry_skips) =
+                    let (retry_rejected, retry_skips, retry_queued) =
                         self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
                     merge_throttle_skips(&mut early_skips, retry_skips);
+                    // Union: a flip queued by either pass is on its way to a vblank.
+                    queued_this_pass.extend(retry_queued);
                     if retry_rejected {
                         // Refused twice: nothing is queued, so no vblank will come. Hand the still-owed outputs
                         // to the bounded retry instead of leaving them waiting for the next input event.
@@ -4123,7 +4125,24 @@ impl Drm {
         // Built from the surfaces the callbacks were pushed for, so the two lists line up by construction.
         // A full mirror answers everything only while every output is awake. With an output asleep the
         // answer names the awake outputs, so a window homed on the dark one keeps its callback owed.
-        let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &callbacks);
+        // An output with a flip still in flight that did not queue one this pass keeps its callback:
+        // answering it now would let a callback-locked output pipeline past depth 1. `!queued` means no
+        // vblank is coming to answer it later (an empty render, a depth-0 failed commit), so it is
+        // answered now; a queued output that queued is answered because its frame is on the way.
+        let mut answerable = callbacks.clone();
+        for (out, answerable) in self.surfaces.iter().zip(answerable.iter_mut()) {
+            if out.frames.queued && !queued_this_pass.contains(&u32::from(out.crtc)) {
+                *answerable = false;
+            }
+        }
+        // A narrowed answer must name its outputs: `None` would answer every window, including the
+        // deferred output's.
+        let wake_scoped = wake_scoped
+            || answerable
+                .iter()
+                .zip(&callbacks)
+                .any(|(answer, callback)| *callback && !*answer);
+        let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &answerable);
         let mut skips = send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
@@ -4173,6 +4192,10 @@ impl Drm {
     /// The second value is the covered-callback skips the in-loop callback-before-wait sends left pending.
     /// They are returned rather than settled here, because the final callback pass of `paint` is what
     /// settles the rechecks, and it may not visit an output this pass already answered.
+    ///
+    /// The third value is the crtc of every flip this pass handed to KMS. The final callback answer
+    /// uses it to tell an output whose frame is on the way from one that kept a callback for a later
+    /// vblank.
     fn draw_pass(
         &mut self,
         state: &State,
@@ -4181,7 +4204,7 @@ impl Drm {
         asleep: &[bool],
         cursor_only: bool,
         drm: &Rc<RefCell<Drm>>,
-    ) -> (bool, ThrottleSkips) {
+    ) -> (bool, ThrottleSkips, Vec<u32>) {
         let mut test_failed = false;
         let mut early_skips = ThrottleSkips::new();
         // One entry per flip handed to KMS in this pass: the queue boundary, recorded after the loop
@@ -4754,10 +4777,10 @@ impl Drm {
         }
         // The queue boundary, recorded after the loop so the gate is never mutated while an output is
         // borrowed. A queue is a diagnostic only: it starts nothing and disarms nothing.
-        for crtc in queued {
+        for &crtc in &queued {
             self.note_queued(crtc);
         }
-        (test_failed, early_skips)
+        (test_failed, early_skips, queued)
     }
 
     /// The **queue** boundary: a flip was handed to KMS.
