@@ -507,8 +507,9 @@ struct ScanoutEligibility {
     /// the fullscreen window is not the top of what the user sees, so scanout drops to composition.
     no_switcher_overlay: bool,
     /// No software pointer is drawn on this output: the cursor is hidden, the pointer is off this output,
-    /// or the pointer rides the hardware cursor plane (`CursorPath::Hardware`). A drawn software pointer is
-    /// a scene element above the fullscreen buffer, so it forces composition (reason `software_cursor`).
+    /// or the pointer rides this output's effective hardware cursor plane (`CursorPath::Hardware` after
+    /// the per-output verdict). A drawn software pointer is a scene element above the fullscreen buffer,
+    /// so it forces composition (reason `software_cursor`).
     no_software_cursor: bool,
     /// First overlay reason from `scanout_overlay_veto` (lock cover, top layer, popup, OSD), gathered
     /// per output. Any `Some` drops scanout on the same frame.
@@ -1253,6 +1254,7 @@ fn software_cursor_drawn_on(state: &State, output_rect: crate::model::Rect) -> b
 fn scanout_candidate(
     state: &State,
     output: &Output,
+    cursor_path: crate::cursor::CursorPath,
 ) -> (ScanoutEligibility, Option<failed_scanout::ScanoutKey>) {
     let top = crate::scene::fullscreen_top_on(state, output);
     let output_rect = state.output_rect_on(&output.name());
@@ -1400,7 +1402,7 @@ fn scanout_candidate(
         no_switcher_overlay: !switcher_over_surface,
         // A software pointer is a scene element (`CursorPath::Software`), so it blocks scanout only while it
         // is actually drawn on this output. The hardware plane and a hidden pointer both leave the buffer clean.
-        no_software_cursor: state.cursors.path() == crate::cursor::CursorPath::Hardware
+        no_software_cursor: cursor_path == crate::cursor::CursorPath::Hardware
             || !software_cursor_drawn_on(state, output_rect),
     };
     // The key is built from the same `top` and `output_rect` already walked for the eligibility
@@ -4328,7 +4330,12 @@ impl Drm {
             // Explicit sync is handled by the commit blocker: the surface's pending state is not
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
-            let (candidate, candidate_key) = scanout_candidate(state, &out.output);
+            // The effective path is this output's decided path lowered by its own plane verdict, the
+            // same value `frame_flags` consumes below: eligibility must not grant scanout while the
+            // pointer is composited by software on this output.
+            let effective_cursor = effective_cursor_path(cursor_path, out.cursor_verdict);
+            let (candidate, candidate_key) =
+                scanout_candidate(state, &out.output, effective_cursor);
             let overlay_requested = candidate.overlay_plane_requested;
             if overlay_requested {
                 note_overlay_scanout_requested();
@@ -4356,11 +4363,7 @@ impl Drm {
             let before = out.scanout_hold;
             let scanout = out.scanout_hold.update(ineligible, now);
             record_scanout_transition(&before, &out.scanout_hold);
-            let flags = frame_flags(
-                effective_cursor_path(cursor_path, out.cursor_verdict),
-                scanout,
-                overlay_requested,
-            );
+            let flags = frame_flags(effective_cursor, scanout, overlay_requested);
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);
             }
