@@ -99,14 +99,17 @@ enum WorkerMsg {
 /// drops the oldest pending entries while FIFO order is preserved for the rest.
 const MAX_PENDING_RESULTS: usize = 16;
 
-/// Wake byte owed to the UI if the settings worker exits without sending its
-/// snapshot (a panic, or a failed channel send). Disarmed once the normal
-/// wake byte is written, so completion wakes the UI exactly once.
-struct SettingsWakeOnDrop {
+/// Wake byte owed to the UI if a worker exits without its normal wake path
+/// (a panic, or a failed channel send). Disarmed once the normal wake byte is
+/// written, so completion wakes the UI exactly once. The sampler worker keeps
+/// it armed for its whole life: its many interim wake bytes use a separate
+/// clone, and this guard guarantees one final drain after any exit so the
+/// wake drain can notice the dead sampler and respawn it.
+struct WakeOnDrop {
     stream: UnixStream,
     armed: bool,
 }
-impl Drop for SettingsWakeOnDrop {
+impl Drop for WakeOnDrop {
     fn drop(&mut self) {
         if self.armed {
             let _ = self.stream.write(&[1]);
@@ -184,12 +187,14 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
     }
 }
 
-/// Retained ingredients for (re)spawning the sampler worker. Kept by the UI only
-/// while every spawn attempt fails, so a transient thread-exhaustion at startup
-/// can recover on a later wake drain instead of leaving sampling unavailable for
-/// the process life. On a successful spawn the state is dropped at once: the
-/// worker owns its clones, and dropping the retained snapshot sender preserves
-/// the channel-disconnect detection for a sampler that later dies.
+/// Retained ingredients for (re)spawning the sampler worker, kept for the
+/// window's life so a transient thread-exhaustion at startup can recover on a
+/// later wake drain, and so a sampler that panics mid-run can be respawned the
+/// same way instead of leaving a stale table forever. Retaining the snapshot
+/// sender means that channel never disconnects while the window lives, so
+/// sampler death is detected via `JoinHandle::is_finished` in the wake drain
+/// (the worker's `WakeOnDrop` write guarantees that drain runs), not via
+/// `TryRecvError::Disconnected`.
 struct SamplerSpawn {
     sender: mpsc::SyncSender<model::Snapshot>,
     result_tx: mpsc::SyncSender<String>,
@@ -199,10 +204,10 @@ struct SamplerSpawn {
     gate: Arc<sample_gate::SampleGate>,
     hidden: Arc<AtomicBool>,
     unfocused: Arc<AtomicBool>,
-    /// Last failed-or-initial spawn attempt. The wake drain retries at most
-    /// once per `SAMPLE_INTERVAL`, so a burst of wake-readable events cannot
-    /// turn a thread-exhausted failure into a spawn-syscall storm. Dropped
-    /// with this state on a successful spawn, which resets the gate.
+    /// Last spawn attempt (initial, retry, or respawn after a sampler death).
+    /// The wake drain retries at most once per `SAMPLE_INTERVAL`, so a burst
+    /// of wake-readable events — or a sampler that panics on every spawn —
+    /// cannot turn a failure into a spawn-syscall storm.
     last_spawn_attempt: Option<Instant>,
 }
 
@@ -245,7 +250,7 @@ pub fn run() -> Result<(), String> {
             // or a failed send): promptness only, since the defaults were
             // painted first and the wake drain tolerates a disconnected
             // settings channel.
-            let mut wake = SettingsWakeOnDrop {
+            let mut wake = WakeOnDrop {
                 stream: settings_wake,
                 armed: true,
             };
@@ -302,6 +307,7 @@ pub fn run() -> Result<(), String> {
         let result_tx = state.result_tx.clone();
         let action_rx = Arc::clone(&state.action_rx);
         let writer = state.writer.try_clone()?;
+        let wake_writer = state.writer.try_clone()?;
         let active = Arc::clone(&state.active);
         let worker_gate = Arc::clone(&state.gate);
         let worker_hidden = Arc::clone(&state.hidden);
@@ -309,6 +315,12 @@ pub fn run() -> Result<(), String> {
         std::thread::Builder::new()
             .name("flamewm-task-manager-sampler".into())
             .spawn(move || {
+                // Any exit (panic included) writes one wake byte so the drain
+                // runs, notices `is_finished`, and respawns this worker.
+                let _wake_on_drop = WakeOnDrop {
+                    stream: wake_writer,
+                    armed: true,
+                };
                 let mut sampler = model::Sampler::default();
                 // Worker-local visible-row set (no lock needed: only this thread reads it at
                 // `collect_gated` and only this thread's recv loop writes it). `None` until the
@@ -466,19 +478,18 @@ pub fn run() -> Result<(), String> {
     // A refused sampler thread leaves an empty table; the window still runs instead of the
     // process aborting on a spawn failure. Say so in the window at once, not only on stderr:
     // no wake byte may ever arrive to trigger the drain below. The spawn state is kept
-    // only on failure, for the bounded wake-drain retry; on success it is dropped so
-    // the worker is the snapshot channel's only sender. The warned flag is a resettable
-    // cell rather than a `OnceLock`, which cannot be re-armed after a successful spawn.
+    // for the window's life — on failure for the bounded wake-drain retry, on success
+    // so a sampler that later dies can be respawned from the same ingredients (death
+    // is then detected via `is_finished`, since the retained sender masks disconnect).
+    // The warned flag is a resettable cell rather than a `OnceLock`, which cannot be
+    // re-armed after a successful spawn.
     let mut sampler_spawn = Some(spawn_state);
     let sampler_spawn_warned = Rc::new(Cell::new(false));
     if let Some(state) = sampler_spawn.as_mut() {
         state.last_spawn_attempt = Some(Instant::now());
     }
     let worker = match spawn_sampler(sampler_spawn.as_ref().expect("spawn state just built")) {
-        Ok(worker) => {
-            sampler_spawn = None;
-            Some(worker)
-        }
+        Ok(worker) => Some(worker),
         Err(error) => {
             sampler_spawn_warned.set(true);
             eprintln!("flamewm-task-manager: sampler worker could not start: {error}");
@@ -639,17 +650,52 @@ pub fn run() -> Result<(), String> {
         move |doc| {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
-            // Bounded sampler respawn: while no spawn has ever succeeded, retry at
-            // most once per `SAMPLE_INTERVAL`. Wake drains are driven only by the
-            // existing wake sources (the wake socket and settings fd readable
-            // events the reactor already polls; pointer/UI events take the event
-            // closure, not this drain), but those readable sources can still burst,
-            // so the attempt timestamp in the retained state gates retries without
-            // adding a timer or thread: a drain inside the interval restores the
-            // state untouched, and the next drain at or after it retries. Keeping
-            // the state only on failure preserves sampler-teardown disconnect
-            // detection, and a successful spawn drops it (resetting the gate) and
-            // re-arms the once-per-streak log.
+            // Sampler death (a panic mid-run, or any other exit): the retained
+            // spawn state holds a snapshot sender, so the snapshot channel
+            // never disconnects and cannot signal this. The worker's
+            // `WakeOnDrop` write guarantees this drain runs after its exit;
+            // `is_finished` then detects the death, the handle is joined
+            // (already finished, so it cannot block) to report a panic once,
+            // and the respawn path below runs with the retained ingredients.
+            // A sampler that panics on every spawn is bounded by the same
+            // once-per-`SAMPLE_INTERVAL` gate as a failed spawn.
+            let missing_message = if sampler_accepted_wake.get() {
+                SAMPLER_STOPPED
+            } else {
+                SAMPLER_UNAVAILABLE
+            };
+            if sampler_handle_wake
+                .borrow()
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished())
+            {
+                if let Some(worker) = sampler_handle_wake.borrow_mut().take() {
+                    if worker.join().is_err() {
+                        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                        if WARNED.set(()).is_ok() {
+                            eprintln!("flamewm-task-manager: sampler worker panicked");
+                        }
+                    }
+                }
+                if app.message != missing_message {
+                    app.message = missing_message.into();
+                    changed = true;
+                }
+            }
+            // Bounded sampler (re)spawn: while no live sampler exists, retry
+            // at most once per `SAMPLE_INTERVAL`. Wake drains are driven only
+            // by the existing wake sources (the wake socket and settings fd
+            // readable events the reactor already polls; pointer/UI events
+            // take the event closure, not this drain), but those readable
+            // sources can still burst, so the attempt timestamp in the
+            // retained state gates retries without adding a timer or thread:
+            // a drain inside the interval restores the state untouched, and
+            // the next drain at or after it retries. A successful spawn
+            // re-arms the once-per-streak log, but the honest
+            // stopped/unavailable message stays until its first sample is
+            // accepted (see the snapshot drain below), so a
+            // respawned-but-not-yet-sampling
+            // worker never paints the stale table as live.
             let sampler_missing = sampler_handle_wake.borrow().is_none();
             if sampler_missing {
                 let pending_state = sampler_spawn_wake.borrow_mut().take();
@@ -665,9 +711,11 @@ pub fn run() -> Result<(), String> {
                             Ok(handle) => {
                                 *sampler_handle_wake.borrow_mut() = Some(handle);
                                 sampler_spawn_warned_wake.set(false);
-                                sampler_accepted_wake.set(false);
-                                if app.message == SAMPLER_UNAVAILABLE {
-                                    app.message.clear();
+                                // `sampler_accepted` is deliberately not reset:
+                                // it records whether the painted table holds a
+                                // sample, which a respawn alone does not change.
+                                if app.message != missing_message {
+                                    app.message = missing_message.into();
                                     changed = true;
                                 }
                             }
@@ -678,8 +726,8 @@ pub fn run() -> Result<(), String> {
                                         "flamewm-task-manager: sampler worker could not start: {error}"
                                     );
                                 }
-                                if app.message != SAMPLER_UNAVAILABLE {
-                                    app.message = SAMPLER_UNAVAILABLE.into();
+                                if app.message != missing_message {
+                                    app.message = missing_message.into();
                                     changed = true;
                                 }
                                 *sampler_spawn_wake.borrow_mut() = Some(state);
@@ -709,12 +757,21 @@ pub fn run() -> Result<(), String> {
                     Ok(snapshot) => {
                         sampler_accepted_wake.set(true);
                         app.accept(snapshot);
+                        // A live sample supersedes the stopped/unavailable
+                        // notice of a dead or not-yet-started sampler.
+                        if app.message == SAMPLER_STOPPED || app.message == SAMPLER_UNAVAILABLE {
+                            app.message.clear();
+                        }
                         changed = true;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    // The sampler is gone (a panic or a failed start). Keep the last table and say
-                    // so once, instead of repainting nothing on every later wake. A sampler that
-                    // never delivered has no last sample to show, so it stays "unavailable".
+                    // Unreachable while the spawn state is retained (its sender
+                    // keeps the channel open; death is handled via
+                    // `is_finished` above), but kept as the honest fallback if
+                    // that ever changes. Keep the last table and say so once,
+                    // instead of repainting nothing on every later wake. A
+                    // sampler that never delivered has no last sample to show,
+                    // so it stays "unavailable".
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let stopped = if sampler_accepted_wake.get() {
                             SAMPLER_STOPPED
