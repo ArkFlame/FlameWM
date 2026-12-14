@@ -373,7 +373,14 @@ pub fn run() -> Result<(), String> {
             }
         });
     let settings_worker = match settings_worker {
-        Ok(worker) => Some(worker),
+        Ok(worker) => {
+            // Spawn success makes the refusal branch unreachable; the closure's
+            // `WakeOnDrop` covers every thread exit (normal and panic paths
+            // alike), so this now-idle clone would only hold one fd for the
+            // rest of `run()`'s life if retained.
+            drop(settings_wake_refusal);
+            Some(worker)
+        }
         Err(_) => {
             // Mirror the `WakeOnDrop` byte contract: one wake byte before
             // this clone drops, so the drain resolves the disconnected
