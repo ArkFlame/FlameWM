@@ -379,6 +379,13 @@ impl ExplorerApp {
         }
         let cancel = RemoteCancel::new();
         self.remote_cancel = Some(cancel.clone());
+        // Replacing a still-tracked identity must bump the generation: the superseded
+        // transfer's completion is still pending and destination alone cannot reject
+        // it if this URL is opened again via a different download in between
+        // (A -> B -> A would otherwise match A's identity at the reused generation).
+        if self.remote_download.is_some() {
+            self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
+        }
         self.remote_download = Some((
             url.clone(),
             local.clone(),

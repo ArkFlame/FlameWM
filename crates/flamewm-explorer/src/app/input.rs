@@ -1291,6 +1291,7 @@ impl ExplorerApp {
                     let untracked = self.remote_download.is_none() && self.remote_download_gen == 0;
                     if is_current {
                         self.remote_download = None;
+                        self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
                     }
                     if is_current || untracked {
                         self.open(&local);
@@ -1316,6 +1317,7 @@ impl ExplorerApp {
                     let untracked = self.remote_download.is_none() && self.remote_download_gen == 0;
                     if is_current {
                         self.remote_download = None;
+                        self.remote_download_gen = self.remote_download_gen.wrapping_add(1);
                     }
                     if is_current || untracked {
                         self.model.status = message;
