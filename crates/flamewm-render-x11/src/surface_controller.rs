@@ -585,11 +585,12 @@ impl SurfaceController {
                 if active.opening {
                     // The window was unmapped while the overlay played. A document projected since
                     // then must be painted before the real popup maps, not after the stale frame.
+                    // The base mask refresh is unconditional: a clean document skips the paint but
+                    // the overlay may still have left the clipped slide mask applied. It is
+                    // latch-gated, so an already-current mask costs no X request.
                     // SAFETY: the app owns its backbuffer and document; the window is still live.
-                    let painted = unsafe { instance.app.redraw_if_dirty(&mut instance.document) };
-                    if let Ok(true) = painted {
-                        unsafe { instance.app.refresh_shape_mask(&instance.document) };
-                    }
+                    let _ = unsafe { instance.app.redraw_if_dirty(&mut instance.document) };
+                    unsafe { instance.app.refresh_shape_mask(&instance.document) };
                     // Map and present the real popup, then drop the overlay: same turn, no gap.
                     // SAFETY: the window is this controller's live child of the root.
                     let map_result = (|| -> Result<(), String> {
