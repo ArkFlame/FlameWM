@@ -416,6 +416,24 @@ impl Drop for PartialOutput<'_> {
     }
 }
 
+/// Kills and reaps the encoder while armed, so a panic unwinding past
+/// `record::finish_encoder` cannot leave ffmpeg running on stdin EOF alone.
+/// Disarmed once `finish_encoder` returns; its own kill/wait and the caller's
+/// retry on error own reaping from there. Drop never panics.
+struct EncoderChild {
+    child: std::process::Child,
+    armed: bool,
+}
+
+impl Drop for EncoderChild {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn record_video(
     rect: Rect,
     duration: u64,
@@ -436,7 +454,7 @@ fn record_video(
             return Err(e);
         }
     };
-    let mut child = match std::process::Command::new("ffmpeg")
+    let mut encoder = match std::process::Command::new("ffmpeg")
         .args(args)
         .arg("-y")
         .arg(path)
@@ -444,7 +462,7 @@ fn record_video(
         .stdout(std::process::Stdio::null())
         .spawn()
     {
-        Ok(child) => child,
+        Ok(child) => EncoderChild { child, armed: true },
         Err(e) => {
             let _ = fs::remove_file(path);
             return Err(record::ffmpeg_spawn_error(&e));
@@ -453,7 +471,11 @@ fn record_video(
     // The modal selection is already closed. Stderr is inherited so no unread pipe can
     // deadlock ffmpeg or build an unbounded log buffer here.
     let recorded = (|| -> Result<record::Stats, String> {
-        let stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+        let stdin = encoder
+            .child
+            .stdin
+            .take()
+            .ok_or("ffmpeg stdin unavailable")?;
         let mut stdin = record::EncoderInput::new(stdin).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let indicator = notify::recording_indicator(Arc::clone(&stop));
@@ -471,13 +493,15 @@ fn record_video(
         drop(indicator);
         result
     })();
-    let status = record::finish_encoder(&mut child, recorded.is_ok()).map_err(|e| e.to_string());
+    let status =
+        record::finish_encoder(&mut encoder.child, recorded.is_ok()).map_err(|e| e.to_string());
+    encoder.armed = false;
     if status.is_err() {
         // finish_encoder kills and waits before returning, but a failed wait there
-        // propagates without reaping; retry once so dropping `child` cannot leave a
+        // propagates without reaping; retry once so dropping `encoder` cannot leave a
         // zombie. After a successful reap this is a cached, immediate no-op.
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = encoder.child.kill();
+        let _ = encoder.child.wait();
     }
     let outcome = recorded.and_then(|stats| {
         let status = status?;
