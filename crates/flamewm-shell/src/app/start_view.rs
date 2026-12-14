@@ -1076,12 +1076,23 @@ impl ShellLoop {
             } else {
                 painted_category.filter(|previous| *previous != category)
             };
-            runtime.with_document(self.surfaces.start, |document| {
+            let fill = runtime.with_document(self.surfaces.start, |document| {
                 if let Some(stale_category) = stale_category {
                     async_projection::project_open_category_fill(document, stale_category, false)?;
                 }
                 async_projection::project_open_category_fill(document, category, open_lit)
-            })?;
+            });
+            // A partial fill (background written, border rejected) must not be
+            // trusted by the skip above on the next delta-only pass. When no
+            // stale category is pending, dropping the stored category makes
+            // that pass see a mismatch and rewrite the fill; the document
+            // rewrite that usually triggers this case already cleared the old
+            // nodes. A pending stale category stays stored instead, so its
+            // clear is redone before the new fill on retry.
+            if fill.is_err() && stale_category.is_none() {
+                self.painted_start_category = None;
+            }
+            fill?;
             self.painted_start_category = Some(category);
         }
         self.start_highlight = highlighted;
