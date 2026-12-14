@@ -20,11 +20,14 @@ const TASK_SLOT_WIDTH: f32 = 42.0;
 const TASK_CHROME_RESERVED_PX: f32 = 44.0 + 51.0 + 74.0 + 6.0 * TRAY_BUTTON_WIDTH;
 /// Cells that can fit: the eight task slots plus the overflow cell.
 const TASK_CELL_CAPACITY_MAX: usize = TASK_SLOT_COUNT + 1;
-/// `.underline` track width and heights in CSS px; the projection re-applies them scaled and
+/// Effective `.underline` track width, heights and bottom inset in CSS px from
+/// `ui/shell/flamewm.css` (the later same-specificity rule wins: 24 px wide, 2 px above the slot
+/// bottom; a focused slot raises the height to 3 px). The projection re-applies them scaled and
 /// centered on the slot so the line cannot drift from the icon at another `taskbarHeight`.
-const TASK_LINE_WIDTH: f32 = 28.0;
+const TASK_LINE_WIDTH: f32 = 24.0;
 const TASK_LINE_HEIGHT: f32 = 2.0;
 const TASK_LINE_FOCUSED_HEIGHT: f32 = 3.0;
+const TASK_LINE_BOTTOM: f32 = 2.0;
 /// `.tray-button` width in CSS px.
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
 /// `.tray-button img` edge in CSS px.
@@ -1246,9 +1249,9 @@ pub(crate) fn project_tray_button(
 }
 
 /// Places the task status line from the same scaled slot metric that sizes the slot and the
-/// icon: it is centered on `TASK_SLOT_WIDTH` and sits on the slot's content-box bottom. The
-/// stylesheet keeps its authored 42 px offsets; this projection is the effective geometry for
-/// every bar height, so both renderers draw the same line.
+/// icon: centering it on `TASK_SLOT_WIDTH` reproduces the stylesheet's `left:9px`
+/// (`(42 - 24) / 2`) and the bottom inset keeps its `bottom:2px`. This projection is the
+/// effective geometry for every bar height, so both renderers draw the same line.
 pub(crate) fn project_task_line(
     document: &mut impl UiDocumentAccess,
     id: &str,
@@ -1263,7 +1266,9 @@ pub(crate) fn project_task_line(
     document.position(
         id,
         (scaled(TASK_SLOT_WIDTH) - width) / 2.0,
-        taskbar_scale::inner_node_height(taskbar_scale::factor()) - height,
+        taskbar_scale::inner_node_height(taskbar_scale::factor())
+            - height
+            - scaled(TASK_LINE_BOTTOM),
     )?;
     document.size(id, width, height)
 }
