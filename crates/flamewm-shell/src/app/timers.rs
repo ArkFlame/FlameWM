@@ -291,14 +291,24 @@ impl ShellLoop {
             // edge (skipping `tick_tray`) and game mode exits before a
             // retry, both gates stay inactive and the menu simply remains
             // as an ordinary desktop menu: still only the one attempt.
+            // Targeted close only (E370): entering game mode gives no reason
+            // to dismiss Start (and its search query), the launcher, the
+            // clipboard, media/usage or a non-quick popup session that happen
+            // to be open alongside the tray menu, so `close_transients`'s
+            // sweep is wrong here. Hiding the context-menu surface plus
+            // clearing `context_menu` removes exactly the tray popup; other
+            // context menus (desktop, task, ...) were never in scope.
             let stale_open = self.game_mode.active()
                 && matches!(
                     self.context_menu.as_ref().map(|state| &state.kind),
                     Some(flamewm_shell::ContextMenuKind::TrayItem { .. })
                 );
             if stale_open {
-                if let Err(error) = self.close_transients(runtime) {
-                    eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                match self.surfaces.close_context_menu(runtime) {
+                    Ok(()) => self.context_menu = None,
+                    Err(error) => {
+                        eprintln!("flamewm-shell: tray menu close over game failed: {error:?}")
+                    }
                 }
             }
         }
