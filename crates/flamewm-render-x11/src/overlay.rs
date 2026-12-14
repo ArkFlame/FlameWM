@@ -29,7 +29,6 @@ use crate::xlib::{
     INPUT_OUTPUT_CLASS, Pixmap, TRANSPARENT_CLEAR_PIXEL, Window, XCreateColormap, XCreatePixmap,
     XCreateWindow, XDefaultDepth, XDefaultScreen, XDefaultVisual, XDestroyWindow, XFlush,
     XFreeColormap, XInternAtom, XMapWindow, XRaiseWindow, XRootWindow, XSetWindowAttributes,
-    x_io_broken,
 };
 use crate::xrender_transform::{PICT_STANDARD_RGB_24, XRenderTransformApi};
 use crate::xshape::{XShapeBridge, rounded_mask_spans};
@@ -494,11 +493,13 @@ impl WarpOverlay {
     /// Clip the visible transition to its current painted content, not the
     /// once-captured root image. The X server reveals *live* content outside
     /// the shape, even on a system with no compositing manager.
-    fn apply_content_mask(&self, spans: &[(u32, u32, u32)]) {
-        if let Some(shape) = self.shape.as_ref() {
-            let _ = unsafe {
+    fn apply_content_mask(&self, spans: &[(u32, u32, u32)]) -> Result<(), String> {
+        match self.shape.as_ref() {
+            // SAFETY: `window` is ours until Drop; the bridge lives on `self.display`.
+            Some(shape) => unsafe {
                 shape.apply_clipped_mask(self.window, spans, (0, 0, self.size.0, self.size.1))
-            };
+            },
+            None => Ok(()),
         }
     }
 
@@ -601,17 +602,21 @@ impl WarpOverlay {
         // Map before the first draw: without backing store, pixels drawn into an unmapped window
         // are discarded, and a picture created before mapping does not clip to the visible window.
         // SAFETY: `display` is live; the window is ours until Drop.
-        unsafe {
-            if !self.mapped {
-                // Native map and first paint are separate X requests. Without
-                // an empty initial bounding region, an unpainted full rectangle
-                // can flash before the compositor processes the initial paint.
-                if let Some(shape) = self.shape.as_ref() {
-                    let _ = shape.apply_clipped_mask(self.window, &[], (0, 0, 0, 0));
-                }
-                XMapWindow(self.display, self.window);
-                self.mapped = true;
+        if !self.mapped {
+            // Native map and first paint are separate X requests. Without
+            // an empty initial bounding region, an unpainted full rectangle
+            // can flash before the compositor processes the initial paint.
+            // Both requests gate the `mapped` marker: on failure it stays
+            // false, so the next paint retries instead of drawing into a
+            // window that never mapped.
+            if let Some(shape) = self.shape.as_ref() {
+                // SAFETY: `window` is ours until Drop; the bridge lives on `self.display`.
+                unsafe { shape.apply_clipped_mask(self.window, &[], (0, 0, 0, 0))? };
             }
+            // SAFETY: `display` is live; the window is ours until Drop.
+            let map_status = unsafe { XMapWindow(self.display, self.window) };
+            crate::surface_controller::x_request_checked(map_status, "XMapWindow")?;
+            self.mapped = true;
         }
         if self.fade {
             self.paint_fade(progress)?;
@@ -622,16 +627,7 @@ impl WarpOverlay {
         } else {
             self.paint_warp(progress)?;
         }
-        // SAFETY: `display` is live; the window is ours until Drop.
-        let status = unsafe { XFlush(self.display) };
-        let io_broken = x_io_broken();
-        if status == 0 || io_broken {
-            return Err(
-                crate::external_decoration::FlushError::IoBroken { status, io_broken }
-                    .into_message(),
-            );
-        }
-        Ok(())
+        crate::surface_controller::flush_checked(self.display)
     }
 
     fn paint_warp(&mut self, progress: f64) -> Result<(), String> {
@@ -648,7 +644,7 @@ impl WarpOverlay {
         )?;
         self.paint_bands(&bands)?;
         let spans = self.mask_for_bands(&bands);
-        self.apply_content_mask(&spans);
+        self.apply_content_mask(&spans)?;
         Ok(())
     }
 
@@ -677,7 +673,7 @@ impl WarpOverlay {
             y: rect.y - f64::from(self.origin.1),
             ..rect
         };
-        self.apply_content_mask(&self.mask_for_rect(local));
+        self.apply_content_mask(&self.mask_for_rect(local))?;
         Ok(())
     }
 
@@ -802,7 +798,7 @@ impl WarpOverlay {
                 width: f64::from(rect.2),
                 height: f64::from(rect.3),
             })
-        });
+        })?;
         Ok(())
     }
 
@@ -859,7 +855,7 @@ impl WarpOverlay {
             Vec::new()
         } else {
             self.mask_for_rect(rect)
-        });
+        })?;
         Ok(())
     }
 
