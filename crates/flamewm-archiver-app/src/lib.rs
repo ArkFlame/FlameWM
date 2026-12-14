@@ -4,7 +4,7 @@ pub mod window;
 
 use std::path::{Path, PathBuf};
 
-use flamewm_archiver::{Entry, Kind, list};
+use flamewm_archiver::{ArchiveError, Entry, Format, Kind, list, visit};
 
 /// What the binary was asked to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,9 +47,79 @@ pub fn format_entry(entry: &Entry) -> String {
     format!("{kind} {:>12}  {}", entry.size, entry.path.display())
 }
 
-/// Lists `archive` as formatted lines.
+/// Entries collected per batch: the window shows at most 12 rows, so this buffers about
+/// twenty pages ahead while keeping a huge archive's listing out of memory.
+pub const LISTING_BATCH: usize = 256;
+
+/// Same ceiling `flamewm_archiver::list` enforces while counting a whole archive.
+const MAX_LISTED_ENTRIES: usize = 1_000_000;
+
+/// Internal stop signal for a batch scan that already has its entries; never reported.
+const BATCH_COMPLETE: &str = "\0flamewm-archiver-batch-complete";
+
+/// One streamed batch of `archive`: at most `limit` entries starting at `skip`, plus the
+/// archive's total entry count. With `count_total` the scan walks the whole archive without
+/// retaining entries past the batch; without it the scan stops as soon as the batch is full
+/// and `total` echoes `skip` plus the batch size. The 7z core has no streaming reader, so
+/// that format falls back to its bounded `list` and slices the result.
+pub fn entry_batch(
+    archive: &Path,
+    skip: usize,
+    limit: usize,
+    count_total: bool,
+) -> flamewm_archiver::Result<(Vec<Entry>, usize)> {
+    if Format::detect(archive)? == Format::SevenZ {
+        let all = list(archive)?;
+        let total = all.len();
+        let entries = all.into_iter().skip(skip).take(limit).collect();
+        return Ok((entries, total));
+    }
+    let mut entries = Vec::new();
+    let mut seen = 0_usize;
+    let scanned = visit(archive, |entry, _| {
+        seen += 1;
+        if count_total && seen > MAX_LISTED_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_LISTED_ENTRIES} entries"
+            )));
+        }
+        if seen > skip && entries.len() < limit {
+            entries.push(entry);
+        }
+        if !count_total && entries.len() >= limit {
+            return Err(ArchiveError::Unsupported(BATCH_COMPLETE.to_owned()));
+        }
+        Ok(())
+    });
+    if let Err(error) = &scanned
+        && matches!(error, ArchiveError::Unsupported(text) if text == BATCH_COMPLETE)
+    {
+        return Ok((entries, skip + entries.len()));
+    }
+    scanned?;
+    let total = if count_total {
+        seen
+    } else {
+        skip + entries.len()
+    };
+    Ok((entries, total))
+}
+
+/// Formatted lines for one streamed batch of `archive`; see [`entry_batch`].
+pub fn listing_batch(
+    archive: &Path,
+    skip: usize,
+    limit: usize,
+    count_total: bool,
+) -> flamewm_archiver::Result<(Vec<String>, usize)> {
+    let (entries, total) = entry_batch(archive, skip, limit, count_total)?;
+    Ok((entries.iter().map(format_entry).collect(), total))
+}
+
+/// The first [`LISTING_BATCH`] formatted lines of `archive`. Use [`listing_batch`] with
+/// increasing `skip` values to page through the rest without collecting them all.
 pub fn listing(archive: &Path) -> flamewm_archiver::Result<Vec<String>> {
-    Ok(list(archive)?.iter().map(format_entry).collect())
+    Ok(listing_batch(archive, 0, LISTING_BATCH, true)?.0)
 }
 
 #[cfg(test)]
