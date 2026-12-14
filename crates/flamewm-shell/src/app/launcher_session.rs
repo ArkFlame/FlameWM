@@ -6,7 +6,7 @@ use super::*;
 use flamewm_shell::launcher::{
     launcher_icon_device_px, launcher_move, parse_typed_key, LauncherMove,
 };
-use flamewm_shell_core::popup_session::PopupKind;
+use flamewm_shell_core::popup_session::{PopupKind, PopupTransition};
 use flamewm_ui_document::UiDocumentAccess;
 
 impl ShellLoop {
@@ -35,8 +35,18 @@ impl ShellLoop {
         let Ok(transition) = self.popup_session.open(PopupKind::Launcher, target.clone()) else {
             return Ok(());
         };
+        // The lease sequence is this session's generation: the activation guard records
+        // it at open so a claim from another session cannot consume it.
+        let generation = match &transition {
+            PopupTransition::Keep => self
+                .popup_session
+                .active()
+                .map_or(0, |lease| lease.sequence),
+            PopupTransition::Open(lease) | PopupTransition::Close(lease) => lease.sequence,
+            PopupTransition::Replace { next, .. } => next.sequence,
+        };
         self.refresh_launcher_applications();
-        self.launcher.open(&self.start_model);
+        self.launcher.open_at(&self.start_model, generation);
         // Projection runs before the measured open so the placed size matches the rows shown.
         self.project_launcher(runtime, Some(&target.output))?;
         match self.surfaces.open_launcher_on(runtime, &target.output) {
@@ -76,6 +86,7 @@ impl ShellLoop {
         self.surfaces
             .close_launcher(runtime)
             .map_err(UiBackendError::Renderer)?;
+        self.launcher.disarm_activation();
         self.release_popup_lease(PopupKind::Launcher);
         Ok(())
     }
@@ -180,18 +191,28 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         index: usize,
     ) -> Result<(), UiBackendError> {
-        // The activation guard is a single armed flag per `LauncherState`, not a per-session
-        // key: after a close it stays armed until the next `open` re-arms it. A queued row
-        // event from the closed session must not consume it (or launch a stale row), so every
-        // caller goes through this open check, not just the key/text routes.
+        // The activation guard is keyed by the Launcher lease sequence recorded at
+        // open, and a close disarms it: a queued row event from a closed session
+        // cannot consume the next session's claim. Every caller goes through this
+        // open check, not just the key/text routes.
         if !self.surfaces.is_launcher_open() {
             return Ok(());
         }
         let Some(application) = self.launcher.app_at(&self.start_model, index) else {
             return Ok(());
         };
+        // The lease sequence is the session generation: a claim only succeeds while the
+        // open session that armed it still owns the active Launcher lease.
+        let Some(generation) = self
+            .popup_session
+            .active()
+            .filter(|lease| lease.kind == PopupKind::Launcher)
+            .map(|lease| lease.sequence)
+        else {
+            return Ok(());
+        };
         // One launch per open: a repeated activation (key repeat, Return plus a second route) is a no-op.
-        if !self.launcher.claim_activation() {
+        if !self.launcher.claim_activation_at(generation) {
             return Ok(());
         }
         let (id, name) = (application.id.clone(), application.name.clone());

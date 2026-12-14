@@ -214,8 +214,10 @@ pub struct LauncherState {
     recents_path: Option<PathBuf>,
     /// Result order filtered once per query change; keyed by the model generation.
     order: Option<OrderCache>,
-    /// True from open until the first launch claims it; guards against duplicate activations.
-    activation_armed: bool,
+    /// Lease generation of the open session that may still launch once; `None` when
+    /// closed or already claimed. Keying by the popup lease sequence stops a claim
+    /// from another session from consuming this one's activation.
+    armed_generation: Option<u64>,
 }
 
 impl Default for LauncherState {
@@ -231,7 +233,7 @@ impl Default for LauncherState {
             recents_loaded: false,
             recents_path: None,
             order: None,
-            activation_armed: false,
+            armed_generation: None,
         }
     }
 }
@@ -276,12 +278,19 @@ impl OrderCache {
 
 impl LauncherState {
     /// Opening clears the query and selection; launch history survives across opens.
+    /// Arms the activation guard for generation 0, the unkeyed default.
     pub fn open(&mut self, model: &StartModel) {
+        self.open_at(model, 0);
+    }
+
+    /// As [`LauncherState::open`], arming the activation guard for the popup lease
+    /// `generation` that owns this session.
+    pub fn open_at(&mut self, model: &StartModel, generation: u64) {
         self.load_recents();
         self.selection.reset();
         self.hovered_slot = None;
         self.first = 0;
-        self.activation_armed = true;
+        self.armed_generation = Some(generation);
         self.assign_query(model, |query| {
             query.clear();
             true
@@ -302,9 +311,27 @@ impl LauncherState {
 
     /// Claims the single launch this open may perform. Returns false after the first claim, so a
     /// repeated activation for the same open cannot launch twice; the next `open` re-arms it.
+    /// Unkeyed form of [`LauncherState::claim_activation_at`] for generation 0.
     #[must_use]
     pub fn claim_activation(&mut self) -> bool {
-        std::mem::replace(&mut self.activation_armed, false)
+        self.claim_activation_at(0)
+    }
+
+    /// Claims the launch for lease `generation`. Succeeds only while the guard is armed
+    /// for that same generation, so an event from another session can never consume it.
+    #[must_use]
+    pub fn claim_activation_at(&mut self, generation: u64) -> bool {
+        if self.armed_generation == Some(generation) {
+            self.armed_generation = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Disarms the activation guard: a closed session can never be claimed.
+    pub fn disarm_activation(&mut self) {
+        self.armed_generation = None;
     }
 
     #[must_use]
