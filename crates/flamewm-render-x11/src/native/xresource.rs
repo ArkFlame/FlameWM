@@ -143,6 +143,19 @@ impl ProcessPixmapLedger {
     fn note_failure(&mut self) {
         self.totals.failures = self.totals.failures.saturating_add(1);
     }
+
+    /// Drop an entry whose X resource is already gone. The X server never hands
+    /// out a live id twice, so a duplicate id on register proves the earlier
+    /// holder was freed by a path that bypassed [`Self::release`] (for example
+    /// `XCloseDisplay`). Keeping it would let its owner later `XFreePixmap` an
+    /// id that now belongs to someone else.
+    fn discard_stale(&mut self, display: *mut Display, pixmap: Pixmap) -> Option<LivePixmap> {
+        let key = (display as usize, pixmap);
+        let stale = self.live.remove(&key)?;
+        self.totals.current_bytes = self.totals.current_bytes.saturating_sub(stale.bytes);
+        self.totals.live_count = self.totals.live_count.saturating_sub(1);
+        Some(stale)
+    }
 }
 
 fn process_pixmaps() -> &'static Mutex<ProcessPixmapLedger> {
@@ -159,6 +172,8 @@ fn process_register(owner_id: u64, display: *mut Display, pixmap: Pixmap, bytes:
         .unwrap_or_else(|poison| poison.into_inner());
     let registered = ledger.register(owner_id, display, pixmap, bytes);
     if registered {
+        update_process_gauge(&ledger);
+    } else if ledger.discard_stale(display, pixmap).is_some() {
         update_process_gauge(&ledger);
     }
     registered
@@ -303,6 +318,9 @@ impl X11ResourceAllocator {
             ));
         }
         if !process_register(self.owner_id, display, pixmap, bytes) {
+            // The X server allocated this id, so it is ours to free. The stale
+            // ledger entry was already dropped by `process_register`.
+            unsafe { free_pixmap_raw(display, pixmap) };
             self.note_failure();
             return Err("XCreatePixmap returned an already tracked resource id".to_owned());
         }
