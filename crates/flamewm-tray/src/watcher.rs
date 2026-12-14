@@ -388,16 +388,20 @@ impl WatcherState {
             Some(Pending::Props(key, refresh)) => {
                 // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
                 // tooltip refresh never materialises the item's IconPixmap bytes.
-                if let Some(props) = props_from_reply(message, refresh) {
+                if let Some(mut props) = props_from_reply(message, refresh) {
                     // Feed decoded ARGB into the one bounded cache before the snapshot
-                    // reduces it to keys, so item clones cannot grow icon RAM.
-                    if let Some(PropValue::Pixmaps(pixmaps)) = props.get("IconPixmap") {
-                        for pixmap in pixmaps {
-                            // Borrowed admission: a repeated icon refreshes recency and copies nothing.
-                            let _ = self.icons.admit(pixmap);
-                        }
-                    }
-                    let fresh = crate::item::ItemProps::from_owned_props(props);
+                    // reduces it to keys, so item clones cannot grow icon RAM. Each key is
+                    // computed once and the buffer is moved into the cache, not hashed and
+                    // cloned a second time by the snapshot projection below.
+                    let icon_pixmaps = match props.remove("IconPixmap") {
+                        Some(PropValue::Pixmaps(pixmaps)) => pixmaps
+                            .into_iter()
+                            .map(|pixmap| self.icons.admit_owned(pixmap))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut fresh = crate::item::ItemProps::from_owned_props(props);
+                    fresh.icon_pixmaps = icon_pixmaps;
                     // Non-icon refreshes never decode IconPixmap, so the cached keys survive.
                     let item = match self.registry.get(&key) {
                         Some(state) => refresh.merge(&state.props, fresh),

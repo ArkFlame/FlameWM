@@ -161,6 +161,23 @@ impl IconCache {
         self.store(key, pixmap.clone())
     }
 
+    /// Takes ownership of `pixmap`, retaining it on a miss without a second buffer copy, and
+    /// always returns its content key. A hit only refreshes recency and drops the moved buffer.
+    /// Unlike [`IconCache::admit`], the key is returned even when the entry is not retained, so a
+    /// caller that already decoded the bytes can still record the key in its item snapshot.
+    pub fn admit_owned(&mut self, pixmap: IconPixmap) -> IconCacheKey {
+        let key = IconCacheKey::for_pixmap(&pixmap);
+        if pixmap.argb.is_empty() {
+            return key;
+        }
+        if self.entries.contains_key(&key) {
+            self.bump(&key);
+        } else {
+            let _ = self.store(key, pixmap);
+        }
+        key
+    }
+
     fn store(&mut self, key: IconCacheKey, pixmap: IconPixmap) -> Option<IconCacheKey> {
         let cost = entry_cost(&pixmap);
         if cost > self.budget {
