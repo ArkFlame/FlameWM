@@ -101,6 +101,19 @@ impl Drop for PermitGuard {
     }
 }
 
+/// Sets `pipeline_stop` when dropped, including on unwind. The writer sets the flag
+/// explicitly on every normal exit path, but a panic in the writer loop would otherwise
+/// unwind straight into `thread::scope`'s join of the grab-stop forwarder, which loops on
+/// that flag and would hang the scope forever. Dropping (before the scope joins) bounds
+/// that join by the forwarder's 5ms poll interval.
+struct PipelineStopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for PipelineStopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Frame bytes are handed to the sink in bounded chunks so `stop` is re-checked between
 /// chunks instead of only between frames: a single `write_all` of a whole frame strands
 /// shutdown for as long as the sink stalls. On `stop` it returns `Ok((false, bytes))`,
@@ -181,14 +194,18 @@ where
     // the writer on every exit path, write error included): without the merge a
     // grab in flight at a writer error would poll the untouched caller flag
     // until its own timeout. The forwarder below exits when `pipeline_stop`
-    // lands, which the writer sets before joining the worker on all paths.
+    // lands, which the writer sets before joining the worker on all paths;
+    // `PipelineStopOnDrop` covers a writer panic, and the writer joins the
+    // forwarder explicitly (bound: its 5ms poll) before joining the worker, so
+    // no recording leaves a detached forwarder behind.
     // A grab already inside an uninterruptible X11 reply wait still runs to
     // that reply; the flag only gates entry and future waits.
     let grab_stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let pipeline_stop = &pipeline_stop;
         let grab_stop = &grab_stop;
-        scope.spawn(move || {
+        let _pipeline_guard = PipelineStopOnDrop(pipeline_stop);
+        let forwarder = scope.spawn(move || {
             while !pipeline_stop.load(Ordering::Relaxed) {
                 if stop.load(Ordering::Relaxed) {
                     grab_stop.store(true, Ordering::Relaxed);
@@ -319,6 +336,13 @@ where
         pipeline_stop.store(true, Ordering::Relaxed);
         drop(rx);
         worker.thread().unpark();
+        // Joining the forwarder first waits at most its 5ms poll interval and
+        // guarantees `grab_stop` is set before the worker join can block on a
+        // grab that polls it. Every exit above (write error, stop, deadline,
+        // source end) reaches this line; an unwind reaches it via the guard
+        // plus the scope's own join.
+        let _ = forwarder.join();
+        grab_stop.store(true, Ordering::Relaxed);
         let worker_result = worker
             .join()
             .map_err(|_| "capture worker panicked".to_owned())?;
