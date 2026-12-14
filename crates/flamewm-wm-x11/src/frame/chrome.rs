@@ -623,10 +623,14 @@ pub(crate) fn render_inner(
     let shape_guard = flamewm_profiler::start("wm.chrome.render.shape");
     let shape_result = renderer.apply_shape(u32::from(scene.radius));
     drop(shape_guard);
-    if flush {
+    let flush_result = if flush {
         let _flush_guard = flamewm_profiler::start("wm.chrome.render.flush");
-        renderer.flush();
-    }
+        renderer
+            .flush()
+            .map_err(flamewm_render_x11::FlushError::into_message)
+    } else {
+        Ok(())
+    };
     retarget_result?;
     fill_result?;
     icon_result?;
@@ -634,6 +638,7 @@ pub(crate) fn render_inner(
     controls_result?;
     outline_result?;
     shape_result?;
+    flush_result?;
     Ok(())
 }
 
