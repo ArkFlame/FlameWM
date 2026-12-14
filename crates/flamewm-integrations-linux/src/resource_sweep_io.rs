@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::resource_policy::UnitId as LeasedUnit;
 use flamewm_platform::resource_journal::Journal;
-use flamewm_platform::resource_lease::{Property, RestoreStep, Value};
+use flamewm_platform::resource_lease::{MemberIdentity, Property, RestoreStep, Value};
 use flamewm_platform::resource_recovery::{Observation, SweepIo};
 use rustix::fs::{Mode, OFlags};
 
@@ -122,9 +122,14 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
 
     /// Re-proves that `unit` is the exact incarnation recorded by the lease, and reads its weight.
     ///
-    /// Requires the boot identity read by `context`. A missing unit is `Gone`; every other
-    /// uncertainty is `Ambiguous`.
-    fn verify(&mut self, unit: &LeasedUnit) -> Result<Incarnation, Observation> {
+    /// Requires the boot identity read by `context`. When `members` is non-empty, at least one
+    /// recorded `(pid, start time)` must still be a live member. A missing unit is `Gone`; every
+    /// other uncertainty is `Ambiguous`.
+    fn verify(
+        &mut self,
+        unit: &LeasedUnit,
+        members: &[MemberIdentity],
+    ) -> Result<Incarnation, Observation> {
         if self.boot_id.is_empty() {
             return Err(Observation::Ambiguous);
         }
@@ -137,7 +142,9 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
             })
             .map_err(|_| Observation::Ambiguous)?;
         match self.await_ticket(ticket) {
-            Some(Outcome::UnitProps(props)) => prove(unit, props).ok_or(Observation::Ambiguous),
+            Some(Outcome::UnitProps(props)) => {
+                prove(unit, props, members).ok_or(Observation::Ambiguous)
+            }
             Some(Outcome::Failed(Reason::NoSuchUnit)) => Err(Observation::Gone),
             _ => Err(Observation::Ambiguous),
         }
@@ -145,7 +152,11 @@ impl<'a, B: ResourceBackend> SystemdSweepIo<'a, B> {
 }
 
 /// Checks that the observed unit and its member processes match the lease's recorded identity.
-fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
+fn prove(
+    unit: &LeasedUnit,
+    props: UnitProps,
+    expected_members: &[MemberIdentity],
+) -> Option<Incarnation> {
     let UnitProps {
         control_group,
         cpu_weight,
@@ -160,15 +171,23 @@ fn prove(unit: &LeasedUnit, props: UnitProps) -> Option<Incarnation> {
         path: control_group.clone(),
     };
     let mut members = 0_usize;
+    let mut matched = expected_members.is_empty();
     for line in procs.lines() {
         let pid: i32 = line.trim().parse().ok()?;
         let identity = read_identity(pid).ok()?;
         if cgroup_membership(&identity) != expected || !same_process(&identity) {
             return None;
         }
+        let pid = u32::try_from(identity.pid).ok()?;
+        if expected_members
+            .iter()
+            .any(|member| member.pid == pid && member.start_time == identity.start_time_ticks)
+        {
+            matched = true;
+        }
         members += 1;
     }
-    (members > 0).then_some(Incarnation {
+    (members > 0 && matched).then_some(Incarnation {
         control_group,
         cpu_weight,
         cpu_quota: cpu_quota_per_second,
@@ -195,7 +214,7 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
         if boot_id != self.boot_id {
             return Observation::Ambiguous;
         }
-        match self.verify(unit) {
+        match self.verify(unit, &[]) {
             Ok(incarnation) => Observation::Present(
                 [Property::CpuWeight, Property::CpuQuota]
                     .into_iter()
@@ -213,7 +232,7 @@ impl<B: ResourceBackend> SweepIo for SystemdSweepIo<'_, B> {
         if !is_flamewm_scope(&lease.unit.unit) {
             return Ok(false);
         }
-        let Ok(current) = self.verify(&lease.unit) else {
+        let Ok(current) = self.verify(&lease.unit, &lease.members) else {
             return Ok(false);
         };
         if current.value(lease.property).as_ref() != Some(&lease.applied) {

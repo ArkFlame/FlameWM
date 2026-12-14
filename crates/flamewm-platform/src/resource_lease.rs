@@ -6,6 +6,8 @@ use flamewm_api::resource_policy::UnitId;
 pub const MAX_LEASES: usize = 64;
 /// Maximum encoded record length in bytes.
 pub const MAX_LEASE_LINE_BYTES: usize = 256;
+/// Maximum member incarnations retained in one lease record.
+pub const MAX_LEASE_MEMBERS: usize = 32;
 
 /// A resource manager property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +18,15 @@ pub enum Property {
     CpuQuota,
     /// Input and output scheduling weight.
     IoWeight,
+}
+
+/// A process incarnation observed in a leased unit's cgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberIdentity {
+    /// Linux process identifier.
+    pub pid: u32,
+    /// Kernel start time in clock ticks since boot.
+    pub start_time: u64,
 }
 
 /// An exact restorable property state.
@@ -40,6 +51,8 @@ pub struct AppliedLease {
     pub original: Value,
     /// Last confirmed applied state.
     pub applied: Value,
+    /// Member incarnations observed when the lease was recorded; empty for legacy records.
+    pub members: Vec<MemberIdentity>,
     /// Snapshot generation.
     pub generation: u64,
     /// Owning session token.
@@ -284,6 +297,38 @@ fn decode_number(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+/// Encodes the member incarnation trailer as `m=pid:start,...` in lowercase hexadecimal.
+fn encode_members(members: &[MemberIdentity]) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::from("m=");
+    for (index, member) in members.iter().enumerate() {
+        if index > 0 {
+            encoded.push(',');
+        }
+        let _ = write!(encoded, "{:x}:{:x}", member.pid, member.start_time);
+    }
+    encoded
+}
+
+/// Decodes a non-empty member incarnation trailer.
+fn decode_members(field: &str) -> Option<Vec<MemberIdentity>> {
+    let list = field.strip_prefix("m=")?;
+    if list.is_empty() {
+        return None;
+    }
+    let mut members = Vec::new();
+    for pair in list.split(',') {
+        let (pid, start_time) = pair.split_once(':')?;
+        let pid = u32::from_str_radix(pid, 16).ok()?;
+        let start_time = u64::from_str_radix(start_time, 16).ok()?;
+        if pid == 0 || members.len() >= MAX_LEASE_MEMBERS {
+            return None;
+        }
+        members.push(MemberIdentity { pid, start_time });
+    }
+    Some(members)
+}
+
 /// Encodes a bounded journal line, rejecting invalid unit text or oversized output.
 pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
     let unit = &lease.unit;
@@ -293,6 +338,8 @@ pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
         || unit.manager.len() > MAX_LEASE_LINE_BYTES
         || unit.unit.len() > MAX_LEASE_LINE_BYTES
         || unit.cgroup_identity.len() > MAX_LEASE_LINE_BYTES
+        || lease.members.len() > MAX_LEASE_MEMBERS
+        || lease.members.iter().any(|member| member.pid == 0)
     {
         return None;
     }
@@ -301,8 +348,9 @@ pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
         Property::CpuQuota => "cpu_quota",
         Property::IoWeight => "io_weight",
     };
-    let line = format!(
-        "v1 {}:{}:{}:{} {} {} {} {} {} {}",
+    let version = if lease.members.is_empty() { "v1" } else { "v2" };
+    let mut line = format!(
+        "{version} {}:{}:{}:{} {} {} {} {} {} {}",
         encode_component(&unit.manager),
         encode_component(&unit.unit),
         encode_component(&unit.cgroup_identity),
@@ -314,6 +362,10 @@ pub fn encode_lease(lease: &AppliedLease) -> Option<String> {
         lease.session_token,
         lease.applied_at_ms,
     );
+    if !lease.members.is_empty() {
+        line.push(' ');
+        line.push_str(&encode_members(&lease.members));
+    }
     (line.len() <= MAX_LEASE_LINE_BYTES).then_some(line)
 }
 
@@ -323,7 +375,8 @@ pub fn decode_lease(line: &str) -> Option<AppliedLease> {
         return None;
     }
     let mut fields = line.split(' ');
-    if fields.next()? != "v1" {
+    let version = fields.next()?;
+    if version != "v1" && version != "v2" {
         return None;
     }
     let mut unit = fields.next()?.split(':');
@@ -345,6 +398,11 @@ pub fn decode_lease(line: &str) -> Option<AppliedLease> {
     let generation = decode_number(fields.next()?)?;
     let session_token = decode_number(fields.next()?)?;
     let applied_at_ms = decode_number(fields.next()?)?;
+    let members = if version == "v2" {
+        decode_members(fields.next()?)?
+    } else {
+        Vec::new()
+    };
     if fields.next().is_some() {
         return None;
     }
@@ -358,6 +416,7 @@ pub fn decode_lease(line: &str) -> Option<AppliedLease> {
         property,
         original,
         applied,
+        members,
         generation,
         session_token,
         applied_at_ms,
