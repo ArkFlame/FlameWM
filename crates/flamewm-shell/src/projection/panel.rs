@@ -28,6 +28,14 @@ const TASK_LINE_FOCUSED_HEIGHT: f32 = 3.0;
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
 /// `.tray-button img` edge in CSS px.
 const TRAY_ICON_LOGICAL_PX: f32 = 17.0;
+/// Device-scale bounds emitted by `crate::runtime::panel_ui_scale`, the sole
+/// producer of tray `device_scale_bits` (via `tray_device_scale_bits`): it
+/// accepts only 100..=200% in steps of 5 and falls back to 100% otherwise
+/// (so e.g. a 300% snapshot yields 1.0, never 3.0). `runtime` exports no
+/// scale-range constants to import, so these mirror that function's range
+/// exactly; widening `panel_ui_scale` must widen `PANEL_DEVICE_SCALE_MAX`.
+const PANEL_DEVICE_SCALE_MIN: f32 = 1.0;
+const PANEL_DEVICE_SCALE_MAX: f32 = 2.0;
 /// `.clock` width in CSS px.
 const CLOCK_WIDTH: f32 = 74.0;
 /// Clock time and date font sizes in CSS px.
@@ -1453,22 +1461,28 @@ thread_local! {
 /// being clamped back to a blurry 64 px. A non-finite or non-positive
 /// factor or device scale falls back to the reference factor. Finite but
 /// out-of-range inputs are clamped before the multiply to the ranges their
-/// producers actually emit: `panel_ui_scale` yields 1.0..=2.0 (100..=200%
-/// in steps of 5, otherwise 100%) and `scale_for_height` yields
-/// `MIN_SCALE..=MAX_SCALE`, so a bogus output snapshot (e.g. a hotplug
-/// scale of 0 or a huge value) cannot saturate the `u32` cast or inflate
-/// the raster/cache key; the largest legitimate edge is
-/// 17 * 1.65 * 2.0 = 56.1 px, under the 64 px cap.
+/// producers actually emit: `panel_ui_scale` yields
+/// `PANEL_DEVICE_SCALE_MIN..=PANEL_DEVICE_SCALE_MAX` (100..=200% in steps
+/// of 5, otherwise 100%; see that constant's provenance note) and
+/// `scale_for_height` yields `MIN_SCALE..=MAX_SCALE` from `taskbar_scale`
+/// (imported below, not re-literalised), so a bogus output snapshot (e.g. a
+/// hotplug scale of 0 or a huge value) cannot saturate the `u32` cast or
+/// inflate the raster/cache key; the largest legitimate edge is
+/// `TRAY_ICON_LOGICAL_PX * MAX_SCALE * PANEL_DEVICE_SCALE_MAX`
+/// = 17 * 1.65 * 2.0 = 56.1 px, under the 64 px cap.
 #[must_use]
 fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     let factor = if factor.is_finite() && factor > 0.0 {
-        factor.clamp(crate::taskbar_scale::MIN_SCALE, crate::taskbar_scale::MAX_SCALE)
+        factor.clamp(
+            crate::taskbar_scale::MIN_SCALE,
+            crate::taskbar_scale::MAX_SCALE,
+        )
     } else {
         1.0
     };
     let output_scale = f32::from_bits(device_scale_bits);
     let output_scale = if output_scale.is_finite() && output_scale > 0.0 {
-        output_scale.clamp(1.0, 2.0)
+        output_scale.clamp(PANEL_DEVICE_SCALE_MIN, PANEL_DEVICE_SCALE_MAX)
     } else {
         1.0
     };
