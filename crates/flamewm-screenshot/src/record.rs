@@ -2,6 +2,10 @@
 //! writer (ffmpeg stdin). The hand-off slot holds one frame. When the writer is busy the worker
 //! skips the tick without capturing, so no capture work is spent on a frame the slot cannot
 //! accept; missed ticks are skipped too, keeping memory bounded and frames never queued.
+//! Retention in the queues is structurally capped at the channel capacities times the frame
+//! size: one frame in the hand-off channel plus two encoded frames awaiting reuse on the
+//! return channel, regardless of encoder speed. A slow encoder therefore paces capture
+//! through the single permit instead of growing a queue of full frames.
 
 use crate::capture::{self, Image, Rect};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -102,7 +106,10 @@ where
         let pipeline_stop = &pipeline_stop;
         let worker_permits = Arc::clone(&permits);
         // Frames the writer has encoded travel back here so the worker can reuse their buffers.
-        let (return_tx, return_rx) = mpsc::channel::<Image>();
+        // Bounded like the hand-off channel: the permit flow can leave at most two encoded
+        // frames awaiting pickup (one just written while its successor occupies the slot), and
+        // a full return channel must never block the writer, so sends below use `try_send`.
+        let (return_tx, return_rx) = mpsc::sync_channel::<Image>(2);
         let worker = scope.spawn(move || -> Result<(u64, u64), String> {
             let mut source = make_source()?;
             let start = Instant::now();
@@ -188,8 +195,11 @@ where
                 break;
             }
             written += 1;
-            // Encoding is done with the pixels; a failed send only means the worker already exited.
-            let _ = return_tx.send(frame);
+            // Encoding is done with the pixels. Never block here: a full return channel drops
+            // the buffer instead of retaining it in an unbounded queue or stranding shutdown
+            // behind a stuck worker, and a disconnected channel means the worker already
+            // exited. Dropping only loses buffer reuse, never a written frame.
+            let _ = return_tx.try_send(frame);
         }
         pipeline_stop.store(true, Ordering::Relaxed);
         drop(rx);
