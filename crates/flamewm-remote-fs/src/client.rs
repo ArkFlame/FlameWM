@@ -31,6 +31,14 @@ const COPY_BLOCK: usize = 64 * 1024;
 /// Most rows one listing may produce. Rows stream to the UI as they arrive, but `all` keeps a copy
 /// for the cache; past this bound the listing fails instead of growing without limit.
 const MAX_LIST_ENTRIES: usize = 100_000;
+/// Cap on retained entry-string bytes (`name` plus `link_target`) accumulated by one streamed
+/// listing, mirroring the cache's retained-bytes cap (`MAX_CACHED_BYTES`: 16 MiB; that constant
+/// is private to `cache`, so the value is restated here). Entry counts alone do not bound
+/// memory: a hostile remote can send few rows with oversized names, so the streaming path --
+/// which builds the full `Vec<Entry>` later handed to the cache -- must fail past this bound
+/// instead of growing without limit. Listings under the cap are unchanged; the cache's stricter
+/// per-listing entry cap still governs only retention, not live streaming.
+const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
 /// Largest symlink-name prefix accepted before the link marker. A longer run with no marker means
 /// the remote did not send the prefix at all, so the bytes are treated as ordinary listing rows.
 const MAX_LINK_PREFIX: usize = 1024 * 1024;
@@ -507,6 +515,9 @@ fn list_stream(
         .spawn(&key, &shell::list_with_links(&path), false)?;
     let mut all = Vec::new();
     let mut page = Vec::new();
+    // Entry-string bytes retained in `all` plus the pending `page` (flushing a page copies it
+    // into `all`, so flushing does not lower this count).
+    let mut retained_bytes = 0usize;
     let mut carry: Vec<u8> = Vec::new();
     let mut limit = FIRST_PAGE;
     let mut last = Instant::now();
@@ -538,7 +549,16 @@ fn list_stream(
                     if let Some(e) =
                         parse_listing_line(&String::from_utf8_lossy(&carry[start..pos]))
                     {
-                        page.push(mark_link_dir(e, known));
+                        let e = mark_link_dir(e, known);
+                        let bytes = entry_bytes(&e);
+                        if let Err(e) =
+                            ensure_listing_room_bytes(retained_bytes.saturating_add(bytes))
+                        {
+                            proc.kill();
+                            return Err(e);
+                        }
+                        retained_bytes = retained_bytes.saturating_add(bytes);
+                        page.push(e);
                     }
                     start = pos + 1;
                     // Check per line: one read may carry many rows, and the first page must stay small.
@@ -553,6 +573,12 @@ fn list_stream(
                     carry.drain(..start);
                     start = 0;
                 }
+                // An unterminated line never reaches the parser, so bound the carry itself:
+                // past the byte cap it cannot become an accepted entry, only memory growth.
+                if carry.len() > MAX_LIST_BYTES {
+                    proc.kill();
+                    return Err(listing_too_many_bytes());
+                }
             }
             ReadEvent::Idle => {
                 if last.elapsed() > sh.idle {
@@ -566,8 +592,19 @@ fn list_stream(
     // No prefix marker means the remote shell skipped the link probe; list the rows without link resolution.
     let known = links.unwrap_or_default();
     for line in carry[start..].split(|&b| b == b'\n') {
+        if let Err(e) = ensure_listing_room(all.len() + page.len()) {
+            proc.kill();
+            return Err(e);
+        }
         if let Some(e) = parse_listing_line(&String::from_utf8_lossy(line)) {
-            page.push(mark_link_dir(e, &known));
+            let e = mark_link_dir(e, &known);
+            let bytes = entry_bytes(&e);
+            if let Err(e) = ensure_listing_room_bytes(retained_bytes.saturating_add(bytes)) {
+                proc.kill();
+                return Err(e);
+            }
+            retained_bytes = retained_bytes.saturating_add(bytes);
+            page.push(e);
         }
     }
     let (status, stderr) = proc.finish();
@@ -603,13 +640,38 @@ fn split_link_prefix_bounded(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
     (carry.len() > MAX_LINK_PREFIX).then(HashSet::new)
 }
 
-/// Refuses one more row once a listing holds [`MAX_LIST_ENTRIES`].
+/// Retained entry-string bytes of one entry, saturating on overflow; mirrors the cache's
+/// `listing_bytes` accounting (`name` plus `link_target`).
+fn entry_bytes(entry: &Entry) -> usize {
+    entry
+        .name
+        .len()
+        .saturating_add(entry.link_target.as_ref().map_or(0, String::len))
+}
+
+fn listing_too_many_bytes() -> Error {
+    Error::Remote {
+        status: 0,
+        message: format!("directory listing exceeds {MAX_LIST_BYTES} bytes of entry names"),
+    }
+}
+
+/// Refuses one more row once a listing holds [`MAX_LIST_ENTRIES`] rows.
 fn ensure_listing_room(count: usize) -> Result<(), Error> {
     if count >= MAX_LIST_ENTRIES {
         return Err(Error::Remote {
             status: 0,
             message: format!("directory has more than {MAX_LIST_ENTRIES} entries"),
         });
+    }
+    Ok(())
+}
+
+/// Refuses one more entry once a listing retains more than [`MAX_LIST_BYTES`] entry-string
+/// bytes.
+fn ensure_listing_room_bytes(bytes: usize) -> Result<(), Error> {
+    if bytes > MAX_LIST_BYTES {
+        return Err(listing_too_many_bytes());
     }
     Ok(())
 }
