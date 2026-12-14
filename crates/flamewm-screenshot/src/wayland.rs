@@ -302,8 +302,13 @@ impl Screencopy {
     }
 
     pub fn capture_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, ScreencopyError> {
-        self.capture_with(stop, |file, (width, height, len), y_invert| {
-            let mut raw = vec![0u8; len];
+        let spare = std::mem::take(&mut self.spare);
+        self.capture_with(stop, move |file, (width, height, len), y_invert| {
+            // Every byte is overwritten by the read below, so only the length
+            // change needs work: a recycled buffer is reused without a fresh
+            // full-frame allocation or zero fill.
+            let mut raw = spare;
+            raw.resize(len, 0);
             file.read_exact_at(&mut raw, 0)
                 .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
             if !xrgb_to_rgba_in_place(&mut raw, width, height, y_invert) {

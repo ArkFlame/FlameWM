@@ -125,10 +125,19 @@ where
                         break;
                     };
                     captured += 1;
+                    if stop.load(Ordering::Relaxed) || pipeline_stop.load(Ordering::Relaxed) {
+                        // Sampling ended while this frame was being grabbed: hand its
+                        // buffer back instead of sending a frame the writer discards.
+                        source.recycle(frame);
+                        break;
+                    }
                     // The held permit guarantees the slot is free, so try_send cannot be Full.
                     match tx.try_send(frame) {
                         Ok(()) => guard.disarm(),
-                        Err(TrySendError::Full(_)) => dropped += 1,
+                        Err(TrySendError::Full(frame)) => {
+                            source.recycle(frame);
+                            dropped += 1;
+                        }
                         Err(TrySendError::Disconnected(_)) => break,
                     }
                 } else {
@@ -292,6 +301,15 @@ pub struct X11Frames {
 impl FrameSource for X11Frames {
     fn next_frame(&mut self) -> Result<Image, String> {
         self.grabber.grab(self.rect)
+    }
+
+    fn next_frame_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, String> {
+        // The trait default grabs unconditionally; honour a stop requested before
+        // this tick so sampling ends at close instead of after one more full grab.
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.grabber.grab(self.rect).map(Some)
     }
 
     fn recycle(&mut self, image: Image) {
