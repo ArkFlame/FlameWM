@@ -34,6 +34,10 @@ const PIPE_CHUNK: usize = 64 * 1024;
 const LISTING_CAP: usize = 256 << 20;
 /// Largest number of entries a listing may contain, matching `extract::MAX_ENTRIES`.
 const MAX_LISTING_ENTRIES: usize = 1_000_000;
+/// Lines buffered between the listing reader thread and the parser. Bounded so a fast reader
+/// cannot queue the whole listing in memory ahead of a slower parser; dropping the receiver on
+/// an abort path unblocks a reader parked in `send`, so it exits instead of hanging.
+const LISTING_QUEUE: usize = 64;
 /// Stderr kept for an error message; the rest is drained and dropped.
 const STDERR_CAP: usize = 64 << 10;
 
@@ -173,7 +177,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         .spawn()?;
     let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
     let stdout = child.stdout.take().expect("stdout was piped");
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
     let reader = thread::spawn(move || {
         let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
         let mut raw: Vec<u8> = Vec::new();
@@ -215,6 +219,14 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     let mut failure: Option<ArchiveError> = None;
     let mut wait = POLL_FIRST;
     loop {
+        // Check on every iteration, not only on timeout: a steady stream of lines makes
+        // `recv_timeout` return at once, so the timeout arm alone could starve cancel
+        // until the listing ended or hit a cap.
+        if cancel.is_cancelled() {
+            failure = Some(ArchiveError::Cancelled);
+            let _ = child.kill();
+            break;
+        }
         match rx.recv_timeout(wait) {
             Ok(ListingLine::Line(line)) => {
                 if let Some(entry) = parser.feed(&line) {
@@ -240,13 +252,8 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
             }
             Ok(ListingLine::Done) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled() {
-                    failure = Some(ArchiveError::Cancelled);
-                    let _ = child.kill();
-                    break;
-                }
                 // Once the child has exited its pipe is at EOF, so just keep waiting for
-                // `Done`; the poll only bounds how long cancel can go unnoticed.
+                // `Done`; the poll only bounds how long an idle cancel can go unnoticed.
                 let _ = child.try_wait();
                 wait = (wait * 2).min(POLL_MAX);
             }
