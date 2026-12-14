@@ -663,8 +663,20 @@ fn region_within((width, height): (u32, u32), rect: Rect) -> bool {
 }
 
 /// Keeps whichever buffer has the larger allocation, so recycling never shrinks a warm buffer.
+///
+/// The spare's length is part of that warmth: nothing on the hand-back paths
+/// (`capture_until`/`capture_region_until` error and cancellation arms, and
+/// [`Screencopy::recycle`]) truncates, clears or shrinks it, and the readbacks
+/// resize it to exactly the frame length before filling it, so a steady-size
+/// capture's `resize(len, 0)` is a no-op rather than a per-frame zero fill.
+/// Capacity alone is not enough to preserve that: a spare warmed by a region
+/// capture can hold a full-frame allocation at region length, and dropping an
+/// equal-capacity full-length recycled frame would leave the next full capture
+/// zero-filling the delta. On a capacity tie the longer buffer wins.
 fn keep_larger(spare: &mut Vec<u8>, candidate: Vec<u8>) {
-    if candidate.capacity() > spare.capacity() {
+    if candidate.capacity() > spare.capacity()
+        || (candidate.capacity() == spare.capacity() && candidate.len() > spare.len())
+    {
         *spare = candidate;
     }
 }
