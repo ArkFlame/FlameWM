@@ -88,6 +88,20 @@ pub use start::{
 pub use usage::{project_usage, project_usage_focus, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};
 
+/// Paint the popup focus ring on one control: the live accent border when focused, cleared
+/// otherwise. Shared by the popup focus projections so every popup draws the same ring.
+pub(crate) fn paint_focus_ring(
+    document: &mut impl UiDocumentAccess,
+    id: &str,
+    focused: bool,
+) -> Result<(), String> {
+    if focused {
+        document.border(id, task_accent())
+    } else {
+        document.border_clear(id)
+    }
+}
+
 #[must_use]
 pub(crate) fn session_available(session: SessionCapabilities) -> bool {
     session.lock

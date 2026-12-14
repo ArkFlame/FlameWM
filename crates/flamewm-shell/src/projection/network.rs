@@ -76,11 +76,7 @@ pub fn project_network_focus(
     for slot in 0..crate::taskbar::status::network::NETWORK_SLOT_COUNT {
         row.clear();
         let _ = write!(row, "network-slot-{}", slot + 1);
-        if focus == Some(slot) {
-            document.border(&row, crate::projection::task_accent())?;
-        } else {
-            document.border_clear(&row)?;
-        }
+        paint_focus_ring(document, &row, focus == Some(slot))?;
     }
     Ok(())
 }

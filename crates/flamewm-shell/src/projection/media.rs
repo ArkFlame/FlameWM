@@ -79,11 +79,7 @@ pub fn project_media_focus(
     focus: Option<usize>,
 ) -> Result<(), String> {
     for (index, id) in MEDIA_STOP_IDS.iter().enumerate() {
-        if focus == Some(index) {
-            document.border(id, crate::projection::task_accent())?;
-        } else {
-            document.border_clear(id)?;
-        }
+        super::paint_focus_ring(document, id, focus == Some(index))?;
     }
     Ok(())
 }
