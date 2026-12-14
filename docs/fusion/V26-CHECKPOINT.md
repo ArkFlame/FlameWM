@@ -53,8 +53,37 @@
 - A01: flex bases scratch pool in Engine (4327833)
 
 ## Deferred fixture debt (do not edit tests)
-- crates/flamewm-render-core/src/layout/tests.rs:476 Engine literal needs flex_bases/flex_depth fields after A01.
-- crates/flamewm-render-core/src/layout.rs:513 literal was updated (granted file); no assertion changed.
+Verified 2026-12-14 against current source. Grouped by crate, compile breaks first. Why (all): V26 freezes test edits.
+
+### flamewm-render-x11
+- `src/app/damage_plan.rs:2259,2511,2538,2572,2611,2854,3051,3941,3969` - `RegionInput` literals miss `cache_valid` (field at `damage_plan.rs:654`): E0063. why: test freeze. edit: add `cache_valid: false,` to each (or spread from a base literal).
+
+### flamewm-integrations-linux
+- `src/power.rs:755,756` - `test_provider` literal uses removed `pending_get_all`/`refresh_needed` and misses `request`/`generation` (fields `power.rs:226,233`): E0560/E0063. why: test freeze. edit: replace with `request: RequestState::Idle, generation: 0,`.
+- `src/power.rs:793,795,799,800,802,806` - reads removed `pending_get_all`/`refresh_needed`: E0609. why: test freeze. edit: assert on `provider.request` (`Ready` / `Pending { .. }`).
+- `src/power_profiles.rs:875,876` - literal uses removed `pending_get_all`/`pending_set` and misses `request`/`generation`/`write` (fields `power_profiles.rs:284-286`): E0560/E0063. why: test freeze. edit: `request: RequestState::Idle, generation: 0, write: WriteState::Idle,`.
+
+### flamewm-render-core
+- `src/layout/tests.rs:476` - `Engine` literal misses `flex_bases`/`flex_depth` (fields `layout/engine.rs:31,33`): E0063. why: test freeze. edit: add `flex_bases: Vec::new(), flex_depth: 0,`.
+
+### flamewm-wm-x11
+- `src/client.rs:246` - `frame_mapped: false` is no longer a field; `ManagedClient` now has `frame_map: FrameMap` (`client.rs:72`): E0560/E0063. why: test freeze. edit: `frame_map: FrameMap::Unmapped,`.
+
+### flamewm-applications
+- `src/tests.rs:473` - `DesktopEntry` literal misses `working_dir` (field `desktop_entry.rs:13`): E0063. why: test freeze. edit: add `working_dir: None,`.
+
+### flamewm-remote-fs
+- `tests/shim_end_to_end.rs:50` - `out.extend(c)` with `c: Arc<[Entry]>` (`ListEvent::Chunk`, `src/client.rs:97`); `Arc<[T]>` is not `IntoIterator<Item=T>`: E0277. `tests/real_host.rs:21` is fine via `Deref`. why: test freeze. edit: `out.extend_from_slice(&c)`.
+
+### flamewm-shell
+- `src/quick_controls/host/battery_popup_tests.rs:20,225` and `src/projection/panel/template_tests.rs:538` - pass track width `268.0`; canonical is `BATTERY_TRACK_WIDTH = 260.0` (`src/quick_controls/host/projection.rs:5`; `.battery-track` 260px). Compiles; wrong progress-fill expectation. why: test freeze. edit: use `260.0`.
+- `src/popup_role.rs:311` - asserts `BATTERY_POPOVER_SIZE == 300x132`; const is `300x184` (`flamewm-shell-core/src/lib.rs:93`); comment at `popup_role.rs:165` already calls it stale. why: test freeze. edit: `132` -> `184`.
+
+### flamewm-shell-core
+- `src/lib.rs:705` - asserts `BATTERY_POPOVER_SIZE == 300x132`; const is `300x184` (`lib.rs:93`). why: test freeze. edit: `132` -> `184`.
+
+### flamewm-archiver
+- `src/tests/listing_extract.rs:191,207` - expect `ArchiveError::Cancelled`; `extract_one` renames the temp with no final cancel check (`src/extract.rs:618`), so a cancel from the last coalesced progress snapshot after the final chunk check lets the rename win and `extract` returns `Ok`, panicking `unwrap_err`. why: test freeze. edit: `rep.check()?;` before `fs::rename`, or accept `Ok` when the target is complete.
 
 ## Segment 2 (pushed through fb155e2 + local stack, all UNBUILT/UNTESTED)
 - Landed: ROM/RAM/audio/dbus/lock/wm/render layout chains per git log. Latest local commits lead origin/main while workers hold files.
