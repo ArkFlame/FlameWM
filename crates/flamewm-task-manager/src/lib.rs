@@ -654,7 +654,14 @@ pub fn run() -> Result<(), String> {
                             // slow unfocused interval.
                             Ok(WorkerMsg::FocusRegained | WorkerMsg::RefreshNow) => break,
                             // Viewport moved: record the new set and keep waiting out the
-                            // deadline; the next scheduled sample applies it.
+                            // deadline; the next scheduled sample applies it. The update
+                            // lands on receipt, not at the deadline: `recv_timeout`
+                            // returns at once for a message queued mid-walk or mid-wait,
+                            // and `remaining` is recomputed against the fixed deadline
+                            // above, so applying it early never extends the cadence. A
+                            // set queued while parked hidden stays in the channel and is
+                            // applied by the pre-sample drain on uncover, before the
+                            // next walk; the sample already in flight is unaffected.
                             Ok(WorkerMsg::VisiblePids(pids)) => {
                                 visible_pids = Some(pids.into_iter().collect());
                             }
