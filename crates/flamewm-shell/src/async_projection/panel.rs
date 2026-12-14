@@ -389,6 +389,15 @@ pub(super) fn project_panel_scoped_reporting(
     // retain sizes at the old geometry; dropping their retained keys above
     // (and the tray key geometry rebuilds below) keeps retained equalities
     // from masking that. The clock has no factor input and stays last/full.
+    // Publish this panel's own factor before any sub-pass reads the shared
+    // factor, including non-geometry scopes (windows/workspaces/system): the
+    // sync pass sets it from this same `view.panel` derivation in
+    // `project_taskbar_height` before its task slots read it, so a scoped
+    // pass that skipped the publish would inherit whatever panel or pass
+    // wrote the global last and could oscillate against the sync pass.
+    crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
+        view.panel.map_or(0, |panel| panel.logical_size),
+    ));
     if scope.geometry {
         project_panel_geometry(document, view, &mut icon_cache.geometry)?;
     }
