@@ -1451,8 +1451,12 @@ thread_local! {
 /// device scale (`device_scale_bits`, `1.0` only on the no-output legacy
 /// entry point): the
 /// same `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes
-/// the `tray-wifi` node to (the second factor stage of
-/// `task_icon_device_px`), scaled to device px, rounded and capped. The cap
+/// the `tray-wifi` node to, in the two-stage rounding shape of
+/// `task_icon_device_px` with 17 substituted for `TASK_ICON_LOGICAL_PX` —
+/// `round(round(TRAY_ICON_LOGICAL_PX * output_scale) * factor)` — so the
+/// raster edge matches the device-px derivation of the displayed rect
+/// instead of a single `round(17 * factor * output_scale)`, which can
+/// differ by 1px and resample-blur at paint. The cap
 /// follows the needed edge clamped to `64..=256`, so at 100% device scale
 /// (needed edge at most 64 for any sane factor) the cap is the legacy 64 px
 /// bound, while a higher device scale may raster up to 256 px instead of
@@ -1467,8 +1471,8 @@ thread_local! {
 /// (imported below, not re-literalised), so a bogus output snapshot (e.g. a
 /// hotplug scale of 0 or a huge value) cannot saturate the `u32` cast or
 /// inflate the raster/cache key; the largest legitimate edge is
-/// `TRAY_ICON_LOGICAL_PX * MAX_SCALE * PANEL_UI_SCALE_MAX`
-/// = 17 * 1.65 * 2.0 = 56.1 px, under the 64 px cap.
+/// `round(round(TRAY_ICON_LOGICAL_PX * PANEL_UI_SCALE_MAX) * MAX_SCALE)`
+/// = `round(round(17 * 2.0) * 1.65)` = 56 px, under the 64 px cap.
 #[must_use]
 fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     let factor = if factor.is_finite() && factor > 0.0 {
@@ -1488,7 +1492,7 @@ fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     } else {
         1.0
     };
-    let edge = (TRAY_ICON_LOGICAL_PX * factor * output_scale).round() as u32;
+    let edge = ((TRAY_ICON_LOGICAL_PX * output_scale).round() * factor).round() as u32;
     edge.clamp(1, edge.clamp(64, 256))
 }
 
