@@ -1030,8 +1030,8 @@ pub fn run() -> Result<(), String> {
                     // CPU/memory/network data, so apply-and-lag-detail is the
                     // correct bound in both resize directions.
                     Ok(snapshot) => {
-                        accepted_this_wake = true;
                         app.accept(snapshot);
+                        accepted_this_wake = true;
                         // A live sample supersedes the stopped/unavailable
                         // notice of a dead or not-yet-started sampler. A
                         // terminally failed sampler's already-queued sample
