@@ -193,7 +193,7 @@ static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `.{pid}.{seq}` component inserted before the trailing `.partial` suffix. The UI serializes
 /// jobs, but these are public library entry points, so same-destination concurrency gets
 /// intact archives instead of a mixed one. Crashed operations leave `.*.partial` siblings a
-/// user or a future glob cleanup can still find by that suffix. Mirrors `sevenz`.
+/// user or a future glob cleanup can still find by that suffix.
 pub fn unique_partial_path(out: &Path) -> PathBuf {
     let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let base = partial_path(out);
