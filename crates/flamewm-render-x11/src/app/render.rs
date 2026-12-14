@@ -349,7 +349,29 @@ impl X11App {
         // or folded into the Full path below.
         let exact_damage = self.pending_expose.take().unwrap_or(SurfaceDamage::None);
         let backdrop_unchanged = self.window_backdrop_unchanged();
-        let mut plan = RedrawPlan::Full;
+        // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
+        // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
+        // pixmap, not its mere presence, forces Full. Removing a backdrop the backbuffer was painted
+        // over is a change too: the pixels outside the region would keep the removed snapshot.
+        let surface_backdrop_unchanged = match self.surface_backdrop.as_ref() {
+            Some(backdrop) => self.surface_backdrop_painted == Some(backdrop.pixmap),
+            None => self.surface_backdrop_painted.is_none(),
+        };
+        // A cache hit proves the rebuilt scene equals the retained one. With no latched damage, no
+        // forced Full and the same gates `plan_region_paint` checks, the identical command list can
+        // only reproduce the backbuffer: skip without a copy or flush.
+        let cache_skip = cache_valid
+            && exact_damage.is_empty()
+            && !force_full
+            && base_valid
+            && !(self.window_backdrop_pixmap.is_some() && !backdrop_unchanged)
+            && self.clip_stack.is_empty()
+            && surface_backdrop_unchanged;
+        let mut plan = if cache_skip {
+            RedrawPlan::Skip
+        } else {
+            RedrawPlan::Full
+        };
         // Scratch buffers from the previous redraw: taken here, cleared by the `_into` fills, and handed
         // back below on every path that does not consume them.
         let mut strips: Vec<PixelRegion> = std::mem::take(&mut self.region_strips_scratch);
@@ -492,14 +514,6 @@ impl X11App {
                     exact,
                 ))
             });
-            // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
-            // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
-            // pixmap, not its mere presence, forces Full. Removing a backdrop the backbuffer was painted
-            // over is a change too: the pixels outside the region would keep the removed snapshot.
-            let surface_backdrop_unchanged = match self.surface_backdrop.as_ref() {
-                Some(backdrop) => self.surface_backdrop_painted == Some(backdrop.pixmap),
-                None => self.surface_backdrop_painted.is_none(),
-            };
             let plan_input = RegionInput {
                 old: previous.as_ref().map(|cached| cached.commands.as_slice()),
                 new: &fresh,
@@ -525,6 +539,7 @@ impl X11App {
                 interaction_only,
                 full_latched: force_full,
                 base_valid,
+                cache_valid,
             };
             self.render_counters.note_plan_input(&plan_input);
             let translucent = plan_input.translucent;
@@ -652,6 +667,11 @@ impl X11App {
         // paint and nothing to present. Without this, a pointer move over a node with no hover style
         // redraws the whole window to identical pixels.
         if plan == RedrawPlan::Skip {
+            // A cache-valid frame never entered the rebuild block, so its scratch buffer is still
+            // untouched here: hand it back for the next redraw.
+            if cache_valid {
+                self.region_strips_scratch = std::mem::take(&mut strips);
+            }
             // The backbuffer still holds exactly these commands, so it is still a valid base for a
             // later region paint (`base_valid` above was taken, not read).
             self.region_base_valid = true;

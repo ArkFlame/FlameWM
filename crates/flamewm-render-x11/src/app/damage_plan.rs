@@ -647,6 +647,11 @@ pub(crate) struct RegionInput<'a> {
     /// The backbuffer equals the last rebuilt command list (planning base, see
     /// `planning_base_after_paint`). Region frames keep it true; the Expose latch is separate.
     pub(crate) base_valid: bool,
+    /// The retained paint cache still describes this frame: document mark unchanged, interaction
+    /// equal, scroll fingerprint equal and the layout reused. Then an identical command list proves
+    /// identical pixels even for a document-driven frame, because no retained asset can have changed
+    /// under it.
+    pub(crate) cache_valid: bool,
 }
 
 /// Region when every gate holds and the command diff is local; `Full` otherwise.
@@ -679,15 +684,20 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
         return full("no_previous_commands");
     };
     // The rebuilt scene is identical to the one already in the backbuffer, so painting it would
-    // reproduce the same pixels. This is only safe when interaction was the sole reason for the
-    // redraw: if the document changed or damage was latched, an identical command list is not proof
-    // that the pixels are current (a retained asset can change without its command fields changing).
+    // reproduce the same pixels. Skipping is only safe with proof that the pixels are current:
+    // interaction was the sole reason for the redraw, or the retained paint cache still matches
+    // this frame (`cache_valid`). Otherwise an identical command list can hide a changed retained
+    // asset, so a document-driven frame repaints in full.
     // One walk decides both questions: identical lists (skip candidate) and, when they differ, the
     // changed bounds. Equal-length lists used to be compared by `==` and then walked again by the
     // diff; `diff_commands_at` does both in a single pass.
     let region = match diff_commands_at(old, input.new, input.viewport, input.scale) {
         CommandDiff::Identical => {
-            if input.interaction_only {
+            // Interaction-only frames are safe to skip, and so is a cache-valid frame: the retained
+            // paint cache proves the mark, interaction, scroll and layout all match, so no retained
+            // asset can have changed the pixels behind equal command fields. Without that proof an
+            // identical list may still be stale and the document-driven frame repaints in full.
+            if input.interaction_only || input.cache_valid {
                 if plan_debug_enabled() {
                     eprintln!("FLAMEWM_PLAN skip reason=identical_commands");
                 }
