@@ -29,6 +29,7 @@ use crate::xlib::{
     INPUT_OUTPUT_CLASS, Pixmap, TRANSPARENT_CLEAR_PIXEL, Window, XCreateColormap, XCreatePixmap,
     XCreateWindow, XDefaultDepth, XDefaultScreen, XDefaultVisual, XDestroyWindow, XFlush,
     XFreeColormap, XInternAtom, XMapWindow, XRaiseWindow, XRootWindow, XSetWindowAttributes,
+    x_io_broken,
 };
 use crate::xrender_transform::{PICT_STANDARD_RGB_24, XRenderTransformApi};
 use crate::xshape::{XShapeBridge, rounded_mask_spans};
@@ -622,7 +623,14 @@ impl WarpOverlay {
             self.paint_warp(progress)?;
         }
         // SAFETY: `display` is live; the window is ours until Drop.
-        unsafe { XFlush(self.display) };
+        let status = unsafe { XFlush(self.display) };
+        let io_broken = x_io_broken();
+        if status == 0 || io_broken {
+            return Err(
+                crate::external_decoration::FlushError::IoBroken { status, io_broken }
+                    .into_message(),
+            );
+        }
         Ok(())
     }
 
