@@ -593,8 +593,8 @@ impl WarpOverlay {
 
     /// Like [`Self::raise`], then re-raises the shell's taskbars above it so the bar covers
     /// the flight too.
-    pub fn raise_above_taskbars(&self, taskbars: &[Window]) {
-        crate::surface_controller::raise_above_taskbars(self.display, self.window, taskbars);
+    pub fn raise_above_taskbars(&self, taskbars: &[Window]) -> std::os::raw::c_int {
+        crate::surface_controller::raise_above_taskbars(self.display, self.window, taskbars)
     }
 
     pub fn paint(&mut self, progress: f64) -> Result<(), String> {

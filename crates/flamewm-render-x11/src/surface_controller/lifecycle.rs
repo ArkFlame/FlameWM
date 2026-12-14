@@ -146,11 +146,12 @@ impl SurfaceController {
         let map_status = unsafe { XMapWindow(self.display, window) };
         x_request_checked(map_status, "XMapWindow")?;
         if surface_role_needs_popup_raise(role) {
-            raise_above_taskbars(
+            let raise_status = raise_above_taskbars(
                 self.display,
                 window,
                 raise_targets(role, &self.taskbar_windows()),
             );
+            x_request_checked(raise_status, "XRaiseWindow")?;
         }
         unsafe {
             instance.app.present_scene().map_err(mark_x_error)?;
@@ -223,6 +224,8 @@ impl SurfaceController {
             &mut instance.app,
         );
         unsafe {
+            // Immediate-close unmap is teardown-style fire-and-forget: no
+            // retained-state gate downstream depends on its status here.
             XUnmapWindow(display, instance.app.window);
             instance.app.present_scene().map_err(mark_x_error)?;
             XFlush(display);

@@ -272,7 +272,11 @@ impl SurfaceController {
             return Ok(false);
         }
         let taskbars = self.taskbar_windows();
-        overlay.raise_above_taskbars(&taskbars);
+        let raise_status = overlay.raise_above_taskbars(&taskbars);
+        if let Err(error) = x_request_checked(raise_status, "XRaiseWindow") {
+            self.slides.cancel(key);
+            return Err(error);
+        }
         self.instance_mut(id)?.overlay = Some((config.transition, overlay));
         Ok(true)
     }
@@ -358,11 +362,20 @@ impl SurfaceController {
             return Ok(false);
         }
         let taskbars = self.taskbar_windows();
-        overlay.raise_above_taskbars(&taskbars);
+        let raise_status = overlay.raise_above_taskbars(&taskbars);
+        if let Err(error) = x_request_checked(raise_status, "XRaiseWindow") {
+            self.slides.cancel(key);
+            return Err(error);
+        }
         let instance = self.instance_mut(id)?;
         instance.overlay = Some((config.transition, overlay));
         // SAFETY: the window is this controller's live child of the root.
-        unsafe { XUnmapWindow(display, instance.app.window) };
+        let unmap_status = unsafe { XUnmapWindow(display, instance.app.window) };
+        if let Err(error) = x_request_checked(unmap_status, "XUnmapWindow") {
+            instance.overlay = None;
+            self.slides.cancel(key);
+            return Err(error);
+        }
         instance.shown = false;
         instance.slide_drawn = None;
         Ok(true)
