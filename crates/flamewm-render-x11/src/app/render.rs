@@ -342,7 +342,10 @@ impl X11App {
         let force_full = std::mem::take(&mut self.region_force_full) || gesture_ended;
         // The Expose fast-path latch (`region_base_valid`) is consumed here and rewritten at finish,
         // exactly as before. Planning reads its own latch, which stays valid across Region frames.
-        std::mem::take(&mut self.region_base_valid);
+        // A Skip frame presents nothing, so it must carry this value back unchanged instead of
+        // re-arming it: after a Region paint the window was only partly presented, and forcing the
+        // latch true would let a later Expose restore a mixed backbuffer.
+        let expose_base_valid = std::mem::take(&mut self.region_base_valid);
         let base_valid = std::mem::take(&mut self.region_plan_base_valid);
         // Exact damage latched since the last redraw: Expose rectangles plus Region document/app
         // damage forwarded by `redraw_if_dirty`. It is consumed once and either repainted exactly
@@ -673,8 +676,10 @@ impl X11App {
                 self.region_strips_scratch = std::mem::take(&mut strips);
             }
             // The backbuffer still holds exactly these commands, so it is still a valid base for a
-            // later region paint (`base_valid` above was taken, not read).
-            self.region_base_valid = true;
+            // later region paint (`base_valid` above was taken, not read). The Expose latch is not
+            // re-armed: nothing was presented, so it keeps whatever validity the last presented
+            // frame left (true only after a Full paint).
+            self.region_base_valid = expose_base_valid;
             self.region_plan_base_valid = planning_base_after_paint(RedrawPlan::Skip);
             self.render_counters
                 .record(RedrawPlan::Skip, (self.width, self.height), 0, false);
