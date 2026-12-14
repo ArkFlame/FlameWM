@@ -1214,9 +1214,7 @@ pub fn project_bluetooth_power(
         "network-bluetooth-knob",
         bluetooth.powered,
     )?;
-    if bluetooth.powered {
-        document.background("network-bluetooth-track", crate::projection::task_accent())?;
-    }
+    paint_toggle_fill(document, "network-bluetooth-track", bluetooth.powered)?;
     Ok(())
 }
 
