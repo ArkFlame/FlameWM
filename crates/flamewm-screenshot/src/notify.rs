@@ -174,25 +174,37 @@ pub struct StopIndicator {
 }
 
 pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
-    let pump = BusPump::connect(BusKind::Session).ok()?;
-    // Without a unique name nothing can address the reader to wake it, so no indicator.
-    let reader_peer = pump.unique_name()?.to_owned();
-    let watch = watch_actions_call().ok()?;
-    pump.call(watch, REPLY_TIMEOUT).ok()?;
-    let notify = notify_call(
-        "Recording screen",
-        "Press Stop recording to finish",
-        &["stop", "Stop recording"],
-        0,
-        None,
-    )
-    .ok()?;
-    let reply = pump.call(notify, REPLY_TIMEOUT).ok();
-    let id = notification_id(reply.as_ref())?;
-
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = Arc::clone(&shutdown);
-    let reader = thread::spawn(move || listen_for_stop(pump, id, stop, worker_shutdown));
+    // `BusPump` is confined to one thread (`Rc<Channel>`), so the reader opens its own
+    // connection, registers the signal match and creates the notification inside the thread.
+    // It reports the notification id and its unique name back once the bus is ready to read.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let opened = (|| {
+            let pump = BusPump::connect(BusKind::Session).ok()?;
+            // Without a unique name nothing can address the reader to wake it.
+            let reader_peer = pump.unique_name()?.to_owned();
+            let watch = watch_actions_call().ok()?;
+            pump.call(watch, REPLY_TIMEOUT).ok()?;
+            let notify = notify_call(
+                "Recording screen",
+                "Press Stop recording to finish",
+                &["stop", "Stop recording"],
+                0,
+                None,
+            )
+            .ok()?;
+            let reply = pump.call(notify, REPLY_TIMEOUT).ok();
+            let id = notification_id(reply.as_ref())?;
+            ready_tx.send((id, reader_peer)).ok()?;
+            Some((pump, id))
+        })();
+        if let Some((pump, id)) = opened {
+            listen_for_stop(pump, id, stop, worker_shutdown);
+        }
+    });
+    let (id, reader_peer) = ready_rx.recv().ok()?;
     Some(StopIndicator {
         id,
         reader_peer,
