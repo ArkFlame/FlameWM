@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use std::fs;
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 
 use flamewm_remote_fs::{
     Cancel as RemoteCancel, Entry as RemoteEntry, Error, Kind, RemoteFs, TransferEvent, Url,
@@ -151,13 +151,24 @@ impl RemoteOps for CancellableRemoteOps {
     }
 }
 
+/// Bounded bridge queue depth. Transfer events are progress-only (`Progress { done,
+/// total }`, no data chunks) and each progress replaces the previous one, so a slow
+/// consumer never needs a backlog: dropping progress past this depth loses nothing, and
+/// the terminal `Done`/`Failed` (which `drive` always honours, reporting final bytes
+/// itself) is sent blocking instead.
+const BRIDGE_EVENT_BOUND: usize = 16;
+
 /// Forwards one transfer's events while linking the wrapper's ops token to the caller's
 /// per-transfer token: the transfer honours only `cancel`, so without this bridge an ops
 /// cancel landing mid-transfer (the pre-start check in `download`/`upload` already ran)
 /// would wait for the current file to finish. Events keep their order and the terminal
 /// event/disconnect semantics are unchanged; the forwarder exits on upstream disconnect
-/// (which follows the terminal event) or when the consumer goes away. If the thread cannot
-/// be spawned the returned receiver gets one explicit `TransferEvent::Failed(
+/// (which follows the terminal event) or when the consumer goes away. The bridge channel
+/// is bounded ([`BRIDGE_EVENT_BOUND`]): a `Progress` event arriving while it is full is
+/// dropped (superseded by the next one, and the terminal event carries the final count)
+/// rather than letting a fast producer outrun a slow consumer without limit, while
+/// `Done`/`Failed` use a blocking send so a completion or error is never dropped. If the
+/// thread cannot be spawned the returned receiver gets one explicit `TransferEvent::Failed(
 /// ConnectionLost)` at once and the transfer token is cancelled (the upstream `events`
 /// receiver was moved into the dropped spawn closure), so callers report a failure
 /// rather than having to infer one from a bare disconnect.
@@ -166,7 +177,7 @@ fn bridge_cancel(
     cancel: &RemoteCancel,
     events: Receiver<TransferEvent>,
 ) -> Receiver<TransferEvent> {
-    let (tx, rx): (Sender<TransferEvent>, Receiver<TransferEvent>) = channel();
+    let (tx, rx) = sync_channel::<TransferEvent>(BRIDGE_EVENT_BOUND);
     let bridge_tx = tx.clone();
     let transfer_cancel = cancel.clone();
     let spawned = std::thread::Builder::new()
@@ -174,6 +185,10 @@ fn bridge_cancel(
         .spawn(move || {
             loop {
                 match events.recv_timeout(Duration::from_millis(25)) {
+                    Ok(event @ TransferEvent::Progress { .. }) => match bridge_tx.try_send(event) {
+                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => return,
+                    },
                     Ok(event) => {
                         if bridge_tx.send(event).is_err() {
                             return;
