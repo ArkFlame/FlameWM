@@ -146,7 +146,11 @@ pub(crate) fn tray_scope_unchanged<K>(
 /// fills as the sync panel pass (`crate::projection::project_pager`).
 /// `retained` holds the cells key this document last received, mirroring
 /// the tray state below: an equal key writes nothing, and the key is dropped
-/// before the writes so a failed pass is never trusted.
+/// before the writes so a failed pass is never trusted. The key reads the
+/// shared taskbar factor fresh at execution (`taskbar_scale::factor`), as
+/// does `project_pager` per cell via `scaled`, so this pass has no captured
+/// factor to go stale: geometry publishes the factor first in a scoped pass,
+/// and a pager-only pass still rewrites when the fresh bits differ.
 pub(crate) fn project_pager_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
