@@ -181,8 +181,9 @@ fn run_session(
         .as_ref()
         .map(|publisher| register_status_wake(&reactor, &control, publisher))
         .transpose()?;
-    // Non-fatal: a failed connect or start leaves the integrations disabled (`None`), the WM runs
-    // without them, and every hook site below treats `None` as "no integration data".
+    // Non-fatal: a failed connect leaves the integrations disabled (`None`); a failed start
+    // keeps the runtime with only the failing integration degraded. The WM runs either way,
+    // and every hook site below treats `None` as "no integration data".
     let integrations: Rc<RefCell<Option<LinuxIntegrationRuntime>>> =
         Rc::new(RefCell::new(connect_integrations()));
     let provider_error = Rc::new(RefCell::new(None));
@@ -852,8 +853,14 @@ fn run_session(
     result
 }
 
-/// Connects the Linux integrations. Any failure is logged with its stage and blast radius and
-/// yields `None`: the WM starts and runs without the integrations instead of exiting.
+/// Connects the Linux integrations. A connect failure is logged with its stage and blast radius
+/// and yields `None`: the WM starts and runs without the integrations instead of exiting. A
+/// `start()` failure is per-integration, not all-or-nothing: the failing provider degrades
+/// itself (MPRIS tears its connection down and arms its own backoff retry; an unreachable
+/// NetworkManager is already an `Unavailable` slot), so the runtime is kept and one bounded
+/// retry of `start()` lets the providers after the failed one start. No integration is
+/// essential enough to fail startup here; `connect()` failures are only local resource
+/// exhaustion (dormant-watch creation), which leaves nothing usable to keep.
 fn connect_integrations() -> Option<LinuxIntegrationRuntime> {
     let mut runtime = match LinuxIntegrationRuntime::connect() {
         Ok(runtime) => runtime,
@@ -870,8 +877,20 @@ fn connect_integrations() -> Option<LinuxIntegrationRuntime> {
             "{}",
             crate::startup_failure::integration_degraded_line("start", &error.to_string())
         );
-        runtime.stop();
-        return None;
+        // Keep the runtime: providers that already started stay live and the failed one
+        // carries its own retry/degraded state. `start()` is idempotent for providers in
+        // `Started` state, and a provider that degraded to offline-retry (MPRIS after a
+        // failed subscribe) returns `Ok` on the second call, so this one retry advances
+        // startup to the remaining providers instead of discarding every integration.
+        if let Err(second) = runtime.start() {
+            eprintln!(
+                "{}",
+                crate::startup_failure::integration_degraded_line(
+                    "start-retry",
+                    &second.to_string()
+                )
+            );
+        }
     }
     Some(runtime)
 }
