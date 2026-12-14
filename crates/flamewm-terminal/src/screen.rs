@@ -1037,12 +1037,15 @@ impl Perform for Screen {
                 }
                 2 => self.erase_lines(0, self.rows),
                 3 => {
-                    while let Some(history) = self.scrollback.pop_front() {
-                        self.history_free.reclaim(history);
+                    // An empty scrollback has nothing to renumber, so only the visible erase below damages rows.
+                    if !self.scrollback.is_empty() {
+                        while let Some(history) = self.scrollback.pop_front() {
+                            self.history_free.reclaim(history);
+                        }
+                        // Erasing the saved lines renumbers every absolute line, exactly like a capped drop.
+                        self.scrollback_drops = self.scrollback_drops.saturating_add(1);
+                        self.mark_all();
                     }
-                    // Erasing the saved lines renumbers every absolute line, exactly like a capped drop.
-                    self.scrollback_drops = self.scrollback_drops.saturating_add(1);
-                    self.mark_all();
                     self.erase_lines(0, self.rows);
                 }
                 _ => {}
