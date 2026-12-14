@@ -1027,8 +1027,29 @@ impl<'a> NativeDrawableRenderer<'a> {
     /// reported once `flush_checked` succeeds; callers must gate any
     /// retained chrome-ready marker on this `Ok`.
     pub fn apply_shape(&mut self, document: &RuntimeDocument) -> Result<(), String> {
+        // `refresh_shape_mask` is void: its only `Some` -> `None` latch
+        // transition is the bounding-mask `Err` branch, which leaves the
+        // previous server shape in place (the rectangle request is built
+        // fully before the single `XShapeRectangles` call). Surface that
+        // as `Err` instead of reporting success for the retained old shape.
+        let latch_before = self.app.shape_applied.get();
         unsafe { self.app.refresh_shape_mask(document) };
-        crate::surface_controller::flush_checked(self.app.display)
+        let degraded = latch_before.is_some() && self.app.shape_applied.get().is_none();
+        let flushed = crate::surface_controller::flush_checked(self.app.display);
+        if let Err(error) = flushed {
+            // The mask request may already have reached the server (the
+            // refresh path flushes it unchecked), yet the latches claim it
+            // is applied, so a retry would skip it forever. Clear them --
+            // re-applying identical spans is idempotent -- and report the
+            // flush failure.
+            self.app.shape_applied.set(None);
+            self.app.static_shape_applied.set(None);
+            return Err(error);
+        }
+        if degraded {
+            return Err("external apply_shape: shape backend degraded".to_string());
+        }
+        Ok(())
     }
 
     /// Checked paint tail: callers must gate any retained shown/ready
