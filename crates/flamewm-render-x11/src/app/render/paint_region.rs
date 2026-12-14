@@ -36,6 +36,67 @@ fn regions_overlap(regions: &[PixelRegion]) -> bool {
     })
 }
 
+/// Work cap for [`merge_adjacent_regions`]: the pairwise pass is O(n²), so above this many
+/// rects the merge is skipped and the input is painted per-rect as before.
+const MERGE_MAX_REGIONS: usize = 256;
+
+/// Merge two disjoint regions only when their bounding box covers exactly the union of their
+/// pixels (`bbox_area == area(a) + area(b)` with no shared pixel). Then the merged rect paints
+/// the identical pixel set: the clear/backdrop fill covers the same pixels, the replayed command
+/// set is the union of both command sets, and a command that paints a pixel of `a` cannot be
+/// skipped because it also intersects `b`. Shared pixels are refused: painting them once instead
+/// of twice would change a translucent result.
+fn merge_pair(a: PixelRegion, b: PixelRegion) -> Option<PixelRegion> {
+    if a.area() == 0 || b.area() == 0 {
+        return None;
+    }
+    let (ax0, ay0) = (i64::from(a.x), i64::from(a.y));
+    let (ax1, ay1) = (ax0 + i64::from(a.width), ay0 + i64::from(a.height));
+    let (bx0, by0) = (i64::from(b.x), i64::from(b.y));
+    let (bx1, by1) = (bx0 + i64::from(b.width), by0 + i64::from(b.height));
+    // Overlap (positive intersection on both axes) would drop a second paint of the shared pixels.
+    let shared_x = ax1.min(bx1) - ax0.max(bx0);
+    let shared_y = ay1.min(by1) - ay0.max(by0);
+    if shared_x > 0 && shared_y > 0 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1));
+    let bbox_area = i128::from(x1 - x0) * i128::from(y1 - y0);
+    let union_area = i128::from(a.area()) + i128::from(b.area());
+    if bbox_area != union_area {
+        // The bounding box adds pixels neither rect paints: merging would repaint them.
+        return None;
+    }
+    Some(PixelRegion {
+        x: i32::try_from(x0).ok()?,
+        y: i32::try_from(y0).ok()?,
+        width: u32::try_from(x1 - x0).ok()?,
+        height: u32::try_from(y1 - y0).ok()?,
+    })
+}
+
+/// Greedy single pass that folds each region into an earlier merged one when [`merge_pair`]
+/// proves the pixels identical. `None` when nothing merged, so the caller keeps the original
+/// slice without an allocation. Bounded by [`MERGE_MAX_REGIONS`].
+fn merge_adjacent_regions(regions: &[PixelRegion]) -> Option<Vec<PixelRegion>> {
+    if regions.len() < 2 || regions.len() > MERGE_MAX_REGIONS {
+        return None;
+    }
+    let mut out: Vec<PixelRegion> = Vec::with_capacity(regions.len());
+    let mut merged_any = false;
+    'next: for region in regions.iter().copied() {
+        for slot in &mut out {
+            if let Some(merged) = merge_pair(*slot, region) {
+                *slot = merged;
+                merged_any = true;
+                continue 'next;
+            }
+        }
+        out.push(region);
+    }
+    merged_any.then_some(out)
+}
+
 fn with_cleanup(mut ops: Vec<RegionOp>) -> Vec<RegionOp> {
     ops.push(RegionOp::ResetDestinationClip);
     ops.push(RegionOp::ResetGcClip);
@@ -115,6 +176,10 @@ impl X11App {
         } else {
             regions
         };
+        // Coalesce exactly-adjacent rects so one clip/backdrop/command replay covers a run of
+        // strips. `merge_pair` only merges when the bounding box covers the same pixels.
+        let merged = merge_adjacent_regions(regions);
+        let regions = merged.as_deref().unwrap_or(regions);
         // Defence in depth: the planner already refuses these, but a scaled region must never run on
         // the GPU whole-frame path or the tile plan, whose bounds are not device-exact.
         if scale != 1.0 && super::damage_plan::scaled_paint_path_active() {
@@ -347,7 +412,9 @@ impl X11App {
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelRegion, RegionFailure, RegionOp, region_ops};
+    use super::{
+        PixelRegion, RegionFailure, RegionOp, merge_adjacent_regions, merge_pair, region_ops,
+    };
 
     fn rects() -> [PixelRegion; 2] {
         let region = |x| PixelRegion {
