@@ -122,13 +122,14 @@ impl SurfaceController {
         let (width, height) = (instance.app.width, instance.app.height);
         // SAFETY: the app owns its backbuffer and document; both are live for this call.
         unsafe {
-            let painted = instance
+            // The shape refresh is unconditional: a clean document skips the paint, but a
+            // clipped slide may still have left its mask applied. It is latch-gated, so an
+            // already-current mask costs no X request.
+            let _ = instance
                 .app
                 .redraw_if_dirty(&mut instance.document)
                 .map_err(mark_x_error)?;
-            if painted {
-                instance.app.refresh_shape_mask(&instance.document);
-            }
+            instance.app.refresh_shape_mask(&instance.document);
         }
         let backdrop = crate::backdrop::capture_drawable_rect(
             display,

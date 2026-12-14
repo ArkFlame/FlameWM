@@ -159,26 +159,6 @@ impl X11App {
         unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) > 0 }
     }
 
-    /// Re-derives a floating taskbar's input shape from its current entry rects. Called on every
-    /// shape refresh so the entry columns that reach through the strip follow the layout.
-    fn refresh_panel_input(
-        &self,
-        document: &RuntimeDocument,
-        edge: crate::config::DockEdge,
-        thickness: u32,
-    ) {
-        let Some(bridge) = self.xshape.as_ref() else {
-            return;
-        };
-        let band = crate::panel_band::band_rect(edge, self.width, self.height, thickness);
-        let entries = crate::panel_band::entry_rects(self.layout.as_ref(), document);
-        let spans = crate::panel_band::input_spans(edge, self.width, self.height, band, &entries);
-        // SAFETY: the window is live on the bridge's display for the app's lifetime.
-        if let Err(error) = unsafe { bridge.apply_input_mask(self.window, &spans) } {
-            eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
-        }
-    }
-
     pub(crate) fn hit_test(&self, document: &RuntimeDocument, x: f32, y: f32) -> Option<u32> {
         // A floating taskbar window: the strip between its bar and the screen edge routes to the
         // entry under it. Window pixels are the device pixels the pointer reports.
@@ -209,9 +189,7 @@ impl X11App {
 
     pub(crate) unsafe fn refresh_shape_mask(&self, document: &RuntimeDocument) {
         // A floating taskbar's input shape follows its entries, which move with every relayout.
-        if let Some((edge, thickness)) = self.dock_band {
-            self.refresh_panel_input(document, edge, thickness);
-        }
+        self.refresh_panel_input(document);
         // Retained path: derive VisualCoverage from the cached paint vector.
         // No layout clone, no command rebuild, no second coverage per frame.
         let Some(cached) = self.cached_paint.as_ref() else {

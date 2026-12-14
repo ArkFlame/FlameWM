@@ -213,6 +213,24 @@ impl X11App {
         }
     }
 
+    /// Re-derives a floating taskbar's input shape from its current entry rects. Called by every
+    /// shape refresh so the entry columns that reach through the strip follow the layout.
+    pub(crate) fn refresh_panel_input(&self, document: &RuntimeDocument) {
+        let Some((edge, thickness)) = self.dock_band else {
+            return;
+        };
+        let Some(bridge) = self.xshape.as_ref() else {
+            return;
+        };
+        let band = crate::panel_band::band_rect(edge, self.width, self.height, thickness);
+        let entries = crate::panel_band::entry_rects(self.layout.as_ref(), document);
+        let spans = crate::panel_band::input_spans(edge, self.width, self.height, band, &entries);
+        // SAFETY: the window is live on the bridge's display for the app's lifetime.
+        if let Err(error) = unsafe { bridge.apply_input_mask(self.window, &spans) } {
+            eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
+        }
+    }
+
     /// Rounded popup mask intersected with `clip` (window-local). Used while a slide keeps the
     /// popup on the screen side of the panel edge; the base mask is restored with
     /// `refresh_shape_mask` once the slide lands.
@@ -221,6 +239,9 @@ impl X11App {
         document: &RuntimeDocument,
         clip: ClipRect,
     ) {
+        // A floating taskbar's input shape follows its entries even while the bounding mask is
+        // clipped: the clipped mask replaces only the bounding region, never the input region.
+        self.refresh_panel_input(document);
         let (Some(cached), Some(bridge)) = (self.cached_paint.as_ref(), self.xshape.as_ref())
         else {
             return;
