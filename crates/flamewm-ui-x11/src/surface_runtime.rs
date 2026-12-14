@@ -655,7 +655,6 @@ impl SurfaceRuntime {
         if !self.mirror_prune_dirty && mirrored < self.next_mirror_prune_at {
             return;
         }
-        self.mirror_prune_dirty = false;
         // Probe the controller directly (not `retained_device_size`, whose
         // Err arm prunes): this path prunes exactly once per dead handle
         // via the leaf `prune_mirrors`, so there is no recursion.
@@ -671,6 +670,16 @@ impl SurfaceRuntime {
                 self.prune_mirrors(handle);
             }
         }
+        // Clear dirty only after the completed scan, never before it. The
+        // probe is a pure retained-state lookup (`instance_ref`: a hash
+        // miss is the only error), so an Err handle is definitively dead
+        // and was pruned above -- there is no transient/non-pruned Err for
+        // the scan to lose. The scan is synchronous with no reentrant call
+        // or event pump between probes, so no surface can die mid-scan
+        // after its probe; a death after the scan either errors through
+        // `retained_device_size`/`document_mut` (which re-set dirty and
+        // prune that handle) or is caught by the next threshold sweep.
+        self.mirror_prune_dirty = false;
         let live = self
             .requested_geometry
             .len()
