@@ -2,7 +2,7 @@
 mod mime;
 mod theme;
 use flamewm_explorer::ops::{self, Verdict};
-use mime::{CHOICE_ROWS, OpenWithChooser};
+use mime::{CHOICE_ROWS, ChooserAction, OpenWithChooser};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
@@ -303,8 +303,43 @@ enum RemoteOp {
     },
 }
 enum ChooserJob {
-    Discover { request: u64, path: PathBuf },
-    SetDefault { mime: String, desktop_id: String },
+    Discover {
+        request: u64,
+        path: PathBuf,
+    },
+    /// One accepted chooser intent. Revalidation, the Always-open write and
+    /// the launch run on this worker, never on the UI thread; the completion
+    /// carries the exact state reached so the UI can report a partial outcome.
+    Commit {
+        request: u64,
+        generation: u64,
+        action: ChooserAction,
+        desktop_id: String,
+        path: PathBuf,
+        mime: String,
+    },
+}
+/// Exact terminal state of one chooser intent, applied only to the chooser
+/// identified by its `request` and `generation` in `WorkerResult::ChooserActionDone`.
+enum ChooserActionOutcome {
+    /// Target and handler were still valid and the app launched; `default_saved`
+    /// is true when an Always-open intent persisted the default first.
+    Launched { name: String, default_saved: bool },
+    /// The target or handler changed; nothing was written or launched.
+    Rejected { message: String },
+    /// Always-open could not persist the default; nothing launched.
+    DefaultNotSaved { message: String },
+    /// The write succeeded but another handler is still effective; nothing launched.
+    DefaultUnconfirmed { effective: String },
+    /// The write succeeded but could not be confirmed; nothing launched.
+    ConfirmFailed { message: String },
+    /// The app did not start; `default_saved` separates a plain failure from a
+    /// partial Always-open that already wrote the default.
+    LaunchFailed {
+        name: String,
+        error: String,
+        default_saved: bool,
+    },
 }
 fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {
     for job in rx {
@@ -317,11 +352,79 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
                     WorkerResult::ChooserReady { request, chooser },
                 );
             }
-            ChooserJob::SetDefault { mime, desktop_id } => {
-                let outcome = mime::set_default(&mime, &desktop_id);
-                send_wake(&mut wake, &result, WorkerResult::DefaultSaved(outcome));
+            ChooserJob::Commit {
+                request,
+                generation,
+                action,
+                desktop_id,
+                path,
+                mime,
+            } => {
+                let outcome = commit_chooser_action(action, &path, &mime, &desktop_id);
+                send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::ChooserActionDone {
+                        request,
+                        generation,
+                        action,
+                        desktop_id,
+                        outcome,
+                    },
+                );
             }
         }
+    }
+}
+/// Runs one accepted chooser intent off the UI thread: revalidate the
+/// immutable target snapshot and the selected desktop id, persist an
+/// Always-open default and confirm it, then launch exactly once. Each early
+/// return names the exact state reached, so the UI never guesses what a
+/// partial run did.
+fn commit_chooser_action(
+    action: ChooserAction,
+    path: &Path,
+    mime: &str,
+    desktop_id: &str,
+) -> ChooserActionOutcome {
+    let entry = match mime::revalidate_target(path, mime, desktop_id) {
+        Ok(entry) => entry,
+        Err(error) => {
+            return ChooserActionOutcome::Rejected {
+                message: format!("Cannot open with {desktop_id}: {error}"),
+            };
+        }
+    };
+    let mut default_saved = false;
+    if action == ChooserAction::AlwaysOpen {
+        if let Err(error) = mime::set_default(mime, desktop_id) {
+            return ChooserActionOutcome::DefaultNotSaved {
+                message: format!("Default was not saved: {error}"),
+            };
+        }
+        default_saved = true;
+        match mime::effective_default(mime) {
+            Ok(effective) if effective.as_str() == desktop_id => {}
+            Ok(effective) => {
+                return ChooserActionOutcome::DefaultUnconfirmed { effective };
+            }
+            Err(error) => {
+                return ChooserActionOutcome::ConfirmFailed {
+                    message: format!("Default saved for {mime}; could not confirm it: {error}"),
+                };
+            }
+        }
+    }
+    match mime::launch(&entry, path) {
+        Ok(()) => ChooserActionOutcome::Launched {
+            name: entry.name().to_owned(),
+            default_saved,
+        },
+        Err(error) => ChooserActionOutcome::LaunchFailed {
+            name: entry.name().to_owned(),
+            error,
+            default_saved,
+        },
     }
 }
 enum WorkerResult {
@@ -367,7 +470,16 @@ enum WorkerResult {
         request: u64,
         chooser: Result<OpenWithChooser, String>,
     },
-    DefaultSaved(Result<(), String>),
+    /// Completion of one chooser intent. `request` and `generation` identify the
+    /// originating chooser, so a result queued for a dismissed or replaced
+    /// chooser is dropped instead of mutating a newer one.
+    ChooserActionDone {
+        request: u64,
+        generation: u64,
+        action: ChooserAction,
+        desktop_id: String,
+        outcome: ChooserActionOutcome,
+    },
     BatchCompleted {
         report: BatchReport,
         action: &'static str,
@@ -715,6 +827,8 @@ struct ExplorerApp {
     typed: String,
     typed_at: Option<Instant>,
     dialog: Option<Dialog>,
+    /// Focused button slot of the open dialog; while the Open With chooser is
+    /// open it holds that dialog's footer focus (rows, Open, Always open).
     dialog_focus: usize,
     /// One paste waiting for a busy operation or an open dialog to finish; the latest paste wins.
     deferred_transfer: Option<(Vec<PathBuf>, PathBuf, bool)>,

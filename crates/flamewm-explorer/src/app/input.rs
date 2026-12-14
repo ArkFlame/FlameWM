@@ -3,6 +3,27 @@ use super::super::*;
 /// Button slots in dialog order; a dialog action name is the slot's `explorer.dialog.<slot>` suffix.
 pub(crate) const DIALOG_SLOTS: [&str; 4] = ["primary", "secondary", "tertiary", "cancel"];
 
+/// Footer focus slots of the Open With chooser, stored in `dialog_focus` while it is
+/// open (the chooser and a modal dialog never coexist): rows first, then the footer
+/// actions in tab order. Zero is the row list, so Escape can restore it.
+const CHOOSER_FOCUS_ROWS: usize = 0;
+const CHOOSER_FOCUS_OPEN: usize = 1;
+const CHOOSER_FOCUS_ALWAYS: usize = 2;
+
+/// Visible chooser rows in section order (default, suggested, more), the same
+/// order the list paints. Headers are derived from these groups and never rows.
+fn chooser_visible(chooser: &OpenWithChooser) -> Vec<usize> {
+    let mut visible = chooser
+        .apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| chooser.show_all || app.associated)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    visible.sort_by_key(|&index| (chooser.apps[index].group(), index));
+    visible
+}
+
 /// The focused slot when it is visible, else the first visible slot (`None` when no button shows).
 pub(crate) fn dialog_focus_slot(slots: &[Option<&str>; 4], wanted: usize) -> Option<usize> {
     if slots.get(wanted).is_some_and(Option::is_some) {
@@ -102,6 +123,159 @@ impl ExplorerApp {
         )
     }
 
+    /// Moves the chooser selection by `delta` grouped visible rows, wrapping at both
+    /// ends and keeping the page showing the new selection. An off-page or cleared
+    /// selection starts from the nearest end instead of skipping a row.
+    fn chooser_move(&mut self, delta: isize) {
+        let Some(chooser) = self.chooser.as_mut() else {
+            return;
+        };
+        let visible = chooser_visible(chooser);
+        if visible.is_empty() {
+            return;
+        }
+        let len = visible.len();
+        let position = chooser
+            .selected
+            .and_then(|selected| visible.iter().position(|&index| index == selected));
+        let next = match position {
+            Some(position) => (position as isize + delta).rem_euclid(len as isize) as usize,
+            None if delta >= 0 => 0,
+            None => len - 1,
+        };
+        chooser.selected = Some(visible[next]);
+        chooser.page = next / CHOICE_ROWS;
+    }
+
+    /// Moves the chooser selection by one page, clamped instead of wrapped so
+    /// repeated Page keys stop at the first and last row.
+    fn chooser_page_move(&mut self, delta: isize) {
+        let Some(chooser) = self.chooser.as_mut() else {
+            return;
+        };
+        let visible = chooser_visible(chooser);
+        if visible.is_empty() {
+            return;
+        }
+        let last = visible.len() - 1;
+        let base = chooser
+            .selected
+            .and_then(|selected| visible.iter().position(|&index| index == selected))
+            .unwrap_or(chooser.page * CHOICE_ROWS);
+        let target =
+            (base as isize + delta * CHOICE_ROWS as isize).clamp(0, last as isize) as usize;
+        chooser.selected = Some(visible[target]);
+        chooser.page = target / CHOICE_ROWS;
+    }
+
+    /// Selects the first or last grouped visible row and its page.
+    fn chooser_edge(&mut self, last: bool) {
+        let Some(chooser) = self.chooser.as_mut() else {
+            return;
+        };
+        let visible = chooser_visible(chooser);
+        let Some(&index) = (if last {
+            visible.last()
+        } else {
+            visible.first()
+        }) else {
+            return;
+        };
+        chooser.selected = Some(index);
+        chooser.page = if last {
+            visible.len().saturating_sub(1) / CHOICE_ROWS
+        } else {
+            0
+        };
+    }
+
+    /// Wheel notches page the chooser list like Page Up/Down, bounded at both ends.
+    fn chooser_wheel(&mut self, dy: f32) {
+        if dy != 0.0 {
+            self.chooser_page_move(if dy < 0.0 { -1 } else { 1 });
+        }
+    }
+
+    /// Cycles footer focus rows -> Open -> Always open (reverse with Shift+Tab).
+    /// Without a selected row the footer is hidden, so focus stays on the rows.
+    fn chooser_focus_footer(&mut self, forward: bool) {
+        let Some(chooser) = self.chooser.as_ref() else {
+            return;
+        };
+        if chooser.selected.is_none() {
+            self.dialog_focus = CHOOSER_FOCUS_ROWS;
+            return;
+        }
+        const ORDER: [usize; 3] = [CHOOSER_FOCUS_ROWS, CHOOSER_FOCUS_OPEN, CHOOSER_FOCUS_ALWAYS];
+        let position = ORDER
+            .iter()
+            .position(|&slot| slot == self.dialog_focus)
+            .unwrap_or(0);
+        let next = if forward {
+            (position + 1) % ORDER.len()
+        } else {
+            (position + ORDER.len() - 1) % ORDER.len()
+        };
+        self.dialog_focus = ORDER[next];
+    }
+
+    /// Enter: a focused footer action activates only itself; on the rows it opens
+    /// the selected app. Always open is never implied by a row Enter.
+    fn chooser_enter(&mut self) {
+        let action = match self.dialog_focus {
+            CHOOSER_FOCUS_ALWAYS => mime::ChooserAction::AlwaysOpen,
+            _ => mime::ChooserAction::Open,
+        };
+        self.commit_chooser(action);
+    }
+
+    /// Sends one accepted chooser intent to the MIME worker. The target snapshot
+    /// and the selected desktop id are read once here; revalidation, the
+    /// Always-open write and the launch run on that worker. A pending intent
+    /// blocks every further action, so one chooser can never launch twice.
+    fn commit_chooser(&mut self, action: mime::ChooserAction) {
+        let Some(chooser) = self.chooser.as_ref() else {
+            return;
+        };
+        if chooser.pending.is_some() {
+            return;
+        }
+        let Some(app) = chooser.selected_choice() else {
+            self.model.status = if chooser.apps.is_empty() {
+                "No applications available to open this file".into()
+            } else {
+                "Select an application first".into()
+            };
+            return;
+        };
+        let desktop_id = app.entry.id().as_str().to_owned();
+        let path = chooser.path.clone();
+        let mime = chooser.mime.clone();
+        let generation = chooser.generation;
+        let request = self.chooser_request;
+        if !self
+            .chooser
+            .as_mut()
+            .is_some_and(|chooser| chooser.begin_intent(action, &desktop_id))
+        {
+            return;
+        }
+        let job = ChooserJob::Commit {
+            request,
+            generation,
+            action,
+            desktop_id,
+            path,
+            mime,
+        };
+        if self.chooser_tx.send(job).is_err() {
+            if let Some(chooser) = self.chooser.as_mut() {
+                chooser.finish_intent(action);
+            }
+            self.model.status = "Open With service unavailable".into();
+        }
+    }
+
     fn open_entry_context(&mut self, path: PathBuf, x: f32, y: f32) {
         if !self.model.tab().selected_paths.contains(&path) {
             self.model.tab_mut().select_one(path);
@@ -196,11 +370,29 @@ impl ExplorerApp {
             return;
         }
         if self.chooser_loading || self.chooser.is_some() {
+            // The chooser is modal: a wheel notch pages its bounded row list
+            // instead of scrolling the file list behind it.
+            if action == "scroll" {
+                let dy = e
+                    .text
+                    .as_deref()
+                    .and_then(|t| t.split_once(','))
+                    .and_then(|(_, dy)| dy.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                self.chooser_wheel(dy);
+                return;
+            }
             if e.phase == UiActionPhase::Release
                 && e.inside
                 && let Some(action) = action.strip_prefix("explorer.chooser.")
             {
-                self.chooser_action(action);
+                // Footer actions use the same worker transaction as the keys;
+                // the remaining actions (cancel, pages, list, choice) stay local.
+                match action {
+                    "open" => self.commit_chooser(mime::ChooserAction::Open),
+                    "always" => self.commit_chooser(mime::ChooserAction::AlwaysOpen),
+                    _ => self.chooser_action(action),
+                }
             }
             return;
         }
@@ -711,35 +903,23 @@ impl ExplorerApp {
         };
         if self.chooser_loading || self.chooser.is_some() {
             match name {
-                "escape" => self.dismiss_chooser(),
-                "return" | "enter" => self.launch_chooser_choice(false),
-                "up" | "down" => {
-                    if let Some(chooser) = self.chooser.as_mut() {
-                        // Move through every visible choice, not just the current page: wrap at
-                        // both ends and keep the page showing the new selection. A selection that
-                        // is off-page or cleared starts from the nearest end instead of skipping a row.
-                        let visible = chooser
-                            .apps
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, app)| chooser.show_all || app.associated)
-                            .map(|(index, _)| index)
-                            .collect::<Vec<_>>();
-                        if !visible.is_empty() {
-                            let selected_position = visible
-                                .iter()
-                                .position(|index| Some(*index) == chooser.selected);
-                            let next = match selected_position {
-                                Some(position) if name == "down" => (position + 1) % visible.len(),
-                                Some(position) => (position + visible.len() - 1) % visible.len(),
-                                None if name == "down" => 0,
-                                None => visible.len() - 1,
-                            };
-                            chooser.selected = Some(visible[next]);
-                            chooser.page = next / CHOICE_ROWS;
-                        }
+                "escape" => {
+                    // Escape leaves the footer first and only then closes the chooser,
+                    // so a mistaken Tab never throws away the dialog.
+                    if self.dialog_focus != CHOOSER_FOCUS_ROWS {
+                        self.dialog_focus = CHOOSER_FOCUS_ROWS;
+                    } else {
+                        self.dismiss_chooser();
                     }
                 }
+                "return" | "enter" => self.chooser_enter(),
+                "page_up" | "prior" => self.chooser_page_move(-1),
+                "page_down" | "next" => self.chooser_page_move(1),
+                "home" => self.chooser_edge(false),
+                "end" => self.chooser_edge(true),
+                "tab" => self.chooser_focus_footer(true),
+                "iso_left_tab" => self.chooser_focus_footer(false),
+                "up" | "down" => self.chooser_move(if name == "down" { 1 } else { -1 }),
                 _ => {
                     // Typing a letter jumps to the next visible app starting with it (wrapping);
                     // there is no chooser query field, so this needs no extra state.
@@ -755,11 +935,9 @@ impl ExplorerApp {
                     if let (Some(letter), true, Some(chooser)) =
                         (letter, plain, self.chooser.as_mut())
                     {
-                        let visible = chooser
-                            .apps
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, app)| chooser.show_all || app.associated)
+                        let visible = chooser_visible(chooser)
+                            .into_iter()
+                            .map(|index| (index, &chooser.apps[index]))
                             .collect::<Vec<_>>();
                         let start = visible
                             .iter()
@@ -1077,18 +1255,87 @@ impl ExplorerApp {
                     return;
                 }
                 self.chooser_loading = false;
+                // A fresh chooser starts with the rows focused; the footer slots
+                // reuse `dialog_focus`, which no dialog owns while this is open.
+                self.dialog_focus = CHOOSER_FOCUS_ROWS;
                 match chooser {
                     Ok(chooser) => self.chooser = Some(chooser),
                     Err(error) => self.model.status = format!("Open With: {error}"),
                 }
             }
-            WorkerResult::Converted(outcome) => self.conversion_finished(outcome),
-            WorkerResult::ExtractedHere(outcome) => self.extract_here_finished(outcome),
-            WorkerResult::DefaultSaved(outcome) => {
-                if let Err(error) = outcome {
-                    self.model.status = format!("MIME default was not saved: {error}");
+            WorkerResult::ChooserActionDone {
+                request,
+                generation,
+                action,
+                desktop_id,
+                outcome,
+            } => {
+                // Apply only to the chooser that submitted the intent: a result
+                // from a dismissed or replaced chooser cannot mutate a newer one.
+                let originating = request == self.chooser_request
+                    && self
+                        .chooser
+                        .as_ref()
+                        .is_some_and(|chooser| chooser.generation == generation);
+                if !originating {
+                    return;
+                }
+                let mime = self
+                    .chooser
+                    .as_ref()
+                    .map(|chooser| chooser.mime.clone())
+                    .unwrap_or_default();
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.finish_intent(action);
+                    // Re-anchor on the stable desktop id, never the row index: a
+                    // list rebuilt or reordered while the intent was in flight
+                    // cannot retarget the completion.
+                    if let Some(index) = chooser
+                        .apps
+                        .iter()
+                        .position(|app| app.entry.id().as_str() == desktop_id.as_str())
+                    {
+                        chooser.selected = Some(index);
+                    }
+                }
+                match outcome {
+                    ChooserActionOutcome::Launched {
+                        name,
+                        default_saved,
+                    } => {
+                        self.model.status = if default_saved {
+                            format!("Opened with {name} · {mime} set as default")
+                        } else {
+                            format!("Opened with {name}")
+                        };
+                        self.dismiss_chooser();
+                        self.dialog_focus = CHOOSER_FOCUS_ROWS;
+                    }
+                    ChooserActionOutcome::Rejected { message }
+                    | ChooserActionOutcome::DefaultNotSaved { message }
+                    | ChooserActionOutcome::ConfirmFailed { message } => {
+                        self.model.status = message;
+                    }
+                    ChooserActionOutcome::DefaultUnconfirmed { effective } => {
+                        self.model.status = format!(
+                            "Default saved for {mime}, but {effective} is still the handler; not launched"
+                        );
+                    }
+                    ChooserActionOutcome::LaunchFailed {
+                        name,
+                        error,
+                        default_saved,
+                    } => {
+                        self.model.status = if default_saved {
+                            format!("Default saved for {mime}; could not launch {name}: {error}")
+                        } else {
+                            format!("Cannot launch {name}: {error}")
+                        };
+                    }
                 }
             }
+            WorkerResult::Converted(outcome) => self.conversion_finished(outcome),
+            WorkerResult::ExtractedHere(outcome) => self.extract_here_finished(outcome),
             WorkerResult::ScanBatch {
                 generation,
                 path,
