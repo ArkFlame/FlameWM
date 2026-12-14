@@ -12,7 +12,7 @@ use crate::ffi::dynamic_library::DynamicLibrary;
 use crate::xft::XftBackend;
 use crate::xlib::{
     Cursor, Display, Window, XCURSOR_LIBRARY_NAMES, XCURSOR_SET_SIZE_SYMBOL,
-    XCURSOR_SET_THEME_SYMBOL,
+    XCURSOR_SET_THEME_SYMBOL, x_error_seen, x_io_broken,
 };
 use crate::xrender::XRenderBackend;
 use crate::xshape::XShapeBridge;
@@ -113,6 +113,17 @@ pub(crate) trait CursorLoader {
     fn free(&mut self, cursor: Cursor);
 }
 
+/// The single raw cursor free point: `XFreeCursor` unconditionally queues a
+/// `FreeCursor` request for whatever id it is given, so a zero id would only
+/// provoke a `BadCursor` on the connection. Every cursor free goes through here.
+unsafe fn free_cursor(display: *mut Display, cursor: Cursor) {
+    if cursor == 0 {
+        return;
+    }
+    // SAFETY: display/cursor are live per the caller's contract.
+    unsafe { crate::xlib::XFreeCursor(display, cursor) };
+}
+
 struct XlibCursorLoader {
     display: *mut Display,
     load: LibraryLoadCursorFn,
@@ -140,7 +151,8 @@ impl CursorLoader for XlibCursorLoader {
     }
 
     fn free(&mut self, cursor: Cursor) {
-        unsafe { crate::xlib::XFreeCursor(self.display, cursor) };
+        // SAFETY: the loader's display is live for the loader's lifetime.
+        unsafe { free_cursor(self.display, cursor) };
     }
 }
 
@@ -301,7 +313,8 @@ impl XcursorBackend {
 
     pub unsafe fn free_all(&mut self) {
         for (_, cursor) in self.cache.drain() {
-            unsafe { crate::xlib::XFreeCursor(self.display, cursor) };
+            // SAFETY: display is live per the backend contract.
+            unsafe { free_cursor(self.display, cursor) };
         }
     }
 
@@ -345,10 +358,26 @@ impl XcursorBackend {
     /// Release cursor objects while the display is live, then transfer the
     /// library handle to the display lifetime owner.
     pub(crate) unsafe fn into_deferred_libraries(mut self) -> Vec<DynamicLibrary> {
-        unsafe { self.free_all() };
+        let latched = self.latched();
         let library = self._library.take();
+        // Drop releases the cached cursors (or skips on a latched connection)
+        // while the taken library handle is still loaded in this frame.
         drop(self);
+        if latched {
+            // The display owner will skip XCloseDisplay on a latched connection:
+            // leak the handle rather than unload it before the display teardown.
+            if let Some(library) = library {
+                std::mem::forget(library);
+            }
+            return Vec::new();
+        }
         library.into_iter().collect()
+    }
+
+    /// True when the connection is latched dead: no X call is safe and the
+    /// display owner skips `XCloseDisplay`, so native handles must be leaked.
+    fn latched(&self) -> bool {
+        x_io_broken() || x_error_seen()
     }
 
     /// Define the cursor for `kind` on `window`, falling back to Default.
@@ -364,6 +393,26 @@ impl XcursorBackend {
             crate::xlib::XDefineCursor(self.display, window, cursor);
         }
         Some(cursor)
+    }
+}
+
+/// RAII release for the cursor cache, mirroring `XftBackend`/`XRenderBackend`.
+///
+/// A latched connection (`x_io_broken`/`x_error_seen`) means an X call may touch
+/// freed Xlib state, and the display owner skips `XCloseDisplay` on that path.
+/// Leak the cursors and keep the dynamic library loaded instead, exactly as the
+/// display owner leaks its deferred handles; the normal path is unchanged.
+impl Drop for XcursorBackend {
+    fn drop(&mut self) {
+        if self.latched() {
+            self.cache.clear();
+            if let Some(library) = self._library.take() {
+                std::mem::forget(library);
+            }
+            return;
+        }
+        // SAFETY: the display outlives the backend per the constructor contract.
+        unsafe { self.free_all() };
     }
 }
 
