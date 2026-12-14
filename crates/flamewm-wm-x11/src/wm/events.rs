@@ -16,10 +16,15 @@ thread_local! {
     /// coincidentally equal window id (or skips when unmanaged), never stale chrome.
     static CHROME_PAINT_PENDING: std::cell::RefCell<Vec<Window>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Text of the last logged coalesced-paint failure on this thread. Keying by
+    /// the error text (instead of a process-wide once-cell) keeps a distinct
+    /// root cause from being swallowed by an earlier failure, and a successful
+    /// paint clears it so a recurrence after recovery is logged again.
+    static CHROME_PAINT_LAST_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
-static CHROME_PAINT_FLUSH_LOG: std::sync::Once = std::sync::Once::new();
 
 impl<C: Connection> Wm<'_, C> {
     /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
@@ -539,11 +544,22 @@ impl<C: Connection> Wm<'_, C> {
             if !self.clients.contains_key(&client) {
                 continue;
             }
-            if let Err(error) = self.paint_chrome(client) {
-                log_once(
-                    &CHROME_PAINT_FLUSH_LOG,
-                    &format!("coalesced chrome paint failed: {error}"),
-                );
+            match self.paint_chrome(client) {
+                Ok(()) => CHROME_PAINT_LAST_ERROR.with(|last| *last.borrow_mut() = None),
+                Err(error) => {
+                    let message = error.to_string();
+                    let changed = CHROME_PAINT_LAST_ERROR.with(|last| {
+                        let mut last = last.borrow_mut();
+                        let changed = last.as_deref() != Some(message.as_str());
+                        if changed {
+                            *last = Some(message.clone());
+                        }
+                        changed
+                    });
+                    if changed {
+                        eprintln!("flamewm: coalesced chrome paint failed: {message}");
+                    }
+                }
             }
         }
     }
