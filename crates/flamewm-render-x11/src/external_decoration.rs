@@ -26,8 +26,8 @@ use super::overlay::{
 use super::warp::WarpRect;
 use super::xcomposite::{CapturedImage, capture_window};
 use super::xlib::{
-    Display, XCloseDisplay, XFlush, XOpenDisplay, install_x_protocol_error_handler, x_error_seen,
-    x_io_broken,
+    Display, XCloseDisplay, XFlush, XOpenDisplay, install_x_protocol_error_handler,
+    mark_x_error_seen, x_error_seen, x_io_broken,
 };
 use super::xrender_transform::XRenderTransformApi;
 
@@ -434,7 +434,8 @@ impl ExternalDecorationRenderer {
     ///
     /// libX11's `XFlush` returns 1 on success (`.vendor/libx11/src/Flush.c`);
     /// a dead connection instead trips the IO-error latch, so failure is
-    /// a zero status and/or [`x_io_broken`].
+    /// a zero status and/or [`x_io_broken`]. Failure also poisons the X-error
+    /// latch so Drop skips X teardown on the dead connection.
     pub fn flush(&self) -> Result<(), FlushError> {
         if self.display.is_null() {
             return Ok(());
@@ -442,6 +443,7 @@ impl ExternalDecorationRenderer {
         let status = unsafe { XFlush(self.display) };
         let io_broken = x_io_broken();
         if status == 0 || io_broken {
+            mark_x_error_seen();
             return Err(FlushError::IoBroken { status, io_broken });
         }
         Ok(())

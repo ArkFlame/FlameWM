@@ -1592,10 +1592,12 @@ impl Drop for X11App {
         // cached alpha masks now so the freed address cannot be reused
         // with stale entries. Mutex-only, safe on the broken path below.
         forget_visual_alpha_masks_for_display(self.display);
-        if x_io_broken() {
+        if x_io_broken() || x_error_seen() {
             // Broken-connection backstop mirrors SurfaceController::drop:
-            // leak X-backed backends instead of issuing protocol calls
-            // on a dead Display. The normal path below is unchanged.
+            // either latch (IO-error handler or an observed X failure) means
+            // X calls may touch dead state, so leak X-backed backends instead
+            // of issuing protocol calls on a dead Display. The normal path
+            // below is unchanged.
             let xft = self.xft.take();
             let xrender = self.xrender.take();
             std::mem::forget(xft);
