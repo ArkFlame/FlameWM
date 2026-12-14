@@ -21,6 +21,19 @@ pub(crate) struct ParentInput {
     pub(crate) eof: bool,
 }
 
+/// Enqueue one decoded parent command, coalescing replaceable data with the
+/// queue tail. Only `Weather` is replaceable: it carries the full feed state,
+/// so an adjacent newer feed supersedes an older one with no observable loss.
+/// `Open`/`Close`/`CloseSession`/`Shutdown` are ordered actions and are never
+/// dropped or reordered; coalescing never crosses one of them, because an
+/// action between two feeds may observe the snapshot the earlier feed set.
+pub(crate) fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) {
+    if matches!(command, Command::Weather(_)) && matches!(queue.back(), Some(Command::Weather(_))) {
+        queue.pop_back();
+    }
+    queue.push_back(command);
+}
+
 pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
     if line.len() > MAX_LINE_LEN {
         eprintln!("flamewm-quick-control: overlong command line dropped");
@@ -32,7 +45,7 @@ pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
         return;
     }
     match decode_line(trimmed) {
-        Ok(command) => state.queue.push_back(command),
+        Ok(command) => enqueue_command(&mut state.queue, command),
         Err(error) => eprintln!("flamewm-quick-control: bad command: {error}"),
     }
 }

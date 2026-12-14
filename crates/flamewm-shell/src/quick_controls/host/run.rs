@@ -415,7 +415,12 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
             // Move newly arrived parent commands into the tick queue.
             if let Ok(mut guard) = tick_input.lock() {
                 let mut state = tick_state.borrow_mut();
-                state.queue.append(&mut guard.queue);
+                // Move through the same coalescer as ingress so a replaceable
+                // feed split across the two queues still collapses; ordered
+                // actions keep their exact arrival order.
+                while let Some(command) = guard.queue.pop_front() {
+                    enqueue_command(&mut state.queue, command);
+                }
                 if guard.eof {
                     state.shutdown = true;
                 }
