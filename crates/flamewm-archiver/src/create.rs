@@ -91,6 +91,10 @@ fn create_inner(
     // the manual removal in the `Err` arm below, so the guard removes the
     // orphaned partial on drop instead. Disarmed only after a successful
     // rename, when the partial path no longer belongs to this call.
+    // Drop order on unwinding: `writer` is a local of `write_walk`, so it
+    // (and the spool reader) drop before this caller-frame guard runs;
+    // any inner flush-on-drop reaches the still-named `.partial`, which
+    // the guard then unlinks. `Writer` itself has no `Drop` impl.
     let mut partial_guard = PartialGuard {
         path: partial.clone(),
         armed: true,
