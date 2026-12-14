@@ -65,8 +65,9 @@ impl ApplicationCatalog {
     /// identical to `from_dirs`: every call sees the same changes an uncached scan would see.
     /// Shares the process-wide bounded discovery cache with [`Self::discover`] and the shared
     /// catalog, so a root set is scanned and parsed once across launchers instead of once per
-    /// entry point, and a watcher invalidation on the shared catalog drops the same parsed
-    /// entries every launcher reads.
+    /// entry point. Production freshness is the zero-window stamp revalidation on every call;
+    /// no production watcher currently feeds [`SharedApplicationCatalog::invalidate_from_watch`],
+    /// whose invalidation (when called) drops the same parsed entries every launcher reads.
     pub fn from_dirs_shared(dirs: &[PathBuf]) -> FlameResult<Arc<Self>> {
         let mut refresh = discovery_cache_for(dirs)
             .lock()
@@ -801,7 +802,12 @@ pub struct SharedApplicationCatalog {
     revision: std::sync::atomic::AtomicU64,
 }
 
-/// A coalesced batch from a catalog filesystem watcher.
+/// A coalesced batch from a catalog filesystem watcher. No production caller currently
+/// constructs one: production freshness comes from stamp revalidation in
+/// [`SharedApplicationCatalog::refresh_if_dirs_changed`] and the zero-window
+/// [`ApplicationCatalog::from_dirs_shared`] check, so this type and
+/// [`SharedApplicationCatalog::invalidate_from_watch`] are a tested invalidation hook
+/// reserved for a future watcher owned outside this crate.
 #[derive(Debug, Clone, Copy)]
 pub enum CatalogWatchInvalidation<'a> {
     /// Changed paths, including both paths of a rename, expressed relative to the same
@@ -951,9 +957,10 @@ pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
     shared_catalog_cell().get_or_init(|| {
         let shared = SharedApplicationCatalog {
             current: RwLock::default(),
-            // The same refresh `discover` reads for the XDG dirs: one parse cache and one
-            // watcher-driven invalidation for every launcher, published here as the
-            // generation-carrying `current` snapshot.
+            // The same refresh `discover` reads for the XDG dirs: one parse cache for
+            // every launcher, published here as the generation-carrying `current`
+            // snapshot. Freshness is stamp revalidation on refresh, not a watcher:
+            // no production watcher calls `invalidate_from_watch` today.
             refresh: discovery_cache_for(cached_application_dirs()),
             revision: std::sync::atomic::AtomicU64::new(0),
         };
