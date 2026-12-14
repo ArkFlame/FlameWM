@@ -100,7 +100,8 @@ pub fn extract_with_password(
     })?;
 
     // Only a destination this call creates is removed again when the job does not finish, so a
-    // cancel never deletes a directory the user already had.
+    // cancel never deletes a directory the user already had. Removal refuses a non-empty
+    // directory (see `remove_created_dest`), so partial output can be left behind.
     let created = !dest.exists();
     let mut state = WriteState {
         ready_parent: None,
@@ -128,11 +129,21 @@ pub fn extract_with_password(
     match outcome {
         Ok(()) => Ok(summary),
         Err(err) => {
-            if created {
-                let _ = fs::remove_dir_all(dest);
-            }
+            remove_created_dest(dest, created);
             Err(err)
         }
+    }
+}
+
+/// Removes a destination only when this call created it and it is now empty.
+/// `created` is snapshotted before `create_dir_all`, but a concurrent creator
+/// can populate the destination in between (its `create_dir_all` still
+/// succeeds), so `remove_dir_all` could delete foreign files. `remove_dir`
+/// refuses a non-empty directory, leaving any partial output in place instead
+/// of deleting files this call cannot prove are its own.
+fn remove_created_dest(dest: &Path, created: bool) {
+    if created {
+        let _ = fs::remove_dir(dest);
     }
 }
 
