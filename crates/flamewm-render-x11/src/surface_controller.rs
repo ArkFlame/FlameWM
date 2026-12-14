@@ -87,6 +87,23 @@ pub fn debug_enabled() -> bool {
     std::env::var_os("FLAMEWM_DEBUG").is_some_and(|v| v == "1")
 }
 
+/// Flushes `display`, surfacing a broken connection instead of discarding
+/// the status. libX11 returns 1 on success; a zero status and/or the
+/// IO-error latch is fatal. The failure also poisons the X-error latch so
+/// Drop skips X teardown on the dead connection.
+pub(crate) fn flush_checked(display: *mut Display) -> Result<(), String> {
+    // SAFETY: callers pass the controller's live display.
+    let status = unsafe { XFlush(display) };
+    let io_broken = x_io_broken();
+    if status == 0 || io_broken {
+        mark_x_error_seen();
+        return Err(
+            crate::external_decoration::FlushError::IoBroken { status, io_broken }.into_message(),
+        );
+    }
+    Ok(())
+}
+
 /// Raises `window` (a flyout or any shell surface) and then every taskbar window above it, so
 /// the taskbar covers whatever part of a flyout overlaps it. Returns the raise's X status.
 pub(crate) fn raise_above_taskbars(
@@ -332,7 +349,7 @@ impl SurfaceController {
         let instance = self.instance_mut(id)?;
         unsafe {
             instance.app.present_scene().map_err(mark_x_error)?;
-            XFlush(display);
+            flush_checked(display)?;
         }
         cycle.advance("present")?;
         cycle.advance("grab_flush")?;
@@ -373,7 +390,7 @@ impl SurfaceController {
                 events.push(event);
                 Ok(())
             })?;
-            self.advance_motion(Instant::now());
+            self.advance_motion(Instant::now())?;
             Ok(drained)
         })();
         reactor.remove(token).map_err(|error| error.to_string())?;
@@ -405,9 +422,7 @@ impl SurfaceController {
             mark_x_error_seen();
             return Err(format!("X11 operation failed for surface {}", id.0));
         }
-        unsafe {
-            XFlush(self.display);
-        }
+        flush_checked(self.display)?;
         Ok(())
     }
 
@@ -468,7 +483,7 @@ impl SurfaceController {
         if instance.role == SurfaceRole::Dock {
             sync_dock_geometry(display, instance, x, y, w, h);
         }
-        unsafe { XFlush(display) };
+        flush_checked(display)?;
         Ok(())
     }
 
@@ -515,7 +530,7 @@ impl SurfaceController {
         };
     }
 
-    pub(super) fn advance_motion(&mut self, now: Instant) {
+    pub(super) fn advance_motion(&mut self, now: Instant) -> Result<(), String> {
         let display = self.display;
         let root = self.root_window();
         let dock = self.dock_rect();
@@ -621,6 +636,6 @@ impl SurfaceController {
         // finished is an orphan whose surface was destroyed mid-slide; drop it so it cannot
         // hold one of the bounded timeline slots.
         self.slides.prune(now);
-        unsafe { XFlush(display) };
+        flush_checked(display)
     }
 }
