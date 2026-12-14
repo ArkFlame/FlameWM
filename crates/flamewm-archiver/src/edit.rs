@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::create::{Source, collect, write_sources_into};
-use crate::error::Result;
+use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
 use crate::safe_path::sanitize;
@@ -52,11 +52,17 @@ fn rewrite(
     let format = Format::detect(archive)?;
 
     // Pass 1: validate every existing name and size the job. Unsafe names abort before any write.
+    // Non-7z formats stream through `visit` and keep only the totals, so sizing a rewrite never
+    // materialises the whole listing; 7z keeps its bounded `list` (its pass 2 then fails in the
+    // writer exactly as before, since 7z edits are unsupported).
     let mut entries_total = sources.len();
     let mut bytes_total: u64 = sources.iter().filter(|s| !s.is_dir).map(|s| s.size).sum();
-    for entry in list(archive)? {
+    let mut size_entry = |entry: &Entry| -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
         let Some(rel) = sanitize(&entry.path)? else {
-            continue;
+            return Ok(());
         };
         if is_kept(&rel, removed) && matches!(entry.kind, Kind::File | Kind::Dir) {
             entries_total += 1;
@@ -64,6 +70,14 @@ fn rewrite(
                 bytes_total += entry.size;
             }
         }
+        Ok(())
+    };
+    if format == Format::SevenZ {
+        for entry in list(archive)? {
+            size_entry(&entry)?;
+        }
+    } else {
+        visit(archive, |entry, _data| size_entry(&entry))?;
     }
 
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);

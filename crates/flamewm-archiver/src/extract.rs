@@ -9,7 +9,7 @@ use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary, copy_tracked};
 use crate::safe_path;
-use crate::visit::{Entry, Kind, list, under_any, visit_with_password};
+use crate::visit::{Entry, Kind, under_any, visit, visit_with_password};
 
 /// Most entries one archive may list before extraction refuses it.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -68,10 +68,16 @@ pub fn extract_with_password(
         .collect::<Vec<_>>();
     let nothing_selected = roots.is_empty() && !selection.is_empty();
 
+    // Pre-scan streams entries and discards their data: only the totals are kept, so a
+    // million-entry archive costs O(1) memory here instead of a full `Vec<Entry>`. Every
+    // name is still validated (and an encrypted selection still rejected) before any write.
     let mut entries_total = 0usize;
     let mut bytes_total = 0u64;
     let mut listed = 0usize;
-    for entry in list(archive)? {
+    visit(archive, |entry, _data| {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
         listed += 1;
         if listed > MAX_ENTRIES {
             return Err(ArchiveError::Unsupported(format!(
@@ -79,7 +85,7 @@ pub fn extract_with_password(
             )));
         }
         let Some(rel) = safe_path::sanitize(&entry.path)? else {
-            continue;
+            return Ok(());
         };
         if is_selected(&rel, &roots, nothing_selected) {
             if entry.encrypted && password.is_none() {
@@ -90,7 +96,8 @@ pub fn extract_with_password(
                 bytes_total += entry.size;
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Only a destination this call creates is removed again when the job does not finish, so a
     // cancel never deletes a directory the user already had.
