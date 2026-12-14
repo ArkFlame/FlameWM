@@ -11,17 +11,10 @@ impl<C: Connection> Wm<'_, C> {
             if window == self.support_window {
                 continue;
             }
-            pending.push((
-                window,
-                self.conn.get_window_attributes(window)?,
-                self.conn.get_geometry(window)?,
-            ));
+            pending.push((window, self.conn.get_window_attributes(window)?));
         }
-        for (window, attrs, geometry) in pending {
+        for (window, attrs) in pending {
             let Ok(attrs) = attrs.reply() else { continue };
-            let Ok(geometry) = geometry.reply() else {
-                continue;
-            };
             if attrs.map_state != MapState::UNMAPPED {
                 let kind = match self.window_kind(window, attrs.override_redirect) {
                     Ok(kind) => kind,
@@ -45,6 +38,13 @@ impl<C: Connection> Wm<'_, C> {
                         .map_err(ReplyOrIdError::from),
                     WindowKind::Dock => self.map_dock(window),
                     WindowKind::Normal | WindowKind::Utility => {
+                        // Only full management places a frame or reads the client
+                        // size, so popups, desktops and docks above skip this
+                        // round trip entirely.
+                        let geometry = self.conn.get_geometry(window)?;
+                        let Ok(geometry) = geometry.reply() else {
+                            continue;
+                        };
                         self.manage(window, &geometry, true, kind)
                     }
                 };
