@@ -1299,6 +1299,90 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.obscured
     }
 
+    /// Projects the explicit Default Applications selectors: each MIME type's effective handler,
+    /// the primary type's choices, and the pending group-scope preview.
+    pub(crate) fn sync_defaults_selectors(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let mut cache = self.xdg_cache.borrow_mut();
+        let selectors = cache.defaults_selectors();
+        for slot in 0..crate::default_apps_page::GROUPS.len() {
+            let mut has_handler = false;
+            match selectors.get(slot) {
+                Some(Ok(group)) => {
+                    let primary = group.mimes.first();
+                    document.text(
+                        &format!("defaults-value-{slot}"),
+                        primary.map_or_else(
+                            || "Unavailable".to_owned(),
+                            |mime| effective_handler_text(&mime.current),
+                        ),
+                    )?;
+                    for mime_slot in 0..DEFAULTS_MIME_SLOTS {
+                        let id = format!("defaults-type-{slot}-{mime_slot}");
+                        if let Some(mime) = group.mimes.get(mime_slot) {
+                            document.visible(&id, true)?;
+                            document.text(
+                                &id,
+                                format!("{}: {}", mime.mime, effective_handler_text(&mime.current)),
+                            )?;
+                        } else {
+                            document.visible(&id, false)?;
+                        }
+                    }
+                    let current = primary.and_then(|mime| match &mime.current {
+                        EffectiveHandler::Handler { id, .. } => Some(id.as_str()),
+                        EffectiveHandler::NotSet | EffectiveHandler::Unavailable(_) => None,
+                    });
+                    has_handler = current.is_some();
+                    for choice_slot in 0..DEFAULTS_CHOICE_SLOTS {
+                        let id = format!("defaults-choice-{slot}-{choice_slot}");
+                        if let Some(choice) = primary.and_then(|mime| mime.choices.get(choice_slot)) {
+                            document.visible(&id, true)?;
+                            document.text(&id, choice.name.clone())?;
+                            document.attribute(
+                                &id,
+                                "aria-pressed",
+                                if current == Some(choice.id.as_str()) {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            )?;
+                        } else {
+                            document.visible(&id, false)?;
+                        }
+                    }
+                }
+                other => {
+                    let message = match other {
+                        Some(Err(error)) => error.clone(),
+                        _ => "Unavailable".to_owned(),
+                    };
+                    document.text(&format!("defaults-value-{slot}"), message)?;
+                    for mime_slot in 0..DEFAULTS_MIME_SLOTS {
+                        document.visible(&format!("defaults-type-{slot}-{mime_slot}"), false)?;
+                    }
+                    for choice_slot in 0..DEFAULTS_CHOICE_SLOTS {
+                        document.visible(&format!("defaults-choice-{slot}-{choice_slot}"), false)?;
+                    }
+                }
+            }
+            let scope = cache.scope_preview(slot).map_or_else(String::new, |scope| {
+                format!(
+                    "Applies to {}; leaves {}",
+                    mime_list(&scope.changes),
+                    mime_list(&scope.unsupported)
+                )
+            });
+            document.text(&format!("defaults-scope-{slot}"), scope)?;
+            document.visible(&format!("defaults-preview-{slot}"), has_handler)?;
+            document.visible(&format!("defaults-group-{slot}"), has_handler)?;
+        }
+        Ok(())
+    }
+
     /// Page-switch projection: the nodes a page change can alter. A full `settle` walks every
     /// page's nodes, but the settings/displays/panels snapshots and the nav query are unchanged
     /// here; `sync_nodes` writes everything else from those same values.
@@ -1320,7 +1404,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // These two pages project live XDG state only while visible, exactly as in `sync_nodes`.
         match self.client.ui().page {
             SettingsPage::Startup => self.sync_startup(document)?,
-            SettingsPage::Defaults => self.sync_defaults(document)?,
+            SettingsPage::Defaults => {
+                self.sync_defaults(document)?;
+                self.sync_defaults_selectors(document)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1525,6 +1612,37 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             SettingsAction::DefaultCycle(slot) => {
                 default_apps_page::cycle(slot)?;
+                self.xdg_cache.borrow_mut().clear();
+            }
+            SettingsAction::DefaultMimeConfirm { slot, choice } => {
+                let settings = application_settings()?;
+                let selector = default_apps_page::selector_with(&settings, slot)?;
+                let mime = selector
+                    .mimes
+                    .first()
+                    .ok_or("defaults row has no MIME type")?;
+                let handler = mime
+                    .choices
+                    .get(choice)
+                    .ok_or("unknown defaults handler choice")?;
+                default_apps_page::confirm_mime_with(&settings, slot, mime.mime, &handler.id)?;
+                self.xdg_cache.borrow_mut().clear();
+            }
+            SettingsAction::DefaultGroupScope(slot) => {
+                let settings = application_settings()?;
+                let selector = default_apps_page::selector_with(&settings, slot)?;
+                let handler = primary_handler_id(&selector)?;
+                let scope = default_apps_page::group_scope_with(&settings, slot, &handler)?;
+                self.xdg_cache.borrow_mut().set_scope_preview(slot, scope);
+            }
+            SettingsAction::DefaultGroupConfirm(slot) => {
+                let settings = application_settings()?;
+                let selector = default_apps_page::selector_with(&settings, slot)?;
+                let handler = match self.xdg_cache.borrow().scope_preview(slot) {
+                    Some(scope) => scope.handler_id.clone(),
+                    None => primary_handler_id(&selector)?,
+                };
+                default_apps_page::confirm_group_with(&settings, slot, &handler)?;
                 self.xdg_cache.borrow_mut().clear();
             }
             SettingsAction::NativeKeyEvent => {}
@@ -1866,6 +1984,43 @@ fn drag_write_is_due(last: Option<(&str, u64)>, key: &str, now: u64) -> bool {
 /// final value while the authoritative setting holds an earlier sample.
 fn drag_release_writes(changed: bool, sent_during_drag: bool) -> bool {
     changed || sent_during_drag
+}
+
+/// Opens the XDG application facade for one Default Applications action.
+fn application_settings() -> Result<flamewm_settings_core::xdg_applications::ApplicationSettings, String> {
+    flamewm_settings_core::xdg_applications::ApplicationSettings::from_environment()
+        .map_err(|error| error.to_string())
+}
+
+/// Desktop ID of a group's primary MIME handler, or why a group action cannot run.
+fn primary_handler_id(
+    selector: &crate::default_apps_page::GroupSelector,
+) -> Result<String, String> {
+    match selector.mimes.first().map(|mime| &mime.current) {
+        Some(EffectiveHandler::Handler { id, .. }) => Ok(id.clone()),
+        Some(EffectiveHandler::NotSet) | None => {
+            Err("Choose a handler for this MIME type first".to_owned())
+        }
+        Some(EffectiveHandler::Unavailable(error)) => Err(error.clone()),
+    }
+}
+
+/// Human text for one MIME type's effective handler, keeping read failures visible.
+fn effective_handler_text(current: &EffectiveHandler) -> String {
+    match current {
+        EffectiveHandler::Handler { name, .. } => name.clone(),
+        EffectiveHandler::NotSet => "Not set".to_owned(),
+        EffectiveHandler::Unavailable(error) => format!("Unavailable: {error}"),
+    }
+}
+
+/// Comma-separated MIME list, or `none` when the scope changes nothing.
+fn mime_list(mimes: &[&'static str]) -> String {
+    if mimes.is_empty() {
+        "none".to_owned()
+    } else {
+        mimes.join(", ")
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ use flamewm_settings_core::xdg_applications::{
 };
 use flamewm_settings_core::xdg_startup::StartupCandidate;
 
-use crate::{default_apps_page, startup_page};
+use crate::default_apps_page::{self, GroupScope, GroupSelector};
+use crate::startup_page;
 
 /// Startup page projection: the visible rows and the picker candidates that exclude them.
 #[derive(Debug, Default)]
@@ -36,6 +37,10 @@ pub(crate) struct XdgCache {
     watch: Option<XdgWatch>,
     startup: Option<(XdgStamp, Rc<StartupView>)>,
     defaults: Option<(XdgStamp, Rc<Vec<String>>)>,
+    /// Explicit per-MIME selectors, cached under the same stamp as the labels.
+    defaults_selectors: Option<(XdgStamp, Rc<Vec<Result<GroupSelector, String>>>)>,
+    /// Pending group-scope preview for the Default Applications page: (row, scope).
+    defaults_scope: Option<(usize, GroupScope)>,
 }
 
 impl XdgCache {
@@ -104,9 +109,52 @@ impl XdgCache {
         labels
     }
 
+    /// Explicit per-MIME selectors for every group, re-read only when the stamp moved.
+    ///
+    /// A moved stamp also drops any group-scope preview, which described the old defaults.
+    pub(crate) fn defaults_selectors(&mut self) -> Rc<Vec<Result<GroupSelector, String>>> {
+        let stamp = self.stamp();
+        if let (Some(stamp), Some((cached, selectors))) = (&stamp, &self.defaults_selectors)
+            && cached == stamp
+        {
+            return Rc::clone(selectors);
+        }
+        // A preview describes the defaults it was computed from; drop it only when a cached
+        // stamp proves those defaults moved. A cold read keeps it (the page just computed it).
+        if let Some((cached, _)) = &self.defaults_selectors
+            && stamp.as_ref() != Some(cached)
+        {
+            self.defaults_scope = None;
+        }
+        let Some(stamp) = stamp else {
+            return Rc::new(Vec::new());
+        };
+        let Some(settings) = self.settings.as_ref() else {
+            return Rc::new(Vec::new());
+        };
+        let selectors = Rc::new(default_apps_page::selectors_with(settings));
+        self.defaults_selectors = Some((stamp, Rc::clone(&selectors)));
+        selectors
+    }
+
+    /// Remembers the group-scope preview shown until the next confirm or stamp move.
+    pub(crate) fn set_scope_preview(&mut self, slot: usize, scope: GroupScope) {
+        self.defaults_scope = Some((slot, scope));
+    }
+
+    /// Pending preview for `slot`, if it still describes that row.
+    pub(crate) fn scope_preview(&self, slot: usize) -> Option<&GroupScope> {
+        self.defaults_scope
+            .as_ref()
+            .filter(|(preview, _)| *preview == slot)
+            .map(|(_, scope)| scope)
+    }
+
     /// Drops both projections; the next repaint of a page re-reads its files once.
     pub(crate) fn clear(&mut self) {
         self.startup = None;
         self.defaults = None;
+        self.defaults_selectors = None;
+        self.defaults_scope = None;
     }
 }

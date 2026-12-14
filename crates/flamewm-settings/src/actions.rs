@@ -56,6 +56,12 @@ pub(crate) enum SettingsAction {
     StartupAddPicked,
     StartupCommandFocus,
     DefaultCycle(usize),
+    /// Confirms choice `choice` for the group's primary MIME type (`slot`).
+    DefaultMimeConfirm { slot: usize, choice: usize },
+    /// Previews applying the current primary handler to every MIME type of `slot`.
+    DefaultGroupScope(usize),
+    /// Applies the current primary handler to every MIME type of `slot` that declares it.
+    DefaultGroupConfirm(usize),
     Page(SettingsPage),
     AccentSwatch(&'static str),
     /// Shows one Appearance sub-page from the nav.
@@ -406,6 +412,17 @@ pub(crate) fn start_voice_setup() -> Result<(), String> {
     Ok(())
 }
 
+/// Parses a Default Applications row index and rejects rows the page does not declare.
+fn defaults_slot(slot: &str) -> Result<usize, String> {
+    let slot: usize = slot
+        .parse()
+        .map_err(|_| format!("unknown defaults row '{slot}'"))?;
+    if slot >= crate::default_apps_page::GROUPS.len() {
+        return Err(format!("defaults row {slot} is out of range"));
+    }
+    Ok(slot)
+}
+
 /// Parses one `data-action` value. Unknown IDs are errors, never silent no-ops.
 pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     if let Some(layout) = action.strip_prefix("settings.keyboard.layout.") {
@@ -452,6 +469,22 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             return Err(format!("defaults row {slot} is out of range"));
         }
         return Ok(SettingsAction::DefaultCycle(slot));
+    }
+    if let Some(rest) = action.strip_prefix("settings.defaults.mime.") {
+        let (slot, choice) = rest
+            .split_once('.')
+            .ok_or_else(|| format!("unknown defaults action '{action}'"))?;
+        let slot = defaults_slot(slot)?;
+        let choice: usize = choice
+            .parse()
+            .map_err(|_| format!("unknown defaults choice '{choice}'"))?;
+        return Ok(SettingsAction::DefaultMimeConfirm { slot, choice });
+    }
+    if let Some(slot) = action.strip_prefix("settings.defaults.scope.") {
+        return Ok(SettingsAction::DefaultGroupScope(defaults_slot(slot)?));
+    }
+    if let Some(slot) = action.strip_prefix("settings.defaults.group.") {
+        return Ok(SettingsAction::DefaultGroupConfirm(defaults_slot(slot)?));
     }
     if action == "settings.default-file-manager.cycle" {
         return Ok(SettingsAction::FileManagerCycle);
