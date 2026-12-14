@@ -901,7 +901,7 @@ fn dispatch_logind_bus(
         .take_pending_lifecycle_signals();
     if let Some(service) = state.control.clone() {
         for signal in lifecycle {
-            if let Err(error) = service.emit_control_signal(&signal) {
+            if let Err(error) = service.emit_control_signal(signal) {
                 eprintln!("flamewm-wayland: lifecycle signal failed: {error}");
             }
         }

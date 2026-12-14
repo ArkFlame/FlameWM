@@ -398,8 +398,8 @@ fn insert_power_fallback(
 impl Service {
     /// Emits one control signal on the session bus. The caller owns the error: log-and-drop it there
     /// (the publish/switcher pattern) so a failed send never blocks the compositor turn.
-    pub(crate) fn emit_control_signal(&self, signal: &ControlSignal) -> FlameResult<()> {
-        self.server.emit_signal(signal)
+    pub(crate) fn emit_control_signal(&self, signal: ControlSignal) -> FlameResult<()> {
+        self.server.emit_signal_owned(signal)
     }
 
     /// Time until the next sysfs battery poll; `None` while the kernel uevent source is live.
