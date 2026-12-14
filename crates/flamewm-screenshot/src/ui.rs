@@ -443,6 +443,14 @@ fn clamp_i16(value: i64) -> i16 {
     value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
 }
 
+/// Converts a computed coordinate to the X request's signed 16-bit range, or `None` when it
+/// does not fit. The intermediate `i32` cast truncates exactly like a direct `i16` cast for
+/// representable values; out-of-range values are rejected instead of saturated or wrapped.
+#[must_use]
+fn coord_i16(value: f64) -> Option<i16> {
+    i16::try_from(value as i32).ok()
+}
+
 impl<'a, C: Connection> Overlay<'a, C> {
     /// Composites the live selection into `work` before repainting the window. Restoring the
     /// previous rectangle from `backdrop` first means a shrinking or cancelled drag never leaves
@@ -924,19 +932,23 @@ fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
             conn.poly_line(CoordMode::ORIGIN, dst, gc, &[*first, *last])
                 .map_err(err)?;
             if s.tool == Tool::Arrow {
-                let dx = f64::from(last.x - first.x);
-                let dy = f64::from(last.y - first.y);
+                let dx = f64::from(last.x) - f64::from(first.x);
+                let dy = f64::from(last.y) - f64::from(first.y);
                 let angle = dy.atan2(dx);
-                let a = Point {
-                    x: last.x - (12.0 * (angle - 0.55).cos()) as i16,
-                    y: last.y - (12.0 * (angle - 0.55).sin()) as i16,
+                // Compute the head offset in i32, then convert: subtracting an i16 offset from
+                // `last` can leave the signed 16-bit range even when both operands fit.
+                let head = |spread: f64| {
+                    let ox = (12.0 * (angle + spread).cos()) as i32;
+                    let oy = (12.0 * (angle + spread).sin()) as i32;
+                    Some(Point {
+                        x: i16::try_from(i32::from(last.x) - ox).ok()?,
+                        y: i16::try_from(i32::from(last.y) - oy).ok()?,
+                    })
                 };
-                let b = Point {
-                    x: last.x - (12.0 * (angle + 0.55).cos()) as i16,
-                    y: last.y - (12.0 * (angle + 0.55).sin()) as i16,
-                };
-                conn.poly_line(CoordMode::ORIGIN, dst, gc, &[a, *last, b])
-                    .map_err(err)?;
+                if let (Some(a), Some(b)) = (head(-0.55), head(0.55)) {
+                    conn.poly_line(CoordMode::ORIGIN, dst, gc, &[a, *last, b])
+                        .map_err(err)?;
+                }
             }
         }
         Tool::Rect => {
@@ -965,16 +977,21 @@ fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
             let cy = f64::midpoint(f64::from(first.y), f64::from(last.y));
             let rx = (f64::from(first.x) - f64::from(last.x)).abs() / 2.0;
             let ry = (f64::from(first.y) - f64::from(last.y)).abs() / 2.0;
-            let mut pts = Vec::with_capacity(49);
-            for i in 0..=48 {
-                let angle = f64::from(i) * std::f64::consts::TAU / 48.0;
-                pts.push(Point {
-                    x: (cx + rx * angle.cos()) as i16,
-                    y: (cy + ry * angle.sin()) as i16,
-                });
+            // Checked conversion: a point outside the signed 16-bit request range skips the
+            // whole ellipse rather than drawing a wrapped outline.
+            let pts = (0..=48)
+                .map(|i| {
+                    let angle = f64::from(i) * std::f64::consts::TAU / 48.0;
+                    Some(Point {
+                        x: coord_i16(cx + rx * angle.cos())?,
+                        y: coord_i16(cy + ry * angle.sin())?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(pts) = pts {
+                conn.poly_line(CoordMode::ORIGIN, dst, gc, &pts)
+                    .map_err(err)?;
             }
-            conn.poly_line(CoordMode::ORIGIN, dst, gc, &pts)
-                .map_err(err)?;
         }
     }
     Ok(())
