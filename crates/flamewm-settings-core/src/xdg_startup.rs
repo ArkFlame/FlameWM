@@ -124,8 +124,11 @@ impl ApplicationSettings {
             .into_iter()
             .find(|entry| entry.id == id)
             .ok_or_else(|| not_found("autostart entry not found"))?;
-        // Unchanged delay: skip the rewrite entirely so repeated cycles on the same value cost
-        // no write, no fsync and no rename.
+        // Parsed-delay equality is a semantic no-op, not the writer's byte-identity skip:
+        // `entry.text` may come from a system directory (skipping avoids creating a user
+        // override), `set_value` would normalize the key spelling, duplicate keys and spacing
+        // even when the effective delay matches, and this returns before `config_home()` can
+        // fail. The writer keeps owning the byte-level skip for the text actually written.
         if startup_delay(&entry.text) == seconds {
             return Ok(());
         }
