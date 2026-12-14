@@ -246,12 +246,8 @@ impl X11App {
             && document.hover_moves_layout(self.cached_layout_hover, self.interaction.hover);
         // `LayoutKey` omits focus too: `:focus-visible` resolves inside layout, so a focus move
         // onto or away from a node whose focus style changes a box or text measure must
-        // relayout. `cached_paint` holds the interaction of the last completed frame, which the
-        // retained layout was built with, or is paint-only-equivalent to.
-        let previous_focus = self
-            .cached_paint
-            .as_ref()
-            .and_then(|cached| cached.interaction.focus);
+        // relayout. `cached_layout_focus` holds the focus the retained layout was built with.
+        let previous_focus = self.cached_layout_focus;
         let focus_relayout = previous_focus != self.interaction.focus
             && document.focus_moves_layout(previous_focus, self.interaction.focus);
         // A viewport, scale or font-stamp change invalidates the retained layout even when the
@@ -310,6 +306,7 @@ impl X11App {
             }
             self.cached_layout_key = Some(layout_key);
             self.cached_layout_hover = self.interaction.hover;
+            self.cached_layout_focus = self.interaction.focus;
         }
         drop(layout_guard);
         let paint_guard = flamewm_profiler::start("render.paint");
