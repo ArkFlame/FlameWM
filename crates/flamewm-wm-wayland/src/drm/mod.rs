@@ -2564,7 +2564,23 @@ fn arm_hung_fence_guard(
         },
     ) {
         Ok(token) => out.render_fence_guard = Some(token),
-        Err(error) => eprintln!("flamewm-wayland: hung-fence guard unavailable: {error}"),
+        Err(error) => {
+            // Without the guard a never-signaling fence would leave this watch registered and the
+            // output skipped indefinitely, so resolve as hung now: drop the watch and repaint.
+            out.render_fence_guard = None;
+            out.render_fence_deadline = None;
+            if let Some(watch) = out.render_watch.take() {
+                handle.remove(watch);
+                out.render_fence.cancel();
+                eprintln!(
+                    "flamewm-wayland: hung-fence guard unavailable on {}: {error}; repainting once, held frame dropped (no device reset)",
+                    out.output.name()
+                );
+                out.frames.wake_keep_flips();
+                out.held_feedback = None;
+                arm_fence_repaint(handle, drm, out);
+            }
+        }
     }
 }
 
