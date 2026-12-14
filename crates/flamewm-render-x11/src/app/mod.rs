@@ -549,7 +549,7 @@ impl X11App {
         // Canonical scene creation: prefer a depth-32 TrueColor ARGB visual
         // validated by native/surface_format; fall back to the default visual
         // (opaque or shape-backed) only when no real alpha channel exists.
-        let argb_visual = match_argb32_visual(display, screen);
+        let argb_visual = cached_argb32_visual(display, screen);
         // Genuine per-pixel alpha requires a compositing manager for Dock and Overlay surfaces.
         let (compositor_backdrop, compositor) =
             unsafe { compositor_detection(display, screen, root) };
@@ -1245,7 +1245,7 @@ fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u3
     MASK_BY_VISUAL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Per-display generation counters fencing both caches above against a
+/// Per-display generation counters fencing all these caches against a
 /// purge racing a probe. A probe captures its display's generation before
 /// querying X (`visual_alpha_mask` / `compositor_detection`); the purge
 /// bumps it while retaining. The probe inserts only if the generation is
@@ -1296,7 +1296,8 @@ fn cache_generation_for(display_key: usize) -> u64 {
 /// apps still share the display is harmless: masks are only read during
 /// surface creation, so a later surface re-queries XRender. The same
 /// purge drops cached compositor detection, so a later surface also
-/// re-checks selection ownership and the backdrop property. Mutex-only;
+/// re-checks selection ownership and the backdrop property, and the
+/// cached ARGB visual match, so it re-scans the visual list. Mutex-only;
 /// safe on the broken-connection drop path.
 fn forget_visual_alpha_masks_for_display(display: *mut Display) {
     let key = display as usize;
@@ -1325,6 +1326,60 @@ fn forget_visual_alpha_masks_for_display(display: *mut Display) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .retain(|(cached_display, _), _| *cached_display != key);
+    argb_visual_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|(cached_display, _), _| *cached_display != key);
+}
+
+static ARGB_VISUAL_BY_DISPLAY_SCREEN: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(usize, i32), Option<usize>>>,
+> = std::sync::OnceLock::new();
+
+fn argb_visual_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32), Option<usize>>> {
+    ARGB_VISUAL_BY_DISPLAY_SCREEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// `match_argb32_visual` for `screen`, cached per display.
+///
+/// The server's visual set is fixed for a connection's lifetime (libX11
+/// scans the list it recorded at `XOpenDisplay`, no roundtrip), and the
+/// matched `Visual` points into that list, so both the match and a
+/// `None` are display-static. Without this cache every surface creation
+/// re-scans the list via `XMatchVisualInfo`; with it the scan runs once
+/// per (display, screen), the lock is held only for lookup/insertion
+/// (never across the scan), and the purge above drops the entry before
+/// the display address can be reused. Stored as `usize` because
+/// `*mut Visual` is not `Send`; the pointer is only dereferenced by
+/// callers while the display is live, as with the raw match.
+fn cached_argb32_visual(display: *mut Display, screen: i32) -> Option<*mut Visual> {
+    if display.is_null() {
+        return None;
+    }
+    let key = (display as usize, screen);
+    let generation = cache_generation_for(key.0);
+    let cache = argb_visual_cache();
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&key)
+            .copied()
+    };
+    if let Some(visual) = cached {
+        return visual.map(|address| address as *mut Visual);
+    }
+    let visual = match_argb32_visual(display, screen);
+    let generations = cache_generations()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if generations.get(&key.0).copied().unwrap_or(0) == generation {
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(key, visual.map(|address| address as usize));
+    }
+    visual
 }
 
 static COMPOSITOR_BY_DISPLAY_SCREEN: std::sync::OnceLock<
