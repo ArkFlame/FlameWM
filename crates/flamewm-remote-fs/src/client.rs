@@ -801,9 +801,13 @@ fn download_job(
     // A symlink's `ls` size is its target-path byte length, but `cat` streams the target's
     // contents, so that size would corrupt progress (>100% or stuck below it). Report an
     // indeterminate total for symlinks, as for a failed stat.
-    let total = stat_entry(sh, url, cancel)
-        .ok()
-        .and_then(|e| (e.kind != Kind::Symlink).then_some(e.size));
+    // A cancel arriving during the size probe stops the transfer before it starts; any other
+    // stat failure only makes the total indeterminate.
+    let total = match stat_entry(sh, url, cancel) {
+        Ok(e) => (e.kind != Kind::Symlink).then_some(e.size),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => None,
+    };
     let part = part_name(local);
     let mut file = File::create(&part)?;
     let mut proc = sh.transport.spawn(&key, &shell::cat(&path), false)?;
