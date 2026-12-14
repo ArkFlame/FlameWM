@@ -102,8 +102,29 @@ fn create_inner(
     match write_walk(format, &partial, &spool, password, &mut rep, &mut summary) {
         Ok(()) => {
             let _ = fs::remove_file(&spool);
+            // `write_walk` returns only after `Writer::finish` consumed the
+            // writer (trailer written, inner file dropped/closed), but no
+            // finish path `sync_all`s, so a crash could zero-fill a renamed
+            // archive. Sync the closed `.partial` before rename (guards
+            // above still clean it up if this or the rename fails), then
+            // sync the parent directory after rename so the rename itself
+            // is durable. Mirrors the repo atomic-publish precedent
+            // (`flamewm-downloads-core::persist_notice`,
+            // `flamewm-api::safe_config`): file sync is fatal, dir sync
+            // is best-effort.
+            File::open(&partial)?.sync_all()?;
             fs::rename(&partial, out)?;
             partial_guard.armed = false;
+            if let Some(parent) = out.parent() {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                if let Ok(directory) = File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
             Ok(summary)
         }
         Err(err) => {
