@@ -267,6 +267,14 @@ struct FontLayoutState {
     text_families: BTreeMap<u32, TextFamilySlot>,
 }
 
+/// Cloning is derived, so memo-adjacent interior state is copied per document, never shared:
+/// the `Cell`s (`live_viewport`, `font_stamp_cache`) copy their values, the `RefCell`s
+/// (`layout_patch`, `layout_memo`, `layout_font_state`) deep-copy their contents (including
+/// `LayoutMemo`'s `Vec`-backed `LayoutResult`), and `font_stamp_cache` stays valid only
+/// alongside the copied `font_revision` it was keyed on. Mutating a clone's memo therefore
+/// cannot invalidate or rewrite the source. The only shared allocations are the immutable
+/// `Arc<Style>`s in `document` and `Arc<Vec<u8>>` image overrides, neither of which is
+/// mutated through the `Arc` here, so sharing them cannot diverge document state.
 #[derive(Clone, Debug)]
 pub struct RuntimeDocument {
     pub document: CompiledDocument,
