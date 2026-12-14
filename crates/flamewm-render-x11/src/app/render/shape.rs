@@ -231,6 +231,8 @@ impl X11App {
         self.shape_applied.set(None);
         if let Err(error) = unsafe { bridge.apply_clipped_mask(self.window, spans.as_ref(), clip) }
         {
+            self.shape_applied.set(None);
+            self.static_shape_applied.set(None);
             eprintln!("FLAMEWM_RENDER_SHAPE_BACKEND degraded reason={error}");
         }
     }
