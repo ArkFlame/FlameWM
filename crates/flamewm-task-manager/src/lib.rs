@@ -1302,6 +1302,15 @@ pub fn run() -> Result<(), String> {
             // hidden no drain runs and polling pauses with it. The attempt
             // stamp is taken before the spawn so a refused spawn is gated
             // like any other attempt instead of spinning per wake.
+            // There is deliberately no watchdog clearing the latch while
+            // its thread stays parked in `initial_settings`: the only
+            // resets are the guard drop and the refused-spawn store
+            // below, so a connect that never returns leaves at most one
+            // parked thread per process life and the theme standing
+            // still — the same state as a dead watcher with no recovery.
+            // A replacement poll would repeat the identical connect to
+            // the same session-bus address, so a second parked thread
+            // would add no recovery path the first does not already have.
             if settings_watch_dead_wake.get()
                 && !settings_poll_in_flight_wake.load(Ordering::Relaxed)
                 && settings_poll_last
