@@ -96,6 +96,8 @@ impl ShellLoop {
             &mut self.start_query,
             &mut self.context_menu,
         );
+        // This path ends the Start session without `end_start_session`.
+        self.painted_start_category = None;
     }
 
     /// Single owner of the Start session end. Every Start close path routes
@@ -103,6 +105,9 @@ impl ShellLoop {
     /// popups are left alone.
     pub(crate) fn end_start_session(&mut self) {
         end_start_session_fields(&mut self.start_open, &mut self.start_query);
+        // Clear at the session boundary (beside the fresh-open clear in
+        // `open_start_surface`) so a reopen repaints the category fill.
+        self.painted_start_category = None;
         // Invalidate the noted hover so a reopen on the same row is projected, not swallowed.
         self.start_view.cancel_hover();
         self.reset_start_view();
