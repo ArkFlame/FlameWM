@@ -722,11 +722,71 @@ pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
     try_exec_in(&paths, program)
 }
 
-/// A regular file (or a symlink to one) with at least one execute bit. Non-executable files
-/// neither satisfy `TryExec` nor shadow a later PATH directory that holds an executable.
+/// Effective ids of this process, cached: group membership cannot change
+/// without re-exec, and this probe runs per PATH candidate.
+struct CallerIds {
+    euid: u32,
+    egid: u32,
+    groups: Vec<u32>,
+}
+
+fn caller_ids() -> Option<&'static CallerIds> {
+    static IDS: OnceLock<Option<CallerIds>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let (mut euid, mut egid, mut groups) = (None, None, Vec::new());
+        for line in status.lines() {
+            // `Uid:`/`Gid:` list real, effective, saved-set, fs ids; index 1 is effective.
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                euid = rest.split_whitespace().nth(1)?.parse().ok();
+            } else if let Some(rest) = line.strip_prefix("Gid:") {
+                egid = rest.split_whitespace().nth(1)?.parse().ok();
+            } else if let Some(rest) = line.strip_prefix("Groups:") {
+                groups = rest
+                    .split_whitespace()
+                    .filter_map(|group| group.parse().ok())
+                    .collect();
+            }
+        }
+        Some(CallerIds {
+            euid: euid?,
+            egid: egid?,
+            groups,
+        })
+    })
+    .as_ref()
+}
+
+/// A regular file (or a symlink to one) executable by this process under the
+/// kernel's class rules: root needs any execute bit, otherwise the owner,
+/// group (effective or supplementary), or other class applies exclusively.
+/// Non-executable files neither satisfy `TryExec` nor shadow a later PATH
+/// directory that holds an executable. If the caller ids are unavailable the
+/// any-bit test is kept (a false positive then fails bounded at launch).
+/// ACL grants are not in the mode bits, so an ACL-only executable stays a
+/// rare false negative, as before.
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fs::metadata(path).is_ok_and(|meta| {
+        if !meta.is_file() {
+            return false;
+        }
+        let mode = meta.permissions().mode();
+        let Some(ids) = caller_ids() else {
+            return mode & 0o111 != 0;
+        };
+        if ids.euid == 0 {
+            return mode & 0o111 != 0;
+        }
+        let bit = if ids.euid == meta.uid() {
+            0o100
+        } else if ids.egid == meta.gid() || ids.groups.contains(&meta.gid()) {
+            0o010
+        } else {
+            0o001
+        };
+        mode & bit != 0
+    })
 }
 
 fn try_exec_in(paths: &OsStr, program: &str) -> bool {
