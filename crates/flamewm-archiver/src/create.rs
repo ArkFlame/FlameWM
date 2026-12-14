@@ -396,6 +396,11 @@ fn write_walk(
     while let Some(source) = spool_read_source(&mut spool)? {
         write_one(&mut writer, &source, rep, summary)?;
     }
+    // Last cancel point before the trailer. The final entry's `finish_entry` can emit a
+    // completion snapshot, so a sink (or another thread) may cancel after the copy loop's
+    // last per-chunk check; finalizing here would write the trailer and publish an archive
+    // the user already cancelled. The caller's guard removes the unfinalized partial.
+    rep.check()?;
     writer.finish()
 }
 
