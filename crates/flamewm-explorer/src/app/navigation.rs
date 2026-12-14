@@ -329,6 +329,10 @@ impl ExplorerApp {
 
     /// Downloads a remote file into the cache, then opens the local copy with the default application.
     pub(crate) fn download_and_open(&mut self, url: RemoteUrl) {
+        // The guards before the supersede below deliberately leave any previous transfer in
+        // `remote_cancel`: failing to start this download (no event loop, cache parent not
+        // creatable) is not abandonment — navigation is what drains the slot
+        // (`request_listing`/`scan_candidate`), and a successful start supersedes it.
         let Some((tx, wake)) = self
             .events
             .as_ref()
