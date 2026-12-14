@@ -399,7 +399,7 @@ impl ChromeRuntime {
                     }
                 }
                 if !defer_flush {
-                    renderer.flush();
+                    renderer.flush()?;
                 }
                 Ok(())
             })();

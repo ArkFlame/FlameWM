@@ -374,11 +374,22 @@ impl ExternalDecorationRenderer {
     }
 
     /// Flush the owned display connection. No-op when unavailable.
-    pub fn flush(&self) {
+    ///
+    /// libX11's `XFlush` returns 1 on success (`.vendor/libx11/src/Flush.c`);
+    /// a dead connection instead trips the IO-error latch, so failure is
+    /// a zero status and/or [`x_io_broken`].
+    pub fn flush(&self) -> Result<(), String> {
         if self.display.is_null() {
-            return;
+            return Ok(());
         }
-        unsafe { XFlush(self.display) };
+        let status = unsafe { XFlush(self.display) };
+        if status == 0 || x_io_broken() {
+            return Err(format!(
+                "chrome renderer flush failed: XFlush status {status}, io_broken {}",
+                x_io_broken()
+            ));
+        }
+        Ok(())
     }
 
     /// Captures `window` once as premultiplied ARGB32 for a transition. Errors when unavailable.
