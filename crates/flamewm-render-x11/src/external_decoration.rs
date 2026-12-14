@@ -26,7 +26,8 @@ use super::overlay::{
 use super::warp::WarpRect;
 use super::xcomposite::{CapturedImage, capture_window};
 use super::xlib::{
-    Display, XCloseDisplay, XFlush, XOpenDisplay, install_x_protocol_error_handler, x_io_broken,
+    Display, XCloseDisplay, XFlush, XOpenDisplay, install_x_protocol_error_handler, x_error_seen,
+    x_io_broken,
 };
 use super::xrender_transform::XRenderTransformApi;
 
@@ -118,7 +119,10 @@ impl Drop for ExternalDecorationRenderer {
         // dynamic backend handle until after XCloseDisplay. This includes the
         // target's Xft/XRender/XShape libraries and the cursor library.
         let mut deferred_native = DeferredNativeLibraryHandles::new();
-        let broken = x_io_broken();
+        // Either latch means the connection is dead: the IO-error handler fired,
+        // or a mid-workload X failure was observed while the fd still probed
+        // alive. Both make any further X call (including XCloseDisplay) unsafe.
+        let broken = x_io_broken() || x_error_seen();
         let mut target = self.target.take();
         if broken {
             // A broken connection cannot safely release X resources. Preserve
