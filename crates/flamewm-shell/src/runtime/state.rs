@@ -180,6 +180,18 @@ impl ShellRuntime {
 
     /// Cheap shared handle to the current snapshot (refcount bump, no copy).
     /// Writers use `Rc::make_mut`, so a held handle keeps its original value.
+    ///
+    /// Clone-cost audit (E392): `mark_signal` compares the incoming payload
+    /// against the held field before every `make_mut`, so an unchanged
+    /// repeat signal neither clones nor writes. The only share sites are
+    /// short-lived synchronous locals in the panel and usage projections
+    /// (`app/panels.rs`, `app/usage.rs`); no field or async task stores an
+    /// `Rc<ShellSnapshot>`, so by the next signal batch the count is back
+    /// to one and `make_mut` edits in place with no whole-snapshot clone.
+    /// Even if a future caller retains a handle across a batch, `make_mut`
+    /// clones once on the first changed field and later fields in that
+    /// same batch hit the now-unique `Rc`, bounding any retained-handle
+    /// cost to one clone per batch rather than one per field per tick.
     #[must_use]
     pub fn snapshot_rc(&self) -> Rc<ShellSnapshot> {
         Rc::clone(&self.snapshot)
