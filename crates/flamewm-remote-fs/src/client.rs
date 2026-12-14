@@ -28,14 +28,15 @@ const PAGE: usize = 512;
 const PROGRESS_STEP: u64 = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const COPY_BLOCK: usize = 64 * 1024;
-/// Most rows one listing may produce. Rows stream to the UI as they arrive, but `all` keeps a copy
-/// for the cache; past this bound the listing fails instead of growing without limit.
+/// Most rows one listing may produce. Rows stream to the UI as they arrive, but the flushed
+/// page `Arc`s are retained for the cache; past this bound the listing fails instead of
+/// growing without limit.
 const MAX_LIST_ENTRIES: usize = 100_000;
 /// Cap on retained entry-string bytes (`name` plus `link_target`) accumulated by one streamed
 /// listing, mirroring the cache's retained-bytes cap (`MAX_CACHED_BYTES`: 16 MiB; that constant
 /// is private to `cache`, so the value is restated here). Entry counts alone do not bound
 /// memory: a hostile remote can send few rows with oversized names, so the streaming path --
-/// which builds the full `Vec<Entry>` later handed to the cache -- must fail past this bound
+/// which builds the full page list later handed to the cache -- must fail past this bound
 /// instead of growing without limit. Listings under the cap are unchanged; the cache's stricter
 /// per-listing entry cap still governs only retention, not live streaming.
 const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
@@ -88,7 +89,7 @@ impl Default for Config {
 
 #[derive(Debug)]
 pub enum ListEvent {
-    Chunk(Vec<Entry>),
+    Chunk(Arc<[Entry]>),
     Done { total: usize },
     Failed(Error),
 }
@@ -465,29 +466,31 @@ fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
         Ok(mut c) => (c.get(&cache_key), c.generation()),
         Err(_) => (None, 0),
     };
-    if let Some(all) = hit {
-        for chunk in all.chunks(PAGE) {
+    if let Some(pages) = hit {
+        // Replay the retained page `Arc`s as-is: one refcount bump per page, no `Entry` clones.
+        for page in pages.iter() {
             if cancel.is_cancelled() {
                 let _ = tx.send(ListEvent::Failed(Error::Cancelled));
                 return;
             }
-            let _ = tx.send(ListEvent::Chunk(chunk.to_vec()));
+            let _ = tx.send(ListEvent::Chunk(Arc::clone(page)));
         }
         // A cancel arriving after the final chunk must not complete the listing as success.
         if cancel.is_cancelled() {
             let _ = tx.send(ListEvent::Failed(Error::Cancelled));
             return;
         }
-        let _ = tx.send(ListEvent::Done { total: all.len() });
+        let total: usize = pages.iter().map(|p| p.len()).sum();
+        let _ = tx.send(ListEvent::Done { total });
         return;
     }
     match list_stream(sh, url, cancel, tx) {
-        Ok(all) => {
-            let total = all.len();
+        Ok(pages) => {
+            let total: usize = pages.iter().map(|p| p.len()).sum();
             if let Ok(mut c) = sh.cache.lock() {
-                c.put(cache_key, all, generation);
+                c.put_pages(cache_key, pages, generation);
             }
-            // `all` is complete here (EOF, status 0), so caching it above is safe even when
+            // `pages` is complete here (EOF, status 0), so caching it above is safe even when
             // cancelled; but a cancel arriving after the final chunk must still be reported
             // as `Failed(Cancelled)`, not as a successful `Done`.
             if cancel.is_cancelled() {
@@ -507,16 +510,19 @@ fn list_stream(
     url: &Url,
     cancel: &Cancel,
     tx: &Sender<ListEvent>,
-) -> Result<Vec<Entry>, Error> {
+) -> Result<Vec<Arc<[Entry]>>, Error> {
     let key = ensure_cancelled(sh, url, cancel)?;
     let path = url.remote_path();
     let mut proc = sh
         .transport
         .spawn(&key, &shell::list_with_links(&path), false)?;
-    let mut all = Vec::new();
+    // Flushed pages are retained as `Arc`s for the cache: each page is converted once
+    // (`Arc::from`) and then shared between the UI chunk and the cache, never cloned per entry.
+    let mut pages: Vec<Arc<[Entry]>> = Vec::new();
+    let mut total = 0usize;
     let mut page = Vec::new();
-    // Entry-string bytes retained in `all` plus the pending `page` (flushing a page copies it
-    // into `all`, so flushing does not lower this count).
+    // Entry-string bytes retained in flushed pages plus the pending `page` (flushing a page
+    // moves it into `pages`, so flushing does not lower this count).
     let mut retained_bytes = 0usize;
     let mut carry: Vec<u8> = Vec::new();
     let mut limit = FIRST_PAGE;
@@ -542,7 +548,7 @@ fn list_stream(
                 };
                 while let Some(offset) = carry[start..].iter().position(|&b| b == b'\n') {
                     let pos = start + offset;
-                    if let Err(e) = ensure_listing_room(all.len() + page.len()) {
+                    if let Err(e) = ensure_listing_room(total + page.len()) {
                         proc.kill();
                         return Err(e);
                     }
@@ -563,8 +569,10 @@ fn list_stream(
                     start = pos + 1;
                     // Check per line: one read may carry many rows, and the first page must stay small.
                     if page.len() >= limit {
-                        all.extend_from_slice(&page);
-                        let _ = tx.send(ListEvent::Chunk(std::mem::take(&mut page)));
+                        let chunk: Arc<[Entry]> = Arc::from(std::mem::take(&mut page));
+                        total += chunk.len();
+                        pages.push(Arc::clone(&chunk));
+                        let _ = tx.send(ListEvent::Chunk(chunk));
                         limit = PAGE;
                     }
                 }
@@ -592,7 +600,7 @@ fn list_stream(
     // No prefix marker means the remote shell skipped the link probe; list the rows without link resolution.
     let known = links.unwrap_or_default();
     for line in carry[start..].split(|&b| b == b'\n') {
-        if let Err(e) = ensure_listing_room(all.len() + page.len()) {
+        if let Err(e) = ensure_listing_room(total + page.len()) {
             proc.kill();
             return Err(e);
         }
@@ -615,11 +623,12 @@ fn list_stream(
         }
         return Err(err);
     }
-    all.extend_from_slice(&page);
     if !page.is_empty() {
-        let _ = tx.send(ListEvent::Chunk(page));
+        let chunk: Arc<[Entry]> = Arc::from(page);
+        pages.push(Arc::clone(&chunk));
+        let _ = tx.send(ListEvent::Chunk(chunk));
     }
-    Ok(all)
+    Ok(pages)
 }
 
 fn parse_listing_line(line: &str) -> Option<Entry> {

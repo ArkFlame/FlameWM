@@ -18,8 +18,8 @@ const MAX_CACHED_ENTRIES: usize = 10_000;
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Retained string bytes of one listing, saturating on overflow.
-fn listing_bytes(entries: &[Entry]) -> usize {
-    entries.iter().fold(0usize, |acc, e| {
+fn listing_bytes(pages: &[Arc<[Entry]>]) -> usize {
+    pages.iter().flat_map(|p| p.iter()).fold(0usize, |acc, e| {
         acc.saturating_add(e.name.len())
             .saturating_add(e.link_target.as_ref().map_or(0, String::len))
     })
@@ -27,9 +27,11 @@ fn listing_bytes(entries: &[Entry]) -> usize {
 
 pub struct ListCache {
     ttl: Duration,
-    /// Value is `(stored-at, listing, listing string bytes)`; the byte count keeps
-    /// [`Self::cached_bytes`] exact without rescanning listings on eviction.
-    map: HashMap<String, (Instant, Arc<Vec<Entry>>, usize)>,
+    /// Value is `(stored-at, listing pages, listing string bytes)`; pages are the
+    /// exact `Arc<[Entry]>` chunks streamed to the UI, so replay clones only `Arc`s.
+    /// The byte count keeps [`Self::cached_bytes`] exact without rescanning listings
+    /// on eviction; the entry total is the sum of page lengths.
+    map: HashMap<String, (Instant, Arc<Vec<Arc<[Entry]>>>, usize)>,
     /// Sum of the byte counts in `map`; never exceeds [`MAX_CACHED_BYTES`].
     cached_bytes: usize,
     /// Bumped on every invalidation. A listing captured under an older generation is stale.
@@ -53,13 +55,13 @@ impl ListCache {
     }
 
     /// Removes `key` if present, keeping [`Self::cached_bytes`] exact.
-    fn remove(&mut self, key: &str) -> Option<(Instant, Arc<Vec<Entry>>, usize)> {
+    fn remove(&mut self, key: &str) -> Option<(Instant, Arc<Vec<Arc<[Entry]>>>, usize)> {
         let removed = self.map.remove(key)?;
         self.cached_bytes = self.cached_bytes.saturating_sub(removed.2);
         Some(removed)
     }
 
-    pub fn get(&mut self, key: &str) -> Option<Arc<Vec<Entry>>> {
+    pub fn get(&mut self, key: &str) -> Option<Arc<Vec<Arc<[Entry]>>>> {
         let (at, v, _) = self.map.get(key)?;
         if at.elapsed() > self.ttl {
             self.remove(key);
@@ -68,13 +70,24 @@ impl ListCache {
         Some(Arc::clone(v))
     }
 
-    /// Store a listing captured at `generation`; dropped if any invalidation happened since.
+    /// Store a flat listing captured at `generation`; wraps it as a single page without
+    /// cloning any `Entry`. The streaming path uses [`Self::put_pages`] directly.
     pub fn put(&mut self, key: String, entries: Vec<Entry>, generation: u64) {
-        let bytes = listing_bytes(&entries);
-        if generation != self.generation
-            || entries.len() > MAX_CACHED_ENTRIES
-            || bytes > MAX_CACHED_BYTES
-        {
+        let pages = if entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![Arc::from(entries)]
+        };
+        self.put_pages(key, pages, generation);
+    }
+
+    /// Store streamed listing pages captured at `generation`; dropped if any
+    /// invalidation happened since. Takes ownership of the page `Arc`s already sent
+    /// to the UI, so caching costs zero `Entry` clones.
+    pub fn put_pages(&mut self, key: String, pages: Vec<Arc<[Entry]>>, generation: u64) {
+        let bytes = listing_bytes(&pages);
+        let total: usize = pages.iter().map(|p| p.len()).sum();
+        if generation != self.generation || total > MAX_CACHED_ENTRIES || bytes > MAX_CACHED_BYTES {
             return;
         }
         // Replacing a key frees its old bytes first, so it never triggers eviction.
@@ -106,7 +119,7 @@ impl ListCache {
         }
         self.cached_bytes = self.cached_bytes.saturating_add(bytes);
         self.map
-            .insert(key, (Instant::now(), Arc::new(entries), bytes));
+            .insert(key, (Instant::now(), Arc::new(pages), bytes));
     }
 
     pub fn invalidate(&mut self, key: &str) {
