@@ -57,6 +57,15 @@ impl WeatherTrayRetry {
         *self = Self::default();
     }
 
+    /// Drops the budget and any armed retry, keeping the last projection record. Used while
+    /// the tray is hidden: a hidden tray has nothing to retry, and keeping the key lets the
+    /// hide transition still project once while a later show starts with a fresh budget
+    /// instead of inheriting attempts spent while invisible.
+    pub(crate) fn disarm(&mut self) {
+        self.failures = 0;
+        self.due = None;
+    }
+
     /// Inputs of the last attempted projection, if any.
     pub(crate) fn projected(&self) -> Option<TrayPresentation> {
         self.projected
@@ -103,7 +112,13 @@ impl ShellLoop {
         if changed {
             self.weather_tray_retry.reset();
         }
-        let retry_due = self.weather_tray_retry.is_due(now);
+        // A hidden tray is never retried: keep its last key so the hide transition still
+        // projects once, but drop the armed deadline and spent budget so showing it again
+        // starts fresh instead of inheriting attempts burned while invisible.
+        if !shown {
+            self.weather_tray_retry.disarm();
+        }
+        let retry_due = shown && self.weather_tray_retry.is_due(now);
         // Inputs the tray projection reads besides the weather data. Units, visibility or tint
         // can change with no new data, so `changed` alone would leave the tray stale. `None`
         // means nothing was projected yet: the first projection uses current settings.
@@ -153,7 +168,7 @@ impl ShellLoop {
             }
             if tray_ok {
                 self.weather_tray_retry.reset();
-            } else if self.weather_tray_retry.record_failure(now).is_none() {
+            } else if shown && self.weather_tray_retry.record_failure(now).is_none() {
                 crate::log_limit::emit(
                     "weather tray retries exhausted",
                     format_args!(
