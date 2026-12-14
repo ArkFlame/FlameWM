@@ -551,14 +551,8 @@ impl X11App {
         // (opaque or shape-backed) only when no real alpha channel exists.
         let argb_visual = match_argb32_visual(display, screen);
         // Genuine per-pixel alpha requires a compositing manager for Dock and Overlay surfaces.
-        let compositor_backdrop =
-            unsafe { window_material::read_compositor_backdrop(display, root) };
-        let compositor = {
-            let name = CString::new(format!("_NET_WM_CM_S{screen}"))
-                .expect("static compositor atom without NUL");
-            let atom = unsafe { XInternAtom(display, name.as_ptr(), 1) };
-            atom != 0 && unsafe { crate::xlib_ext::XGetSelectionOwner(display, atom) } != 0
-        };
+        let (compositor_backdrop, compositor) =
+            unsafe { compositor_detection(display, screen, root) };
         let supported_argb = argb_visual.and_then(|visual| {
             let mask = unsafe { visual_alpha_mask(display, visual) };
             match validate_argb32_visual(32, TRUE_COLOR_CLASS, mask) {
@@ -1260,7 +1254,9 @@ fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u3
 /// the address can be reused by a different server's Display, whose
 /// visual IDs could otherwise hit a stale format. Clearing while other
 /// apps still share the display is harmless: masks are only read during
-/// surface creation, so a later surface re-queries XRender. Mutex-only;
+/// surface creation, so a later surface re-queries XRender. The same
+/// purge drops cached compositor detection, so a later surface also
+/// re-checks selection ownership and the backdrop property. Mutex-only;
 /// safe on the broken-connection drop path.
 fn forget_visual_alpha_masks_for_display(display: *mut Display) {
     let key = display as usize;
@@ -1268,6 +1264,58 @@ fn forget_visual_alpha_masks_for_display(display: *mut Display) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .retain(|(cached_display, _), _| *cached_display != key);
+    compositor_detection_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|(cached_display, _), _| *cached_display != key);
+}
+
+static COMPOSITOR_BY_DISPLAY_SCREEN: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(usize, i32), (bool, bool)>>,
+> = std::sync::OnceLock::new();
+
+fn compositor_detection_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32), (bool, bool)>> {
+    COMPOSITOR_BY_DISPLAY_SCREEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// `(compositor_backdrop, compositor)` for `screen`, querying the server
+/// only on the first surface created on this display.
+///
+/// # Safety
+///
+/// `display` must be live and `root` must be its root window for `screen`.
+unsafe fn compositor_detection(display: *mut Display, screen: i32, root: Window) -> (bool, bool) {
+    if display.is_null() {
+        return (false, false);
+    }
+    let key = (display as usize, screen);
+    let cache = compositor_detection_cache();
+    // Scoped so the guard drops before the queries below: concurrent
+    // first surfaces may then both query and race to insert the same
+    // value, which is benign (same pattern as `visual_alpha_mask`).
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&key)
+            .copied()
+    };
+    if let Some(detection) = cached {
+        return detection;
+    }
+    // SAFETY: forwarded from this function's contract.
+    let backdrop = unsafe { window_material::read_compositor_backdrop(display, root) };
+    let name =
+        CString::new(format!("_NET_WM_CM_S{screen}")).expect("static compositor atom without NUL");
+    let atom = unsafe { XInternAtom(display, name.as_ptr(), 1) };
+    let compositor =
+        atom != 0 && unsafe { crate::xlib_ext::XGetSelectionOwner(display, atom) } != 0;
+    let detection = (backdrop, compositor);
+    cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, detection);
+    detection
 }
 
 unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
