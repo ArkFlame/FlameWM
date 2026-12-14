@@ -88,10 +88,17 @@ impl ShellLoop {
         self.surfaces
             .close_launcher(runtime)
             .map_err(UiBackendError::Renderer)?;
-        self.launcher.disarm_activation();
-        self.launcher_press_generation = None;
+        self.end_launcher_session();
         self.release_popup_lease(PopupKind::Launcher);
         Ok(())
+    }
+
+    /// Single owner of Launcher session teardown. A press or queued activation
+    /// from the closed session can never pair with the next open: the press
+    /// generation is dropped and the activation guard disarmed.
+    pub(super) fn end_launcher_session(&mut self) {
+        self.launcher_press_generation = None;
+        self.launcher.disarm_activation();
     }
 
     /// Ends the popup lease of `kind` when it is the active one; a no-op otherwise.

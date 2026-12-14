@@ -1,6 +1,7 @@
 //! Control-request dispatch: applying control results, context-menu system requests, transient-state teardown.
 
 use super::*;
+use flamewm_shell_core::popup_session::PopupKind;
 
 impl ShellLoop {
     /// Re-projects the open task menu so the overflow highlight follows `overflow_row`.
@@ -70,6 +71,13 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
         self.set_overflow_expanded(runtime, false)?;
+        // The Launcher teardown below must run only when this transaction really
+        // ends a Launcher session, not when it closes another popup.
+        let closes_launcher = self.surfaces.is_launcher_open()
+            || self
+                .popup_session
+                .active()
+                .is_some_and(|lease| lease.kind == PopupKind::Launcher);
         self.surfaces
             .close_transients(runtime)
             .map_err(UiBackendError::Renderer)?;
@@ -84,6 +92,9 @@ impl ShellLoop {
                 let transition = self.popup_session.close(lease.sequence);
                 self.popup_session.commit(&transition);
             }
+        }
+        if closes_launcher {
+            self.end_launcher_session();
         }
         self.clear_transient_state();
         self.active_start_launch = None;
