@@ -916,15 +916,32 @@ fn checked_size(value: i32) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| format!("invalid surface size {value}"))
 }
 
+/// Accepted `shell_scale_percent` range for [`panel_ui_scale`], in percent.
+/// Single source of truth: consumers that need the device-scale bounds
+/// `panel_ui_scale` can emit import these (and the derived f32 bounds)
+/// instead of re-literalising the range.
+pub const PANEL_UI_SCALE_PERCENT_MIN: u16 = 100;
+/// Upper bound of [`PANEL_UI_SCALE_PERCENT_MIN`]'s range; see that constant.
+pub const PANEL_UI_SCALE_PERCENT_MAX: u16 = 200;
+/// Device-scale bounds emitted by [`panel_ui_scale`], derived from
+/// [`PANEL_UI_SCALE_PERCENT_MIN`] / [`PANEL_UI_SCALE_PERCENT_MAX`].
+pub const PANEL_UI_SCALE_MIN: f32 = PANEL_UI_SCALE_PERCENT_MIN as f32 / 100.0;
+/// Upper device-scale bound emitted by [`panel_ui_scale`]; see
+/// [`PANEL_UI_SCALE_MIN`].
+pub const PANEL_UI_SCALE_MAX: f32 = PANEL_UI_SCALE_PERCENT_MAX as f32 / 100.0;
+
 /// Document UI scale for the panel surface. Must match the physical thickness
 /// rule in `flamewm_platform::panel` (supported scales only; others fall back
 /// to 100%) so the CSS-sized bar fills the whole panel window.
 #[must_use]
 pub fn panel_ui_scale(scale_percent: u16) -> f32 {
-    let percent = if (100..=200).contains(&scale_percent) && scale_percent % 5 == 0 {
+    let percent = if (PANEL_UI_SCALE_PERCENT_MIN..=PANEL_UI_SCALE_PERCENT_MAX)
+        .contains(&scale_percent)
+        && scale_percent % 5 == 0
+    {
         scale_percent
     } else {
-        100
+        PANEL_UI_SCALE_PERCENT_MIN
     };
     f32::from(percent) / 100.0
 }
