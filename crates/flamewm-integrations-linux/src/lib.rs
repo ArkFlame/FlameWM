@@ -220,7 +220,14 @@ impl LinuxIntegrationRuntime {
     /// Drain one bounded reactor turn from the selected native source.
     pub fn on_ready(&mut self, source: LinuxIntegrationSource) -> FlameResult<usize> {
         match source {
-            LinuxIntegrationSource::NetworkManager => self.network_manager.on_ready(),
+            LinuxIntegrationSource::NetworkManager => {
+                // Wake-driven turn: attempt the bounded NetworkManager reconnect
+                // first (one attempt per armed interval while wanted and
+                // `Unavailable`); a swap to `Connected` is then drained below
+                // and its new watch picked up by the caller's refresh.
+                self.network_manager.retry_if_due(std::time::Instant::now());
+                self.network_manager.on_ready()
+            }
             LinuxIntegrationSource::Mpris => self.mpris.on_ready(),
             LinuxIntegrationSource::Power => self.power.on_ready(),
             LinuxIntegrationSource::PowerProfiles => self.power_profiles.on_ready(),
@@ -228,11 +235,20 @@ impl LinuxIntegrationRuntime {
         }
     }
 
-    /// Time until the next lazy MPRIS reconnect attempt; `None` while connected. The WM arms this
-    /// as a reactor wake so an idle session picks up a bus that appears later.
+    /// Time until the next lazy reconnect attempt (MPRIS or NetworkManager);
+    /// `None` while both are connected. The WM arms this as a reactor wake so
+    /// an idle session picks up a bus that appears later -- including a
+    /// NetworkManager slot whose dormant fd never fires on its own.
     #[must_use]
     pub fn next_retry_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
-        self.mpris.next_retry_in(now)
+        match (
+            self.mpris.next_retry_in(now),
+            self.network_manager.next_retry_in(now),
+        ) {
+            (Some(mpris), Some(network)) => Some(mpris.min(network)),
+            (Some(delay), None) | (None, Some(delay)) => Some(delay),
+            (None, None) => None,
+        }
     }
 
     /// Runs the MPRIS reconnect when its armed deadline has passed. Returns `true` when a session
@@ -243,9 +259,17 @@ impl LinuxIntegrationRuntime {
 
     /// Reconcile event-coalesced provider state without polling.
     pub fn reconcile(&mut self) -> FlameResult<bool> {
+        // The reactor wake armed by `next_retry_in` lands here on a timeout
+        // turn with no fd event: attempt the bounded NetworkManager reconnect
+        // when due (the slot re-arms 5 s on failure, so this stays one
+        // attempt per interval). A swap to `Connected` changes the published
+        // snapshot even if the provider reports no further change.
+        let network_was_connected = self.network_manager.provider().is_some();
+        self.network_manager.retry_if_due(std::time::Instant::now());
+        let network_recovered = !network_was_connected && self.network_manager.provider().is_some();
         let network_changed = self.network_manager.reconcile()?;
         let media_changed = self.mpris.reconcile();
-        Ok(network_changed || media_changed)
+        Ok(network_changed || network_recovered || media_changed)
     }
 
     #[must_use]
