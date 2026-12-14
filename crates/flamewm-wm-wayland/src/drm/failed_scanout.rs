@@ -1,8 +1,8 @@
 //! Per-output cache of direct-scanout attempts the kernel refused. Pure: no DRM handles.
 //!
-//! A scanout frame whose atomic test commit is rejected falls back to composition. Without a cache
-//! the next frame would offer the same buffer on the same plane at the same geometry and be refused
-//! again, every frame. The key is `(surface, buffer, plane, geometry)`, where `buffer` is the
+//! A scanout frame whose atomic test commit is rejected, or whose buffer the kernel does not assign
+//! to the primary plane, falls back to composition. Without a cache the next frame would offer the
+//! same buffer on the same plane at the same geometry and be refused again, every frame. The key is `(surface, buffer, plane, geometry)`, where `buffer` is the
 //! protocol id of the `wl_buffer` the surface currently holds. A refusal therefore pins one buffer:
 //! a new buffer (client swapchain rotation or re-commit), another plane or a moved or resized
 //! surface is a new attempt. A surface whose fresh buffers keep being refused is backed off: once

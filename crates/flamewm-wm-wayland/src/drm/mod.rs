@@ -4387,6 +4387,12 @@ impl Drm {
                                         let before = out.scanout_hold;
                                         out.scanout_hold.refuse("plane_not_assigned");
                                         record_scanout_transition(&before, &out.scanout_hold);
+                                        // Remember this refusal like an atomic test failure, so the next
+                                        // frame's `contains` check does not re-offer the same buffer every
+                                        // re-entry. The key includes the buffer, so a new buffer retries.
+                                        if let Some(key) = candidate_key {
+                                            out.failed_scanout.record(key, now);
+                                        }
                                     }
                                 }
                             }
