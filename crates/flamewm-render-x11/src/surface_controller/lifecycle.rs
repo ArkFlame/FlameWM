@@ -205,8 +205,8 @@ impl SurfaceController {
         }
     }
 
-    /// Immediate close without slide-out: ungrab (only when grabbed), unmap, present the retained
-    /// scene and flush, then drop slide/overlay bookkeeping. It does NOT clear the backdrops, release
+    /// Immediate close without slide-out: ungrab (only when grabbed), unmap and flush, then drop
+    /// slide/overlay bookkeeping. It does NOT clear the backdrops, release
     /// the backbuffer or forget the live composition; those run only in `hide_now`. Popup closes
     /// must go through `hide` so they reach that cleanup.
     pub fn close_surface(&mut self, id: SurfaceId) -> Result<(), String> {
@@ -226,8 +226,11 @@ impl SurfaceController {
         unsafe {
             // Immediate-close unmap is teardown-style fire-and-forget: no
             // retained-state gate downstream depends on its status here.
+            // Requests are ordered, so a present after XUnmapWindow draws into
+            // an unmapped window: the server discards it unless backing store
+            // retains it, and this crate never reads that back. The flush is
+            // what submits the unmap; `hide_now` flushes the same way.
             XUnmapWindow(display, instance.app.window);
-            instance.app.present_scene().map_err(mark_x_error)?;
             XFlush(display);
         }
         // The popup is unmapped here without a slide-out: drop slide bookkeeping so the next show
