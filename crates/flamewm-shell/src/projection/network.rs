@@ -276,10 +276,11 @@ pub fn project_network_full(
                 "Toggle Wi-Fi"
             },
         )?;
-        if snapshot.system.network.wifi_enabled {
-            // The shared toggle recipe paints a fixed skin red; the on-track follows the live accent.
-            document.background("network-wifi-track", crate::projection::task_accent())?;
-        }
+        paint_toggle_fill(
+            document,
+            "network-wifi-track",
+            snapshot.system.network.wifi_enabled,
+        )?;
         // The connected tile follows the live accent; the stylesheet keeps no fixed blue.
         document.background("network-connected-tile", crate::projection::task_accent())?;
         document.visible(

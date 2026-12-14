@@ -138,6 +138,20 @@ pub(crate) fn paint_focus_ring(
     }
 }
 
+/// Paint the on-state fill of a toggle track. The shared toggle recipe paints a fixed skin
+/// red, so an on track follows the live accent; an off track keeps the recipe fill and is
+/// left untouched. Shared by the popup toggle projections so every on track is the same paint.
+pub(crate) fn paint_toggle_fill(
+    document: &mut impl UiDocumentAccess,
+    track: &str,
+    on: bool,
+) -> Result<(), String> {
+    if on {
+        document.background(track, task_accent())?;
+    }
+    Ok(())
+}
+
 #[must_use]
 pub(crate) fn session_available(session: SessionCapabilities) -> bool {
     session.lock
