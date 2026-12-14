@@ -52,21 +52,66 @@ pub fn reset_wait_calls() {
 /// The I/O behind a [`ChildPipe`].
 enum Transport {
     Process {
-        /// `None` only after the drop has handed the child away.
-        child: Option<Child>,
-        pid: u32,
-        stdin: Option<ChildStdin>,
         stdout: ChildStdout,
+        state: ProcessState,
     },
     Socket {
         stream: UnixStream,
         write_open: bool,
+        /// Set by the synthetic [`ChildPipe::wait`] so a second wait refuses.
+        reaped: bool,
     },
+}
+
+/// The one owner of a child process and everything that keeps its lifecycle correct.
+///
+/// Every path is a transition between these variants, so a child is owned exactly once and
+/// is either reaped here or handed to the detached reaper:
+/// - spawn enters `Running`;
+/// - a successful `wait`/`try_reap` moves `Running` to `Reaped`;
+/// - the pipe's `Drop` moves `Running` to `Reaped` (already exited) or `Detached` (handed off).
+///
+/// The [`KillHandle`] is a projection of `pid` (see [`ChildPipe::kill_handle`]), and `stdin` is
+/// closed before every transition out of `Running`.
+enum ProcessState {
+    /// Owned and not yet reaped. `pidfd` is opened on the first wait that needs it.
+    Running {
+        child: Child,
+        pid: u32,
+        stdin: Option<ChildStdin>,
+        pidfd: Option<OwnedFd>,
+    },
+    /// Reaped by `wait`/`try_reap`; the status was returned to the caller.
+    Reaped { pid: u32 },
+    /// Handed to the detached reaper, or killed when no thread could start. The join handle is
+    /// never joined: the reaper is detached by design, so the UI thread never blocks on it.
+    Detached {
+        pid: u32,
+        #[allow(dead_code)]
+        _reaper: Reaper,
+    },
+}
+
+/// Owns the detached reaper thread. Dropping it detaches the thread; nothing joins it, so the UI
+/// thread never waits for a child.
+struct Reaper(#[allow(dead_code)] Option<thread::JoinHandle<()>>);
+
+impl ProcessState {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Running { pid, .. } | Self::Reaped { pid } | Self::Detached { pid, .. } => *pid,
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        if let Self::Running { stdin, .. } = self {
+            *stdin = None;
+        }
+    }
 }
 
 pub struct ChildPipe {
     transport: Transport,
-    reaped: bool,
 }
 
 /// Stops the peer of a [`ChildPipe`] from another owner, such as a timer. It holds no borrow of the
@@ -120,14 +165,17 @@ impl ChildPipe {
         // Stdin is nonblocking too: a full pipe must answer WouldBlock, never park the event loop.
         let flags = fcntl_getfl(stdin.as_fd()).map_err(io::Error::from)?;
         fcntl_setfl(stdin.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+        let pid = child.id();
         Ok(Self {
             transport: Transport::Process {
-                pid: child.id(),
-                child: Some(child),
-                stdin: Some(stdin),
                 stdout,
+                state: ProcessState::Running {
+                    child,
+                    pid,
+                    stdin: Some(stdin),
+                    pidfd: None,
+                },
             },
-            reaped: false,
         })
     }
 
@@ -176,8 +224,8 @@ impl ChildPipe {
             transport: Transport::Socket {
                 stream: UnixStream::from(fd),
                 write_open: true,
+                reaped: false,
             },
-            reaped: false,
         })
     }
 
@@ -195,7 +243,10 @@ impl ChildPipe {
         const PIPE_LINE_MAX: usize = 4096;
 
         match &mut self.transport {
-            Transport::Process { stdin, .. } => {
+            Transport::Process { state, .. } => {
+                let ProcessState::Running { stdin, .. } = state else {
+                    return Err(stdin_closed());
+                };
                 let stdin = stdin.as_mut().ok_or_else(stdin_closed)?;
                 let bytes = line.as_bytes();
                 let len = bytes.len();
@@ -216,7 +267,9 @@ impl ChildPipe {
                     )),
                 }
             }
-            Transport::Socket { stream, write_open } => {
+            Transport::Socket {
+                stream, write_open, ..
+            } => {
                 if !*write_open {
                     return Err(stdin_closed());
                 }
@@ -243,8 +296,10 @@ impl ChildPipe {
     /// Closes the peer's input: the child's stdin, or the socket's write side.
     pub fn close_stdin(&mut self) {
         match &mut self.transport {
-            Transport::Process { stdin, .. } => *stdin = None,
-            Transport::Socket { stream, write_open } => {
+            Transport::Process { state, .. } => state.close_stdin(),
+            Transport::Socket {
+                stream, write_open, ..
+            } => {
                 if *write_open {
                     let _ = stream.shutdown(Shutdown::Write);
                     *write_open = false;
@@ -271,10 +326,13 @@ impl ChildPipe {
     /// Returns the kill error.
     pub fn kill(&mut self) -> io::Result<()> {
         match &mut self.transport {
-            Transport::Process { child, .. } => child
-                .as_mut()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "child already released"))?
-                .kill(),
+            Transport::Process { state, .. } => match state {
+                ProcessState::Running { child, .. } => child.kill(),
+                ProcessState::Reaped { .. } | ProcessState::Detached { .. } => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "child already released",
+                )),
+            },
             Transport::Socket { stream, .. } => match stream.shutdown(Shutdown::Both) {
                 Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
                 other => other,
@@ -287,7 +345,7 @@ impl ChildPipe {
     #[must_use]
     pub fn pid(&self) -> u32 {
         match &self.transport {
-            Transport::Process { pid, .. } => *pid,
+            Transport::Process { state, .. } => state.pid(),
             Transport::Socket { .. } => 0,
         }
     }
@@ -299,7 +357,7 @@ impl ChildPipe {
     /// Returns the error from duplicating the socket descriptor.
     pub fn kill_handle(&self) -> io::Result<KillHandle> {
         match &self.transport {
-            Transport::Process { pid, .. } => Ok(KillHandle::Process(*pid)),
+            Transport::Process { state, .. } => Ok(KillHandle::Process(state.pid())),
             Transport::Socket { stream, .. } => Ok(KillHandle::Socket(stream.try_clone()?)),
         }
     }
@@ -344,86 +402,100 @@ impl ChildPipe {
     /// Returns the `try_wait` error, or `NotFound` after an earlier successful reap.
     pub fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
         self.close_stdin();
-        if self.reaped {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "child already reaped",
-            ));
-        }
-        let status = match &mut self.transport {
-            Transport::Socket { .. } => ExitStatus::from_raw(0),
-            Transport::Process { child, .. } => {
-                let child = child.as_mut().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "child already released")
-                })?;
-                match child.try_wait()? {
-                    Some(status) => status,
-                    None => return Ok(None),
+        match &mut self.transport {
+            Transport::Socket { reaped, .. } => {
+                if *reaped {
+                    return Err(already_reaped());
                 }
+                *reaped = true;
+                count_wait();
+                Ok(Some(ExitStatus::from_raw(0)))
             }
-        };
-        self.reaped = true;
-        WAIT_CALLS.with(|count| count.set(count.get() + 1));
-        Ok(Some(status))
+            Transport::Process { state, .. } => {
+                let ProcessState::Running { child, pid, .. } = state else {
+                    return Err(already_reaped());
+                };
+                let Some(status) = child.try_wait()? else {
+                    return Ok(None);
+                };
+                let pid = *pid;
+                *state = ProcessState::Reaped { pid };
+                count_wait();
+                Ok(Some(status))
+            }
+        }
     }
 
     /// [`wait`](Self::wait) with an explicit deadline.
     fn wait_within(&mut self, limit: Duration) -> io::Result<ExitStatus> {
         self.close_stdin();
-        if self.reaped {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "child already reaped",
-            ));
-        }
-        let status = match &mut self.transport {
-            Transport::Socket { .. } => ExitStatus::from_raw(0),
-            Transport::Process { child, pid, .. } => {
+        match &mut self.transport {
+            Transport::Socket { reaped, .. } => {
+                if *reaped {
+                    return Err(already_reaped());
+                }
+                *reaped = true;
+                count_wait();
+                Ok(ExitStatus::from_raw(0))
+            }
+            Transport::Process { state, .. } => {
+                let ProcessState::Running {
+                    child, pid, pidfd, ..
+                } = state
+                else {
+                    return Err(already_reaped());
+                };
                 let deadline = Instant::now() + limit;
-                let child = child.as_mut().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "child already released")
-                })?;
                 // The child is still unreaped here, so the pid cannot have been recycled.
-                let pid_fd = pidfd::usable(pidfd::open(*pid));
-                let kernel_waited = pid_fd.as_ref().is_some_and(|fd| {
+                if pidfd.is_none() {
+                    *pidfd = pidfd::usable(pidfd::open(*pid));
+                }
+                let kernel_waited = pidfd.as_ref().is_some_and(|fd| {
                     let left = deadline.saturating_duration_since(Instant::now());
                     pidfd::wait_readable(fd.as_fd(), left).is_ok()
                 });
-                if kernel_waited {
+                let status = if kernel_waited {
                     // Exited, or the deadline passed; one try_wait decides which.
                     match child.try_wait()? {
                         Some(status) => status,
-                        None => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "child still running at the wait deadline; not killed",
-                            ));
-                        }
+                        None => return Err(wait_timed_out()),
                     }
                 } else {
                     loop {
                         match child.try_wait()? {
                             Some(status) => break status,
                             None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
-                            None => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "child still running at the wait deadline; not killed",
-                                ));
-                            }
+                            None => return Err(wait_timed_out()),
                         }
                     }
-                }
+                };
+                let pid = *pid;
+                *state = ProcessState::Reaped { pid };
+                count_wait();
+                Ok(status)
             }
-        };
-        self.reaped = true;
-        WAIT_CALLS.with(|count| count.set(count.get() + 1));
-        Ok(status)
+        }
     }
 }
 
 fn stdin_closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "child stdin closed")
+}
+
+fn already_reaped() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "child already reaped")
+}
+
+fn wait_timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "child still running at the wait deadline; not killed",
+    )
+}
+
+/// Records one successful wait, including the synthetic socket wait and drops' reaps.
+fn count_wait() {
+    WAIT_CALLS.with(|count| count.set(count.get() + 1));
 }
 
 /// How long a socket write may wait for room once part of a line is on the wire.
@@ -495,35 +567,53 @@ impl Drop for ChildPipe {
     /// Never blocks. A child that already exited is reaped here; a running child is handed to a
     /// detached reaper, which kills and reaps it after [`REAPER_GRACE`]. A socket is closed.
     fn drop(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.close_stdin();
-        let Transport::Process { child, .. } = &mut self.transport else {
+        let Transport::Process { state, .. } = &mut self.transport else {
             return;
         };
-        let Some(mut child) = child.take() else {
+        // Move the owned handles out so the reaper thread, not `&mut self`, owns them.
+        let pid = state.pid();
+        let running = std::mem::replace(state, ProcessState::Reaped { pid });
+        let ProcessState::Running {
+            mut child,
+            pid,
+            stdin,
+            pidfd,
+        } = running
+        else {
             return;
         };
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            detach_reaper(child, REAPER_GRACE);
+        drop(stdin);
+        drop(pidfd);
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
+        let reaper = detach_reaper(child, REAPER_GRACE);
+        *state = ProcessState::Detached {
+            pid,
+            _reaper: reaper,
+        };
     }
 }
 
 /// Hands a still-running child to one detached thread. The thread polls until the child exits or
 /// `grace` passes, then kills it and reaps it. The caller never blocks.
-fn detach_reaper(child: Child, grace: Duration) {
+///
+/// Returns the reaper owner, which callers detach by dropping; nothing joins it.
+fn detach_reaper(child: Child, grace: Duration) -> Reaper {
     let pid = child.id();
     // Opened before the thread starts: the child is still unreaped, so the pid is still ours.
     let pid_fd = pidfd::usable(pidfd::open(pid));
     let spawned = thread::Builder::new()
         .name("child-reaper".into())
         .spawn(move || reap_or_kill(child, grace, pid_fd));
-    if spawned.is_err() {
-        // No thread could be started, so the child cannot be reaped here. Kill it at least, so it
-        // does not outlive the pipe; it stays a zombie until the process exits.
-        let _ = ChildPipe::kill_pid(pid);
+    match spawned {
+        Ok(handle) => Reaper(Some(handle)),
+        Err(_) => {
+            // No thread could be started, so the child cannot be reaped here. Kill it at least, so
+            // it does not outlive the pipe; it stays a zombie until the process exits.
+            let _ = ChildPipe::kill_pid(pid);
+            Reaper(None)
+        }
     }
 }
 
