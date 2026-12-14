@@ -415,6 +415,54 @@ impl CatalogRefresh {
         }
         Ok(Arc::clone(view.as_ref().expect("catalog view initialized")))
     }
+
+    /// Drops parsed entries under a changed path and forces the next `view` to rescan.
+    /// `inputs = None` is what makes a change that parses to nothing new (a new file in a
+    /// root, a deleted shadowed file) visible despite unchanged parsed entries.
+    fn invalidate_watch(&mut self, event: CatalogWatchInvalidation<'_>) {
+        match event {
+            CatalogWatchInvalidation::Paths([]) => return,
+            CatalogWatchInvalidation::Paths(paths) => {
+                self.parsed
+                    .retain(|_, entry| !paths.iter().any(|path| entry.path.starts_with(path)));
+            }
+            CatalogWatchInvalidation::Overflow => self.parsed.clear(),
+        }
+        self.inputs = None;
+    }
+
+    /// [`Self::invalidate_watch`] for a cached root set this invalidation did not originate
+    /// from. A batch that merely names a path inside one of `roots` must expire the set
+    /// even when no parsed entry sits under the path yet (a newly created `.desktop`
+    /// file), and a batch naming an ancestor of a root (a renamed parent directory)
+    /// expires it too; `Path::starts_with` is componentwise, so a sibling sharing a
+    /// string prefix never matches. Untouched sets keep their stamps and parsed entries.
+    fn invalidate_watch_for_roots(
+        &mut self,
+        event: CatalogWatchInvalidation<'_>,
+        roots: &[PathBuf],
+    ) {
+        match event {
+            CatalogWatchInvalidation::Paths([]) => return,
+            CatalogWatchInvalidation::Paths(paths) => {
+                let touched = paths.iter().any(|path| {
+                    roots
+                        .iter()
+                        .any(|root| path.starts_with(root) || root.starts_with(path))
+                });
+                if !touched
+                    && !self
+                        .parsed
+                        .values()
+                        .any(|entry| paths.iter().any(|path| entry.path.starts_with(path)))
+                {
+                    return;
+                }
+            }
+            CatalogWatchInvalidation::Overflow => {}
+        }
+        self.invalidate_watch(event);
+    }
 }
 
 fn path_stamp(path: &Path) -> PathStamp {
@@ -795,18 +843,40 @@ impl SharedApplicationCatalog {
 
     /// Marks a watcher batch dirty for the next refresh. Readers keep their old snapshot
     /// until a successful refresh publishes a new one.
+    ///
+    /// The batch also expires every other cached root set it touches: this catalog's
+    /// refresh is the discovery-cache entry only for the process-wide shared catalog, so
+    /// a standalone catalog (or a batch naming a root set `discover`/`from_dirs_shared`
+    /// cached separately) would otherwise leave that entry's parsed files and stamps
+    /// trusted until its revalidation window lapses. Root sets absent from the cache map
+    /// need no expiry — the next `discovery_cache_for` builds a fresh refresh that
+    /// rescans — and this never inserts one, so LRU order is untouched.
     pub fn invalidate_from_watch(&self, event: CatalogWatchInvalidation<'_>) {
-        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
-        match event {
-            CatalogWatchInvalidation::Paths([]) => return,
-            CatalogWatchInvalidation::Paths(paths) => {
-                refresh
-                    .parsed
-                    .retain(|_, entry| !paths.iter().any(|path| entry.path.starts_with(path)));
-            }
-            CatalogWatchInvalidation::Overflow => refresh.parsed.clear(),
+        if let CatalogWatchInvalidation::Paths([]) = event {
+            return;
         }
-        refresh.inputs = None;
+        self.refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_watch(event);
+        // Snapshot the cached root sets after dropping `self.refresh`, so the
+        // map -> refresh lock order used everywhere else is never inverted.
+        let cached: Vec<(Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>)> = {
+            let caches = discovery_caches()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            caches
+                .iter()
+                .filter(|(_, refresh)| !Arc::ptr_eq(refresh, &self.refresh))
+                .map(|(dirs, refresh)| (dirs.clone(), Arc::clone(refresh)))
+                .collect()
+        };
+        for (dirs, refresh) in &cached {
+            refresh
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_watch_for_roots(event, dirs);
+        }
     }
 
     fn refresh(&self, dirs: &[PathBuf], force: bool) -> FlameResult<CatalogDelta> {
