@@ -463,6 +463,9 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// The WM's copy of each managed client's `_NET_WM_STATE` list. Focus toggles edit it instead
     /// of reading the property; every WM writer stores its result here.
     net_wm_state_cache: RefCell<HashMap<Window, Vec<Atom>>>,
+    /// Last `_NET_WM_WINDOW_TYPE` list observed per client, seeded at map time;
+    /// a `PropertyNotify` whose fresh read equals it skips snapshot invalidation.
+    net_wm_window_type_cache: RefCell<HashMap<Window, Vec<Atom>>>,
     /// Last `_NET_CLIENT_LIST` and `_NET_CLIENT_LIST_STACKING` pair published; skips identical re-publishes.
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
     /// Last wallpaper layout published on the root; skips identical re-publishes.

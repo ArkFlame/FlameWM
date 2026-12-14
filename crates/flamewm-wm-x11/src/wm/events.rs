@@ -7,12 +7,6 @@ thread_local! {
     /// One publish writes both `_NET_NUMBER_OF_DESKTOPS` and `_NET_DESKTOP_NAMES`,
     /// so the pair reconciles once at the batch boundary.
     static WORKSPACE_METADATA_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Last `_NET_WM_WINDOW_TYPE` list observed per managed client, seeded at map
-    /// time; a `PropertyNotify` whose fresh read equals it skips the snapshot
-    /// invalidation. Entries are dropped on `DestroyNotify` in this file.
-    static NET_WM_WINDOW_TYPE_CACHE: std::cell::RefCell<
-        std::collections::HashMap<Window, Vec<Atom>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
@@ -42,9 +36,9 @@ impl<C: Connection> Wm<'_, C> {
             Event::MapRequest(event) => self.handle_map_request(event)?,
             Event::ConfigureRequest(event) => self.handle_configure_request(event)?,
             Event::DestroyNotify(event) => {
-                NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
-                    cache.borrow_mut().remove(&event.window);
-                });
+                self.net_wm_window_type_cache
+                    .borrow_mut()
+                    .remove(&event.window);
                 self.popup_windows.remove(&event.window);
                 if self.dock_struts.remove(&event.window).is_some() {
                     self.changes.panels = true;
@@ -533,9 +527,9 @@ impl<C: Connection> Wm<'_, C> {
             .value32()
             .map_or_else(Vec::new, Iterator::collect);
         let geometry = geometry_cookie.reply()?;
-        NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
-            cache.borrow_mut().insert(event.window, types.clone());
-        });
+        self.net_wm_window_type_cache
+            .borrow_mut()
+            .insert(event.window, types.clone());
         let kind = classify(&self.atoms, &types, override_redirect);
         match kind {
             WindowKind::Popup => {
@@ -753,16 +747,15 @@ impl<C: Connection> Wm<'_, C> {
         }
         if atom == self.atoms.net_wm_window_type && self.clients.contains_key(&window) {
             let fresh = self.window_types(window)?;
-            let unchanged = NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
-                cache
-                    .borrow()
-                    .get(&window)
-                    .is_some_and(|cached| cached == &fresh)
-            });
+            let unchanged = self
+                .net_wm_window_type_cache
+                .borrow()
+                .get(&window)
+                .is_some_and(|cached| cached == &fresh);
             if !unchanged {
-                NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
-                    cache.borrow_mut().insert(window, fresh);
-                });
+                self.net_wm_window_type_cache
+                    .borrow_mut()
+                    .insert(window, fresh);
                 self.mark_windows();
             }
         }

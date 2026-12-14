@@ -766,6 +766,7 @@ impl<C: Connection> Wm<'_, C> {
         self.deferred_icon_jobs.remove(&window);
         self.frame_extents_published.remove(&window);
         self.net_wm_state_cache.borrow_mut().remove(&window);
+        self.net_wm_window_type_cache.borrow_mut().remove(&window);
         for requesters in self.icon_requests.values_mut() {
             requesters.retain(|(id, _)| *id != window);
         }
