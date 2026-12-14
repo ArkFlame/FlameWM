@@ -615,6 +615,21 @@ struct PathIndex {
 /// mid-session is seen by TryExec without a PATH change. Matches the terminal PATH stamp TTL.
 const PATH_INDEX_TTL: Duration = Duration::from_secs(2);
 
+/// The single PATH interpretation shared by the index prefilter and the
+/// confirming probe, so they can never disagree on a directory: `split_paths`
+/// on the raw `OsStr` (no lossy UTF-8 conversion, which would corrupt
+/// non-UTF-8 directory names), with empty components meaning the current
+/// directory (standard `execvp`).
+fn normalized_path_dirs(paths: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(paths).map(|dir| {
+        if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        }
+    })
+}
+
 fn path_names(paths: &OsStr) -> Arc<PathIndex> {
     type Snapshots = HashMap<OsString, (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
     static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
@@ -640,11 +655,7 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
     // snapshot, but each publishes one identical Arc through the OnceLock.
     let build = || {
         let mut index = PathIndex::default();
-        // Same lossy colon split as the previous per-candidate probe. Empty
-        // PATH components mean the current directory (standard `execvp`).
-        for directory in paths.to_string_lossy().split(':').map(|directory| {
-            if directory.is_empty() { "." } else { directory }
-        }) {
+        for directory in normalized_path_dirs(paths) {
             let Ok(read) = fs::read_dir(directory) else {
                 continue;
             };
@@ -678,11 +689,16 @@ pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
         return false;
     }
     if program.contains('/') {
+        // Resolved against the process cwd, matching how the launcher itself
+        // would exec a relative path; the .desktop file's directory is not used.
         return is_executable_file(Path::new(program));
     }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
+    // Read at call time (not cached at catalog load); the index snapshot is
+    // keyed by this value, so a mid-session PATH change selects a new snapshot.
+    // An unset PATH falls back to the `execvp` default, mirroring how a bare
+    // program would actually be launched.
+    let paths =
+        std::env::var_os("PATH").unwrap_or_else(|| OsStr::new("/bin:/usr/bin").to_os_string());
     try_exec_in(&paths, program)
 }
 
@@ -698,15 +714,7 @@ fn try_exec_in(paths: &OsStr, program: &str) -> bool {
     let name = OsStr::new(program);
     // The index only prefilters misses; a candidate name is confirmed by probing PATH in order.
     (index.files.contains(name) || index.links.contains(name))
-        && std::env::split_paths(paths)
-            .map(|dir| {
-                if dir.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    dir
-                }
-            })
-            .any(|dir| is_executable_file(&dir.join(name)))
+        && normalized_path_dirs(paths).any(|dir| is_executable_file(&dir.join(name)))
 }
 
 #[cfg(test)]
