@@ -417,6 +417,10 @@ impl WatcherState {
                         );
                     }
                     self.registry.set_props(&key, item);
+                    // The snapshot now holds the new keys (or none, if the item vanished), so
+                    // pruning here drops the replaced icons while keeping every key any item
+                    // still references.
+                    self.prune_icons();
                 }
             }
             Some(Pending::Owner(key)) => {
@@ -495,6 +499,19 @@ impl WatcherState {
         self.layouts.retain(|key, _| registry.get(key).is_some());
         self.iconless_reported
             .retain(|key| registry.get(key).is_some());
+        self.prune_icons();
+    }
+
+    /// Drops cached icons no registered item's snapshot references. Content keys are shared by
+    /// items with identical pixmaps, so the live set is the union over every item: a key stays
+    /// while at least one owner holds it, and only fully unreferenced entries are released.
+    fn prune_icons(&mut self) {
+        let live: BTreeSet<IconCacheKey> = self
+            .registry
+            .items()
+            .flat_map(|(_, item)| item.props.icon_pixmaps.iter().copied())
+            .collect();
+        self.icons.retain_keys(&live);
     }
 
     /// Queues a signal-driven refresh. Repeated signals for one item union their refreshes.

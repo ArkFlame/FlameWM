@@ -5,7 +5,7 @@
 //! Here the key is a stable content fingerprint of an [`IconPixmap`] rather than an
 //! "address/serial" string, so identical icons from different items share one entry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::item::IconPixmap;
 
@@ -207,6 +207,26 @@ impl IconCache {
         let pixmap = self.remove_slot(key)?;
         self.bytes = self.bytes.saturating_sub(entry_cost(&pixmap));
         Some(pixmap)
+    }
+
+    /// Drops every retained icon not in `live`, keeping the byte total and recency order exact.
+    ///
+    /// Keys are content fingerprints, so one entry can be referenced by several items; `live`
+    /// is the union of every registered item's keys, so a shared entry survives while any owner
+    /// remains. Mirrors [`Self::take`] per removed key instead of rebuilding the maps, so the
+    /// budget accounting cannot drift.
+    pub fn retain_keys(&mut self, live: &BTreeSet<IconCacheKey>) {
+        let stale: Vec<IconCacheKey> = self
+            .entries
+            .keys()
+            .filter(|key| !live.contains(key))
+            .copied()
+            .collect();
+        for key in stale {
+            if let Some(pixmap) = self.remove_slot(&key) {
+                self.bytes = self.bytes.saturating_sub(entry_cost(&pixmap));
+            }
+        }
     }
 
     /// Drops every retained icon and resets the byte total.
