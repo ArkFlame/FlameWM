@@ -328,7 +328,45 @@ impl RunCache {
         // Lines a scroll let this update reuse from the previous frame, 0 when it rebuilt every row.
         let mut reused = 0;
         if !key_matches || self.rows.len() != rows {
-            if offset_only
+            // A view offset change and a scroll can arrive in the same frame (the user scrolls while output
+            // arrives). Both only move the window, so the net move `top - old` folds the offset delta and the
+            // scroll shift together and the rows rotate by it when the windows still overlap. A shift of a full
+            // screen or more keeps the full rebuild: the history-crossing rule below assumes the shift stayed
+            // inside the window. A drop renumbers the lines, so it also keeps the full rebuild.
+            let combined = offset_only
+                && all_dirty
+                && shift > 0
+                && shift < rows
+                && self.rows.len() == rows
+                && self.drops == drops;
+            if combined && let Some(old) = self.top {
+                let moved = top.abs_diff(old);
+                if moved < rows {
+                    if top >= old {
+                        self.rows.rotate_left(moved);
+                        stale[rows - moved..].fill(true);
+                        reused = moved;
+                    } else {
+                        self.rows.rotate_right(moved);
+                        stale[..moved].fill(true);
+                    }
+                    // Same boundary as the scroll case: a line that was live last frame and is scrollback now
+                    // decodes shorter, so exactly those reused rows are rebuilt too.
+                    let history = screen.scrollback_len();
+                    let old_history = history.saturating_sub(shift);
+                    for (row, slot) in stale.iter_mut().enumerate() {
+                        if !*slot {
+                            let index = top + row;
+                            if index >= old_history && index < history {
+                                *slot = true;
+                            }
+                        }
+                    }
+                } else {
+                    stale.fill(true);
+                    partial = false;
+                }
+            } else if offset_only
                 && !all_dirty
                 && self.rows.len() == rows
                 && self.drops == drops
