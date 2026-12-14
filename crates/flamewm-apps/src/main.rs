@@ -23,6 +23,18 @@ const APPLICATIONS: [&str; 9] = [
     "flamefetch",
 ];
 
+/// Reports a hosted application's startup error under its executable name and maps the result to
+/// the process exit code, exactly as each standalone binary did.
+fn exit_on_error(application: &str, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{application}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let invoked = std::env::args_os()
         .next()
@@ -45,24 +57,16 @@ fn main() -> ExitCode {
         "flamewm-shell" => flamewm_shell::entry::main(),
         "flamewm-terminal" => flamewm_terminal::entry::main(),
         "flamewm-explorer" => flamewm_explorer::entry::main(),
-        "flamewm-finder" => {
-            if let Err(error) = flamewm_finder::run() {
-                eprintln!("flamewm-finder: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
+        "flamewm-finder" => return exit_on_error("flamewm-finder", flamewm_finder::run()),
         "flamewm-settings" => flamewm_settings::entry::main(),
         "flamefetch" => {
-            if let Err(error) = flamewm_terminal::fetch::cli_main(std::env::args().skip(1)) {
-                eprintln!("flamefetch: {error}");
-                return ExitCode::FAILURE;
-            }
+            return exit_on_error(
+                "flamefetch",
+                flamewm_terminal::fetch::cli_main(std::env::args().skip(1)),
+            );
         }
         "flamewm-task-manager" => {
-            if let Err(error) = flamewm_task_manager::run() {
-                eprintln!("flamewm-task-manager: {error}");
-                return ExitCode::FAILURE;
-            }
+            return exit_on_error("flamewm-task-manager", flamewm_task_manager::run());
         }
         _ => {
             eprintln!(
