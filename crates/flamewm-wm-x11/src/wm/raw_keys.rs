@@ -587,11 +587,27 @@ impl<C: Connection> Wm<'_, C> {
     /// True when another client holds the keyboard. Probes with a grab that is released at once
     /// when nobody holds it, so it never leaves a grab behind.
     pub(super) fn keyboard_grabbed_by_other(&self) -> Result<bool, ReplyError> {
+        // The raw feed dispatches escape chords and switcher commits without checking
+        // `kbd_grab`, so this probe is reachable during a keyboard move/resize grab. A
+        // same-client grab reports SUCCESS, and ungrab below would then release the WM's own
+        // grab while `kbd_grab` stayed `Some`: the keyboard is held by us, not another client.
+        if self.kbd_grab.is_some() {
+            return Ok(false);
+        }
         let root = self.screen().root;
-        let reply = self
+        let reply = match self
             .conn
             .grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
-            .reply()?;
+            .reply()
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                // A lost reply does not prove the grab was refused: release it if it was
+                // granted. With no active grab this is a no-op.
+                let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+                return Err(error);
+            }
+        };
         if u8::from(reply.status) == u8::from(GrabStatus::SUCCESS) {
             self.conn.ungrab_keyboard(CURRENT_TIME)?;
             return Ok(false);
