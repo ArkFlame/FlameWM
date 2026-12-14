@@ -674,10 +674,9 @@ impl SurfaceRuntime {
 
     /// Current document scale used to translate surface-local action points to device pixels.
     pub fn surface_ui_scale(&mut self, surface: SurfaceHandle) -> Result<f32, UiBackendError> {
-        self.controller
-            .document_mut(surface.0)
-            .map(|document| document.ui_scale())
-            .map_err(UiBackendError::Document)
+        // Via `document_mut` (not the controller directly) so a dead-surface
+        // proof also prunes this surface's mirrors, as in `retained_device_size`.
+        Ok(self.document_mut(surface)?.ui_scale())
     }
 
     /// Retained-live node rect in root space (native origin + scaled box).
