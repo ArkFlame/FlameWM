@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::os::fd::RawFd;
 
 use flamewm_render_core::RuntimeDocument;
@@ -118,9 +117,6 @@ impl From<String> for UiBackendError {
 
 pub struct SurfaceRuntime {
     pub(crate) controller: SurfaceController,
-    /// Retained scroll offsets keyed by (surface, node identity). Survives
-    /// relayout; pruned when nodes disappear.
-    scroll_offsets: HashMap<(u64, u32), flamewm_render_core::ScrollState>,
     /// Last geometry forwarded per surface, so an unchanged move/resize request
     /// is not re-sent to the native owner.
     requested_geometry: HashMap<u64, (i32, i32, u32, u32)>,
@@ -139,7 +135,6 @@ impl SurfaceRuntime {
     pub fn new() -> Result<Self, UiBackendError> {
         Ok(Self {
             controller: SurfaceController::new().map_err(UiBackendError::Renderer)?,
-            scroll_offsets: HashMap::new(),
             requested_geometry: HashMap::new(),
             layout_memos: HashMap::new(),
         })
@@ -415,8 +410,6 @@ impl SurfaceRuntime {
     pub fn destroy(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
         self.controller.destroy_surface(surface.0)?;
         // The id is never queried again: drop its runtime mirrors.
-        self.scroll_offsets
-            .retain(|(id, _), _| *id != surface.0.get());
         self.requested_geometry.remove(&surface.0.get());
         self.layout_memos.remove(&surface.0.get());
         Ok(())
@@ -574,78 +567,6 @@ impl SurfaceRuntime {
         self.controller
             .document_mut(surface.0)
             .map_err(UiBackendError::Document)
-    }
-
-    /// Retained scroll offset for one node: render-owned document state is
-    /// the authority; the runtime mirror only seeds drag math.
-    #[must_use]
-    pub fn scroll_offset(
-        &self,
-        surface: SurfaceHandle,
-        node: u32,
-    ) -> flamewm_render_core::ScrollState {
-        self.scroll_offsets
-            .get(&(surface.0.get(), node))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Apply a semantic scroll delta (wheel ticks, keyboard, programmatic)
-    /// to the render-owned retained offset, clamped to [0, max]. Marks the
-    /// document Full so `redraw_dirty` coalesces the frame. A destroyed or
-    /// unknown surface propagates its error and seeds no mirror entry: a
-    /// clamped delta-from-zero would otherwise masquerade as a retained
-    /// offset for a dead surface.
-    pub fn apply_scroll_delta(
-        &mut self,
-        surface: SurfaceHandle,
-        node: u32,
-        delta: flamewm_render_core::ScrollDelta,
-        max_x: f32,
-        max_y: f32,
-    ) -> Result<flamewm_render_core::ScrollState, UiBackendError> {
-        let next = {
-            let document = self.document_mut(surface)?;
-            document.apply_scroll_delta(node, delta, (max_x, max_y))
-        };
-        self.remember_scroll_offset((surface.0.get(), node), next);
-        Ok(next)
-    }
-
-    /// One hash lookup instead of a get followed by an insert: an occupied
-    /// entry updates in place, and a vacant default offset stays unallocated.
-    fn remember_scroll_offset(&mut self, key: (u64, u32), next: flamewm_render_core::ScrollState) {
-        match self.scroll_offsets.entry(key) {
-            Entry::Occupied(mut slot) => {
-                if *slot.get() != next {
-                    slot.insert(next);
-                }
-            }
-            Entry::Vacant(slot) => {
-                if next != flamewm_render_core::ScrollState::default() {
-                    slot.insert(next);
-                }
-            }
-        }
-    }
-
-    /// Set a retained offset directly (thumb drag target). Render-owned.
-    /// A destroyed or unknown surface propagates its error and seeds no
-    /// mirror entry, as in `apply_scroll_delta`.
-    pub fn set_scroll_offset(
-        &mut self,
-        surface: SurfaceHandle,
-        node: u32,
-        offset: flamewm_render_core::ScrollState,
-        max_x: f32,
-        max_y: f32,
-    ) -> Result<flamewm_render_core::ScrollState, UiBackendError> {
-        let next = {
-            let document = self.document_mut(surface)?;
-            document.set_scroll_offset(node, offset, (max_x, max_y))
-        };
-        self.remember_scroll_offset((surface.0.get(), node), next);
-        Ok(next)
     }
 
     /// Retained-live device size from the native owner, if the surface exists.
