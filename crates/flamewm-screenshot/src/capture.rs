@@ -295,6 +295,23 @@ impl Channels {
                 eight_bit[index] = max == 0xff;
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            for value in 0..=31u32 {
+                debug_assert_eq!(
+                    u64::from((value * 527 + 23) >> 6),
+                    (u64::from(value) * 255 + 15) / 31,
+                    "5-bit scaling identity failed for {value}"
+                );
+            }
+            for value in 0..=63u32 {
+                debug_assert_eq!(
+                    u64::from((value * 259 + 33) >> 6),
+                    (u64::from(value) * 255 + 31) / 63,
+                    "6-bit scaling identity failed for {value}"
+                );
+            }
+        }
         Self {
             masks,
             shifts,
@@ -321,7 +338,11 @@ impl Channels {
             0
         } else {
             let shifted = (value & mask) >> self.shifts[channel];
-            ((u64::from(shifted) * 255 + self.halves[channel]) / self.maxes[channel]) as u8
+            match self.maxes[channel] {
+                31 => ((shifted * 527 + 23) >> 6) as u8,
+                63 => ((shifted * 259 + 33) >> 6) as u8,
+                max => ((u64::from(shifted) * 255 + self.halves[channel]) / max) as u8,
+            }
         }
     }
 }
