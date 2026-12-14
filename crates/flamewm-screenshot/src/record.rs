@@ -79,6 +79,45 @@ impl Drop for PermitGuard {
     }
 }
 
+/// Frame bytes are handed to the sink in bounded chunks so `stop` is re-checked between
+/// chunks instead of only between frames: a single `write_all` of a whole frame strands
+/// shutdown for as long as the sink stalls. Returns `Ok(false)` when `stop` ended the frame
+/// mid-write; the caller drops that frame uncounted, exactly like a stop seen before writing.
+/// A sink that accepts nothing for five seconds fails with `TimedOut`, matching
+/// `EncoderInput`'s stall bound for non-blocking sinks that surface `WouldBlock`. A blocking
+/// sink can still park inside one chunk `write` indefinitely; bounding that case needs a
+/// pollable non-blocking sink from the caller, which the `dyn Write` API cannot express.
+fn write_frame(sink: &mut dyn Write, mut bytes: &[u8], stop: &AtomicBool) -> io::Result<bool> {
+    const CHUNK: usize = 64 * 1024;
+    const STALL: Duration = Duration::from_secs(5);
+    let mut last_progress = Instant::now();
+    while !bytes.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let chunk = &bytes[..bytes.len().min(CHUNK)];
+        match sink.write(chunk) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                bytes = &bytes[n..];
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if last_progress.elapsed() >= STALL {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "encoder write stalled",
+                    ));
+                }
+                thread::park_timeout(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 /// Records for `duration` (or until `stop` is set) at `fps`. `make_source` runs on the worker
 /// thread, so a source may own a non-`Send` resource such as an X connection.
 pub fn run<S, F>(
@@ -190,9 +229,15 @@ where
             // The slot is free as soon as the writer takes the frame; hand the permit back
             // before writing so one frame can be captured while this one is being encoded.
             permits.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = sink.write_all(&frame.rgba) {
-                write_error = Some(format!("encoder write failed: {e}"));
-                break;
+            match write_frame(sink, &frame.rgba, stop) {
+                // Stop landed mid-frame: drop the partial frame uncounted and unrecycled,
+                // matching the stop break above; the worker exits on the same flag.
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => {
+                    write_error = Some(format!("encoder write failed: {e}"));
+                    break;
+                }
             }
             written += 1;
             // Encoding is done with the pixels. Never block here: a full return channel drops
