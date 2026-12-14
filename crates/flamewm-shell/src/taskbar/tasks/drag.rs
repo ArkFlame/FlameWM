@@ -55,9 +55,20 @@ impl TaskDrag {
         }
     }
 
+    /// Press position along the strip axis.
+    #[must_use]
+    pub const fn origin(&self) -> f32 {
+        self.origin
+    }
+
     /// Returns true once the gesture is a drag. `pos` is along the strip axis.
     pub fn motion(&mut self, pos: f32) -> bool {
-        if !self.dragging && (pos - self.origin).abs() > DRAG_THRESHOLD_PX {
+        self.motion_delta(pos - self.origin)
+    }
+
+    /// [`Self::motion`] for a caller that already computed `pos - origin`.
+    pub fn motion_delta(&mut self, delta: f32) -> bool {
+        if !self.dragging && delta.abs() > DRAG_THRESHOLD_PX {
             self.dragging = true;
         }
         self.dragging
@@ -66,8 +77,14 @@ impl TaskDrag {
     /// Final insertion index for a pointer at `pos` along the strip, clamped to the slot range.
     #[must_use]
     pub fn target(&self, pos: f32, slot_count: usize) -> usize {
+        self.target_delta(pos - self.origin, slot_count)
+    }
+
+    /// [`Self::target`] for a caller that already computed `pos - origin`.
+    #[must_use]
+    pub fn target_delta(&self, delta: f32, slot_count: usize) -> usize {
         let last = slot_count.saturating_sub(1);
-        let shift = ((pos - self.origin) / SLOT_PITCH_PX).round();
+        let shift = (delta / SLOT_PITCH_PX).round();
         (self.source as f32 + shift).clamp(0.0, last as f32) as usize
     }
 

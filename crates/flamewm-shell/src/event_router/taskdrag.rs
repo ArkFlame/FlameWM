@@ -104,11 +104,12 @@ impl ShellLoop {
             ActionPhase::Motion => {
                 // Every pointer motion lands here; the slot count (a full visual-state build)
                 // is resolved once per drag and reused by every later motion.
-                let (vertical, pos, dragging) = match self.task_drag.as_mut() {
+                let (vertical, delta, dragging) = match self.task_drag.as_mut() {
                     Some(drag) => {
                         let vertical = drag.is_vertical();
                         let pos = along_strip(vertical, event.action.x, event.action.y);
-                        (vertical, pos, drag.motion(pos))
+                        let delta = pos - drag.origin();
+                        (vertical, delta, drag.motion_delta(delta))
                     }
                     None => return false,
                 };
@@ -123,7 +124,7 @@ impl ShellLoop {
                     let target = self
                         .task_drag
                         .as_ref()
-                        .map_or(0, |drag| drag.target(pos, count));
+                        .map_or(0, |drag| drag.target_delta(delta, count));
                     // Same-index motion is the common case: the marker for this
                     // target is already shown, so skip even the panel lookup in
                     // `set_task_insert_marker`. The output cannot have changed
