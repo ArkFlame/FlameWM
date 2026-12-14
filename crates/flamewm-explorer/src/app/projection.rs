@@ -1940,7 +1940,11 @@ impl ExplorerApp {
         {
             Some((thumb_top, thumb_len)) => {
                 doc.position("openwith-scroll-track", track_x, track_top)?;
-                doc.size("openwith-scroll-track", SCROLLBAR_TRACK_WIDTH, layout.apps_h)?;
+                doc.size(
+                    "openwith-scroll-track",
+                    SCROLLBAR_TRACK_WIDTH,
+                    layout.apps_h,
+                )?;
                 doc.visible("openwith-scroll-track", true)?;
                 doc.position(
                     "openwith-scroll-thumb",

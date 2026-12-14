@@ -24,6 +24,60 @@ fn chooser_visible(chooser: &OpenWithChooser) -> Vec<usize> {
     visible
 }
 
+/// Fixed chooser chrome heights, shared by projection and scrollbar hit-testing so the
+/// painted track and the clickable track are the same rectangle.
+pub(crate) const CHOOSER_HEADER_H: f32 = 92.0;
+pub(crate) const CHOOSER_PAGES_H: f32 = 35.0;
+pub(crate) const CHOOSER_ACTIONS_H: f32 = 85.0;
+const CHOOSER_ROW_H: f32 = 40.0;
+
+/// Window-space geometry of the chooser dialog and its app list area.
+pub(crate) struct ChooserLayout {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+    pub(crate) apps_h: f32,
+}
+
+/// Centres the chooser, sizes it to the rows on this page (40px rows, 2px gaps, 16px of list
+/// padding in explorer.css) and clamps it to the window so the sticky footer stays reachable
+/// at 520x420, 320x240 and high DPI.
+pub(crate) fn chooser_layout(
+    window: (f32, f32),
+    chooser: Option<&OpenWithChooser>,
+) -> ChooserLayout {
+    let visible_rows = chooser.map_or(CHOICE_ROWS, |chooser| {
+        chooser
+            .matching_count()
+            .saturating_sub(chooser.page * CHOICE_ROWS)
+            .min(CHOICE_ROWS)
+            .max(1)
+    }) as f32;
+    let desired_h = CHOOSER_HEADER_H
+        + CHOOSER_PAGES_H
+        + CHOOSER_ACTIONS_H
+        + 2.0
+        + 16.0
+        + visible_rows * CHOOSER_ROW_H
+        + (visible_rows - 1.0).max(0.0) * 2.0;
+    let w = 440f32.min(window.0 - 16.0).max(1.0);
+    let h = desired_h.min(window.1 - 16.0).max(1.0);
+    ChooserLayout {
+        x: ((window.0 - w) / 2.0).max(0.0),
+        y: ((window.1 - h) / 2.0).max(0.0),
+        w,
+        h,
+        apps_h: (h - 2.0 - CHOOSER_HEADER_H - CHOOSER_PAGES_H - CHOOSER_ACTIONS_H).max(0.0),
+    }
+}
+
+/// Thumb `(top, length)` for the chooser: one page is visible per viewport, so the track
+/// reflects pages rather than rows. `None` when every row fits on one page.
+pub(crate) fn chooser_thumb(track: f32, chooser: &OpenWithChooser) -> Option<(f32, f32)> {
+    scroll::thumb_geometry(track, chooser.page_count(), 1, chooser.page)
+}
+
 /// The focused slot when it is visible, else the first visible slot (`None` when no button shows).
 pub(crate) fn dialog_focus_slot(slots: &[Option<&str>; 4], wanted: usize) -> Option<usize> {
     if slots.get(wanted).is_some_and(Option::is_some) {
@@ -193,6 +247,60 @@ impl ExplorerApp {
     fn chooser_wheel(&mut self, dy: f32) {
         if dy != 0.0 {
             self.chooser_page_move(if dy < 0.0 { -1 } else { 1 });
+        }
+    }
+
+    /// Sets the chooser page and keeps the selection on it: a selection already on the page
+    /// stays, otherwise the first row of the page is selected. Pages are clamped.
+    fn chooser_set_page(&mut self, page: usize) {
+        let Some(chooser) = self.chooser.as_mut() else {
+            return;
+        };
+        let page = page.min(chooser.page_count().saturating_sub(1));
+        chooser.page = page;
+        let visible = chooser_visible(chooser);
+        let start = page * CHOICE_ROWS;
+        let on_page = chooser
+            .selected
+            .and_then(|selected| visible.iter().position(|&index| index == selected))
+            .is_some_and(|position| position / CHOICE_ROWS == page);
+        if !on_page {
+            chooser.selected = visible.get(start).copied();
+        }
+    }
+
+    /// Chooser scrollbar: thumb drag maps pixels to pages, a track click pages towards the
+    /// click. Both end in `chooser_set_page`, so the selection follows the painted page.
+    fn chooser_scrollbar_event(&mut self, action: &str, e: &UiActionEvent) {
+        let Some(chooser) = self.chooser.as_ref() else {
+            return;
+        };
+        let layout = chooser_layout(self.window, Some(chooser));
+        let total = chooser.page_count();
+        let page = chooser.page.min(total.saturating_sub(1));
+        let thumb = chooser_thumb(layout.apps_h, chooser);
+        let track_top = layout.y + 1.0 + CHOOSER_HEADER_H;
+        match e.phase {
+            UiActionPhase::Press if e.button == 1 && e.inside => {
+                if action == "thumb" {
+                    self.scroll_drag = Some((e.y, page));
+                } else if let Some((thumb_top, _)) = thumb {
+                    self.chooser_set_page(if e.y < track_top + thumb_top {
+                        page.saturating_sub(1)
+                    } else {
+                        (page + 1).min(total - 1)
+                    });
+                }
+            }
+            UiActionPhase::Motion => {
+                if let Some((start_y, start_page)) = self.scroll_drag {
+                    let target =
+                        scroll::drag_origin(layout.apps_h, total, 1, start_page, e.y - start_y);
+                    self.chooser_set_page(target);
+                }
+            }
+            UiActionPhase::Release => self.scroll_drag = None,
+            _ => {}
         }
     }
 
@@ -370,8 +478,12 @@ impl ExplorerApp {
             return;
         }
         if self.chooser_loading || self.chooser.is_some() {
-            // The chooser is modal: a wheel notch pages its bounded row list
-            // instead of scrolling the file list behind it.
+            // The chooser is modal: its scrollbar pages the bounded row list, and a
+            // wheel notch does the same instead of scrolling the file list behind it.
+            if let Some(kind) = action.strip_prefix("explorer.chooser.scroll.") {
+                self.chooser_scrollbar_event(kind, e);
+                return;
+            }
             if action == "scroll" {
                 let dy = e
                     .text

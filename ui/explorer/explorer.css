@@ -109,7 +109,7 @@ button:active { background:var(--pressed-fill); }
 /* Header dividers: 1px light overlay between cells, with a wider invisible grip centred on each line. */
 .col-sep { position:absolute; top:5px; width:1px; height:19px; background:var(--pressed-fill); }
 .col-grip { position:absolute; top:0px; width:8px; height:29px; }
-/* Minimal scrollbar on the list's right edge: drawn only while entries overflow (see scroll.rs). */
+/* Minimal scrollbar on the file list's and the chooser's right edge: drawn only while entries overflow (see scroll.rs). */
 .scroll-track { position:absolute; width:10px; background:transparent; }
 .scroll-thumb { position:absolute; width:6px; border-radius:3px; background:var(--hover-fill); }
 .scroll-thumb:hover { background:var(--rim); }
