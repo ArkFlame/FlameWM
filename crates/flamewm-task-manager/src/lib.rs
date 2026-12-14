@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
@@ -199,6 +199,11 @@ struct SamplerSpawn {
     gate: Arc<sample_gate::SampleGate>,
     hidden: Arc<AtomicBool>,
     unfocused: Arc<AtomicBool>,
+    /// Last failed-or-initial spawn attempt. The wake drain retries at most
+    /// once per `SAMPLE_INTERVAL`, so a burst of wake-readable events cannot
+    /// turn a thread-exhausted failure into a spawn-syscall storm. Dropped
+    /// with this state on a successful spawn, which resets the gate.
+    last_spawn_attempt: Option<Instant>,
 }
 
 pub fn run() -> Result<(), String> {
@@ -290,6 +295,7 @@ pub fn run() -> Result<(), String> {
         gate: worker_gate,
         hidden: worker_hidden,
         unfocused: worker_unfocused,
+        last_spawn_attempt: None,
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
         let sender = state.sender.clone();
@@ -465,6 +471,9 @@ pub fn run() -> Result<(), String> {
     // cell rather than a `OnceLock`, which cannot be re-armed after a successful spawn.
     let mut sampler_spawn = Some(spawn_state);
     let sampler_spawn_warned = Rc::new(Cell::new(false));
+    if let Some(state) = sampler_spawn.as_mut() {
+        state.last_spawn_attempt = Some(Instant::now());
+    }
     let worker = match spawn_sampler(sampler_spawn.as_ref().expect("spawn state just built")) {
         Ok(worker) => {
             sampler_spawn = None;
@@ -631,39 +640,50 @@ pub fn run() -> Result<(), String> {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
             // Bounded sampler respawn: while no spawn has ever succeeded, retry at
-            // most once per wake-drain invocation. Wake drains are driven only by
-            // the existing wake sources (the wake socket and settings fd readable
-            // events the reactor already polls); no timer or thread is added, so
-            // while unavailable the attempt rate is bounded by that wake rate and
-            // each attempt fails fast when threads are exhausted. Keeping the
-            // state only on failure preserves sampler-teardown disconnect
-            // detection, and a successful spawn re-arms the once-per-streak log.
+            // most once per `SAMPLE_INTERVAL`. Wake drains are driven only by the
+            // existing wake sources (the wake socket and settings fd readable
+            // events the reactor already polls; pointer/UI events take the event
+            // closure, not this drain), but those readable sources can still burst,
+            // so the attempt timestamp in the retained state gates retries without
+            // adding a timer or thread: a drain inside the interval restores the
+            // state untouched, and the next drain at or after it retries. Keeping
+            // the state only on failure preserves sampler-teardown disconnect
+            // detection, and a successful spawn drops it (resetting the gate) and
+            // re-arms the once-per-streak log.
             let sampler_missing = sampler_handle_wake.borrow().is_none();
             if sampler_missing {
                 let pending_state = sampler_spawn_wake.borrow_mut().take();
-                if let Some(state) = pending_state {
-                    match spawn_sampler(&state) {
-                        Ok(handle) => {
-                            *sampler_handle_wake.borrow_mut() = Some(handle);
-                            sampler_spawn_warned_wake.set(false);
-                            sampler_accepted_wake.set(false);
-                            if app.message == SAMPLER_UNAVAILABLE {
-                                app.message.clear();
-                                changed = true;
+                if let Some(mut state) = pending_state {
+                    let due = state
+                        .last_spawn_attempt
+                        .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
+                    if !due {
+                        *sampler_spawn_wake.borrow_mut() = Some(state);
+                    } else {
+                        state.last_spawn_attempt = Some(Instant::now());
+                        match spawn_sampler(&state) {
+                            Ok(handle) => {
+                                *sampler_handle_wake.borrow_mut() = Some(handle);
+                                sampler_spawn_warned_wake.set(false);
+                                sampler_accepted_wake.set(false);
+                                if app.message == SAMPLER_UNAVAILABLE {
+                                    app.message.clear();
+                                    changed = true;
+                                }
                             }
-                        }
-                        Err(error) => {
-                            if !sampler_spawn_warned_wake.get() {
-                                sampler_spawn_warned_wake.set(true);
-                                eprintln!(
-                                    "flamewm-task-manager: sampler worker could not start: {error}"
-                                );
+                            Err(error) => {
+                                if !sampler_spawn_warned_wake.get() {
+                                    sampler_spawn_warned_wake.set(true);
+                                    eprintln!(
+                                        "flamewm-task-manager: sampler worker could not start: {error}"
+                                    );
+                                }
+                                if app.message != SAMPLER_UNAVAILABLE {
+                                    app.message = SAMPLER_UNAVAILABLE.into();
+                                    changed = true;
+                                }
+                                *sampler_spawn_wake.borrow_mut() = Some(state);
                             }
-                            if app.message != SAMPLER_UNAVAILABLE {
-                                app.message = SAMPLER_UNAVAILABLE.into();
-                                changed = true;
-                            }
-                            *sampler_spawn_wake.borrow_mut() = Some(state);
                         }
                     }
                 }
