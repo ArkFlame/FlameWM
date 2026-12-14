@@ -314,13 +314,28 @@ pub(super) struct StampMatch {
     pub(super) ignored: Vec<Rectangle<i32, Physical>>,
 }
 
+/// The rectangle described by a [`StampRect`].
+fn stamp_rectangle((x, y, w, h): StampRect) -> Rectangle<i32, Physical> {
+    Rectangle::new((x, y).into(), (w, h).into())
+}
+
+/// Whether `region` touches either the old or the new rect of a moved entry. A move that touches
+/// no region changes no sampled pixel, so it is ignored (and both rects are reported) instead of
+/// forcing a recapture.
+fn move_touches(region: Rectangle<i32, Physical>, from: StampRect, to: StampRect) -> bool {
+    region.overlaps(stamp_rectangle(from)) || region.overlaps(stamp_rectangle(to))
+}
+
 /// Whether `current` still matches `cached` for `regions`, refreshing each advanced cached
 /// commit in place. `None` means the backdrop must be recaptured.
 ///
 /// A commit whose damage misses every region changes no pixel the backdrop shows, so it still
 /// matches: only the cached commit advances, which keeps smithay's bounded damage history
-/// recent. `damage_since` runs only for an entry whose commit advanced and receives its index
-/// and cached commit; a commit too old for the history reports [`StampDamage::Unknown`].
+/// recent. A moved entry whose old and new rects both miss every region is treated the same way:
+/// its two rects join the ignored damage, so a consumer region that later covers them still
+/// forces the recapture. `damage_since` runs only for an entry whose commit advanced and receives
+/// its index and cached commit; a commit too old for the history reports
+/// [`StampDamage::Unknown`].
 pub(super) fn stamp_matches_damage(
     regions: &[Rectangle<i32, Physical>],
     cached: &mut [StampEntry],
@@ -332,7 +347,15 @@ pub(super) fn stamp_matches_damage(
     for (rect, commit) in current {
         let entry = cached.get_mut(seen)?;
         if entry.0 != rect {
-            return None;
+            if regions.iter().any(|region| move_touches(*region, entry.0, rect)) {
+                return None;
+            }
+            ignored.push(stamp_rectangle(entry.0));
+            ignored.push(stamp_rectangle(rect));
+            entry.0 = rect;
+            entry.1 = commit;
+            seen += 1;
+            continue;
         }
         if entry.1 != commit {
             match damage_since(seen, entry.1) {
