@@ -216,7 +216,24 @@ impl LayoutMemoKey {
 #[derive(Clone, Debug)]
 struct LayoutMemo {
     key: LayoutMemoKey,
+    font_layout_state: FontLayoutState,
     layout: LayoutResult,
+}
+
+/// Fingerprint of every document-owned input that changes text metrics: the global font
+/// family, size offset, bold default and UI scale, plus each per-element text family.
+/// The setters for the family inputs do not bump `layout_revision` (`set_ui_font_family`
+/// bumps nothing, `set_text_family` is paint-only), so the memo and the isolated-geometry
+/// patch path compare this fingerprint and recompute on a mismatch instead of reusing
+/// stale glyph advances. `family_hash` covers the requested name and whether fontconfig
+/// resolved it, which is all `FamilyId::resolve` derives from the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontLayoutState {
+    family_hash: u64,
+    size_offset_bits: u32,
+    bold: bool,
+    scale_bits: u32,
+    text_families_hash: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -264,6 +281,9 @@ pub struct RuntimeDocument {
     /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
     /// recreated per callback, so the memo belongs to the document, not the view.
     layout_memo: RefCell<Option<LayoutMemo>>,
+    /// Font fingerprint at the last full compute or successful patch; `None` when unknown
+    /// (fresh or replaced document), which `patch_layout` treats as needing a full compute.
+    layout_font_state: RefCell<Option<FontLayoutState>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
     pub(super) id_index: Vec<u32>,
     /// Variable indices sorted by (name, index). Keys live in `document.variables`.
@@ -342,6 +362,7 @@ impl RuntimeDocument {
             geometry_revision: 0,
             layout_patch: RefCell::new(None),
             layout_memo: RefCell::new(None),
+            layout_font_state: RefCell::new(None),
             id_index,
             variable_index,
             ui_font_family: "IBM Plex Sans".to_string(),
@@ -408,6 +429,35 @@ impl RuntimeDocument {
         self.geometry_revision = previous.geometry_revision + 1;
         // The counters now belong to a different document; drop any memo computed for the old one.
         *self.layout_memo.get_mut() = None;
+        *self.layout_font_state.get_mut() = None;
+    }
+
+    /// Fingerprint of the font inputs that change text metrics, computed without allocating:
+    /// FNV-1a over the family name and, order-independently, each per-element family slot.
+    /// Paint-only inputs (colors, text shadow) are excluded, so they keep the memo.
+    fn font_layout_state(&self) -> FontLayoutState {
+        fn mix(hash: &mut u64, bytes: &[u8]) {
+            for &byte in bytes {
+                *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        let mut family_hash = 0xcbf2_9ce4_8422_2325;
+        mix(&mut family_hash, self.ui_font_family.as_bytes());
+        let mut text_families_hash: u64 = 0;
+        for (index, slot) in &self.text_families {
+            let mut entry_hash = 0xcbf2_9ce4_8422_2325;
+            mix(&mut entry_hash, &index.to_le_bytes());
+            mix(&mut entry_hash, slot.requested.as_bytes());
+            mix(&mut entry_hash, &[u8::from(slot.family.is_some())]);
+            text_families_hash = text_families_hash.wrapping_add(entry_hash);
+        }
+        FontLayoutState {
+            family_hash,
+            size_offset_bits: self.ui_font_size_offset.to_bits(),
+            bold: self.ui_font_bold,
+            scale_bits: self.ui_scale.to_bits(),
+            text_families_hash,
+        }
     }
 
     /// Revision of the layout-relevant document state. Retained layout is valid while this is
@@ -421,17 +471,22 @@ impl RuntimeDocument {
     }
 
     /// Whole-document layout at `viewport`, computed at most once per
-    /// (`layout_revision`, `geometry_revision`, viewport). The memo is owned by the document, so
-    /// views recreated for every callback reuse the same pass; any revision change or document
-    /// replacement misses it.
+    /// (`layout_revision`, `geometry_revision`, viewport) and font fingerprint. The memo is owned by the document, so
+    /// views recreated for every callback reuse the same pass; any revision change, font
+    /// change or document replacement misses it.
     #[must_use]
     pub fn cached_layout(&self, viewport: (f32, f32)) -> std::cell::Ref<'_, LayoutResult> {
         let key = LayoutMemoKey::of(self, viewport);
+        let font_layout_state = self.font_layout_state();
         {
             let mut memo = self.layout_memo.borrow_mut();
-            if !memo.as_ref().is_some_and(|memo| memo.key == key) {
+            let hit = memo
+                .as_ref()
+                .is_some_and(|memo| memo.key == key && memo.font_layout_state == font_layout_state);
+            if !hit {
                 *memo = Some(LayoutMemo {
                     key,
+                    font_layout_state,
                     layout: crate::layout::LayoutEngine::compute(
                         self,
                         viewport.0,
@@ -439,6 +494,7 @@ impl RuntimeDocument {
                         crate::InteractionState::default(),
                     ),
                 });
+                *self.layout_font_state.borrow_mut() = Some(font_layout_state);
             }
         }
         std::cell::Ref::map(self.layout_memo.borrow(), |memo| {
@@ -457,6 +513,15 @@ impl RuntimeDocument {
     /// Patches `layout` in place for the isolated geometry moves recorded since the last sync.
     /// Returns false, leaving the layout untouched, when a full compute is required.
     pub fn patch_layout(&self, layout: &mut LayoutResult, interaction: InteractionState) -> bool {
+        // A font change is paint-only for `set_text_family` and untracked for
+        // `set_ui_font_family`, so neither clears the patch set; refuse to patch metrics
+        // measured under different fonts and force the caller's full compute instead.
+        let font_layout_state = self.font_layout_state();
+        if self.layout_font_state.borrow().as_ref() != Some(&font_layout_state) {
+            *self.layout_font_state.borrow_mut() = Some(font_layout_state);
+            *self.layout_patch.borrow_mut() = None;
+            return false;
+        }
         let mut pending = self.layout_patch.borrow_mut();
         let Some(nodes) = pending.as_ref() else {
             return false;
