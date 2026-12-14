@@ -806,12 +806,23 @@ impl Application {
         self.scrollbar = None;
         self.painted_header_sort = None;
     }
+    /// Slot range `paint_table` materializes: the model's visible rows plus overscan,
+    /// capped by the template slots and the hit count. The sampler set derives from this
+    /// same range so overscan rows get their details probed too.
+    fn shown_slots(&self) -> std::ops::Range<usize> {
+        let visible_rows = self.list_model().visible_rows();
+        visible_slots(
+            self.first,
+            (visible_rows.len() + ROW_OVERSCAN).min(ROWS),
+            self.hits.len(),
+        )
+    }
     /// Tells the sampler which PIDs are on screen so off-screen rows defer their
     /// `status`/`cmdline` probes. Only a changed, non-empty set is sent: empty would defer
     /// every row (e.g. before the first sample), and an unchanged set costs a channel slot
     /// per paint. On a full channel the set stays unrecorded and the next paint retries.
     fn send_visible_pids(&mut self) {
-        let slots = visible_slots(self.first, self.viewport, self.hits.len());
+        let slots = self.shown_slots();
         let pids: Vec<u32> = slots
             .map(|slot| self.snapshot.processes[self.hits[self.first + slot]].pid)
             .collect();
@@ -880,13 +891,7 @@ impl Application {
         // Row slots that can be visible with the current first row. Their visibility flags are
         // emitted only when this count moves: restating every template slot (most of them always
         // empty at the default window size) cost a document call per slot on every paint.
-        let model = self.list_model();
-        let visible_rows = model.visible_rows();
-        let shown_slots = visible_slots(
-            self.first,
-            (visible_rows.len() + ROW_OVERSCAN).min(ROWS),
-            self.hits.len(),
-        );
+        let shown_slots = self.shown_slots();
         let shown = shown_slots.end;
         self.grow_row_text(shown);
         if shown != self.painted_rows {
