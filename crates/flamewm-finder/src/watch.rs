@@ -104,13 +104,17 @@ fn normalize(path: &Path) -> PathBuf {
     normalized
 }
 
-fn absolute(path: &Path) -> PathBuf {
+/// `None` only for a relative path when the process cwd is gone (deleted):
+/// no absolute form exists to match against the roots. Returning the
+/// relative path instead made `depth` miss every root, so `commit` dropped
+/// the change with no retry guaranteed (a static file never re-events).
+fn absolute(path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
-        normalize(path)
+        Some(normalize(path))
     } else {
         std::env::current_dir()
+            .ok()
             .map(|cwd| normalize(&cwd.join(path)))
-            .unwrap_or_else(|_| normalize(path))
     }
 }
 
@@ -447,7 +451,7 @@ impl Watcher {
             .paths
             .iter()
             .filter(|(_, change)| change.tree)
-            .map(|(path, _)| absolute(Path::new(path)))
+            .filter_map(|(path, _)| absolute(Path::new(path)))
             .collect();
         if !trees.is_empty() {
             self.unwatch(fd, |path| beneath(path, &trees, true));
@@ -457,7 +461,12 @@ impl Watcher {
         let mut scans = Vec::new();
         let deadline = Instant::now() + index::WALK_BUDGET;
         for (text, change) in &batch.paths {
-            let path = absolute(Path::new(text));
+            // Unresolvable against a deleted cwd: do not drop the change.
+            // A rebuild walks the roots directly and reconciles the index.
+            let Some(path) = absolute(Path::new(text)) else {
+                self.schedule_rebuild();
+                continue;
+            };
             if beneath(path, &trees, false) {
                 continue;
             }
