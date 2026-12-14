@@ -242,6 +242,17 @@ impl SurfaceController {
                 return Ok(false);
             }
         };
+        // Read the radius before starting the slide: a failed lookup here drops
+        // the local overlay with no slide started, instead of stranding a
+        // slide entry whose overlay was never stored.
+        let radius = {
+            let instance = self.instance_ref(id)?;
+            backdrop_shape::popup_backdrop_radius_px(
+                &instance.document,
+                instance.app.width,
+                instance.app.height,
+            )
+        };
         if self.slides.start_towards(
             key,
             SlideKind {
@@ -257,14 +268,6 @@ impl SurfaceController {
             return Ok(false);
         }
         let mut overlay = overlay;
-        let radius = {
-            let instance = self.instance_ref(id)?;
-            backdrop_shape::popup_backdrop_radius_px(
-                &instance.document,
-                instance.app.width,
-                instance.app.height,
-            )
-        };
         overlay.set_corner_radius(radius);
         if let Err(error) = overlay.paint(overlay_paint_progress(config.transition, 0.0)) {
             eprintln!("flamewm: popup overlay paint failed, mapping immediately: {error}");
@@ -277,7 +280,16 @@ impl SurfaceController {
             self.slides.cancel(key);
             return Err(error);
         }
-        self.instance_mut(id)?.overlay = Some((config.transition, overlay));
+        // The slide is already started and the overlay already raised: a
+        // failed store must cancel the slide, or `advance_motion` would land
+        // it natively over an unmapped window that is never shown.
+        match self.instance_mut(id) {
+            Ok(instance) => instance.overlay = Some((config.transition, overlay)),
+            Err(error) => {
+                self.slides.cancel(key);
+                return Err(error);
+            }
+        }
         Ok(true)
     }
 
@@ -333,6 +345,16 @@ impl SurfaceController {
                 return Ok(false);
             }
         };
+        // Read the radius before starting the slide, as in `begin_overlay_show`:
+        // a failed lookup must not strand a closing slide with no overlay stored.
+        let radius = {
+            let instance = self.instance_ref(id)?;
+            backdrop_shape::popup_backdrop_radius_px(
+                &instance.document,
+                instance.app.width,
+                instance.app.height,
+            )
+        };
         if self.slides.start_towards(
             key,
             SlideKind {
@@ -347,14 +369,6 @@ impl SurfaceController {
         {
             return Ok(false);
         }
-        let radius = {
-            let instance = self.instance_ref(id)?;
-            backdrop_shape::popup_backdrop_radius_px(
-                &instance.document,
-                instance.app.width,
-                instance.app.height,
-            )
-        };
         overlay.set_corner_radius(radius);
         if let Err(error) = overlay.paint(overlay_paint_progress(config.transition, 1.0)) {
             eprintln!("flamewm: popup overlay paint failed, unmapping immediately: {error}");
@@ -367,7 +381,15 @@ impl SurfaceController {
             self.slides.cancel(key);
             return Err(error);
         }
-        let instance = self.instance_mut(id)?;
+        // As in `begin_overlay_show`: the slide is started, so a failed lookup
+        // cancels it instead of stranding a closing slide with no overlay.
+        let instance = match self.instance_mut(id) {
+            Ok(instance) => instance,
+            Err(error) => {
+                self.slides.cancel(key);
+                return Err(error);
+            }
+        };
         instance.overlay = Some((config.transition, overlay));
         // SAFETY: the window is this controller's live child of the root.
         let unmap_status = unsafe { XUnmapWindow(display, instance.app.window) };
