@@ -418,8 +418,17 @@ type FileStamp = (SystemTime, u64);
 /// `view::ZOOM_STEP`, so a few slots turn a back-and-forth gesture into crops instead of running
 /// the area filter over the full source once per tick. Most recently used last.
 const REDUCED_SLOTS: usize = 8;
-/// Total RGBA budget of the scaled copies (~32 MiB). The newest copy is always kept even when it
-/// alone exceeds the budget, because it is the frame being shown.
+/// Total RGBA budget of the scaled copies, counted in pixels (4 bytes each): 8 Mi pixels is
+/// ~32 MiB. The newest copy is always kept even when it alone exceeds the budget, because it is
+/// the frame being shown, so one copy may be as large as the source (~64 MiB at
+/// [`MAX_DECODE_EDGE`]).
+///
+/// Worst-case worker-owned memory in production: the decode cache holds the active full raster
+/// (4096x4096x4 ~ 64 MiB) plus two bounded neighbour previews (512x512x4 ~ 1 MiB each), the
+/// reduced cache holds at most one over-budget copy (~ 64 MiB), and the crop scratch is one
+/// viewport frame. That is ~130 MiB steady, and ~200 MiB while a new reduced copy is scaled
+/// beside the old one. The source raster is shared with the UI as an `Arc`, so it is counted
+/// once, and `activate` drops everything but the new active image when the file changes.
 const REDUCED_BUDGET_PIXELS: usize = 8 * 1024 * 1024;
 
 /// Display-sized copies of the source, keyed by path, file stamp and display size, bounded by
