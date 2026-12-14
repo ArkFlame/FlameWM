@@ -434,6 +434,13 @@ impl RetainedLayout {
         if !self.grid_prefix_reusable(grid, bounds, columns, options, changed_from) {
             self.solve_grid(generation, grid, bounds, columns, options)
         } else {
+            // `grid_prefix_reusable` already returns false when `grid_state`
+            // is `None`, and nothing above mutates it, so this cannot miss;
+            // fall back to a full solve instead of panicking if that guard
+            // ever changes.
+            let Some((_, _, _, rows)) = self.grid_state else {
+                return self.solve_grid(generation, grid, bounds, columns, options);
+            };
             // Re-clip the retained prefix under the current bounds, as in
             // `solve_stack_from`; identical bounds make this idempotent.
             for result in self.results[..changed_from].iter_mut() {
@@ -443,7 +450,6 @@ impl RetainedLayout {
                     Rect::default()
                 };
             }
-            let (_, _, _, rows) = self.grid_state.expect("guarded by grid_prefix_reusable");
             let mut row_use = vec![0_i32];
             for item in &grid.items[..changed_from] {
                 next_placement(item, columns, &mut row_use);
