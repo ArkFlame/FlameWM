@@ -1024,14 +1024,34 @@ impl SurfaceRuntime {
             device_constraint_to_logical(max_device_w, max_device_h, scale)
                 .map_err(UiBackendError::Document)?;
         // Layout widths come from the surface's Xft backend, the same measure its paint uses.
-        let (scale, width, height) = self
+        let queried = self
             .controller
             .with_document_text_measure(surface.0, |document| {
                 let scale = document.ui_scale();
                 measure(document, max_logical_w, max_logical_h).map(|(w, h)| (scale, w, h))
             })
-            .map_err(UiBackendError::Document)?
-            .map_err(UiBackendError::Document)?;
+            .map_err(UiBackendError::Document);
+        let result = match queried {
+            Ok(result) => result,
+            Err(error) => {
+                // The controller's outer Err is its `instance_mut` miss
+                // (dead surface): route it through the retained probe,
+                // whose Err arm prunes both mirrors and sets
+                // `mirror_prune_dirty` for the sibling sweep -- the same
+                // discipline as `document_mut`/`retained_device_rect` and
+                // the memo queries' `invalidate_memo_after_query_error`.
+                // Unreachable today (`surface_ui_scale` above just proved
+                // liveness synchronously with no intervening pump), so
+                // this is defensive parity, not a live-path change. This
+                // path inserted no memo entry, and a live-surface Err
+                // here proves nothing dead, so nothing more is owed; the
+                // closure's own measure Err below likewise keeps the
+                // mirrors of a live surface.
+                let _ = self.retained_device_size(surface);
+                return Err(error);
+            }
+        };
+        let (scale, width, height) = result.map_err(UiBackendError::Document)?;
         logical_intrinsic_to_device(width, height, scale, max_device_w, max_device_h)
             .map_err(UiBackendError::Document)
     }
