@@ -852,7 +852,18 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let (state, ready) = &*self.shared;
-        lock(state).closed = true;
+        {
+            let mut shared = lock(state);
+            shared.closed = true;
+            // The prefetch thread holds another handle to this state, so dropping the worker
+            // alone would leave the decoded rasters resident until that thread's in-flight
+            // decode finishes. Release them now; the thread only reads the cache under this
+            // lock and exits as soon as it observes `closed`.
+            shared.cache.clear();
+            shared.stamps.clear();
+            shared.previews.clear();
+            shared.queued.clear();
+        }
         ready.notify_all();
     }
 }
@@ -860,9 +871,10 @@ impl Drop for Worker {
 /// Whether an in-flight prefetch of `path`, started at `epoch`, should stop. It stops once the
 /// active image has changed and `path` is not the new active image: its pixels would be freed
 /// unused. A prefetch of the new active image keeps going, because `Worker::image` waits on it.
+/// A closed worker stops every prefetch: no window remains to show the result.
 fn prefetch_cancelled(state: &Mutex<Shared>, path: &Path, epoch: u64) -> bool {
     let state = lock(state);
-    state.epoch != epoch && state.active.as_deref() != Some(path)
+    state.closed || (state.epoch != epoch && state.active.as_deref() != Some(path))
 }
 
 /// Prefetch thread body. A decode runs to completion once started, so a `Load` never waits for a
@@ -907,7 +919,9 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
         // so a late neighbour preview must not take a cache slot from the image the user now sees.
         let superseded = guard.epoch != epoch && guard.active.as_deref() != Some(path.as_path());
         if let Ok((image, full)) = decoded {
-            if !superseded {
+            // A worker closed while this decode ran has no window left to show it, and its
+            // caches were already released; do not repopulate them.
+            if !superseded && !guard.closed {
                 if full {
                     guard.insert(&path, stamp, Arc::new(image));
                 } else {
