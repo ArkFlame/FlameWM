@@ -274,7 +274,13 @@ pub struct IconLoader {
     pub stale_drops: u64,
     pub results_applied: u64,
     pub high_enqueued: u64,
+    /// Repeated requests for a key already pending (target + name + size). This is the only
+    /// counter published as `shell.icon.coalesced`: one worker resolve per key.
     pub coalesced: u64,
+    /// Requests dropped because their target already held `PENDING_PER_TARGET_CAP` keys in
+    /// flight. Kept apart from [`Self::coalesced`] because nothing was deduped: the key was
+    /// never tracked, and it is re-requested once a slot frees. Not published yet.
+    pub cap_deferred: u64,
     /// Visible requests refused by a full worker queue; their keys stay
     /// pending and are re-issued by `flush_retries` on the next drain.
     retry: Vec<IconRequest>,
@@ -442,6 +448,7 @@ impl IconLoader {
             results_applied: 0,
             high_enqueued: 0,
             coalesced: 0,
+            cap_deferred: 0,
             retry: Vec::new(),
             theme,
             theme_outbox: None,
@@ -491,13 +498,15 @@ impl IconLoader {
     /// Non-blocking request; queue-full, already-pending (target + icon key)
     /// and over-cap-target requests are dropped and counted. Pending dedupe
     /// keeps one worker resolve per key; the result drain caches by key and
-    /// marks only dependent surfaces.
+    /// marks only dependent surfaces. `coalesced` counts only deduped
+    /// repeats; `cap_deferred` counts per-target cap suppressions.
     pub fn request(&mut self, target: IconTarget, name: &str, width: u32, height: u32) {
         self.high_enqueued = self.high_enqueued.saturating_add(1);
         // Probe the pending set by reference: a repeated request for a still-visible slot is
         // the common case (views reproject often) and must not allocate a throwaway key.
         if self.pending.contains(target, name, width, height) {
-            // The published `shell.icon.coalesced` metric counts these deduped repeats.
+            // The published `shell.icon.coalesced` metric counts only these deduped repeats: the
+            // key is already pending, so no second worker resolve is queued for it.
             self.coalesced = self.coalesced.saturating_add(1);
             return;
         }
@@ -511,8 +520,9 @@ impl IconLoader {
         if !self.pending.insert(&req) {
             // The target already holds the cap in flight: dropping keeps the pending set (and so
             // the worker queue) bounded. A queued sibling reply still reaches the caller through
-            // the binding/pending path, and this key is re-requested once a slot frees.
-            self.coalesced = self.coalesced.saturating_add(1);
+            // the binding/pending path, and this key is re-requested once a slot frees. Counted
+            // separately from dedupe so `shell.icon.coalesced` keeps one meaning.
+            self.cap_deferred = self.cap_deferred.saturating_add(1);
             return;
         }
         flamewm_integrations_linux::icon_service::note_icon_request();
@@ -701,6 +711,7 @@ pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
         results_applied: 0,
         high_enqueued: 0,
         coalesced: 0,
+        cap_deferred: 0,
         retry: Vec::new(),
         theme: String::new(),
         theme_outbox: None,
@@ -976,6 +987,7 @@ mod tests {
             results_applied: 0,
             high_enqueued: 0,
             coalesced: 0,
+            cap_deferred: 0,
             retry: Vec::new(),
             theme: String::new(),
             theme_outbox: None,
