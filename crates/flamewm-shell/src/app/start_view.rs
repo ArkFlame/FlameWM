@@ -378,11 +378,25 @@ impl ShellLoop {
     /// Session rows the keyboard may land on: the same rows the flyout projects
     /// (Power category only, never while searching or in All Programs), filtered
     /// to the actions the session advertises, in projection order.
+    /// Whether the session rows are shown at all: Power category only, never
+    /// while searching or in All Programs (the gate `visible_start_session_rows`
+    /// and `is_visible_start_session_row` share, so they cannot drift).
+    fn start_session_rows_shown(&self) -> bool {
+        self.start_category == StartCategory::Power
+            && self.start_query.trim().is_empty()
+            && self.start_model.view != flamewm_shell_core::start_menu::StartView::AllPrograms
+    }
+
+    /// Allocation-free membership test for one session row: the row is shown
+    /// and the session advertises it. Hover, activation, and projection use
+    /// this instead of building `visible_start_session_rows` just to ask
+    /// about a single row.
+    pub(crate) fn is_visible_start_session_row(&self, row: SessionRow) -> bool {
+        self.start_session_rows_shown() && row.available(self.shell.snapshot().session)
+    }
+
     pub(crate) fn visible_start_session_rows(&self) -> Vec<SessionRow> {
-        if self.start_category != StartCategory::Power
-            || !self.start_query.trim().is_empty()
-            || self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
-        {
+        if !self.start_session_rows_shown() {
             return Vec::new();
         }
         let session = self.shell.snapshot().session;
@@ -729,9 +743,7 @@ impl ShellLoop {
         let row = self.start_session_highlight?.row;
         // A capability change can hide the highlighted row without a
         // reprojection running first; activation must not dispatch it.
-        self.visible_start_session_rows()
-            .contains(&row)
-            .then_some(row)
+        self.is_visible_start_session_row(row).then_some(row)
     }
 
     /// Sets the session-row identity without touching the app-slot selection. Returns
@@ -760,7 +772,7 @@ impl ShellLoop {
         // A stale router event can name a row a capability change just hid
         // (still in the pre-reprojection document): never let hover claim it,
         // mirroring the `start_session_row` accessor filter for activation.
-        if !self.visible_start_session_rows().contains(&row) {
+        if !self.is_visible_start_session_row(row) {
             return Ok(());
         }
         // A row already holding the highlight (hover, or keyboard ownership the
@@ -948,7 +960,7 @@ impl ShellLoop {
         // hidden node, and no later activation can target it.
         if self
             .start_session_highlight
-            .is_some_and(|highlight| !self.visible_start_session_rows().contains(&highlight.row))
+            .is_some_and(|highlight| !self.is_visible_start_session_row(highlight.row))
         {
             self.start_session_highlight = None;
         }
