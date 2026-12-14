@@ -179,6 +179,11 @@ pub struct SettingsApplication<T: ControlTransport> {
     settings_refresh: Option<Receiver<Result<flamewm_api::settings::SettingsSnapshot, String>>>,
     /// A settings wake arrived while a read was in flight; one more read runs after it lands.
     settings_refresh_stale: bool,
+    /// The snapshot last successfully projected into the document. An identical read is skipped
+    /// only while this matches the cache, so a failed settle retries on the next read. Kept as the
+    /// full snapshot: `SettingsSnapshot` has no `Hash`, and one clone per successful settle is
+    /// cheaper than a parallel hash surface.
+    settled_settings: Option<flamewm_api::settings::SettingsSnapshot>,
     /// Long-lived settings read worker with one control connection; `None` until the first read.
     settings_refresher: Option<control::SettingsRefresher>,
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once

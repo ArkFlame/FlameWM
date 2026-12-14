@@ -72,6 +72,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             drag_pending: Vec::new(),
             settings_refresh: None,
             settings_refresh_stale: false,
+            settled_settings: None,
             settings_refresher: None,
             open_picker_rows: std::cell::Cell::new(None),
             theme_rows: std::cell::RefCell::new(theme_picker::ThemeRowCache::new()),
@@ -636,10 +637,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             if self.is_obscured() {
                 return Ok(());
             }
-            let unchanged = before.is_some_and(|before| {
-                self.client
-                    .settings()
-                    .is_some_and(|current| *current == before)
+            let unchanged = before.as_ref().is_some_and(|before| {
+                self.client.settings().is_some_and(|current| {
+                    current == before && self.settled_settings.as_ref() == Some(current)
+                })
             });
             if unchanged {
                 return Ok(());
@@ -673,11 +674,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // revision with different values. Compare the cached snapshot too, so an equal revision
         // with changed content still settles. The comparison runs once per completed read, not
         // per tick, and the setting map is small. A missing cache or a newer revision still
-        // settles; a stale one is refused by `adopt`.
-        let unchanged = self
-            .client
-            .settings()
-            .is_some_and(|current| *current == snapshot);
+        // settles; a stale one is refused by `adopt`. The settled snapshot must match the cache
+        // as well: an identical read after a failed settle retries instead of being skipped.
+        let unchanged = self.client.settings().is_some_and(|current| {
+            *current == snapshot && self.settled_settings.as_ref() == Some(current)
+        });
         if self.client.adopt_settings(snapshot) && !unchanged && !self.is_obscured() {
             self.settle(document)?;
         }
@@ -966,8 +967,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         completion_errors.extend(drag_errors);
         if !self.obscured {
             if jobs_changed || fonts_changed || drag_changed {
-                if let Err(error) = self.sync(document) {
-                    completion_errors.push(error);
+                match self.sync(document) {
+                    Ok(()) => {
+                        if drag_changed {
+                            // A drag acknowledgement adopts a snapshot outside `settle`.
+                            self.note_settled();
+                        }
+                    }
+                    Err(error) => completion_errors.push(error),
                 }
             } else {
                 if label_changed
@@ -1263,7 +1270,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.sync_cursor_theme();
         self.reconcile_pages();
         self.prepare_font_scan();
-        self.sync(document)
+        self.sync(document)?;
+        self.note_settled();
+        Ok(())
+    }
+
+    /// Records that the current cache is projected, so an identical read can be skipped. A hidden
+    /// window defers document writes, so it is recorded only after the uncover settle.
+    fn note_settled(&mut self) {
+        if self.obscured {
+            return;
+        }
+        if self.settled_settings.as_ref() != self.client.settings() {
+            self.settled_settings = self.client.settings().cloned();
+        }
     }
 
     /// Tracks the window's obscured state. Returns true only on the hidden-to-visible transition,
