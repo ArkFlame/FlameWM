@@ -1888,8 +1888,41 @@ struct SceneCache {
     sampled: bool,
     /// Physical rect of each sampler above; a patch outside all of them stays legal.
     sampled_rects: Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>,
+    /// Output physical size and scale the sampled rects (and the whole element list) were built
+    /// under. A mode, resize, scale or hotplug transition that changes either makes those
+    /// physical rects stale, so the scene is refused and rebuilt instead of being compared
+    /// against another mode's coordinates.
+    size: Size<i32, Physical>,
+    scale: f64,
+    /// Hash of the output layout (names and logical rects) the rects were built under, so a
+    /// hotplug that reflows origins without changing the primary mode or scale also refuses.
+    layout: u64,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
+}
+
+impl SceneCache {
+    /// Whether this scene's physical coordinates still describe the current output state.
+    fn stamp_matches(&self, state: &State) -> bool {
+        self.size == state.physical_output_size()
+            && self.scale == state.output_scale()
+            && self.layout == scene_layout_stamp(state)
+    }
+}
+
+/// Order-sensitive hash of the logical output layout: every output name and rect in order.
+fn scene_layout_stamp(state: &State) -> u64 {
+    let mut hash = 0u64;
+    for name in &state.layout_outputs {
+        for byte in name.bytes() {
+            hash = hash.wrapping_mul(33).wrapping_add(u64::from(byte));
+        }
+        let rect = state.output_rect_on(name);
+        for value in [rect.x, rect.y, rect.w, rect.h] {
+            hash = hash.wrapping_mul(33).wrapping_add(value as u64);
+        }
+    }
+    hash
 }
 
 pub struct Drm {
@@ -2772,6 +2805,15 @@ impl Drm {
             || self.scene.as_ref().is_some_and(|scene| {
                 render::ring_plan(&scene.ring, render::ring_key(state)) == render::RingPlan::Full
             });
+        // A mode, resize, scale or hotplug change leaves the cached elements and their physical
+        // sampled rects in the old mode's coordinates. Comparing them with a new-mode window
+        // rect could wrongly allow a pixel patch over a stale backdrop, so a stamp mismatch
+        // forces a full rebuild under the current mode (the fast gate below refuses as well).
+        if !scene_dirty
+            && self.scene.as_ref().is_some_and(|scene| !scene.stamp_matches(state))
+        {
+            scene_dirty = true;
+        }
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
         let mut scene_damage = if state.snap_preview.scrub_owed() {
@@ -2789,20 +2831,23 @@ impl Drm {
                     self.motion.is_pending(),
                     cached.is_some(),
                     cached.is_some_and(|scene| {
-                        // Rect-scoped sampling: only a change meeting a sampled backdrop rect blocks.
-                        pixel_window.and_then(|id| state.model.get(id)).map_or(
-                            scene.sampled,
-                            |managed| {
-                                render::sampled_blocks(
-                                    scene.sampled,
-                                    &scene.sampled_rects,
-                                    render::client_backdrop_rect(
-                                        managed.rect,
-                                        state.output_scale(),
-                                    ),
-                                )
-                            },
-                        )
+                        // Stale stamp: the sampled rects belong to another mode/scale, so no
+                        // overlap verdict against them is sound; refuse and rebuild.
+                        !scene.stamp_matches(state)
+                            // Rect-scoped sampling: only a change meeting a sampled backdrop rect blocks.
+                            || pixel_window.and_then(|id| state.model.get(id)).map_or(
+                                scene.sampled,
+                                |managed| {
+                                    render::sampled_blocks(
+                                        scene.sampled,
+                                        &scene.sampled_rects,
+                                        render::client_backdrop_rect(
+                                            managed.rect,
+                                            state.output_scale(),
+                                        ),
+                                    )
+                                },
+                            )
                     }),
                     pixel_window.is_some_and(|id| {
                         cached.is_some_and(|scene| scene.runs.iter().any(|run| run.id == id))
@@ -3255,6 +3300,9 @@ impl Drm {
                                 .collect(),
                             sampled: built.sampled,
                             sampled_rects: built.sampled_rects,
+                            size: output_size,
+                            scale: state.output_scale(),
+                            layout: scene_layout_stamp(state),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
