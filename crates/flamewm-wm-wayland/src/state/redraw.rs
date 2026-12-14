@@ -668,6 +668,30 @@ impl State {
         taken
     }
 
+    /// Re-arms the scene request a paint took but could not build because every output that would
+    /// have drawn it was deferred on an in-flight flip. The vblank that clears `queued` owes the
+    /// paint anyway, so this must not ping: a ping here would spin until that vblank. The taken
+    /// damage is restored from `PAINT_DAMAGE` (merged with anything requested since the take), and
+    /// `pixel_window` keeps the fast-path classification when the request was one window's pixels.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn reowe_taken_scene(&self, pixel_window: Option<WindowId>) {
+        let taken = PAINT_DAMAGE
+            .with(std::cell::Cell::take)
+            .unwrap_or(SceneDamage::Full);
+        self.scene_dirty.set(true);
+        SCENE_DAMAGE.with(|slot| slot.set(Some(merge_scene_damage(slot.get(), taken))));
+        SCENE_LOG.with(|slot| {
+            slot.set(match (slot.get(), pixel_window) {
+                (PixelScene::Mixed, _) => PixelScene::Mixed,
+                (PixelScene::Pixels(seen), Some(window)) if seen == window => {
+                    PixelScene::Pixels(window)
+                }
+                (PixelScene::Clean, Some(window)) => PixelScene::Pixels(window),
+                _ => PixelScene::Mixed,
+            })
+        });
+    }
+
     /// Consumes the mirror-change flag set by `request_full_redraw`.
     pub fn take_mirror_dirty(&self) -> bool {
         let taken = self.mirror_dirty.replace(false);

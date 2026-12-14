@@ -3498,6 +3498,13 @@ impl Drm {
         }
         cadence_diag::record_plans(&decisions);
         if !decisions.contains(&FrameDecision::Draw) {
+            // A scene request taken above was not built: every output that could draw it is
+            // deferred on an in-flight flip. Re-owe it so the vblank that clears `queued` rebuilds
+            // the scene instead of reusing the stale cached one. No ping: that vblank already owes
+            // the paint, and pinging here would spin until it.
+            if scene_dirty && self.surfaces.iter().any(|out| out.frames.queued) {
+                state.reowe_taken_scene(pixel_window);
+            }
             // Callback-only outputs are answered here: no scene build, no render, no queue, and no
             // presentation feedback is collected (none is owed without a flip). Deferred and idle
             // outputs are left alone, exactly as before.
