@@ -235,17 +235,33 @@ impl<C: Connection> Wm<'_, C> {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
             }
-            // Set `minimized` only after the unmap succeeds: a failed unmap must leave the
-            // client un-minimized and still mapped, so a later minimize can retry instead of
-            // being blocked by the early return on `minimized`.
             state.minimized = true;
         }
-        self.set_wm_state(client, WM_STATE_ICONIC)?;
+        // `minimized` is the last successfully published state: publish reads it to emit
+        // `_NET_WM_STATE_HIDDEN`, but any failure below rolls it back (and restores the
+        // active window) so the early return in `minimize` cannot strand the client
+        // unmapped yet unpublished. A retry skips the unmap via `frame_mapped`.
         self.mark_windows();
-        self.publish_window_state(client)?;
-        if self.active == Some(client) {
-            self.active = None;
-            self.publish_active()?;
+        let was_active = self.active == Some(client);
+        let published = self
+            .set_wm_state(client, WM_STATE_ICONIC)
+            .and_then(|()| self.publish_window_state(client))
+            .and_then(|()| {
+                if was_active {
+                    self.active = None;
+                    self.publish_active()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = published {
+            if let Some(state) = self.clients.get_mut(&client) {
+                state.minimized = false;
+            }
+            if was_active {
+                self.active = Some(client);
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -292,9 +308,10 @@ impl<C: Connection> Wm<'_, C> {
             let Some(state) = self.clients.get_mut(&client) else {
                 return Ok(());
             };
-            state.minimized = false;
             // A restored client on another workspace stays unmapped until a switch shows it.
-            let visible = state.visible_on(self.current_workspace);
+            // `visible_on` is not used here: it requires `!minimized`, which is only
+            // cleared after the map below succeeds.
+            let visible = state.sticky || state.workspace == self.current_workspace;
             (state.frame, visible)
         };
         // Mapping the frame produces no UnmapNotify, so no ignore count is added here.
@@ -302,6 +319,10 @@ impl<C: Connection> Wm<'_, C> {
         // failed map leaves the flag matching the still-unmapped frame.
         // The invisible path issues no unmap: the frame is already unmapped
         // while minimized, so there is no notify to ignore and no count to add.
+        // Clear `minimized` only after the map succeeds, and roll it back on any
+        // later publish failure: it is the last published state, and the early
+        // return in `restore_minimized` must not strand a mapped window whose
+        // `_NET_WM_STATE`/`WM_STATE` still advertise Iconic/Hidden.
         if visible {
             self.conn.map_window(frame)?;
             if let Some(state) = self.clients.get_mut(&client) {
@@ -310,16 +331,28 @@ impl<C: Connection> Wm<'_, C> {
         } else if let Some(state) = self.clients.get_mut(&client) {
             state.frame_mapped = false;
         }
-        self.set_wm_state(client, WM_STATE_NORMAL)?;
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.minimized = false;
+        }
         self.mark_windows();
-        self.publish_window_state(client)?;
-        self.focus(client)?;
-        let _ = self.conn.configure_window(
-            frame,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        );
-        self.raise_docks_above_normal(client, frame)?;
-        self.publish_client_list()?;
+        let published = self
+            .set_wm_state(client, WM_STATE_NORMAL)
+            .and_then(|()| self.publish_window_state(client))
+            .and_then(|()| self.focus(client))
+            .and_then(|()| {
+                let _ = self.conn.configure_window(
+                    frame,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
+                self.raise_docks_above_normal(client, frame)
+            })
+            .and_then(|()| self.publish_client_list());
+        if let Err(error) = published {
+            if let Some(state) = self.clients.get_mut(&client) {
+                state.minimized = true;
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
