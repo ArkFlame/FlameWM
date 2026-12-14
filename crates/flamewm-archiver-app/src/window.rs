@@ -160,6 +160,10 @@ struct ListingState {
     archive: PathBuf,
     total: usize,
     loading: bool,
+    /// The last pass for this archive ended in `LoadFailed` with a loaded prefix
+    /// retained, so a later page/End demand may resume from that prefix. Cleared
+    /// whenever a fresh pass (batch, `ListingDone`, `Listed`) reports progress.
+    failed: bool,
 }
 
 thread_local! {
@@ -172,6 +176,7 @@ fn set_listing_state(archive: &Path, total: usize, loading: bool) {
             archive: archive.to_path_buf(),
             total,
             loading,
+            failed: false,
         });
     });
 }
@@ -182,6 +187,24 @@ fn listing_state_for(archive: Option<&Path>) -> Option<(usize, bool)> {
             .as_ref()
             .filter(|state| state.archive.as_deref() == archive)
             .map(|state| (state.total, state.loading))
+    })
+}
+
+fn set_listing_failed(archive: &Path, failed: bool) {
+    LISTING_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut()
+            && state.archive.as_path() == archive
+        {
+            state.failed = failed;
+        }
+    });
+}
+
+fn listing_failed_for(archive: Option<&Path>) -> bool {
+    LISTING_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|state| state.archive.as_deref() == archive && state.failed)
     })
 }
 
@@ -480,6 +503,7 @@ impl App {
     /// arrive as a `Reply::Listed`, so a large archive never holds up the window.
     fn open(&mut self, path: &Path) -> Result<(), String> {
         self.archive = Some(path.to_path_buf());
+        set_listing_failed(path, false);
         self.set_status("Reading archive", false);
         let wake = self.wake.try_clone().map_err(|error| error.to_string())?;
         let tx = self.tx.clone();
@@ -783,11 +807,102 @@ impl App {
         self.known_total().div_ceil(self.layout.rows).max(1)
     }
 
-    /// Paging needs no demand signal any more: `App::open`'s single streaming pass
-    /// delivers every batch until its `ListingDone` sentinel, so the loaded prefix
-    /// only ever grows on its own. Kept as the call sites' hook so a later demand
-    /// signal (backpressure, resume after `LoadFailed`) has one place to live.
-    fn ensure_loaded(&mut self, _need: usize) {}
+    /// Demand hook for the loaded prefix, called on page turns, End and resize.
+    /// While the single streaming pass from `App::open` is running (or a resume
+    /// already is) this is a no-op. After a mid-stream `LoadFailed` left a loaded
+    /// prefix (`offset > 0`) retained, a demand that reaches the end of that
+    /// prefix — paging onto its last page or pressing End, whose need is the
+    /// known total — resumes the listing from `entries.len()` on a worker that
+    /// pages `crate::entry_batch` forward, sending `ListedBatch` replies at the
+    /// running offset (the usual stale-offset drop applies them) and the
+    /// `ListingDone` sentinel at the end. A failed resume re-arms `failed`, so
+    /// the next demand retries; nothing retries on its own, so a repeatedly
+    /// failing archive never spins the worker.
+    fn ensure_loaded(&mut self, need: usize) {
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let loaded = self.entries.len();
+        if loaded == 0 || need < loaded {
+            return;
+        }
+        let Some((_, loading)) = listing_state_for(Some(&archive)) else {
+            return;
+        };
+        if loading || !listing_failed_for(Some(&archive)) {
+            return;
+        }
+        let wake = match self.wake.try_clone() {
+            Ok(wake) => wake,
+            Err(error) => {
+                self.set_status(format!("Cannot load more: {error}"), true);
+                return;
+            }
+        };
+        let tx = self.tx.clone();
+        let resume_archive = archive.clone();
+        set_listing_state(&archive, loaded, true);
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-archiver-resume".into())
+            .spawn(move || {
+                flamewm_integrations_linux::background::lower_current_thread();
+                let archive = resume_archive;
+                let mut wake = wake;
+                let mut offset = loaded;
+                loop {
+                    match crate::entry_batch(&archive, offset, crate::LISTING_BATCH, false) {
+                        Ok((entries, _)) => {
+                            let len = entries.len();
+                            if len > 0 {
+                                let sent = tx
+                                    .send(Reply::ListedBatch {
+                                        archive: archive.clone(),
+                                        offset,
+                                        entries,
+                                        total: offset + len,
+                                    })
+                                    .is_ok();
+                                if sent {
+                                    let _ = wake.write(&[1]);
+                                } else {
+                                    return;
+                                }
+                            }
+                            offset += len;
+                            if len < crate::LISTING_BATCH {
+                                if tx
+                                    .send(Reply::ListingDone {
+                                        archive,
+                                        total: offset,
+                                    })
+                                    .is_ok()
+                                {
+                                    let _ = wake.write(&[1]);
+                                }
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            if tx
+                                .send(Reply::LoadFailed {
+                                    archive,
+                                    error: error.to_string(),
+                                })
+                                .is_ok()
+                            {
+                                let _ = wake.write(&[1]);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            set_listing_state(&archive, loaded, false);
+            set_listing_failed(&archive, true);
+            self.set_status(format!("Cannot load more: {error}"), true);
+        }
+    }
 
     /// Applies a window size. A shorter list can leave the page past the last one, so it is clamped.
     fn resize(&mut self, width: u32, height: u32) {
@@ -879,6 +994,11 @@ impl App {
                 }
                 let total = self.known_total();
                 set_listing_state(&archive, total, false);
+                if !self.entries.is_empty() {
+                    // The loaded prefix stays usable; the next page/End demand
+                    // resumes from it via `ensure_loaded`.
+                    set_listing_failed(&archive, true);
+                }
                 self.set_status(format!("Cannot load more: {error}"), true);
             }
             Reply::Settings(snapshot) => {
