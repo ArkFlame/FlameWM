@@ -640,13 +640,11 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
     // snapshot, but each publishes one identical Arc through the OnceLock.
     let build = || {
         let mut index = PathIndex::default();
-        // Same lossy colon split as the previous per-candidate probe, including
-        // the skip of empty components.
-        for directory in paths
-            .to_string_lossy()
-            .split(':')
-            .filter(|directory| !directory.is_empty())
-        {
+        // Same lossy colon split as the previous per-candidate probe. Empty
+        // PATH components mean the current directory (standard `execvp`).
+        for directory in paths.to_string_lossy().split(':').map(|directory| {
+            if directory.is_empty() { "." } else { directory }
+        }) {
             let Ok(read) = fs::read_dir(directory) else {
                 continue;
             };
@@ -670,15 +668,17 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
 }
 
 pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
-    let Some(program) = value
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    else {
+    // A missing `TryExec` key imposes no test; a present but empty or
+    // whitespace-only program can never be available.
+    let Some(value) = value else {
         return true;
     };
-    let path = Path::new(program);
-    if path.components().count() > 1 {
-        return is_executable_file(path);
+    let program = value.trim();
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return is_executable_file(Path::new(program));
     }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -699,7 +699,13 @@ fn try_exec_in(paths: &OsStr, program: &str) -> bool {
     // The index only prefilters misses; a candidate name is confirmed by probing PATH in order.
     (index.files.contains(name) || index.links.contains(name))
         && std::env::split_paths(paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| {
+                if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir
+                }
+            })
             .any(|dir| is_executable_file(&dir.join(name)))
 }
 
