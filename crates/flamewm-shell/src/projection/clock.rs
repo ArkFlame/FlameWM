@@ -23,17 +23,101 @@ impl Default for ClockDisplay {
     }
 }
 
-/// Time text for the taskbar clock: `HH:MM` or `HH:MM:SS` in 24h, `H:MM AM/PM`
-/// or `H:MM:SS AM/PM` in 12h.
-#[must_use]
-pub fn clock_time_text(display: ClockDisplay, now: DateTime<Local>) -> String {
-    let pattern = match (display.format, display.show_seconds) {
+/// Formatted clock strings for one displayed instant and presentation.
+struct ClockTexts {
+    time: String,
+    title: String,
+    /// `None` while the date node is hidden: it is never read then.
+    date: Option<String>,
+}
+
+/// Everything the clock strings depend on, truncated to what is displayed.
+///
+/// The local UTC offset is part of the key: a time-zone change (an
+/// `/etc/localtime` swap included) moves the offset and the civil fields
+/// together, so a cached string can never survive it. No pattern formats `%Z`,
+/// so an abbreviation-only change cannot alter the text. Seconds are keyed only
+/// when shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClockTextKey {
+    date: chrono::NaiveDate,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    offset_seconds: i32,
+    display: ClockDisplay,
+}
+
+thread_local! {
+    /// Last formatted clock strings. One entry is enough: every caller within a
+    /// tick asks for the same instant and presentation.
+    static CLOCK_TEXT_CACHE: std::cell::RefCell<Option<(ClockTextKey, std::rc::Rc<ClockTexts>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clock_text_key(now: DateTime<Local>, display: ClockDisplay) -> ClockTextKey {
+    use chrono::{Offset as _, Timelike as _};
+    ClockTextKey {
+        date: now.date_naive(),
+        hour: now.hour(),
+        minute: now.minute(),
+        second: if display.show_seconds {
+            now.second()
+        } else {
+            0
+        },
+        offset_seconds: now.offset().local_minus_utc(),
+        display,
+    }
+}
+
+fn time_pattern(display: ClockDisplay) -> &'static str {
+    match (display.format, display.show_seconds) {
         (ClockFormat::TwentyFour, false) => "%H:%M",
         (ClockFormat::TwentyFour, true) => "%H:%M:%S",
         (ClockFormat::Twelve, false) => "%-I:%M %p",
         (ClockFormat::Twelve, true) => "%-I:%M:%S %p",
-    };
-    now.format(pattern).to_string()
+    }
+}
+
+impl ClockTexts {
+    fn format(now: DateTime<Local>, display: ClockDisplay) -> Self {
+        Self {
+            time: now.format(time_pattern(display)).to_string(),
+            title: now.format("%A, %-d %B %Y").to_string(),
+            date: display
+                .show_date
+                .then(|| now.format("%-d/%-m/%y").to_string()),
+        }
+    }
+}
+
+/// Runs `f` with the formatted strings for `now`/`display`, formatting them only
+/// when the displayed minute (or second, when shown), the offset, or a setting
+/// changed since the last call.
+fn with_clock_texts<R>(
+    now: DateTime<Local>,
+    display: ClockDisplay,
+    f: impl FnOnce(&ClockTexts) -> R,
+) -> R {
+    let key = clock_text_key(now, display);
+    // Clone the handle inside the borrow and format outside it: the callback may
+    // touch the document, which must never re-enter this cache's borrow.
+    let texts = CLOCK_TEXT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            *cache = Some((key, std::rc::Rc::new(ClockTexts::format(now, display))));
+        }
+        std::rc::Rc::clone(&cache.as_ref().expect("clock texts just cached").1)
+    });
+    f(&texts)
+}
+
+/// Time text for the taskbar clock: `HH:MM` or `HH:MM:SS` in 24h, `H:MM AM/PM`
+/// or `H:MM:SS AM/PM` in 12h.
+#[must_use]
+pub fn clock_time_text(display: ClockDisplay, now: DateTime<Local>) -> String {
+    with_clock_texts(now, display, |texts| texts.time.clone())
 }
 
 /// Panel rebuild paths carry no settings; the settings projection re-applies the
@@ -48,17 +132,15 @@ pub fn project_clock_at(
     display: ClockDisplay,
 ) -> Result<(), String> {
     project_clock_time_at(document, now, display)?;
-    document.attribute(
-        "clock-button",
-        "title",
-        &now.format("%A, %-d %B %Y").to_string(),
-    )?;
-    // A hidden date node is never read: skip its format and text mutation and
-    // only re-apply visibility. The next visible projection rewrites the text.
-    if display.show_date {
-        document.text_ref("clock-date", &now.format("%-d/%-m/%y").to_string())?;
-    }
-    document.visible("clock-date", display.show_date)
+    with_clock_texts(now, display, |texts| {
+        document.attribute("clock-button", "title", &texts.title)?;
+        // A hidden date node is never read: skip its text mutation and only
+        // re-apply visibility. The next visible projection rewrites the text.
+        if let Some(date) = &texts.date {
+            document.text_ref("clock-date", date)?;
+        }
+        document.visible("clock-date", display.show_date)
+    })
 }
 
 /// Time text only, for a tick that did not cross midnight and did not change the
@@ -70,7 +152,9 @@ pub fn project_clock_time_at(
     now: DateTime<Local>,
     display: ClockDisplay,
 ) -> Result<(), String> {
-    document.text_ref("clock-time", &clock_time_text(display, now))
+    with_clock_texts(now, display, |texts| {
+        document.text_ref("clock-time", &texts.time)
+    })
 }
 
 #[must_use]
