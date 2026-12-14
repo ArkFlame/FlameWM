@@ -416,7 +416,14 @@ pub fn run() -> Result<(), String> {
             // the remaining exit with no wake byte (a panic in this thread,
             // or a failed send): promptness only, since the defaults were
             // painted first and the wake drain tolerates a disconnected
-            // settings channel.
+            // settings channel. The send cannot be `Full`: the channel at
+            // the spawn site is bounded by 1 (never the 0-capacity
+            // rendezvous channel, on which `try_send` always fails), this
+            // thread holds the only sender, and this is its only send, so
+            // the slot is necessarily empty. On failure the guard's byte
+            // still prompts a drain, which then sees `Disconnected` (or,
+            // for any queued snapshot, applies it) and keeps the painted
+            // defaults; the live watcher path needs no channel message.
             let mut wake = WakeOnDrop {
                 stream: settings_wake,
                 armed: true,
