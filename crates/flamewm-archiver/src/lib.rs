@@ -22,9 +22,7 @@ mod tests;
 pub use create::{Source, collect, create, create_encrypted};
 pub use edit::{add, remove};
 pub use error::{ArchiveError, Result};
-pub use extract::{
-    extract, extract_listed, extract_once, extract_with_password, top_level_names,
-};
+pub use extract::{extract, extract_listed, extract_once, extract_with_password, top_level_names};
 pub use format::Format;
 pub use progress::{CancelToken, Progress, Summary};
 pub use safe_path::sanitize;
