@@ -120,6 +120,10 @@ struct SceneCache {
     /// Flat-glass flag at build time; compared exactly as a backstop if the stamp
     /// generation site is ever missed (the DRM exact-compare row).
     flat: bool,
+    /// Blue-light veil key at build time ([`blue_light_stamp`]): the veil is a cached-scene
+    /// element whose colour derives from settings state written outside the model/stamp
+    /// funnels, so it is compared exactly like `flat` rather than trusting `scene_dirty`.
+    veil: u64,
     size: Size<i32, Physical>,
     scale: f64,
     host_draws_pointer: bool,
@@ -362,6 +366,21 @@ pub(crate) fn titlebar_fill() -> (u32, u8) {
 /// Whether `reduceTransparency` (the flat default) is in effect.
 pub(crate) fn glass_flat() -> bool {
     GLASS_FLAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Exact blue-light veil key for the winit scene cache: the intensity bits plus the
+/// veil-suppressed flag. The veil element's colour is a pure function of the intensity
+/// (`flamewm_api::blue_light::overlay_rgba`), and the settings mirror writes the intensity
+/// straight into `State` with no model-revision or stamp-generation bump, so the reuse gate
+/// compares this key exactly (the `flat` backstop precedent) instead of trusting that every
+/// write also funnels through `scene_dirty`.
+fn blue_light_stamp(state: &State) -> u64 {
+    u64::from(state.blue_light_intensity)
+        | if state.blue_light_veil_suppressed {
+            1 << 8
+        } else {
+            0
+        }
 }
 
 /// Title and control ink for the titlebar material this backend paints now.
@@ -2219,12 +2238,14 @@ fn render_into(
                 let model_revision = state.model.revision();
                 let stamp_generation = state.stamp_generation();
                 let flat = glass_flat();
+                let veil = blue_light_stamp(state);
                 let reuse = cached.filter(|cache| {
                     !scene_dirty
                         && cache.generation == generation
                         && cache.model_revision == model_revision
                         && cache.stamp_generation == stamp_generation
                         && cache.flat == flat
+                        && cache.veil == veil
                         && cache.size == size
                         && cache.scale == scene_scale
                         && cache.host_draws_pointer == host_draws_pointer
@@ -2277,6 +2298,7 @@ fn render_into(
                             model_revision,
                             stamp_generation,
                             flat,
+                            veil,
                         )),
                     )
                 } else {
@@ -2296,6 +2318,7 @@ fn render_into(
                             model_revision,
                             stamp_generation,
                             flat,
+                            veil,
                         )),
                     )
                 }
@@ -2479,8 +2502,16 @@ fn render_into(
     send_frame_callbacks(state);
     lap.mark(stage_timers::Stage::Callbacks);
     // The band's slice rides with the list: a later band change splices it, a window change rebuilds.
-    if let Some((cursor_len, generation, scale, ring, model_revision, stamp_generation, flat)) =
-        cache_key
+    if let Some((
+        cursor_len,
+        generation,
+        scale,
+        ring,
+        model_revision,
+        stamp_generation,
+        flat,
+        veil,
+    )) = cache_key
     {
         WINIT_SCENE.with(|slot| {
             *slot.borrow_mut() = Some(SceneCache {
@@ -2488,6 +2519,7 @@ fn render_into(
                 model_revision,
                 stamp_generation,
                 flat,
+                veil,
                 size,
                 scale,
                 host_draws_pointer,
