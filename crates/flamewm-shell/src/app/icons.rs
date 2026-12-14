@@ -186,7 +186,10 @@ impl ShellLoop {
                             if apply(document)? {
                                 Ok(true)
                             } else {
-                                async_projection::apply_cached_binding(document, res.target, edge)
+                                // Tray slots request and bind square at the tray edge.
+                                async_projection::apply_cached_binding(
+                                    document, res.target, edge, edge,
+                                )
                             }
                         });
                         if matches!(applied, Ok(true)) {
@@ -243,7 +246,9 @@ impl ShellLoop {
                             // still visible lands stale. The raster is cached; repaint the
                             // bound row now instead of leaving its placeholder until the next
                             // projection.
-                            async_projection::apply_cached_binding(document, res.target, res.width)
+                            async_projection::apply_cached_binding(
+                                document, res.target, res.width, res.height,
+                            )
                         }
                     });
                     if matches!(applied, Ok(true)) {

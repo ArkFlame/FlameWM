@@ -22,7 +22,7 @@ use flamewm_ui_x11::{
     UiDocumentAccess,
 };
 
-use crate::async_projection::{schedule_visible_reporting_cache, shows_key};
+use crate::async_projection::schedule_visible_reporting_cache;
 use crate::icon_loader::{IconLoader, IconTarget};
 use crate::projection::project_tray_button;
 use crate::taskbar_scale;
@@ -799,30 +799,9 @@ impl TrayHost {
             // binding must still name this key: another panel's projection or a late completion
             // can rebind the shared tray target and repaint this panel's node.
             let generation = loader.as_deref().map(IconLoader::generation);
-            if let Some(SlotPaint::NamedCached {
-                name: shown,
-                edge: shown_edge,
-                generation: shown_generation,
-            }) = &paint.slots[slot]
-            {
-                if shown.as_str() == name
-                    && *shown_edge == edge
-                    && *shown_generation == generation
-                    && generation.is_some_and(|generation| {
-                        shows_key(
-                            IconTarget::TraySlot(slot as u8),
-                            name,
-                            edge,
-                            edge,
-                            generation,
-                        )
-                    })
-                {
-                    continue;
-                }
-            }
-            // Otherwise the named path re-runs; `schedule_visible_reporting_cache` already skips
-            // pending placeholders.
+            // `schedule_visible_reporting_cache` validates the live binding once
+            // (`refresh_binding`) and already skips pending placeholders, so do not
+            // re-check `shows_key` first: one validation per paint.
             let cached = schedule_visible_reporting_cache(
                 document,
                 &icon_id,
@@ -832,15 +811,27 @@ impl TrayHost {
                 edge,
                 edge,
             )?;
-            paint.slots[slot] = Some(if cached {
-                SlotPaint::NamedCached {
-                    name: name.to_owned(),
-                    edge,
-                    generation,
+            if cached {
+                let unchanged = matches!(
+                    &paint.slots[slot],
+                    Some(SlotPaint::NamedCached {
+                        name: shown,
+                        edge: shown_edge,
+                        generation: shown_generation,
+                    }) if shown.as_str() == name
+                        && *shown_edge == edge
+                        && *shown_generation == generation
+                );
+                if !unchanged {
+                    paint.slots[slot] = Some(SlotPaint::NamedCached {
+                        name: name.to_owned(),
+                        edge,
+                        generation,
+                    });
                 }
-            } else {
-                SlotPaint::Named
-            });
+            } else if paint.slots[slot] != Some(SlotPaint::Named) {
+                paint.slots[slot] = Some(SlotPaint::Named);
+            }
         }
         let chevron = window.chevron;
         if paint.chevron != Some(chevron) {

@@ -28,10 +28,12 @@ pub struct IconBinding {
     pub view_epoch: u64,
 }
 
-/// Bindings are keyed by target and raster edge: per-output panels share one
+/// Bindings are keyed by target and exact raster size: per-output panels share one
 /// target id but may request different edges (`HiDPI` mix), and each must keep
-/// its own exact-size binding instead of overwriting the other's.
-pub(super) type BindingKey = (IconTarget, u32);
+/// its own exact-size binding instead of overwriting the other's. Height is part
+/// of the key so a non-square request cannot overwrite a square binding for the
+/// same target and width.
+pub(super) type BindingKey = (IconTarget, u32, u32);
 
 pub(super) fn bindings() -> &'static std::sync::Mutex<HashMap<BindingKey, IconBinding>> {
     static B: OnceLock<std::sync::Mutex<HashMap<BindingKey, IconBinding>>> = OnceLock::new();
@@ -153,7 +155,7 @@ pub(super) fn record_binding(target: IconTarget, name: &str, w: u32, h: u32, gen
         view_epoch: epoch_for_target(target),
     };
     if let Ok(mut bindings) = bindings().lock() {
-        bindings.insert((target, w), binding);
+        bindings.insert((target, w, h), binding);
     }
 }
 
@@ -174,7 +176,7 @@ pub(super) fn refresh_binding(
     let Ok(mut bindings) = bindings().lock() else {
         return false;
     };
-    let Some(binding) = bindings.get_mut(&(target, w)) else {
+    let Some(binding) = bindings.get_mut(&(target, w, h)) else {
         return false;
     };
     if binding.generation != generation
@@ -212,7 +214,7 @@ pub fn apply_icon_result(
     // Compare the live binding field by field: no per-result key allocation and
     // no full binding clone just to test equality.
     let matches = bindings().lock().ok().is_some_and(|bindings| {
-        bindings.get(&(target, w)).is_some_and(|current| {
+        bindings.get(&(target, w, h)).is_some_and(|current| {
             current.target == target
                 && current.generation == generation
                 && current.view_epoch == expected_epoch
@@ -251,14 +253,15 @@ pub(super) fn paint_raster(
 pub fn apply_cached_binding(
     document: &mut impl UiDocumentAccess,
     target: IconTarget,
-    edge: u32,
+    w: u32,
+    h: u32,
 ) -> Result<bool, String> {
     if !target_in_range(target) {
         return Ok(false);
     }
     let bound = bindings().lock().ok().and_then(|bindings| {
         bindings
-            .get(&(target, edge))
+            .get(&(target, w, h))
             .map(|binding| binding.key.clone())
     });
     let Some((name, w, h)) = bound else {
@@ -293,23 +296,6 @@ pub fn test_reset_icon_bindings() {
     if let Ok(mut cache) = icon_cache().lock() {
         cache.clear();
     }
-}
-
-/// Whether the live binding already names this key under the current loader generation.
-/// Every paint path records its binding, so a match means the node already shows this key.
-pub(crate) fn shows_key(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) -> bool {
-    bindings()
-        .lock()
-        .ok()
-        .and_then(|bindings| {
-            bindings.get(&(target, w)).map(|binding| {
-                binding.generation == generation
-                    && binding.key.1 == w
-                    && binding.key.2 == h
-                    && binding.key.0 == name
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// Visible-row request: cache hit applies now; miss applies the neutral
@@ -512,8 +498,8 @@ mod tests {
         .expect("stale check ok");
         assert!(!completed, "epoch bump stales the late completion");
         assert_eq!(doc.images.len(), 0);
-        let repainted =
-            apply_cached_binding(&mut doc, IconTarget::TaskSlot(1), 25).expect("cached repaint ok");
+        let repainted = apply_cached_binding(&mut doc, IconTarget::TaskSlot(1), 25, 25)
+            .expect("cached repaint ok");
         assert!(repainted, "cached raster for the bound key must repaint");
         assert_eq!(doc.images, vec!["task-slot-2-icon".to_owned()]);
     }
