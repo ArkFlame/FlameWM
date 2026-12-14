@@ -448,8 +448,12 @@ fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Du
 /// (`discover`, `discover_file_handlers`, `from_dirs_shared`, the process-wide shared
 /// catalog). Keying by root set keeps alternating dir sets from evicting each other on
 /// every call, and sharing the parsed entries means an unchanged source is read and parsed
-/// once per root set, not once per caller. A ninth root set clears the map, matching the
-/// bound `from_dirs_shared` always had; the clear costs one re-scan per surviving entry.
+/// once per root set, not once per caller. The bound is enforced by evicting the
+/// least-recently-used root set (front of `discovery_cache_order`), so a ninth root set
+/// costs one re-scan of the evicted entry only, not of every surviving entry. Entries are
+/// keyed by their exact root set, so dropping one cannot leave a stale view behind: the
+/// next call for that set builds a fresh refresh and rescans it, while survivors keep
+/// their own stamp/watcher validation.
 const MAX_CACHED_ROOT_SETS: usize = 8;
 
 fn discovery_caches() -> &'static Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>> {
@@ -458,15 +462,48 @@ fn discovery_caches() -> &'static Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<Catalog
     CACHES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Root sets in least- to most-recently-used order, front is the eviction victim. Always
+/// taken under the `discovery_caches` lock (map -> order), and dropped before any caller
+/// locks a `CatalogRefresh`, so the map -> refresh ordering is unchanged.
+fn discovery_cache_order() -> &'static Mutex<Vec<Vec<PathBuf>>> {
+    static ORDER: OnceLock<Mutex<Vec<Vec<PathBuf>>>> = OnceLock::new();
+    ORDER.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
     let mut caches = discovery_caches()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if !caches.contains_key(dirs) {
-        if caches.len() >= MAX_CACHED_ROOT_SETS {
-            caches.clear();
+    let mut order = discovery_cache_order()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Prune victims already gone from the map (e.g. a test reset cleared only the map).
+    order.retain(|root_set| caches.contains_key(root_set));
+    if caches.contains_key(dirs) {
+        // Touch: move to the most-recently-used end. At most `MAX_CACHED_ROOT_SETS`
+        // entries, so the linear move is negligible beside a directory scan.
+        if let Some(position) = order.iter().position(|root_set| root_set == dirs) {
+            let root_set = order.remove(position);
+            order.push(root_set);
+        } else {
+            order.push(dirs.to_vec());
+        }
+    } else {
+        while caches.len() >= MAX_CACHED_ROOT_SETS {
+            // Evict a single least-recently-used entry per new root set. The map-key
+            // fallback covers an order queue that lost sync with the map.
+            let victim = order
+                .first()
+                .cloned()
+                .or_else(|| caches.keys().next().cloned());
+            let Some(victim) = victim else { break };
+            if order.first() == Some(&victim) {
+                order.remove(0);
+            }
+            caches.remove(&victim);
         }
         caches.insert(dirs.to_vec(), Arc::default());
+        order.push(dirs.to_vec());
     }
     Arc::clone(caches.get(dirs).expect("root set inserted above"))
 }
