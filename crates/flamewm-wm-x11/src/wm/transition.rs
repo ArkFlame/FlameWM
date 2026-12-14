@@ -211,21 +211,31 @@ impl<C: Connection> Wm<'_, C> {
                 Ok(())
             }
             Effect::Maximize | Effect::Unmaximize => {
-                if hidden {
-                    // The frame was unmapped for the backdrop snapshot; show it again.
-                    self.map_frame_for_flight(client)?;
-                }
+                // The flight is already removed and the animator entry drained, so a map
+                // failure must not abort the landing: commit and linger first, then report it.
+                let map_error = if hidden {
+                    self.map_frame_for_flight(client).err()
+                } else {
+                    None
+                };
                 self.commit_maximize(client)?;
                 self.linger_overlay(client, flight);
-                Ok(())
+                match map_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
             }
             Effect::Open => {
-                if hidden {
-                    // The frame was unmapped for the backdrop snapshot; show it again.
-                    self.map_frame_for_flight(client)?;
-                }
+                let map_error = if hidden {
+                    self.map_frame_for_flight(client).err()
+                } else {
+                    None
+                };
                 self.linger_overlay(client, flight);
-                Ok(())
+                match map_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
             }
             // The afterimage is dropped with its flight; nothing lingers over a closed window.
             Effect::Close => Ok(()),
