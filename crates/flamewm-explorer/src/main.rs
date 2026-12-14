@@ -462,10 +462,43 @@ fn remote_job(
     result: &Sender<WorkerResult>,
 ) {
     // Use the wrapper carried with the job (built on the UI thread, whose token clone
-    // `cancel_job`/navigation can cancel). Renew at job start: this job gets fresh token
-    // state even if a previous job's cancel landed on the shared slot, without
-    // resurrecting that previous job — each queued job carries its own wrapper/token.
-    ops.renew_cancel();
+    // `cancel_job`/navigation can cancel). `send_remote` builds a fresh wrapper (hence a
+    // fresh, uncancelled token) per job, so there is nothing to renew at job start — and
+    // renewing here would resurrect a job the user cancelled while it was still queued:
+    // the cancel landed on this job's token clone, and a renewed token would let the
+    // mkdir/rename/delete/copy run anyway. Instead, a token already cancelled when the
+    // worker picks the job up means "cancelled while queued": report the same cancelled
+    // result the cancelled operation would have produced, without touching the host.
+    // A cancel landing after this check is still honoured by the operations themselves,
+    // which test the token before mutating.
+    if ops.token().is_cancelled() {
+        let action = match &op {
+            RemoteOp::Delete { .. } => "Deleted",
+            RemoteOp::Copy { .. } => "Copied",
+            RemoteOp::NewFolder { .. } | RemoteOp::Rename { .. } => "",
+        };
+        match op {
+            RemoteOp::NewFolder { .. } | RemoteOp::Rename { .. } => {
+                let done = Err(remote::describe(&RemoteError::Cancelled));
+                send_wake(wake, result, WorkerResult::Completed(done));
+            }
+            RemoteOp::Delete { .. } | RemoteOp::Copy { .. } => {
+                send_wake(
+                    wake,
+                    result,
+                    WorkerResult::BatchCompleted {
+                        report: BatchReport {
+                            cancelled: true,
+                            ..BatchReport::default()
+                        },
+                        action,
+                        cut_sources: None,
+                    },
+                );
+            }
+        }
+        return;
+    }
     match op {
         RemoteOp::NewFolder { parent } => {
             let done = remote::new_folder(ops, &parent)
