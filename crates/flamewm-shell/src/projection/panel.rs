@@ -591,7 +591,14 @@ fn project_taskbar_metrics(
     vertical: bool,
 ) -> Result<(), String> {
     let factor = taskbar_scale::factor();
-    let icon = scaled(TASK_ICON_LOGICAL_PX);
+    // Snap the icon edge to a whole even number of logical px. At the reference
+    // height the slot (42 px) and the inner node height (40 px) are even, so the
+    // authored odd 25 px edge left half-pixel centring offsets ((42-25)/2 = 8.5,
+    // (40-25)/2 = 7.5) and the raster was resampled at a half-pixel shift. An
+    // even edge keeps both offsets whole; the flex centre is unchanged, so the
+    // status line stays centred on the icon. The raster request keeps its
+    // 25 px basis (`task_icon_px`), within 1 px of this edge.
+    let icon = (scaled(TASK_ICON_LOGICAL_PX) / 2.0).round_ties_even() * 2.0;
     let node = taskbar_scale::node_height(factor);
     // Children of a bordered capsule fill its content box, never its border box.
     let inner = taskbar_scale::inner_node_height(factor);
