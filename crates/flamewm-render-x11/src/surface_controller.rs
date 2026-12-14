@@ -119,10 +119,11 @@ pub(crate) fn x_request_checked(status: i32, operation: &str) -> Result<(), Stri
 /// the taskbar covers whatever part of a flyout overlaps it. Returns the raise's X status.
 ///
 /// Classification: fire-and-forget ordering request. The primary status is returned for
-/// callers that gate on it (`with_window`); the per-taskbar statuses are intentionally
-/// discarded because no retained marker, visibility, shape, or geometry state is ever
-/// recorded from a raise. A broken connection still surfaces through the callers'
-/// subsequent `flush_checked`, which inspects the IO-error latch.
+/// callers that gate on it (`with_window` and the in-file retained-state callers, which
+/// check it via `x_request_checked` before recording any marker); the per-taskbar
+/// statuses are intentionally discarded because no retained marker, visibility, shape,
+/// or geometry state is ever recorded from a raise. A broken connection still surfaces
+/// through the callers' subsequent `flush_checked`, which inspects the IO-error latch.
 pub(crate) fn raise_above_taskbars(
     display: *mut Display,
     window: Window,
@@ -266,7 +267,9 @@ impl SurfaceController {
         // before any early return so every show call restores the popup-above-frame invariant.
         // The first-show path raises again after the map, where the taskbars must stay above it.
         if shown && surface_role_needs_popup_raise(role) {
-            raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+            let raise_status =
+                raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+            x_request_checked(raise_status, "XRaiseWindow")?;
         }
         if !shown {
             // Before any paint or map: the root under the unmapped popup is still clean.
@@ -361,7 +364,9 @@ impl SurfaceController {
         unsafe {
             // Slides stack above application windows; the panel clip keeps the emerging part hidden.
             if emerging.is_some() || surface_role_needs_popup_raise(role) {
-                raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+                let raise_status =
+                    raise_above_taskbars(display, window, raise_targets(role, &taskbars));
+                x_request_checked(raise_status, "XRaiseWindow")?;
             }
         }
         cycle.advance("map_raise")?;
@@ -585,11 +590,12 @@ impl SurfaceController {
                     // SAFETY: the window is this controller's live child of the root.
                     let map_status = unsafe { XMapWindow(display, instance.app.window) };
                     x_request_checked(map_status, "XMapWindow")?;
-                    raise_above_taskbars(
+                    let raise_status = raise_above_taskbars(
                         display,
                         instance.app.window,
                         raise_targets(instance.role, &taskbars),
                     );
+                    x_request_checked(raise_status, "XRaiseWindow")?;
                     unsafe { instance.app.present_scene().map_err(mark_x_error)? };
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
@@ -625,7 +631,9 @@ impl SurfaceController {
             if active.opening {
                 // The full mask is visible only at the anchored, fully opened position.
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
-                raise_above_taskbars(display, window, raise_targets(instance.role, &taskbars));
+                let raise_status =
+                    raise_above_taskbars(display, window, raise_targets(instance.role, &taskbars));
+                x_request_checked(raise_status, "XRaiseWindow")?;
             } else {
                 // Never restore the full shape while still mapped: that exposes a final
                 // un-clipped frame in front of the dock for one X server composite.
