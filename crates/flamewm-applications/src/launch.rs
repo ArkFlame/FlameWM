@@ -108,6 +108,7 @@ pub(super) fn launch_argv_for_app(
     argv: &[String],
     app: &DesktopApplication,
     startup_notify: Option<bool>,
+    working_dir: Option<&Path>,
 ) -> FlameResult<()> {
     let program = argv
         .first()
@@ -116,6 +117,11 @@ pub(super) fn launch_argv_for_app(
     configure_kde_theme(&mut command, program, Some(&app.id));
     configure_browser_secret(&mut command, program, argv)?;
     command.args(&argv[1..]);
+    // Same rule as `launch_command`: honor `Path=` when present; an invalid
+    // directory surfaces as the spawn error rather than being silently ignored.
+    if let Some(working_dir) = working_dir {
+        command.current_dir(working_dir);
+    }
     let icon = if app.icon_name.is_empty() {
         &app.startup_wm_class
     } else {

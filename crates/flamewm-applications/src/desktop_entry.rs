@@ -9,6 +9,8 @@ pub struct DesktopEntry {
     pub id: DesktopAppId,
     pub application: DesktopApplication,
     pub path: PathBuf,
+    /// `Path=`: the working directory for the launched process, when set.
+    pub(super) working_dir: Option<PathBuf>,
     pub(super) exec: String,
     pub(super) startup_notify: Option<bool>,
     /// `Terminal=true`: the argv runs inside the resolved terminal.
@@ -207,7 +209,12 @@ impl DesktopEntry {
 
     pub fn launch(&self, options: &ApplicationLaunchOptions) -> FlameResult<()> {
         let argv = self.argv(options)?;
-        launch_argv_for_app(&argv, &self.application, self.startup_notify)
+        launch_argv_for_app(
+            &argv,
+            &self.application,
+            self.startup_notify,
+            self.working_dir.as_deref(),
+        )
     }
 }
 
@@ -615,6 +622,10 @@ fn build_desktop_entry(
         id,
         application: app,
         path: path.to_owned(),
+        working_dir: values
+            .remove("Path")
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from),
         exec,
         terminal: is_true(values.get("Terminal")),
         startup_notify: values

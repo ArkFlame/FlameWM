@@ -211,7 +211,12 @@ impl ApplicationCatalog {
     pub fn launch(&self, id: &DesktopAppId, options: &ApplicationLaunchOptions) -> FlameResult<()> {
         let entry = self.find(id)?;
         let argv = entry.argv(options)?;
-        launch_argv_for_app(&argv, &entry.application, entry.startup_notify)
+        launch_argv_for_app(
+            &argv,
+            &entry.application,
+            entry.startup_notify,
+            entry.working_dir.as_deref(),
+        )
     }
 }
 
@@ -1132,7 +1137,12 @@ pub fn launch_application_resolved(
         .launch_coalesced(app, || {
             with_application_entry(app, |entry| {
                 let argv = entry.argv(options)?;
-                launch_argv_for_app(&argv, &entry.application, entry.startup_notify)
+                launch_argv_for_app(
+                    &argv,
+                    &entry.application,
+                    entry.startup_notify,
+                    entry.working_dir.as_deref(),
+                )
             })
         })
         .unwrap_or(Ok(()))
