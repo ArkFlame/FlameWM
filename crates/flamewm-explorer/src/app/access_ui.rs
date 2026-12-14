@@ -26,6 +26,10 @@ impl ExplorerApp {
         let Some(&fix) = diagnosis.fixes.get(index) else {
             return;
         };
+        // One fix at a time: a second dispatch while one runs would race the first.
+        if self.refuse_if_busy() {
+            return;
+        }
         match fix {
             Fix::FixPermissions => {
                 let path = diagnosis.path.clone();
@@ -43,6 +47,7 @@ impl ExplorerApp {
                     self.permissions_fixed(path, origin, result);
                     return;
                 };
+                self.busy = true;
                 self.model.status = format!("Fixing permissions: {}…", path.display());
                 let spawned = std::thread::Builder::new()
                     .name("flamewm-explorer-unlock".into())
@@ -60,6 +65,8 @@ impl ExplorerApp {
                         );
                     });
                 if let Err(error) = spawned {
+                    // No worker means no `PermissionsFixed`: clear here or busy stays stuck.
+                    self.busy = false;
                     self.model.status =
                         format!("Fix permissions failed: could not start worker: {error}");
                 }
@@ -74,6 +81,7 @@ impl ExplorerApp {
                     self.model.status = "Administrator action needs the event loop".into();
                     return;
                 };
+                self.busy = true;
                 self.model.status = format!("{} (waiting for authentication)…", fix.label());
                 aux_pool().submit(move || {
                     let mut wake = wake;
@@ -90,6 +98,8 @@ impl ExplorerApp {
         origin: PathBuf,
         result: Result<(), String>,
     ) {
+        // Completion of the dispatched fix: the only clear for the "Fixing permissions" busy.
+        self.busy = false;
         match result {
             Ok(()) => {
                 self.model.status = format!("Permissions fixed: {}", path.display());
