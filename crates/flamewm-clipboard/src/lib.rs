@@ -285,6 +285,14 @@ impl Requester {
         }
         let units = read_units(limit);
         let reply = self.take_property(AtomEnum::ANY, units)?;
+        // An absent property (already deleted by an aborting owner between the
+        // notify and this read) replies with type NONE, an empty value, and
+        // `bytes_after` 0 -- indistinguishable by length from a written empty
+        // value, but a written value always carries its target type. Refuse a
+        // deleted property instead of returning it as an empty value.
+        if reply.type_ == NONE {
+            return Ok(None);
+        }
         // `bytes_after` catches a value past the request. The length check catches a value that
         // fits the rounded-up request yet is still over `limit` (up to 3 bytes over).
         if reply.bytes_after != 0 || reply.value.len() > limit {
@@ -334,6 +342,18 @@ impl Requester {
                 limit.saturating_sub(data.len())
             };
             let reply = self.take_property(AtomEnum::ANY, read_units(remaining))?;
+            // A chunk announced by NewValue may be deleted before this read
+            // lands when the owner aborts (`abort_transfers` in `owner.rs`
+            // deletes, never writes an empty final chunk). The reader then
+            // wakes on the already-queued NewValue, reads an absent property
+            // (type NONE, empty, `bytes_after` 0) and would otherwise take
+            // that empty read for the terminator chunk, returning the data
+            // accumulated so far as a silently truncated complete value. The
+            // real terminator is a written empty chunk carrying the target
+            // type, so type NONE means aborted: refuse, never complete.
+            if reply.type_ == NONE {
+                return Ok(None);
+            }
             // A chunk was read: the owner is making progress, so its idle
             // window restarts. `absolute_deadline` still caps the total.
             idle_deadline = Instant::now() + INCR_IDLE_TIMEOUT;
