@@ -168,12 +168,73 @@ pub fn resolve_startup_appearance(
         .unwrap_or_default()
 }
 
+/// Cache key for [`gtk3_theme_name`]: every env input that changes the theme
+/// roots, plus the dark/light candidate choice. Raw values (including empty
+/// vs unset) are kept so a changed key always reprobes.
+type Gtk3ThemeKey = (bool, Option<String>, Option<String>, Option<String>);
+
+fn gtk3_theme_cache()
+-> &'static std::sync::Mutex<Option<crate::ProbeEntry<Gtk3ThemeKey, Option<&'static str>>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<crate::ProbeEntry<Gtk3ThemeKey, Option<&'static str>>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(std::sync::Mutex::default)
+}
+
+/// Drop the cached GTK3 theme probe (see [`gtk3_theme_name`]). Local to this
+/// module because `SessionProbeCache` in `lib.rs` has no slot for it yet;
+/// lifecycle owners that call `crate::invalidate_session_probes` should call
+/// this too. Fail-open: a miss reprobes exactly as the uncached path would.
+pub fn invalidate_gtk3_theme_probe() {
+    *crate::lock_or_recover(gtk3_theme_cache()) = None;
+}
+
 /// Installed GTK3 theme for `mode`, searched in the standard theme roots
 /// derived from `existing_env` (HOME, XDG_DATA_HOME, XDG_DATA_DIRS). Dark
 /// prefers `Breeze-Dark` then `Adwaita-dark`; light and system prefer `Breeze`
 /// then `Adwaita`. `None` when no candidate is installed.
+///
+/// Memoized like the cursor/KDE-plugin/Breeze probes (5s revalidation window,
+/// keyed by the env inputs above): the caller runs this on every appearance
+/// plan, and the uncached search stats up to two candidates under every theme
+/// root each time. A theme installed inside the window therefore lags by up
+/// to that window; [`invalidate_gtk3_theme_probe`] drops the entry early.
 #[must_use]
 pub fn gtk3_theme_name(
+    mode: AppearanceMode,
+    existing_env: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    gtk3_theme_name_at(mode, existing_env, std::time::Instant::now())
+}
+
+fn gtk3_theme_name_at(
+    mode: AppearanceMode,
+    existing_env: &BTreeMap<String, String>,
+    now: std::time::Instant,
+) -> Option<&'static str> {
+    let key: Gtk3ThemeKey = (
+        mode.prefers_dark(),
+        existing_env.get("HOME").cloned(),
+        existing_env.get("XDG_DATA_HOME").cloned(),
+        existing_env.get("XDG_DATA_DIRS").cloned(),
+    );
+    {
+        let cache = gtk3_theme_cache();
+        if let Some(value) = crate::probe_fresh(&crate::lock_or_recover(cache), &key, now) {
+            return *value;
+        }
+    }
+    let value = gtk3_theme_name_uncached(mode, existing_env);
+    crate::note_probe(
+        &mut crate::lock_or_recover(gtk3_theme_cache()),
+        key,
+        value,
+        now,
+    );
+    value
+}
+
+fn gtk3_theme_name_uncached(
     mode: AppearanceMode,
     existing_env: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
