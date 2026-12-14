@@ -329,6 +329,11 @@ impl Tab {
         let mut sort_key_changed = false;
         let mut name_changed = false;
         let mut moved = std::collections::HashMap::new();
+        // Which fact fields the comparator actually reads: every column groups by `directory`
+        // first, then Name reads `name` (facts never change it), Size reads `size`, Modified
+        // reads `modified`, and Type reads `symlink` then the path extension (facts never change
+        // the path). A batch that touches none of these cannot move a row, so it skips the order
+        // check and the sort entirely.
         let changes_sort_key = |row: &Entry, fact: &Entry| {
             row.directory != fact.directory
                 || match sort.column {
@@ -365,15 +370,19 @@ impl Tab {
             }
         }
         if applied {
-            if sort_key_changed {
-                self.sorted=false;
-            }
             self.revision+=1;
             // Facts keep every path and row position and only touch the fields the match index does
             // not read (it tests `name`), so the index stays valid unless a name actually changed.
             if name_changed { self.structure_epoch+=1; }
         }
-        sort_key_changed
+        // A changed sort key only needs a re-sort when the listing actually left its order. The
+        // check is one linear pass, cheaper than sorting a batch that landed in place, and it is
+        // skipped entirely when no fact touched a field the comparator reads.
+        if sort_key_changed && !view::is_sorted_by(&self.entries, sort) {
+            self.sorted=false;
+            return true;
+        }
+        false
     }
     pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
@@ -1000,8 +1009,10 @@ impl Explorer {
     /// Installs a worker's fill batch for the current local listing; stale generations are dropped.
     pub fn apply_facts(&mut self, generation:u64, dir:&Path, facts:Vec<(usize,Entry)>, sort:view::ColumnSort) -> bool {
         if generation!=self.generation || self.tab().path()!=dir { return false; }
-        let sort_key_changed = self.tab_mut().apply_facts_for_sort(facts, sort);
-        if sort_key_changed {
+        // Only a batch that both touched the active sort key and left the listing out of order
+        // asks for the full sort; a name/type batch that changes nothing relevant returns false.
+        let needs_sort = self.tab_mut().apply_facts_for_sort(facts, sort);
+        if needs_sort {
             self.tab_mut().sort_entries(sort);
         }
         true
