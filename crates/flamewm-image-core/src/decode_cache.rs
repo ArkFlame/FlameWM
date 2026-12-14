@@ -1,7 +1,8 @@
 //! On-disk cache of decoded wallpaper rasters under `$XDG_CACHE_HOME/flamewm/decoded`.
 //!
-//! An entry is keyed by source path, byte length and mtime, so an edited or replaced file never
-//! serves stale pixels. File name: `<path hash>-<key hash>.rgba`, so every entry for one source
+//! An entry is keyed by source path, byte length, mtime and file identity (device, inode, ctime),
+//! so an edited or replaced file never serves stale pixels even when path, length and mtime are
+//! unchanged. File name: `<path hash>-<key hash>.rgba`, so every entry for one source
 //! path shares a prefix. Layout: 8-byte magic, `u32` LE width, `u32` LE height, then straight RGBA8.
 //! Every cache failure (missing dir, short or corrupt entry, unwritable cache) falls back to a
 //! plain decode, so the cache can only remove work, never change the result.
@@ -150,6 +151,9 @@ struct MemoryKey {
     path_hash: u64,
     len: u64,
     mtime_ns: u128,
+    dev: u64,
+    ino: u64,
+    ctime_ns: i128,
 }
 
 /// At most one root-sized raster is kept here. A new source replaces the old handle, so the
@@ -167,12 +171,31 @@ fn memory_key(path: &Path) -> Option<MemoryKey> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
+    let (dev, ino, ctime_ns) = file_identity(&meta);
     let path_bytes = path.to_string_lossy();
     Some(MemoryKey {
         path_hash: fnv1a(0xcbf2_9ce4_8422_2325, path_bytes.as_bytes()),
         len: meta.len(),
         mtime_ns,
+        dev,
+        ino,
+        ctime_ns,
     })
+}
+
+/// Extra identity from metadata already fetched for the key. `dev`/`ino` distinguish a replaced
+/// file, and `ctime` changes on every write and cannot be set from userspace, so a content change
+/// that keeps path, length and mtime (coarse-mtime filesystems, restored timestamps) still misses.
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64, i128) {
+    use std::os::unix::fs::MetadataExt;
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    (meta.dev(), meta.ino(), ctime_ns)
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> (u64, u64, i128) {
+    (0, 0, 0)
 }
 
 fn memory_get(key: &MemoryKey) -> Option<Arc<RgbaImage>> {
@@ -295,10 +318,12 @@ fn entry_for(path: &Path) -> Option<PathBuf> {
         .as_nanos();
     let path_bytes = path.to_string_lossy();
     let path_hash = fnv1a(0xcbf2_9ce4_8422_2325, path_bytes.as_bytes());
-    let key = fnv1a(
-        fnv1a(path_hash, &meta.len().to_le_bytes()),
-        &mtime.to_le_bytes(),
-    );
+    let (dev, ino, ctime_ns) = file_identity(&meta);
+    let mut key = fnv1a(path_hash, &meta.len().to_le_bytes());
+    key = fnv1a(key, &mtime.to_le_bytes());
+    key = fnv1a(key, &dev.to_le_bytes());
+    key = fnv1a(key, &ino.to_le_bytes());
+    key = fnv1a(key, &ctime_ns.to_le_bytes());
     Some(cache_dir()?.join(format!("{path_hash:016x}-{key:016x}.rgba")))
 }
 
