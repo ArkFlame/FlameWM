@@ -70,8 +70,6 @@ pub struct Sampler {
     pids: Vec<u32>,
     /// Reused per-core counters for `/proc/stat`; swapped with `prev_cores` each sample.
     cores: Vec<Cpu>,
-    /// Reused pid→ppid map for `assign_depths`; cleared each sample, capacity kept.
-    parents: HashMap<u32, u32>,
     /// Reused CPU ranking behind the hot set; cleared each sample, capacity kept.
     ranked: Vec<(f64, u32)>,
     tick: u64,
@@ -638,7 +636,7 @@ impl Sampler {
             result.processes.push(task);
         }
         self.tasks.retain(|_, cached| cached.seen == tick);
-        assign_depths(&mut self.parents, &mut result.processes);
+        assign_depths(&mut result.processes);
         hot_pids_into(&mut self.hot, &mut self.ranked, &result.processes);
         result.tasks = result.processes.len();
         if let Some((prev_rx, prev_tx, at)) = self.prev_net {
@@ -813,26 +811,27 @@ impl Sampler {
 }
 
 /// Tree depth from `ppid` links inside the snapshot. Bounded, so a corrupt cycle cannot loop.
-/// The caller owns the `parents` map so the sampler reuses one allocation per process table
-/// across samples instead of rebuilding a fresh `HashMap` each tick.
-pub fn assign_depths(parents: &mut HashMap<u32, u32>, processes: &mut [Process]) {
+/// `processes` must be sorted by pid with no duplicate pids (the sampler's pid walk guarantees
+/// it): the parent of each step is then one binary search over the slice, so no per-sample
+/// pid→ppid map is built or hashed.
+pub fn assign_depths(processes: &mut [Process]) {
     const MAX_DEPTH: u32 = 32;
-    parents.clear();
-    parents.extend(processes.iter().map(|p| (p.pid, p.ppid)));
-    for process in processes.iter_mut() {
+    for index in 0..processes.len() {
+        let pid = processes[index].pid;
         let mut depth = 0;
-        let mut parent = process.ppid;
+        let mut parent = processes[index].ppid;
         while depth < MAX_DEPTH {
-            let Some(&next) = parents.get(&parent) else {
+            let Ok(at) = processes.binary_search_by_key(&parent, |p| p.pid) else {
                 break;
             };
-            if parent == process.pid || next == parent {
+            let next = processes[at].ppid;
+            if parent == pid || next == parent {
                 break;
             }
             depth += 1;
             parent = next;
         }
-        process.depth = depth;
+        processes[index].depth = depth;
     }
 }
 
@@ -1254,8 +1253,7 @@ mod tree_tests {
             proc_at(30, 31),
             proc_at(31, 30),
         ];
-        let mut parents = std::collections::HashMap::new();
-        assign_depths(&mut parents, &mut list);
+        assign_depths(&mut list);
         let depth = |pid| list.iter().find(|p| p.pid == pid).unwrap().depth;
         assert_eq!(depth(1), 0);
         assert_eq!(depth(10), 1);
