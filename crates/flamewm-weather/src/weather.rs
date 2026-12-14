@@ -164,15 +164,26 @@ pub enum WeatherState {
 
 impl WeatherState {
     /// Transition at the start of a caller-driven refresh.
+    ///
+    /// A cached snapshot survives only while it belongs to the configured location: a
+    /// location change is a new generation, so the previous city's forecast is dropped
+    /// instead of being shown or kept as the offline fallback under the new settings.
     #[must_use]
     pub fn begin_refresh(self, settings: &WeatherSettings) -> Self {
-        match settings {
-            _ if !settings.enabled => Self::Disabled,
-            _ if settings.location.is_none() => Self::Unconfigured,
-            _ => match self {
-                Self::Ready(_) | Self::Offline(Some(_)) => self,
-                _ => Self::Loading,
-            },
+        if !settings.enabled {
+            return Self::Disabled;
+        }
+        let Some(location) = settings.location.as_ref() else {
+            return Self::Unconfigured;
+        };
+        let cached_location = match &self {
+            Self::Ready(snapshot) | Self::Offline(Some(snapshot)) => Some(&snapshot.location),
+            _ => None,
+        };
+        if cached_location == Some(location) {
+            self
+        } else {
+            Self::Loading
         }
     }
 
