@@ -928,6 +928,20 @@ impl Runner {
                     let Some(lease) = self.leases.get(&unit) else {
                         continue;
                     };
+                    // The manager no longer loads the unit, so no weight can be restored there.
+                    if matches!(result, Outcome::Failed(Reason::NoSuchUnit)) {
+                        if swap_record(
+                            self.journal.as_ref(),
+                            &self.boot_id,
+                            Some(&lease.line),
+                            None,
+                        ) {
+                            self.leases.remove(&unit);
+                        } else {
+                            self.degraded.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
                     let Outcome::UnitProps(props) = result else {
                         self.degraded.store(true, Ordering::Release);
                         continue;
