@@ -29,6 +29,14 @@ const MAX_TRANSFERS: usize = 8;
 /// the requestor is gone or wedged — possibly a still-living window that abandoned
 /// the read (our own reused requester window included).
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Absolute cap on one INCR transfer's lifetime, from creation, regardless of
+/// progress: six times the idle timeout. Toolkit readers delete each chunk as
+/// soon as it arrives, so even a multi-megabyte value at `MAX_CHUNK` chunks
+/// finishes far inside this; only a requestor trickling deletes to keep
+/// refreshing the idle deadline would hit it, and reaping it frees its slot
+/// under `MAX_TRANSFERS` instead of letting it pin one (and its `Arc`
+/// payload) indefinitely.
+const TRANSFER_MAX_LIFETIME: Duration = Duration::from_secs(30);
 /// Time allowed for the server timestamp round trip and the `SetSelectionOwner` check. A server that
 /// never answers fails the claim instead of hanging the caller.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -116,9 +124,19 @@ struct Transfer {
     data: Arc<[u8]>,
     offset: usize,
     /// Drop the transfer when no chunk delete arrives by this instant; each chunk
-    /// sent refreshes it, so a slowly-read large value is bounded by idle time,
-    /// not total transfer time.
+    /// sent refreshes it, so a slowly-read large value is bounded by idle time
+    /// and by `absolute_deadline`, never by idle time alone.
     idle_deadline: Instant,
+    /// Drop the transfer unconditionally at this instant (`creation +
+    /// TRANSFER_MAX_LIFETIME`), even if chunks keep arriving; see that const.
+    absolute_deadline: Instant,
+}
+
+impl Transfer {
+    /// Earliest instant at which this transfer is reaped.
+    fn deadline(&self) -> Instant {
+        self.idle_deadline.min(self.absolute_deadline)
+    }
 }
 
 fn run(
@@ -193,8 +211,8 @@ fn run(
     // reader deadline (bounded in-tree, unbounded for external requestors).
     let outcome: Result<bool, String> = (|| {
         loop {
-            // Reap transfers whose requestor stopped deleting chunks before waiting, so a
-            // wedged-but-living window cannot pin one forever. With nothing pending the
+            // Reap transfers whose requestor stopped deleting chunks (or outlived the
+            // absolute lifetime) before waiting, so such a window cannot pin one forever. With nothing pending the
             // wait below blocks indefinitely, exactly as before.
             let mut expired = take_expired(&mut pending, Instant::now());
             if !expired.is_empty() {
@@ -310,6 +328,7 @@ fn answer(
                     data: Arc::clone(data),
                     offset: 0,
                     idle_deadline: Instant::now() + TRANSFER_IDLE_TIMEOUT,
+                    absolute_deadline: Instant::now() + TRANSFER_MAX_LIFETIME,
                 });
                 selected = property;
             }
@@ -344,6 +363,12 @@ fn send_next_chunk(
         return Ok(());
     };
     let transfer = &mut pending[i];
+    // Past the absolute lifetime the next loop-top reap aborts this transfer;
+    // send no further chunk meanwhile (a trickling requestor must not advance
+    // the offset past the cap one delete at a time).
+    if Instant::now() >= transfer.absolute_deadline {
+        return Ok(());
+    }
     let start = transfer.offset;
     let end = (start + chunk).min(transfer.data.len());
     conn.change_property8(
@@ -379,12 +404,13 @@ fn abort_transfers(conn: &RustConnection, transfers: &mut Vec<Transfer>) -> Resu
     conn.flush().map_err(err)
 }
 
-/// Removes and returns every transfer idle past its deadline at `now`.
+/// Removes and returns every transfer past its effective deadline at `now`:
+/// idle-expired, or past its absolute lifetime despite making progress.
 fn take_expired(pending: &mut Vec<Transfer>, now: Instant) -> Vec<Transfer> {
     let mut expired = Vec::new();
     let mut i = 0;
     while i < pending.len() {
-        if pending[i].idle_deadline <= now {
+        if pending[i].deadline() <= now {
             expired.push(pending.swap_remove(i));
         } else {
             i += 1;
@@ -393,9 +419,11 @@ fn take_expired(pending: &mut Vec<Transfer>, now: Instant) -> Vec<Transfer> {
     expired
 }
 
-/// Earliest idle deadline among live transfers, if any.
+/// Earliest effective deadline among live transfers, if any. Taking the
+/// absolute deadline too ensures the loop wakes to reap a still-progressing
+/// transfer instead of blocking until its next chunk delete.
 fn next_deadline(pending: &[Transfer]) -> Option<Instant> {
-    pending.iter().map(|t| t.idle_deadline).min()
+    pending.iter().map(|t| t.deadline()).min()
 }
 
 /// Next event, waiting at most `timeout` (`None` blocks forever, as `wait_for_event`
