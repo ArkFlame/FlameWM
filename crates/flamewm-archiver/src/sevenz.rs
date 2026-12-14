@@ -407,7 +407,14 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // of waiting for an EOF (or a `WouldBlock`) a descendant holding the write end may never
     // deliver.
     let reader_closed = Arc::new(AtomicBool::new(false));
+    // Set (before `reader_closed`) only by that grace arm, which first observed the child's exit
+    // via `try_wait`: a pending partial line in the reader is then the child's own pre-exit
+    // output, so the abandonment arm feeds it like `EofClean`. The unconditional post-loop
+    // `reader_closed` store (cancel/cap/failure arms, child possibly still running or killed
+    // after abandonment) leaves this unset, and the partial line stays discarded there.
+    let reader_child_exited = Arc::new(AtomicBool::new(false));
     let reader_flag = Arc::clone(&reader_closed);
+    let reader_exited_flag = Arc::clone(&reader_child_exited);
     let (tx, rx) = mpsc::sync_channel(LISTING_QUEUE);
     let reader_tx = tx.clone();
     let reader = match thread::Builder::new().spawn(move || {
@@ -419,6 +426,7 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         // kills and joins the child on every failure path, this one included.
         let panicked = catch_unwind(AssertUnwindSafe(move || {
             let closed = reader_flag;
+            let child_exited = reader_exited_flag;
             let tx = reader_tx;
             let mut reader = BufReader::with_capacity(PIPE_CHUNK, stdout);
             // `raw` is cleared and reused for every line; the parser consumes it by slice and copies
@@ -436,8 +444,10 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                 TooLarge,
                 /// The collector flagged closed (on an empty poll, or per segment below): the
                 /// child has exited or the listing was aborted, but no EOF arrived, so a
-                /// descendant may hold the write end. The remainder — the pending partial line
-                /// and anything still buffered — is discarded, not fed to the parser.
+                /// descendant may hold the write end. The segment that tripped the flag is
+                /// always discarded unfed; the pending partial line is fed (plus
+                /// `parser.finish()`) only on the exit-known grace path, and discarded on an
+                /// abort, where the child may still have been mid-write when killed.
                 Abandoned,
             }
             loop {
@@ -496,9 +506,29 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                         let _ = tx.send(ListingLine::Done);
                         break;
                     }
-                    // Abandoned discards the pending partial line and the segment that tripped
-                    // the flag: nothing further is fed, only the terminator is reported.
+                    // Abandoned always discards the segment that tripped the flag. On the
+                    // exit-known grace path `raw` is the exited child's own final partial
+                    // line (no EOF only because a descendant holds the write end), so feed
+                    // it and finish, exactly as `EofClean`; on an abort (cancel/cap) the
+                    // child may have been killed mid-line, so the partial line is discarded
+                    // unfed and only the terminator is reported.
                     LineEnd::Abandoned => {
+                        if child_exited.load(Ordering::Acquire) {
+                            if !raw.is_empty() {
+                                let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                                if let Some(entry) = parser.feed(&String::from_utf8_lossy(line))
+                                    && tx.send(ListingLine::Entry(entry)).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            if let Some(entry) = parser.finish()
+                                && tx.send(ListingLine::Entry(entry)).is_err()
+                            {
+                                break;
+                            }
+                        }
                         let _ = tx.send(ListingLine::Done);
                         break;
                     }
@@ -547,6 +577,10 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // First poll at which the child was seen exited; `Done` normally follows within one poll
     // because exit closes its stdout. The grace matters only when `Done` never comes (below).
     let mut exited_since: Option<Instant> = None;
+    // True only when the grace arm below broke the loop: the reader then feeds its pending
+    // partial line before `Done`, and the post-loop drain collects those entries instead of
+    // dropping the receiver on them.
+    let mut abandoned_after_exit = false;
     loop {
         // Check on every iteration, not only on timeout: a steady stream of entries makes
         // `recv_timeout` return at once, so the timeout arm alone could starve cancel
@@ -599,7 +633,12 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
                     match exited_since {
                         None => exited_since = Some(Instant::now()),
                         Some(since) if since.elapsed() >= POLL_MAX => {
+                            // Exit first, closed second: a reader observing `closed` then
+                            // also observes `reader_child_exited` and feeds its pending
+                            // partial line (the exited child's own output) before `Done`.
+                            reader_child_exited.store(true, Ordering::Release);
                             reader_closed.store(true, Ordering::Release);
+                            abandoned_after_exit = true;
                             break;
                         }
                         Some(_) => {}
@@ -627,8 +666,45 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
     // also flagged closed first: their pipes are non-blocking, and they stop on `WouldBlock` or
     // after at most one further segment once the flag is set. Reaping below therefore never waits for output: failure arms
     // reaped a death already requested, and the `Done` case polls with a kill bound (see there).
+    // Sole exception: the grace arm drains the receiver below until the reader's `Done`, so the
+    // partial-line entry it feeds on abandonment is collected rather than lost to the drop.
     reader_closed.store(true, Ordering::Release);
     stderr_closed.store(true, Ordering::Release);
+    if abandoned_after_exit && failure.is_none() {
+        // The reader feeds its pending partial line (and `finish()`) before `Done` on this
+        // path only; drain until that terminator so those entries are collected, not sent
+        // into a dropped receiver. Bounded: the flagged reader abandons at its next segment
+        // or `WouldBlock` poll, and a disconnect (reader panic) ends the drain at once. The
+        // entries cap is honored here exactly as in the collecting loop above.
+        loop {
+            match rx.recv() {
+                Ok(ListingLine::Entry(entry)) => {
+                    if entries.len() >= MAX_LISTING_ENTRIES {
+                        failure = Some(ArchiveError::Unsupported(format!(
+                            "archive has more than {MAX_LISTING_ENTRIES} entries"
+                        )));
+                        break;
+                    }
+                    entries.push(entry);
+                }
+                Ok(ListingLine::Done) => break,
+                Ok(ListingLine::Failed) => {
+                    failure = Some(ArchiveError::Io(io::Error::other(
+                        "7z listing reader panicked before the listing was complete",
+                    )));
+                    break;
+                }
+                Ok(ListingLine::TooLarge) => {
+                    failure = Some(ArchiveError::Io(io::Error::other(format!(
+                        "7z listing is larger than {} MiB; this archive is too large to list in full",
+                        LISTING_CAP >> 20
+                    ))));
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
     drop(rx);
     // Every failure arm killed the child before breaking, so its `wait()` only reaps a death
     // already requested. The `Done`/abandoned breaks (`failure` still `None`) prove no such
