@@ -194,30 +194,88 @@ impl State {
         self.mark_layer_layout_dirty();
     }
 
-    /// Homes every toplevel on the output holding most of its rect, then re-sends the scale to the
-    /// surfaces whose output scale changed. With no placed row (nested) every window stays primary.
+    /// Output holding most of `rect`, the primary when it overlaps none.
+    fn output_for_rect(&self, rect: Rect) -> &str {
+        crate::output_layout::output_name_for_rect(
+            &self.pointer_layout,
+            &self.layout_outputs,
+            rect,
+            &self.primary_name,
+        )
+    }
+
+    /// Homes every toplevel on the output holding most of its rect, follows its popups to the same
+    /// output, reconciles an X11 surface tag that already exists but diverged from where it is
+    /// drawn, then re-sends the scale to the surfaces whose output scale changed. With no placed
+    /// row (nested) every window stays primary.
     pub fn refresh_window_outputs(&mut self) {
         let before = crate::presentation_scale::scale_snapshot(self);
-        let homes: Vec<(WlSurface, String)> = self
-            .toplevels
-            .iter()
-            .filter_map(|(id, top)| {
-                let rect = self.model.get(*id)?.rect;
-                let name = crate::output_layout::output_name_for_rect(
-                    &self.pointer_layout,
-                    &self.layout_outputs,
-                    rect,
-                    &self.primary_name,
-                );
-                // Already homed on `name`: `set_surface_output` would return at once, so skip the
-                // surface clone and name allocation. Unmapped surfaces (no entry) still get homed.
-                let key = smithay::reexports::wayland_server::Resource::id(top.wl_surface());
-                if self.surface_outputs.output_of(&key) == Some(name) {
-                    return None;
+        // Each entry is one surface and its target output. A surface appears at most once: a popup
+        // belongs to exactly one root, so no tag is updated twice in a pass.
+        let mut homes: Vec<(WlSurface, String)> = Vec::new();
+        for (id, top) in &self.toplevels {
+            let Some(rect) = self.model.get(*id).map(|w| w.rect) else {
+                continue;
+            };
+            let name = self.output_for_rect(rect);
+            // Already homed on `name`: `set_surface_output` would return at once, so skip the
+            // surface clone and name allocation. Unmapped surfaces (no entry) still get homed.
+            let key = smithay::reexports::wayland_server::Resource::id(top.wl_surface());
+            if self.surface_outputs.output_of(&key) != Some(name) {
+                homes.push((top.wl_surface().clone(), name.to_owned()));
+            }
+            // A popup is owned by the toplevel at the root of its parent chain, so it belongs on
+            // this home. Its creation-time tag goes stale when the toplevel moves output, and the
+            // presentation-scale and output-removal paths still read it. Walked even when the
+            // toplevel itself did not move, so a popup opened on another output is corrected.
+            for (popup, _) in PopupManager::popups_for_surface(top.wl_surface()) {
+                let surface = popup.wl_surface();
+                let key = smithay::reexports::wayland_server::Resource::id(surface);
+                if self.surface_outputs.output_of(&key) != Some(name) {
+                    homes.push((surface.clone(), name.to_owned()));
                 }
-                Some((top.wl_surface().clone(), name.to_owned()))
-            })
-            .collect();
+            }
+        }
+        // X11 surfaces are drawn from geometry and are normally untagged, so only an existing entry
+        // is reconciled: this never starts tagging them, and the drawn rect is the truth for it.
+        for (id, window) in &self.x11 {
+            let Some(surface) = window.wl_surface() else {
+                continue;
+            };
+            let Some(rect) = self.model.get(*id).map(|w| w.rect) else {
+                continue;
+            };
+            let name = self.output_for_rect(rect);
+            let key = smithay::reexports::wayland_server::Resource::id(&surface);
+            if self
+                .surface_outputs
+                .output_of(&key)
+                .is_some_and(|tag| tag != name)
+            {
+                homes.push((surface, name.to_owned()));
+            }
+        }
+        for entry in &self.unmanaged {
+            let Some(surface) = entry.surface.wl_surface() else {
+                continue;
+            };
+            let visible = entry.visible_rect();
+            let rect = Rect {
+                x: visible.loc.x,
+                y: visible.loc.y,
+                w: visible.size.w,
+                h: visible.size.h,
+            };
+            let name = self.output_for_rect(rect);
+            let key = smithay::reexports::wayland_server::Resource::id(&surface);
+            if self
+                .surface_outputs
+                .output_of(&key)
+                .is_some_and(|tag| tag != name)
+            {
+                homes.push((surface, name.to_owned()));
+            }
+        }
         for (surface, name) in homes {
             self.set_surface_output(&surface, name);
         }
