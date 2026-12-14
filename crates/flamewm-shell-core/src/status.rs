@@ -49,9 +49,15 @@ impl StatusViews {
                         NetworkKind::Wireless => {
                             super::wifi_icon(system.network.strength_percent)
                         }
-                        NetworkKind::Disconnected
-                        | NetworkKind::Connecting
-                        | NetworkKind::Unavailable => IconRole::NetworkOffline,
+                        // Connecting: the radio is on and a link is being
+                        // acquired, so show the empty signal tier
+                        // (`network-wireless-signal-none`) instead of the
+                        // offline glyph (`network-wireless-disconnected`),
+                        // which reads as settled with no connection.
+                        NetworkKind::Connecting => IconRole::Wifi0,
+                        NetworkKind::Disconnected | NetworkKind::Unavailable => {
+                            IconRole::NetworkOffline
+                        }
                     }
                 },
                 label: text(network_visible, &system.network.label),

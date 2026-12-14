@@ -238,11 +238,19 @@ fn network_access_point_row(access_point: &NetworkAccessPointSnapshot) -> Networ
     }
 }
 
+/// Strength tiers for a connected wireless link, named for the themed
+/// symbolic signal icons they resolve to: `Wifi0` is
+/// `network-wireless-signal-none`, `Wifi25` is `-signal-weak`, `Wifi50`
+/// is `-signal-fair`, `Wifi75` is `-signal-good` and `Wifi100` is
+/// `-signal-excellent` in Adwaita (`-symbolic` suffix) and Breeze
+/// (percent-named `network-wireless-signal-{0,25,50,75,100}` aliases).
+/// Zero alone is the none tier: a connected link at any positive
+/// strength still shows the weak bar instead of reading as no signal.
 #[must_use]
 fn wifi_icon(strength: u8) -> IconRole {
     match strength.min(100) {
-        0..=10 => IconRole::Wifi0,
-        11..=35 => IconRole::Wifi25,
+        0 => IconRole::Wifi0,
+        1..=35 => IconRole::Wifi25,
         36..=60 => IconRole::Wifi50,
         61..=85 => IconRole::Wifi75,
         _ => IconRole::Wifi100,
