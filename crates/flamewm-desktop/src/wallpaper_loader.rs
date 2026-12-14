@@ -246,12 +246,26 @@ impl WallpaperLoader {
 
     /// Shows a flat solid fill immediately and supersedes any in-flight image request.
     pub fn request_solid(&mut self, rgb: [u8; 3]) -> Result<u64, LoaderClosed> {
-        self.next_generation = self.next_generation.saturating_add(1);
-        let generation = self.next_generation;
         let mut state = self.control.lock();
         if state.shutdown {
             return Err(LoaderClosed);
         }
+        // A repeat of the solid already on screen changes no pixels and has no worker to
+        // supersede, so keep its generation: no repaint is staged and no mean is recomputed.
+        // A diagnostic still forces a fresh request so the fallback fill can be replaced.
+        if self.requested.is_none()
+            && state.pending.is_none()
+            && state.completion.is_none()
+            && self.state.diagnostic.is_none()
+            && matches!(
+                self.state.presentation,
+                WallpaperPresentation::Solid(current) if current == rgb
+            )
+        {
+            return Ok(self.state.generation);
+        }
+        self.next_generation = self.next_generation.saturating_add(1);
+        let generation = self.next_generation;
         state.latest_generation = generation;
         state.pending = None;
         state.completion = None;
