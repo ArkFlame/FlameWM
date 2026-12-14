@@ -1,5 +1,9 @@
 use super::*;
 
+/// Width of the battery menu progress track: `.battery-track` is `width:260px`
+/// in `ui/shell/battery.html`. The fill height is [`crate::projection::BATTERY_PROGRESS_HEIGHT`].
+const BATTERY_TRACK_WIDTH: f32 = 260.0;
+
 pub(crate) fn project_snapshot(
     runtime: &mut SurfaceRuntime,
     surface: SurfaceHandle,
@@ -208,7 +212,7 @@ pub(crate) fn project_snapshot(
                     crate::projection::project_battery_menu(
                         document,
                         &snapshot.system.power,
-                        268.0,
+                        BATTERY_TRACK_WIDTH,
                     )?;
                     crate::projection::project_power_profile_row(
                         document,

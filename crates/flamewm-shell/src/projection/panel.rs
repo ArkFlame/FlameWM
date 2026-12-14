@@ -1711,6 +1711,8 @@ fn apply_battery_tray(
 
 /// Battery menu body: percent, state and CPU text, progress fill, and the
 /// charging glyph variant. Uses the full 0..=100 range (menu is not hidden).
+/// `track_width` must equal `.battery-track`'s width (260 px) in
+/// `ui/shell/battery.html`; the fill spans it at 100%.
 pub fn project_battery_menu(
     document: &mut impl UiDocumentAccess,
     power: &flamewm_api::system::PowerSnapshot,
