@@ -350,6 +350,19 @@ impl ExplorerApp {
         }
         // Keep the download's token in the slot the navigation-cancel sites already drain, so
         // navigating away cancels the transfer instead of leaving it pinned on a dead share.
+        //
+        // Same-path re-open deliberately restarts instead of re-attaching to the in-flight
+        // transfer. Completion routing would carry a re-attach: `forward_download` captures
+        // this `local` path and reports it as `RemoteDownloaded(Ok(local))`, whose handler
+        // unconditionally opens that path — there is no pending-open slot to overwrite, and
+        // `cache_path` hashes the full URL, so the same URL always maps to the same local
+        // destination. What is missing is identity state: `remote_cancel` holds only a bare
+        // token, shared with listings, host-key probes, and remote file operations, and the
+        // completion handler does not clear it, so this slot alone cannot prove the token
+        // belongs to an unfinished download of this URL to this destination. A future dedupe
+        // must first store that `(url, local)` identity at start and clear it on
+        // `RemoteDownloaded`; until then a repeated open cancels and restarts (no resume),
+        // bounded by the user re-clicking.
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
         }
