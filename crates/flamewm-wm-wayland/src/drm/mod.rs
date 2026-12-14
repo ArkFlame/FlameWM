@@ -4240,7 +4240,12 @@ impl Drm {
                 if let Some(wait_ns) = pacing::wait_for_render_start(decision, flip_now) {
                     // Held until the planner's render start; the retry timer wakes it exactly then.
                     let held_until = now + Duration::from_nanos(wait_ns);
-                    out.frame_target = Some(held_until);
+                    // The held frame is the one this target was planned for. Keeping it as
+                    // `plan_frame`'s `last_target_ns` counts that vblank twice
+                    // (`round((target - last) / vblank) + 1`), so each hold pushes the target one
+                    // more vblank out and the frame is never planned for the next vblank. Dropping
+                    // it lets the retry re-plan from the presentation clock instead.
+                    out.frame_target = None;
                     out.pacing_until = Some(held_until);
                     continue;
                 }
