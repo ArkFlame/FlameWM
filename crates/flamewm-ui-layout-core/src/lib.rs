@@ -392,9 +392,16 @@ impl RetainedLayout {
     ) -> &[LayoutResult] {
         let key = LayoutCacheKey::grid(generation, grid, bounds, columns, options);
         if self.key != Some(key) {
-            self.results = solve_grid(grid, bounds, columns, options);
+            // Compute the row count once: it is both the solver's `cell_height`
+            // input and the retained state's suffix-coupling guard.
+            let rows = grid_rows(&grid.items, columns);
+            self.results = if columns <= 0 {
+                Vec::new()
+            } else {
+                solve_grid_from(&grid.items, bounds, columns, options, 0, rows, vec![0_i32])
+            };
             self.key = Some(key);
-            self.retain_grid_state(grid, bounds, columns, options);
+            self.retain_grid_state(grid, bounds, columns, options, rows);
         }
         &self.results
     }
@@ -479,9 +486,10 @@ impl RetainedLayout {
         bounds: Rect,
         columns: i32,
         options: LayoutOptions,
+        rows: usize,
     ) {
         self.stack_state = None;
-        self.grid_state = Some((bounds, columns, options, grid_rows(&grid.items, columns)));
+        self.grid_state = Some((bounds, columns, options, rows));
         self.item_fingerprints = grid.items.iter().map(item_fingerprint).collect();
     }
 
