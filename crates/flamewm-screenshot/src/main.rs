@@ -472,6 +472,13 @@ fn record_video(
         result
     })();
     let status = record::finish_encoder(&mut child, recorded.is_ok()).map_err(|e| e.to_string());
+    if status.is_err() {
+        // finish_encoder kills and waits before returning, but a failed wait there
+        // propagates without reaping; retry once so dropping `child` cannot leave a
+        // zombie. After a successful reap this is a cached, immediate no-op.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let outcome = recorded.and_then(|stats| {
         let status = status?;
         if status.success() {
