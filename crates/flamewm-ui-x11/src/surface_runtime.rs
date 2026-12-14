@@ -922,7 +922,15 @@ impl SurfaceRuntime {
                 // marks sibling mirrors for the next creation sweep); a
                 // still-live surface (e.g. present failure on a broken
                 // connection) keeps its error and its retained mirrors, so
-                // close still does not become destroy.
+                // close still does not become destroy. The probe cannot
+                // transiently miss a live surface: it is a retained map
+                // lookup run synchronously under the same `&mut self` with
+                // no intervening call, and controller close never removes
+                // the surface before its present error, so any probe error
+                // proves controller-side absence. Even a hypothetical wrong
+                // prune would only cost a re-forwarded geometry and a layout
+                // recompute -- never a stale hit, since both mirrors reinsert
+                // only on controller success / key validation.
                 if self.retained_device_size(surface).is_err() {
                     Ok(())
                 } else {
