@@ -422,8 +422,17 @@ impl SurfaceController {
                 .map_err(mark_x_error)?;
             if painted {
                 Self::refresh_moving_mask(instance, dock, edge);
+                // `redraw_if_dirty` already transferred every painted pixel to this mapped
+                // window: the Full path via `present_scene`, the Region path via one
+                // `XCopyArea` per exact damage rect. The moving clip is identical before the
+                // copy and after `refresh_moving_mask` restores it (the redraw's base-shape
+                // refresh is the only transient), so a second full-surface copy would
+                // re-upload the whole backbuffer for a partial frame without revealing a
+                // single new pixel. Keep the copy only when nothing was painted: it then
+                // refreshes the window from the retained backbuffer (Expose/uncover recovery).
+            } else {
+                instance.app.present_scene().map_err(mark_x_error)?;
             }
-            instance.app.present_scene().map_err(mark_x_error)?;
         }
         // The flush submits the repainted frame; a zero status or broken
         // connection must surface (and poison the X-error latch) instead of
