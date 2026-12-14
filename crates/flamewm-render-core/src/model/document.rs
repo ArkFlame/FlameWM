@@ -278,6 +278,11 @@ pub struct RuntimeDocument {
     /// Bumped by isolated geometry overrides only. Retained layout is patched in place for these
     /// (see `patch_layout`), so `layout_revision` stays put.
     pub(super) geometry_revision: u64,
+    /// Bumped by every setter that mutates a `font_layout_stamp` input (UI family, size
+    /// offset, bold, scale, per-element text families), including the ones that bump no other
+    /// revision (`set_ui_font_family`, paint-only `set_text_family`). Keys the cached stamp:
+    /// a stamp computed at any other revision is recomputed from the live fields.
+    pub(super) font_revision: u64,
     /// Isolated geometry nodes moved since the last layout sync (`LayoutEngine::compute` or a
     /// successful `patch_layout`). `None` means a layout-affecting change happened and a full
     /// compute is required.
@@ -297,6 +302,10 @@ pub struct RuntimeDocument {
     /// stored by a font-refused `patch_layout` (which also drops `layout_memo`); `None` when
     /// unknown (fresh or replaced document), which both paths treat as needing a full compute.
     layout_font_state: RefCell<Option<FontLayoutState>>,
+    /// Cached `(font_revision, font_layout_stamp)` pair. `None` until the first stamp or after
+    /// `continue_counters_from` resets it. Clone copies it together with `font_revision`
+    /// (derived `Clone`), so a clone shares the stamp value only while the revision matches.
+    font_stamp_cache: std::cell::Cell<Option<(u64, u64)>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
     pub(super) id_index: Vec<u32>,
     /// Variable indices sorted by (name, index). Keys live in `document.variables`.
@@ -373,9 +382,11 @@ impl RuntimeDocument {
             revision: 0,
             layout_revision: 0,
             geometry_revision: 0,
+            font_revision: 0,
             layout_patch: RefCell::new(None),
             layout_memo: RefCell::new(None),
             layout_font_state: RefCell::new(None),
+            font_stamp_cache: std::cell::Cell::new(None),
             id_index,
             variable_index,
             ui_font_family: "IBM Plex Sans".to_string(),
@@ -440,9 +451,12 @@ impl RuntimeDocument {
         self.revision = previous.revision + 1;
         self.layout_revision = previous.layout_revision + 1;
         self.geometry_revision = previous.geometry_revision + 1;
+        self.font_revision = previous.font_revision + 1;
         // The counters now belong to a different document; drop any memo computed for the old one.
         *self.layout_memo.get_mut() = None;
         *self.layout_font_state.get_mut() = None;
+        // Force the next stamp to recompute from this document's live font fields.
+        self.font_stamp_cache.set(None);
     }
 
     /// Whether the current font inputs exactly equal a stored snapshot, without allocating:
@@ -476,7 +490,12 @@ impl RuntimeDocument {
         }
     }
 
-    /// Cheap fingerprint of the current font inputs, hashed from the live fields on demand.
+    /// Cheap fingerprint of the current font inputs. The hash is cached against
+    /// `font_revision` (bumped by every setter that mutates a stamp input, including the
+    /// untracked `set_ui_font_family` and the paint-only `set_text_family`), so repeat calls
+    /// with unchanged fonts return the stored stamp and any font setter forces one recompute
+    /// from the live fields. The hash algorithm and its inputs are unchanged, so stamp values
+    /// are identical to the uncached computation for the same inputs.
     /// Callers that retain a layout across frames (the X11 render path and the UI surface
     /// runtime) put this stamp in their validity key: `set_ui_font_family` bumps no revision
     /// and `set_text_family` is paint-only, so without it a font-only change would reuse a
@@ -488,6 +507,11 @@ impl RuntimeDocument {
     /// snapshot checks still run whenever the key misses.
     #[must_use]
     pub fn font_layout_stamp(&self) -> u64 {
+        if let Some((cached_revision, stamp)) = self.font_stamp_cache.get()
+            && cached_revision == self.font_revision
+        {
+            return stamp;
+        }
         fn mix(hash: &mut u64, bytes: &[u8]) {
             for byte in bytes {
                 *hash ^= u64::from(*byte);
@@ -517,7 +541,16 @@ impl RuntimeDocument {
                 None => mix(&mut hash, &[0]),
             }
         }
+        self.font_stamp_cache.set(Some((self.font_revision, hash)));
         hash
+    }
+
+    /// Marks every `font_layout_stamp` input as potentially changed: the next stamp call
+    /// recomputes from the live fields instead of returning the cached value. Setters that
+    /// already bump `layout_revision` call this too, so the cache stays correct even where
+    /// the revision bump alone would have invalidated downstream layout keys.
+    pub(super) fn bump_font_revision(&mut self) {
+        self.font_revision = self.font_revision.wrapping_add(1);
     }
 
     /// Revision of the layout-relevant document state. Retained layout is valid while this is

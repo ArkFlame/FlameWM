@@ -212,6 +212,10 @@ impl RuntimeDocument {
                 family: resolved,
             },
         );
+        // The insert always changes a stamp input (a fresh slot, even a `None`/`None` clear,
+        // the requested name, or the resolved family), including when `changed` is false and
+        // no paint bump happens: keep the cached font stamp from going stale.
+        self.bump_font_revision();
         if changed {
             self.touch_paint();
         }
@@ -380,6 +384,9 @@ impl RuntimeDocument {
             return Err("UI font family cannot be empty".to_string());
         }
         crate::glyphs::set_preferred_family(&family);
+        // This setter bumps no other revision, so without this the cached font stamp (and
+        // downstream layout keys built from it) would keep describing the old family.
+        self.bump_font_revision();
         self.ui_font_family = family;
         Ok(())
     }
@@ -396,6 +403,7 @@ impl RuntimeDocument {
         if self.ui_font_size_offset != size_offset || self.ui_font_bold != bold {
             self.ui_font_size_offset = size_offset;
             self.ui_font_bold = bold;
+            self.bump_font_revision();
             self.touch();
         }
         Ok(())
@@ -420,6 +428,7 @@ impl RuntimeDocument {
         let scale = scale.clamp(0.5, 4.0);
         if self.ui_scale != scale {
             self.ui_scale = scale;
+            self.bump_font_revision();
             self.touch();
         }
         Ok(())
