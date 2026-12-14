@@ -89,12 +89,20 @@ impl ShellLoop {
         let loader = &mut self.icon_loader;
         for panel in self.surfaces.panel_handles() {
             let projected = runtime.with_document(panel, |document| {
-                host.project_panel(panel, document, loader.as_mut())
+                // The host writes only the slots whose applied state changed (its per-panel
+                // paint record), so an unchanged document revision means this projection
+                // wrote nothing. Redrawing then would repaint an identical surface.
+                let before = document.runtime_document().revision();
+                host.project_panel(panel, document, loader.as_mut())?;
+                Ok(document.runtime_document().revision() != before)
             });
-            let redrawn = projected.is_ok() && runtime.redraw(panel).is_ok();
-            if let Err(error) = &projected {
-                eprintln!("flamewm-shell: tray projection failed: {error:?}");
-            }
+            let redrawn = match projected {
+                Ok(changed) => !changed || runtime.redraw(panel).is_ok(),
+                Err(error) => {
+                    eprintln!("flamewm-shell: tray projection failed: {error:?}");
+                    false
+                }
+            };
             if !redrawn {
                 drop(host);
                 tray.borrow_mut().mark_dirty();
