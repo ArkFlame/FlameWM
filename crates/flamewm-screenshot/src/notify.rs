@@ -18,6 +18,10 @@ const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total bound on the caller's wait for the reader's notification id: the two bounded setup
+/// replies (`AddMatch`, `Notify`) plus a small allowance for `BusPump::connect`, which has no
+/// timeout of its own.
+const READY_TIMEOUT: Duration = Duration::from_millis(2 * REPLY_TIMEOUT.as_millis() as u64 + 500);
 /// Longest single bus wait. The reader has no polling interval: it blocks on the bus fd and wakes
 /// for a stop action or for the `Wake` that `Drop` sends. `libdbus` takes this as milliseconds in
 /// an `int`, so `i32::MAX` (about 24 days) is the largest value that is not a sentinel.
@@ -174,18 +178,21 @@ pub struct StopIndicator {
 }
 
 ///
-/// The caller blocks until the reader reports the notification id. The reader does the bus work
-/// (`Connect`, then `AddMatch` and `Notify`, each reply bounded by `REPLY_TIMEOUT`), so the wait is
-/// the same work a synchronous setup did, not an extra capture step: a usable indicator needs the
-/// id to filter the Stop action. If the reader fails before reporting, the channel closes,
-/// `recv` returns `Err`, and the caller records without an indicator.
+/// The caller waits a bounded time for the reader to report the notification id. The reader does
+/// the bus work (`Connect`, then `AddMatch` and `Notify`, each reply bounded by `REPLY_TIMEOUT`),
+/// so the wait is the same work a synchronous setup did, not an extra capture step: a usable
+/// indicator needs the id to filter the Stop action. The wait is capped by [`READY_TIMEOUT`]
+/// because `BusPump::connect` has no timeout of its own. If the reader fails or does not report in
+/// time, the caller records without an indicator. On timeout it also sets `shutdown`, so a reader
+/// still setting up exits at its next check instead of blocking on the bus forever; the
+/// zero-capacity ready channel means a late `send` cannot succeed after the wait expired.
 pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = Arc::clone(&shutdown);
     // `BusPump` is confined to one thread (`Rc<Channel>`), so the reader opens its own
     // connection, registers the signal match and creates the notification inside the thread.
     // It reports the notification id and its unique name back once the bus is ready to read.
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
     let reader = thread::spawn(move || {
         let opened = (|| {
             let pump = BusPump::connect(BusKind::Session).ok()?;
@@ -210,7 +217,18 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
             listen_for_stop(pump, id, stop, worker_shutdown);
         }
     });
-    let (id, reader_peer) = ready_rx.recv().ok()?;
+    let (id, reader_peer) = match ready_rx.recv_timeout(READY_TIMEOUT) {
+        Ok(ready) => ready,
+        Err(_) => {
+            // No `StopIndicator` is returned, so its `Drop` will never set `shutdown`. Set it
+            // here so a reader still setting up exits at its loop check instead of blocking in
+            // `listen_for_stop` forever. The rendezvous channel means the reader's
+            // `ready_tx.send` cannot have completed, so it never reaches `listen_for_stop` once
+            // this receiver drops; the failed send is ignored by the reader.
+            shutdown.store(true, Ordering::Release);
+            return None;
+        }
+    };
     Some(StopIndicator {
         id,
         reader_peer,
