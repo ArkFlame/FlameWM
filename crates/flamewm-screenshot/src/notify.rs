@@ -173,6 +173,12 @@ pub struct StopIndicator {
     reader: Option<JoinHandle<()>>,
 }
 
+///
+/// The caller blocks until the reader reports the notification id. The reader does the bus work
+/// (`Connect`, then `AddMatch` and `Notify`, each reply bounded by `REPLY_TIMEOUT`), so the wait is
+/// the same work a synchronous setup did, not an extra capture step: a usable indicator needs the
+/// id to filter the Stop action. If the reader fails before reporting, the channel closes,
+/// `recv` returns `Err`, and the caller records without an indicator.
 pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = Arc::clone(&shutdown);
