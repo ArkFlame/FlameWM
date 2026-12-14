@@ -57,7 +57,8 @@ fn resolve_icon_raster(
 
 /// Lookup names for one task or Start name, most specific first: the raw
 /// name, its lowercase, then the segment after the last `.` (`WM_CLASS`
-/// `mini.xterm` yields `xterm`), lowercased. Empty and duplicate names drop.
+/// `mini.xterm` yields `xterm`), lowercased. Path-like names yield the raw
+/// path, then the file stem (and its lowercase). Empty and duplicate names drop.
 #[must_use]
 pub fn icon_name_candidates(name: &str) -> Vec<String> {
     candidate_names(name).map(Cow::into_owned).collect()
@@ -68,8 +69,24 @@ pub fn icon_name_candidates(name: &str) -> Vec<String> {
 /// common case) builds no throwaway `String`s and no candidate `Vec`.
 pub(crate) fn candidate_names(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let raw = name.trim();
-    let class_segment = raw.rsplit('.').next().unwrap_or(raw);
-    let lowered_raw = lowercase_if_needed(raw);
+    // Path-like `Icon=` values (absolute or relative) are file paths, not
+    // themed names: the segment after the last `.` is the file extension
+    // (`png`), never an icon or WM_CLASS name, and lowercasing the whole
+    // path could name a different file. Their only themed fallback is the
+    // file stem (`/usr/share/pixmaps/firefox.png` -> `firefox`).
+    let is_path = raw.contains('/');
+    let class_segment = if is_path {
+        let file = raw.trim_end_matches('/').rsplit('/').next().unwrap_or(raw);
+        file.rsplit_once('.')
+            .map_or(file, |(stem, _extension)| stem)
+    } else {
+        raw.rsplit('.').next().unwrap_or(raw)
+    };
+    let lowered_raw = if is_path {
+        Cow::Borrowed(raw)
+    } else {
+        lowercase_if_needed(raw)
+    };
     let lowered_class = lowercase_if_needed(class_segment);
     let mut candidates: [Option<Cow<'_, str>>; 4] = [None, None, None, None];
     let mut len = 0_usize;
