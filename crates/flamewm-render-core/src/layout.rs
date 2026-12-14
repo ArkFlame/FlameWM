@@ -129,6 +129,17 @@ impl std::fmt::Display for IntrinsicMeasureError {
 
 impl std::error::Error for IntrinsicMeasureError {}
 
+/// Caller-retained scratch for repeated layout passes over one document.
+///
+/// The per-depth `layout_flex` rows keep their capacity between passes instead of being
+/// reallocated on every recompute. Rows are cleared when a pass starts, so a later pass never
+/// observes a previous pass's facts. Reuse it across passes with [`LayoutEngine::compute_with_scratch`].
+#[derive(Default)]
+pub struct LayoutScratch<'a> {
+    flex_bases: Vec<Vec<FlexBase<'a>>>,
+    flex_depth: usize,
+}
+
 impl LayoutEngine {
     /// Outer intrinsic size of one document node under finite max constraints.
     pub fn measure_node(
@@ -213,7 +224,34 @@ impl LayoutEngine {
         interaction: InteractionState,
         buffers: &mut LayoutResult,
     ) {
+        let mut scratch = LayoutScratch::default();
+        Self::compute_with_scratch(
+            document,
+            viewport_width,
+            viewport_height,
+            interaction,
+            buffers,
+            &mut scratch,
+        );
+    }
+
+    /// [`compute_with`] plus caller-retained [`LayoutScratch`], so the scratch rows keep their
+    /// capacity across passes. Every row is cleared at entry; the result equals [`compute`].
+    pub fn compute_with_scratch<'a>(
+        document: &'a RuntimeDocument,
+        viewport_width: f32,
+        viewport_height: f32,
+        interaction: InteractionState,
+        buffers: &mut LayoutResult,
+        scratch: &mut LayoutScratch<'a>,
+    ) {
         LAYOUT_PASSES.with(|passes| passes.set(passes.get() + 1));
+        // No cross-pass stale scratch: rows from a previous pass are dropped (capacity kept) and
+        // the depth counter starts at zero before this pass takes the pool.
+        for row in &mut scratch.flex_bases {
+            row.clear();
+        }
+        scratch.flex_depth = 0;
         // Full layout is the sync point: no isolated geometry move is pending against it.
         *document.layout_patch.borrow_mut() = Some(BTreeSet::new());
         let LayoutResult {
@@ -240,8 +278,8 @@ impl LayoutEngine {
                 interaction,
                 boxes: boxes.as_mut_slice(),
                 measures: Default::default(),
-                flex_bases: Vec::new(),
-                flex_depth: 0,
+                flex_bases: std::mem::take(&mut scratch.flex_bases),
+                flex_depth: std::mem::take(&mut scratch.flex_depth),
             };
             engine.layout_node(
                 document.document.root,
@@ -252,7 +290,11 @@ impl LayoutEngine {
                 Some(viewport_width.max(0.0)),
                 Some(viewport_height.max(0.0)),
             );
-            engine.measures
+            let measures = engine.measures;
+            // Hand the rows back so the next pass reuses their allocations.
+            scratch.flex_bases = engine.flex_bases;
+            scratch.flex_depth = engine.flex_depth;
+            measures
         };
         // Content extent: intrinsic measure unconstrained on the scroll axis.
         contents.resize(count, Rect::default());
