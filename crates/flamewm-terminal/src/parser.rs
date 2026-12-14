@@ -68,6 +68,18 @@ pub struct Parser {
 const SPARE_GROUPS: usize = MAX_CSI_GROUPS - 1;
 const SPARE_OSC_SEGMENTS: usize = 8;
 
+/// Printable ASCII (`0x20..=0x7e`), so the ground-state run scan is one table load per byte instead of a
+/// two-comparison range test with a per-byte slice bounds check.
+const PRINTABLE_ASCII: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0x20;
+    while byte <= 0x7e {
+        table[byte] = true;
+        byte += 1;
+    }
+    table
+};
+
 /// Byte length of the UTF-8 sequence that starts `bytes`, when `bytes` holds all of it. `None` for a continuation
 /// byte, an overlong or out-of-range lead, or a sequence cut off by the end of the read.
 fn whole_utf8_len(bytes: &[u8]) -> Option<usize> {
@@ -112,10 +124,12 @@ impl Parser {
             // the bulk of ordinary output. Hand the whole run over in one call instead of running the state machine
             // per byte and dispatching per character.
             if self.state == State::Ground && self.utf8_need == 0 {
-                let mut end = 0;
-                while end < rest.len() && (0x20..=0x7e).contains(&rest[end]) {
-                    end += 1;
-                }
+                // The iterator knows the slice length, so the scan has no per-byte bounds check; the table index
+                // is a `u8` widened to `usize`, so its own bounds check is elided too.
+                let end = rest
+                    .iter()
+                    .position(|&byte| !PRINTABLE_ASCII[byte as usize])
+                    .unwrap_or(rest.len());
                 if end > 0 {
                     performer.print_ascii(&rest[..end]);
                     rest = &rest[end..];
