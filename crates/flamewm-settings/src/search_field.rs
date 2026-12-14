@@ -288,6 +288,12 @@ pub(crate) struct SearchNeedle {
     words: Vec<String>,
 }
 
+/// One sidebar row's search result: whether it is shown and its group-heading count.
+pub(crate) struct NavMatch {
+    pub(crate) visible: bool,
+    pub(crate) count: usize,
+}
+
 impl SearchNeedle {
     pub(crate) fn new(query: &str) -> Self {
         let folded = query.trim().to_lowercase();
@@ -299,13 +305,23 @@ impl SearchNeedle {
         self.folded.is_empty()
     }
 
-    /// True when the page title/keywords or one of the page controls matches the query. Every
-    /// query word must appear in one indexed control term, so terms do not need whole phrases.
-    pub(crate) fn page_matches(&self, index: usize) -> bool {
-        let Some((slug, _, _)) = crate::nav::NAV_PAGES.get(index) else {
-            return false;
-        };
-        crate::nav::nav_page_matches_at(index, &self.folded) || self.field_page_matches(*slug)
+    /// Match every sidebar row in one pass, in row order. The projection used to scan the
+    /// catalog four times per keystroke (counts, visibility, first match, any match); all four
+    /// now read this one result. Every query word must appear in one indexed control term, so
+    /// terms do not need whole phrases.
+    pub(crate) fn nav_matches(&self) -> Vec<NavMatch> {
+        crate::nav::NAV_PAGES
+            .iter()
+            .enumerate()
+            .map(|(index, (slug, _, _))| {
+                let fields = self.field_match_count(slug);
+                let nav = crate::nav::nav_page_matches_at(index, &self.folded);
+                NavMatch {
+                    visible: nav || fields > 0,
+                    count: fields.max(usize::from(nav)),
+                }
+            })
+            .collect()
     }
 
     /// First matching page in sidebar row order: the row Enter opens.
@@ -313,41 +329,10 @@ impl SearchNeedle {
         if self.is_empty() {
             return None;
         }
-        (0..crate::nav::NAV_PAGES.len())
-            .find(|&index| self.page_matches(index))
-            .map(|index| crate::nav::NAV_PAGES[index].0)
-    }
-
-    /// True when at least one row matches; an idle needle matches every page.
-    pub(crate) fn has_matches(&self) -> bool {
-        self.is_empty() || (0..crate::nav::NAV_PAGES.len()).any(|index| self.page_matches(index))
-    }
-
-    /// One compact result count per sidebar row, in row order, for the group headings. A row
-    /// matched only by its page title counts once; a row with matching controls counts them.
-    pub(crate) fn group_counts(&self) -> Vec<usize> {
-        crate::nav::NAV_PAGES
+        self.nav_matches()
             .iter()
-            .enumerate()
-            .map(|(index, (slug, _, _))| {
-                let fields = self.field_match_count(*slug);
-                let nav = if crate::nav::nav_page_matches_at(index, &self.folded) {
-                    1
-                } else {
-                    0
-                };
-                fields.max(nav)
-            })
-            .collect()
-    }
-
-    fn field_page_matches(&self, slug: &str) -> bool {
-        !self.words.is_empty()
-            && field_terms(slug).is_some_and(|terms| {
-                self.words
-                    .iter()
-                    .all(|word| terms.iter().any(|term| term.contains(word.as_str())))
-            })
+            .position(|row| row.visible)
+            .map(|index| crate::nav::NAV_PAGES[index].0)
     }
 
     fn field_match_count(&self, slug: &str) -> usize {

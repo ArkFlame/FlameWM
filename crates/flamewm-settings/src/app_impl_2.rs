@@ -1004,7 +1004,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         ink: Option<UiColor>,
     ) -> Result<(), String> {
         let filtering = !self.nav_query.trim().is_empty();
-        let search = filtering.then(|| SearchNeedle::new(&self.nav_query));
+        let nav_matches = filtering.then(|| SearchNeedle::new(&self.nav_query).nav_matches());
         let nav_rows_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1016,19 +1016,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         let prior_focus = document.focused_action().map(str::to_owned);
         self.keyed_section("nav-rows", Some(nav_rows_key), &mut *document, |document| {
-            let group_counts = search
-                .as_ref()
-                .map(SearchNeedle::group_counts)
-                .unwrap_or_default();
             for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
                 let id = format!("nav-{slug}");
-                let visible = search
-                    .as_ref()
-                    .is_none_or(|search| search.page_matches(index));
+                let visible = nav_matches.as_ref().is_none_or(|rows| rows[index].visible);
                 document.visible(&id, visible)?;
                 let group = format!("nav-group-{slug}");
                 let count_node = format!("nav-group-count-{slug}");
-                let count = group_counts.get(index).copied().unwrap_or(0);
+                let count = nav_matches.as_ref().map_or(0, |rows| rows[index].count);
                 document.visible(&group, filtering && visible)?;
                 document.text(
                     &count_node,
@@ -1053,16 +1047,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 focus.starts_with("settings.page.") || focus == "settings.search.focus"
             })
         {
-            let node = search
+            let node = nav_matches
                 .as_ref()
-                .and_then(SearchNeedle::first_match)
-                .map(|slug| format!("nav-{slug}"));
+                .and_then(|rows| rows.iter().position(|row| row.visible))
+                .map(|index| format!("nav-{}", NAV_PAGES[index].0));
             document.set_focus_node(node.as_deref())?;
         }
         document.visible("nav-selection", !filtering)?;
         document.visible(
             "nav-empty",
-            search.as_ref().is_some_and(|search| !search.has_matches()),
+            nav_matches
+                .as_ref()
+                .is_some_and(|rows| !rows.iter().any(|row| row.visible)),
         )?;
         let search_text = match (self.nav_search_focused, self.nav_query.is_empty()) {
             (false, true) => "Search".to_owned(),
