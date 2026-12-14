@@ -46,9 +46,7 @@ impl StatusViews {
                 } else {
                     match system.network.kind {
                         NetworkKind::Wired => IconRole::NetworkWired,
-                        NetworkKind::Wireless => {
-                            super::wifi_icon(system.network.strength_percent)
-                        }
+                        NetworkKind::Wireless => super::wifi_icon(system.network.strength_percent),
                         // Connecting: the radio is on and a link is being
                         // acquired, so show the empty signal tier
                         // (`network-wireless-signal-none`) instead of the
