@@ -389,6 +389,9 @@ pub(crate) struct X11App {
     /// Focus node whose `:focus-visible` style the retained layout was built with. A focus move
     /// onto or away from a layout-changing focus relayouts; colour-only focus keeps the layout.
     pub(crate) cached_layout_focus: Option<u32>,
+    /// Pressed node whose `:active` style the retained layout was built with. A press/release
+    /// onto or away from a layout-changing active relayouts; colour-only active keeps the layout.
+    pub(crate) cached_layout_active: Option<u32>,
     /// Hash of the bounding-shape spans last applied to `window` (None = unknown/clipped).
     pub(crate) shape_applied: std::cell::Cell<Option<u64>>,
     /// Fixed dock/ring shape applied to this window. A paint does not change its geometry;
@@ -951,6 +954,7 @@ impl X11App {
             cached_layout_key: None,
             cached_layout_hover: None,
             cached_layout_focus: None,
+            cached_layout_active: None,
             shape_applied: std::cell::Cell::new(None),
             static_shape_applied: std::cell::Cell::new(None),
             coverage_mask: RefCell::new(CoverageMaskCache::default()),

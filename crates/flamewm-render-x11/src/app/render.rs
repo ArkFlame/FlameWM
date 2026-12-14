@@ -250,6 +250,12 @@ impl X11App {
         let previous_focus = self.cached_layout_focus;
         let focus_relayout = previous_focus != self.interaction.focus
             && document.focus_moves_layout(previous_focus, self.interaction.focus);
+        // `LayoutKey` omits the pressed node too: `:active` resolves inside layout, so a press or
+        // release onto or away from a layout-changing active must relayout. `cached_layout_active`
+        // holds the pressed node the retained layout was built with.
+        let previous_active = self.cached_layout_active;
+        let active_relayout = previous_active != self.interaction.active
+            && document.active_moves_layout(previous_active, self.interaction.active);
         // A viewport, scale or font-stamp change invalidates the retained layout even when the
         // document counters did not move, so fold it into the canonical classification.
         let layout_change = previous_key.map_or(LayoutChange::Structure, |key| {
@@ -265,7 +271,8 @@ impl X11App {
         let reuse_layout = self.layout.is_some()
             && matches!(layout_change, LayoutChange::Paint | LayoutChange::Unchanged)
             && !hover_relayout
-            && !focus_relayout;
+            && !focus_relayout
+            && !active_relayout;
         if !reuse_layout {
             // Same viewport, scale and font stamp: only isolated geometry moved since the
             // retained layout, so patch its boxes in place. Otherwise recompute and fit scrolls.
@@ -273,8 +280,10 @@ impl X11App {
             // reports success and would keep the stale interaction boxes.
             // A font change goes straight to a full compute: patching would refuse on the exact
             // snapshot check, but the stamp says so here without the refused-patch side effects.
-            let same_base =
-                !hover_relayout && !focus_relayout && layout_change == LayoutChange::Geometry;
+            let same_base = !hover_relayout
+                && !focus_relayout
+                && !active_relayout
+                && layout_change == LayoutChange::Geometry;
             // Layout widths are measured by this surface's Xft backend (same measure as paint).
             self.ensure_xft();
             let interaction = self.interaction;
@@ -307,6 +316,7 @@ impl X11App {
             self.cached_layout_key = Some(layout_key);
             self.cached_layout_hover = self.interaction.hover;
             self.cached_layout_focus = self.interaction.focus;
+            self.cached_layout_active = self.interaction.active;
         }
         drop(layout_guard);
         let paint_guard = flamewm_profiler::start("render.paint");
