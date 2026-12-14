@@ -345,6 +345,17 @@ fn needs_answer_list(wake_scoped: bool, asleep: &[bool]) -> bool {
     wake_scoped || asleep.iter().any(|&off| off)
 }
 
+/// The vblank sequence a callback-before-wait answer may use for `crtc`: only the output whose own
+/// vblank is being handled owns it. DRM sequences are per CRTC, so comparing another output's stored
+/// `prepaint_vblank` against this event's number would let one output's vblank suppress (or pollute)
+/// another's answer. `None` outside a vblank and for every other output in the pass.
+const fn own_vblank_sequence(vblank: Option<(u32, u32)>, crtc: u32) -> Option<u32> {
+    match vblank {
+        Some((on, sequence)) if on == crtc => Some(sequence),
+        _ => None,
+    }
+}
+
 /// The output rectangles a frame-callback answer names, or `None` to answer every window. Shared by the
 /// full paint and the callback-only answer so both name the same outputs.
 fn frame_answer(
@@ -2347,9 +2358,11 @@ pub struct Drm {
     /// Occluded windows of the last full scene, reused by cursor-only paints: the window stack is
     /// part of the scene, so a paint that reuses the scene can reuse this answer too.
     occluded: Option<Vec<crate::model::WindowId>>,
-    /// Vblank sequence of the event being handled, read by the callback-before-wait answer so it
-    /// shares the per-output prepaint memory. `None` outside a vblank.
-    vblank_sequence: Option<u32>,
+    /// CRTC and vblank sequence of the event being handled, read by the callback-before-wait answer
+    /// so it shares the per-output prepaint memory. DRM sequences are per CRTC, so the pair is kept:
+    /// one output's sequence must never be compared against another output's memory. `None` outside
+    /// a vblank.
+    vblank_sequence: Option<(u32, u32)>,
     /// The queue/present boundary of this session: what reached KMS and what came back from it. It is
     /// also what the bounded startup deadline asks, and the only source of its counters.
     first_frame: FirstFrameGate,
@@ -4506,8 +4519,12 @@ impl Drm {
                                             out.frames.wake_keep_flips();
                                             // The watched frame is not waited on here, so an owed callback is answered
                                             // now rather than at the final pass. Same per-sequence and output checks.
-                                            let answered_this_sequence = self.vblank_sequence.is_some()
-                                                && self.vblank_sequence == out.frames.prepaint_vblank;
+                                            let own_sequence = own_vblank_sequence(
+                                                self.vblank_sequence,
+                                                u32::from(out.crtc),
+                                            );
+                                            let answered_this_sequence = own_sequence.is_some()
+                                                && own_sequence == out.frames.prepaint_vblank;
                                             let owed = callbacks.get(index).copied().unwrap_or(false);
                                             if callback_before_wait_due(
                                                 callback_before_wait_enabled(),
@@ -4522,7 +4539,9 @@ impl Drm {
                                                     Some(&[rect]),
                                                 );
                                                 merge_throttle_skips(&mut early_skips, answered);
-                                                out.frames.prepaint_vblank = self.vblank_sequence;
+                                                if let Some(sequence) = own_sequence {
+                                                    out.frames.prepaint_vblank = Some(sequence);
+                                                }
                                             }
                                         }
                                         Err(error) => {
@@ -4548,8 +4567,10 @@ impl Drm {
                                     }
                                     PrimaryPlaneElement::Element(_) => false,
                                 };
-                                let answered_this_sequence = self.vblank_sequence.is_some()
-                                    && self.vblank_sequence == out.frames.prepaint_vblank;
+                                let own_sequence =
+                                    own_vblank_sequence(self.vblank_sequence, u32::from(out.crtc));
+                                let answered_this_sequence = own_sequence.is_some()
+                                    && own_sequence == out.frames.prepaint_vblank;
                                 let owed = callbacks.get(index).copied().unwrap_or(false);
                                 if callback_before_wait_due(
                                     callback_before_wait_enabled(),
@@ -4564,7 +4585,9 @@ impl Drm {
                                         Some(&[rect]),
                                     );
                                     merge_throttle_skips(&mut early_skips, answered);
-                                    out.frames.prepaint_vblank = self.vblank_sequence;
+                                    if let Some(sequence) = own_sequence {
+                                        out.frames.prepaint_vblank = Some(sequence);
+                                    }
                                 }
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
@@ -5128,7 +5151,7 @@ impl Drm {
         // owed frame callbacks at the vblank, before the paint, so a callback-driven client can commit in
         // time for the next one. Same output/visibility filtering as the paint path.
         let prepaint_sequence = vblank.map(|m| m.sequence);
-        self.vblank_sequence = prepaint_sequence;
+        self.vblank_sequence = prepaint_sequence.map(|sequence| (u32::from(crtc), sequence));
         let prepaint_presented = matches!(disposition, VblankDisposition::Presented);
         if self.surfaces[index]
             .frames
