@@ -93,6 +93,19 @@ enum WorkerMsg {
 
 /// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
 /// network rates are deltas over the real elapsed time, so a longer gap only coarsens the graphs.
+/// Hard bound on deferred action results. A live UI that never drains the
+/// bounded result channel would otherwise let this queue grow without limit;
+/// status strings are short and the newest result matters most, so overflow
+/// drops the oldest pending entries while FIFO order is preserved for the rest.
+const MAX_PENDING_RESULTS: usize = 16;
+
+fn queue_pending_result(pending: &mut VecDeque<String>, message: String) {
+    pending.push_back(message);
+    while pending.len() > MAX_PENDING_RESULTS {
+        pending.pop_front();
+    }
+}
+
 /// Sends queued action results without ever blocking the sampler. A full result
 /// channel keeps the message queued for the next loop turn instead of dropping
 /// the only feedback for an already-executed kill/renice; a disconnected UI
@@ -238,7 +251,7 @@ pub fn run() -> Result<(), String> {
                             visible_pids = Some(pids.into_iter().collect());
                         }
                         Ok(WorkerMsg::Action(command)) => {
-                            pending_results.push_back(command.execute());
+                            queue_pending_result(&mut pending_results, command.execute());
                             let _ = flush_pending_results(&result_tx, &mut pending_results);
                             let _ = writer.write(&[1]);
                         }
@@ -304,7 +317,7 @@ pub fn run() -> Result<(), String> {
                         // Process operations may block, but only on this sampler worker.
                         // The caller-selected PID/start-time pair is checked by the operation.
                         Ok(WorkerMsg::Action(command)) => {
-                            pending_results.push_back(command.execute());
+                            queue_pending_result(&mut pending_results, command.execute());
                             let _ = flush_pending_results(&result_tx, &mut pending_results);
                             let _ = writer.write(&[1]);
                         }
