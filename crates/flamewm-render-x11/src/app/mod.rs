@@ -1307,6 +1307,16 @@ fn forget_visual_alpha_masks_for_display(display: *mut Display) {
         .unwrap_or_else(|poison| poison.into_inner());
     let generation = generations.entry(key).or_insert(0);
     *generation = generation.wrapping_add(1);
+    // 0 is reserved for an absent entry (never-purged display), so a
+    // wrapping bump must skip it rather than alias that default. The
+    // only callers are `X11App::drop` and the `new_surface` error path
+    // above (one bump per drop/failed creation, no loop in this file),
+    // so reaching `u64::MAX` is unreachable in a process lifetime; a
+    // full `2^64`-purge cycle back to a captured value remains
+    // theoretical for the same reason.
+    if *generation == 0 {
+        *generation = 1;
+    }
     visual_mask_cache()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
