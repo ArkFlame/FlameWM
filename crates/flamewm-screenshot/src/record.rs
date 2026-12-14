@@ -134,6 +134,29 @@ impl Drop for PipelineStopOnDrop<'_> {
     }
 }
 
+/// Bounds a panic payload before it becomes the user-visible `run` error: keep only
+/// the first line, drop control characters, and cap at 120 characters (counted by
+/// `chars`, never bytes, so multibyte text cannot split). Panic messages raised by
+/// code running on the recording threads are not written for this error surface: a
+/// `scope.spawn` failure or a sink/source `panic!` can embed file paths, frame
+/// snippets or a multi-line dump, and `main` prints this `Err` to the user and log.
+/// A payload that sanitizes to nothing degrades to the plain message.
+fn recording_panic_error(message: &str) -> String {
+    const MAX_LEN: usize = 120;
+    let first_line = message.lines().next().unwrap_or("");
+    let cleaned: String = first_line
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LEN)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "recording thread panicked".to_owned()
+    } else {
+        format!("recording thread panicked: {cleaned}")
+    }
+}
+
 /// Frame bytes are handed to the sink in bounded chunks so `stop` is re-checked between
 /// chunks instead of only between frames: a single `write_all` of a whole frame strands
 /// shutdown for as long as the sink stalls. On `stop` it returns `Ok((false, bytes))`,
@@ -403,9 +426,9 @@ where
     match scoped {
         Ok(result) => result,
         Err(payload) => Err(if let Some(message) = payload.downcast_ref::<String>() {
-            format!("recording thread panicked: {message}")
+            recording_panic_error(message)
         } else if let Some(message) = payload.downcast_ref::<&str>() {
-            format!("recording thread panicked: {message}")
+            recording_panic_error(message)
         } else {
             "recording thread panicked".to_owned()
         }),
