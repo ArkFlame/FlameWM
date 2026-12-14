@@ -53,9 +53,11 @@ const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// how long a slow or hung daemon can stall the caller, well below libdbus's 25 s default.
 const NAME_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. Only the pump's own unique name
-/// can deliver it in practice; the match is on the object, interface and member.
-fn is_own_wake(message: &Message) -> bool {
+/// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. The wake signature (object,
+/// interface, member) is public, and any session peer can address our unique name as the
+/// destination of a method call with it, so the sender must also be our own unique name: the bus
+/// stamps that on messages our connection sends and stamps the peer's unique name on spoofs.
+fn is_own_wake(message: &Message, own_unique_name: Option<&str>) -> bool {
     message.msg_type() == MessageType::MethodCall
         && message.path().is_some_and(|path| &*path == WAKE_PATH)
         && message
@@ -64,6 +66,7 @@ fn is_own_wake(message: &Message) -> bool {
         && message
             .member()
             .is_some_and(|member| &*member == WAKE_MEMBER)
+        && own_unique_name.is_some_and(|own| message.sender().is_some_and(|sender| &*sender == own))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +140,7 @@ impl BusPump {
                 break;
             };
             visited += 1;
-            if is_own_wake(&message) {
+            if is_own_wake(&message, self.unique_name()) {
                 continue;
             }
             match handler(&message) {
