@@ -1258,7 +1258,15 @@ fn visual_mask_cache() -> &'static std::sync::Mutex<HashMap<(usize, c_ulong), u3
 /// display pointer and a second creator on the same live display can
 /// overlap another app's drop. Entries are never removed (removal would
 /// reset an address to generation 0 and re-open the race); one small
-/// entry per distinct display address is the cost. Lock order:
+/// entry per distinct display address is the cost. Only the purge
+/// inserts an entry (`entry(..).or_insert` in
+/// `forget_visual_alpha_masks_for_display`, reached from `X11App::drop`
+/// and the `new_surface` error path); probes only read via
+/// `cache_generation_for`, and this module never opens a display
+/// (`new_surface` takes a caller-owned raw display), so repeated
+/// surfaces on one display reuse the single entry and growth is bounded
+/// by the distinct displays a process ever purges — one entry, reused.
+/// Lock order:
 /// generations before either cache lock, and the purge holds it across
 /// bump + retain so check-and-insert is atomic against both.
 static CACHE_GENERATIONS: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, u64>>> =
