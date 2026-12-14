@@ -128,9 +128,11 @@ pub(crate) struct DockStage {
 
 impl DockStage {
     /// Next gated catalog revalidation (`catalog_checked` + [`CATALOG_REFRESH_INTERVAL`]), for
-    /// `publish_wake` to arm. `None` while the dock is disabled, or before the first enabled
-    /// `sync_dock` stamps `catalog_checked` once the catalog is ready (that sync itself
-    /// revalidates, so no wake is owed yet).
+    /// `publish_wake` to arm. `None` only while the dock is disabled. Before the first enabled
+    /// `sync_dock` stamps `catalog_checked`, arm the base interval instead of `None`: that sync
+    /// (tick runs it before `publish_wake`) stamps and revalidates, so the armed wake costs one
+    /// tick and cannot spin, and a readiness transition landing between that sync's check and
+    /// this publish still gets the tick that stamps.
     ///
     /// Tradeoff: demand-driven, like the clock — arming this costs one reactor wake (and its
     /// stamp-stat pass in `sync_dock`) per interval on an otherwise idle desktop, but only while
@@ -159,8 +161,13 @@ impl DockStage {
                     .unwrap_or_else(|| std::time::Instant::now() + CATALOG_REFRESH_INTERVAL),
             );
         }
-        self.catalog_checked
-            .map(|checked| checked + CATALOG_REFRESH_INTERVAL)
+        Some(
+            self.catalog_checked
+                .map_or_else(
+                    || std::time::Instant::now() + CATALOG_REFRESH_INTERVAL,
+                    |checked| checked + CATALOG_REFRESH_INTERVAL,
+                ),
+        )
     }
 }
 
