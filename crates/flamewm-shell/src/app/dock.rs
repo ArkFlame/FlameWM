@@ -124,6 +124,11 @@ pub(crate) struct DockStage {
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
+    /// Apps whose launch request is still in flight, with the instant it was submitted. A repeat
+    /// click for the same app is dropped until one hop period passes; the guard is per app, so
+    /// another app can still launch. Once the app has a window the dock focuses instead of
+    /// launching, and the bounded lifetime keeps the guard from ever sticking.
+    launch_pending: Vec<(String, std::time::Instant)>,
 }
 
 impl DockStage {
@@ -165,6 +170,25 @@ impl DockStage {
             || std::time::Instant::now() + CATALOG_REFRESH_INTERVAL,
             |checked| checked + CATALOG_REFRESH_INTERVAL,
         ))
+    }
+
+    /// True when `app_id` already has a launch in flight. Expired entries are dropped first, so
+    /// a click is never blocked past [`flamewm_shell_core::dock::BOUNCE_PERIOD`].
+    fn is_launch_pending(&mut self, app_id: &str, now: std::time::Instant) -> bool {
+        self.expire_launch_pending(now);
+        self.launch_pending.iter().any(|(id, _)| id == app_id)
+    }
+
+    /// Records a submitted launch so a repeat click inside the same hop is ignored.
+    fn mark_launch_pending(&mut self, app_id: String, now: std::time::Instant) {
+        self.launch_pending.push((app_id, now));
+    }
+
+    /// Drops guards past the hop period, keeping the list bounded on every tick.
+    fn expire_launch_pending(&mut self, now: std::time::Instant) {
+        self.launch_pending.retain(|(_, started)| {
+            now.saturating_duration_since(*started) < flamewm_shell_core::dock::BOUNCE_PERIOD
+        });
     }
 }
 
@@ -1474,14 +1498,21 @@ impl ShellLoop {
             let snapshot = self.shell.snapshot();
             let windows = &snapshot.windows;
             // A launch (no running window yet) starts the optional hop; a focus click does not.
-            if !entry.running && dock::dock_launch_bounce(self.settings_cache.as_ref()) {
-                self.dock_bounce = Some((
-                    slot.wrapping_sub(1),
-                    flamewm_shell_core::dock::LaunchBounce::start(
-                        std::time::Instant::now(),
-                        windows.len(),
-                    ),
-                ));
+            if !entry.running {
+                let now = std::time::Instant::now();
+                // A repeat click while the same app is still launching is one activation burst:
+                // drop it instead of submitting a second spawn.
+                if self.dock_stage.is_launch_pending(&entry.app_id, now) {
+                    return Ok(());
+                }
+                self.dock_stage
+                    .mark_launch_pending(entry.app_id.clone(), now);
+                if dock::dock_launch_bounce(self.settings_cache.as_ref()) {
+                    self.dock_bounce = Some((
+                        slot.wrapping_sub(1),
+                        flamewm_shell_core::dock::LaunchBounce::start(now, windows.len()),
+                    ));
+                }
             }
             dock::click_request(&entry.app_id, windows)
         };
@@ -1543,6 +1574,7 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         now: std::time::Instant,
     ) {
+        self.dock_stage.expire_launch_pending(now);
         let Some((index, bounce)) = self.dock_bounce else {
             return;
         };
