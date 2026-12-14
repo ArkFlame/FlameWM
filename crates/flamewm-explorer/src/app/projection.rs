@@ -111,6 +111,8 @@ struct SlotIds {
 struct ChooserIds {
     choice: String,
     label: String,
+    sub: String,
+    badge: String,
     icon: String,
 }
 /// Every template id the projection writes, built once per process. The projection runs on each
@@ -207,6 +209,8 @@ impl IdTables {
                 .map(|slot| ChooserIds {
                     choice: format!("openwith-choice-{slot}"),
                     label: format!("openwith-label-{slot}"),
+                    sub: format!("openwith-sub-{slot}"),
+                    badge: format!("openwith-badge-{slot}"),
                     icon: format!("openwith-icon-{slot}"),
                 })
                 .collect(),
@@ -1880,9 +1884,25 @@ impl ExplorerApp {
         if !showing {
             return Ok(());
         }
-        // Clamp the chooser (440x466 in CSS) to the window so its action row stays reachable at 520x420 and 320x240.
+        // Size the chooser to the rows on this page (48px rows, 2px gaps, 16px of list padding in
+        // explorer.css) instead of always taking the full 513px, then clamp to the window so its
+        // action row stays reachable at 520x420 and 320x240.
+        let visible_rows = self.chooser.as_ref().map_or(CHOICE_ROWS, |chooser| {
+            chooser
+                .matching_count()
+                .saturating_sub(chooser.page * CHOICE_ROWS)
+                .min(CHOICE_ROWS)
+                .max(1)
+        }) as f32;
+        let desired_h = 77.0
+            + 35.0
+            + 85.0
+            + 2.0
+            + 16.0
+            + visible_rows * 48.0
+            + (visible_rows - 1.0).max(0.0) * 2.0;
         let chooser_w = 440f32.min(self.window.0 - 16.0).max(1.0);
-        let chooser_h = 466f32.min(self.window.1 - 16.0).max(1.0);
+        let chooser_h = desired_h.min(self.window.1 - 16.0).max(1.0);
         doc.size("openwith-dialog", chooser_w, chooser_h)?;
         // The app list takes what the fixed header (77), pages (35) and actions (85) leave, so the action row stays inside the window.
         doc.size(
@@ -1906,26 +1926,73 @@ impl ExplorerApp {
             doc.text("openwith-title", format!("Open {filename} with"))?;
             doc.text(
                 "openwith-mime",
-                format!(
-                    "{} · {} compatible apps",
-                    chooser.mime,
-                    chooser.apps.iter().filter(|app| app.associated).count()
-                ),
+                if chooser.show_all {
+                    format!("{} · {} apps installed", chooser.mime, chooser.apps.len())
+                } else {
+                    format!(
+                        "{} · {} compatible apps",
+                        chooser.mime,
+                        chooser.matching_count()
+                    )
+                },
             )?;
             let choices = chooser.page_choices();
+            if choices.is_empty() {
+                // An empty list must say why, not present a blank dialog with only Cancel.
+                // Esc and the Cancel button both close the chooser (see chooser_action and the
+                // chooser key handling); say so plainly instead of leaving a blank rows area.
+                doc.text("openwith-title", format!("No app can open {filename}"))?;
+                doc.text(
+                    "openwith-mime",
+                    if chooser.apps.is_empty() {
+                        format!(
+                            "{} — no application can open this type of file. Press Esc or Cancel to close",
+                            chooser.mime
+                        )
+                    } else if chooser.show_all {
+                        format!(
+                            "{} — no application can open this type of file. Press Esc or Cancel to close",
+                            chooser.mime
+                        )
+                    } else {
+                        format!(
+                            "{} — no compatible app found. Choose All apps to browse every installed app, or press Esc or Cancel to close",
+                            chooser.mime
+                        )
+                    },
+                )?;
+            }
             let ids = IdTables::get();
             for (slot, slot_ids) in ids.chooser.iter().enumerate() {
                 let id = &slot_ids.choice;
                 if let Some((index, choice)) = choices.get(slot) {
                     doc.visible(id, true)?;
-                    let suffix = if choice.is_default {
-                        " · Default"
+                    doc.text(&slot_ids.label, choice.entry.name().to_owned())?;
+                    // Description line: the desktop entry's Comment, falling back to its generic
+                    // name, so two same-named launchers stay tellable apart.
+                    let sub = [
+                        choice.entry.application.comment.as_str(),
+                        choice.entry.application.generic_name.as_str(),
+                    ]
+                    .into_iter()
+                    .map(str::trim)
+                    .find(|value| !value.is_empty())
+                    .unwrap_or_default();
+                    doc.visible(&slot_ids.sub, !sub.is_empty())?;
+                    if !sub.is_empty() {
+                        doc.text(&slot_ids.sub, sub.to_owned())?;
+                    }
+                    let badge = if choice.is_default {
+                        Some("Default")
                     } else if !choice.associated {
-                        " · Other app"
+                        Some("Other app")
                     } else {
-                        ""
+                        None
                     };
-                    doc.text(&slot_ids.label, format!("{}{suffix}", choice.entry.name()))?;
+                    doc.visible(&slot_ids.badge, badge.is_some())?;
+                    if let Some(badge) = badge {
+                        doc.text(&slot_ids.badge, badge.to_owned())?;
+                    }
                     let icon_id = &slot_ids.icon;
                     match choice.icon.as_ref() {
                         Some(icon) => {

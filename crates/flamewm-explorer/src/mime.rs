@@ -22,7 +22,7 @@ pub struct ChoiceIcon {
     pub pixels: Arc<Vec<u8>>,
 }
 
-pub const CHOICE_ICON_SIZE: u32 = 20;
+pub const CHOICE_ICON_SIZE: u32 = 24;
 
 #[derive(Clone, Debug)]
 pub struct AppChoice {
