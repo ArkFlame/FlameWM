@@ -28,6 +28,11 @@ const TASK_LINE_FOCUSED_HEIGHT: f32 = 3.0;
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
 /// `.tray-button img` edge in CSS px.
 const TRAY_ICON_LOGICAL_PX: f32 = 17.0;
+/// Upper bound for a tray glyph raster edge in device px. The display edge is
+/// `TRAY_ICON_LOGICAL_PX` at the maximum taskbar factor (1.65), about 28 px;
+/// 64 leaves headroom for a larger future factor while keeping a malformed
+/// or extreme factor from allocating a large raster for a tray glyph.
+const WIFI_TRAY_MAX_DEVICE_PX: u32 = 64;
 /// `.clock` width in CSS px.
 const CLOCK_WIDTH: f32 = 74.0;
 /// Clock time and date font sizes in CSS px.
@@ -1360,9 +1365,10 @@ pub(crate) fn tray_state(
 ///
 /// The bytes are embedded, not read from disk: the compiled panel document
 /// only packs the default glyph, and an installed build has no source tree.
-/// Rendering matches the compiler's SVG path (natural size, flame colour
-/// scheme for `currentColor` glyphs) so a tier swap paints the same raster
-/// the equivalent compiled `img` would have carried.
+/// Rendering matches the compiler's SVG path (flame colour scheme for
+/// `currentColor` glyphs) but at the tray icon's display size, so a tier swap
+/// paints a raster sized for the rect it lands in instead of the SVG's
+/// natural size resampled at paint time.
 #[must_use]
 fn wifi_tray_asset(icon: flamewm_ui_core::IconRole) -> (&'static str, &'static [u8]) {
     use flamewm_ui_core::IconRole;
@@ -1407,11 +1413,29 @@ fn wifi_tray_asset(icon: flamewm_ui_core::IconRole) -> (&'static str, &'static [
 }
 
 thread_local! {
-    /// Last decoded Wi-Fi glyph `(source, width, height, pixels)`, so repeat
-    /// projections at an unchanged tier reuse the raster instead of
-    /// re-rendering the SVG; a tier change re-decodes exactly once.
-    static WIFI_TRAY_CACHE: std::cell::RefCell<Option<(&'static str, u32, u32, Arc<Vec<u8>>)>> =
-        const { std::cell::RefCell::new(None) };
+    /// Last decoded Wi-Fi glyph `(source, target edge, width, height, pixels)`,
+    /// so repeat projections at an unchanged tier and taskbar factor reuse the
+    /// raster instead of re-rendering the SVG; a tier or factor change
+    /// re-decodes exactly once.
+    static WIFI_TRAY_CACHE: std::cell::RefCell<
+        Option<(&'static str, u32, u32, u32, Arc<Vec<u8>>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Raster edge for the Wi-Fi tray glyph at taskbar `factor`: the same
+/// `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes the
+/// `tray-wifi` node to (the second factor stage of `task_icon_device_px`),
+/// rounded and capped at [`WIFI_TRAY_MAX_DEVICE_PX`]. A non-finite or
+/// non-positive factor falls back to the reference factor.
+#[must_use]
+fn wifi_tray_target_px(factor: f32) -> u32 {
+    let factor = if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    };
+    let edge = (TRAY_ICON_LOGICAL_PX * factor).round() as u32;
+    edge.clamp(1, WIFI_TRAY_MAX_DEVICE_PX)
 }
 
 /// Decodes (or reuses) the glyph for `icon` and installs it as the
@@ -1426,11 +1450,18 @@ thread_local! {
 fn apply_wifi_tray_image(
     document: &mut impl UiDocumentAccess,
     icon: flamewm_ui_core::IconRole,
+    factor: f32,
 ) -> Result<(), String> {
     let (source, bytes) = wifi_tray_asset(icon);
+    // Render at the display rect's edge, not the SVG natural size: the bundled
+    // glyphs are 22 px square for a 17 px CSS rect, so the capped target also
+    // bounds the raster whatever asset a future tier ships.
+    let target = wifi_tray_target_px(factor);
     let raster = WIFI_TRAY_CACHE.with(|cache| {
         let hit = match cache.borrow().as_ref() {
-            Some((cached, width, height, pixels)) if *cached == source => {
+            Some((cached, cached_target, width, height, pixels))
+                if *cached == source && *cached_target == target =>
+            {
                 Some((*width, *height, Arc::clone(pixels)))
             }
             _ => None,
@@ -1438,8 +1469,16 @@ fn apply_wifi_tray_image(
         if let Some(raster) = hit {
             return Ok(raster);
         }
-        let (width, height) = flamewm_image_core::svg::natural_size(bytes)
+        let (natural_width, natural_height) = flamewm_image_core::svg::natural_size(bytes)
             .map_err(|error| format!("wifi tray icon {source}: {error}"))?;
+        // Fit the natural aspect inside the square target so the longest edge
+        // lands exactly on it, as the square tray rect expects.
+        let longest = f32::from(natural_width.max(natural_height).max(1));
+        let fit = |natural: u32| {
+            ((f32::from(natural) * f32::from(target) / longest).round() as u32)
+                .clamp(1, WIFI_TRAY_MAX_DEVICE_PX)
+        };
+        let (width, height) = (fit(natural_width), fit(natural_height));
         let rendered = if flamewm_image_core::svg::uses_current_color_scheme(bytes) {
             flamewm_image_core::svg::render_with_color_scheme(
                 bytes,
@@ -1452,7 +1491,7 @@ fn apply_wifi_tray_image(
         }
         .map_err(|error| format!("wifi tray icon {source}: {error}"))?;
         let pixels = Arc::new(rendered.pixels);
-        *cache.borrow_mut() = Some((source, width, height, Arc::clone(&pixels)));
+        *cache.borrow_mut() = Some((source, target, width, height, Arc::clone(&pixels)));
         Ok((width, height, pixels))
     });
     let (width, height, pixels) = raster?;
@@ -1486,7 +1525,7 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
     project_tray_button(document, "tray-network", state.network)?;
-    apply_wifi_tray_image(document, state.wifi_icon)?;
+    apply_wifi_tray_image(document, state.wifi_icon, f32::from_bits(state.scale_bits))?;
     document.visible("tray-bluetooth", state.bluetooth)?;
     project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
     apply_battery_tray(document, state.battery)?;
