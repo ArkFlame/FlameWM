@@ -205,9 +205,10 @@ fn promote_cached<T: Clone>(
 /// Drops the cached output-sized rasters after unlock. A later lock show decodes the same bytes
 /// and composes them with the same cover, so every presented pixel is unchanged.
 pub fn release_wallpaper_caches() {
-    if let Some(cache) = OUTPUT_RASTERS.get()
-        && let Ok(mut guard) = cache.lock()
-    {
+    if let Some(cache) = OUTPUT_RASTERS.get() {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
     }
     flamewm_image_core::decode_cache::release_shared_raster();
