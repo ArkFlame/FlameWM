@@ -108,15 +108,23 @@ impl Drop for PermitGuard {
 /// Setting `grab_stop` here too covers a forwarder that already exited without setting
 /// it (its own panic): the worker's in-flight grab then cancels via this guard instead
 /// of waiting for a flag nobody will set again. The guard must stay closure-local and
-/// declared before both spawns: on unwind the closure frame drops (and sets both flags)
-/// before the scope's own join runs, in whichever order the scope joins. Per panic
-/// site: a forwarder-spawn failure leaves no forwarder to join; a worker-spawn failure
-/// leaves the forwarder to exit on `pipeline_stop` within one poll; a panic in the
-/// scope body after both spawns sets both flags up front, so the worker — joined
-/// first, in reverse spawn order — sees them at its loop top, park loop and in-grab
-/// poll and exits, and the forwarder join behind it is bounded by the same 5ms poll.
-/// Declaring the guard in `run` before `thread::scope` instead would drop it only
-/// after those joins complete, deadlocking the forwarder on a flag nobody sets.
+/// declared before both spawns. Exact unwind order: `scope.spawn` panics on OS
+/// thread-creation failure inside the closure, unwinding its frame; locals drop in
+/// reverse declaration order, so the `JoinHandle`s drop before this guard — dropping
+/// a handle is inert (it neither joins nor detaches scope tracking) — and the guard
+/// then sets both flags. Only after the closure frame has fully dropped does
+/// `thread::scope` join the spawned threads, so the flags are already set at every
+/// join, in whichever order the scope joins. Per spawn-failure point: a
+/// forwarder-spawn failure leaves no thread to join; a worker-spawn failure drops the
+/// unrun worker closure (its sender, `make_source` and return receiver) while the
+/// forwarder exits on `pipeline_stop` within one 5ms poll; a panic in the scope body
+/// after both spawns likewise sets both flags up front, so the worker — joined first,
+/// in reverse spawn order — sees them at its loop top, park loop and in-grab poll and
+/// exits, and the forwarder join behind it is bounded by the same 5ms poll. The writer
+/// has no spawn point: it runs on the scope thread, with its sink panic caught and
+/// both flags set explicitly before its joins. Declaring the guard in `run` before
+/// `thread::scope` instead would drop it only after those joins complete,
+/// deadlocking the forwarder on a flag nobody sets.
 struct PipelineStopOnDrop<'a>(&'a AtomicBool, &'a AtomicBool);
 
 impl Drop for PipelineStopOnDrop<'_> {
