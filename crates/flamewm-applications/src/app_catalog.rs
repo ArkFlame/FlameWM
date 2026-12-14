@@ -816,30 +816,55 @@ pub struct SharedApplicationCatalog {
     launch_in_flight: LaunchInFlight,
 }
 
-/// Coalesces concurrent launches of one application: a second activation while the first is
-/// still spawning is dropped instead of starting a second process. Entries are keyed by
-/// application id and carry a generation token, so a finishing launch clears only its own entry.
+/// Coalesces concurrent launches: a second activation of the same application for the same
+/// target while the first is still spawning is dropped instead of starting a second process.
+/// A different target for the same application is an independent user operation and gets its
+/// own permit. Entries carry a generation token, so a finishing launch clears only its own entry.
 #[derive(Debug, Default)]
 struct LaunchInFlight {
-    entries: Mutex<BTreeMap<DesktopAppId, u64>>,
+    entries: Mutex<BTreeMap<LaunchKey, u64>>,
     next_generation: std::sync::atomic::AtomicU64,
 }
 
+/// Identity of one launch: the application plus the target it opens. `None` is an
+/// application-level activation (no file target) and keeps the one-per-application behavior.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LaunchKey {
+    app: DesktopAppId,
+    target: Option<PathBuf>,
+}
+
+impl LaunchKey {
+    fn app(app: &DesktopAppId) -> Self {
+        Self {
+            app: app.clone(),
+            target: None,
+        }
+    }
+
+    fn target(app: &DesktopAppId, target: &Path) -> Self {
+        Self {
+            app: app.clone(),
+            target: Some(target.to_path_buf()),
+        }
+    }
+}
+
 impl LaunchInFlight {
-    /// `None` when the same application is already launching.
-    fn begin(&self, id: &DesktopAppId) -> Option<LaunchPermit<'_>> {
+    /// `None` when the same application and target are already launching.
+    fn begin(&self, key: LaunchKey) -> Option<LaunchPermit<'_>> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if entries.contains_key(id) {
+        if entries.contains_key(&key) {
             return None;
         }
         let generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
-        entries.insert(id.clone(), generation);
+        entries.insert(key.clone(), generation);
         Some(LaunchPermit {
             owner: self,
-            id: id.clone(),
+            key,
             generation,
         })
     }
@@ -848,7 +873,7 @@ impl LaunchInFlight {
 /// Clears its in-flight entry on drop, so a failed launch never leaves the application blocked.
 struct LaunchPermit<'a> {
     owner: &'a LaunchInFlight,
-    id: DesktopAppId,
+    key: LaunchKey,
     generation: u64,
 }
 
@@ -859,8 +884,8 @@ impl Drop for LaunchPermit<'_> {
             .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if entries.get(&self.id) == Some(&self.generation) {
-            entries.remove(&self.id);
+        if entries.get(&self.key) == Some(&self.generation) {
+            entries.remove(&self.key);
         }
     }
 }
@@ -894,7 +919,13 @@ impl SharedApplicationCatalog {
     /// Starts one launch for `app`, or returns `None` when the same application is already
     /// launching. The permit clears the entry on completion, error or unwind.
     fn begin_launch(&self, app: &DesktopAppId) -> Option<LaunchPermit<'_>> {
-        self.launch_in_flight.begin(app)
+        self.launch_in_flight.begin(LaunchKey::app(app))
+    }
+
+    /// Starts one launch for `app` opening `target`, or returns `None` when that exact
+    /// application-and-target pair is already launching. A different target is independent.
+    fn begin_launch_target(&self, app: &DesktopAppId, target: &Path) -> Option<LaunchPermit<'_>> {
+        self.launch_in_flight.begin(LaunchKey::target(app, target))
     }
 
     /// Runs `launch` while holding the one-per-application in-flight permit, or returns
@@ -908,6 +939,19 @@ impl SharedApplicationCatalog {
         launch: impl FnOnce() -> FlameResult<T>,
     ) -> Option<FlameResult<T>> {
         let _permit = self.begin_launch(app)?;
+        Some(launch())
+    }
+
+    /// Target-aware variant of [`Self::launch_coalesced`]: the permit is keyed by the
+    /// application and the exact target, so opening the same app on a different file is a
+    /// new launch instead of being silently coalesced with an unrelated one.
+    pub fn launch_coalesced_target<T>(
+        &self,
+        app: &DesktopAppId,
+        target: &Path,
+        launch: impl FnOnce() -> FlameResult<T>,
+    ) -> Option<FlameResult<T>> {
+        let _permit = self.begin_launch_target(app, target)?;
         Some(launch())
     }
 

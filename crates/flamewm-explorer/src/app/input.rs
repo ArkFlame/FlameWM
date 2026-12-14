@@ -5,8 +5,10 @@ pub(crate) const DIALOG_SLOTS: [&str; 4] = ["primary", "secondary", "tertiary", 
 
 /// Footer focus slots of the Open With chooser, stored in `dialog_focus` while it is
 /// open (the chooser and a modal dialog never coexist): rows first, then the footer
-/// actions in tab order. Zero is the row list, so Escape can restore it.
-const CHOOSER_FOCUS_ROWS: usize = 0;
+/// actions in tab order. Zero is the row list, so Escape can restore it, and it is
+/// also the value the chooser restores on every close path (the next dialog must
+/// not inherit a footer slot as its initial button focus).
+pub(crate) const CHOOSER_FOCUS_ROWS: usize = 0;
 const CHOOSER_FOCUS_OPEN: usize = 1;
 const CHOOSER_FOCUS_ALWAYS: usize = 2;
 
@@ -1382,22 +1384,22 @@ impl ExplorerApp {
                 desktop_id,
                 outcome,
             } => {
-                // Apply only to the chooser that submitted the intent: a result
-                // from a dismissed or replaced chooser cannot mutate a newer one.
+                // Only the chooser that submitted the intent may mutate its
+                // pending intent, selection or visibility. The outcome itself is
+                // always reported: the worker already wrote the default and
+                // launched, so dropping a completion for a dismissed or replaced
+                // chooser would hide a real side effect.
                 let originating = request == self.chooser_request
                     && self
                         .chooser
                         .as_ref()
                         .is_some_and(|chooser| chooser.generation == generation);
-                if !originating {
-                    return;
-                }
                 let mime = self
                     .chooser
                     .as_ref()
-                    .map(|chooser| chooser.mime.clone())
-                    .unwrap_or_default();
-                if let Some(chooser) = self.chooser.as_mut() {
+                    .filter(|_| originating)
+                    .map(|chooser| chooser.mime.clone());
+                if let Some(chooser) = self.chooser.as_mut().filter(|_| originating) {
                     chooser.finish_intent(action);
                     // Re-anchor on the stable desktop id, never the row index: a
                     // list rebuilt or reordered while the intent was in flight
@@ -1415,13 +1417,18 @@ impl ExplorerApp {
                         name,
                         default_saved,
                     } => {
-                        self.model.status = if default_saved {
-                            format!("Opened with {name} · {mime} set as default")
-                        } else {
-                            format!("Opened with {name}")
+                        self.model.status = match (default_saved, mime.as_deref()) {
+                            (true, Some(mime)) => {
+                                format!("Opened with {name} · {mime} set as default")
+                            }
+                            (true, None) => format!("Opened with {name} · default set"),
+                            (false, _) => format!("Opened with {name}"),
                         };
-                        self.dismiss_chooser();
-                        self.dialog_focus = CHOOSER_FOCUS_ROWS;
+                        // Never re-open or close a newer chooser: only the
+                        // originating dialog is dismissed.
+                        if originating {
+                            self.dismiss_chooser();
+                        }
                     }
                     ChooserActionOutcome::Rejected { message }
                     | ChooserActionOutcome::DefaultNotSaved { message }
@@ -1429,19 +1436,30 @@ impl ExplorerApp {
                         self.model.status = message;
                     }
                     ChooserActionOutcome::DefaultUnconfirmed { effective } => {
-                        self.model.status = format!(
-                            "Default saved for {mime}, but {effective} is still the handler; not launched"
-                        );
+                        self.model.status = match mime.as_deref() {
+                            Some(mime) => format!(
+                                "Default saved for {mime}, but {effective} is still the handler; not launched"
+                            ),
+                            None => format!(
+                                "Default saved, but {effective} is still the handler; not launched"
+                            ),
+                        };
                     }
                     ChooserActionOutcome::LaunchFailed {
                         name,
                         error,
                         default_saved,
                     } => {
-                        self.model.status = if default_saved {
-                            format!("Default saved for {mime}; could not launch {name}: {error}")
-                        } else {
-                            format!("Cannot launch {name}: {error}")
+                        self.model.status = match (default_saved, mime.as_deref()) {
+                            (true, Some(mime)) => {
+                                format!(
+                                    "Default saved for {mime}; could not launch {name}: {error}"
+                                )
+                            }
+                            (true, None) => {
+                                format!("Default saved; could not launch {name}: {error}")
+                            }
+                            (false, _) => format!("Cannot launch {name}: {error}"),
                         };
                     }
                 }

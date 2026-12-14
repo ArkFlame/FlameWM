@@ -649,10 +649,11 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
         uris: vec![target],
         extra_args: vec![],
     };
-    // The file-handler view shares the process-wide in-flight owner: the same
-    // desktop id launching elsewhere is coalesced instead of spawning twice.
+    // The file-handler view shares the process-wide in-flight owner: only a
+    // second launch of the same app for the same target is coalesced. Opening
+    // the same app on a different file is an independent operation.
     flamewm_applications::shared_application_catalog()
-        .launch_coalesced(entry.id(), || entry.launch(&options))
+        .launch_coalesced_target(entry.id(), path, || entry.launch(&options))
         .unwrap_or(Ok(()))
         .map_err(|error| error.to_string())
 }
@@ -704,11 +705,6 @@ pub fn effective_default(mime: &str) -> Result<String, String> {
         .map_err(|error| format!("Cannot resolve MIME default: {error}"))
 }
 
-/// Whether a desktop entry declares `mime` in its main group.
-pub fn entry_supports_mime(entry: &DesktopEntry, mime: &str) -> bool {
-    fs::read_to_string(entry.path()).is_ok_and(|text| desktop_supports_mime(&text, mime))
-}
-
 /// Revalidates the immutable target snapshot and the chosen handler at action
 /// time: the file still exists, still has the detected MIME type, the desktop
 /// entry is still installed and plausibly handles that type. Returns the fresh
@@ -733,11 +729,18 @@ pub fn revalidate_target(
         .find(|entry| entry.id().as_str() == desktop_id)
         .cloned()
         .ok_or_else(|| format!("{desktop_id} is no longer installed"))?;
+    // Discovery marks a row associated through the canonical XDG association
+    // source (MIME lineage plus Added/Removed Associations), so validation uses
+    // that same source instead of the entry's exact MimeType= list. The catalog
+    // lookup above still requires the desktop entry to be installed.
+    let associated = ApplicationSettings::from_environment()
+        .and_then(|settings| settings.installed_handlers(mime))
+        .map_err(|error| format!("MIME handlers unavailable: {error}"))?
+        .iter()
+        .any(|handler| handler.id.as_str() == desktop_id);
     // An explicitly selected default may lack MimeType= (xdg-mime only writes
     // defaults), so accept it as a handler even without the declaration.
-    if !entry_supports_mime(&entry, mime)
-        && effective_default(mime).ok().as_deref() != Some(desktop_id)
-    {
+    if !associated && effective_default(mime).ok().as_deref() != Some(desktop_id) {
         return Err(format!("{} does not handle {mime}", entry.name()));
     }
     Ok(entry)

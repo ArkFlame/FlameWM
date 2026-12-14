@@ -77,6 +77,10 @@ impl ExplorerApp {
     pub(crate) fn request_open_with(&mut self, path: PathBuf) {
         self.context = None;
         self.context_on_entry = false;
+        // The chooser owns `dialog_focus` from the request on, including while
+        // loading: a footer slot left by a previous chooser must not make the
+        // first Escape reset focus instead of dismissing the pending chooser.
+        self.dialog_focus = super::input::CHOOSER_FOCUS_ROWS;
         self.chooser_request = self.chooser_request.wrapping_add(1);
         self.chooser_loading = true;
         self.chooser = None;
@@ -99,6 +103,11 @@ impl ExplorerApp {
         self.chooser_request = self.chooser_request.wrapping_add(1);
         self.chooser_loading = false;
         self.chooser = None;
+        // Every close path (Escape, Cancel, footer action, completion) returns
+        // focus to the invoking surface: the file rows. The row identity itself
+        // needs no snapshot because selection is stored by path and re-anchored
+        // by the listing (`flamewm_explorer::Tab`), never by row index.
+        self.dialog_focus = super::input::CHOOSER_FOCUS_ROWS;
     }
 
     pub(crate) fn launch_chooser_choice(&mut self, always: bool) {
