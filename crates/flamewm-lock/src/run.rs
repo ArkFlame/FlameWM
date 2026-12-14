@@ -236,6 +236,12 @@ fn lock_on(
     };
     lock.repaint(runtime);
     lock.show_surfaces(runtime)?;
+    // `show_surfaces` maps, presents and flushes every surface before returning, so the solid
+    // first frame is already queued on the server. Applying the real background here cannot
+    // precede it and does not delay showing, and it makes the first-tick guarantee independent
+    // of event delivery. The tick path stays idempotent: `sync_live_settings` clears the dirty
+    // flags, so its later call returns immediately.
+    lock.sync_live_settings(runtime);
     // Every output surface and the full-root fallback receive ordinary pointer events;
     // the lock's security boundary is the shared keyboard grab.
 
