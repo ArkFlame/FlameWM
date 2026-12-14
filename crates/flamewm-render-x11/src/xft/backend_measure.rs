@@ -196,18 +196,37 @@ impl XftBackend {
     /// Function pointers and Xft objects are never allowed to outlive these
     /// handles; the returned libraries must remain alive through XCloseDisplay.
     pub(crate) unsafe fn into_deferred_libraries(mut self) -> Vec<DynamicLibrary> {
-        unsafe { self.release_resources() };
-        let libraries = [self._xft_library.take(), self._fontconfig_library.take()]
+        let latched = self.latched();
+        let libraries: Vec<_> = [self._xft_library.take(), self._fontconfig_library.take()]
             .into_iter()
             .flatten()
             .collect();
+        // Drop releases the Xft objects (or skips on a latched connection) while
+        // the taken library handles are still loaded in this frame.
         drop(self);
+        if latched {
+            // The display owner skips XCloseDisplay on a latched connection:
+            // leak the handles rather than unload them before display teardown.
+            for library in libraries {
+                std::mem::forget(library);
+            }
+            return Vec::new();
+        }
         libraries
+    }
+
+    /// True when the connection is latched dead: no X call is safe and the
+    /// display owner skips `XCloseDisplay`, so native handles must be leaked.
+    fn latched(&self) -> bool {
+        crate::xlib::x_io_broken() || crate::xlib::x_error_seen()
     }
 
     pub(super) unsafe fn release_resources(&mut self) {
         self.fallback_for.clear();
         for (_, face) in self.fallback_faces.drain(..) {
+            if face.is_null() {
+                continue;
+            }
             // SAFETY: drained fallback faces were opened on `self.display` and are owned only here.
             unsafe { (self.api.font_close)(self.display, face) };
         }
@@ -216,11 +235,17 @@ impl XftBackend {
             unsafe { (self.api.color_free)(self.display, self.visual, self.colormap, &mut color) };
         }
         for (_, font) in self.fonts.drain() {
+            if font.is_null() {
+                continue;
+            }
             // SAFETY: the display remains live and the drained font is closed exactly once.
             unsafe { (self.api.font_close)(self.display, font) };
         }
         for (_, fonts) in self.named_fonts.drain() {
             for (_, font) in fonts {
+                if font.is_null() {
+                    continue;
+                }
                 // SAFETY: the display remains live and the drained font is closed exactly once.
                 unsafe { (self.api.font_close)(self.display, font) };
             }
@@ -235,6 +260,24 @@ impl XftBackend {
 
 impl Drop for XftBackend {
     fn drop(&mut self) {
+        if self.latched() {
+            // A latched connection means an X call may touch freed Xlib state,
+            // and the display owner skips XCloseDisplay. Forget the native
+            // handles and keep the dynamic libraries loaded, like XcursorBackend.
+            self.fallback_for.clear();
+            self.fallback_faces.clear();
+            self.fonts.clear();
+            self.named_fonts.clear();
+            self.colors.clear();
+            self.draw = ptr::null_mut();
+            if let Some(library) = self._xft_library.take() {
+                std::mem::forget(library);
+            }
+            if let Some(library) = self._fontconfig_library.take() {
+                std::mem::forget(library);
+            }
+            return;
+        }
         // SAFETY: teardown only touches backend-owned Xft handles while `display`
         // remains live; draining first guarantees each handle is freed once.
         unsafe { self.release_resources() };

@@ -7,7 +7,7 @@ use flamewm_render_core::{Color, Rect};
 
 use crate::ffi::dynamic_library::DynamicLibrary;
 use crate::native::xresource::take_pixmap_invalidations;
-use crate::xlib::{Display, Drawable, Pixmap, Visual};
+use crate::xlib::{Display, Drawable, Pixmap, Visual, x_error_seen, x_io_broken};
 
 /// Upper bound on retained ARGB32 source pictures; reaching it evicts one entry.
 const PIXMAP_PICTURE_CAP: usize = 64;
@@ -150,15 +150,34 @@ impl XRenderBackend {
     /// dynamic-library handle to the display lifetime owner. The handle must
     /// remain loaded through XCloseDisplay.
     pub(crate) unsafe fn into_deferred_libraries(mut self) -> Vec<DynamicLibrary> {
-        unsafe { self.release_resources() };
+        let latched = self.latched();
         let library = self._library.take();
+        // Drop releases the XRender pictures (or skips on a latched connection)
+        // while the taken library handle is still loaded in this frame.
         drop(self);
+        if latched {
+            // The display owner skips XCloseDisplay on a latched connection:
+            // leak the handle rather than unload it before display teardown.
+            if let Some(library) = library {
+                std::mem::forget(library);
+            }
+            return Vec::new();
+        }
         library.into_iter().collect()
+    }
+
+    /// True when the connection is latched dead: no X call is safe and the
+    /// display owner skips `XCloseDisplay`, so native handles must be leaked.
+    fn latched(&self) -> bool {
+        x_io_broken() || x_error_seen()
     }
 
     unsafe fn release_resources(&mut self) {
         unsafe { self.release_pixmap_pictures() };
         for (_, picture) in self.solids.drain() {
+            if picture == 0 {
+                continue;
+            }
             // SAFETY: the display remains live and the drained picture is backend-owned.
             unsafe { (self.api.free_picture)(self.display, picture) };
         }
@@ -172,6 +191,9 @@ impl XRenderBackend {
     /// Free every cached pixmap source picture.
     unsafe fn release_pixmap_pictures(&mut self) {
         for (_, picture) in self.pixmap_pictures.drain() {
+            if picture == 0 {
+                continue;
+            }
             // SAFETY: the display is live (callers hold it) and the picture is backend-owned.
             unsafe { (self.api.free_picture)(self.display, picture) };
         }
@@ -484,6 +506,18 @@ fn premultiplied_u16(channel: u8, alpha: u8) -> u16 {
 
 impl Drop for XRenderBackend {
     fn drop(&mut self) {
+        if self.latched() {
+            // A latched connection means an X call may touch freed Xlib state,
+            // and the display owner skips XCloseDisplay. Forget the pictures and
+            // keep the dynamic library loaded, like XcursorBackend.
+            self.solids.clear();
+            self.pixmap_pictures.clear();
+            self.destination = 0;
+            if let Some(library) = self._library.take() {
+                std::mem::forget(library);
+            }
+            return;
+        }
         // SAFETY: teardown only frees backend-owned pictures while `display` is
         // live; draining first guarantees each picture is released once.
         unsafe { self.release_resources() };
