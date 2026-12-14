@@ -985,10 +985,12 @@ where
     E: flamewm_api::ports::EnginePorts,
 {
     let mut signals = Vec::new();
-    // Post-refresh workspace read from the windows branch, reused by the workspaces branch
-    // below so the root is not queried twice in one turn. Nothing between the two reads
-    // mutates the desktop (panels_snapshot is read-only), so the reuse is exact.
+    // Post-refresh reads from the windows branch, reused by the workspaces branch below so the
+    // root and the panels are not queried twice in one turn. Nothing between the two reads
+    // mutates the desktop (workspace_snapshot and panels_snapshot are read-only), so the reuse
+    // is exact.
     let mut refreshed_workspaces = None;
+    let mut refreshed_panels = None;
     if changes.windows {
         let panels_before = host.panels_snapshot();
         let occupancy_before = host.workspace_snapshot()?.occupancy;
@@ -1012,6 +1014,8 @@ where
         }
         let panels = host.panels_snapshot();
         if panels != panels_before {
+            // Hand the snapshot to the workspaces branch below rather than recomputing it.
+            refreshed_panels = Some(panels.clone());
             signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
         }
     }
@@ -1024,7 +1028,10 @@ where
         signals.push(ControlSignal::WorkspacesSnapshotChanged { snapshot });
         signals.push(ControlSignal::WorkspacesChanged { revision });
         signals.push(ControlSignal::PanelsSnapshotChanged {
-            snapshot: host.panels_snapshot(),
+            snapshot: match refreshed_panels {
+                Some(panels) => panels,
+                None => host.panels_snapshot(),
+            },
         });
     }
     if changes.panels && !changes.windows && !changes.workspaces {
