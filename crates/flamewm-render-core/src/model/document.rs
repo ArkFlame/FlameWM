@@ -469,8 +469,16 @@ impl RuntimeDocument {
     }
 
     /// Stores the keyboard focus node. Callers validate focusability; the render path only mirrors it.
+    /// An actual move is interaction-only: it changes the focus ring at paint time but never a box,
+    /// so it bumps the paint revision (not `layout_revision`). Reporting `Paint` instead of
+    /// `Unchanged` also keeps a surface's retained layout memo: callers that drop the memo on an
+    /// unchanged batch would otherwise re-lay-out the whole document for a paint-only focus move.
     pub fn set_focus(&mut self, focus: Option<u32>) {
+        if self.focus == focus {
+            return;
+        }
         self.focus = focus;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Logical window extent the document was last laid out at: recorded by the render path
