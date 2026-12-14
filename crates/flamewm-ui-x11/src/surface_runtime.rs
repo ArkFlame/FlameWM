@@ -656,17 +656,30 @@ impl SurfaceRuntime {
         let retained = self
             .retained_device_size(surface)
             .map_err(UiBackendError::Renderer)?;
-        let memo = self.layout_memos.entry(surface).or_default();
-        self.controller
-            .with_document_text_measure(surface.0, |document| {
-                sync_live_viewport(document, retained);
-                memo.layout(document)
-                    .boxes
-                    .get(node as usize)
-                    .map(|entry| entry.rect)
-            })
-            .map_err(UiBackendError::Document)?
-            .ok_or_else(|| UiBackendError::Document(format!("node {node} has no layout box")))
+        let queried = {
+            let memo = self.layout_memos.entry(surface).or_default();
+            self.controller
+                .with_document_text_measure(surface.0, |document| {
+                    sync_live_viewport(document, retained);
+                    memo.layout(document)
+                        .boxes
+                        .get(node as usize)
+                        .map(|entry| entry.rect)
+                })
+                .map_err(UiBackendError::Document)
+        };
+        let rect = match queried {
+            Ok(rect) => rect,
+            Err(error) => {
+                // The memo entry above was inserted before this call, so a
+                // dead-surface error must probe-prune it (as in
+                // `move_resize_traced`) instead of stranding it; a live
+                // surface keeps its key-validated memo.
+                let _ = self.retained_device_size(surface).err();
+                return Err(error);
+            }
+        };
+        rect.ok_or_else(|| UiBackendError::Document(format!("node {node} has no layout box")))
     }
 
     /// Retained-live surface extent in root space (native origin + size).
@@ -854,14 +867,26 @@ impl SurfaceRuntime {
         let retained = self
             .retained_device_size(surface)
             .map_err(UiBackendError::Renderer)?;
-        let memo = self.layout_memos.entry(surface).or_default();
-        let extent = self
-            .controller
-            .with_document_text_measure(surface.0, |document| {
-                sync_live_viewport(document, retained);
-                memo.layout(document).content_extent(document.document.root)
-            })
-            .map_err(UiBackendError::Document)?;
+        let queried = {
+            let memo = self.layout_memos.entry(surface).or_default();
+            self.controller
+                .with_document_text_measure(surface.0, |document| {
+                    sync_live_viewport(document, retained);
+                    memo.layout(document).content_extent(document.document.root)
+                })
+                .map_err(UiBackendError::Document)
+        };
+        let extent = match queried {
+            Ok(extent) => extent,
+            Err(error) => {
+                // The memo entry above was inserted before this call, so a
+                // dead-surface error must probe-prune it (as in
+                // `move_resize_traced`) instead of stranding it; a live
+                // surface keeps its key-validated memo.
+                let _ = self.retained_device_size(surface).err();
+                return Err(error);
+            }
+        };
         Ok((extent.width.max(0.0), extent.height.max(0.0)))
     }
 }
