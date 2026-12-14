@@ -200,21 +200,27 @@ impl LayoutEngine {
                 z_order: Vec::new(),
             };
         }
-        let mut engine = Engine {
-            document,
-            interaction,
-            boxes: &mut boxes,
-            measures: Default::default(),
+        // The pass memo outlives the layout walk so the scroll probe below can reuse it: both
+        // measure the same document under the same interaction, so an entry measured at the same
+        // constraint returns exactly the size a fresh probe memo would.
+        let measures = {
+            let mut engine = Engine {
+                document,
+                interaction,
+                boxes: &mut boxes,
+                measures: Default::default(),
+            };
+            engine.layout_node(
+                document.document.root,
+                0.0,
+                0.0,
+                viewport_width.max(0.0),
+                viewport_height.max(0.0),
+                Some(viewport_width.max(0.0)),
+                Some(viewport_height.max(0.0)),
+            );
+            engine.measures
         };
-        engine.layout_node(
-            document.document.root,
-            0.0,
-            0.0,
-            viewport_width.max(0.0),
-            viewport_height.max(0.0),
-            Some(viewport_width.max(0.0)),
-            Some(viewport_height.max(0.0)),
-        );
         // Content extent: intrinsic measure unconstrained on the scroll axis.
         let mut contents = vec![Rect::default(); document.document.nodes.len()];
         // One probe for every scrolling node. Measurement reads only the document and the
@@ -225,7 +231,7 @@ impl LayoutEngine {
             document,
             interaction,
             boxes: &mut empty,
-            measures: Default::default(),
+            measures,
         };
         for (index, entry) in boxes.iter().enumerate() {
             let style = document.runtime_style_cow(index as u32, interaction);
