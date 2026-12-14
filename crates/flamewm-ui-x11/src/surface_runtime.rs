@@ -115,6 +115,13 @@ impl From<String> for UiBackendError {
     }
 }
 
+/// Combined mirror count at which the periodic creation prune stops
+/// doubling its threshold. At or above this count the threshold is pinned
+/// at `usize::MAX`, so only a probe-proven death (`mirror_prune_dirty`)
+/// triggers a sweep; a later dirty prune that drops the count below the
+/// cap re-arms doubling from the post-prune count.
+const MIRROR_PRUNE_THRESHOLD_CAP: usize = 1024;
+
 pub struct SurfaceRuntime {
     pub(crate) controller: SurfaceController,
     /// Last geometry forwarded per surface, so an unchanged move/resize request
@@ -124,9 +131,11 @@ pub struct SurfaceRuntime {
     /// intrinsic-size queries while its validity key still matches.
     layout_memos: HashMap<SurfaceHandle, LayoutMemo>,
     /// Combined mirror count at/after which the next creation re-probes for
-    /// controller-side deaths. Doubles after every full prune, so a creation
-    /// burst probes O(1) amortized per new mirror instead of rescanning every
-    /// live handle at every creation (O(surfaces^2) retained reads).
+    /// controller-side deaths. Doubles after every full prune (capped by
+    /// `MIRROR_PRUNE_THRESHOLD_CAP`, beyond which only the dirty flag
+    /// prunes), so a creation burst probes O(1) amortized per new mirror
+    /// instead of rescanning every live handle at every creation
+    /// (O(surfaces^2) retained reads).
     next_mirror_prune_at: usize,
     /// Set when a retained/document probe proves a controller-side death
     /// (pump close path): sibling surfaces may have died in the same batch
@@ -626,13 +635,18 @@ impl SurfaceRuntime {
     /// origin/field reads, no syscall). A full probe therefore runs only
     /// when a probe-proven abnormal death set `mirror_prune_dirty`, or when
     /// the combined mirror count reaches `next_mirror_prune_at`, which
-    /// doubles after each full probe (total burst probes O(surfaces)).
+    /// doubles after each full probe up to `MIRROR_PRUNE_THRESHOLD_CAP`
+    /// (total burst probes O(surfaces)); at/above the cap it pins at
+    /// `usize::MAX`, leaving only the dirty flag to trigger a sweep.
     /// Delay is safe: ids are never reused, and every mirror read path
     /// (`retained_device_size`, `document_mut`, the repeat-geometry hit)
     /// re-proves liveness and prunes on error before trusting an entry, so
     /// a stale mirror can only linger as bounded memory, never as a hit.
     fn prune_dead_mirrors(&mut self) {
-        let mirrored = self.requested_geometry.len() + self.layout_memos.len();
+        let mirrored = self
+            .requested_geometry
+            .len()
+            .saturating_add(self.layout_memos.len());
         if !self.mirror_prune_dirty && mirrored < self.next_mirror_prune_at {
             return;
         }
@@ -652,8 +666,21 @@ impl SurfaceRuntime {
                 self.prune_mirrors(handle);
             }
         }
-        let live = self.requested_geometry.len() + self.layout_memos.len();
-        self.next_mirror_prune_at = live.saturating_mul(2).max(1);
+        let live = self
+            .requested_geometry
+            .len()
+            .saturating_add(self.layout_memos.len());
+        // Saturating doubling, capped: at/above the cap the threshold pins
+        // at `usize::MAX` (the gate count can never reach it), so periodic
+        // probes stop and only a probe-proven death prunes. This bounds
+        // threshold arithmetic well clear of overflow instead of relying
+        // on saturation at absurd counts, and a dirty prune that lowers
+        // the count re-arms doubling from the post-prune count.
+        self.next_mirror_prune_at = if live >= MIRROR_PRUNE_THRESHOLD_CAP {
+            usize::MAX
+        } else {
+            live.saturating_mul(2).max(1)
+        };
     }
 
     /// Retained-live device size from the native owner, if the surface exists.
