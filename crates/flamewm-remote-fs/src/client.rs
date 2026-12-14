@@ -202,17 +202,31 @@ impl RemoteFs {
 
     #[must_use]
     pub fn stat(&self, url: &Url) -> Reply<Entry> {
-        let url = url.clone();
-        self.submit(move |sh| stat_entry(sh, &url))
+        self.stat_with_cancel(url, &Cancel::default())
+    }
+
+    /// [`Self::stat`] honouring `cancel` in the queue, the connect phase and the remote command,
+    /// so abandoning a navigation never leaves a worker pinned on a dead share.
+    #[must_use]
+    pub fn stat_with_cancel(&self, url: &Url, cancel: &Cancel) -> Reply<Entry> {
+        let (url, cancel) = (url.clone(), cancel.clone());
+        self.submit(move |sh| stat_entry(sh, &url, &cancel))
     }
 
     /// Resolve the remote home directory to an absolute URL.
     #[must_use]
     pub fn home(&self, url: &Url) -> Reply<Url> {
-        let url = url.clone();
+        self.home_with_cancel(url, &Cancel::default())
+    }
+
+    #[must_use]
+    pub fn home_with_cancel(&self, url: &Url, cancel: &Cancel) -> Reply<Url> {
+        let (url, cancel) = (url.clone(), cancel.clone());
         self.submit(move |sh| {
-            let key = ensure(sh, &url)?;
-            let out = sh.transport.run_checked(&key, shell::HOME, "~", sh.idle)?;
+            let key = ensure_cancelled(sh, &url, &cancel)?;
+            let out =
+                sh.transport
+                    .run_checked_cancelled(&key, shell::HOME, "~", sh.idle, &cancel)?;
             let home = String::from_utf8_lossy(&out).trim().to_string();
             if !home.starts_with('/') {
                 return Err(Error::Remote {
@@ -228,27 +242,42 @@ impl RemoteFs {
 
     #[must_use]
     pub fn mkdir(&self, url: &Url) -> Reply<()> {
-        let url = url.clone();
+        self.mkdir_with_cancel(url, &Cancel::default())
+    }
+
+    #[must_use]
+    pub fn mkdir_with_cancel(&self, url: &Url, cancel: &Cancel) -> Reply<()> {
+        let (url, cancel) = (url.clone(), cancel.clone());
         self.submit(move |sh| {
             check_mutable(&url)?;
             let path = url.remote_path();
-            mutate(sh, &url, &shell::mkdir(&path), &path)
+            mutate(sh, &url, &shell::mkdir(&path), &path, &cancel)
         })
     }
 
     #[must_use]
     pub fn remove(&self, url: &Url, recursive: bool) -> Reply<()> {
-        let url = url.clone();
+        self.remove_with_cancel(url, recursive, &Cancel::default())
+    }
+
+    #[must_use]
+    pub fn remove_with_cancel(&self, url: &Url, recursive: bool, cancel: &Cancel) -> Reply<()> {
+        let (url, cancel) = (url.clone(), cancel.clone());
         self.submit(move |sh| {
             check_mutable(&url)?;
             let path = url.remote_path();
-            mutate(sh, &url, &shell::remove(&path, recursive), &path)
+            mutate(sh, &url, &shell::remove(&path, recursive), &path, &cancel)
         })
     }
 
     #[must_use]
     pub fn rename(&self, from: &Url, to: &Url) -> Reply<()> {
-        let (from, to) = (from.clone(), to.clone());
+        self.rename_with_cancel(from, to, &Cancel::default())
+    }
+
+    #[must_use]
+    pub fn rename_with_cancel(&self, from: &Url, to: &Url, cancel: &Cancel) -> Reply<()> {
+        let (from, to, cancel) = (from.clone(), to.clone(), cancel.clone());
         self.submit(move |sh| {
             check_mutable(&from)?;
             check_mutable(&to)?;
@@ -261,7 +290,13 @@ impl RemoteFs {
             }
             let from_path = from.remote_path();
             let to_path = to.remote_path();
-            mutate(sh, &from, &shell::rename(&from_path, &to_path), &from_path)?;
+            mutate(
+                sh,
+                &from,
+                &shell::rename(&from_path, &to_path),
+                &from_path,
+                &cancel,
+            )?;
             invalidate_both(sh, &to);
             Ok(())
         })
@@ -307,8 +342,13 @@ impl RemoteFs {
     /// Fetch the host's key for a first-time trust decision. Does not modify `known_hosts`.
     #[must_use]
     pub fn probe_host_key(&self, url: &Url) -> Reply<HostKeyPrompt> {
-        let url = url.clone();
-        self.submit(move |sh| probe_host_key(sh, &url))
+        self.probe_host_key_with_cancel(url, &Cancel::default())
+    }
+
+    #[must_use]
+    pub fn probe_host_key_with_cancel(&self, url: &Url, cancel: &Cancel) -> Reply<HostKeyPrompt> {
+        let (url, cancel) = (url.clone(), cancel.clone());
+        self.submit(move |sh| probe_host_key(sh, &url, &cancel))
     }
 
     /// Append a user-confirmed key to ~/.`ssh/known_hosts`. Refuses to overwrite a different key.
@@ -326,12 +366,17 @@ impl RemoteFs {
     }
 }
 
-fn ensure(sh: &Shared, url: &Url) -> Result<ConnKey, Error> {
+/// Cancellation is checked before the pool touches the network, so a job cancelled while queued
+/// behind dead-share work exits at once instead of paying for another doomed handshake.
+fn ensure_cancelled(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<ConnKey, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if !url.protocol.is_ssh() {
         return Err(Error::UnsupportedProtocol(url.protocol.scheme()));
     }
     let key = url.conn_key();
-    sh.pool.ensure(&key)?;
+    sh.pool.ensure_cancelled(&key, cancel)?;
     Ok(key)
 }
 
@@ -370,11 +415,11 @@ fn check_mutable(url: &Url) -> Result<(), Error> {
     Ok(())
 }
 
-fn mutate(sh: &Shared, url: &Url, cmd: &str, path: &str) -> Result<(), Error> {
-    let key = ensure(sh, url)?;
+fn mutate(sh: &Shared, url: &Url, cmd: &str, path: &str, cancel: &Cancel) -> Result<(), Error> {
+    let key = ensure_cancelled(sh, url, cancel)?;
     let r = sh
         .transport
-        .run_checked(&key, cmd, path, sh.idle)
+        .run_checked_cancelled(&key, cmd, path, sh.idle, cancel)
         .map(|_| ());
     let r = on_err(sh, &key, r);
     if r.is_ok() {
@@ -383,14 +428,14 @@ fn mutate(sh: &Shared, url: &Url, cmd: &str, path: &str) -> Result<(), Error> {
     r
 }
 
-fn stat_entry(sh: &Shared, url: &Url) -> Result<Entry, Error> {
-    let key = ensure(sh, url)?;
+fn stat_entry(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<Entry, Error> {
+    let key = ensure_cancelled(sh, url, cancel)?;
     let path = url.remote_path();
     let out = on_err(
         sh,
         &key,
         sh.transport
-            .run_checked(&key, &shell::stat(&path), &path, sh.idle),
+            .run_checked_cancelled(&key, &shell::stat(&path), &path, sh.idle, cancel),
     )?;
     let text = String::from_utf8_lossy(&out);
     let line = text.lines().next().unwrap_or("");
@@ -403,6 +448,10 @@ fn stat_entry(sh: &Shared, url: &Url) -> Result<Entry, Error> {
 }
 
 fn list_job(sh: &Shared, url: &Url, cancel: &Cancel, tx: &Sender<ListEvent>) {
+    if cancel.is_cancelled() {
+        let _ = tx.send(ListEvent::Failed(Error::Cancelled));
+        return;
+    }
     let cache_key = url.to_string();
     let (hit, generation) = match sh.cache.lock() {
         Ok(mut c) => (c.get(&cache_key), c.generation()),
@@ -435,7 +484,7 @@ fn list_stream(
     cancel: &Cancel,
     tx: &Sender<ListEvent>,
 ) -> Result<Vec<Entry>, Error> {
-    let key = ensure(sh, url)?;
+    let key = ensure_cancelled(sh, url, cancel)?;
     let path = url.remote_path();
     let mut proc = sh
         .transport
@@ -578,9 +627,9 @@ fn download_job(
     cancel: &Cancel,
     tx: &Sender<TransferEvent>,
 ) -> Result<u64, Error> {
-    let key = ensure(sh, url)?;
+    let key = ensure_cancelled(sh, url, cancel)?;
     let path = url.remote_path();
-    let total = stat_entry(sh, url).ok().map(|e| e.size);
+    let total = stat_entry(sh, url, cancel).ok().map(|e| e.size);
     let part = part_name(local);
     let mut file = File::create(&part)?;
     let mut proc = sh.transport.spawn(&key, &shell::cat(&path), false)?;
@@ -656,7 +705,7 @@ fn upload_job(
     cancel: &Cancel,
     tx: &Sender<TransferEvent>,
 ) -> Result<u64, Error> {
-    let key = ensure(sh, url)?;
+    let key = ensure_cancelled(sh, url, cancel)?;
     let dst = url.remote_path();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -734,7 +783,10 @@ fn upload_job(
     Err(classify(status, &stderr, &key, &dst))
 }
 
-fn probe_host_key(sh: &Shared, url: &Url) -> Result<HostKeyPrompt, Error> {
+fn probe_host_key(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<HostKeyPrompt, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let host = url.host.clone();
     let port = url.port_or_default();
     // `-T` only bounds the TCP connect. A peer that accepts the socket and then stalls would block
@@ -745,13 +797,13 @@ fn probe_host_key(sh: &Shared, url: &Url) -> Result<HostKeyPrompt, Error> {
         Proc::spawn(cmd, false)?,
         &host,
         sh.idle,
-        &Cancel::default(),
+        cancel,
         MAX_COLLECTED,
     )?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (key_type, line) =
         pick_host_key(&text).ok_or_else(|| Error::ConnectionLost("no host key offered".into()))?;
-    let fp = fingerprint(sh, &host, &line)?;
+    let fp = fingerprint(sh, &host, &line, cancel)?;
     Ok(HostKeyPrompt {
         host,
         port,
@@ -779,10 +831,10 @@ pub fn pick_host_key(scan_output: &str) -> Option<(String, String)> {
     None
 }
 
-fn fingerprint(sh: &Shared, host: &str, line: &str) -> Result<String, Error> {
+fn fingerprint(sh: &Shared, host: &str, line: &str, cancel: &Cancel) -> Result<String, Error> {
     let mut cmd = std::process::Command::new(&sh.keygen);
     cmd.args(["-lf", "-"]);
-    fingerprint_from(cmd, host, sh.idle, line)
+    fingerprint_from_cancelled(cmd, host, sh.idle, line, cancel)
 }
 
 /// Feeds `line` to `cmd` on stdin and returns the SHA256 fingerprint it prints. The write and the
@@ -794,11 +846,20 @@ fn fingerprint_from(
     idle: Duration,
     line: &str,
 ) -> Result<String, Error> {
-    let cancel = Cancel::default();
+    fingerprint_from_cancelled(cmd, host, idle, line, &Cancel::default())
+}
+
+fn fingerprint_from_cancelled(
+    cmd: std::process::Command,
+    host: &str,
+    idle: Duration,
+    line: &str,
+    cancel: &Cancel,
+) -> Result<String, Error> {
     let mut proc = Proc::spawn(cmd, true)?;
     let mut data = line.as_bytes().to_vec();
     data.push(b'\n');
-    match proc.write_chunk(&data, &cancel, idle) {
+    match proc.write_chunk(&data, cancel, idle) {
         // A keygen that exited early is reported by its output and status below.
         Ok(()) | Err(WriteFail::Broken) => {}
         Err(WriteFail::Stalled) => {
@@ -812,7 +873,7 @@ fn fingerprint_from(
     }
     // `-lf -` reads stdin to EOF before it prints, so close it before waiting for output.
     proc.close_stdin();
-    let out = collect(proc, host, idle, &cancel, MAX_COLLECTED)?;
+    let out = collect(proc, host, idle, cancel, MAX_COLLECTED)?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.split_whitespace()
         .find(|t| t.starts_with("SHA256:"))

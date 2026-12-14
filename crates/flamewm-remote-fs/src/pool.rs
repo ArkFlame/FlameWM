@@ -2,6 +2,7 @@
 //! connection must be (re)established or re-verified, and evicts idle masters.
 
 use crate::Error;
+use crate::cancel::Cancel;
 use crate::transport::ConnKey;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,6 +13,17 @@ pub trait Connector: Send + Sync {
     fn establish(&self, key: &ConnKey) -> Result<(), Error>;
     fn is_alive(&self, key: &ConnKey) -> bool;
     fn close(&self, key: &ConnKey);
+    /// Cancellation-aware variants. Defaults keep plain implementations working; the caller
+    /// still checks `cancel` between phases, so a connector that ignores it can only delay
+    /// cancellation until its current bounded step returns.
+    fn establish_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> Result<(), Error> {
+        let _ = cancel;
+        self.establish(key)
+    }
+    fn is_alive_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> bool {
+        let _ = cancel;
+        self.is_alive(key)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,10 +53,29 @@ impl<C: Connector> Pool<C> {
 
     /// Ensure a live connection for `key`, reusing the existing master when verified recently.
     pub fn ensure(&self, key: &ConnKey) -> Result<(), Error> {
-        self.ensure_at(key, Instant::now())
+        self.ensure_cancelled(key, &Cancel::default())
+    }
+
+    /// Like [`Self::ensure`], but a cancelled token stops the next phase instead of handing off to
+    /// a dead share: queued jobs exit before connecting, and a cancel raised mid-handshake fails
+    /// with [`Error::Cancelled`] rather than timing out. One attempt only; no retries here.
+    pub fn ensure_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> Result<(), Error> {
+        self.ensure_at(key, cancel, Instant::now())
     }
 
     fn ensure_at(&self, key: &ConnKey, now: Instant) -> Result<(), Error> {
+        self.ensure_at_cancelled(key, &Cancel::default(), now)
+    }
+
+    fn ensure_at_cancelled(
+        &self,
+        key: &ConnKey,
+        cancel: &Cancel,
+        now: Instant,
+    ) -> Result<(), Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         for stale in self.take_idle(now) {
             self.conn.close(&stale);
         }
@@ -64,12 +95,22 @@ impl<C: Connector> Pool<C> {
                 None => false,
             }
         };
-        if known && self.conn.is_alive(key) {
+        if known
+            && !cancel.is_cancelled()
+            && self.conn.is_alive_cancelled(key, cancel)
+            && !cancel.is_cancelled()
+        {
             self.touch(key, now, true)?;
             return Ok(());
         }
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         // Establish outside the lock so other hosts are not blocked by a slow handshake.
-        self.conn.establish(key)?;
+        self.conn.establish_cancelled(key, cancel)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         self.touch(key, now, true)
     }
 

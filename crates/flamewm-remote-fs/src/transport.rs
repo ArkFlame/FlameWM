@@ -530,7 +530,20 @@ impl Transport {
         path: &str,
         idle: Duration,
     ) -> Result<Vec<u8>, Error> {
-        let c = self.run(key, remote, idle, &Cancel::default())?;
+        self.run_checked_cancelled(key, remote, path, idle, &Cancel::default())
+    }
+
+    /// [`Self::run_checked`] honouring `cancel`: a navigation/close cancel kills the child
+    /// (bounded by the collector's poll slice) instead of waiting out the idle timeout.
+    pub fn run_checked_cancelled(
+        &self,
+        key: &ConnKey,
+        remote: &str,
+        path: &str,
+        idle: Duration,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>, Error> {
+        let c = self.run(key, remote, idle, cancel)?;
         if c.status == 0 {
             Ok(c.stdout)
         } else {
@@ -619,6 +632,10 @@ impl SshConnector {
     /// timeout: a master that accepts the socket but never answers would pin a worker forever.
     /// `ConnectTimeout` only covers the TCP handshake, not this unix-socket control request.
     fn mux_status(&self, cmd: Command) -> Option<i32> {
+        self.mux_status_cancelled(cmd, &Cancel::default())
+    }
+
+    fn mux_status_cancelled(&self, cmd: Command, cancel: &Cancel) -> Option<i32> {
         let mut proc = Proc::spawn(cmd, false).ok()?;
         let bound = Duration::from_secs(u64::from(self.transport.connect_timeout_secs).max(1));
         let deadline = Instant::now() + bound;
@@ -628,7 +645,7 @@ impl SshConnector {
                 ReadEvent::Data(_) | ReadEvent::Idle => {}
                 ReadEvent::Eof => break,
             }
-            if Instant::now() >= deadline {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
                 proc.kill();
                 return None;
             }
@@ -639,11 +656,15 @@ impl SshConnector {
 
 impl Connector for SshConnector {
     fn establish(&self, key: &ConnKey) -> Result<(), Error> {
+        self.establish_cancelled(key, &Cancel::default())
+    }
+
+    fn establish_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> Result<(), Error> {
         self.transport.control_dir_ensure()?;
         // `true` opens the ControlMaster; ControlPersist keeps it after this command exits.
-        let c = self
-            .transport
-            .run(key, "true", self.idle, &Cancel::default())?;
+        // The collector enforces `cancel` (kill within one poll slice) and the idle bound, so a
+        // peer that accepts TCP then stalls cannot pin the worker past either.
+        let c = self.transport.run(key, "true", self.idle, cancel)?;
         if c.status == 0 {
             Ok(())
         } else {
@@ -652,8 +673,13 @@ impl Connector for SshConnector {
     }
 
     fn is_alive(&self, key: &ConnKey) -> bool {
+        self.is_alive_cancelled(key, &Cancel::default())
+    }
+
+    fn is_alive_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> bool {
         let cmd = self.transport.ssh_command(key, Some("check"), None);
-        self.mux_status(cmd).is_some_and(|status| status == 0)
+        self.mux_status_cancelled(cmd, cancel)
+            .is_some_and(|status| status == 0)
     }
 
     fn close(&self, key: &ConnKey) {
