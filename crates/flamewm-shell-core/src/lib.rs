@@ -246,6 +246,15 @@ fn network_access_point_row(access_point: &NetworkAccessPointSnapshot) -> Networ
 /// (percent-named `network-wireless-signal-{0,25,50,75,100}` aliases).
 /// Zero alone is the none tier: a connected link at any positive
 /// strength still shows the weak bar instead of reading as no signal.
+///
+/// Boundary audit (inclusive ranges, contiguous, monotonic):
+/// `0` = `Wifi0` (none), `1..=35` = `Wifi25` (weak),
+/// `36..=60` = `Wifi50` (fair), `61..=85` = `Wifi75` (good),
+/// `86..=100` = `Wifi100` (excellent). No gaps or overlaps at
+/// `35/36`, `60/61` or `85/86`; higher strength never maps to a
+/// lower tier. Strength is clamped to `100` here (and by callers
+/// building snapshots), so values above `100` cannot escape the
+/// excellent tier.
 #[must_use]
 fn wifi_icon(strength: u8) -> IconRole {
     match strength.min(100) {
