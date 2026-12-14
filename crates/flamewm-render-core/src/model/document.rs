@@ -555,12 +555,20 @@ impl RuntimeDocument {
 
     /// Paint-only mutation (colors): invalidates paint and damage but keeps retained layout.
     /// Damage stays `Full` because no node bounds are known here.
+    /// Never use for text content or other metric state: this leaves `layout_revision`,
+    /// `geometry_revision` and the patch set untouched, so the layout memo would go stale.
+    /// The one metric exception is font input already covered by the exact
+    /// `FontLayoutState` snapshot (`set_text_family`), whose mismatch forces a recompute
+    /// in `cached_layout`/`patch_layout` despite the unchanged revisions.
     pub(super) fn touch_paint(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.pending_damage = self.pending_damage.merge(SurfaceDamage::Full);
         self.dirty.full = true;
     }
 
+    /// Layout-invalidating mutation without its own damage: bumps `layout_revision` and
+    /// clears the patch set (unlike `touch_paint`), so the layout memo misses and no
+    /// stale text metrics survive; callers record their own damage (scroll offsets).
     pub(super) fn touch_light(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
