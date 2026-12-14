@@ -954,9 +954,16 @@ fn upload_job(
         }
         Ok(())
     })();
+    // A cancel that lands after the last chunk but before the remote sees EOF would otherwise
+    // still let `cat && mv` commit and report success. Kill first so the remote is never handed a
+    // clean EOF, and treat it as cancelled even when the write loop finished.
+    let cancelled = cancel.is_cancelled();
+    if cancelled {
+        proc.kill();
+    }
     proc.close_stdin();
     let (status, stderr) = proc.finish();
-    if result.is_ok() && status == 0 && !write_failed {
+    if result.is_ok() && !cancelled && status == 0 && !write_failed {
         return Ok(done);
     }
     // Best-effort cleanup of the remote temp file; the original destination is untouched.
@@ -966,6 +973,9 @@ fn upload_job(
         sh.idle,
         &Cancel::default(),
     );
+    if cancelled && result.is_ok() {
+        return Err(Error::Cancelled);
+    }
     result?;
     Err(classify(status, &stderr, &key, &dst))
 }
