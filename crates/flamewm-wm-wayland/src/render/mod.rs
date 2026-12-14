@@ -107,6 +107,19 @@ fn scene_generation() -> u64 {
 /// the frame that last bumped [`SCENE_GENERATION`].
 struct SceneCache {
     generation: u64,
+    /// `WindowModel` revision at build time (`state.model.revision()`): the DRM cache's
+    /// model-owned stamp input, bumped by every model mutator that actually changed
+    /// window/workspace state. Checked even when `scene_dirty` is clear, so a mutation
+    /// that reached the paint loop without setting that flag cannot be spliced into by
+    /// a cursor-only frame (the DRM `stamp_matches` precedent in `drm/mod.rs`).
+    model_revision: u64,
+    /// `State` stamp generation at build time (`state.stamp_generation()`): output size,
+    /// layout/scale rows, Dock rows and the flat-glass flag are bumped into it at their
+    /// assign sites. Checked like `model_revision` above.
+    stamp_generation: u64,
+    /// Flat-glass flag at build time; compared exactly as a backstop if the stamp
+    /// generation site is ever missed (the DRM exact-compare row).
+    flat: bool,
     size: Size<i32, Physical>,
     scale: f64,
     host_draws_pointer: bool,
@@ -2203,9 +2216,15 @@ fn render_into(
                 // Guards for reuse: no scene change since the cached frame, unchanged output
                 // geometry/scale and pointer owner, no readback that needs freshly built elements,
                 // and a well-formed cursor slice. Anything else takes the full-build path.
+                let model_revision = state.model.revision();
+                let stamp_generation = state.stamp_generation();
+                let flat = glass_flat();
                 let reuse = cached.filter(|cache| {
                     !scene_dirty
                         && cache.generation == generation
+                        && cache.model_revision == model_revision
+                        && cache.stamp_generation == stamp_generation
+                        && cache.flat == flat
                         && cache.size == size
                         && cache.scale == scene_scale
                         && cache.host_draws_pointer == host_draws_pointer
@@ -2250,7 +2269,15 @@ fn render_into(
                     }
                     (
                         cache.elements,
-                        Some((cursor_len, generation, scene_scale, cache.ring)),
+                        Some((
+                            cursor_len,
+                            generation,
+                            scene_scale,
+                            cache.ring,
+                            model_revision,
+                            stamp_generation,
+                            flat,
+                        )),
                     )
                 } else {
                     let mut elements = cursor;
@@ -2259,7 +2286,18 @@ fn render_into(
                         span: relative_span(built.ring, cursor_len),
                         key: ring_key(state),
                     };
-                    (elements, Some((cursor_len, generation, scene_scale, ring)))
+                    (
+                        elements,
+                        Some((
+                            cursor_len,
+                            generation,
+                            scene_scale,
+                            ring,
+                            model_revision,
+                            stamp_generation,
+                            flat,
+                        )),
+                    )
                 }
             }
         };
@@ -2441,10 +2479,15 @@ fn render_into(
     send_frame_callbacks(state);
     lap.mark(stage_timers::Stage::Callbacks);
     // The band's slice rides with the list: a later band change splices it, a window change rebuilds.
-    if let Some((cursor_len, generation, scale, ring)) = cache_key {
+    if let Some((cursor_len, generation, scale, ring, model_revision, stamp_generation, flat)) =
+        cache_key
+    {
         WINIT_SCENE.with(|slot| {
             *slot.borrow_mut() = Some(SceneCache {
                 generation,
+                model_revision,
+                stamp_generation,
+                flat,
                 size,
                 scale,
                 host_draws_pointer,
