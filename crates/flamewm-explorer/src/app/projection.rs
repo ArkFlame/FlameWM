@@ -1765,21 +1765,45 @@ impl ExplorerApp {
                     [Some("Edit Permissions"), None, None, Some("Close")],
                 )
             }
-            Dialog::Conflicts { count, .. } => (
-                "Items already exist".into(),
-                vec![
-                    format!("{count} item(s) already exist in this folder."),
-                    "Skip leaves the existing items unchanged.".into(),
-                    "Keep Both adds a numbered copy beside them.".into(),
-                    "Replace removes the existing items after confirmation.".into(),
-                ],
-                [
-                    Some("Skip"),
-                    Some("Keep Both"),
-                    Some("Replace…"),
-                    Some("Cancel"),
-                ],
-            ),
+            Dialog::Conflicts {
+                sources,
+                directory,
+                count,
+                ..
+            } => {
+                // One clash prompt covers the whole batch, so the answer applies to every item.
+                // Show the exact source -> destination pairs (capped) before the count summary.
+                const SHOWN: usize = 3;
+                let mut lines = Vec::new();
+                for (index, source) in sources.iter().take(SHOWN).enumerate() {
+                    if index > 0 {
+                        lines.push(String::new());
+                    }
+                    let name = source.file_name().unwrap_or(source.as_os_str());
+                    lines.push(format!("Source: {}", display_home(source)));
+                    lines.push(format!(
+                        "Destination: {}",
+                        display_home(&directory.join(name))
+                    ));
+                }
+                if sources.len() > SHOWN {
+                    lines.push(format!("… and {} more item(s)", sources.len() - SHOWN));
+                }
+                lines.push(format!("{count} item(s) already exist in this folder."));
+                lines.push("Skip leaves the existing items unchanged.".into());
+                lines.push("Keep Both adds a numbered copy beside them.".into());
+                lines.push("Replace removes the existing items after confirmation.".into());
+                (
+                    "Items already exist".into(),
+                    lines,
+                    [
+                        Some("Skip"),
+                        Some("Keep Both"),
+                        Some("Replace…"),
+                        Some("Cancel"),
+                    ],
+                )
+            }
             Dialog::Confirm { title, lines, .. } => (
                 title.clone(),
                 lines.clone(),
