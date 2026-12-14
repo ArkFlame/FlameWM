@@ -438,46 +438,42 @@ impl RetainedLayout {
         if self.key == Some(key) {
             return &self.results;
         }
-        if !self.grid_prefix_reusable(grid, bounds, columns, options, changed_from) {
-            self.solve_grid(generation, grid, bounds, columns, options)
-        } else {
-            // `grid_prefix_reusable` already returns false when `grid_state`
-            // is `None`, and nothing above mutates it, so this cannot miss;
-            // fall back to a full solve instead of panicking if that guard
-            // ever changes.
-            let Some((_, _, _, rows)) = self.grid_state else {
-                return self.solve_grid(generation, grid, bounds, columns, options);
+        let Some(row_use) = self.grid_prefix_reusable(grid, bounds, columns, options, changed_from)
+        else {
+            return self.solve_grid(generation, grid, bounds, columns, options);
+        };
+        // `grid_prefix_reusable` already returns `None` when `grid_state`
+        // is `None`, and nothing above mutates it, so this cannot miss;
+        // fall back to a full solve instead of panicking if that guard
+        // ever changes.
+        let Some((_, _, _, rows)) = self.grid_state else {
+            return self.solve_grid(generation, grid, bounds, columns, options);
+        };
+        // Re-clip the retained prefix under the current bounds, as in
+        // `solve_stack_from`; identical bounds make this idempotent.
+        for result in self.results[..changed_from].iter_mut() {
+            result.clip = if result.visible {
+                clipped(result.rect, bounds)
+            } else {
+                Rect::default()
             };
-            // Re-clip the retained prefix under the current bounds, as in
-            // `solve_stack_from`; identical bounds make this idempotent.
-            for result in self.results[..changed_from].iter_mut() {
-                result.clip = if result.visible {
-                    clipped(result.rect, bounds)
-                } else {
-                    Rect::default()
-                };
-            }
-            let mut row_use = vec![0_i32];
-            for item in &grid.items[..changed_from] {
-                next_placement(item, columns, &mut row_use);
-            }
-            let suffix = solve_grid_from(
-                &grid.items,
-                bounds,
-                columns,
-                options,
-                changed_from,
-                rows,
-                row_use,
-            );
-            self.results.truncate(changed_from);
-            self.results.extend(suffix);
-            self.item_fingerprints.truncate(changed_from);
-            self.item_fingerprints
-                .extend(grid.items[changed_from..].iter().map(item_fingerprint));
-            self.key = Some(key);
-            &self.results
         }
+        let suffix = solve_grid_from(
+            &grid.items,
+            bounds,
+            columns,
+            options,
+            changed_from,
+            rows,
+            row_use,
+        );
+        self.results.truncate(changed_from);
+        self.results.extend(suffix);
+        self.item_fingerprints.truncate(changed_from);
+        self.item_fingerprints
+            .extend(grid.items[changed_from..].iter().map(item_fingerprint));
+        self.key = Some(key);
+        &self.results
     }
 
     fn retain_grid_state(
@@ -493,6 +489,11 @@ impl RetainedLayout {
         self.item_fingerprints = grid.items.iter().map(item_fingerprint).collect();
     }
 
+    /// Returns the placement state after `items[..changed_from]` when the
+    /// retained prefix can be reused, or `None` when a full solve is needed.
+    /// The row-count guard and the prefix replay share one pass: the same
+    /// `next_placement` sequence that yields the total row count snapshots
+    /// `row_use` at `changed_from`.
     fn grid_prefix_reusable(
         &self,
         grid: &Grid,
@@ -500,29 +501,39 @@ impl RetainedLayout {
         columns: i32,
         options: LayoutOptions,
         changed_from: usize,
-    ) -> bool {
+    ) -> Option<Vec<i32>> {
         if columns <= 0 {
-            return false;
+            return None;
         }
         let Some((state_bounds, state_columns, state_options, rows)) = self.grid_state else {
-            return false;
+            return None;
         };
         if (state_bounds, state_columns, state_options) != (bounds, columns, options) {
-            return false;
+            return None;
         }
         if changed_from > grid.items.len()
             || changed_from > self.results.len()
             || self.item_fingerprints.len() != self.results.len()
         {
-            return false;
+            return None;
         }
-        if grid_rows(&grid.items, columns) != rows {
-            return false;
+        let mut row_use = vec![0_i32];
+        let mut prefix = None;
+        for (index, item) in grid.items.iter().enumerate() {
+            if index == changed_from {
+                prefix = Some(row_use.clone());
+            }
+            next_placement(item, columns, &mut row_use);
         }
+        if row_use.len() != rows {
+            return None;
+        }
+        let prefix = prefix.unwrap_or(row_use);
         grid.items[..changed_from]
             .iter()
             .enumerate()
             .all(|(index, item)| item_fingerprint(item) == self.item_fingerprints[index])
+            .then_some(prefix)
     }
 }
 
