@@ -141,6 +141,15 @@ pub(crate) const TASK_NOT_RESPONDING: UiColor = UiColor {
     a: 0xff,
 };
 
+/// Idle task underline tint: the stylesheet's `--c-87919b` running-line token
+/// (`flamewm_skin::shell_tones`), shared with the async task-slot projection.
+pub(crate) const TASK_LINE_IDLE: UiColor = UiColor {
+    r: 0x87,
+    g: 0x91,
+    b: 0x9b,
+    a: 0xff,
+};
+
 /// Status-line tint for a task whose window asked for attention: the existing `--c-f39c12` amber
 /// (`flamewm_skin::shell_tones::FIXED_TONES`, already the `swatch-amber` token). Pinned by a test.
 pub(crate) const TASK_ATTENTION: UiColor = UiColor {
@@ -933,15 +942,7 @@ pub fn project_panel(
             } else if state.focused {
                 document.background(&line_id, task_accent())?;
             } else {
-                document.background(
-                    &line_id,
-                    UiColor {
-                        r: 135,
-                        g: 145,
-                        b: 155,
-                        a: 255,
-                    },
-                )?;
+                document.background(&line_id, TASK_LINE_IDLE)?;
             }
         } else {
             document.text_ref(&label_id, "")?;
