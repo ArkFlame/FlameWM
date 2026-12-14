@@ -3,7 +3,7 @@
 // Shape symbols are unavailable, construction fails and callers log an
 // explicit degraded mode (no silent transparency claim).
 
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::c_int;
 
 use crate::ffi::dynamic_library::DynamicLibrary;
 use crate::xlib::{Display, Window};
@@ -12,17 +12,24 @@ pub(crate) const SHAPE_BOUNDING: c_int = 0;
 pub(crate) const SHAPE_INPUT: c_int = 2;
 pub(crate) const SHAPE_SET: c_int = 0;
 pub(crate) const SHAPE_YX_SORTED: c_int = 1;
+// libXext `XShapeCombineRectangles` is `void` (not a status `int`):
+// `.vendor/libxext/include/X11/extensions/shape.h:73` and definition at
+// `.vendor/libxext/src/XShape.c:235`. Reading a return value from it is
+// undefined behavior, so failures surface via the X error handler / IO
+// latch checked by callers' flush path, not a per-call status. Argument
+// order in that header is kind, x_off, y_off, rectangles, n_rects, op,
+// ordering; `Window` is `XID` (`c_ulong` here) and ints are `c_int`.
 type ShapeRectanglesFn = unsafe extern "C" fn(
     *mut Display,
-    c_ulong,
+    Window,
     c_int,
     c_int,
     c_int,
-    *const XRectangle,
+    *mut XRectangle,
     c_int,
     c_int,
     c_int,
-) -> c_int;
+);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -139,20 +146,20 @@ impl XShapeBridge {
     ) -> Result<(), String> {
         // SAFETY: display is live per `new`; rects is a valid slice for the call.
         // An empty slice is valid: it clears the shape region for `kind`.
-        let status = unsafe {
+        unsafe {
             (self.shape_rectangles)(
                 self.display,
                 window,
                 kind,
                 0,
                 0,
-                rects.as_ptr(),
+                rects.as_ptr().cast_mut(),
                 rects.len().min(c_int::MAX as usize) as c_int,
                 SHAPE_SET,
                 SHAPE_YX_SORTED,
             )
         };
-        crate::surface_controller::x_request_checked(status, "XShapeCombineRectangles")
+        Ok(())
     }
 }
 
