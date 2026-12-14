@@ -98,6 +98,7 @@ impl ShellLoop {
         );
         // This path ends the Start session without `end_start_session`.
         self.painted_start_category = None;
+        self.reset_closed_start_markers();
     }
 
     /// Single owner of the Start session end. Every Start close path routes
@@ -108,9 +109,24 @@ impl ShellLoop {
         // Clear at the session boundary (beside the fresh-open clear in
         // `open_start_surface`) so a reopen repaints the category fill.
         self.painted_start_category = None;
+        self.reset_closed_start_markers();
         // Invalidate the noted hover so a reopen on the same row is projected, not swallowed.
         self.start_view.cancel_hover();
         self.reset_start_view();
+    }
+
+    /// Session markers of a closed Start session. The fresh-open reset in
+    /// `open_start_surface` covers the toggle path, but `SelectStartCategory`
+    /// sets `start_open` before projecting, bypassing it: without this reset
+    /// at the session boundary its projection would repaint the previous
+    /// session's highlight. Context-menu restore never ends the session, so
+    /// it keeps its state. `start_highlight` stays: the fresh projection's
+    /// delta clears the slot it painted.
+    fn reset_closed_start_markers(&mut self) {
+        self.start_session_highlight = None;
+        self.start_session_painted = None;
+        self.start_selection.reset();
+        self.start_scroll = 0;
     }
 
     pub(super) fn select_control_target(
