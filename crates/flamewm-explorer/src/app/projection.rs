@@ -1907,7 +1907,7 @@ impl ExplorerApp {
         // The app list takes what the fixed header (77), pages (35) and actions (85) leave, so the action row stays inside the window.
         doc.size(
             "openwith-apps",
-            chooser_w - 2.0,
+            (chooser_w - 2.0).max(0.0),
             (chooser_h - 2.0 - 77.0 - 35.0 - 85.0).max(0.0),
         )?;
         doc.position(
