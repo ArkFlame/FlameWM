@@ -313,6 +313,18 @@ impl Requester {
         let absolute_deadline = started + INCR_MAX_LIFETIME;
         let mut data = Vec::new();
         let mut refused = false;
+        // Own-delete echoes still queued for this reader. The helper window
+        // selects PROPERTY_CHANGE (`owner.rs::helper_window`), so every
+        // `take_property(delete = true)` above/below that removed a present
+        // property queues exactly one DELETE PropertyNotify here, and the
+        // owner can only act on its own copy of that delete before writing
+        // the next chunk: in this reader's queue the echo therefore always
+        // precedes the NEW_VALUE it provokes. Starts at 1 for the INCR
+        // marker deleted by the initial `take_property` above. A DELETE
+        // arriving at zero outstanding cannot be such an echo, so it is an
+        // owner abort-delete delivered while waiting: refuse at once
+        // instead of idling to `INCR_IDLE_TIMEOUT`.
+        let mut outstanding_deletes = 1;
         loop {
             let transfer_deadline = idle_deadline.min(absolute_deadline);
             // A stream whose chunks are always already buffered never reaches the deadline
@@ -323,13 +335,30 @@ impl Requester {
                 self.release()?;
                 return Ok(None);
             }
-            let ready = next_event(
-                &self.conn,
-                transfer_deadline,
-                |event| matches!(event, Event::PropertyNotify(p) if p.window == self.window && p.atom == self.data && p.state == Property::NEW_VALUE),
-            )?;
+            let ready = next_event(&self.conn, transfer_deadline, |event| {
+                let Event::PropertyNotify(p) = event else {
+                    return false;
+                };
+                if p.window != self.window || p.atom != self.data {
+                    return false;
+                }
+                match p.state {
+                    Property::NEW_VALUE => true,
+                    // Own-delete echo: account for it and keep waiting through it.
+                    Property::DELETE if outstanding_deletes > 0 => {
+                        outstanding_deletes -= 1;
+                        false
+                    }
+                    // DELETE with no echo outstanding: an abort-delete, not ours.
+                    Property::DELETE => true,
+                    _ => false,
+                }
+            })?;
             if ready.is_none() {
                 self.release()?;
+                return Ok(None);
+            }
+            if matches!(&ready, Some(Event::PropertyNotify(p)) if p.state == Property::DELETE) {
                 return Ok(None);
             }
             // Ask only for what can still be kept: the bytes left under `limit` (none once
@@ -354,6 +383,11 @@ impl Requester {
             if reply.type_ == NONE {
                 return Ok(None);
             }
+            // This take removed the present chunk (or, on the partial-read
+            // path below, `release` deletes the remainder it left): exactly
+            // one DELETE echo is now queued for this reader, counted before
+            // the next wait so an owner abort-delete cannot be mistaken for it.
+            outstanding_deletes += 1;
             // A chunk was read: the owner is making progress, so its idle
             // window restarts. `absolute_deadline` still caps the total.
             idle_deadline = Instant::now() + INCR_IDLE_TIMEOUT;
