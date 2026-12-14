@@ -40,6 +40,39 @@ pub(super) fn word_bounds(chars: &[char], col: usize) -> Option<(usize, usize)> 
     Some((start, end))
 }
 
+/// The effective character of `index`: a spacer repeats the character of the cell before it (a wide glyph's second
+/// cell carries the glyph itself), or a blank at the start of the line. None past the end.
+fn cell_char(line: &[crate::screen::Cell], index: usize) -> Option<char> {
+    let mut i = index;
+    loop {
+        let cell = line.get(i)?;
+        if cell.attrs & crate::screen::attr::SPACER == 0 {
+            return Some(cell.ch);
+        }
+        if i == 0 {
+            return Some(' ');
+        }
+        i -= 1;
+    }
+}
+
+/// Word bounds over cells: identical to `word_bounds` on `word_chars(line)`, without building that `Vec<char>`.
+fn word_bounds_cells(line: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if !cell_char(line, col).is_some_and(is_word) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && cell_char(line, start - 1).is_some_and(is_word) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < line.len() && cell_char(line, end + 1).is_some_and(is_word) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 /// Cells as chars for word bounds: a wide glyph's second cell carries the glyph itself, so double-clicking either
 /// half of it selects the whole character.
 fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
@@ -203,7 +236,7 @@ impl App {
                 decoded.as_slice()
             }
         };
-        word_bounds(&word_chars(line), col)
+        word_bounds_cells(line, col)
     }
 
     pub(super) fn select_line(&mut self, id: u64, abs_row: usize) {
