@@ -291,6 +291,46 @@ impl std::hash::Hasher for BucketHasher {
     }
 }
 
+/// [`std::hash::BuildHasher`] for [`LayoutCache::entries`].
+///
+/// The map key is already a 64-bit hash produced by [`hash_key`], so it is uniform over the whole
+/// word before the map sees it. Running SipHash over it again would only add cost: hashbrown takes
+/// the high bits for its control byte and the low bits for the bucket index, and both are already
+/// well mixed. One multiply-xor finalizer preserves that (a multiply by an odd constant is a
+/// bijection) at a couple of instructions per lookup.
+#[derive(Clone, Copy, Default)]
+struct BucketBuildHasher;
+
+impl std::hash::BuildHasher for BucketBuildHasher {
+    type Hasher = BucketMapHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        BucketMapHasher(0)
+    }
+}
+
+/// Hasher for [`BucketBuildHasher`]; `u64` keys arrive through `write_u64` already mixed.
+struct BucketMapHasher(u64);
+
+impl std::hash::Hasher for BucketMapHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `u64` map keys are hashed in practice; keep a correct fallback for completeness.
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(BucketHasher::PRIME);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // Fold the high half into the low half before the multiply so both halves of the bucket
+        // index and the control byte see the whole key.
+        self.0 = (value ^ (value >> 32)).wrapping_mul(BucketHasher::PRIME);
+    }
+}
+
 fn hash_key(key: &LayoutKeyRef<'_>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = BucketHasher::new();
@@ -317,8 +357,9 @@ struct CacheEntry {
 
 #[derive(Default)]
 struct LayoutCache {
-    /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys.
-    entries: std::collections::HashMap<u64, Vec<CacheEntry>>,
+    /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys. The keys
+    /// are already hashes, so [`BucketBuildHasher`] replaces SipHash with one multiply-xor.
+    entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
     len: usize,
     clock: u64,
 }
