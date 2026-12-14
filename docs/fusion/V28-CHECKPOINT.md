@@ -34,3 +34,4 @@
 
 ## Ownership note (V28 wave 2)
 - P0c (chooser scrollbar) and B02 (fact window) were both granted crates/flamewm-explorer/src/app/projection.rs: one-writer violation by the parent. Both diffs are in the tree; commit 1e0142f2d contains the combined hunk and is not rustfmt-clean. Reconcile and format projection.rs only after P0c returns (do not edit while it runs).
+- Second one-writer violation: OW-FIX (ses_d8a6531daffe...) and F05a (ses_d8a661fe6ffe...) were both granted explorer input.rs + menus.rs. F05a edits are on disk but NOT committed; reconcile both diffs after OW-FIX returns, then rustfmt --edition 2024 and commit once.
