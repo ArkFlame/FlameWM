@@ -7,9 +7,16 @@ thread_local! {
     /// One publish writes both `_NET_NUMBER_OF_DESKTOPS` and `_NET_DESKTOP_NAMES`,
     /// so the pair reconciles once at the batch boundary.
     static WORKSPACE_METADATA_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Clients whose title or icon changed in this event-batch drain. Chrome state is
+    /// updated synchronously per notify; only the repaint coalesces to the batch
+    /// boundary, so a title+icon pair (or two title rewrites) paints the frame once
+    /// with the final identity instead of once per notify.
+    static CHROME_PAINT_PENDING: std::cell::RefCell<Vec<Window>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
+static CHROME_PAINT_FLUSH_LOG: std::sync::Once = std::sync::Once::new();
 
 impl<C: Connection> Wm<'_, C> {
     /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
@@ -496,11 +503,40 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn commit_super_tap(&mut self) {
         let outcome = self.super_tap.commit();
         self.apply_super_tap(outcome);
+        self.flush_pending_chrome_paints();
         if let Err(error) = self.reconcile_pending_workspace_metadata() {
             log_once(
                 &WORKSPACE_METADATA_RECONCILE_LOG,
                 &format!("workspace metadata reconcile failed: {error}"),
             );
+        }
+    }
+
+    /// Schedules the frame repaint for a title/icon change at the batch boundary.
+    /// First-notify order is kept; a client already scheduled is not queued again.
+    fn defer_chrome_paint(&self, client: Window) {
+        CHROME_PAINT_PENDING.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if !pending.contains(&client) {
+                pending.push(client);
+            }
+        });
+    }
+
+    /// Paints each client scheduled by title/icon notifies in this drain exactly
+    /// once, with its final title/icon. Clients unmanaged since scheduling skip.
+    fn flush_pending_chrome_paints(&mut self) {
+        let pending: Vec<Window> = CHROME_PAINT_PENDING.with(|pending| pending.take());
+        for client in pending {
+            if !self.clients.contains_key(&client) {
+                continue;
+            }
+            if let Err(error) = self.paint_chrome(client) {
+                log_once(
+                    &CHROME_PAINT_FLUSH_LOG,
+                    &format!("coalesced chrome paint failed: {error}"),
+                );
+            }
         }
     }
 
@@ -828,7 +864,7 @@ impl<C: Connection> Wm<'_, C> {
                     client.title = title.into();
                 }
                 self.mark_windows();
-                self.paint_chrome(client_id)?;
+                self.defer_chrome_paint(client_id);
             }
         } else if atom == self.atoms.net_wm_icon {
             // A fresh icon property invalidates every catalog result/request.
@@ -865,7 +901,7 @@ impl<C: Connection> Wm<'_, C> {
                 self.request_catalog_icon(client_id);
             }
             self.mark_windows();
-            self.paint_chrome(client_id)?;
+            self.defer_chrome_paint(client_id);
         } else if atom == AtomEnum::WM_TRANSIENT_FOR.into() {
             let transient_for = self.read_transient_for(client_id)?;
             // An unchanged parent changes no stacking/modal ordering: skip the
