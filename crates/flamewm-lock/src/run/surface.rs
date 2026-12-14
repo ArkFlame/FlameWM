@@ -87,6 +87,43 @@ pub(super) fn restore_surface_backgrounds(
     Ok(())
 }
 
+/// Creates a lock surface with a solid theme fill instead of the wallpaper.
+///
+/// Used for the first secure frame so no image decode or cover-scale runs before the
+/// lock is visible. `sync_live_settings` applies the real background immediately after.
+pub(super) fn create_lock_surface_cheap(
+    runtime: &mut SurfaceRuntime,
+    settings: &LockSettings,
+    rect: Rect,
+    title: &str,
+) -> Result<LockSurface, String> {
+    let template = document::template()?;
+    let width = rect.width.max(1) as u32;
+    let height = rect.height.max(1) as u32;
+    let background = RuntimeImage {
+        source: "lock-background-first-frame".to_string(),
+        width,
+        height,
+        pixels: crate::background::flat(width, height, settings.background_color),
+    };
+    let handle = runtime
+        .create_surface(
+            template,
+            overlay_at(rect, title, SurfaceInputMode::Interactive),
+        )
+        .map_err(|error| format!("create {title} surface: {error:?}"))?;
+    runtime
+        .with_document(handle, |view| {
+            document::apply_document(view, settings, width, height, background.clone())
+        })
+        .map_err(|error| format!("theme {title} surface: {error:?}"))?;
+    Ok(LockSurface {
+        handle,
+        rect,
+        base_background: background,
+    })
+}
+
 pub(super) fn create_lock_surface(
     runtime: &mut SurfaceRuntime,
     settings: &LockSettings,

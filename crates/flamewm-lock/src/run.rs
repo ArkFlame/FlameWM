@@ -128,12 +128,14 @@ fn lock_on(
     };
     // Keep full-root coverage under the output surfaces so stale monitor geometry
     // after a layout change cannot reveal the desktop.
-    let canvas = document::shared_root_background(settings, root);
-    let fallback = Some(create_lock_surface(
+    //
+    // First paint uses a solid theme fill: decoding and compositing the wallpaper is
+    // expensive and must not stand between the grab and the first secure frame. The
+    // real background is applied right after that frame through the live-settings
+    // path (`live_background_dirty` is set on the loop below).
+    let fallback = Some(create_lock_surface_cheap(
         runtime,
         settings,
-        root,
-        canvas.as_ref(),
         root,
         "FlameWM lock coverage",
     )?);
@@ -141,22 +143,18 @@ fn lock_on(
         .iter()
         .enumerate()
         .map(|(index, rect)| {
-            create_lock_surface(
+            create_lock_surface_cheap(
                 runtime,
                 settings,
-                root,
-                canvas.as_ref(),
                 *rect,
                 &format!("FlameWM lock {}", index + 1),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
     if surfaces.is_empty() {
-        surfaces.push(create_lock_surface(
+        surfaces.push(create_lock_surface_cheap(
             runtime,
             settings,
-            root,
-            canvas.as_ref(),
             root,
             "FlameWM lock",
         )?);
@@ -221,7 +219,9 @@ fn lock_on(
         pending_display_snapshot: None,
         pending_auth_success: false,
         live_typography_dirty: false,
-        live_background_dirty: false,
+        // The first frame painted a solid theme fill; the next turn replaces it with
+        // the composed wallpaper through `sync_live_settings`.
+        live_background_dirty: true,
         caps_lock: false,
         shown: None,
         ui_shown_wanted: true,
