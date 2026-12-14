@@ -302,12 +302,23 @@ impl<C: Connection> Wm<'_, C> {
                 )
             };
             if let Err(error) = painted {
-                // A failed chrome paint leaves the frame's dark background visible
-                // during resize/maximize. Surface the error instead of silently
-                // continuing as though the titlebar was painted successfully.
-                eprintln!(
-                    "FLAMEWM_CHROME_PAINT_FAILED frame={frame} client={client} reason={error}"
-                );
+                // Propagate instead of reporting success: every synchronous caller
+                // already `?`s this error (the icon-completion caller discards it,
+                // which is its resilience intent), so a failed paint — including
+                // the renderer's internal flush — ends the turn like the other flush
+                // sites instead of leaving a dark, apparently-painted titlebar. The
+                // painted marker stays unstamped, so a retry rebuilds. Log here only
+                // on this synchronous path: the deferred path's caller
+                // (`flush_pending_chrome_paints`) records the same error through its
+                // keyed log-once, and logging here too would double-log and spam per
+                // retry; synchronous callers discard or exit on the error, so this
+                // line plus the `io::Error::other` text is their only record.
+                if !defer_flush {
+                    eprintln!(
+                        "FLAMEWM_CHROME_PAINT_FAILED frame={frame} client={client} reason={error}"
+                    );
+                }
+                return Err(ReplyError::from(std::io::Error::other(error)));
             }
         }
         Ok(())
