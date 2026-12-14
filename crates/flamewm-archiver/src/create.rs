@@ -86,10 +86,20 @@ fn create_inner(
         skipped: totals.skipped,
         ..Summary::default()
     };
+    // Armed before the writer creates `.partial`; a panic in `write_walk`
+    // (e.g. `writer.write` in `write_one`, or the progress sink) unwinds past
+    // the manual removal in the `Err` arm below, so the guard removes the
+    // orphaned partial on drop instead. Disarmed only after a successful
+    // rename, when the partial path no longer belongs to this call.
+    let mut partial_guard = PartialGuard {
+        path: partial.clone(),
+        armed: true,
+    };
     match write_walk(format, &partial, &spool, password, &mut rep, &mut summary) {
         Ok(()) => {
             let _ = fs::remove_file(&spool);
             fs::rename(&partial, out)?;
+            partial_guard.armed = false;
             Ok(summary)
         }
         Err(err) => {
@@ -149,13 +159,29 @@ pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
     Ok(totals)
 }
 
-/// Removes the spool file on drop, mirroring the `.partial` cleanup in
-/// `create_inner`; a no-op (ignored error) when the spool is already gone.
+/// Removes the spool file on drop; a no-op (ignored error) when the spool
+/// is already gone.
 struct SpoolGuard(PathBuf);
 
 impl Drop for SpoolGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Removes the `.partial` archive on drop while armed, so a panic unwinding
+/// through `write_walk` cannot orphan it; disarmed after the successful
+/// rename in `create_inner`. A no-op (ignored error) when already gone.
+struct PartialGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
