@@ -146,7 +146,12 @@ impl BusPump {
             match handler(&message) {
                 MessageDisposition::Handled => {}
                 MessageDisposition::Reply(reply) => {
-                    self.send(reply)?;
+                    // Same protocol rule as the default reply below: a call with
+                    // `NO_REPLY_EXPECTED` must not receive a reply. Handlers build the reply from
+                    // the call without inspecting that flag, so the send gate lives here.
+                    if !message.get_no_reply() {
+                        self.send(reply)?;
+                    }
                 }
                 MessageDisposition::Unhandled => {
                     // `default_reply` (dbus 0.9) does not honour `NO_REPLY_EXPECTED`, so a
