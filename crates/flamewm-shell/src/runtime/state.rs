@@ -20,7 +20,9 @@ impl ShellRuntime {
     }
 
     /// Replace the whole snapshot with a bus bootstrap that arrived after startup (degraded start).
-    /// Every projected domain is marked dirty so the next turn repaints from the new data.
+    /// Only domains whose fields differ are marked dirty (E394), matching the
+    /// per-field comparisons in `mark_signal`; a session-only difference has
+    /// no single owning domain, so it conservatively dirties every domain.
     pub fn apply_bootstrap(&mut self, snapshot: ShellSnapshot) {
         // E393: an equal repeat bootstrap must not churn the held `Rc` or
         // re-dirty every domain. This path is rare (startup/resync), so the
@@ -29,14 +31,19 @@ impl ShellRuntime {
         if *self.snapshot == snapshot {
             return;
         }
+        // E394: diff against the held snapshot before replacing it. Displays
+        // feed the panels projection (see `DisplaysSnapshotChanged` in `mark_signal`).
+        // OR into any pending flags instead of overwriting, so an unchanged
+        // domain with an unreconciled dirty flag is never cleared here.
+        let old = &self.snapshot;
+        let session_changed = snapshot.session != old.session;
+        self.dirty.windows |= session_changed || snapshot.windows != old.windows;
+        self.dirty.workspaces |= session_changed || snapshot.workspaces != old.workspaces;
+        self.dirty.panels |=
+            session_changed || snapshot.panels != old.panels || snapshot.displays != old.displays;
+        self.dirty.system |= session_changed || snapshot.system != old.system;
+        self.dirty.applications |= session_changed || snapshot.applications != old.applications;
         self.snapshot = Rc::new(snapshot);
-        self.dirty = ShellDirty {
-            windows: true,
-            workspaces: true,
-            panels: true,
-            system: true,
-            applications: true,
-        };
     }
 
     /// Record a delivered `ControlSignal` by applying snapshot payloads
