@@ -237,7 +237,7 @@ impl RemoteFs {
                 sh.transport
                     .run_checked_cancelled(&key, shell::HOME, "~", sh.idle, &cancel)?;
             let home = String::from_utf8_lossy(&out).trim().to_string();
-            if !home.starts_with('/') {
+            if !home.starts_with('/') || home.chars().any(char::is_control) {
                 return Err(Error::Remote {
                     status: 0,
                     message: "unexpected HOME value".into(),
