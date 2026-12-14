@@ -636,10 +636,19 @@ fn create_segment<C: Connection>(conn: &C, len: usize) -> Result<ShmSegment> {
     file.set_len(len as u64).map_err(|e| e.to_string())?;
     let seg = conn.generate_id().map_err(|e| e.to_string())?;
     let server_fd = file.try_clone().map_err(|e| e.to_string())?;
-    conn.shm_attach_fd(seg, server_fd, false)
-        .map_err(|e| e.to_string())?
-        .check()
-        .map_err(|e| e.to_string())?;
+    if let Err(error) = conn
+        .shm_attach_fd(seg, server_fd, false)
+        .map_err(|e| e.to_string())
+        .and_then(|cookie| cookie.check().map_err(|e| e.to_string()))
+    {
+        // The attach reply is ambiguous: the server may have attached the
+        // segment before reporting an error, and dropping `seg` would then
+        // leak it for the life of the connection. Detach best-effort, as in
+        // `finish` (result dropped unchecked, so detaching a segment that
+        // was never attached surfaces no error). Keep the attach error.
+        let _ = conn.shm_detach(seg);
+        return Err(error);
+    }
     Ok(ShmSegment { seg, file, len })
 }
 
