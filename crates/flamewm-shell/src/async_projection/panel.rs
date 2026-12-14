@@ -135,6 +135,15 @@ pub(crate) fn tray_scope_unchanged<K>(
             items,
             task_progress: &[],
         };
+        // Publish this panel's factor before deriving its tray state, exactly
+        // as the scoped pass does at entry: the factor is one shared global,
+        // so without this every panel but the last would be checked against
+        // the previous panel's factor and never match its retained state.
+        // Sequential per panel, the last panel wins globally -- the same end
+        // state the real walk leaves.
+        crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
+            panel.logical_size,
+        ));
         let usage_fits = crate::projection::panel_usage_fits(&view);
         let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
         retained(key) == Some(&state)
