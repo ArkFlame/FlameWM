@@ -20,6 +20,11 @@ pub const WALK_BUDGET: Duration = Duration::from_secs(20);
 const WALK_YIELD_BUDGET: Duration = Duration::from_millis(2);
 /// Number of most recently modified files kept for the empty-query view.
 pub const RECENT_LIMIT: usize = 50;
+/// Newest files actually retained, `RECENT_LIMIT` plus a margin. A file leaving the margin still
+/// leaves at least `RECENT_LIMIT` candidates, so its view stays exact without rescanning every
+/// entry; only a drain below `RECENT_LIMIT` rebuilds. The extra keys share their `Arc<str>` with the
+/// entries, so the margin costs a few hundred bytes, not a second path copy.
+const RECENT_KEEP: usize = RECENT_LIMIT * 2;
 
 const CACHE_HEADER: &str = "flamewm-finder-index 1";
 /// Header written for a completed walk; same records as [`CACHE_HEADER`].
@@ -119,10 +124,12 @@ pub struct Index {
     /// Cached rankings and their positions are valid only for this revision.
     pub revision: u64,
     positions: BTreeMap<Arc<str>, usize>,
-    /// Only the `RECENT_LIMIT` newest files; [`Index::recent_stale`] marks a rebuild after one
-    /// of them leaves, instead of keeping every file in a sorted set on every build.
+    /// Only the `RECENT_KEEP` newest files, a bounded margin over the `RECENT_LIMIT` shown.
+    /// `recent_lost` counts retained keys dropped since the last rebuild; the set still holds the
+    /// true newest prefix until that count reaches `RECENT_LIMIT`, so [`Index::publish`] rescans
+    /// every entry only then instead of after each change.
     newest: BTreeSet<RecentKey>,
-    recent_stale: bool,
+    recent_lost: usize,
     aliases: BTreeSet<(FileId, usize)>,
 }
 
@@ -176,14 +183,14 @@ impl Index {
 
     fn offer_recent(&mut self, key: RecentKey) {
         self.newest.insert(key);
-        if self.newest.len() > RECENT_LIMIT {
+        if self.newest.len() > RECENT_KEEP {
             self.newest.pop_last();
         }
     }
 
     fn rebuild_recent(&mut self) {
         self.newest.clear();
-        self.recent_stale = false;
+        self.recent_lost = 0;
         for pos in 0..self.entries.len() {
             let key = (!self.entries[pos].is_dir).then(|| {
                 (
@@ -199,7 +206,10 @@ impl Index {
 
     /// Publishes the bounded views after all mutations in a batch.
     pub(super) fn publish(&mut self) {
-        if self.recent_stale {
+        // The set keeps `RECENT_LIMIT` entries of margin, so its displayed prefix stays exact
+        // until that many retained keys were dropped; only then is the full rescan needed. This
+        // keeps a write to a listed file from walking every entry under the index write lock.
+        if self.recent_lost >= RECENT_LIMIT {
             self.rebuild_recent();
         }
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -226,7 +236,7 @@ impl Index {
                 .newest
                 .remove(&(Reverse(entry.modified), Arc::clone(&entry.path)))
         {
-            self.recent_stale = true;
+            self.recent_lost += 1;
         }
         if let Some(id) = entry.file_id() {
             self.aliases.remove(&(id, pos));
@@ -264,7 +274,7 @@ impl Index {
                             .newest
                             .remove(&(Reverse(other.modified), Arc::clone(&other.path)))
                         {
-                            self.recent_stale = true;
+                            self.recent_lost += 1;
                         }
                         pending = Some((Reverse(entry.modified), Arc::clone(&other.path)));
                     }
