@@ -68,7 +68,10 @@ pub(crate) fn open_request(
     // Roll it back exactly like a refused grab instead of leaking a stuck popup.
     if let Err(error) = present(runtime, surface) {
         drop(_present);
-        let rolled_back = match close_helper(runtime, surface) {
+        // A failed present may have mapped the window mid-slide. `hide_now` cancels any
+        // started opening slide and unmaps at once, so a fast reopen cannot race a closing
+        // slide that `hide` would have kept mapped.
+        let rolled_back = match runtime.hide_now(surface) {
             Ok(()) => true,
             Err(close_error) => {
                 eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");
@@ -101,8 +104,16 @@ pub(crate) fn open_request(
     let grab_result = grab(runtime, surface).map_err(|error| error.to_string());
     if let Err(error) = grab_result {
         drop(_grab);
+        // Keep the shared close owner for its full cleanup, then force any slide it started
+        // to land immediately: a failed open must leave no mapped surface behind.
         let rolled_back = match close_helper(runtime, surface) {
-            Ok(()) => true,
+            Ok(()) => match runtime.hide_now(surface) {
+                Ok(()) => true,
+                Err(close_error) => {
+                    eprintln!("flamewm-quick-control: popup rollback hide failed: {close_error}");
+                    false
+                }
+            },
             Err(close_error) => {
                 eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");
                 false
