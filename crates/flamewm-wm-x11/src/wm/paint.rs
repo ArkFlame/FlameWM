@@ -6,6 +6,42 @@ use x11rb::protocol::xproto::ImageFormat;
 /// file; this module only caches whether the gate is configured at all.
 const OUTLINE_TUNE_ENV: &str = "FLAMEWM_OUTLINE_TUNE";
 
+/// The renderer paint path's only synchronous drawable-validity probe:
+/// `external_drawable_depth` (flamewm-render-x11) returns exactly this
+/// `String` when its `XGetGeometry` on the retargeted frame fails, which on
+/// a live connection means the frame was destroyed first (BadDrawable).
+/// Every other `paint_cached` failure is validation, an unavailable
+/// backend, or the renderer's `XFlush` latch — connection-level, never a
+/// destroyed-window race: libX11 protocol errors on the renderer connection
+/// are swallowed by its ignore-handler and never reach this `String`, so no
+/// other source here can carry an `ErrorKind`.
+const DESTROYED_DRAWABLE_PROBE: &str = "XGetGeometry failed for core-X11 drawable depth";
+
+/// Classify a `paint_cached` `String` error for the WM-connection error
+/// channel. The depth probe maps to `X11Error(Drawable)` so
+/// `ignore_destroyed_window_race` can filter it at its refresh site; the
+/// renderer connection exposes no sequence number, so `sequence` stays 0.
+/// On a dead connection the probe fails identically and is misread as a
+/// race, but the trailing renderer `flush` still surfaces the dead
+/// connection as `ConnectionError` there, and synchronous callers propagate
+/// either variant unchanged. All other sources keep the existing
+/// `ConnectionError` mapping (fatal-not-race, as before).
+fn paint_reply_error(error: String, frame: Window) -> ReplyError {
+    if error == DESTROYED_DRAWABLE_PROBE {
+        return ReplyError::X11Error(x11rb::x11_utils::X11Error {
+            error_kind: ErrorKind::Drawable,
+            error_code: 9,
+            sequence: 0,
+            bad_value: frame,
+            minor_opcode: 0,
+            major_opcode: 14,
+            extension_name: None,
+            request_name: Some("GetGeometry"),
+        });
+    }
+    ReplyError::from(std::io::Error::other(error))
+}
+
 /// Pure gate over a cached environment value: a tune is configured only for a non-empty path.
 #[must_use]
 pub(crate) fn outline_tune_configured(value: Option<&std::ffi::OsStr>) -> bool {
@@ -318,7 +354,7 @@ impl<C: Connection> Wm<'_, C> {
                         "FLAMEWM_CHROME_PAINT_FAILED frame={frame} client={client} reason={error}"
                     );
                 }
-                return Err(ReplyError::from(std::io::Error::other(error)));
+                return Err(paint_reply_error(error, frame));
             }
         }
         Ok(())
