@@ -139,28 +139,36 @@ fn cursor_drawn(screen: &Screen, options: &GridOptions) -> bool {
 #[must_use]
 pub fn grid_runs(screen: &Screen, palette: &Palette, options: &GridOptions) -> Vec<Vec<Run>> {
     let top = top_line(screen, options);
+    // One run buffer for the whole grid: each row reuses the previous row's run strings and only the baked copy
+    // is allocated.
+    let mut scratch = Vec::new();
     (0..screen.rows())
-        .map(|row| row_runs(screen, palette, options, top, row))
+        .map(|row| {
+            let n = row_runs(screen, palette, options, top, row, &mut scratch);
+            scratch[..n].to_vec()
+        })
         .collect()
 }
 
-/// Runs of visible row `row`, which shows line `top + row`.
+/// Runs of visible row `row`, which shows line `top + row`, built into `runs`; returns the run count.
 fn row_runs(
     screen: &Screen,
     palette: &Palette,
     options: &GridOptions,
     top: usize,
     row: usize,
-) -> Vec<Run> {
+    runs: &mut Vec<Run>,
+) -> usize {
     let index = top + row;
     let Some(line) = screen.line_abs(index) else {
-        return Vec::new();
+        return 0;
     };
-    runs_for_line(&line, screen, palette, options, index, row)
+    runs_for_line(&line, screen, palette, options, index, row, runs)
 }
 
-/// Runs of visible row `row` for an already decoded line `index`, so a caller that scans many rows (the per-frame
-/// cache) can decode each line into one reused buffer instead of allocating a `Line` per row.
+/// Runs of visible row `row` for an already decoded line `index`, built into the reused `runs`
+/// buffer (see `RunCache`): a slot keeps its `String` capacity across rows, so only the baked copy
+/// allocates. Returns the number of runs written to `runs[..n]`.
 fn runs_for_line(
     line: &[Cell],
     screen: &Screen,
@@ -168,11 +176,12 @@ fn runs_for_line(
     options: &GridOptions,
     index: usize,
     row: usize,
-) -> Vec<Run> {
+    runs: &mut Vec<Run>,
+) -> usize {
     let (cursor_row, cursor_col) = screen.cursor();
     let show_cursor = cursor_drawn(screen, options);
     let block = options.cursor_shape == CursorShape::Block;
-    let mut runs: Vec<Run> = Vec::new();
+    let mut n = 0;
     let mut col = 0;
     while col < line.len() {
         let cell = &line[col];
@@ -200,7 +209,8 @@ fn runs_for_line(
         if let Some(rects) = glyph_rects(ch, fg, bg) {
             if bg_drawn.is_some() {
                 push_text(
-                    &mut runs,
+                    runs,
+                    &mut n,
                     Text {
                         col,
                         cells: width,
@@ -211,22 +221,27 @@ fn runs_for_line(
                     },
                 );
             }
-            if !extend_bands(&mut runs, col, &rects) {
+            if !extend_bands(&mut runs[..n], col, &rects) {
                 for &(arm, colour) in rects.as_slice() {
-                    runs.push(Run {
-                        col,
-                        cells: width,
-                        text: "\u{a0}".into(),
-                        fg: colour,
-                        bg: Some(colour),
-                        bold,
-                        shape: Some(arm),
-                    });
+                    push_new_run(
+                        runs,
+                        &mut n,
+                        Text {
+                            col,
+                            cells: width,
+                            ch: '\u{a0}',
+                            fg: colour,
+                            bg: Some(colour),
+                            bold,
+                        },
+                        Some(arm),
+                    );
                 }
             }
         } else {
             push_text(
-                &mut runs,
+                runs,
+                &mut n,
                 Text {
                     col,
                     cells: width,
@@ -239,7 +254,7 @@ fn runs_for_line(
         }
         col += width;
     }
-    runs
+    n
 }
 
 /// Grid runs of one pane, kept between frames. Only rows the screen marked dirty are rebuilt, plus the rows the
@@ -266,6 +281,9 @@ pub struct RunCache {
     /// Row decode scratch: a scrollback line is turned back into cells into this buffer, so a rebuild frame only
     /// allocates the runs it keeps.
     decoded: Line,
+    /// Row run scratch: each rebuilt row reuses the previous row's run strings here, so a rebuild frame only
+    /// allocates the baked `Arc` copy.
+    row_runs: Vec<Run>,
     /// Rows rebuilt by the last `update`.
     pub rebuilt: usize,
 }
@@ -428,6 +446,7 @@ impl RunCache {
         // One decoded-line buffer for the whole update: a scrollback view no longer allocates a `Line` per rebuilt
         // row on top of the runs it produces.
         let mut decoded = std::mem::take(&mut self.decoded);
+        let mut runs = std::mem::take(&mut self.row_runs);
         for row in (0..rows).filter(|&row| stale[row]) {
             rebuilt += 1;
             let index = top + row;
@@ -441,10 +460,12 @@ impl RunCache {
                 }
                 &decoded
             };
-            self.rows[row] = Row::from(runs_for_line(line, screen, palette, options, index, row));
+            let n = runs_for_line(line, screen, palette, options, index, row, &mut runs);
+            self.rows[row] = Row::from(runs[..n].to_vec());
         }
         self.rebuilt = rebuilt;
         self.decoded = decoded;
+        self.row_runs = runs;
         self.stale = stale;
         self.cursor = cursor;
         self.selection = options.selection;
@@ -474,29 +495,53 @@ struct Text {
     bold: bool,
 }
 
-fn push_text(runs: &mut Vec<Run>, cell: Text) {
-    let mergeable = runs.last().is_some_and(|last| {
+fn push_text(runs: &mut Vec<Run>, n: &mut usize, cell: Text) {
+    let mergeable = *n > 0 && {
+        let last = &runs[*n - 1];
         last.shape.is_none()
             && last.fg == cell.fg
             && last.bg == cell.bg
             && last.bold == cell.bold
             && last.col + last.cells == cell.col
-    });
-    match runs.last_mut() {
-        Some(last) if mergeable => {
-            last.text.push(cell.ch);
-            last.cells += cell.cells;
-        }
-        _ => runs.push(Run {
+    };
+    if mergeable {
+        let last = &mut runs[*n - 1];
+        last.text.push(cell.ch);
+        last.cells += cell.cells;
+    } else {
+        push_new_run(runs, n, cell, None);
+    }
+}
+
+/// Writes one run at `runs[*n]`, reusing that slot's `String` capacity when the buffer already holds one from an
+/// earlier row, then advances `n`.
+fn push_new_run(runs: &mut Vec<Run>, n: &mut usize, cell: Text, shape: Option<Arm>) {
+    let i = *n;
+    if i < runs.len() {
+        let mut text = std::mem::take(&mut runs[i].text);
+        text.clear();
+        text.push(cell.ch);
+        runs[i] = Run {
+            col: cell.col,
+            cells: cell.cells,
+            text,
+            fg: cell.fg,
+            bg: cell.bg,
+            bold: cell.bold,
+            shape,
+        };
+    } else {
+        runs.push(Run {
             col: cell.col,
             cells: cell.cells,
             text: cell.ch.to_string(),
             fg: cell.fg,
             bg: cell.bg,
             bold: cell.bold,
-            shape: None,
-        }),
+            shape,
+        });
     }
+    *n = i + 1;
 }
 
 /// Grows the trailing band runs to cover one more cell when `rects` are full-width bands of the same colours. Returns
