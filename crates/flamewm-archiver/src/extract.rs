@@ -54,6 +54,9 @@ pub fn extract_with_password(
                 "passwords apply to zip only".to_owned(),
             ));
         }
+        // `sevenz::extract_with` repeats this path's destination guard before any
+        // write (`reject_symlinks(dest, "")` then `create_dir_all(dest)`, with its
+        // own created-destination cleanup), so dispatching here skips neither check.
         return crate::sevenz::extract(archive, dest, selection, cancel, sink);
     }
     // Selected roots are compared against sanitised entry names, so they are sanitised the same
