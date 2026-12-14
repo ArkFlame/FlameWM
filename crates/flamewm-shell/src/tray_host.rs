@@ -176,6 +176,24 @@ pub const fn tray_menu_due(game_mode_active: bool) -> bool {
     !game_mode_active
 }
 
+/// True when two item snapshots differ in a field `TrayHost::project_into` paints. The
+/// projection reads only item order/count, `icon_name` and `icon_pixmaps` (plus the per-panel
+/// scale); `title`, `tooltip_title`, `status`, `menu_path` and `item_is_menu` feed the popup and
+/// hit-testing but write no tray node. Keeping those out of the dirty decision stops hover
+/// tooltip churn from re-projecting every panel. Extend this if `project_into` starts reading
+/// another field.
+fn projection_visible_changed(old: &[(ItemKey, ItemProps)], new: &[(ItemKey, ItemProps)]) -> bool {
+    old.len() != new.len()
+        || old
+            .iter()
+            .zip(new)
+            .any(|((old_key, old_props), (new_key, new_props))| {
+                old_key != new_key
+                    || old_props.icon_name != new_props.icon_name
+                    || old_props.icon_pixmaps != new_props.icon_pixmaps
+            })
+}
+
 /// A right-click waiting for its item's `GetLayout` reply.
 struct MenuRequest {
     key: ItemKey,
@@ -405,11 +423,15 @@ impl TrayHost {
         if self.revision != Some(revision) {
             self.revision = Some(revision);
             let entries = self.watcher.entries();
-            // The watcher revision moves on any registry change; the panel only shows the typed
-            // item snapshot. An equal snapshot (a re-announced or unchanged item) projects nothing.
+            // The watcher revision moves on any registry change, but the panel only paints the
+            // projection inputs. A tooltip/title/status/menu-path-only change (the common hover
+            // traffic while crossing the tray) still updates the snapshot for hit-testing and
+            // menu routing, yet must not force a full re-projection of every panel.
             if entries != self.entries {
+                if projection_visible_changed(&self.entries, &entries) {
+                    self.dirty = true;
+                }
                 self.entries = entries;
-                self.dirty = true;
             }
         }
         Ok(())
