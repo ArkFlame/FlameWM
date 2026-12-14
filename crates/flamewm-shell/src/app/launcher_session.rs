@@ -3,7 +3,9 @@
 //! and map/grab live in `runtime::launcher_surface`.
 
 use super::*;
-use flamewm_shell::launcher::{launcher_move, parse_typed_key, LauncherMove};
+use flamewm_shell::launcher::{
+    launcher_icon_device_px, launcher_move, parse_typed_key, LauncherMove,
+};
 use flamewm_shell_core::popup_session::PopupKind;
 use flamewm_ui_document::UiDocumentAccess;
 
@@ -36,7 +38,7 @@ impl ShellLoop {
         self.refresh_launcher_applications();
         self.launcher.open(&self.start_model);
         // Projection runs before the measured open so the placed size matches the rows shown.
-        self.project_launcher(runtime)?;
+        self.project_launcher(runtime, Some(&target.output))?;
         match self.surfaces.open_launcher_on(runtime, &target.output) {
             Ok(_) => {
                 self.popup_session.commit(&transition);
@@ -104,13 +106,13 @@ impl ShellLoop {
         match input {
             "\u{8}" => {
                 if self.launcher.backspace(&self.start_model) {
-                    self.project_launcher(runtime)?;
+                    self.project_launcher(runtime, None)?;
                 }
             }
             "\n" => self.launch_launcher_slot(runtime, self.launcher.selected())?,
             value if !value.is_empty() && !value.chars().any(char::is_control) => {
                 if self.launcher.type_text(&self.start_model, value) {
-                    self.project_launcher(runtime)?;
+                    self.project_launcher(runtime, None)?;
                 }
             }
             _ => {}
@@ -138,7 +140,7 @@ impl ShellLoop {
                 LauncherMove::By(delta) => self.launcher.move_by(delta),
                 LauncherMove::To(index) => self.launcher.move_to(index),
             }
-            self.project_launcher(runtime)?;
+            self.project_launcher(runtime, None)?;
         }
         Ok(true)
     }
@@ -210,10 +212,26 @@ impl ShellLoop {
     }
 
     /// Re-projects the rows, icons, highlight and query line into the launcher document.
+    /// `output` is the output the launcher opens on, passed only by the toggle
+    /// (which projects before `open_launcher_on` records it on the surfaces);
+    /// re-projections while open pass `None` and reuse the size recorded then.
     pub(super) fn project_launcher(
         &mut self,
         runtime: &mut SurfaceRuntime,
+        output: Option<&flamewm_api::OutputId>,
     ) -> Result<(), UiBackendError> {
+        if let Some(output) = output {
+            let scale_percent = self
+                .surfaces
+                .placement_for_output(output)
+                .map(|placement| placement.output.shell_scale_percent);
+            if let Some(scale_percent) = scale_percent {
+                let icon_px =
+                    launcher_icon_device_px(flamewm_shell::runtime::panel_ui_scale(scale_percent));
+                self.launcher.set_icon_device_px(icon_px);
+            }
+        }
+        let icon_px = self.launcher.icon_device_px();
         self.ensure_loader();
         let loader = self.icon_loader.as_mut();
         let launcher = &self.launcher;
@@ -225,7 +243,7 @@ impl ShellLoop {
             .and_then(flamewm_api::settings::surface_padding_override);
         runtime.with_document(self.surfaces.launcher, |document| {
             document.surface_padding("launcher-popup", padding)?;
-            launcher.project(document, model, loader)
+            launcher.project_at(document, model, loader, icon_px)
         })?;
         Ok(())
     }

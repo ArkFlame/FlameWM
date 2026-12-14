@@ -26,6 +26,15 @@ pub const LAUNCHER_ROW_HEIGHT: i32 = 40;
 const RECENT_LIMIT: usize = 8;
 const ICON_SIZE: u32 = 20;
 
+/// Device-pixel row icon edge for a launcher at effective output `scale` (the
+/// value `panel_ui_scale` returns for the output the launcher opens on, i.e.
+/// the scale the CSS 20px icon lives under). Identical to [`ICON_SIZE`] at
+/// 100%, mirroring `switcher_icon_device_px` for the switcher card.
+#[must_use]
+pub fn launcher_icon_device_px(scale: f32) -> u32 {
+    ((ICON_SIZE as f32 * scale).round() as u32).max(1)
+}
+
 /// Separator the typed-key payload uses between modifiers, key name and character.
 const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
 
@@ -188,13 +197,16 @@ fn flush_recents_saver() {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherState {
     query: String,
     selection: ListSelection,
     /// Pointer target is transient presentation state, independent of keyboard selection.
     hovered_slot: Option<usize>,
     first: usize,
+    /// Device-pixel icon edge for the output this state was last opened on;
+    /// [`ICON_SIZE`] until [`LauncherState::set_icon_device_px`] is called.
+    icon_device_px: u32,
     /// Cached result count for the current query; navigation reads this, never re-filters.
     count: usize,
     recent: Vec<DesktopAppId>,
@@ -204,6 +216,24 @@ pub struct LauncherState {
     order: Option<OrderCache>,
     /// True from open until the first launch claims it; guards against duplicate activations.
     activation_armed: bool,
+}
+
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            selection: ListSelection::default(),
+            hovered_slot: None,
+            first: 0,
+            icon_device_px: ICON_SIZE,
+            count: 0,
+            recent: Vec::new(),
+            recents_loaded: false,
+            recents_path: None,
+            order: None,
+            activation_armed: false,
+        }
+    }
 }
 
 /// The app owns one `LauncherState` for its lifetime, so this runs once on
@@ -256,6 +286,18 @@ impl LauncherState {
             query.clear();
             true
         });
+    }
+
+    /// Records the device-pixel icon edge for the output the launcher opens
+    /// on, so re-projections while it stays open reuse the same request size.
+    pub fn set_icon_device_px(&mut self, icon_device_px: u32) {
+        self.icon_device_px = icon_device_px.max(1);
+    }
+
+    /// The device-pixel icon edge recorded by [`LauncherState::set_icon_device_px`].
+    #[must_use]
+    pub fn icon_device_px(&self) -> u32 {
+        self.icon_device_px
     }
 
     /// Claims the single launch this open may perform. Returns false after the first claim, so a
@@ -530,12 +572,25 @@ impl LauncherState {
         )
     }
 
-    /// Writes rows, labels, icons, the selection highlight and the query line.
+    /// Writes rows, labels, icons, the selection highlight and the query line
+    /// at the icon size recorded on this state.
     pub fn project(
         &self,
         document: &mut impl UiDocumentAccess,
         model: &StartModel,
+        loader: Option<&mut IconLoader>,
+    ) -> Result<(), String> {
+        self.project_at(document, model, loader, self.icon_device_px)
+    }
+
+    /// Writes rows, labels, icons, the selection highlight and the query line,
+    /// requesting row icons at `icon_device_px` device pixels.
+    pub fn project_at(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        model: &StartModel,
         mut loader: Option<&mut IconLoader>,
+        icon_device_px: u32,
     ) -> Result<(), String> {
         let apps = self.order(model);
         let applications = model.applications();
@@ -588,8 +643,8 @@ impl LauncherState {
                     &mut loader.as_deref_mut(),
                     IconTarget::LauncherSlot(slot as u8),
                     &application.icon_name,
-                    ICON_SIZE,
-                    ICON_SIZE,
+                    icon_device_px,
+                    icon_device_px,
                 )?;
             } else {
                 document.text(&label_id, String::new())?;
