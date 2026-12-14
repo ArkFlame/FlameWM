@@ -308,8 +308,11 @@ struct SamplerSpawn {
     /// A one-shot sleeper thread is already pending to write the wake byte
     /// that prompts the drain at/after the `SAMPLE_INTERVAL` gate. Set only
     /// when that thread spawns, cleared when a gated spawn attempt consumes
-    /// the gate; without it every gated drain in a burst would arm another
-    /// sleeper for the same deadline.
+    /// the gate or when the wake-socket drain reads a byte (that read is
+    /// the sleeper byte leaving the socket, possibly a tick before the
+    /// gate check passes, so the consuming drain must re-arm); without it
+    /// every gated drain in a burst would arm another sleeper for the
+    /// same deadline.
     retry_wake_scheduled: bool,
 }
 
@@ -864,6 +867,7 @@ pub fn run() -> Result<(), String> {
     let mut settings_rx = Some(settings_rx);
     let sampler_handle_wake = Rc::clone(&sampler_handle);
     let sampler_spawn_wake = Rc::clone(&sampler_spawn_retry);
+    let sampler_spawn_wake_drain = Rc::clone(&sampler_spawn_retry);
     let sampler_spawn_warned_wake = Rc::clone(&sampler_spawn_warned);
     let fd = reader.as_raw_fd();
     let outcome = run_with_controller_events_role_and_two_readable_fds(
@@ -883,11 +887,25 @@ pub fn run() -> Result<(), String> {
         fd,
         move || {
             let mut buffer = [0_u8; 128];
+            let mut read_any = false;
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => return UiWakeDrain::Retire,
-                    Ok(_) => (),
+                    Ok(_) => read_any = true,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        // A byte left the socket in this batch: if a retry
+                        // sleeper was pending, its byte is spent now, even
+                        // when this batch's drain still sees the gate closed
+                        // (sleep/gate tick race at the deadline). Clear the
+                        // dedupe flag so that drain re-arms for the remaining
+                        // interval instead of trusting a sleeper that has
+                        // already exited. While a sampler lives the retained
+                        // state is absent, so this is a no-op then.
+                        if read_any {
+                            if let Some(state) = sampler_spawn_wake_drain.borrow_mut().as_mut() {
+                                state.retry_wake_scheduled = false;
+                            }
+                        }
                         return UiWakeDrain::Keep;
                     }
                     Err(_) => return UiWakeDrain::Retire,
