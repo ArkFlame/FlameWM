@@ -430,7 +430,28 @@ impl ReactorHandle {
     where
         C: FnMut(i32, &mut ChildPipe, FdReadiness) -> FdAction + 'static,
     {
-        insert_fd_source(&self.loop_handle()?, pipe, Interest::READ, callback)
+        self.register_child_pipe_recoverable(pipe, callback)
+            .map_err(|(_pipe, error)| error)
+    }
+
+    /// [`ReactorHandle::register_child_pipe`] that gives the [`ChildPipe`] back on failure.
+    ///
+    /// Registration failure does not reap the child, so the caller still owns the pipe and must
+    /// decide whether to kill, reap, or keep it. Returning it avoids dropping a live child inside
+    /// registration, where its pid could later be reused.
+    pub fn register_child_pipe_recoverable<C>(
+        &self,
+        pipe: ChildPipe,
+        callback: C,
+    ) -> Result<RegistrationToken, (ChildPipe, calloop::Error)>
+    where
+        C: FnMut(i32, &mut ChildPipe, FdReadiness) -> FdAction + 'static,
+    {
+        let handle = match self.loop_handle() {
+            Ok(handle) => handle,
+            Err(error) => return Err((pipe, error)),
+        };
+        insert_fd_source_recoverable(&handle, pipe, Interest::READ, callback)
     }
 
     /// One-shot timer for registration from a dispatch callback. `callback` runs once after
@@ -456,8 +477,22 @@ fn insert_fd_source<F, C>(
     handle: &calloop::LoopHandle<'static, ()>,
     source: F,
     interest: Interest,
-    mut callback: C,
+    callback: C,
 ) -> calloop::Result<RegistrationToken>
+where
+    F: AsFd + AsRawFd + 'static,
+    C: FnMut(i32, &mut F, FdReadiness) -> FdAction + 'static,
+{
+    insert_fd_source_recoverable(handle, source, interest, callback)
+        .map_err(|(_source, error)| error)
+}
+
+fn insert_fd_source_recoverable<F, C>(
+    handle: &calloop::LoopHandle<'static, ()>,
+    source: F,
+    interest: Interest,
+    mut callback: C,
+) -> Result<RegistrationToken, (F, calloop::Error)>
 where
     F: AsFd + AsRawFd + 'static,
     C: FnMut(i32, &mut F, FdReadiness) -> FdAction + 'static,
@@ -476,7 +511,7 @@ where
                 })
             },
         )
-        .map_err(Into::into)
+        .map_err(|calloop::InsertError { inserted, error }| (inserted.unwrap(), error))
 }
 
 /// Injectable wall-time source for the wall-clock timer.

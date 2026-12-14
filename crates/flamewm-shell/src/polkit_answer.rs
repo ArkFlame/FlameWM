@@ -189,16 +189,26 @@ where
         finished: Cell::new(false),
     });
     let limit_auth = Rc::clone(&auth);
-    reactor
+    if let Err(error) = reactor
         .register_timer(conversation_limit, move || limit_auth.kill_if_running())
         .map(|_| ())
-        .map_err(|error| io::Error::other(format!("arm polkit conversation limit: {error}")))?;
+    {
+        // The timer never armed, so this path still owns the spawned helper: stop it, guard its
+        // pid, then reap without waiting before reporting the failure.
+        let mut pipe = pipe;
+        let _ = pipe.kill();
+        auth.finished.set(true);
+        let _ = pipe.try_reap();
+        return Err(io::Error::other(format!(
+            "arm polkit conversation limit: {error}"
+        )));
+    }
     let mut pending = Some(submission);
     let mut conversation = HelperConversation::default();
     let handle = reactor.clone();
     let callback_auth = Rc::clone(&auth);
     reactor
-        .register_child_pipe(pipe, move |_fd, pipe: &mut ChildPipe, _| {
+        .register_child_pipe_recoverable(pipe, move |_fd, pipe: &mut ChildPipe, _| {
             let step = match drive(pipe, &mut conversation) {
                 Ok(step) => step,
                 Err(error) => {
@@ -239,9 +249,13 @@ where
             }
         })
         .map(|_| ())
-        .map_err(|error| {
-            // The pipe is gone and its pid may be reclaimed: no timer may signal it any more.
+        .map_err(|(mut pipe, error)| {
+            // Registration does not reap the helper: stop it, guard its pid, then reap without
+            // waiting before reporting the failure. `auth` stays borrowed so it can still be
+            // stored as the active conversation.
+            let _ = pipe.kill();
             auth.finished.set(true);
+            let _ = pipe.try_reap();
             io::Error::other(format!("register polkit helper: {error}"))
         })?;
     ACTIVE_AUTH.with(|active| {
