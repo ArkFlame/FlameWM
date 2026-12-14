@@ -417,6 +417,22 @@ pub fn decode_ximage_owned<C: Connection>(
     height: u32,
     mut data: Vec<u8>,
 ) -> Result<Image> {
+    decode_ximage_owned_in_place(conn, screen, depth, width, height, &mut data)
+}
+
+/// [`decode_ximage_owned`] without taking ownership of the reply allocation.
+/// `data` is emptied into the image only on the in-place 32-bpp path; on a
+/// decode error, and on the general path that allocates the RGBA frame itself,
+/// the allocation stays in `data` so a pool owner can recycle it instead of
+/// dropping it.
+fn decode_ximage_owned_in_place<C: Connection>(
+    conn: &C,
+    screen: usize,
+    depth: u8,
+    width: u32,
+    height: u32,
+    data: &mut Vec<u8>,
+) -> Result<Image> {
     let setup = conn.setup();
     let format = setup
         .pixmap_formats
@@ -442,20 +458,20 @@ pub fn decode_ximage_owned<C: Connection>(
             .find(|v| v.visual_id == setup.roots[screen].root_visual)
             .ok_or("X11 root visual missing")?;
         decode_32bpp_in_place(
-            &mut data,
+            data.as_mut_slice(),
             [visual.red_mask, visual.green_mask, visual.blue_mask],
             setup.image_byte_order == ImageOrder::LSB_FIRST,
         );
         return Ok(Image {
             width,
             height,
-            rgba: data,
+            rgba: std::mem::take(data),
             // As in `decode_ximage`: construction time for direct callers;
             // grab paths restamp this to the reply-completion instant.
             captured_at: Instant::now(),
         });
     }
-    decode_ximage(conn, screen, depth, width, height, &data)
+    decode_ximage(conn, screen, depth, width, height, data.as_slice())
 }
 
 /// A private root-grab connection owned by a background capture worker.
@@ -602,13 +618,21 @@ fn grab_shm<C: Connection>(
         .map_err(|e| e.to_string())?;
     // The reply arrives after the server finished writing, so the bytes are complete here.
     let mut data = state.buffers.take(len);
-    segment
-        .file
-        .read_exact_at(&mut data, 0)
-        .map_err(|e| e.to_string())?;
+    if let Err(error) = segment.file.read_exact_at(&mut data, 0) {
+        // Return the pooled allocation before failing: a caller only recycles
+        // an `Image`, so on `Err` this buffer would otherwise be dropped and
+        // every failed capture would allocate a fresh frame.
+        state.buffers.recycle(data);
+        return Err(error.to_string());
+    }
     // Grab completed with the reply and readback above; stamp before conversion.
     let captured_at = Instant::now();
-    let mut image = decode_ximage_owned(conn, screen, reply.depth, rect.w, rect.h, data)?;
+    // The in-place decoder leaves `data` for us on a decode error and on the
+    // general path; on the fast path it is empty because the image took it.
+    let decoded =
+        decode_ximage_owned_in_place(conn, screen, reply.depth, rect.w, rect.h, &mut data);
+    state.buffers.recycle(data);
+    let mut image = decoded?;
     image.captured_at = captured_at;
     Ok(image)
 }
