@@ -1038,6 +1038,12 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                     _ => {}
                 }
+                // The sections above only read plain snapshot values (volume,
+                // battery, network, game mode, displays, settings), so they are
+                // safe on a partially ticked state, and their tooltip/badge
+                // failures are logged above. Returning the tick error aborts
+                // the loop, so the skipped tick_tray re-arm and any badge wake
+                // published above are never consumed by a later wait.
                 if let Some(error) = tick_error {
                     return Err(error);
                 }
