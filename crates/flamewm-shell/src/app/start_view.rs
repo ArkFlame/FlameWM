@@ -1,6 +1,7 @@
 //! Start menu projection, selection, launch outcomes and slide/backdrop passes.
 
 use super::*;
+use crate::async_projection::is_missing_node_error;
 
 /// One Start session row (lock, logout, suspend, hibernate, reboot, shutdown). Session
 /// rows are plain named buttons in the rail document, not app slots: they have no slot
@@ -120,14 +121,6 @@ impl SessionHighlight {
             SessionHighlightKind::Keyboard => Highlight::Keyboard(self.row.index()),
         }
     }
-}
-
-/// Whether a document error is the `require_node` rejection of an absent node
-/// (`"no node with id '<id>'"`). A node that is not in the document cannot be
-/// showing the stale fill a clear targets, so for a clear-only pass the error
-/// reads as already-clear; any other error still aborts the pass.
-fn is_missing_node_error(message: &str) -> bool {
-    message.starts_with("no node with id '")
 }
 
 impl ShellLoop {

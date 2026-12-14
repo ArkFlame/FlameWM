@@ -751,10 +751,12 @@ fn project_start_power(
 type StartHighlight = flamewm_shell_core::selection::Highlight;
 
 /// Whether a document error is the `require_node` rejection of an absent node
-/// (`"no node with id '<id>'"`). Mirrors the app layer's helper in
-/// `app/start_view.rs`; duplicated here because the delta helpers live in
-/// this module and must not reach into the app module.
-fn is_missing_node_error(message: &str) -> bool {
+/// (`"no node with id '<id>'"`). A node that is not in the document cannot be
+/// showing the stale fill a clear targets, so for a clear-only pass the error
+/// reads as already-clear; any other error still aborts the pass. This is the
+/// crate's canonical helper: the app layer (`app/start_view.rs`) imports it
+/// instead of mirroring it here.
+pub(crate) fn is_missing_node_error(message: &str) -> bool {
     message.starts_with("no node with id '")
 }
 
