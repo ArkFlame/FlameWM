@@ -71,8 +71,41 @@ pub struct AppearanceProbe {
 
 /// Whether a KDE platform theme plugin exists under `QT_PLUGIN_PATH` or a
 /// standard Qt plugin root. Presence only; the caller decides whether to use it.
+/// The result is reused for the bounded probe-revalidation window (keyed by
+/// `QT_PLUGIN_PATH`) via the shared session probe cache; see
+/// `crate::invalidate_session_probes`.
 #[must_use]
 pub fn kde_platform_theme_installed(existing_env: &BTreeMap<String, String>) -> bool {
+    kde_platform_theme_installed_at(existing_env, std::time::Instant::now())
+}
+
+pub(crate) fn kde_platform_theme_installed_at(
+    existing_env: &BTreeMap<String, String>,
+    now: std::time::Instant,
+) -> bool {
+    let key = existing_env
+        .get("QT_PLUGIN_PATH")
+        .cloned()
+        .unwrap_or_default();
+    {
+        let cache = crate::session_probe_cache();
+        if let Some(value) =
+            crate::probe_fresh(&crate::lock_or_recover(&cache).kde_plugin, &key, now)
+        {
+            return *value;
+        }
+    }
+    let value = kde_platform_theme_installed_uncached(existing_env);
+    crate::note_probe(
+        &mut crate::lock_or_recover(&crate::session_probe_cache()).kde_plugin,
+        key,
+        value,
+        now,
+    );
+    value
+}
+
+fn kde_platform_theme_installed_uncached(existing_env: &BTreeMap<String, String>) -> bool {
     let from_env = existing_env
         .get("QT_PLUGIN_PATH")
         .into_iter()

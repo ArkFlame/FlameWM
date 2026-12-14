@@ -207,13 +207,85 @@ impl CursorThemeCache {
     }
 }
 
-fn cursor_cache_lock(
-    cache: &Mutex<CursorThemeCache>,
-) -> std::sync::MutexGuard<'_, CursorThemeCache> {
-    // A poisoned cache holds no invariant worth failing a visual sync over.
+pub(crate) fn lock_or_recover<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A poisoned cache holds no invariant worth failing a sync/probe over.
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cursor_cache_lock(
+    cache: &Mutex<CursorThemeCache>,
+) -> std::sync::MutexGuard<'_, CursorThemeCache> {
+    lock_or_recover(cache)
+}
+
+/// How long an environment/file probe result may be reused before it is
+/// rechecked. Bounded (like [`CURSOR_REVALIDATION_INTERVAL`]) so a daemon or
+/// plugin installed after the first probe is noticed without statting/reading
+/// the same paths on every call within one session start.
+const PROBE_REVALIDATION_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(crate) struct ProbeEntry<K, V> {
+    key: K,
+    value: V,
+    checked_at: Instant,
+}
+
+pub(crate) fn probe_fresh<K: PartialEq, V>(
+    entry: &Option<ProbeEntry<K, V>>,
+    key: &K,
+    now: Instant,
+) -> Option<&V> {
+    entry
+        .as_ref()
+        .filter(|entry| {
+            entry.key == *key
+                && now.saturating_duration_since(entry.checked_at) < PROBE_REVALIDATION_INTERVAL
+        })
+        .map(|entry| &entry.value)
+}
+
+pub(crate) fn note_probe<K, V>(
+    slot: &mut Option<ProbeEntry<K, V>>,
+    key: K,
+    value: V,
+    checked_at: Instant,
+) {
+    *slot = Some(ProbeEntry {
+        key,
+        value,
+        checked_at,
+    });
+}
+
+/// Bounded probe results shared by the session-start path. One entry per probe
+/// bounds memory; a changed key (e.g. `PATH`, `QT_PLUGIN_PATH`) or expiry
+/// simply reprobes. No threads, timers or listeners are created, so there is
+/// nothing to leak: [`invalidate_session_probes`] drops every entry.
+#[derive(Debug, Default)]
+pub(crate) struct SessionProbeCache {
+    pub(crate) kwallet: Option<ProbeEntry<(), (bool, bool)>>,
+    pub(crate) gnome_keyring: Option<ProbeEntry<Option<std::ffi::OsString>, bool>>,
+    pub(crate) kde_plugin: Option<ProbeEntry<String, bool>>,
+}
+
+pub(crate) fn session_probe_cache() -> &'static Mutex<SessionProbeCache> {
+    static CACHE: OnceLock<Mutex<SessionProbeCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+/// Retire every cached probe result. Call on logout/lock/resume owner
+/// lifecycle transitions so a resumed or new owner reprobes instead of
+/// reusing a pre-transition backend/plugin decision; a fresh probe is then
+/// taken (fail-open: a miss resolves to the same value an uncached probe
+/// would return, never to a fabricated one).
+pub fn invalidate_session_probes() {
+    let mut cache = lock_or_recover(session_probe_cache());
+    cache.kwallet = None;
+    cache.gnome_keyring = None;
+    cache.kde_plugin = None;
 }
 
 /// Resolve only when the request differs from the applied theme. A confirmed steady request
@@ -421,6 +493,22 @@ pub fn resolve_kwallet_version(
 /// on Plasma 6. Only a service that launches that generation's daemon counts.
 #[must_use]
 pub fn installed_kwallet_generations() -> (bool, bool) {
+    installed_kwallet_generations_at(session_probe_cache(), Instant::now())
+}
+
+fn installed_kwallet_generations_at(
+    cache: &Mutex<SessionProbeCache>,
+    now: Instant,
+) -> (bool, bool) {
+    if let Some(value) = probe_fresh(&lock_or_recover(cache).kwallet, &(), now) {
+        return *value;
+    }
+    let value = installed_kwallet_generations_uncached();
+    note_probe(&mut lock_or_recover(cache).kwallet, (), value, now);
+    value
+}
+
+fn installed_kwallet_generations_uncached() -> (bool, bool) {
     let installed6 = Path::new("/usr/bin/kwalletd6").is_file()
         || Path::new("/usr/bin/ksecretd").is_file()
         || service_runs(
@@ -536,9 +624,21 @@ pub fn select_keyring(
 
 #[must_use]
 pub fn gnome_keyring_installed() -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join("gnome-keyring-daemon").is_file())
-    })
+    gnome_keyring_installed_at(session_probe_cache(), Instant::now())
+}
+
+fn gnome_keyring_installed_at(cache: &Mutex<SessionProbeCache>, now: Instant) -> bool {
+    let key = std::env::var_os("PATH");
+    if let Some(value) = probe_fresh(&lock_or_recover(cache).gnome_keyring, &key, now) {
+        return *value;
+    }
+    // Fail-open: a vanished/unreadable PATH component is simply not found,
+    // exactly as the uncached scan behaved.
+    let value = key.as_ref().is_some_and(|path| {
+        std::env::split_paths(path).any(|dir| dir.join("gnome-keyring-daemon").is_file())
+    });
+    note_probe(&mut lock_or_recover(cache).gnome_keyring, key, value, now);
+    value
 }
 
 fn flame_environment(
