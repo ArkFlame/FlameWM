@@ -255,9 +255,45 @@ impl LayoutKeyRef<'_> {
     }
 }
 
+/// Cheap deterministic hasher for cache bucket selection. This is not a security boundary: the
+/// hash only picks a bucket and every candidate is verified with [`LayoutKeyRef::matches`], so a
+/// collision costs one comparison, never a wrong layout.
+///
+/// FNV-style multiply-xor over whole words: the dependency chain is one rotate/xor/multiply per
+/// eight bytes, so long text does not regress the way bytewise FNV-1a would against a
+/// word-at-a-time hasher, while short keys keep a tiny setup cost.
+struct BucketHasher(u64);
+
+impl BucketHasher {
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self(Self::SEED)
+    }
+}
+
+impl std::hash::Hasher for BucketHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(Self::PRIME);
+        }
+        for &byte in chunks.remainder() {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
 fn hash_key(key: &LayoutKeyRef<'_>) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = BucketHasher::new();
     key.hash(&mut hasher);
     hasher.finish()
 }
