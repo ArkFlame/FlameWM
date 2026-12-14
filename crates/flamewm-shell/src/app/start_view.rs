@@ -238,9 +238,7 @@ impl ShellLoop {
         // with the same visible-highlight predicate the selection pass uses and paint it in
         // the rail borrow below instead of reopening the rail in the selection pass. The
         // selection pass is told the fill is already painted.
-        let open_lit = self.start_visible_highlight().is_none()
-            && query.trim().is_empty()
-            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
+        let open_lit = self.start_highlight_open_lit();
         let loader = self.icon_loader.as_mut();
         // The loader belongs to the surface that lists rows: the rail in search mode, the
         // flyout otherwise. The other document is projected without it.
@@ -757,6 +755,16 @@ impl ShellLoop {
             .filter(|index| *index < visible_count)
     }
 
+    /// Whether the open category's rail fill should be lit: no visible app highlight,
+    /// no search query, and the Start model is showing categories. Shared with the
+    /// panel projection so its rail borrow paints the same fill state the selection
+    /// pass would, instead of reopening the rail for it.
+    pub(super) fn start_highlight_open_lit(&self) -> bool {
+        self.start_visible_highlight().is_none()
+            && self.start_query.trim().is_empty()
+            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories
+    }
+
     /// Absolute application index for the visible Start row `slot` (0-based).
     pub(crate) fn start_index_for_slot(&self, slot: usize) -> usize {
         self.start_scroll_rows() + slot
@@ -1003,6 +1011,16 @@ impl ShellLoop {
         // it equals the last painted one. Delta-only callers (keyboard,
         // hover, wheel, reset) use the inner pass with `false` instead.
         self.project_start_selection_inner(runtime, true, false)
+    }
+
+    /// Selection pass after a rail borrow already painted the open-category fill
+    /// (`project_start_rail_with_category`): the documents were rewritten, so the
+    /// delta still repaints the current row, but the fill must not be written twice.
+    pub(super) fn project_start_selection_after_category_fill(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        self.project_start_selection_inner(runtime, true, true)
     }
 
     fn project_start_selection_inner(

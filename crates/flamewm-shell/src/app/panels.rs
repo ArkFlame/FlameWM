@@ -202,15 +202,27 @@ impl ShellLoop {
             }
             let icon_device_px = self.start_view.icon_device_px();
             // An application-set change rebinds every slot, so its selection
-            // resets below as before. An icon/scale-only refresh (the
+            // resets. An icon/scale-only refresh (the
             // `start_icons_stale` path a scale-only preserve in
             // `resync_panel_geometry` feeds) keeps the same app set, query
             // and scroll: carry the highlighted app id across the
-            // reprojection and restore its slot afterwards instead of
-            // dropping the cursor with the rewritten rows.
+            // reprojection and restore its slot instead of dropping the
+            // cursor with the rewritten rows. Both run before the rail borrow
+            // so the fill painted there agrees with the selection pass.
             let preserved_selection = (!changed.applications)
                 .then(|| self.preserved_start_selection())
                 .flatten();
+            // Apply the app-set reset / same-set restore before the rail borrow: the
+            // open-category fill painted there must match the selection state the
+            // selection pass below sees, because that pass no longer rewrites it.
+            let selection_before = self.start_selection;
+            if changed.applications {
+                // The list content changed: the stored slot cursor no longer names the same app.
+                self.start_selection.reset();
+            } else {
+                self.restore_start_selection(preserved_selection);
+            }
+            let open_lit = self.start_highlight_open_lit();
             let loader = self.icon_loader.as_mut();
             let searching = !self.start_query.trim().is_empty();
             let (rail_loader, flyout_loader) = if searching {
@@ -219,7 +231,7 @@ impl ShellLoop {
                 (None, loader)
             };
             let rail = runtime.with_document(self.surfaces.start, |document| {
-                async_projection::project_start_rail_at(
+                async_projection::project_start_rail_with_category(
                     document,
                     &self.start_model,
                     self.start_category,
@@ -230,6 +242,7 @@ impl ShellLoop {
                     rail_loader,
                     self.start_scroll,
                     icon_device_px,
+                    open_lit,
                 )
             });
             let projected = match rail {
@@ -250,23 +263,21 @@ impl ShellLoop {
             };
             if projected.is_ok() {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
-                if changed.applications {
-                    // The list content changed: the stored slot cursor no longer names the same app.
-                    self.start_selection.reset();
-                } else {
-                    self.restore_start_selection(preserved_selection);
-                }
                 // A changed application set changes the row count: keep the popup fitted.
                 self.refit_start_surface(runtime);
-                // The rail projection repaints the open-category fill unconditionally; the
-                // selection pass clears it again while an app row holds the highlight.
-                if let Err(error) = self.project_start_selection(runtime) {
+                // The rail borrow above painted the open-category fill; this pass only
+                // repaints the highlight delta, so the fill is written once.
+                if let Err(error) = self.project_start_selection_after_category_fill(runtime) {
                     eprintln!("flamewm-shell: start selection after app set change failed (nonfatal): {error:?}");
                 }
                 let _ = runtime.redraw(self.surfaces.start);
                 if self.surfaces.is_start_flyout_shown() {
                     let _ = runtime.redraw(self.surfaces.start_flyout);
                 }
+            } else {
+                // A failed projection leaves the selection exactly where it was, as it
+                // did when the reset/restore ran after the rail borrow.
+                self.start_selection = selection_before;
             }
         }
         if changed.windows || changed.workspaces || changed.panels || resynced {
