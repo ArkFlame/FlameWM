@@ -23,6 +23,12 @@ impl ShellRuntime {
     /// Only domains whose fields differ are marked dirty (E394), matching the
     /// per-field comparisons in `mark_signal`; a session-only difference has
     /// no single owning domain, so it conservatively dirties every domain.
+    ///
+    /// Field audit (E395) against `ShellSnapshot`: `displays` and `panels`
+    /// dirty `panels`; `windows`, `workspaces`, `applications`, and `system`
+    /// dirty their own domains; `session` dirties every domain. No field is
+    /// projection-irrelevant, so a new `ShellSnapshot` field must be mapped
+    /// here before it can be added.
     pub fn apply_bootstrap(&mut self, snapshot: ShellSnapshot) {
         // E393: an equal repeat bootstrap must not churn the held `Rc` or
         // re-dirty every domain. This path is rare (startup/resync), so the
