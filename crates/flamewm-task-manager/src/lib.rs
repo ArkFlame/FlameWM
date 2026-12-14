@@ -108,10 +108,23 @@ const MAX_PENDING_RESULTS: usize = 16;
 struct WakeOnDrop {
     stream: UnixStream,
     armed: bool,
+    /// Sampler only: set before the wake byte is written. This guard drops
+    /// strictly before the worker thread reports finished, and its byte can
+    /// coalesce with the sample's own wake byte into the single drain that
+    /// read closure consumes both from, so `is_finished` alone can still
+    /// read live in that drain — and no later wake is owed, since the byte
+    /// was spent. The flag is the deterministic death signal: once set, the
+    /// generation can send no further sample, so a drain that sees it must
+    /// never clear the stopped/unavailable notice on that generation's
+    /// sample, however fresh the sample was when sent.
+    exiting: Option<Arc<AtomicBool>>,
 }
 impl Drop for WakeOnDrop {
     fn drop(&mut self) {
         if self.armed {
+            if let Some(exiting) = &self.exiting {
+                exiting.store(true, Ordering::Relaxed);
+            }
             let _ = write_wake_byte(&self.stream);
         }
     }
@@ -282,6 +295,11 @@ struct SamplerSpawn {
     /// worker at the 1 s gate only for it to fail the same write again.
     /// Panics and unexpected disconnects never set it and still respawn.
     terminal_error: Arc<AtomicBool>,
+    /// Cleared by `spawn_sampler` before each spawn; set by the worker's
+    /// `WakeOnDrop` as its first drop action. Unlike the terminal latch this
+    /// resets per generation, and unlike `JoinHandle::is_finished` it is
+    /// already true in the drain its own wake byte prompts.
+    exiting: Arc<AtomicBool>,
     /// Last spawn attempt (initial, retry, or respawn after a sampler death).
     /// The wake drain retries at most once per `SAMPLE_INTERVAL`, so a burst
     /// of wake-readable events — or a sampler that panics on every spawn —
@@ -338,6 +356,7 @@ pub fn run() -> Result<(), String> {
             let mut wake = WakeOnDrop {
                 stream: settings_wake,
                 armed: true,
+                exiting: None,
             };
             let snapshot = reply_rx
                 .recv_timeout(SETTINGS_BUDGET)
@@ -374,6 +393,8 @@ pub fn run() -> Result<(), String> {
     let worker_unfocused = Arc::clone(&unfocused);
     let terminal_error = Arc::new(AtomicBool::new(false));
     let worker_terminal_error = Arc::clone(&terminal_error);
+    let sampler_exiting = Arc::new(AtomicBool::new(false));
+    let sampler_exiting_wake = Arc::clone(&sampler_exiting);
     let event_unfocused = Arc::clone(&unfocused);
     // One sampler exists only while this window is open; never a permanent desktop daemon.
     // The spawn ingredients stay in `SamplerSpawn` so a failed attempt can be retried
@@ -390,6 +411,7 @@ pub fn run() -> Result<(), String> {
         hidden: worker_hidden,
         unfocused: worker_unfocused,
         terminal_error,
+        exiting: sampler_exiting,
         last_spawn_attempt: None,
     };
     let spawn_sampler = |state: &SamplerSpawn| -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -404,14 +426,22 @@ pub fn run() -> Result<(), String> {
         let worker_hidden = Arc::clone(&state.hidden);
         let worker_unfocused = Arc::clone(&state.unfocused);
         let worker_terminal_error = Arc::clone(&state.terminal_error);
+        let worker_exiting = Arc::clone(&state.exiting);
+        // Per-generation death flag: cleared here, before the spawn, so a
+        // previous generation's set in its `WakeOnDrop` drop cannot leak
+        // into this one. A refused spawn leaves it clear with no live
+        // worker, which the drain already represents via the empty handle.
+        state.exiting.store(false, Ordering::Relaxed);
         std::thread::Builder::new()
             .name("flamewm-task-manager-sampler".into())
             .spawn(move || {
                 // Any exit (panic included) writes one wake byte so the drain
-                // runs, notices `is_finished`, and respawns this worker.
+                // runs, notices the death, and respawns this worker. The
+                // guard sets `exiting` before that byte (see `WakeOnDrop`).
                 let _wake_on_drop = WakeOnDrop {
                     stream: wake_writer,
                     armed: true,
+                    exiting: Some(worker_exiting),
                 };
                 let mut sampler = model::Sampler::default();
                 // Worker-local visible-row set (no lock needed: only this thread reads it at
@@ -861,10 +891,18 @@ pub fn run() -> Result<(), String> {
             // Sampler death (a panic mid-run, or any other exit): the retained
             // spawn state holds a snapshot sender, so the snapshot channel
             // never disconnects and cannot signal this. The worker's
-            // `WakeOnDrop` write guarantees this drain runs after its exit;
-            // `is_finished` then detects the death, the handle is joined
-            // (already finished, so it cannot block) to report a panic once,
-            // and the respawn path below runs with the retained ingredients.
+            // `WakeOnDrop` write guarantees this drain runs, but not that it
+            // runs after the thread reports finished: the death byte can
+            // coalesce with the last sample's byte into this one drain, which
+            // the read closure reaches while the dying thread is still in
+            // its drop, and no second wake is then owed. `exiting` (set as
+            // that drop's first action, before the byte) closes the gap:
+            // either signal means no further sample can come from this
+            // generation. A finished handle is joined (cannot block) to
+            // report a panic once; an exiting-but-unfinished one is simply
+            // dropped — detaching a thread already in its final drop, which
+            // sends nothing more — rather than blocking the UI on its join.
+            // The respawn path below then runs with the retained ingredients.
             // A sampler that panics on every spawn is bounded by the same
             // once-per-`SAMPLE_INTERVAL` gate as a failed spawn.
             let missing_message = if sampler_accepted_wake.get() {
@@ -876,9 +914,10 @@ pub fn run() -> Result<(), String> {
                 .borrow()
                 .as_ref()
                 .is_some_and(|handle| handle.is_finished())
+                || sampler_exiting_wake.load(Ordering::Relaxed)
             {
                 if let Some(worker) = sampler_handle_wake.borrow_mut().take() {
-                    if worker.join().is_err() {
+                    if worker.is_finished() && worker.join().is_err() {
                         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                         if WARNED.set(()).is_ok() {
                             eprintln!("flamewm-task-manager: sampler worker panicked");
@@ -1046,7 +1085,18 @@ pub fn run() -> Result<(), String> {
                         // respawned worker's first sample arrives under a
                         // live handle. Statement-bound borrow, dropped
                         // before the block, per the scrutinee rule above.
-                        let sampler_live = sampler_handle_wake.borrow().is_some();
+                        // `exiting` is checked as well as handle presence:
+                        // a dying generation's last sample was fresh when
+                        // sent, but its `WakeOnDrop` may already have set
+                        // the flag (and spent its byte on this very drain)
+                        // while its handle still reads unfinished. Clearing
+                        // on it would paint live with no later wake owed to
+                        // correct it; the downgrade branch below keeps the
+                        // notice instead. A finished handle implies the
+                        // flag too (the drop precedes thread exit), so this
+                        // subsumes an `is_finished` recheck here.
+                        let sampler_live = sampler_handle_wake.borrow().is_some()
+                            && !sampler_exiting_wake.load(Ordering::Relaxed);
                         if sampler_live
                             && !sampler_terminal_error_wake.load(Ordering::Relaxed)
                             && (app.message == SAMPLER_STOPPED
