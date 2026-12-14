@@ -1638,6 +1638,40 @@ fn note_overlay_scanout_requested() {
     });
 }
 
+/// The cursor path one output may actually use. The decided path is a floor: an explicit software
+/// decision (environment override) is never widened, and an output whose own probe refused the plane
+/// stays software even when another output with a plane decided the shared path.
+fn effective_cursor_path(
+    decided: crate::cursor::CursorPath,
+    verdict: cursor_plane::CursorPlaneVerdict,
+) -> crate::cursor::CursorPath {
+    use crate::cursor::CursorPath;
+    if decided == CursorPath::Software {
+        return CursorPath::Software;
+    }
+    match verdict {
+        cursor_plane::CursorPlaneVerdict::Hardware { .. } => CursorPath::Hardware,
+        cursor_plane::CursorPlaneVerdict::Software { .. } => CursorPath::Software,
+    }
+}
+
+/// Stops offering this output's cursor plane after the device reset for this generation did not
+/// clear a repeated [`EINVAL`]. The pointer is drawn in the scene instead (software cursor),
+/// which is the only optional plane: the primary commit is then the same state minus the refused
+/// cursor assignment. The demotion is sticky for the surface's life; a rebuilt surface gets a fresh
+/// probe verdict.
+fn demote_cursor_plane(out: &mut OutputSurface) {
+    if let cursor_plane::CursorPlaneVerdict::Hardware { .. } = out.cursor_verdict {
+        out.cursor_verdict = cursor_plane::CursorPlaneVerdict::Software {
+            reason: "atomic-refusal",
+        };
+        eprintln!(
+            "flamewm-wayland: cursor plane demoted on {} after repeated atomic refusal",
+            out.output.name()
+        );
+    }
+}
+
 /// Render flags for one paint. The primary-plane bit is granted only when `scanout` is true, which
 /// needs an eligible fullscreen candidate; every other frame keeps the compositor's rounded corners,
 /// backdrops, decorations and colour processing in the primary framebuffer. The overlay-plane bit is
@@ -1725,6 +1759,9 @@ mod frame_flag_tests {
 const FRAME_RETRY: Duration = Duration::from_millis(16);
 /// How often one error may be retried before the output is left alone.
 const MAX_RETRIES: u32 = 3;
+/// `EINVAL`: the kernel refused the atomic state. Smithay's `handle_flip` reports it against the
+/// primary plane only, so a refused cursor assignment is indistinguishable from a refused primary.
+const EINVAL: i32 = 22;
 /// Failed libinput seat assignments that are retried before input is given up for the session.
 const INPUT_RETRY_ATTEMPTS: u32 = 5;
 
@@ -2450,6 +2487,14 @@ fn submit_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool 
             }
             Err(error) => {
                 let errno = commit_errno::frame_errno(&error);
+                // A repeated EINVAL after this generation's device reset is not leftover CRTC state:
+                // stop offering the one optional plane before the bounded retry respends its budget.
+                if errno == Some(EINVAL)
+                    && out.retry_attempts >= MAX_RETRIES
+                    && out.escalated_generation == Some(out.generation)
+                {
+                    demote_cursor_plane(out);
+                }
                 // The watched fence is this frame's in-fence, so the refusal is judged as an in-fence commit.
                 let action =
                     commit_errno::decide(errno, true, commit_errno::fence_state().retry_pending);
@@ -3419,6 +3464,7 @@ impl Drm {
                     },
                     state.output_scale(),
                 ));
+                let path = effective_cursor_path(path, out.cursor_verdict);
                 // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
                 // The same verdict picks the path that is planned, so an oversize pointer never plans a plane move.
                 let out_path = match pointer_next.image {
@@ -4117,7 +4163,11 @@ impl Drm {
             let before = out.scanout_hold;
             let scanout = out.scanout_hold.update(ineligible, now);
             record_scanout_transition(&before, &out.scanout_hold);
-            let flags = frame_flags(cursor_path, scanout, overlay_requested);
+            let flags = frame_flags(
+                effective_cursor_path(cursor_path, out.cursor_verdict),
+                scanout,
+                overlay_requested,
+            );
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);
             }
@@ -4381,6 +4431,15 @@ impl Drm {
                                             // A frame that still carried an unsignaled fence gets one fence-free retry
                                             // (`RetryWithoutInFence`), then the fence is disabled device-wide.
                                             let errno = commit_errno::frame_errno(&error);
+                                            // A repeated EINVAL after this generation's device reset is not
+                                            // leftover CRTC state: stop offering the one optional plane
+                                            // before the bounded retry respends its budget on it.
+                                            if errno == Some(EINVAL)
+                                                && out.retry_attempts >= MAX_RETRIES
+                                                && out.escalated_generation == Some(out.generation)
+                                            {
+                                                demote_cursor_plane(out);
+                                            }
                                             let retried = commit_errno::fence_state().retry_pending;
                                             let action =
                                                 commit_errno::decide(errno, carried_in_fence, retried);
