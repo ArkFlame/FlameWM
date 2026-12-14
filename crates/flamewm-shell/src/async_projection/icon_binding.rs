@@ -22,8 +22,8 @@ pub(super) fn target_in_range(target: IconTarget) -> bool {
 /// slots use the task epoch (bumped on task-slot reprojection).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconBinding {
-    pub key: IconCacheKey,
-    pub target: IconTarget,
+    /// Raster name; its target, width and height are the map key.
+    pub name: String,
     pub generation: u64,
     pub view_epoch: u64,
 }
@@ -149,8 +149,7 @@ fn formatted_icon_node_id(target: IconTarget) -> String {
 
 pub(super) fn record_binding(target: IconTarget, name: &str, w: u32, h: u32, generation: u64) {
     let binding = IconBinding {
-        key: (name.to_owned(), w, h),
-        target,
+        name: name.to_owned(),
         generation,
         view_epoch: epoch_for_target(target),
     };
@@ -179,11 +178,7 @@ pub(super) fn refresh_binding(
     let Some(binding) = bindings.get_mut(&(target, w, h)) else {
         return false;
     };
-    if binding.generation != generation
-        || binding.key.0 != name
-        || binding.key.1 != w
-        || binding.key.2 != h
-    {
+    if binding.generation != generation || binding.name != name {
         return false;
     }
     binding.view_epoch = epoch;
@@ -215,12 +210,9 @@ pub fn apply_icon_result(
     // no full binding clone just to test equality.
     let matches = bindings().lock().ok().is_some_and(|bindings| {
         bindings.get(&(target, w, h)).is_some_and(|current| {
-            current.target == target
-                && current.generation == generation
+            current.generation == generation
                 && current.view_epoch == expected_epoch
-                && current.key.0 == name
-                && current.key.1 == w
-                && current.key.2 == h
+                && current.name == name
         })
     });
     if !matches {
@@ -262,9 +254,9 @@ pub fn apply_cached_binding(
     let bound = bindings().lock().ok().and_then(|bindings| {
         bindings
             .get(&(target, w, h))
-            .map(|binding| binding.key.clone())
+            .map(|binding| binding.name.clone())
     });
-    let Some((name, w, h)) = bound else {
+    let Some(name) = bound else {
         return Ok(false);
     };
     let Some(raster) = cached_image(&name, w, h) else {
