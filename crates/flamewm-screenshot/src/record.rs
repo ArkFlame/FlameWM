@@ -210,7 +210,11 @@ fn write_frame(
 /// frame: it is excluded from `Stats::written` and reported as `Stats::truncated`, and the
 /// caller must discard the sink instead of reusing it for another recording. A stop before
 /// the first successful chunk of the final frame leaves the sink on a frame boundary, so
-/// `truncated` stays false and the sink may be reused.
+/// `truncated` stays false and the sink may be reused. On every `Err` return (writer or
+/// worker panic, scope spawn panic, source or write error) the counts accumulated up to
+/// the failure are discarded with the error rather than returned: the caller drops the
+/// sink and the output file on `Err`, so no `Stats` value is observable on those paths
+/// and none is attached to the error string.
 pub fn run<S, F>(
     make_source: F,
     sink: &mut dyn Write,
@@ -301,8 +305,11 @@ where
                         match tx.try_send(frame) {
                             Ok(()) => guard.disarm(),
                             Err(TrySendError::Full(frame)) => {
+                                // Unreachable while the permit invariant holds (see above), and
+                                // counted like the stop-raced discards: `captured` without
+                                // `written`, but never as a `dropped` tick, which counts only
+                                // ticks skipped without capturing.
                                 source.recycle(frame);
-                                dropped += 1;
                             }
                             Err(TrySendError::Disconnected(_)) => break,
                         }
