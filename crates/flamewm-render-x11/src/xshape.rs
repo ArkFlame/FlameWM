@@ -19,6 +19,13 @@ pub(crate) const SHAPE_YX_SORTED: c_int = 1;
 // latch checked by callers' flush path, not a per-call status. Argument
 // order in that header is kind, x_off, y_off, rectangles, n_rects, op,
 // ordering; `Window` is `XID` (`c_ulong` here) and ints are `c_int`.
+// No other libXext Shape entry point is bound in this module: the void
+// `XShapeCombineRegion`/`XShapeCombineMask`/`XShapeCombineShape`/
+// `XShapeOffsetShape`/`XShapeSelectInput`, `unsigned long`
+// `XShapeInputSelected`, `XRectangle *` `XShapeGetRectangles`, `Status`
+// `XShapeQueryVersion`/`XShapeQueryExtents` and `Bool`
+// `XShapeQueryExtension` have no symbol lookup or transmuted signature
+// here (header lines 51-146), so none is invoked with a wrong return type.
 type ShapeRectanglesFn = unsafe extern "C" fn(
     *mut Display,
     Window,
