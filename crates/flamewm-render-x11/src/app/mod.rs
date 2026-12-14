@@ -1299,7 +1299,7 @@ fn cache_generation_for(display_key: usize) -> u64 {
 /// re-checks selection ownership and the backdrop property, and the
 /// cached ARGB visual match, so it re-scans the visual list. Mutex-only;
 /// safe on the broken-connection drop path.
-fn forget_visual_alpha_masks_for_display(display: *mut Display) {
+pub(crate) fn forget_visual_alpha_masks_for_display(display: *mut Display) {
     let key = display as usize;
     // Bump first, under the generation lock held across both retains:
     // a probe that captured the old generation cannot insert after this.
@@ -1352,7 +1352,7 @@ fn argb_visual_cache() -> &'static std::sync::Mutex<HashMap<(usize, i32), Option
 /// the display address can be reused. Stored as `usize` because
 /// `*mut Visual` is not `Send`; the pointer is only dereferenced by
 /// callers while the display is live, as with the raw match.
-fn cached_argb32_visual(display: *mut Display, screen: i32) -> Option<*mut Visual> {
+pub(crate) fn cached_argb32_visual(display: *mut Display, screen: i32) -> Option<*mut Visual> {
     if display.is_null() {
         return None;
     }

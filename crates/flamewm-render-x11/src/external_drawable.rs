@@ -175,6 +175,9 @@ impl ExternalDrawableSession {
 
 impl Drop for ExternalDrawableSession {
     fn drop(&mut self) {
+        // Fence cached visuals/masks for this display before its owner
+        // closes it, so a reused Display address cannot hit a stale entry.
+        crate::app::forget_visual_alpha_masks_for_display(self.display);
         unsafe {
             if !self.gc.is_null() {
                 XFreeGC(self.display, self.gc);
@@ -627,7 +630,7 @@ impl ExternalDrawableTarget {
                 // Core path already proved opacity above; XRender path scans once here.
                 let opaque = self.xrender.is_none() || !has_non_opaque_word(&words);
                 let upload = if self.xrender.is_some() {
-                    match match_argb32_visual(view_display, view_screen) {
+                    match crate::app::cached_argb32_visual(view_display, view_screen) {
                         Some(visual) => unsafe {
                             upload_argb32_image(
                                 view_display,

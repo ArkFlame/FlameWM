@@ -20,7 +20,7 @@
 use std::mem::MaybeUninit;
 use std::os::raw::c_ulong;
 
-use crate::external_drawable::match_argb32_visual;
+use crate::app::cached_argb32_visual;
 use crate::lamp::{self, LampBand, PanelEdge};
 use crate::warp::{self, WarpRect, WarpSource};
 use crate::xcomposite::{CapturedImage, check_capture_size, upload_argb_pixmap};
@@ -170,7 +170,8 @@ pub fn fade_frame(t: f64) -> (f64, f64) {
 #[must_use]
 pub fn argb_visual_available(display: *mut Display) -> bool {
     // SAFETY: a non-null display is live per the caller contract.
-    !display.is_null() && match_argb32_visual(display, unsafe { XDefaultScreen(display) }).is_some()
+    !display.is_null()
+        && cached_argb32_visual(display, unsafe { XDefaultScreen(display) }).is_some()
 }
 
 /// Root snapshot pixmap and its picture, both released by the owning overlay.
@@ -1032,7 +1033,7 @@ unsafe fn create_argb_window(
     // SAFETY: live display; screen index is valid for the default screen.
     let screen = unsafe { XDefaultScreen(display) };
     let visual =
-        match_argb32_visual(display, screen).ok_or("overlay: no 32-bit TrueColor visual")?;
+        cached_argb32_visual(display, screen).ok_or("overlay: no 32-bit TrueColor visual")?;
     // SAFETY: live display; root and visual come from the same screen.
     let root = unsafe { XRootWindow(display, screen) };
     let colormap = unsafe { XCreateColormap(display, root, visual, ALLOC_NONE) };

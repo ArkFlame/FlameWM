@@ -18,7 +18,7 @@
 use std::os::raw::{c_int, c_ulong};
 use std::ptr;
 
-use crate::external_drawable::match_argb32_visual;
+use crate::app::cached_argb32_visual;
 use crate::xlib::{
     ALLOC_NONE, Colormap, Display, GC, INPUT_OUTPUT_CLASS, Window, XCreateColormap, XCreateGC,
     XCreateImage, XCreateWindow, XDefaultScreen, XDestroyImage, XDestroyWindow, XFreeColormap,
@@ -92,7 +92,7 @@ impl OutlineOverlay {
         let (width, height) = (size.0.max(1), size.1.max(1));
         // SAFETY: the display is live per the caller contract; screen/visual come from it.
         let screen = unsafe { XDefaultScreen(display) };
-        let visual = match_argb32_visual(display, screen)
+        let visual = cached_argb32_visual(display, screen)
             .ok_or("outline overlay requires a 32-bit TrueColor visual")?;
         // SAFETY: same screen as the parent window; ALLOC_NONE creates no colour cells.
         let root = unsafe { XRootWindow(display, screen) };
