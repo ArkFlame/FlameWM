@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 
-use flamewm_render_core::{layout::Viewport, LayoutChange, RuntimeDocument};
+use flamewm_render_core::{LayoutChange, RuntimeDocument, layout::Viewport};
 use flamewm_render_x11::backdrop::LiveSurfaceFrame;
 use flamewm_render_x11::{
     GeometryTrace, RawPressObservation, SurfaceConfig as RenderSurfaceConfig, SurfaceController,
