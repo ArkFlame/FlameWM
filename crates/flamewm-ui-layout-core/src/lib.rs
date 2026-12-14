@@ -1,8 +1,11 @@
 //! Renderer-neutral stack/grid/form layout solver ported from the native Flame UI layer.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use flamewm_api::{Rect, Size};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Insets {
     pub left: i32,
     pub top: i32,
@@ -155,6 +158,180 @@ pub struct LayoutResult {
     pub id: String,
     pub rect: Rect,
     pub visible: bool,
+    /// `rect` clipped to the solved bounds; empty for hidden items. Clipping
+    /// is owned here so paint never re-derives it from a possibly stale rect.
+    pub clip: Rect,
+}
+
+/// Identity of one retained solve: the caller's existing layout generation
+/// (for example a document `layout_revision`; this crate keeps no counter of
+/// its own) plus every semantic input that can move a box. Paint-only state
+/// (colors, hover paint, damage) is not an input here, so a paint-only edit
+/// that leaves the generation untouched hits the retained results instead of
+/// re-solving the whole list. Text/font/DPI/scroll/resize reach this key only
+/// through the caller's generation and the re-measured `content` extents in
+/// each item spec, exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutCacheKey {
+    pub generation: u64,
+    pub bounds: Rect,
+    pub options: LayoutOptions,
+    fingerprint: u64,
+}
+
+/// Retained results of the last solve, reused while its [`LayoutCacheKey`]
+/// matches. Mirrors the document-level layout memo keyed by
+/// (`layout_revision`, geometry revision, viewport, scale) in
+/// `flamewm-render-core` (`model/document.rs`, `app/render.rs`) at this
+/// crate's flat stack/grid scale.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetainedLayout {
+    key: Option<LayoutCacheKey>,
+    results: Vec<LayoutResult>,
+}
+
+impl RetainedLayout {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            key: None,
+            results: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn results(&self) -> &[LayoutResult] {
+        &self.results
+    }
+
+    /// Drops the retained results; the next solve recomputes unconditionally.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.results.clear();
+    }
+
+    /// Solves `stack` unless a retained result already matches `generation`
+    /// and every semantic input; on a hit no solver pass runs and no result
+    /// or id allocation happens.
+    pub fn solve_stack(
+        &mut self,
+        generation: u64,
+        stack: &Stack,
+        bounds: Rect,
+        options: LayoutOptions,
+    ) -> &[LayoutResult] {
+        let key = LayoutCacheKey::stack(generation, stack, bounds, options);
+        if self.key != Some(key) {
+            self.results = solve_stack(stack, bounds, options);
+            self.key = Some(key);
+        }
+        &self.results
+    }
+
+    /// Grid counterpart of [`Self::solve_stack`].
+    pub fn solve_grid(
+        &mut self,
+        generation: u64,
+        grid: &Grid,
+        bounds: Rect,
+        columns: i32,
+        options: LayoutOptions,
+    ) -> &[LayoutResult] {
+        let key = LayoutCacheKey::grid(generation, grid, bounds, columns, options);
+        if self.key != Some(key) {
+            self.results = solve_grid(grid, bounds, columns, options);
+            self.key = Some(key);
+        }
+        &self.results
+    }
+}
+
+impl LayoutCacheKey {
+    #[must_use]
+    pub fn stack(generation: u64, stack: &Stack, bounds: Rect, options: LayoutOptions) -> Self {
+        let mut hasher = DefaultHasher::new();
+        seed(&mut hasher, options, bounds);
+        match stack.direction {
+            StackDirection::Vertical => 0_u8.hash(&mut hasher),
+            StackDirection::Horizontal => 1_u8.hash(&mut hasher),
+        }
+        hash_items(&mut hasher, &stack.items);
+        Self {
+            generation,
+            bounds,
+            options,
+            fingerprint: hasher.finish(),
+        }
+    }
+
+    #[must_use]
+    pub fn grid(
+        generation: u64,
+        grid: &Grid,
+        bounds: Rect,
+        columns: i32,
+        options: LayoutOptions,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        seed(&mut hasher, options, bounds);
+        columns.hash(&mut hasher);
+        hash_items(&mut hasher, &grid.items);
+        Self {
+            generation,
+            bounds,
+            options,
+            fingerprint: hasher.finish(),
+        }
+    }
+}
+
+fn seed(hasher: &mut DefaultHasher, options: LayoutOptions, bounds: Rect) {
+    bounds.hash(hasher);
+    options.gap.hash(hasher);
+    options.padding.hash(hasher);
+    align_tag(options.horizontal).hash(hasher);
+    align_tag(options.vertical).hash(hasher);
+}
+
+fn hash_items(hasher: &mut DefaultHasher, items: &[LayoutItem]) {
+    items.len().hash(hasher);
+    for item in items {
+        item.id.hash(hasher);
+        item.span.hash(hasher);
+        let spec = &item.spec;
+        hash_measure(hasher, spec.width);
+        hash_measure(hasher, spec.height);
+        align_tag(spec.horizontal).hash(hasher);
+        align_tag(spec.vertical).hash(hasher);
+        spec.visible.hash(hasher);
+        spec.content.hash(hasher);
+    }
+}
+
+fn hash_measure(hasher: &mut DefaultHasher, measure: Measure) {
+    match measure.mode {
+        MeasureMode::Fixed => 0_u8.hash(hasher),
+        MeasureMode::Content => 1_u8.hash(hasher),
+        MeasureMode::Flex => 2_u8.hash(hasher),
+    }
+    measure.value.hash(hasher);
+    measure.minimum.hash(hasher);
+    measure.maximum.hash(hasher);
+}
+
+/// Discriminant tag for the fieldless `Alignment` enum.
+fn align_tag(alignment: Alignment) -> u8 {
+    match alignment {
+        Alignment::Start => 0,
+        Alignment::Center => 1,
+        Alignment::End => 2,
+        Alignment::Stretch => 3,
+    }
+}
+
+/// Rect clipped to `bounds`, or an empty rect when there is no overlap.
+fn clipped(rect: Rect, bounds: Rect) -> Rect {
+    rect.intersection(bounds).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -237,6 +414,7 @@ pub fn solve_grid(
                 id: item.id.clone(),
                 rect: Rect::default(),
                 visible: false,
+                clip: Rect::default(),
             });
             continue;
         };
@@ -264,15 +442,17 @@ pub fn solve_grid(
         } else {
             clamp_measure(basis(item, false), item.spec.height)
         };
+        let rect = Rect::new(
+            cell_x.saturating_add(aligned_offset(cell_extent, width, horizontal)),
+            cell_y.saturating_add(aligned_offset(cell_height, height, vertical)),
+            width,
+            height,
+        );
         result.push(LayoutResult {
             id: item.id.clone(),
-            rect: Rect::new(
-                cell_x.saturating_add(aligned_offset(cell_extent, width, horizontal)),
-                cell_y.saturating_add(aligned_offset(cell_height, height, vertical)),
-                width,
-                height,
-            ),
+            rect,
             visible: true,
+            clip: clipped(rect, bounds),
         });
     }
     result
@@ -383,6 +563,7 @@ fn solve_linear(
                 id: item.id.clone(),
                 rect: Rect::default(),
                 visible: false,
+                clip: Rect::default(),
             });
             continue;
         }
@@ -411,6 +592,7 @@ fn solve_linear(
             id: item.id.clone(),
             rect,
             visible: true,
+            clip: clipped(rect, bounds),
         });
         cursor = cursor.saturating_add(sizes[index].saturating_add(options.gap));
     }
