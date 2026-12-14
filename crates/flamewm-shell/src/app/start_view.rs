@@ -234,6 +234,13 @@ impl ShellLoop {
                 .map_err(UiBackendError::Renderer)?;
             self.start_flyout_note.mark_hidden();
         }
+        // The open category's fill is a rail-document write like the rail content: decide it
+        // with the same visible-highlight predicate the selection pass uses and paint it in
+        // the rail borrow below instead of reopening the rail in the selection pass. The
+        // selection pass is told the fill is already painted.
+        let open_lit = self.start_visible_highlight().is_none()
+            && query.trim().is_empty()
+            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
         let loader = self.icon_loader.as_mut();
         // The loader belongs to the surface that lists rows: the rail in search mode, the
         // flyout otherwise. The other document is projected without it.
@@ -261,7 +268,10 @@ impl ShellLoop {
                 rail_loader,
                 scroll_rows,
                 icon_device_px,
-            )
+            )?;
+            // After the rail content so the fill keeps its final-state precedence over the
+            // rail's own category paint.
+            async_projection::project_open_category_fill(document, category, open_lit)
         })?;
         let error_message = self.start_error.as_deref();
         runtime.with_document(self.surfaces.start_flyout, |document| {
@@ -286,7 +296,9 @@ impl ShellLoop {
         })?;
         self.start_flyout_note.mark_projected(flyout_content);
         self.refit_start_surface(runtime);
-        self.project_start_selection(runtime)
+        // The rail borrow above already painted the open-category fill; the selection pass
+        // must not reopen the rail for it.
+        self.project_start_selection_inner(runtime, true, true)
     }
 
     /// Re-fits the open Start rail after a projection changed its content size, then repositions
@@ -461,7 +473,7 @@ impl ShellLoop {
                 // Keyboard movement takes ownership: a hovered row swaps its
                 // wash for the keyboard fill plus ring on the same row.
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
-                return self.project_start_selection_inner(runtime, false);
+                return self.project_start_selection_inner(runtime, false, false);
             }
             self.start_session_highlight = None;
         }
@@ -497,7 +509,7 @@ impl ShellLoop {
             if let Some(row) = entry {
                 self.start_selection.reset();
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
-                return self.project_start_selection_inner(runtime, false);
+                return self.project_start_selection_inner(runtime, false, false);
             }
         }
         let mut changed = false;
@@ -523,7 +535,7 @@ impl ShellLoop {
             changed = true;
         }
         if changed {
-            self.project_start_selection_inner(runtime, false)?;
+            self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
@@ -634,7 +646,7 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         let highlight_cleared = self.start_selection.reset();
         if !self.scroll_start_list(runtime, delta)? && highlight_cleared {
-            self.project_start_selection_inner(runtime, false)?;
+            self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
@@ -721,6 +733,30 @@ impl ShellLoop {
         projection::start_scroll_step(self.start_scroll, 0, projection::start_scroll_max(total))
     }
 
+    /// Visible-row highlight index: the selection's row filtered to the scrolled window.
+    /// Shared by the selection pass and `project_start`, which must decide the
+    /// open-category lit state before the rail document is rewritten. One row count
+    /// serves the visible count (the helper would count the Start list twice on every
+    /// highlight change).
+    fn start_visible_highlight(&self) -> Option<usize> {
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let scroll = projection::start_scroll_step(
+            self.start_scroll,
+            0,
+            projection::start_scroll_max(total),
+        );
+        let visible_count = total
+            .saturating_sub(scroll)
+            .min(async_projection::START_APP_SLOT_COUNT);
+        self.start_selection
+            .highlighted()
+            .filter(|index| *index < visible_count)
+    }
+
     /// Absolute application index for the visible Start row `slot` (0-based).
     pub(crate) fn start_index_for_slot(&self, slot: usize) -> usize {
         self.start_scroll_rows() + slot
@@ -778,7 +814,7 @@ impl ShellLoop {
         // The pointer is over an app row: a session row no longer owns the highlight.
         self.start_session_highlight = None;
         if self.start_selection.hover(slot, count) {
-            self.project_start_selection_inner(runtime, false)?;
+            self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
@@ -826,7 +862,7 @@ impl ShellLoop {
         if self.start_session_row() != Some(row) {
             self.reset_start_selection(runtime)?;
             self.start_session_highlight = Some(SessionHighlight::hover(row));
-            self.project_start_selection_inner(runtime, false)?;
+            self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
@@ -861,7 +897,7 @@ impl ShellLoop {
         self.start_session_highlight = None;
         let had_highlight = self.start_selection.reset();
         if had_highlight || self.start_highlight.is_some() {
-            self.project_start_selection_inner(runtime, false)?;
+            self.project_start_selection_inner(runtime, false, false)?;
         }
         Ok(())
     }
@@ -966,33 +1002,19 @@ impl ShellLoop {
         // highlight fill, so the delta must repaint the current row even when
         // it equals the last painted one. Delta-only callers (keyboard,
         // hover, wheel, reset) use the inner pass with `false` instead.
-        self.project_start_selection_inner(runtime, true)
+        self.project_start_selection_inner(runtime, true, false)
     }
 
     fn project_start_selection_inner(
         &mut self,
         runtime: &mut SurfaceRuntime,
         documents_rewritten: bool,
+        category_fill_painted: bool,
     ) -> Result<(), UiBackendError> {
-        // One row count serves the visible count (the same value `start_visible_count` derives);
-        // the helper would count the Start list twice on every highlight change.
-        let total = projection::start_program_row_count(
-            &self.start_model,
-            self.start_category,
-            &self.start_query,
-        );
-        let scroll = projection::start_scroll_step(
-            self.start_scroll,
-            0,
-            projection::start_scroll_max(total),
-        );
-        let visible_count = total
-            .saturating_sub(scroll)
-            .min(async_projection::START_APP_SLOT_COUNT);
-        let highlighted = self
-            .start_selection
-            .highlighted()
-            .filter(|index| *index < visible_count);
+        // Visible-row highlight: the selection's row filtered to the scrolled window. Its
+        // lit state decides the open-category fill, which `project_start` paints inside the
+        // rail borrow (see `category_fill_painted`).
+        let highlighted = self.start_visible_highlight();
         // The row list shrank under the cursor: drop the stale cursor too, so the next arrow key
         // starts from the top and Enter falls back to the default row instead of a missing one.
         if highlighted.is_none() && self.start_selection.highlighted().is_some() {
@@ -1123,49 +1145,55 @@ impl ShellLoop {
             || previous.is_none()
                 && !self.start_highlight_in_rail
                 && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
-        let painted_category = self.painted_start_category;
-        let category_changed = painted_category != Some(category);
-        if documents_rewritten || category_changed || was_open_lit != open_lit {
-            // On a delta-only category change the previous category's node was
-            // not rewritten, so its fill is still lit in the document: clear it
-            // before painting the new category, or both rows stay lit.
-            let stale_category = if documents_rewritten {
-                None
-            } else {
-                painted_category.filter(|previous| *previous != category)
-            };
-            let fill = runtime.with_document(self.surfaces.start, |document| {
-                if let Some(stale_category) = stale_category {
-                    let cleared_stale = async_projection::project_open_category_fill(
-                        document,
-                        stale_category,
-                        false,
-                    );
-                    // Clear-only: an absent stale node cannot stay lit, so the
-                    // error is already-clear and the fill below still runs.
-                    // Without this, `painted_start_category` keeps the stale
-                    // value and every retry re-aborts on the same clear,
-                    // never reaching the new category's fill.
-                    if let Err(error) = cleared_stale {
-                        if !is_missing_node_error(&error) {
-                            return Err(error);
+        if category_fill_painted {
+            // `project_start` painted the fill inside the rail borrow; record it so the
+            // delta skip below sees the written state instead of rewriting it.
+            self.painted_start_category = Some(category);
+        } else {
+            let painted_category = self.painted_start_category;
+            let category_changed = painted_category != Some(category);
+            if documents_rewritten || category_changed || was_open_lit != open_lit {
+                // On a delta-only category change the previous category's node was
+                // not rewritten, so its fill is still lit in the document: clear it
+                // before painting the new category, or both rows stay lit.
+                let stale_category = if documents_rewritten {
+                    None
+                } else {
+                    painted_category.filter(|previous| *previous != category)
+                };
+                let fill = runtime.with_document(self.surfaces.start, |document| {
+                    if let Some(stale_category) = stale_category {
+                        let cleared_stale = async_projection::project_open_category_fill(
+                            document,
+                            stale_category,
+                            false,
+                        );
+                        // Clear-only: an absent stale node cannot stay lit, so the
+                        // error is already-clear and the fill below still runs.
+                        // Without this, `painted_start_category` keeps the stale
+                        // value and every retry re-aborts on the same clear,
+                        // never reaching the new category's fill.
+                        if let Err(error) = cleared_stale {
+                            if !is_missing_node_error(&error) {
+                                return Err(error);
+                            }
                         }
                     }
+                    async_projection::project_open_category_fill(document, category, open_lit)
+                });
+                // A partial fill (background written, border rejected) must not be
+                // trusted by the skip above on the next delta-only pass. When no
+                // stale category is pending, dropping the stored category makes
+                // that pass see a mismatch and rewrite the fill; the document
+                // rewrite that usually triggers this case already cleared the old
+                // nodes. A pending stale category stays stored instead, so its
+                // clear is redone before the new fill on retry.
+                if fill.is_err() && stale_category.is_none() {
+                    self.painted_start_category = None;
                 }
-                async_projection::project_open_category_fill(document, category, open_lit)
-            });
-            // A partial fill (background written, border rejected) must not be
-            // trusted by the skip above on the next delta-only pass. When no
-            // stale category is pending, dropping the stored category makes
-            // that pass see a mismatch and rewrite the fill; the document
-            // rewrite that usually triggers this case already cleared the old
-            // nodes. A pending stale category stays stored instead, so its
-            // clear is redone before the new fill on retry.
-            if fill.is_err() && stale_category.is_none() {
-                self.painted_start_category = None;
+                fill?;
+                self.painted_start_category = Some(category);
             }
-            fill?;
-            self.painted_start_category = Some(category);
         }
         self.start_highlight = highlighted;
         self.start_highlight_in_rail = in_rail;
