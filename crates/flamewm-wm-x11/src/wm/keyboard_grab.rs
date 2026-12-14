@@ -125,19 +125,29 @@ impl<C: Connection> Wm<'_, C> {
         }
         let grab = KeyboardGrab::begin(mode, outer, work, MIN_SIZE);
         let centre = grab.pointer();
-        // Record the grab before the warp: a failed warp must still leave it owned, so
-        // end_keyboard_grab ungrabs the keyboard instead of leaking it until WM exit.
+        // Record the grab before the warp so the error path below knows what to release;
+        // a failed warp ungrabs instead of leaking the keyboard until WM exit.
         self.kbd_grab = Some(ActiveKeyboardGrab { client, grab });
-        self.conn.warp_pointer(
-            x11rb::NONE,
-            root,
-            0,
-            0,
-            0,
-            0,
-            centre.x as i16,
-            centre.y as i16,
-        )?;
+        let warp = self
+            .conn
+            .warp_pointer(
+                x11rb::NONE,
+                root,
+                0,
+                0,
+                0,
+                0,
+                centre.x as i16,
+                centre.y as i16,
+            )
+            .map(|_| ());
+        if let Err(error) = warp {
+            // The warp failed after the grab was recorded: release it through the normal end
+            // path so the keyboard cannot stay grabbed, keeping the original error even if the
+            // ungrab also fails.
+            let _ = self.end_keyboard_grab(Some(client));
+            return Err(error.into());
+        }
         Ok(())
     }
 
