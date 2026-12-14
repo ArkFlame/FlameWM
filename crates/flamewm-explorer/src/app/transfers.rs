@@ -559,6 +559,22 @@ impl ExplorerApp {
         let ops = Arc::new(remote::CancellableRemoteOps::new(self.remote.clone()));
         if let Some(previous) = self.remote_cancel.take() {
             previous.cancel();
+            // A streaming remote listing in the current tab is the occupant
+            // this cancels (a probe occupant leaves `loading` false, a tracked
+            // download does not set it). Cancellation is cooperative: chunks
+            // the listing worker already produced still forward, and
+            // `append_listing`/`finish_listing` accept them while the
+            // generation and path still match — a queued `RemoteDone` would
+            // then overwrite this operation's status, and a queued
+            // `RemoteBlocked` would reopen the host-key dialog and cancel
+            // this job's fresh slot token. Bump the generation so those
+            // completions are stale, and clear `loading`, which the
+            // cancelled listing will now never finish.
+            let tab = self.model.tab();
+            if tab.loading && remote::url_of(tab.path()).is_some() {
+                self.model.generation = self.model.generation.wrapping_add(1);
+                self.model.tab_mut().loading = false;
+            }
         }
         // `RemoteCancel` exposes no token-identity comparison, so this cannot
         // prove the cancelled slot token was the tracked download's. Conservatively
