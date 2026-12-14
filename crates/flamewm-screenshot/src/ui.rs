@@ -418,17 +418,30 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
     }
 }
 
+/// X core-protocol geometry for `r`, or `None` when a field does not fit the request's signed
+/// 16-bit coordinates or unsigned 16-bit size. A wrapped field would address the wrong pixels
+/// (or a region outside the root), so callers skip the request instead.
+#[must_use]
+fn request_geometry(r: Rect) -> Option<(i16, i16, u16, u16)> {
+    Some((
+        i16::try_from(r.x).ok()?,
+        i16::try_from(r.y).ok()?,
+        u16::try_from(r.w).ok()?,
+        u16::try_from(r.h).ok()?,
+    ))
+}
+
 impl<'a, C: Connection> Overlay<'a, C> {
     /// Composites the live selection into `work` before repainting the window. Restoring the
     /// previous rectangle from `backdrop` first means a shrinking or cancelled drag never leaves
     /// a stale bright patch, and an Expose repaint cannot show a dimmed selection.
     fn paint_selection(&self, previous: Option<Rect>, selection: Option<Rect>) -> Result<()> {
         let restore = |r: Rect, source: u32| -> Result<()> {
+            let Some((x, y, w, h)) = request_geometry(r) else {
+                return Ok(());
+            };
             self.conn
-                .copy_area(
-                    source, self.work, self.gc, r.x as i16, r.y as i16, r.x as i16, r.y as i16,
-                    r.w as u16, r.h as u16,
-                )
+                .copy_area(source, self.work, self.gc, x, y, x, y, w, h)
                 .map_err(err)
                 .map(|_| ())
         };
@@ -448,12 +461,11 @@ impl<'a, C: Connection> Overlay<'a, C> {
             h: u32::from(self.height),
         };
         if let Some(r) = rect.intersect(bounds) {
-            self.conn
-                .copy_area(
-                    self.work, self.win, self.gc, r.x as i16, r.y as i16, r.x as i16, r.y as i16,
-                    r.w as u16, r.h as u16,
-                )
-                .map_err(err)?;
+            if let Some((x, y, w, h)) = request_geometry(r) {
+                self.conn
+                    .copy_area(self.work, self.win, self.gc, x, y, x, y, w, h)
+                    .map_err(err)?;
+            }
         }
         Ok(())
     }
@@ -908,17 +920,19 @@ fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
                 i32::from(last.x),
                 i32::from(last.y),
             );
-            conn.poly_rectangle(
-                dst,
-                gc,
-                &[Rectangle {
-                    x: r.x as i16,
-                    y: r.y as i16,
-                    width: r.w as u16,
-                    height: r.h as u16,
-                }],
-            )
-            .map_err(err)?;
+            if let Some((x, y, width, height)) = request_geometry(r) {
+                conn.poly_rectangle(
+                    dst,
+                    gc,
+                    &[Rectangle {
+                        x,
+                        y,
+                        width,
+                        height,
+                    }],
+                )
+                .map_err(err)?;
+            }
         }
         Tool::Ellipse => {
             let cx = f64::midpoint(f64::from(first.x), f64::from(last.x));
