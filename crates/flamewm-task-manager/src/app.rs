@@ -254,13 +254,27 @@ impl Application {
         }
     }
     pub(super) fn accept(&mut self, snapshot: model::Snapshot) {
-        self.ensure_hits();
-        let selected_position = self.selected.and_then(|identity| {
-            self.hits.iter().position(|&index| {
-                let process = &self.snapshot.processes[index];
-                (process.pid, process.start) == identity
-            })
+        // Only a vanished selection needs its position in the outgoing ordering (to move to the
+        // nearest row). Computing it eagerly rebuilt the whole hit list on every sample: while
+        // the window is hidden the table never paints, so `hits_dirty` stays set and each accept
+        // re-sorted the snapshot it was about to replace.
+        let selected_gone = self.selected.is_some_and(|identity| {
+            !snapshot
+                .processes
+                .iter()
+                .any(|process| (process.pid, process.start) == identity)
         });
+        let selected_position = if selected_gone {
+            self.ensure_hits();
+            self.selected.and_then(|identity| {
+                self.hits.iter().position(|&index| {
+                    let process = &self.snapshot.processes[index];
+                    (process.pid, process.start) == identity
+                })
+            })
+        } else {
+            None
+        };
         let memory = if snapshot.mem_total == 0 {
             0.0
         } else {
@@ -276,24 +290,17 @@ impl Application {
         self.graphs_dirty[2] |= download | upload;
         self.snapshot = snapshot;
         self.hits_dirty = true;
-        if let Some(identity) = self.selected {
-            let still_exists = self
-                .snapshot
-                .processes
-                .iter()
-                .any(|process| (process.pid, process.start) == identity);
-            if !still_exists {
-                self.ensure_hits();
-                self.selected = selected_position
-                    .and_then(|position| {
-                        self.hits
-                            .get(position.min(self.hits.len().saturating_sub(1)))
-                    })
-                    .map(|&index| {
-                        let process = &self.snapshot.processes[index];
-                        (process.pid, process.start)
-                    });
-            }
+        if selected_gone {
+            self.ensure_hits();
+            self.selected = selected_position
+                .and_then(|position| {
+                    self.hits
+                        .get(position.min(self.hits.len().saturating_sub(1)))
+                })
+                .map(|&index| {
+                    let process = &self.snapshot.processes[index];
+                    (process.pid, process.start)
+                });
         }
         // A shrinking snapshot can leave the first row past the table. The exact clamp needs the
         // filtered ordering (paint), but the process count is a cheap upper bound until then.
