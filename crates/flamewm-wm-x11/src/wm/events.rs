@@ -742,6 +742,14 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(client) = self.clients.get_mut(&client_id)
             && consume_expected_unmap(&mut client.ignore_unmap)
         {
+            // The notify proves the frame is server-unmapped now. Clear the flag
+            // even on the expected path: a stale ignore count must not leave
+            // `frame_mapped` true, or the repeat-MapRequest gate and the
+            // visibility delta would skip a remap (and its publish) forever.
+            // Clearing a just-remapped frame only costs one extra map/publish.
+            if window != client_id && client.frame == window {
+                client.frame_mapped = false;
+            }
             return Ok(());
         }
         // An unexpected unmap of the frame itself: the frame is no longer mapped, so the flag must
