@@ -135,8 +135,11 @@ impl SurfaceController {
             self.surfaces.insert(id, instance);
             return Ok(id);
         }
-        // Visible create: paint retained offscreen first (redraw refreshes
-        // shape once), then map (popup map+raise) + present/flush.
+        // Visible create: paint retained offscreen first (redraw refreshes shape
+        // once and binds the painted backbuffer as the window background), then map
+        // (popup map+raise) + flush. After the map the window shows that pixmap:
+        // either the server repaints the background or it keeps the identical
+        // pre-map copy. A second full-window copy would re-upload the same pixels.
         unsafe {
             instance
                 .app
@@ -153,10 +156,7 @@ impl SurfaceController {
             );
             x_request_checked(raise_status, "XRaiseWindow")?;
         }
-        unsafe {
-            instance.app.present_scene().map_err(mark_x_error)?;
-            flush_checked(self.display)?;
-        }
+        flush_checked(self.display)?;
         self.windows.insert(window, id);
         self.surfaces.insert(id, instance);
         Ok(id)
