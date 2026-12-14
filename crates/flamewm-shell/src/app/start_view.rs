@@ -263,6 +263,7 @@ impl ShellLoop {
                 icon_device_px,
             )
         })?;
+        let error_message = self.start_error.as_deref();
         runtime.with_document(self.surfaces.start_flyout, |document| {
             async_projection::project_start_flyout_at(
                 document,
@@ -274,10 +275,16 @@ impl ShellLoop {
                 scroll_rows,
                 status_row,
                 icon_device_px,
-            )
+            )?;
+            // The error line lives in this same document: writing it here keeps
+            // the flyout layout memo for one nonfatal text write instead of
+            // dropping it again with a second borrow.
+            if let Err(error) = projection::project_start_error(document, error_message) {
+                eprintln!("flamewm-shell: start error line projection failed: {error:?}");
+            }
+            Ok(())
         })?;
         self.start_flyout_note.mark_projected(flyout_content);
-        self.project_start_error_line(runtime);
         self.refit_start_surface(runtime);
         self.project_start_selection(runtime)
     }
@@ -1075,9 +1082,14 @@ impl ShellLoop {
         // same row at the new scale. On a delta-only pass (no document rewrite)
         // an unchanged painted identity — row and kind, both stored — skips the
         // document entirely instead of repainting the same node.
-        if documents_rewritten || self.start_session_painted != self.start_session_highlight {
-            let session_painted = self.start_session_painted.map(|row| row.highlight());
-            let session_current = self.start_session_highlight.map(|row| row.highlight());
+        let session_painted = self.start_session_painted.map(|row| row.highlight());
+        let session_current = self.start_session_highlight.map(|row| row.highlight());
+        // A both-none delta writes nothing, so after a rewrite there is no tint
+        // to clear: skip the borrow instead of dropping the flyout layout memo
+        // for an empty pass.
+        if (documents_rewritten || self.start_session_painted != self.start_session_highlight)
+            && (session_painted.is_some() || session_current.is_some())
+        {
             let painted = runtime.with_document(self.surfaces.start_flyout, |document| {
                 async_projection::project_start_session_delta(
                     document,
