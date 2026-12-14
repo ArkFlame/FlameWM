@@ -302,16 +302,26 @@ impl Screencopy {
     }
 
     pub fn capture_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, ScreencopyError> {
-        let spare = std::mem::take(&mut self.spare);
-        self.capture_with(stop, move |file, (width, height, len), y_invert| {
+        // The spare travels through the readback closure, which `receive` may
+        // drop uncalled (cancellation) or an error arm may short-circuit.
+        // Cancellation keeps the session usable, so the buffer must survive
+        // it; hold it in a cell the closure can hand back into, and restore
+        // whatever was not consumed into the returned image afterwards.
+        // Restoring on an invalidating `Err` is harmless: that session never
+        // captures again, but the allocation is not dropped early either.
+        let spare = std::cell::RefCell::new(std::mem::take(&mut self.spare));
+        let result = self.capture_with(stop, |file, (width, height, len), y_invert| {
             // Every byte is overwritten by the read below, so only the length
             // change needs work: a recycled buffer is reused without a fresh
             // full-frame allocation or zero fill.
-            let mut raw = spare;
+            let mut raw = std::mem::take(&mut *spare.borrow_mut());
             raw.resize(len, 0);
-            file.read_exact_at(&mut raw, 0)
-                .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
+            if let Err(e) = file.read_exact_at(&mut raw, 0) {
+                *spare.borrow_mut() = raw;
+                return Err(ScreencopyError::Failed(format!("read capture: {e}")));
+            }
             if !xrgb_to_rgba_in_place(&mut raw, width, height, y_invert) {
+                *spare.borrow_mut() = raw;
                 return Err(ScreencopyError::Failed("capture size mismatch".into()));
             }
             Ok(Image {
@@ -319,7 +329,9 @@ impl Screencopy {
                 height,
                 rgba: raw,
             })
-        })
+        });
+        keep_larger(&mut self.spare, spare.into_inner());
+        result
     }
 
     /// Captures only `rect` (output coordinates) of a frame whose size must equal `expected`.
@@ -334,8 +346,12 @@ impl Screencopy {
         rect: Rect,
         expected: (u32, u32),
     ) -> Result<Option<Result<Image, String>>, ScreencopyError> {
-        let spare = std::mem::take(&mut self.spare);
-        self.capture_with(stop, move |file, (width, height, _), y_invert| {
+        // As in `capture_until`: a cancellation, or the geometry/region
+        // mismatches below, return without consuming the spare while leaving
+        // the session usable, so keep it in a cell and restore the unconsumed
+        // buffer afterwards instead of dropping it with the closure.
+        let spare = std::cell::RefCell::new(std::mem::take(&mut self.spare));
+        let result = self.capture_with(stop, |file, (width, height, _), y_invert| {
             if (width, height) != expected {
                 return Ok(Err(
                     "screencopy output geometry changed during recording".into()
@@ -353,11 +369,13 @@ impl Screencopy {
                 },
                 (width, height),
                 rect,
-                spare,
+                std::mem::take(&mut *spare.borrow_mut()),
                 y_invert,
             )
             .map(Ok)
-        })
+        });
+        keep_larger(&mut self.spare, spare.into_inner());
+        result
     }
 
     /// Hands back a frame's RGBA buffer once its pixels have been consumed, so the next region
