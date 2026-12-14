@@ -1140,7 +1140,23 @@ fn create_with(
         let _ = fs::remove_file(&partial);
         return Err(err);
     }
-    fs::rename(&partial, &out_abs)?;
+    // The tool closed `.partial` on exit, but nothing syncs it, so a crash
+    // could zero-fill a renamed archive. Sync before rename (fatal on
+    // failure, temp removed), then best-effort sync the parent directory
+    // so the rename itself is durable. Mirrors `create::create_inner`.
+    if let Err(err) = fs::File::open(&partial).and_then(|f| f.sync_all()) {
+        let _ = fs::remove_file(&partial);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&partial, &out_abs) {
+        let _ = fs::remove_file(&partial);
+        return Err(err.into());
+    }
+    if let Some(parent) = out_abs.parent() {
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
 
     let summary = Summary {
         files: totals.files,
