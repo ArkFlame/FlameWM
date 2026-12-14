@@ -1014,9 +1014,20 @@ where
         }
         let panels = host.panels_snapshot();
         if panels != panels_before {
-            // Hand the snapshot to the workspaces branch below rather than recomputing it.
-            refreshed_panels = Some(panels.clone());
-            signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
+            if changes.workspaces {
+                // Both branches consume the snapshot, so clone once for the signal and keep the
+                // original for the workspaces branch below rather than recomputing it.
+                signals.push(ControlSignal::PanelsSnapshotChanged {
+                    snapshot: panels.clone(),
+                });
+                refreshed_panels = Some(panels);
+            } else {
+                signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
+            }
+        } else if changes.workspaces {
+            // Unchanged still hands the current value to the workspaces branch, which always
+            // publishes the panels snapshot, so it is read at most twice per turn.
+            refreshed_panels = Some(panels);
         }
     }
     if changes.workspaces {
