@@ -112,6 +112,49 @@ struct PaintedScrollbar {
     thumb_height: u32,
 }
 
+/// Last formatted text of one metrics cell, keyed by the exact values it renders. An equal key
+/// reuses the string and emits no document call, so only a moved value reformats. Keys are
+/// bit-exact for floats (`to_bits`), so "equal key" always implies "identical text".
+struct CachedText<K> {
+    key: Option<K>,
+    text: String,
+}
+impl<K> Default for CachedText<K> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            text: String::new(),
+        }
+    }
+}
+impl<K: PartialEq + Clone> CachedText<K> {
+    /// Formats this cell for `key` and returns the text, or `None` when the key is unchanged.
+    fn render(&mut self, key: &K, write: impl FnOnce(&mut String)) -> Option<&str> {
+        if self.key.as_ref() == Some(key) {
+            return None;
+        }
+        self.key = Some(key.clone());
+        self.text.clear();
+        write(&mut self.text);
+        Some(&self.text)
+    }
+}
+
+/// Metrics text cells cached by the values they render: a sample where a value is unchanged
+/// formats and writes nothing, while a moved value rebuilds exactly its own cell.
+#[derive(Default)]
+struct MetricsText {
+    cores_count: CachedText<usize>,
+    cpu_pct: CachedText<u64>,
+    load: CachedText<String>,
+    mem: CachedText<(u64, u64)>,
+    swap: CachedText<(u64, u64)>,
+    net_total: CachedText<u64>,
+    net_down: CachedText<u64>,
+    net_up: CachedText<u64>,
+    head_mem_pct: CachedText<(u64, u64)>,
+}
+
 /// The signal a confirmation dialog will send. End task and Force kill are never interchangeable,
 /// so each one has its own dialog and its own confirmation state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +186,8 @@ pub(super) struct Application {
     core_text: [[u8; 4]; CORES],
     /// Forces the next metrics paint to emit every lane (first paint, resize: the track width).
     pub(super) core_marks_dirty: bool,
+    /// Last formatted text per metrics cell; unchanged values skip format and document write.
+    metrics_text: MetricsText,
     /// Core count whose lane visibility and static labels were last emitted.
     lanes_shown: usize,
     /// Row slots currently marked visible in the document. Hides are emitted only for the slots
@@ -213,6 +258,7 @@ impl Application {
             metrics_dirty: true,
             core_text: [[0_u8; 4]; CORES],
             core_marks_dirty: true,
+            metrics_text: MetricsText::default(),
             lanes_shown: usize::MAX,
             painted_rows: 0,
             sub_row_resize: false,
@@ -633,8 +679,9 @@ impl Application {
         let columns = count.div_ceil(CORES_PER_COLUMN).clamp(1, CORE_COLUMNS);
         let track = core_track_width(self.window.0, columns);
         let force = std::mem::take(&mut self.core_marks_dirty);
-        // Two buffers reused for every element id and text cell: the metrics card updates on each
-        // sample, and `text_ref` then skips unchanged cells instead of allocating ~80 strings.
+        // Two buffers reused for every element id and text cell: the metrics text cells are cached
+        // by value in `metrics_text`, and `text_ref` then skips unchanged cells instead of
+        // allocating ~80 strings.
         let mut id = String::with_capacity(24);
         let mut text = String::with_capacity(64);
         // Lane visibility and the static `0`..`31`/`31+` labels depend only on the core count, so
@@ -691,43 +738,87 @@ impl Application {
             doc.size(&id, track * value as f32 / 100.0, 7.0)?;
             doc.background(&id, UiColor::from_rgb(load_color(value), 255))?;
         }
-        text.clear();
-        let _ = write!(text, "{count} threads");
-        doc.text_ref("cores-count", &text)?;
-        text.clear();
-        let _ = write!(text, "{:.0}%", snapshot.cpu_total);
-        doc.text_ref("cpu-total", &text)?;
-        doc.text_ref("cpu-value", &text)?;
-        text.clear();
-        let _ = write!(text, "Load {}", snapshot.load);
-        doc.text_ref("cpu-foot", &text)?;
-        text.clear();
-        let _ = write!(
-            text,
-            "{:.1} / {:.1} GiB",
-            gib(snapshot.mem_used),
-            gib(snapshot.mem_total)
-        );
-        doc.text_ref("mem-value", &text)?;
-        text.clear();
-        let _ = write!(
-            text,
-            "{:.1} / {:.1} GiB",
-            gib(snapshot.swap_used),
-            gib(snapshot.swap_total)
-        );
-        doc.text_ref("swap-text", &text)?;
+        if let Some(value) = self.metrics_text.cores_count.render(&count, |text| {
+            let _ = write!(text, "{count} threads");
+        }) {
+            doc.text_ref("cores-count", value)?;
+        }
+        if let Some(value) =
+            self.metrics_text
+                .cpu_pct
+                .render(&snapshot.cpu_total.to_bits(), |text| {
+                    let _ = write!(text, "{:.0}%", snapshot.cpu_total);
+                })
+        {
+            doc.text_ref("cpu-total", value)?;
+            doc.text_ref("cpu-value", value)?;
+            doc.text_ref("head-cpu-pct", value)?;
+        }
+        if let Some(value) = self.metrics_text.load.render(&snapshot.load, |text| {
+            let _ = write!(text, "Load {}", snapshot.load);
+        }) {
+            doc.text_ref("cpu-foot", value)?;
+        }
+        if let Some(value) =
+            self.metrics_text
+                .mem
+                .render(&(snapshot.mem_used, snapshot.mem_total), |text| {
+                    let _ = write!(
+                        text,
+                        "{:.1} / {:.1} GiB",
+                        gib(snapshot.mem_used),
+                        gib(snapshot.mem_total)
+                    );
+                })
+        {
+            doc.text_ref("mem-value", value)?;
+        }
+        if let Some(value) =
+            self.metrics_text
+                .swap
+                .render(&(snapshot.swap_used, snapshot.swap_total), |text| {
+                    let _ = write!(
+                        text,
+                        "{:.1} / {:.1} GiB",
+                        gib(snapshot.swap_used),
+                        gib(snapshot.swap_total)
+                    );
+                })
+        {
+            doc.text_ref("swap-text", value)?;
+        }
         doc.size(
             "swap-fill",
             fraction_width(snapshot.swap_used, snapshot.swap_total, 60),
             5.0,
         )?;
-        rate_into(&mut text, snapshot.net_rx + snapshot.net_tx);
-        doc.text_ref("net-value", &text)?;
-        rate_into(&mut text, snapshot.net_rx);
-        doc.text_ref("net-down", &text)?;
-        rate_into(&mut text, snapshot.net_tx);
-        doc.text_ref("net-up", &text)?;
+        if let Some(value) = self
+            .metrics_text
+            .net_total
+            .render(&(snapshot.net_rx + snapshot.net_tx).to_bits(), |text| {
+                rate_into(text, snapshot.net_rx + snapshot.net_tx)
+            })
+        {
+            doc.text_ref("net-value", value)?;
+        }
+        if let Some(value) = self
+            .metrics_text
+            .net_down
+            .render(&snapshot.net_rx.to_bits(), |text| {
+                rate_into(text, snapshot.net_rx);
+            })
+        {
+            doc.text_ref("net-down", value)?;
+        }
+        if let Some(value) = self
+            .metrics_text
+            .net_up
+            .render(&snapshot.net_tx.to_bits(), |text| {
+                rate_into(text, snapshot.net_tx);
+            })
+        {
+            doc.text_ref("net-up", value)?;
+        }
         text.clear();
         let _ = write!(
             text,
@@ -735,16 +826,19 @@ impl Application {
             snapshot.tasks, snapshot.threads, snapshot.running, snapshot.uptime
         );
         doc.text_ref("summary", &text)?;
-        text.clear();
-        let _ = write!(text, "{:.0}%", snapshot.cpu_total);
-        doc.text_ref("head-cpu-pct", &text)?;
-        text.clear();
-        let _ = write!(
-            text,
-            "{:.0}%",
-            fraction_width(snapshot.mem_used, snapshot.mem_total, 100)
-        );
-        doc.text_ref("head-mem-pct", &text)
+        if let Some(value) = self.metrics_text.head_mem_pct.render(
+            &(snapshot.mem_used, snapshot.mem_total),
+            |text| {
+                let _ = write!(
+                    text,
+                    "{:.0}%",
+                    fraction_width(snapshot.mem_used, snapshot.mem_total, 100)
+                );
+            },
+        ) {
+            doc.text_ref("head-mem-pct", value)?;
+        }
+        Ok(())
     }
     /// Redraws and uploads only the cards whose history changed. An unchanged card keeps the raster
     /// and document image it already shows, so a flat idle line costs no redraw and no upload.
