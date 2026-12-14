@@ -2872,7 +2872,15 @@ impl Drm {
             || self.surfaces.is_empty()
         {
             // No output is painted, so no output can be on the hardware table with the veil dropped.
-            state.blue_light_veil_suppressed = false;
+            // A true-to-false flip here is invisible to the next paint's `veil_changed` compare
+            // when the recomputed value is also false, so owe that paint a scene rebuild (and
+            // bump the stamp generation, mirroring the mirror intensity write) instead of
+            // letting it trust the veil-free cached scene.
+            if state.blue_light_veil_suppressed {
+                state.blue_light_veil_suppressed = false;
+                state.bump_stamp_generation();
+                state.request_paint();
+            }
             return;
         }
         #[cfg(feature = "multi-gpu")]
@@ -2936,6 +2944,13 @@ impl Drm {
             state.blue_light_intensity > 0 && !self.surfaces.is_empty() && every_warm_output_on_lut;
         let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
         state.blue_light_veil_suppressed = veil_suppressed;
+        if veil_changed {
+            // The suppressed flag is a lane of the cached scene's veil, but no exact stamp
+            // row compares it, so a generation-equal fast path would trust a stale veil.
+            // Bump like the mirror intensity write; `veil_changed` also sets `scene_dirty`
+            // below, and the fast-path filter there refuses the pixel splice on a flip.
+            state.bump_stamp_generation();
+        }
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -3054,6 +3069,10 @@ impl Drm {
                     }),
                 )
             })
+            // A veil flip changes the shared veil element, which the pixel splice below would
+            // otherwise keep from the cached scene even though `scene_dirty` is set (the build
+            // is cursor-only when the fast path is used). Refuse and take the full build.
+            .filter(|_| !veil_changed)
             .filter(|&id| {
                 state
                     .layout_outputs
