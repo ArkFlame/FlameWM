@@ -6,8 +6,8 @@
 
 use super::*;
 use flamewm_render_core::{
-    Color, InteractionState as Interaction, NodeKind, Overflow, ProgressFill, ScrollState, Style,
-    glyphs::FamilyId,
+    ChangeMark, Color, InteractionState as Interaction, LayoutChange, NodeKind, Overflow,
+    ProgressFill, ScrollState, Style, glyphs::FamilyId,
 };
 
 pub(crate) fn is_scroll_container(
@@ -184,10 +184,10 @@ pub(crate) struct PaintScratch {
     /// Clip rectangles of the run being emitted, outermost first.
     clip_rects: Vec<Rect>,
     /// `clips_descendants` per node from the last build, reused while the
-    /// document revision is unchanged and the node's own interaction state was
-    /// not touched: resolving a style per node on every hover is the cost.
+    /// document reports no tracked change and the node's own interaction state
+    /// was not touched: resolving a style per node on every hover is the cost.
     clips: Vec<bool>,
-    clips_revision: Option<u64>,
+    clips_mark: Option<ChangeMark>,
     clips_interaction: Interaction,
 }
 
@@ -204,7 +204,6 @@ fn clip_chains(
     scratch: &mut PaintScratch,
 ) -> bool {
     let count = document.document.nodes.len();
-    let revision = document.revision();
     scratch.tree.sync(document);
     scratch.visible.clear();
     scratch.visible.resize(count, false);
@@ -218,9 +217,12 @@ fn clip_chains(
         rect: Rect::default(),
         depth: 0,
     });
-    // Interaction-only frames keep the document revision: only was/is hovered, active or
+    // Interaction-only frames keep the change mark: only was/is hovered, active or
     // focused nodes can resolve a different style, so the rest reuse last frame's answer.
-    let reuse_clips = scratch.clips.len() == count && scratch.clips_revision == Some(revision);
+    // Any tracked change (including a font-only one) drops the reuse, the safe direction.
+    let mark = scratch.clips_mark;
+    let reuse_clips = scratch.clips.len() == count
+        && mark.is_some_and(|mark| document.change_since(mark) == LayoutChange::Unchanged);
     let before = scratch.clips_interaction;
     scratch.clips.resize(count, false);
     let mut any_clip = false;
@@ -270,7 +272,7 @@ fn clip_chains(
             child_chain[slot] = id;
         }
     }
-    scratch.clips_revision = Some(revision);
+    scratch.clips_mark = Some(document.change_mark());
     scratch.clips_interaction = interaction;
     any_clip
 }
@@ -429,9 +431,9 @@ pub(crate) struct PaintNodeCache {
     /// The next build fills it instead of allocating a fresh list on every hover.
     spare: Vec<PaintCommand>,
     spans: Vec<PaintSpan>,
-    /// Document revision of the previous build: while it is unchanged, only was/is hovered,
-    /// active or focused nodes can resolve a different style.
-    revision: Option<u64>,
+    /// Document change mark of the previous build: while nothing is tracked since it, only
+    /// was/is hovered, active or focused nodes can resolve a different style.
+    mark: Option<ChangeMark>,
     interaction: Interaction,
     /// Monotonic generation allocator. Never reset when `nodes` is cleared (document-size or
     /// colour-variable change), so a re-emitted node can never reuse the generation a retained
@@ -559,12 +561,13 @@ fn paint_memo(
     nodes: &[u32],
     out: &mut Vec<PaintCommand>,
 ) {
-    let revision_unchanged = cache.revision == Some(document.revision());
+    let unchanged = cache
+        .mark
+        .is_some_and(|mark| document.change_since(mark) == LayoutChange::Unchanged);
     let before = cache.interaction;
     for &index in nodes {
         let command_start = out.len();
-        let style_may_change =
-            !revision_unchanged || interaction_touches(index, before, interaction);
+        let style_may_change = !unchanged || interaction_touches(index, before, interaction);
         let slot = &mut cache.nodes[index as usize];
         if let Some(entry) = slot.as_ref().filter(|entry| {
             entry.key.matches(document, layout, interaction, index)
@@ -674,7 +677,7 @@ pub(crate) fn build_scrolled_paint_cached(
         }
     }
     cache.scratch = scratch;
-    cache.revision = Some(document.revision());
+    cache.mark = Some(document.change_mark());
     cache.interaction = interaction;
     out
 }

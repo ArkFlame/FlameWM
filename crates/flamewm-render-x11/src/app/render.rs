@@ -272,10 +272,19 @@ impl X11App {
                 });
             if !patched {
                 let (width, height) = (self.width as f32 / scale, self.height as f32 / scale);
-                let layout = super::xft::scoped_text_measure(self.xft.as_mut(), || {
-                    LayoutEngine::compute(document, width, height, interaction)
-                });
-                self.layout = Some(layout);
+                // Reuse the retained layout's boxes/contents/z-order allocations. `compute_with`
+                // overwrites every field, so the result is exactly a fresh `compute`, and the
+                // patch path leaves the buffer untouched on refusal.
+                if let Some(layout) = self.layout.as_mut() {
+                    super::xft::scoped_text_measure(self.xft.as_mut(), || {
+                        LayoutEngine::compute_with(document, width, height, interaction, layout)
+                    });
+                } else {
+                    let layout = super::xft::scoped_text_measure(self.xft.as_mut(), || {
+                        LayoutEngine::compute(document, width, height, interaction)
+                    });
+                    self.layout = Some(layout);
+                }
                 if let Some(layout) = self.layout.as_mut() {
                     super::scroll::fit_scroll_extents(layout, document, self.interaction);
                     super::scroll::translate_scrolled_content(layout, document, self.interaction);
