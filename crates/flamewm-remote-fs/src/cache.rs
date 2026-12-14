@@ -10,10 +10,28 @@ const MAX_ENTRIES: usize = 256;
 /// Listings larger than this are served live and never retained, so 256 cached directories
 /// cannot pin an unbounded amount of memory.
 const MAX_CACHED_ENTRIES: usize = 10_000;
+/// Cap on retained entry-string bytes (`name` plus `link_target`) across every cached
+/// listing. Entry counts alone do not bound memory: names come from remote `ls` output
+/// and the streaming list path imposes no per-field length limit, so a hostile server
+/// could otherwise pin `MAX_ENTRIES * MAX_CACHED_ENTRIES` oversized strings. A single
+/// listing over this cap is served live and never retained, like [`MAX_CACHED_ENTRIES`].
+const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Retained string bytes of one listing, saturating on overflow.
+fn listing_bytes(entries: &[Entry]) -> usize {
+    entries.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(e.name.len())
+            .saturating_add(e.link_target.as_ref().map_or(0, String::len))
+    })
+}
 
 pub struct ListCache {
     ttl: Duration,
-    map: HashMap<String, (Instant, Arc<Vec<Entry>>)>,
+    /// Value is `(stored-at, listing, listing string bytes)`; the byte count keeps
+    /// [`Self::cached_bytes`] exact without rescanning listings on eviction.
+    map: HashMap<String, (Instant, Arc<Vec<Entry>>, usize)>,
+    /// Sum of the byte counts in `map`; never exceeds [`MAX_CACHED_BYTES`].
+    cached_bytes: usize,
     /// Bumped on every invalidation. A listing captured under an older generation is stale.
     generation: u64,
 }
@@ -24,6 +42,7 @@ impl ListCache {
         Self {
             ttl,
             map: HashMap::new(),
+            cached_bytes: 0,
             generation: 0,
         }
     }
@@ -33,10 +52,17 @@ impl ListCache {
         self.generation
     }
 
+    /// Removes `key` if present, keeping [`Self::cached_bytes`] exact.
+    fn remove(&mut self, key: &str) -> Option<(Instant, Arc<Vec<Entry>>, usize)> {
+        let removed = self.map.remove(key)?;
+        self.cached_bytes = self.cached_bytes.saturating_sub(removed.2);
+        Some(removed)
+    }
+
     pub fn get(&mut self, key: &str) -> Option<Arc<Vec<Entry>>> {
-        let (at, v) = self.map.get(key)?;
+        let (at, v, _) = self.map.get(key)?;
         if at.elapsed() > self.ttl {
-            self.map.remove(key);
+            self.remove(key);
             return None;
         }
         Some(Arc::clone(v))
@@ -44,30 +70,48 @@ impl ListCache {
 
     /// Store a listing captured at `generation`; dropped if any invalidation happened since.
     pub fn put(&mut self, key: String, entries: Vec<Entry>, generation: u64) {
-        if generation != self.generation || entries.len() > MAX_CACHED_ENTRIES {
+        let bytes = listing_bytes(&entries);
+        if generation != self.generation
+            || entries.len() > MAX_CACHED_ENTRIES
+            || bytes > MAX_CACHED_BYTES
+        {
             return;
         }
-        if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(&key) {
+        // Replacing a key frees its old bytes first, so it never triggers eviction.
+        self.remove(&key);
+        if self.map.len() >= MAX_ENTRIES || self.cached_bytes + bytes > MAX_CACHED_BYTES {
+            // Reclaim expired listings before evicting any warm entry.
             let ttl = self.ttl;
-            self.map.retain(|_, (at, _)| at.elapsed() <= ttl);
-            if self.map.len() >= MAX_ENTRIES {
-                // Evict only the oldest listing instead of dropping every warm entry.
-                if let Some(oldest) = self
-                    .map
-                    .iter()
-                    .min_by_key(|(_, (at, _))| *at)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.map.remove(&oldest);
-                }
+            let expired: Vec<String> = self
+                .map
+                .iter()
+                .filter(|(_, (at, _, _))| at.elapsed() > ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &expired {
+                self.remove(k);
             }
         }
-        self.map.insert(key, (Instant::now(), Arc::new(entries)));
+        while self.map.len() >= MAX_ENTRIES || self.cached_bytes + bytes > MAX_CACHED_BYTES {
+            // Evict only the oldest listing instead of dropping every warm entry.
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (at, _, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+        self.map
+            .insert(key, (Instant::now(), Arc::new(entries), bytes));
     }
 
     pub fn invalidate(&mut self, key: &str) {
         self.generation = self.generation.wrapping_add(1);
-        self.map.remove(key);
+        self.remove(key);
     }
 }
 
