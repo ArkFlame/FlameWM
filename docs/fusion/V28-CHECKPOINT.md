@@ -31,3 +31,6 @@
 
 ## Limits
 - No measured CPU/RAM/FPS claims. Runtime validation deferred to an authorized phase.
+
+## Ownership note (V28 wave 2)
+- P0c (chooser scrollbar) and B02 (fact window) were both granted crates/flamewm-explorer/src/app/projection.rs: one-writer violation by the parent. Both diffs are in the tree; commit 1e0142f2d contains the combined hunk and is not rustfmt-clean. Reconcile and format projection.rs only after P0c returns (do not edit while it runs).
