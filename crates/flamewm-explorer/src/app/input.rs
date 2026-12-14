@@ -675,26 +675,74 @@ impl ExplorerApp {
                 "return" | "enter" => self.launch_chooser_choice(false),
                 "up" | "down" => {
                     if let Some(chooser) = self.chooser.as_mut() {
-                        let indexes = chooser
-                            .page_choices()
+                        // Move through every visible choice, not just the current page: wrap at
+                        // both ends and keep the page showing the new selection. A selection that
+                        // is off-page or cleared starts from the nearest end instead of skipping a row.
+                        let visible = chooser
+                            .apps
                             .iter()
-                            .map(|(index, _)| *index)
+                            .enumerate()
+                            .filter(|(_, app)| chooser.show_all || app.associated)
+                            .map(|(index, _)| index)
                             .collect::<Vec<_>>();
-                        if !indexes.is_empty() {
-                            let position = indexes
-                                .iter()
-                                .position(|index| Some(*index) == chooser.selected)
-                                .unwrap_or(0);
-                            let next = if name == "up" {
-                                position.saturating_sub(1)
-                            } else {
-                                (position + 1).min(indexes.len() - 1)
+                        if !visible.is_empty() {
+                            let selected_position =
+                                visible.iter().position(|index| Some(*index) == chooser.selected);
+                            let next = match selected_position {
+                                Some(position) if name == "down" => {
+                                    (position + 1) % visible.len()
+                                }
+                                Some(position) => (position + visible.len() - 1) % visible.len(),
+                                None if name == "down" => 0,
+                                None => visible.len() - 1,
                             };
-                            chooser.selected = Some(indexes[next]);
+                            chooser.selected = Some(visible[next]);
+                            chooser.page = next / CHOICE_ROWS;
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    // Typing a letter jumps to the next visible app starting with it (wrapping);
+                    // there is no chooser query field, so this needs no extra state.
+                    let letter = match (name.chars().next(), name.chars().nth(1)) {
+                        (Some(ch), None) if ch.is_alphabetic() => Some(ch),
+                        _ => None,
+                    };
+                    let plain = !key.modifiers.iter().any(|m| {
+                        m.eq_ignore_ascii_case("ctrl")
+                            || m.eq_ignore_ascii_case("control")
+                            || m.eq_ignore_ascii_case("alt")
+                    });
+                    if let (Some(letter), true, Some(chooser)) =
+                        (letter, plain, self.chooser.as_mut())
+                    {
+                        let visible = chooser
+                            .apps
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, app)| chooser.show_all || app.associated)
+                            .collect::<Vec<_>>();
+                        let start = visible
+                            .iter()
+                            .position(|(index, _)| Some(*index) == chooser.selected)
+                            .map_or(0, |position| position + 1);
+                        let next = (0..visible.len())
+                            .map(|offset| (start + offset) % visible.len())
+                            .find(|&position| {
+                                visible[position]
+                                    .1
+                                    .entry
+                                    .name()
+                                    .to_lowercase()
+                                    .starts_with(letter)
+                            });
+                        if let Some(next) = next {
+                            let target = visible[next].0;
+                            chooser.selected = Some(target);
+                            chooser.page = next / CHOICE_ROWS;
+                        }
+                    }
+                }
             }
             return;
         }
