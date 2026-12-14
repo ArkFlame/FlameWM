@@ -582,7 +582,6 @@ impl SurfaceController {
                 if !landed {
                     continue;
                 }
-                self.slides.finish(key);
                 if active.opening {
                     // The window was unmapped while the overlay played. A document projected since
                     // then must be painted before the real popup maps, not after the stale frame.
@@ -609,6 +608,10 @@ impl SurfaceController {
                         loop_error = Some(error);
                         break 'slides;
                     }
+                    // Finish only after the map landed: the funnel break above
+                    // must leave the entry for a retry, or the overlay and
+                    // pending grab below are stranded with no slide to drive them.
+                    self.slides.finish(key);
                     instance.shown = true;
                     if std::mem::take(&mut instance.grab_pending) {
                         // SAFETY: the window was just mapped; display/root are live.
@@ -619,6 +622,7 @@ impl SurfaceController {
                         unsafe { popup_take_focus(display, &mut instance.app) };
                     }
                 } else {
+                    self.slides.finish(key);
                     instance.grab_pending = false;
                 }
                 instance.overlay = None;
@@ -642,7 +646,6 @@ impl SurfaceController {
             if !finished {
                 continue;
             }
-            self.slides.finish(key);
             if active.opening {
                 // The full mask is visible only at the anchored, fully opened position.
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
@@ -652,6 +655,9 @@ impl SurfaceController {
                     loop_error = Some(error);
                     break 'slides;
                 }
+                // Finish only after the raise landed, so a funnel break
+                // retries the landing instead of losing it with the entry.
+                self.slides.finish(key);
             } else {
                 // Never restore the full shape while still mapped: that exposes a final
                 // un-clipped frame in front of the dock for one X server composite.
@@ -677,6 +683,10 @@ impl SurfaceController {
                     loop_error = Some(error);
                     break 'slides;
                 }
+                // Finish only after the ordered unmap landed: a funnel break
+                // above must retry this landing (grab release, shape and
+                // backbuffer cleanup below), not lose it with the entry.
+                self.slides.finish(key);
                 instance.shown = false;
                 instance.slide_drawn = None;
                 unsafe { instance.app.refresh_shape_mask(&instance.document) };
@@ -703,6 +713,8 @@ impl SurfaceController {
             // this call (or retained for a surface whose move was queued
             // behind the failing request) describes a position the server
             // never received. Clear all so the next frame re-issues its move.
+            // No `prune` here: it would drop the failing surface's finished
+            // entry and strand its unlanded cleanup; the retry needs it kept.
             for instance in self.surfaces.values_mut() {
                 instance.slide_drawn = None;
             }
