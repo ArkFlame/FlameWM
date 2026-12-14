@@ -1931,6 +1931,13 @@ struct SceneCache {
     /// the event-driven path skips), leaving the rows above still matching while
     /// `sampled_rects` names the old Dock rect. Compared exactly, like `layout`.
     docks: Vec<((i32, i32, i32, i32), u32)>,
+    /// `reduceTransparency` (flat glass) at build time. Every recording site is gated on it
+    /// (`unmanaged_backdrop_tile` for Dock tiles, `window_needs_backdrop` for window backdrops,
+    /// and `refresh_dock_backdrops` for the fallback sites), but neither snapshot above carries
+    /// it and a flat flip only requests a redraw (`set_glass_fill` reports the fill, not the
+    /// flag), so without this row a flip would leave `sampled_rects` trusted under the new
+    /// recording set. Compared exactly, like `layout`.
+    flat: bool,
     /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
     ring: render::SceneRing,
 }
@@ -1984,6 +1991,7 @@ impl SceneCache {
                         && saved.5 == window.titlebars
                 })
             && self.docks == scene_docks_snapshot(state)
+            && self.flat == render::glass_flat()
     }
 }
 
@@ -2018,9 +2026,12 @@ fn scene_windows_snapshot(
 
 /// Owned snapshot of the Dock tiles that sample the scene, in `state.unmanaged` order.
 /// Mirrors the `dock_sites` filter in `render::dock_backdrop` (`!below`, strut present,
-/// mapped surface), so the rows are exactly the tiles whose rects land in
-/// `sampled_rects`; a Dock that gained or lost a strut, moved, resized or closed
-/// changes the rows and mismatches the stamp.
+/// mapped surface), so the rows cover every tile whose rect can land in `sampled_rects`
+/// (a recorded Dock tile is `BackdropTile::Dock`, which is `!below` + strut by construction,
+/// and the fallback sites come from the same filter); a Dock that gained or lost a strut,
+/// moved, resized or closed changes the rows and mismatches the stamp. The remaining
+/// recording gates (`capture`, flat glass) only ever remove rects, and flat is stamped
+/// separately on `SceneCache`.
 fn scene_docks_snapshot(state: &State) -> Vec<((i32, i32, i32, i32), u32)> {
     state
         .unmanaged
@@ -3438,6 +3449,7 @@ impl Drm {
                             scales: state.output_scales.clone(),
                             windows: scene_windows_snapshot(state),
                             docks: scene_docks_snapshot(state),
+                            flat: render::glass_flat(),
                             ring: render::SceneRing {
                                 span: render::relative_span(built.ring, cursor_len),
                                 key: render::ring_key(state),
