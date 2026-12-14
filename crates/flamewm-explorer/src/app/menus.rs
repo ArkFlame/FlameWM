@@ -596,6 +596,11 @@ impl ExplorerApp {
             }
         };
         // Dropping the dialog cancels its size walk; a covered window parks it (see `set_display_scans_paused`).
+        // The generation is bumped per dialog open and carried by the walk's
+        // completion, so a result already queued by a previous walk for the
+        // same path is dropped instead of shown transiently here.
+        self.size_gen = self.size_gen.wrapping_add(1);
+        let size_generation = self.size_gen;
         let cancel = ScanOwner::new(self.hidden.is_dropped());
         let is_dir = props.is_dir;
         let size = (!is_dir).then_some(props.size);
@@ -611,6 +616,7 @@ impl ExplorerApp {
                     let bytes = properties::recursive_size(&target, &flag);
                     if tx
                         .send(WorkerResult::SizeReady {
+                            generation: size_generation,
                             path: target,
                             bytes,
                         })
@@ -625,6 +631,7 @@ impl ExplorerApp {
         self.dialog = Some(Dialog::Properties {
             props,
             size,
+            size_generation,
             cancel,
         });
     }

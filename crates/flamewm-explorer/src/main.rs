@@ -345,8 +345,11 @@ enum WorkerResult {
     },
     /// One throttled job snapshot from the worker that owns the transfer.
     Progress(Box<progress::Snapshot>),
-    /// Recursive size of a folder shown in Properties; `path` identifies the dialog it belongs to.
+    /// Recursive size of a folder shown in Properties; `path` identifies the dialog it belongs to
+    /// and `generation` identifies the walk that produced it, so a completion queued by a
+    /// previous dialog for the same path cannot fill a reopened one.
     SizeReady {
+        generation: u64,
         path: PathBuf,
         bytes: std::io::Result<u64>,
     },
@@ -449,7 +452,11 @@ enum WorkerResult {
         error: RemoteError,
     },
     /// Host key fetched for the trust dialog; `Err` is worded for the status strip.
+    /// `generation` is captured when the probe is submitted (navigation), so a
+    /// completion from a superseded probe for the same URL can be told apart
+    /// from the current dialog's probe.
     HostKeyProbed {
+        generation: u64,
         url: RemoteUrl,
         result: Result<HostKeyPrompt, String>,
     },
@@ -588,6 +595,10 @@ enum Dialog {
     Properties {
         props: properties::Properties,
         size: Option<u64>,
+        /// Generation of the size walk started for this dialog; a `SizeReady`
+        /// carrying any other generation belongs to a previous walk for the
+        /// same path and is dropped.
+        size_generation: u64,
         cancel: ScanOwner,
     },
     Conflicts {
@@ -602,8 +613,12 @@ enum Dialog {
         pending: Pending,
     },
     /// Unknown host key: `prompt` is `None` while the key is being fetched.
+    /// `probe_generation` identifies the in-flight probe; it is bumped on each
+    /// new probe dialog open, so a stale completion for the same URL (from a
+    /// cancelled/superseded probe) cannot fill or close this dialog.
     HostKey {
         url: RemoteUrl,
+        probe_generation: u64,
         prompt: Option<HostKeyPrompt>,
     },
     AuthFailed {
@@ -743,6 +758,17 @@ struct ExplorerApp {
     /// must not open; only a legacy untracked completion at generation zero
     /// (no tracked download was ever cancelled in this session) still opens.
     remote_download_gen: u64,
+    /// Bumped on each new host-key probe dialog open (navigation); the value is
+    /// stored in the `Dialog::HostKey` and carried by its `HostKeyProbed`
+    /// completion, so a stale probe for the same URL cannot fill or close a
+    /// newer dialog for that URL.
+    host_key_probe_gen: u64,
+    /// Bumped on each Properties dialog open that starts a recursive size walk;
+    /// the value is stored in the `Dialog::Properties` and carried by its
+    /// `SizeReady` completion, so a stale walk for the same path (dismissal
+    /// cancels further walking, but a result may already be queued) cannot
+    /// fill a reopened dialog.
+    size_gen: u64,
     /// Recently visited remote URLs (no secrets), newest first, persisted in explorer.toml.
     remote_recent: Vec<String>,
 }

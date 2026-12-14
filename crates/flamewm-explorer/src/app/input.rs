@@ -1431,9 +1431,23 @@ impl ExplorerApp {
                 }
                 other => self.show_properties(other),
             },
-            WorkerResult::SizeReady { path, bytes } => {
-                if let Some(Dialog::Properties { props, size, .. }) = self.dialog.as_mut()
+            // Both guards apply: the path keeps a different folder's walk out,
+            // and the generation drops a result queued by a previous walk for
+            // this same path (dismissal cancels further walking, but a result
+            // already sent races the reopened dialog).
+            WorkerResult::SizeReady {
+                generation,
+                path,
+                bytes,
+            } => {
+                if let Some(Dialog::Properties {
+                    props,
+                    size,
+                    size_generation,
+                    ..
+                }) = self.dialog.as_mut()
                     && props.path == path
+                    && *size_generation == generation
                 {
                     *size = Some(bytes.unwrap_or(0));
                 }
