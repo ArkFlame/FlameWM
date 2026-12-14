@@ -346,12 +346,45 @@ fn center_ids() -> &'static CenterIds {
     })
 }
 
+/// Exact node count for `view`: the projection buffer is sized to what it pushes instead of the
+/// worst-case centre. An empty centre pushes 28 nodes but the fixed bound reserves 213, and the
+/// buffer is allocated and freed on every event.
+fn node_capacity(view: &CenterView) -> usize {
+    // DND state, clear, empty.
+    let mut count = 3;
+    for slot in 0..MAX_GROUP_SLOTS {
+        let Some(group) = view.groups.get(slot) else {
+            // Hidden group: its root, one root per item slot, and the overflow row.
+            count += 1 + MAX_ITEM_SLOTS + 1;
+            continue;
+        };
+        // Group root, app, count, mute.
+        count += 4;
+        for item_slot in 0..MAX_ITEM_SLOTS {
+            // Item root, two urgency markers, progress meter, focus ring, action row, two actions.
+            count += 8;
+            let Some(item) = group.items.get(item_slot) else {
+                continue;
+            };
+            // Summary and body.
+            count += 2;
+            count += item.actions.len().min(MAX_ITEM_ACTION_SLOTS);
+        }
+        // Overflow row, plus its label when entries are hidden.
+        count += 1;
+        if group.count > group.items.len() {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Every template write needed to show `view`; `focus` indexes rows in Tab order (see
 /// [`item_at`]). Unused slots are hidden.
 #[must_use]
 pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
     let ids = center_ids();
-    let mut out = Vec::with_capacity(3 + MAX_GROUP_SLOTS * (4 + MAX_ITEM_SLOTS * 12 + 2));
+    let mut out = Vec::with_capacity(node_capacity(view));
     out.push(text(ids.dnd_state, if view.dnd { "On" } else { "Off" }));
     out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
@@ -417,6 +450,11 @@ pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
         }
         base += group.items.len();
     }
+    debug_assert_eq!(
+        out.len(),
+        node_capacity(view),
+        "node_capacity must match the pushed nodes"
+    );
     out
 }
 
