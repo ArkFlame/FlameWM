@@ -2241,6 +2241,11 @@ thread_local! {
     static RETRY_IDLE_FALLBACK_USED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Clears the spent retry idle fallback, so the next retry debt starts a fresh generation.
+fn reset_retry_idle_fallback() {
+    RETRY_IDLE_FALLBACK_USED.set(false);
+}
+
 /// A closed render gate never reaches `settle_pending`, so queued native imports must be failed at
 /// the gate itself; a long suspend or lock otherwise grows fd/notifier state without bound. The
 /// closure is the seam that keeps this decision pure and testable.

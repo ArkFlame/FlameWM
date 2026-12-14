@@ -563,6 +563,11 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                         .output_power
                         .register(&out.output.name(), power_capability(&d.device, conn, crtc));
                     state.init_output_power_global();
+                    // A freshly added output starts its own retry debt generation, so its first
+                    // paint may spend an idle fallback if its timer insert fails. An add-only
+                    // hotplug has no teardown funnel to clear a flag spent on pre-existing debt;
+                    // clearing it here bounds the cost to one extra idle paint for that debt.
+                    reset_retry_idle_fallback();
                     d.surfaces.push(out);
                     sync_pointer_layout(d, state);
                     break;
