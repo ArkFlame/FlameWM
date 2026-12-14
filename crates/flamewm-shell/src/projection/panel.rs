@@ -28,11 +28,6 @@ const TASK_LINE_FOCUSED_HEIGHT: f32 = 3.0;
 const TRAY_BUTTON_WIDTH: f32 = 30.0;
 /// `.tray-button img` edge in CSS px.
 const TRAY_ICON_LOGICAL_PX: f32 = 17.0;
-/// Upper bound for a tray glyph raster edge in device px. The display edge is
-/// `TRAY_ICON_LOGICAL_PX` at the maximum taskbar factor (1.65), about 28 px;
-/// 64 leaves headroom for a larger future factor while keeping a malformed
-/// or extreme factor from allocating a large raster for a tray glyph.
-const WIFI_TRAY_MAX_DEVICE_PX: u32 = 64;
 /// `.clock` width in CSS px.
 const CLOCK_WIDTH: f32 = 74.0;
 /// Clock time and date font sizes in CSS px.
@@ -1293,6 +1288,12 @@ pub(crate) struct TrayState {
     /// Button sizes follow the bar height through the taskbar scale; the key carries it.
     #[allow(dead_code)]
     scale_bits: u32,
+    /// Output device scale (`1.0` on the legacy sync path); carried in the
+    /// retained key so a scale change re-rasters the Wi-Fi glyph at the new
+    /// device edge. `#[allow(dead_code)]` mirrors `scale_bits`: it is written
+    /// only through `apply_tray_state`.
+    #[allow(dead_code)]
+    device_scale_bits: u32,
     /// `None` when the usage cell is not projected at all.
     usage: Option<bool>,
     media: bool,
@@ -1326,10 +1327,12 @@ pub(crate) fn tray_state(
     system: &flamewm_api::system::SystemSnapshot,
     items: TaskbarItems,
     usage_fits: Option<bool>,
+    device_scale_bits: u32,
 ) -> TrayState {
     let status = crate::taskbar::status::views(system);
     TrayState {
         scale_bits: taskbar_scale::factor().to_bits(),
+        device_scale_bits,
         // The widget needs a login (`items.usage`) and a bar wide enough for it.
         usage: usage_fits.map(|fits| fits && items.usage),
         media: status.media.visible
@@ -1422,20 +1425,31 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
-/// Raster edge for the Wi-Fi tray glyph at taskbar `factor`: the same
-/// `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes the
-/// `tray-wifi` node to (the second factor stage of `task_icon_device_px`),
-/// rounded and capped at [`WIFI_TRAY_MAX_DEVICE_PX`]. A non-finite or
-/// non-positive factor falls back to the reference factor.
+/// Raster edge for the Wi-Fi tray glyph at taskbar `factor` and output
+/// device scale (`device_scale_bits`, `1.0` on the legacy sync path): the
+/// same `TRAY_ICON_LOGICAL_PX * factor` edge `project_taskbar_metrics` sizes
+/// the `tray-wifi` node to (the second factor stage of
+/// `task_icon_device_px`), scaled to device px, rounded and capped. The cap
+/// follows the needed edge clamped to `64..=256`, so at 100% device scale
+/// (needed edge at most 64 for any sane factor) the cap is the legacy 64 px
+/// bound, while a higher device scale may raster up to 256 px instead of
+/// being clamped back to a blurry 64 px. A non-finite or non-positive
+/// factor or device scale falls back to the reference factor.
 #[must_use]
-fn wifi_tray_target_px(factor: f32) -> u32 {
+fn wifi_tray_target_px(factor: f32, device_scale_bits: u32) -> u32 {
     let factor = if factor.is_finite() && factor > 0.0 {
         factor
     } else {
         1.0
     };
-    let edge = (TRAY_ICON_LOGICAL_PX * factor).round() as u32;
-    edge.clamp(1, WIFI_TRAY_MAX_DEVICE_PX)
+    let output_scale = f32::from_bits(device_scale_bits);
+    let output_scale = if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale
+    } else {
+        1.0
+    };
+    let edge = (TRAY_ICON_LOGICAL_PX * factor * output_scale).round() as u32;
+    edge.clamp(1, edge.clamp(64, 256))
 }
 
 /// Decodes (or reuses) the glyph for `icon` and installs it as the
@@ -1451,12 +1465,17 @@ fn apply_wifi_tray_image(
     document: &mut impl UiDocumentAccess,
     icon: flamewm_ui_core::IconRole,
     factor: f32,
+    device_scale_bits: u32,
 ) -> Result<(), String> {
     let (source, bytes) = wifi_tray_asset(icon);
     // Render at the display rect's edge, not the SVG natural size: the bundled
     // glyphs are 22 px square for a 17 px CSS rect, so the capped target also
     // bounds the raster whatever asset a future tier ships.
-    let target = wifi_tray_target_px(factor);
+    let target = wifi_tray_target_px(factor, device_scale_bits);
+    // Same cap as `wifi_tray_target_px`: derived from the target edge, which
+    // is the needed edge clamped by that cap, so `target.clamp(64, 256)`
+    // recovers it (64 whenever the needed edge is at most 64).
+    let cap = target.clamp(64, 256);
     let raster = WIFI_TRAY_CACHE.with(|cache| {
         let hit = match cache.borrow().as_ref() {
             Some((cached, cached_target, width, height, pixels))
@@ -1475,8 +1494,7 @@ fn apply_wifi_tray_image(
         // lands exactly on it, as the square tray rect expects.
         let longest = f32::from(natural_width.max(natural_height).max(1));
         let fit = |natural: u32| {
-            ((f32::from(natural) * f32::from(target) / longest).round() as u32)
-                .clamp(1, WIFI_TRAY_MAX_DEVICE_PX)
+            ((f32::from(natural) * f32::from(target) / longest).round() as u32).clamp(1, cap)
         };
         let (width, height) = (fit(natural_width), fit(natural_height));
         let rendered = if flamewm_image_core::svg::uses_current_color_scheme(bytes) {
@@ -1525,7 +1543,12 @@ pub(crate) fn apply_tray_state(
     document.visible("tray-volume-muted-icon", state.muted)?;
     document.visible("tray-network", state.network)?;
     project_tray_button(document, "tray-network", state.network)?;
-    apply_wifi_tray_image(document, state.wifi_icon, f32::from_bits(state.scale_bits))?;
+    apply_wifi_tray_image(
+        document,
+        state.wifi_icon,
+        f32::from_bits(state.scale_bits),
+        state.device_scale_bits,
+    )?;
     document.visible("tray-bluetooth", state.bluetooth)?;
     project_tray_button(document, "tray-bluetooth", state.bluetooth)?;
     apply_battery_tray(document, state.battery)?;
@@ -1542,7 +1565,10 @@ pub(crate) fn project_status_tray(
     items: TaskbarItems,
     usage_fits: Option<bool>,
 ) -> Result<(), String> {
-    apply_tray_state(document, &tray_state(system, items, usage_fits))
+    apply_tray_state(
+        document,
+        &tray_state(system, items, usage_fits, 1.0f32.to_bits()),
+    )
 }
 
 /// Tray battery glyph node ids in `BATTERY_GLYPHS` order: `(plain, charging)`.

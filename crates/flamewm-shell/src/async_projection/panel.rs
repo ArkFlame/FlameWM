@@ -99,6 +99,19 @@ pub fn project_panel_for_changed_reporting(
     project_panel_scoped_reporting(document, view, loader, icon_cache, scope)
 }
 
+/// Output device-scale bits for the tray retained key: the second stage of
+/// `task_icon_device_px` (`projection::task_icon_px`), i.e.
+/// `runtime::panel_ui_scale` of the output's `shell_scale_percent`
+/// (unsupported percents fall back to 100% there, as they do for task icons).
+/// `None` (no output in view) is 100%. Carried in `TrayState` so a HiDPI
+/// scale change redraws the Wi-Fi glyph at device size instead of letting
+/// the retained key mask it behind an unchanged CSS-size raster.
+#[must_use]
+fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
+    crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent))
+        .to_bits()
+}
+
 /// Whether every panel record's retained tray state already equals the state
 /// this snapshot would write, mirroring the record lookup of
 /// `projection::for_each_panel_record` (records with no connected output or
@@ -166,7 +179,12 @@ pub(crate) fn tray_scope_unchanged<K>(
             panel.logical_size,
         ));
         let usage_fits = crate::projection::panel_usage_fits(&view);
-        let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
+        let state = crate::projection::tray_state(
+            &snapshot.system,
+            items,
+            Some(usage_fits),
+            tray_device_scale_bits(Some(output)),
+        );
         retained(key) == Some(&state)
     })
 }
@@ -255,7 +273,17 @@ pub(crate) fn project_status_tray_async(
     usage_fits: bool,
     retained: &mut Option<crate::projection::TrayState>,
 ) -> Result<(), String> {
-    project_status_tray_async_reporting(document, snapshot, items, usage_fits, retained).map(|_| ())
+    // No output in view on this legacy/test entry point: 100% device scale,
+    // exactly what `tray_device_scale_bits(None)` derives.
+    project_status_tray_async_reporting(
+        document,
+        snapshot,
+        items,
+        usage_fits,
+        tray_device_scale_bits(None),
+        retained,
+    )
+    .map(|_| ())
 }
 
 /// [`project_status_tray_async`] plus whether the retained state changed and
@@ -265,9 +293,11 @@ pub(crate) fn project_status_tray_async_reporting(
     snapshot: &ShellSnapshot,
     items: TaskbarItems,
     usage_fits: bool,
+    device_scale_bits: u32,
     retained: &mut Option<crate::projection::TrayState>,
 ) -> Result<bool, String> {
-    let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
+    let state =
+        crate::projection::tray_state(&snapshot.system, items, Some(usage_fits), device_scale_bits);
     if retained.as_ref() == Some(&state) {
         return Ok(false);
     }
@@ -452,6 +482,7 @@ pub(super) fn project_panel_scoped_reporting(
             view.snapshot,
             view.items,
             usage_fits,
+            tray_device_scale_bits(view.output),
             &mut icon_cache.tray,
         )?;
     }
