@@ -859,8 +859,8 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Alt released (or Return): focuses the selected window, un-iconifying it first. A
-    /// fullscreen client that keeps the keyboard is taken out of fullscreen, so the target
-    /// can receive keys.
+    /// fullscreen client that keeps the keyboard is stacked below the target instead of being
+    /// taken out of fullscreen, so the target can receive keys without a configure storm.
     pub(super) fn switcher_commit(&mut self) -> Result<(), ReplyError> {
         let target = self.switcher.commit();
         self.end_switcher_session()?;
@@ -881,15 +881,29 @@ impl<C: Connection> Wm<'_, C> {
             .collect();
         // A fullscreen client that keeps the keyboard is stacked below the target, not taken out of
         // fullscreen and iconified: leaving fullscreen on pick forces a configure storm on restore.
-        // Frames are root siblings, so each one lands directly under the target's frame. A BELOW with
-        // no sibling would drop it to the bottom of the whole stack, under the desktop and docks.
-        // `end_switcher_session` above already took the hold (and ungrabbed if it was Held), so
-        // the assert documents the expected Free hold; the probe is still passed the real hold
-        // so it can never mistake the WM's own switcher grab for another client's.
+        // `end_switcher_session` above already took the hold (and ungrabbed if it was Held), so the
+        // hold is Free here: the probe is told no WM grab is active, so it can never mistake the
+        // WM's own switcher grab for another client's.
         debug_assert_eq!(self.switcher.hold(), KeyboardHold::Free);
-        if !others.is_empty()
-            && self.keyboard_grabbed_by_other(self.switcher.hold() == KeyboardHold::Held)?
+        let others_keep_keyboard = !others.is_empty() && self.keyboard_grabbed_by_other(false)?;
+        if self
+            .clients
+            .get(&target)
+            .is_some_and(|state| state.minimized)
         {
+            // `restore_minimized` maps the frame and then focuses and raises the target itself
+            // (or leaves both to the restore flight's end state), so a following `focus` would
+            // repeat the configure ABOVE, the root tree read and the active/client-list publishes.
+            self.restore_minimized(target)?;
+        } else {
+            self.focus(target)?;
+        }
+        // Stack after the target's raise: a BELOW anchored on the target's pre-raise slot would
+        // leave the client under other windows once the target jumps to the top (or under the
+        // desktop and docks when that slot was low), not directly under the target. Frames are
+        // root siblings, so each one lands directly under the target's frame; a BELOW with no
+        // sibling would drop it to the bottom of the whole stack.
+        if others_keep_keyboard {
             let anchor = self.clients.get(&target).map(|state| state.frame);
             for client in others {
                 let Some(frame) = self.clients.get(&client).map(|state| state.frame) else {
@@ -901,19 +915,10 @@ impl<C: Connection> Wm<'_, C> {
                 }
                 self.conn.configure_window(frame, &aux)?;
             }
+            // focus/restore published the client list before this restack.
+            self.request_client_list_publish();
         }
-        if self
-            .clients
-            .get(&target)
-            .is_some_and(|state| state.minimized)
-        {
-            // `restore_minimized` maps the frame and then focuses and raises the target itself
-            // (or leaves both to the restore flight's end state), so a following `focus` would
-            // repeat the configure ABOVE, the root tree read and the active/client-list publishes.
-            self.restore_minimized(target)
-        } else {
-            self.focus(target)
-        }
+        Ok(())
     }
 
     /// Drops windows unmanaged while the switcher is open. Returns `false` once the session has
