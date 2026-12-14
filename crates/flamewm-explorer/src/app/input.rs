@@ -1268,16 +1268,26 @@ impl ExplorerApp {
             },
             WorkerResult::RemoteDownloaded { local, result } => match result {
                 Ok(()) => {
-                    // Clear only this transfer's identity: a stale completion for a
-                    // superseded destination must not drop a newer in-flight download.
-                    if self
+                    // Symmetric to the Err arm: only a completion for the current
+                    // destination (or an untracked legacy one) may act. A transfer
+                    // superseded by a newer download can still finish Ok if its
+                    // bytes landed before the cancel did; opening it anyway would
+                    // flash the wrong file ahead of the newer download, and
+                    // `open` spawns a fresh viewer/XDG handler per call rather
+                    // than reusing one. A mismatched stale completion therefore
+                    // clears nothing, opens nothing, and leaves the newer
+                    // transfer's status line alone.
+                    let is_current = self
                         .remote_download
                         .as_ref()
-                        .is_some_and(|(_, in_flight, _)| *in_flight == local)
-                    {
+                        .is_some_and(|(_, in_flight, _)| *in_flight == local);
+                    let untracked = self.remote_download.is_none();
+                    if is_current {
                         self.remote_download = None;
                     }
-                    self.open(&local)
+                    if is_current || untracked {
+                        self.open(&local);
+                    }
                 }
                 Err(message) => {
                     // As on the Ok arm: only this transfer's own failure clears its
@@ -1285,8 +1295,8 @@ impl ExplorerApp {
                     // failure for a superseded destination likewise must not
                     // overwrite the status line owned by the newer transfer; with
                     // no identity tracked (legacy/no-dedupe path) the failure is
-                    // still the latest word, so it is shown. The Ok arm's open
-                    // stays unconditional and is left alone.
+                    // still the latest word, so it is shown. The Ok arm applies
+                    // the same guard before opening the local copy.
                     let is_current = self
                         .remote_download
                         .as_ref()
