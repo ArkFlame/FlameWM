@@ -934,7 +934,10 @@ pub(crate) fn extract_with(
     let created = !dest.exists();
     safe_path::reject_symlinks(dest, Path::new(""))?;
     fs::create_dir_all(dest)?;
-    let stage = dest.join(format!(".flamewm-7z-stage-{}", std::process::id()));
+    // Unique per call (pid + shared sequence via `unique_partial_path`), so concurrent
+    // extracts to the same destination never share a stage: the guard's removal below
+    // can only clear this call's own staging tree.
+    let stage = unique_partial_path(&dest.join("flamewm-7z-stage"));
     // Removes the staging tree on drop, including a panic unwinding through
     // `stage_and_move` (e.g. the progress sink in its move loop), which would
     // otherwise skip the explicit removal below and orphan the stage in dest.
