@@ -679,6 +679,18 @@ impl SurfaceController {
         // finished is an orphan whose surface was destroyed mid-slide; drop it so it cannot
         // hold one of the bounded timeline slots.
         self.slides.prune(now);
-        flush_checked(display)
+        match flush_checked(display) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // The queued slide moves never reached the server, so the
+                // retained positions are stale: clear them so the next frame
+                // re-issues its move instead of deduplicating against a
+                // position that was never flushed.
+                for instance in self.surfaces.values_mut() {
+                    instance.slide_drawn = None;
+                }
+                Err(error)
+            }
+        }
     }
 }
