@@ -53,7 +53,15 @@ impl ShellLoop {
         // take it (no cross-scale paint). Tray slots use the tray edge.
         // Per-slot edges come from the retained post-layout device rects of
         // the slot icon nodes (the same source `sync_icon_geometry` reads):
-        // snapped width `round(far) - round(origin)` in device px. A slot
+        // snapped width `round(far) - round(origin)` in device px. Height is
+        // deliberately not gated: the icon box is square in both orientations
+        // (CSS `.task-slot-icon` 25x25, vertical rules only resize the slot,
+        // and metrics size it `(icon, icon)` from one even edge), so snapped
+        // height can differ from snapped width by at most the 1 px origin
+        // rounding when `edge * scale` is fractional. No square request can
+        // match both dims in that cell, and `apply_task_icon_result` only
+        // accepts `(px, px)` requests, so a height gate would blank the icon
+        // permanently instead of forcing a corrective re-request. A slot
         // with no retained rect keeps its previously published edge, else
         // the single output-scale fallback. Published edges are stored on
         // the panel's task-icon cache so the next projection requests at
