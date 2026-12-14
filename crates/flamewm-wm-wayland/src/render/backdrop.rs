@@ -347,7 +347,10 @@ pub(super) fn stamp_matches_damage(
     for (rect, commit) in current {
         let entry = cached.get_mut(seen)?;
         if entry.0 != rect {
-            if regions.iter().any(|region| move_touches(*region, entry.0, rect)) {
+            if regions
+                .iter()
+                .any(|region| move_touches(*region, entry.0, rect))
+            {
                 return None;
             }
             ignored.push(stamp_rectangle(entry.0));
@@ -395,6 +398,24 @@ pub(super) fn union_rect(
 /// Maximum exact ignored-damage rects a capture keeps before falling back to their bounding box.
 pub(super) const MAX_PENDING_DAMAGE_RECTS: usize = 16;
 
+/// Capture-affecting settings whose values are baked into the stored desktop pixels. Kept with
+/// the pending damage because both are per-capture metadata reset when the capture is replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CaptureKey {
+    /// `f64::to_bits` so the key stays `Eq`; equal settings produce equal bits.
+    scale_bits: u64,
+    blur_percent: u8,
+}
+
+impl CaptureKey {
+    fn new(scale: f64, blur_percent: u8) -> Self {
+        Self {
+            scale_bits: scale.to_bits(),
+            blur_percent,
+        }
+    }
+}
+
 /// Damage ignored since a capture because it missed every consumer region. A consumer region that
 /// later covers any of it forces the recapture.
 ///
@@ -406,6 +427,8 @@ pub(super) struct PendingDamage {
     rects: Vec<Rectangle<i32, Physical>>,
     /// Bounding box of every rect once the exact set overflowed.
     bounds: Option<Rectangle<i32, Physical>>,
+    /// Settings that produced the current pixels; `None` until a capture records them.
+    capture_key: Option<CaptureKey>,
 }
 
 /// Whether `outer` contains `inner`.
@@ -451,6 +474,16 @@ impl PendingDamage {
     /// Whether any pending damage intersects any of `regions`.
     pub(super) fn overlaps_any(&self, regions: &[Rectangle<i32, Physical>]) -> bool {
         regions.iter().any(|region| self.overlaps(*region))
+    }
+
+    /// Records the settings the new capture was made with.
+    pub(super) fn set_capture_key(&mut self, scale: f64, blur_percent: u8) {
+        self.capture_key = Some(CaptureKey::new(scale, blur_percent));
+    }
+
+    /// Whether the capture was made with these settings.
+    pub(super) fn capture_key_matches(&self, scale: f64, blur_percent: u8) -> bool {
+        self.capture_key == Some(CaptureKey::new(scale, blur_percent))
     }
 }
 
@@ -1522,6 +1555,7 @@ pub(crate) fn refresh_desktop_backdrop(
     let mut clock = PhaseClock::start();
     let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
     let scale = state.output_scale();
+    let blur_percent = DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     // The cache check comes first: building elements imports textures and allocates, and a
     // steady frame only needs to compare a stamp.
     let cached = DESKTOP_CONSUMERS.with(|consumers| {
@@ -1539,7 +1573,11 @@ pub(crate) fn refresh_desktop_backdrop(
                 let Some(desktop) = decorations.desktop.as_mut() else {
                     return false;
                 };
-                if (desktop.width, desktop.height) != dims {
+                if (desktop.width, desktop.height) != dims
+                    || !desktop
+                        .pending_damage
+                        .capture_key_matches(scale, blur_percent)
+                {
                     return false;
                 }
                 match stamp_matches_damage(
@@ -1615,11 +1653,7 @@ pub(crate) fn refresh_desktop_backdrop(
     clock.split("render");
     let stored = read_reduced(renderer, &mut texture, dims, &mut clock)?;
     state.decorations.borrow_mut().scratch = Some((dims, texture));
-    let blurred = blur_reduced(
-        stored,
-        stored_size(dims),
-        DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed),
-    );
+    let blurred = blur_reduced(stored, stored_size(dims), blur_percent);
     clock.split("blur");
     // Move the stamp into the capture and put the reusable Vec back afterwards: the next cache
     // check clears and refills it, so copying it here was a wasted allocation and memcpy.
@@ -1628,10 +1662,13 @@ pub(crate) fn refresh_desktop_backdrop(
         .iter()
         .map(|entry| (entry.rect, entry.commit))
         .collect();
-    state
-        .decorations
-        .borrow_mut()
-        .set_desktop(dims, commits, blurred);
+    {
+        let mut decorations = state.decorations.borrow_mut();
+        decorations.set_desktop(dims, commits, blurred);
+        if let Some(desktop) = decorations.desktop.as_mut() {
+            desktop.pending_damage.set_capture_key(scale, blur_percent);
+        }
+    }
     DESKTOP_STAMP.with(|slot| *slot.borrow_mut() = stamp);
     DESKTOP_TRACKER.with(|slot| {
         *slot.borrow_mut() = Some((dims, state.output.clone(), tracker));
