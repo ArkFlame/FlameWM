@@ -791,22 +791,42 @@ pub(super) fn execute() -> Result<(), String> {
                 } else {
                     None
                 };
+                // A failed shell tick aborts the loop (the runner propagates the
+                // tick error), so there is no next turn to re-feed the launch
+                // badge. Defer the error past the badge feed/tick below: the
+                // tick may already have flipped a level (e.g. game mode) whose
+                // edge that feed must see in this same turn.
+                let mut tick_error = None;
                 {
                     // One RefCell borrow across the whole shell turn instead of
                     // re-borrowing the loop state for every step.
                     let mut state = tick_state.borrow_mut();
                     state.set_output_pointer(pointer);
-                    state.tick(runtime, &clock_due, &minute_handle)?;
-                    state.sync_polkit(runtime)?;
-                    state.sync_bluetooth(runtime)?;
-                    state.tick_tray(runtime);
-                    // Re-arm from the post-tick state: a just-started request gets its wake now,
-                    // an answered or expired one clears it, so nothing pending means no wake.
-                    tray_wake.set(
-                        tray_wake_host
-                            .as_ref()
-                            .and_then(|host| host.borrow().next_deadline()),
-                    );
+                    match state.tick(runtime, &clock_due, &minute_handle) {
+                        Ok(()) => {
+                            // Sync failures defer like tick failures so a level
+                            // flipped by the successful tick still reaches the
+                            // badge feed below in this same turn.
+                            let sync_result =
+                                state.sync_polkit(runtime).and_then(|()| {
+                                    state.sync_bluetooth(runtime)
+                                });
+                            match sync_result {
+                                Ok(()) => {
+                                    state.tick_tray(runtime);
+                                    // Re-arm from the post-tick state: a just-started request gets its wake now,
+                                    // an answered or expired one clears it, so nothing pending means no wake.
+                                    tray_wake.set(
+                                        tray_wake_host
+                                            .as_ref()
+                                            .and_then(|host| host.borrow().next_deadline()),
+                                    );
+                                }
+                                Err(error) => tick_error = Some(error),
+                            }
+                        }
+                        Err(error) => tick_error = Some(error),
+                    }
                 }
                 let (volume_percent, volume_muted) = {
                     let state = tick_state.borrow();
@@ -1017,6 +1037,9 @@ pub(super) fn execute() -> Result<(), String> {
                         badge_tick.borrow_mut().disabled = true;
                     }
                     _ => {}
+                }
+                if let Some(error) = tick_error {
+                    return Err(error);
                 }
                 Ok(())
             }
