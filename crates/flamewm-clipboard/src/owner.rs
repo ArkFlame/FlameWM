@@ -185,48 +185,60 @@ fn run(
             .collect(),
     };
     let mut pending = Vec::new();
-    loop {
-        // Reap transfers whose requestor stopped deleting chunks before waiting, so a
-        // wedged-but-living window cannot pin one forever. With nothing pending the
-        // wait below blocks indefinitely, exactly as before.
-        let expired = take_expired(&mut pending, Instant::now());
-        if !expired.is_empty() {
-            abort_transfers(&conn, &expired)?;
-        }
-        let wait = next_deadline(&pending).map(|d| d.saturating_duration_since(Instant::now()));
-        let Some(event) = wait_event(&conn, wait)? else {
-            continue;
-        };
-        match event {
-            Event::SelectionClear(e) if e.selection == selection => {
-                // Losing the selection ends the owner: signal every in-flight INCR
-                // requestor the same abort reap sends, instead of dropping
-                // `pending` with the requestor's INCR marker/last chunk in place.
-                // Best effort: the selection is already gone, so a broken
-                // connection must not turn this clean exit into a failure.
-                let _ = abort_transfers(&conn, &pending);
-                return Ok(());
+    // `Ok(true)` is the clean SelectionClear exit, which already aborted `pending`:
+    // aborting again could delete a property a requestor has since reused. Every
+    // other exit (wait/flush failure on a dying connection) drops `pending` here,
+    // so abort best-effort first — the same signal as SelectionClear — instead of
+    // leaving each requestor's INCR marker/last chunk in place until its own
+    // reader deadline (bounded in-tree, unbounded for external requestors).
+    let outcome: Result<bool, String> = (|| {
+        loop {
+            // Reap transfers whose requestor stopped deleting chunks before waiting, so a
+            // wedged-but-living window cannot pin one forever. With nothing pending the
+            // wait below blocks indefinitely, exactly as before.
+            let expired = take_expired(&mut pending, Instant::now());
+            if !expired.is_empty() {
+                abort_transfers(&conn, &expired)?;
             }
-            Event::SelectionRequest(req) if req.selection == selection => {
-                // One bad requestor (vanished window, odd property) is refused alone; it must not end
-                // the owner and drop CLIPBOARD for everyone.
-                if let Err(error) = answer(&conn, &served, &req, &mut pending) {
-                    eprintln!("flamewm: clipboard owner refused a request: {error}");
+            let wait = next_deadline(&pending).map(|d| d.saturating_duration_since(Instant::now()));
+            let Some(event) = wait_event(&conn, wait)? else {
+                continue;
+            };
+            match event {
+                Event::SelectionClear(e) if e.selection == selection => {
+                    // Losing the selection ends the owner: signal every in-flight INCR
+                    // requestor the same abort reap sends, instead of dropping
+                    // `pending` with the requestor's INCR marker/last chunk in place.
+                    // Best effort: the selection is already gone, so a broken
+                    // connection must not turn this clean exit into a failure.
+                    let _ = abort_transfers(&conn, &pending);
+                    return Ok(true);
                 }
-                conn.flush().map_err(err)?;
-            }
-            Event::DestroyNotify(e) => pending.retain(|t| t.window != e.window),
-            Event::PropertyNotify(note) if note.state == Property::DELETE => {
-                if let Err(error) =
-                    send_next_chunk(&conn, served.chunk, &mut pending, note.window, note.atom)
-                {
-                    eprintln!("flamewm: clipboard owner INCR step failed: {error}");
+                Event::SelectionRequest(req) if req.selection == selection => {
+                    // One bad requestor (vanished window, odd property) is refused alone; it must not end
+                    // the owner and drop CLIPBOARD for everyone.
+                    if let Err(error) = answer(&conn, &served, &req, &mut pending) {
+                        eprintln!("flamewm: clipboard owner refused a request: {error}");
+                    }
+                    conn.flush().map_err(err)?;
                 }
-                conn.flush().map_err(err)?;
+                Event::DestroyNotify(e) => pending.retain(|t| t.window != e.window),
+                Event::PropertyNotify(note) if note.state == Property::DELETE => {
+                    if let Err(error) =
+                        send_next_chunk(&conn, served.chunk, &mut pending, note.window, note.atom)
+                    {
+                        eprintln!("flamewm: clipboard owner INCR step failed: {error}");
+                    }
+                    conn.flush().map_err(err)?;
+                }
+                _ => {}
             }
-            _ => {}
         }
+    })();
+    if !matches!(outcome, Ok(true)) {
+        let _ = abort_transfers(&conn, &pending);
     }
+    outcome.map(|_| ())
 }
 
 fn answer(
