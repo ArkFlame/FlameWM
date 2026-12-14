@@ -90,6 +90,19 @@ impl WakeDeadline {
         }
     }
 
+    /// Stores `at` and dirties the reactor cache only on an actual change.
+    ///
+    /// Republishing the same value leaves the cache clean (no rescan); any
+    /// change - earlier, later, or cleared - dirties it, and the next
+    /// `dispatch` recomputes the earliest deadline across all slots before
+    /// parking, so an earlier write is never slept past. Slots are
+    /// `Rc<Cell<..>>`, so writers are confined to the reactor thread: a
+    /// tick runs inside dispatch and the following dispatch observes it;
+    /// no cross-thread wakeup is needed (or possible through this type).
+    /// While the reactor is parked inside `dispatch`, no reactor-thread
+    /// writer can run at all; the callback that sets an earlier deadline
+    /// is itself evidence the wait ended, and the next `dispatch`
+    /// recomputes from the dirty flag before parking again.
     pub fn set(&self, at: Option<Instant>) {
         if self.at.get() != at {
             self.at.set(at);
