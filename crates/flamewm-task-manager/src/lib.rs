@@ -9,7 +9,7 @@ mod ui_state;
 
 use app::Application;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -398,6 +398,13 @@ pub fn run() -> Result<(), String> {
     let wake_queue = Rc::clone(&queue);
     let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let settings_incoming = Rc::clone(&incoming);
+    // Set by the watcher callback the moment a live snapshot is stored. The detached
+    // initial-settings worker may answer after that (its read started earlier, so its
+    // snapshot can be older); the wake drain must then drop the initial result instead
+    // of overwriting the newer live snapshot until the next settings change.
+    let live_settings = Rc::new(Cell::new(false));
+    let live_settings_watcher = Rc::clone(&live_settings);
+    let live_settings_wake = Rc::clone(&live_settings);
     let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
         .ok()
         .map(|signals| {
@@ -408,6 +415,7 @@ pub fn run() -> Result<(), String> {
                     if signals
                         .on_ready(|signal| {
                             if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                live_settings_watcher.set(true);
                                 *settings_incoming.borrow_mut() = Some(snapshot);
                             }
                         })
@@ -507,11 +515,15 @@ pub fn run() -> Result<(), String> {
         move |doc| {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
+            // Drain the initial result even when superseded so it is never reconsidered,
+            // but apply it only if no live watcher snapshot has been stored yet.
             if let Ok(snapshot) = settings_rx.try_recv() {
-                doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
-                app.theme = snapshot;
-                app.theme_dirty = true;
-                changed = true;
+                if !live_settings_wake.get() {
+                    doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                    app.theme = snapshot;
+                    app.theme_dirty = true;
+                    changed = true;
+                }
             }
             if let Some(theme) = incoming.borrow_mut().take() {
                 doc.request_window_backdrop(Some(window_backdrop(&theme)));
