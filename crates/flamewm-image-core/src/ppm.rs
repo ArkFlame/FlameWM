@@ -2,8 +2,8 @@
 
 use crate::{RgbaImage, check_size_limits};
 
-/// Decodes binary PPM (P6), max value 255, single whitespace terminator.
-pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
+/// Header fields plus the offset of the single whitespace terminator after `max`.
+fn parse_header(bytes: &[u8]) -> Result<(u32, u32, u32, usize), String> {
     let mut cursor = 0usize;
     let magic = ppm_token(bytes, &mut cursor)?.ok_or("missing PPM magic")?;
     if magic != b"P6" {
@@ -12,6 +12,18 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let width = parse_u32(ppm_token(bytes, &mut cursor)?, "width")?;
     let height = parse_u32(ppm_token(bytes, &mut cursor)?, "height")?;
     let max = parse_u32(ppm_token(bytes, &mut cursor)?, "max value")?;
+    Ok((width, height, max, cursor))
+}
+
+/// Canvas size from the PPM header alone; `None` when the header does not parse.
+#[must_use]
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    parse_header(bytes).ok().map(|(w, h, _, _)| (w, h))
+}
+
+/// Validates a binary PPM (P6) and returns its packed RGB8 payload slice.
+pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
+    let (width, height, max, mut cursor) = parse_header(bytes)?;
     check_size_limits(width, height)?;
     if max != 255 {
         return Err(format!("PPM max value must be 255, found {max}"));
@@ -31,7 +43,13 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
             bytes.len().saturating_sub(cursor)
         ));
     }
-    RgbaImage::from_rgb8_opaque(width, height, &bytes[cursor..])
+    Ok((width, height, &bytes[cursor..]))
+}
+
+/// Decodes binary PPM (P6), max value 255, single whitespace terminator.
+pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let (width, height, rgb) = decode_rgb(bytes)?;
+    RgbaImage::from_rgb8_opaque(width, height, rgb)
         .ok_or_else(|| "PPM dimensions overflow".to_string())
 }
 

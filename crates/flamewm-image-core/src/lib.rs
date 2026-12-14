@@ -250,6 +250,23 @@ pub fn check_size_limits(width: u32, height: u32) -> Result<(), String> {
         .ok_or_else(|| format!("image dimensions {width}x{height} overflow addressable memory"))
 }
 
+/// Source canvas size read without decoding any pixels, where the format carries
+/// one in its header. `None` when the header does not parse (the decoder then
+/// reports its own error) or, for SVG, when the tree has no intrinsic size.
+/// JPEG/WebP/PNG/GIF/PPM probes stop at header/frame metadata; the SVG probe
+/// parses the tree but allocates no raster.
+#[must_use]
+pub fn header_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u32, u32)> {
+    match format {
+        ImageSourceFormat::Ppm => ppm::header_size(bytes),
+        ImageSourceFormat::Svg => svg::natural_size(bytes).ok(),
+        ImageSourceFormat::Png => png::header_size(bytes),
+        ImageSourceFormat::Webp => webp::header_size(bytes),
+        ImageSourceFormat::Jpeg => jpeg::header_size(bytes).ok(),
+        ImageSourceFormat::Gif => gif_frame::header_size(bytes),
+    }
+}
+
 /// Decodes at natural size. SVG without intrinsic dimensions is rejected.
 pub fn decode_bytes(bytes: &[u8], format: ImageSourceFormat) -> Result<RgbaImage, String> {
     match format {
@@ -266,6 +283,18 @@ pub fn decode_bytes(bytes: &[u8], format: ImageSourceFormat) -> Result<RgbaImage
 }
 
 /// Decodes and scales to an exact target size with the given filter.
+///
+/// The target is gated first, then — for raster formats — the source header is
+/// gated against [`MAX_DECODE_PIXELS`] before any pixel buffer is allocated.
+/// The pinned decoders have no scaled-decode API (tiny-skia PNG, image-webp and
+/// gif always produce the natural raster; zune-jpeg has no downscale-by-factor
+/// decode), so PNG/WebP/GIF still decode at natural size internally; the gate
+/// keeps that transient inside the shared pixel budget instead of whatever the
+/// header claims. JPEG and PPM with [`scale::ScaleFilter::Area`] skip the
+/// natural-size RGBA entirely: the packed RGB is box-scaled straight into the
+/// target (byte-identical for opaque sources), and PPM scales from the input
+/// slice itself. SVG renders directly at the target size and its intrinsic
+/// size is never gated here, since no natural raster is allocated for it.
 pub fn decode_bytes_at(
     bytes: &[u8],
     format: ImageSourceFormat,
@@ -274,7 +303,30 @@ pub fn decode_bytes_at(
     filter: scale::ScaleFilter,
 ) -> Result<RgbaImage, String> {
     check_size_limits(width, height)?;
+    if !matches!(format, ImageSourceFormat::Svg)
+        && let Some((source_width, source_height)) = header_dimensions(bytes, format)
+    {
+        check_size_limits(source_width, source_height)?;
+    }
     match format {
+        ImageSourceFormat::Ppm if filter == scale::ScaleFilter::Area => {
+            let (source_width, source_height, rgb) = ppm::decode_rgb(bytes)?;
+            if (source_width, source_height) == (width, height) {
+                return RgbaImage::from_rgb8_opaque(source_width, source_height, rgb)
+                    .ok_or_else(|| "PPM dimensions overflow".to_string());
+            }
+            scale::scale_rgb_to_rgba_area(rgb, source_width, source_height, width, height)
+                .ok_or_else(|| "requested dimensions overflow".to_string())
+        }
+        ImageSourceFormat::Jpeg if filter == scale::ScaleFilter::Area => {
+            let (source_width, source_height, rgb) = jpeg::decode_rgb(bytes)?;
+            if (source_width, source_height) == (width, height) {
+                return RgbaImage::from_rgb8_opaque(source_width, source_height, &rgb)
+                    .ok_or_else(|| "JPEG pixel buffer does not match its dimensions".to_string());
+            }
+            scale::scale_rgb_to_rgba_area(&rgb, source_width, source_height, width, height)
+                .ok_or_else(|| "requested dimensions overflow".to_string())
+        }
         ImageSourceFormat::Ppm => {
             let natural = ppm::decode(bytes)?;
             scale::scale_rgba(&natural, width, height, filter)
@@ -329,14 +381,14 @@ fn check_source_pixels(width: u32, height: u32, max_source_pixels: u64) -> Resul
 ///
 /// The source is gated on its header before any pixel buffer exists, against `max_source_pixels`
 /// and [`MAX_DECODE_PIXELS`]. A JPEG is decoded to RGB and box-scaled straight into the fitted RGBA,
-/// so its natural-size RGBA is never built. PNG and GIF are gated on their headers, and their
-/// natural decode is then fitted with the same `Area` filter the thumbnail path always used. For
+/// so its natural-size RGBA is never built. PNG, WebP, PPM and GIF are gated on their headers, and
+/// their natural decode is then fitted with the same `Area` filter the thumbnail path always used. For
 /// raster formats the output is the same as `decode_bytes` followed by `scale_rgba(.., ScaleFilter::Area)`;
 /// SVG is rendered directly at the fitted size instead of being rasterised at natural size first.
 ///
 /// Limits of this path: the zune-jpeg, tiny-skia, image-webp and gif decoders used here have no
-/// scaled or row-streaming API, so their natural decode still runs in full. WebP has no header gate
-/// here; its callers gate on the header first.
+/// scaled or row-streaming API, so their natural decode still runs in full; the header gate bounds
+/// that transient to `max_source_pixels` (and [`MAX_DECODE_PIXELS`]) instead of trusting it.
 pub fn decode_rgba_fit(
     bytes: &[u8],
     format: ImageSourceFormat,
@@ -369,6 +421,8 @@ pub fn decode_rgba_fit(
         _ => {
             let header = match format {
                 ImageSourceFormat::Png => png::header_size(bytes),
+                ImageSourceFormat::Webp => webp::header_size(bytes),
+                ImageSourceFormat::Ppm => ppm::header_size(bytes),
                 ImageSourceFormat::Gif => gif_frame::header_size(bytes),
                 _ => None,
             };

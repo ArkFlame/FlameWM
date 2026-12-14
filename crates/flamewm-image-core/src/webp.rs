@@ -4,6 +4,15 @@ use std::io::Cursor;
 
 use crate::{RgbaImage, check_size_limits, expand_rgb_to_rgba_in_place};
 
+/// Canvas size from the WebP header alone (no frame is decoded); `None` when the
+/// bytes do not open as a WebP stream or declare a zero side.
+#[must_use]
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// Decodes the first WebP frame at natural size, preserving alpha when present.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut decoder =
