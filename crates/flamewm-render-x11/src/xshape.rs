@@ -22,7 +22,7 @@ type ShapeRectanglesFn = unsafe extern "C" fn(
     c_int,
     c_int,
     c_int,
-);
+) -> c_int;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -92,8 +92,7 @@ impl XShapeBridge {
     ) -> Result<(), String> {
         let rects = spans_to_rects(clip_spans_iter(spans, clip));
         // SAFETY: `window` is live per the caller contract.
-        unsafe { self.set_rects(window, SHAPE_BOUNDING, &rects) };
-        Ok(())
+        unsafe { self.set_rects(window, SHAPE_BOUNDING, &rects) }
     }
 
     /// Apply an input-region mask. Pass-through surfaces call this with an
@@ -110,8 +109,7 @@ impl XShapeBridge {
     ) -> Result<(), String> {
         if spans.is_empty() {
             // SAFETY: `window` is live per the caller contract.
-            unsafe { self.set_rects(window, SHAPE_INPUT, &[]) };
-            return Ok(());
+            return unsafe { self.set_rects(window, SHAPE_INPUT, &[]) };
         }
         unsafe { self.apply_mask_kind(window, SHAPE_INPUT, spans) }
     }
@@ -127,16 +125,21 @@ impl XShapeBridge {
             return Err("rounded shape mask has no visible rows".to_string());
         }
         // SAFETY: `window` is live per the caller contract.
-        unsafe { self.set_rects(window, kind, &rects) };
-        Ok(())
+        unsafe { self.set_rects(window, kind, &rects) }
     }
 
     /// # Safety
     ///
     /// `window` must be a live X window on this bridge's display.
-    unsafe fn set_rects(&self, window: Window, kind: c_int, rects: &[XRectangle]) {
+    unsafe fn set_rects(
+        &self,
+        window: Window,
+        kind: c_int,
+        rects: &[XRectangle],
+    ) -> Result<(), String> {
         // SAFETY: display is live per `new`; rects is a valid slice for the call.
-        unsafe {
+        // An empty slice is valid: it clears the shape region for `kind`.
+        let status = unsafe {
             (self.shape_rectangles)(
                 self.display,
                 window,
@@ -149,6 +152,7 @@ impl XShapeBridge {
                 SHAPE_YX_SORTED,
             )
         };
+        crate::surface_controller::x_request_checked(status, "XShapeCombineRectangles")
     }
 }
 
