@@ -191,19 +191,22 @@ fn run(
         // wait below blocks indefinitely, exactly as before.
         let expired = take_expired(&mut pending, Instant::now());
         if !expired.is_empty() {
-            for transfer in &expired {
-                // Deleting (not an empty final chunk) is the abort signal: an empty
-                // chunk would look like a complete, silently truncated value.
-                let _ = conn.delete_property(transfer.window, transfer.property);
-            }
-            conn.flush().map_err(err)?;
+            abort_transfers(&conn, &expired)?;
         }
         let wait = next_deadline(&pending).map(|d| d.saturating_duration_since(Instant::now()));
         let Some(event) = wait_event(&conn, wait)? else {
             continue;
         };
         match event {
-            Event::SelectionClear(e) if e.selection == selection => return Ok(()),
+            Event::SelectionClear(e) if e.selection == selection => {
+                // Losing the selection ends the owner: signal every in-flight INCR
+                // requestor the same abort reap sends, instead of dropping
+                // `pending` with the requestor's INCR marker/last chunk in place.
+                // Best effort: the selection is already gone, so a broken
+                // connection must not turn this clean exit into a failure.
+                let _ = abort_transfers(&conn, &pending);
+                return Ok(());
+            }
             Event::SelectionRequest(req) if req.selection == selection => {
                 // One bad requestor (vanished window, odd property) is refused alone; it must not end
                 // the owner and drop CLIPBOARD for everyone.
@@ -347,6 +350,16 @@ fn send_next_chunk(
         pending.swap_remove(i);
     }
     Ok(())
+}
+
+/// Deletes each aborted transfer's property and flushes once. Deleting (not an
+/// empty final chunk) is the abort signal: an empty chunk would look like a
+/// complete, silently truncated value.
+fn abort_transfers(conn: &RustConnection, transfers: &[Transfer]) -> Result<(), String> {
+    for transfer in transfers {
+        let _ = conn.delete_property(transfer.window, transfer.property);
+    }
+    conn.flush().map_err(err)
 }
 
 /// Removes and returns every transfer idle past its deadline at `now`.
