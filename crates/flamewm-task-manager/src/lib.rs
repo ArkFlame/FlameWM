@@ -852,6 +852,12 @@ pub fn run() -> Result<(), String> {
         move |doc| {
             let mut app = wake_window.borrow_mut();
             let mut changed = false;
+            // Set on accept below, but only committed to `sampler_accepted`
+            // after this wake's paint succeeds: the flag must mean "a sample
+            // reached the painted table", not merely "a sample was accepted
+            // into app state". The same-wake disconnect branch below reads
+            // this local, so its stopped/unavailable choice is unchanged.
+            let mut accepted_this_wake = false;
             // Sampler death (a panic mid-run, or any other exit): the retained
             // spawn state holds a snapshot sender, so the snapshot channel
             // never disconnects and cannot signal this. The worker's
@@ -1024,7 +1030,7 @@ pub fn run() -> Result<(), String> {
                     // CPU/memory/network data, so apply-and-lag-detail is the
                     // correct bound in both resize directions.
                     Ok(snapshot) => {
-                        sampler_accepted_wake.set(true);
+                        accepted_this_wake = true;
                         app.accept(snapshot);
                         // A live sample supersedes the stopped/unavailable
                         // notice of a dead or not-yet-started sampler. A
@@ -1048,7 +1054,7 @@ pub fn run() -> Result<(), String> {
                     // sampler that never delivered has no last sample to show,
                     // so it stays "unavailable".
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let stopped = if sampler_accepted_wake.get() {
+                        let stopped = if sampler_accepted_wake.get() || accepted_this_wake {
                             SAMPLER_STOPPED
                         } else {
                             SAMPLER_UNAVAILABLE
@@ -1067,6 +1073,9 @@ pub fn run() -> Result<(), String> {
             }
             if changed {
                 app.paint(doc)?;
+            }
+            if accepted_this_wake {
+                sampler_accepted_wake.set(true);
             }
             Ok(())
         },
