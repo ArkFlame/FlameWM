@@ -193,6 +193,15 @@ pub struct RetainedLayout {
     /// prefix reuse never crosses layout kinds. The bounds/options half makes
     /// any container change invalidate every retained prefix rect.
     stack_state: Option<(bool, Rect, LayoutOptions)>,
+    /// Last grid solve's `(bounds, columns, options, rows)` plus the same
+    /// per-item fingerprints. `rows` is the total row count that solve
+    /// placed (`row_use.len()` after replaying every item), because
+    /// `cell_height = inner_height / rows` is the one quantity through
+    /// which a suffix item can move a prefix rect: `cell_width` depends
+    /// only on bounds/padding/gap/columns, placement is sequential, and
+    /// item measures never resize a cell. `None` after a stack solve or
+    /// invalidation, so prefix reuse never crosses layout kinds.
+    grid_state: Option<(Rect, i32, LayoutOptions, usize)>,
     item_fingerprints: Vec<u64>,
 }
 
@@ -203,6 +212,7 @@ impl RetainedLayout {
             key: None,
             results: Vec::new(),
             stack_state: None,
+            grid_state: None,
             item_fingerprints: Vec::new(),
         }
     }
@@ -217,6 +227,7 @@ impl RetainedLayout {
         self.key = None;
         self.results.clear();
         self.stack_state = None;
+        self.grid_state = None;
         self.item_fingerprints.clear();
     }
 
@@ -299,6 +310,7 @@ impl RetainedLayout {
         self.item_fingerprints
             .extend(stack.items[changed_from..].iter().map(item_fingerprint));
         self.stack_state = Some((horizontal, bounds, options));
+        self.grid_state = None;
         self.key = Some(key);
         &self.results
     }
@@ -306,6 +318,7 @@ impl RetainedLayout {
     fn retain_stack_state(&mut self, stack: &Stack, bounds: Rect, options: LayoutOptions) {
         let horizontal = matches!(stack.direction, StackDirection::Horizontal);
         self.stack_state = Some((horizontal, bounds, options));
+        self.grid_state = None;
         self.item_fingerprints = stack.items.iter().map(item_fingerprint).collect();
     }
 
@@ -381,10 +394,121 @@ impl RetainedLayout {
         if self.key != Some(key) {
             self.results = solve_grid(grid, bounds, columns, options);
             self.key = Some(key);
+            self.retain_grid_state(grid, bounds, columns, options);
         }
-        self.stack_state = None;
-        self.item_fingerprints.clear();
         &self.results
+    }
+
+    /// Incremental counterpart of [`Self::solve_grid`]: `changed_from` is
+    /// the caller's earliest changed item index. Retained rects for
+    /// `items[..changed_from]` are reused in place (no id allocation for
+    /// them) and only the suffix is re-placed, when every condition that
+    /// could move a prefix rect is proven unchanged. Unlike a stack these
+    /// conditions are grid-specific, and they are the only ones needed:
+    /// this solver has no flex/auto track sizing — `cell_width` is a fixed
+    /// function of bounds, padding, gap and columns, placement of an item
+    /// depends only on earlier items (`span`/`visible`), and item measures
+    /// only size a box inside its cell, never the cell. The one coupling
+    /// from suffix to prefix is `cell_height = inner_height / rows`, where
+    /// `rows` counts every placed item, so reuse additionally requires the
+    /// new total row count to equal the retained one. Guards: same
+    /// bounds, columns and options (any container change forces a full
+    /// solve), `columns > 0`, equal per-item fingerprints across the whole
+    /// prefix (so a wrong `changed_from` falls back instead of reusing
+    /// stale rects), and equal total rows. A suffix edit that changes
+    /// spans without changing the row count is therefore safe; one that
+    /// adds or drops a row falls back to a full solve, never a guess.
+    pub fn solve_grid_from(
+        &mut self,
+        generation: u64,
+        grid: &Grid,
+        bounds: Rect,
+        columns: i32,
+        options: LayoutOptions,
+        changed_from: usize,
+    ) -> &[LayoutResult] {
+        let key = LayoutCacheKey::grid(generation, grid, bounds, columns, options);
+        if self.key == Some(key) {
+            return &self.results;
+        }
+        if !self.grid_prefix_reusable(grid, bounds, columns, options, changed_from) {
+            self.solve_grid(generation, grid, bounds, columns, options)
+        } else {
+            // Re-clip the retained prefix under the current bounds, as in
+            // `solve_stack_from`; identical bounds make this idempotent.
+            for result in self.results[..changed_from].iter_mut() {
+                result.clip = if result.visible {
+                    clipped(result.rect, bounds)
+                } else {
+                    Rect::default()
+                };
+            }
+            let (_, _, _, rows) = self.grid_state.expect("guarded by grid_prefix_reusable");
+            let mut row_use = vec![0_i32];
+            for item in &grid.items[..changed_from] {
+                next_placement(item, columns, &mut row_use);
+            }
+            let suffix = solve_grid_from(
+                &grid.items,
+                bounds,
+                columns,
+                options,
+                changed_from,
+                rows,
+                row_use,
+            );
+            self.results.truncate(changed_from);
+            self.results.extend(suffix);
+            self.item_fingerprints.truncate(changed_from);
+            self.item_fingerprints
+                .extend(grid.items[changed_from..].iter().map(item_fingerprint));
+            self.key = Some(key);
+            &self.results
+        }
+    }
+
+    fn retain_grid_state(
+        &mut self,
+        grid: &Grid,
+        bounds: Rect,
+        columns: i32,
+        options: LayoutOptions,
+    ) {
+        self.stack_state = None;
+        self.grid_state = Some((bounds, columns, options, grid_rows(&grid.items, columns)));
+        self.item_fingerprints = grid.items.iter().map(item_fingerprint).collect();
+    }
+
+    fn grid_prefix_reusable(
+        &self,
+        grid: &Grid,
+        bounds: Rect,
+        columns: i32,
+        options: LayoutOptions,
+        changed_from: usize,
+    ) -> bool {
+        if columns <= 0 {
+            return false;
+        }
+        let Some((state_bounds, state_columns, state_options, rows)) = self.grid_state else {
+            return false;
+        };
+        if (state_bounds, state_columns, state_options) != (bounds, columns, options) {
+            return false;
+        }
+        if changed_from > grid.items.len()
+            || changed_from > self.results.len()
+            || self.item_fingerprints.len() != self.results.len()
+        {
+            return false;
+        }
+        if grid_rows(&grid.items, columns) != rows {
+            return false;
+        }
+        grid.items[..changed_from]
+            .iter()
+            .enumerate()
+            .all(|(index, item)| item_fingerprint(item) == self.item_fingerprints[index])
     }
 }
 
@@ -567,6 +691,34 @@ pub fn solve_grid(
     if columns <= 0 {
         return Vec::new();
     }
+    let rows = grid_rows(&grid.items, columns);
+    solve_grid_from(&grid.items, bounds, columns, options, 0, rows, vec![0_i32])
+}
+
+/// Total rows placed by `items` (at least 1), replaying the pure
+/// placement without allocating results or ids. This is the count behind
+/// `cell_height`, so it is the whole suffix-to-prefix coupling in a grid.
+fn grid_rows(items: &[LayoutItem], columns: i32) -> usize {
+    let mut row_use = vec![0_i32];
+    for item in items {
+        next_placement(item, columns, &mut row_use);
+    }
+    row_use.len()
+}
+
+/// `solve_grid` restricted to placing `items[from..]`, given the total
+/// row count `rows` over every item and the placement state after the
+/// first `from` items. `cell_height` is derived from `rows` exactly as a
+/// full solve derives it, so suffix rects match a full solve.
+fn solve_grid_from(
+    items: &[LayoutItem],
+    bounds: Rect,
+    columns: i32,
+    options: LayoutOptions,
+    from: usize,
+    rows: usize,
+    mut row_use: Vec<i32>,
+) -> Vec<LayoutResult> {
     let inner_width = bounds
         .width
         .saturating_sub(options.padding.left)
@@ -579,23 +731,15 @@ pub fn solve_grid(
         .max(0);
     let cell_width =
         (inner_width.saturating_sub((columns - 1).saturating_mul(options.gap)) / columns).max(0);
-
-    // First pass only counts rows, so the items-sized placement buffer is
-    // never allocated; the second pass replays the same pure placement.
-    let mut row_use = vec![0_i32];
-    for item in &grid.items {
-        next_placement(item, columns, &mut row_use);
-    }
-    let rows = i32::try_from(row_use.len()).unwrap_or(i32::MAX);
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
     let cell_height = if rows == 0 {
         0
     } else {
         (inner_height.saturating_sub((rows - 1).saturating_mul(options.gap)) / rows).max(0)
     };
 
-    let mut row_use = vec![0_i32];
-    let mut result = Vec::with_capacity(grid.items.len());
-    for item in &grid.items {
+    let mut result = Vec::with_capacity(items.len() - from);
+    for item in &items[from..] {
         let Some((row, column)) = next_placement(item, columns, &mut row_use) else {
             result.push(LayoutResult {
                 id: item.id.clone(),
