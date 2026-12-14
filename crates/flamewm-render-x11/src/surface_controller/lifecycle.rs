@@ -237,8 +237,9 @@ impl SurfaceController {
         // starts a fresh slide instead of taking the "already shown" path with no animation.
         instance.shown = false;
         instance.slide_drawn = None;
-        // SAFETY: display/window live; a closed popup must not keep a slide clip for its next show.
-        unsafe { instance.app.refresh_shape_mask(&instance.document) };
+        // No shape restore here: every show re-applies the base shape before mapping, and an
+        // unmapped window's mask cannot change, so a full-apply latch stays truthful and a
+        // clipped slide's cleared latch forces the next show to recompute.
         // Immediate close drops any Fade/Lamp overlay without playing it.
         instance.overlay = None;
         // A close mid-flight never reaches the overlay landing that consumes `grab_pending`
