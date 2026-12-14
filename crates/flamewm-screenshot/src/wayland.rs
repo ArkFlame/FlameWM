@@ -328,6 +328,7 @@ impl Screencopy {
                 width,
                 height,
                 rgba: raw,
+                captured_at: Instant::now(),
             })
         });
         keep_larger(&mut self.spare, spare.into_inner());
@@ -648,6 +649,7 @@ fn read_region_with(
         width: rect.w,
         height: rect.h,
         rgba: buf,
+        captured_at: Instant::now(),
     })
 }
 
@@ -967,6 +969,7 @@ mod tests {
                 width,
                 height,
                 rgba: xrgb_to_rgba(&frame, width, height, y_invert).unwrap(),
+                captured_at: Instant::now(),
             };
             for rect in rects {
                 let expected = full.clone().crop(rect).unwrap();
@@ -1031,6 +1034,7 @@ mod tests {
                     width: 5,
                     height: 4,
                     rgba: xrgb_to_rgba(&frame, 5, 4, y_invert).unwrap(),
+                    captured_at: Instant::now(),
                 }
                 .crop(rect)
                 .unwrap();

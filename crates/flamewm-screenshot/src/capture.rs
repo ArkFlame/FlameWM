@@ -895,6 +895,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+            captured_at: Instant::now(),
         };
         assert_eq!(
             image
@@ -919,6 +920,7 @@ mod tests {
             width: 4,
             height: 3,
             rgba: original,
+            captured_at: Instant::now(),
         };
         let cropped = image
             .crop(Rect {
@@ -943,6 +945,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![2, 3, 4, 255],
+            captured_at: Instant::now(),
         };
         let ptr = image.rgba.as_ptr();
         assert_eq!(
@@ -994,6 +997,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![0xef, 0x40, 0x48, 255],
+            captured_at: Instant::now(),
         };
         let mut encoded = Vec::new();
         img.write_png(&mut encoded).unwrap();
@@ -1015,6 +1019,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![0; 4],
+            captured_at: Instant::now(),
         };
         let mut encoded = Vec::new();
         assert!(img.write_png(&mut encoded).is_err());

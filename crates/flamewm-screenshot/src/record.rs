@@ -825,6 +825,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba: vec![value, 0, 0, 255],
+                captured_at: Instant::now(),
             })
         }
     }
@@ -891,6 +892,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba: vec![value, 0, 0, 255],
+                captured_at: Instant::now(),
             })
         }
 
@@ -991,6 +993,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     rgba: vec![left, 0, 0, 255],
+                    captured_at: Instant::now(),
                 })
             }
         }
@@ -1052,6 +1055,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     rgba: vec![self.left, 0, 0, 255],
+                    captured_at: Instant::now(),
                 })
             }
         }
