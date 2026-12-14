@@ -188,14 +188,18 @@ pub fn run() -> Result<(), String> {
                 let _ = settings_wake.write(&[1]);
             }
         });
-    if settings_worker.is_err() {
-        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        if WARNED.set(()).is_ok() {
-            eprintln!(
-                "flamewm-task-manager: settings worker could not start; defaults stay in use"
-            );
+    let settings_worker = match settings_worker {
+        Ok(worker) => Some(worker),
+        Err(_) => {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                eprintln!(
+                    "flamewm-task-manager: settings worker could not start; defaults stay in use"
+                );
+            }
+            None
         }
-    }
+    };
     let (sender, receiver) = mpsc::sync_channel::<model::Snapshot>(1);
     let running = Arc::new(AtomicBool::new(true));
     let active = Arc::clone(&running);
@@ -491,6 +495,7 @@ pub fn run() -> Result<(), String> {
                 changed = true;
             }
             if let Some(theme) = incoming.borrow_mut().take() {
+                doc.request_window_backdrop(Some(window_backdrop(&theme)));
                 app.theme = theme;
                 app.theme_dirty = true;
                 changed = true;
@@ -532,6 +537,17 @@ pub fn run() -> Result<(), String> {
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
                 eprintln!("flamewm-task-manager: sampler worker panicked");
+            }
+        }
+    }
+    // The one-shot settings worker's request carries a 250 ms reply timeout
+    // (`initial_settings`), so joining it here keeps `run()` from returning
+    // while it may still be inside that call against a closing socket.
+    if let Some(worker) = settings_worker {
+        if worker.join().is_err() {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                eprintln!("flamewm-task-manager: settings worker panicked");
             }
         }
     }
