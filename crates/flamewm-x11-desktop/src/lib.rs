@@ -175,24 +175,6 @@ pub struct X11Desktop {
     next_transaction: u64,
     pending_mode: Option<PendingMode>,
     pending_topology: Option<topology::PendingTopology>,
-    catalog: ApplicationCatalogCache,
-}
-
-/// Lazily discovers the application catalog once and reuses it for later launches.
-#[derive(Default)]
-struct ApplicationCatalogCache(std::cell::OnceCell<std::sync::Arc<ApplicationCatalog>>);
-
-impl ApplicationCatalogCache {
-    fn get_or_discover(
-        &self,
-        discover: impl FnOnce() -> FlameResult<std::sync::Arc<ApplicationCatalog>>,
-    ) -> FlameResult<std::sync::Arc<ApplicationCatalog>> {
-        if let Some(catalog) = self.0.get() {
-            return Ok(catalog.clone());
-        }
-        let catalog = discover()?;
-        Ok(self.0.get_or_init(|| catalog).clone())
-    }
 }
 
 impl X11Desktop {
@@ -248,12 +230,11 @@ impl X11Desktop {
             next_transaction: 0,
             pending_mode: None,
             pending_topology: None,
-            catalog: ApplicationCatalogCache::default(),
         })
     }
 
     fn application_catalog(&self) -> FlameResult<std::sync::Arc<ApplicationCatalog>> {
-        self.catalog.get_or_discover(ApplicationCatalog::discover)
+        ApplicationCatalog::discover()
     }
 
     fn atom(&self, name: &str) -> Atom {
@@ -712,41 +693,5 @@ mod window_walk_tests {
         let mut out = Vec::new();
         push_preorder(&children, 1, &mut out);
         assert_eq!(out, vec![(2, 1), (4, 2), (3, 1)]);
-    }
-}
-
-#[cfg(test)]
-mod catalog_cache_tests {
-    use super::*;
-
-    #[test]
-    fn application_catalog_is_discovered_once_and_reused() {
-        let cache = ApplicationCatalogCache::default();
-        let mut calls = 0;
-        let first = cache
-            .get_or_discover(|| {
-                calls += 1;
-                Ok(std::sync::Arc::new(ApplicationCatalog::default()))
-            })
-            .expect("discovered catalog");
-        let second = cache
-            .get_or_discover(|| panic!("cached catalog must not rediscover"))
-            .expect("cached catalog");
-        assert_eq!(calls, 1);
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-    }
-
-    #[test]
-    fn application_catalog_discovery_error_is_reported_not_cached() {
-        let cache = ApplicationCatalogCache::default();
-        let error = cache
-            .get_or_discover(|| Err(FlameError::invalid("no application dirs")))
-            .expect_err("discovery failure must surface");
-        assert!(format!("{error:?}").contains("no application dirs"));
-        assert!(
-            cache
-                .get_or_discover(|| Ok(std::sync::Arc::new(ApplicationCatalog::default())))
-                .is_ok()
-        );
     }
 }
