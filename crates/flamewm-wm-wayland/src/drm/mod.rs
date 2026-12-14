@@ -1938,6 +1938,11 @@ struct SceneCache {
     /// flag), so without this row a flip would leave `sampled_rects` trusted under the new
     /// recording set. Compared exactly, like `layout`.
     flat: bool,
+    /// The shared veil's suppressed lane at build time. No stamp row compares it, and the
+    /// generation fast path re-stamps on an exact-row match, so this lane is the only record
+    /// that survives a deferred build: while it differs from the current suppressed flag the
+    /// cached list's veil element is stale and no splice or deferred draw may trust it.
+    veil_suppressed: bool,
     /// `State` stamp generation at build time (output/dock/flat-glass inputs). `Cell` because
     /// the per-paint verdict reads the cache through `&self` (V25-02g verdict cache) and a
     /// passing exact re-compare refreshes it in place.
@@ -2951,6 +2956,13 @@ impl Drm {
             // below, and the fast-path filter there refuses the pixel splice on a flip.
             state.bump_stamp_generation();
         }
+        // The cached scene's veil lane against the flag just settled: true on the flip paint and
+        // on every paced retry until a build lands, so the defer path below cannot draw the
+        // stale veil while its debt is re-owed with `veil_changed` already false.
+        let veil_stale = self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.veil_suppressed != state.blue_light_veil_suppressed);
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -3005,6 +3017,7 @@ impl Drm {
         // A veil path flip changes the scene element list, so the cached cursor-only scene must be rebuilt.
         let mut scene_dirty = state.take_scene_dirty()
             || veil_changed
+            || veil_stale
             || state.snap_preview.scrub_owed()
             // The rubber band is spliced over its cached slice (`render::ring_plan`). Only a band that
             // appears where the cached scene has no slice needs the full build.
@@ -3072,7 +3085,7 @@ impl Drm {
             // A veil flip changes the shared veil element, which the pixel splice below would
             // otherwise keep from the cached scene even though `scene_dirty` is set (the build
             // is cursor-only when the fast path is used). Refuse and take the full build.
-            .filter(|_| !veil_changed)
+            .filter(|_| !veil_changed && !veil_stale)
             .filter(|&id| {
                 state
                     .layout_outputs
@@ -3479,7 +3492,16 @@ impl Drm {
                 // The full build is the expensive part of a paint: admit it against the rolling
                 // budget, and time the admitted ones so the next window sees their cost.
                 let started = Instant::now();
-                match state.build_budget.admit(started) {
+                // A stale veil lane bypasses the budget: the defer arm would splice the cursor
+                // into the stale scene and draw the wrong veil for a paced cycle, and a veil
+                // flip is rare enough that one over-budget build beats a wrong frame. The build
+                // still records its cost below, so later admissions see the spent time.
+                let admitted = if veil_stale {
+                    Ok(())
+                } else {
+                    state.build_budget.admit(started)
+                };
+                match admitted {
                     Ok(()) => {
                         // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
                         crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
@@ -3526,6 +3548,7 @@ impl Drm {
                             windows: scene_windows_snapshot(state),
                             docks: scene_docks_snapshot(state),
                             flat: render::glass_flat(),
+                            veil_suppressed: state.blue_light_veil_suppressed,
                             generation: Cell::new(state.stamp_generation()),
                             model_revision: Cell::new(state.model.revision()),
                             ring: render::SceneRing {
