@@ -564,28 +564,27 @@ impl ShellLoop {
         self.project_start(runtime)
     }
 
-    /// Selectability of the visible Start rows (`false` for letter headers), slot-aligned.
-    /// Stack buffer bounded by the slot cap: each visible row is one
-    /// `start_program_row_at` lookup, so a keyboard step allocates nothing
-    /// (the projection helper collected the whole visible list first).
+    /// Selectability of the visible Start rows, slot-aligned. Every projection
+    /// row is an application (`ProgramRow::App`, the only variant
+    /// `start_program_row_at` can return), so each visible row is selectable
+    /// by construction and the window derives from one row count. Looking
+    /// each slot up instead re-normalized the query needle once per slot
+    /// (up to `START_APP_SLOT_COUNT` allocations per keyboard step); a
+    /// single count normalizes it once.
     pub(crate) fn start_selectable_window(
         &self,
     ) -> ([bool; async_projection::START_APP_SLOT_COUNT], usize) {
-        let first = self.start_scroll_rows();
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let first = self.start_scroll_rows_for(total);
+        let count = total
+            .saturating_sub(first)
+            .min(async_projection::START_APP_SLOT_COUNT);
         let mut selectable = [false; async_projection::START_APP_SLOT_COUNT];
-        let mut count = 0;
-        for slot in 0..async_projection::START_APP_SLOT_COUNT {
-            let Some(row) = projection::start_program_row_at(
-                &self.start_model,
-                self.start_category,
-                &self.start_query,
-                first + slot,
-            ) else {
-                break;
-            };
-            selectable[slot] = row.is_selectable();
-            count += 1;
-        }
+        selectable[..count].fill(true);
         (selectable, count)
     }
 
@@ -889,7 +888,7 @@ impl ShellLoop {
             self.start_category,
             &self.start_query,
         );
-        let scroll = self.start_scroll_rows();
+        let scroll = self.start_scroll_rows_for(total);
         let visible = total
             .saturating_sub(scroll)
             .min(async_projection::START_APP_SLOT_COUNT);
