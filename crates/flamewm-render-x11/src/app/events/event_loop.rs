@@ -637,7 +637,14 @@ impl X11App {
                         )?;
                         self.mark_input_repaint();
                     }
-                    let hover = self.hit_test(document, motion.x as f32, motion.y as f32);
+                    // A duplicate motion at the same coordinates cannot change the hit result:
+                    // `pointer_pos` is only ever stored together with a hit test of that position,
+                    // and document-driven changes are retested after paint (retest_hover_after_paint).
+                    let hover = if self.pointer_pos == Some((motion.x, motion.y)) {
+                        self.interaction.hover
+                    } else {
+                        self.hit_test(document, motion.x as f32, motion.y as f32)
+                    };
                     let previous_hover = self.interaction.hover;
                     let changed = hover != previous_hover;
                     self.interaction.hover = hover;
