@@ -131,19 +131,52 @@ impl LinuxIntegrationRuntime {
     }
 
     /// Subscribe to native owner/property events.
+    ///
+    /// Each fallible provider is attempted independently, in the original
+    /// order: a failure is logged (error text only) and does not prevent
+    /// later providers from starting. The failed provider keeps its own
+    /// degraded state -- MPRIS arms its backoff reconnect inside its
+    /// `start()`, and a `NetworkManager` that never reached `Started`
+    /// publishes no live snapshot -- and a later `stop()`/`start()` cycle
+    /// retries it. No single provider is essential to startup, so this
+    /// returns `Ok` as long as at least one provider started; `Err` is
+    /// reserved for the (currently unreachable) case where every provider
+    /// failed, preserving the caller's retry-on-error contract.
     pub fn start(&mut self) -> FlameResult<()> {
         if self.started {
             return Ok(());
         }
-        self.network_manager.start()?;
-        self.mpris.start()?;
+        let mut started_any = false;
+        let mut first_error = None;
+        match self.network_manager.start() {
+            Ok(()) => started_any = true,
+            Err(error) => {
+                tracing::warn!("NetworkManager start failed: {error}");
+                first_error = Some(error);
+            }
+        }
+        match self.mpris.start() {
+            Ok(()) => started_any = true,
+            Err(error) => {
+                tracing::warn!("MPRIS start failed: {error}");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
         self.power.start();
+        started_any = true;
         self.power_sysfs.poll(std::time::Instant::now());
         self.power_profiles.start();
         self.brightness.start();
         self.removable_mounts = Some(RemovableMountWorker::start());
-        self.started = true;
-        Ok(())
+        if started_any {
+            self.started = true;
+            return Ok(());
+        }
+        Err(first_error.unwrap_or_else(|| {
+            flamewm_api::FlameError::unavailable("no Linux integration provider started")
+        }))
     }
 
     /// Stop publication and invalidate provider-local generations.
