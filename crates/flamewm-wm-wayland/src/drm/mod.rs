@@ -2958,7 +2958,14 @@ impl Drm {
         }
         // The cached scene's veil lane against the flag just settled: true on the flip paint and
         // on every paced retry until a build lands, so the defer path below cannot draw the
-        // stale veil while its debt is re-owed with `veil_changed` already false.
+        // stale veil while its debt is re-owed with `veil_changed` already false. Only the
+        // suppressed lane is compared, never the intensity value, so an intensity step that
+        // stays on the same lane (both sides suppressed, or both unsuppressed) cannot set
+        // this. The intensity itself has no per-frame cadence: `resolve_at` is binary
+        // (configured intensity inside the schedule window, 0 outside, no interpolation) at
+        // minute granularity, re-evaluated on control bus turns and written only on change,
+        // so lane flips arrive at most at the two daily schedule boundaries plus explicit
+        // user settings changes (V25-02y).
         let veil_stale = self
             .scene
             .as_ref()
@@ -3494,7 +3501,11 @@ impl Drm {
                 let started = Instant::now();
                 // A stale veil lane bypasses the budget refusal: the defer arm would splice the
                 // cursor into the stale scene and draw the wrong veil for a paced cycle, and a
-                // veil flip is rare enough that one over-budget build beats a wrong frame. It
+                // veil flip is rare enough that one over-budget build beats a wrong frame: the
+                // lane changes only when the intensity crosses zero or the hardware-table path
+                // flips, and the intensity source is binary at minute granularity (see the
+                // `veil_stale` derivation above), never a per-frame ramp, so this bypass cannot
+                // fire on consecutive paints from intensity steps alone (V25-02y). It
                 // still goes through `admit` (refusal ignored) so the build takes a window slot
                 // and anchors/resets the window like any other build; skipping `admit` entirely
                 // left cheap bypassed builds uncounted by the count cap and recorded their cost
