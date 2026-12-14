@@ -1161,6 +1161,10 @@ pub(crate) fn build_elements_recorded(
     let mut recorded = SCENE_RUNS
         .with(|slot| slot.borrow_mut().take())
         .unwrap_or_default();
+    // Lock the walk's ordering invariant before the capture-built fallback samplers (element: None)
+    // are appended below: they carry no element index, so only the walk-recorded ones are checked.
+    #[cfg(debug_assertions)]
+    debug_check_walk_samplers(&recorded, out.len());
     // A dock or translucent window keeps its backdrop texture (the scene beneath it) in the decorations.
     // Sites the walk did not note (a capture-built dock) contribute their site rects here, so the
     // sampled verdict stays rect-scoped instead of falling back to whole-scene refusal.
@@ -1191,6 +1195,53 @@ pub(crate) fn build_elements_recorded(
     }
     drop(decorations);
     recorded
+}
+
+/// Debug-only invariant of a completed walk. Samplers are noted in the same front-to-back order as
+/// the elements, so each walk-recorded sampler has a tail index (relative to the cursor slice, like
+/// [`ClientRun`]) in range and nondecreasing. A window sampler is noted right after its client run,
+/// so its owner must have a run containing that index. Runs are indexed by owner id in one pass, so
+/// the check is O(samplers + runs) and does not assume zero-length runs are distinct. Capture-built
+/// fallback samplers are appended with `element: None` after this check, so every sampler seen here
+/// was noted by the walk itself.
+#[cfg(debug_assertions)]
+fn debug_check_walk_samplers(recorded: &SceneRuns, element_len: usize) {
+    let cursor_len = recorded.cursor_len;
+    let tail_len = element_len.saturating_sub(cursor_len);
+    let mut previous = 0;
+    for sampler in &recorded.samplers {
+        let element = sampler
+            .element
+            .expect("a walk-recorded sampler has a tail element index");
+        debug_assert!(
+            element <= tail_len,
+            "sampler element {element} past the scene tail {tail_len}"
+        );
+        debug_assert!(
+            element >= previous,
+            "samplers are recorded front-to-back: {element} after {previous}"
+        );
+        previous = element;
+    }
+    let runs: std::collections::HashMap<_, _> = recorded
+        .runs
+        .iter()
+        .map(|run| (run.id, relative_run(*run, cursor_len)))
+        .collect();
+    for sampler in &recorded.samplers {
+        let (SamplerOwner::Window(id), Some(element)) = (sampler.owner, sampler.element) else {
+            continue;
+        };
+        let run = runs
+            .get(&id)
+            .expect("a window sampler follows its client run");
+        debug_assert!(
+            run.start <= element && element <= run.end,
+            "window sampler {element} outside its run {}..{}",
+            run.start,
+            run.end
+        );
+    }
 }
 
 #[cfg(test)]
