@@ -392,19 +392,33 @@ impl X11App {
                     // last frame at the current size. Otherwise a retained scene can predate a size
                     // or document change (a shrink), so the last Expose of a run relayouts and
                     // repaints. Coalesce counts.
-                    // Latch the Full repaint instead of painting per run: a drained batch of Expose
-                    // runs paints once at the queue-empty point below. mark_full keeps damage
-                    // pending, so the reactor wait stays at zero until that paint consumes it.
-                    if unsafe { event.xexpose.count } == 0 {
+                    // Latch the repaint instead of painting per run: a drained batch of Expose
+                    // runs paints once at the queue-empty point below. Every Expose rect is merged
+                    // (the batch may split one area into several events), and mark_dirty keeps
+                    // damage pending, so the reactor wait stays at zero until that paint consumes it.
+                    if unsafe { event.xexpose.count } == 0 && self.visibility_fully_obscured {
                         // An Expose means pixels are visible again: clear a stale fully-obscured flag
                         // so a paint gated by a lost VisibilityNotify cannot freeze the window.
-                        if self.visibility_fully_obscured {
-                            self.update_obscured(false, self.state_hidden);
-                            self.mark_full();
-                        }
-                        if !self.exposure_restored_by_background() {
-                            self.mark_full();
-                        }
+                        self.update_obscured(false, self.state_hidden);
+                        self.mark_full();
+                    }
+                    if !self.exposure_restored_by_background() {
+                        // SAFETY: type_ selects the XExposeEvent variant of the union.
+                        let (x, y, width, height) = unsafe {
+                            (
+                                event.xexpose.x,
+                                event.xexpose.y,
+                                event.xexpose.width,
+                                event.xexpose.height,
+                            )
+                        };
+                        let rect = Rect::new(x as f32, y as f32, width as f32, height as f32);
+                        self.pending_expose = Some(
+                            self.pending_expose
+                                .unwrap_or(SurfaceDamage::None)
+                                .merge(SurfaceDamage::Region(rect)),
+                        );
+                        self.mark_dirty(SurfaceDamage::Region(rect));
                     }
                 }
                 VISIBILITY_NOTIFY => {

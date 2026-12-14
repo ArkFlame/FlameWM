@@ -1,6 +1,6 @@
 use super::scroll::is_scroll_container;
 use super::*;
-use flamewm_render_core::{ScrollDelta, reveal_delta};
+use flamewm_render_core::{LayoutChange, ScrollDelta, reveal_delta};
 
 impl X11App {
     /// Mark damage without painting: merged (max coverage) latch consumed
@@ -86,7 +86,7 @@ impl X11App {
             && !overlay_role
     }
 
-    /// Paint only when damage is latched or the document revision moved
+    /// Paint only when damage is latched or the document mark moved
     /// past the retained cache; otherwise skip the frame.
     pub(crate) unsafe fn redraw_if_dirty(
         &mut self,
@@ -99,18 +99,20 @@ impl X11App {
         let explicit_full = matches!(self.pending_damage, SurfaceDamage::Full);
         self.pending_damage = self.pending_damage.merge(doc_damage);
         let input = std::mem::take(&mut self.input_repaint);
-        // Paint staleness follows the paint revision: color edits must repaint even when
-        // retained layout is reused.
+        // Paint staleness follows the canonical change mark: any tracked change (paint-only
+        // included) invalidates the retained paint, while an unchanged mark may reuse it.
+        // Font-only changes classify as Structure here even when the revision did not move, a
+        // conservative repaint the old revision equality skipped.
         let stale = self
             .cached_paint
             .as_ref()
-            .is_none_or(|cached| cached.revision != document.revision());
+            .is_none_or(|cached| document.change_since(cached.mark) != LayoutChange::Unchanged);
         if self.pending_damage.is_empty() && !stale && !input {
             return Ok(false);
         }
         if self.paint_gated_by_visibility() {
             // Covered or hidden: skip the paint but keep every latch (pending damage, the Full
-            // request, the stale revision and the input flag). The uncover handler in
+            // request, the stale mark and the input flag). The uncover handler in
             // event_loop.rs marks Full, so the next paint after uncover repaints the whole scene.
             self.input_repaint = input;
             return Ok(false);
@@ -119,7 +121,7 @@ impl X11App {
             self.region_force_full = true;
         }
         // Skipping an unchanged scene is only allowed when input was the sole cause. A document
-        // revision bump or latched damage always repaints: the command list can compare equal while
+        // mark change or latched damage always repaints: the command list can compare equal while
         // the pixels behind a retained asset changed.
         let input_only = input && !stale && !explicit_full && self.pending_damage.is_empty();
         self.skip_eligible = input_only;

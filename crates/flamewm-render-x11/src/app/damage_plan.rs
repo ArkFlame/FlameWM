@@ -58,6 +58,17 @@ pub(crate) enum RedrawPlan {
     Skip,
 }
 
+/// Outcome of the latched Expose rectangles for one redraw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExposePlan {
+    /// Nothing latched: the normal damage plan decides.
+    Absent,
+    /// Paint exactly these device rects over the restored backdrop.
+    Regions(Vec<PixelRegion>),
+    /// No exact rect repaint is provable: take the Full path.
+    Full,
+}
+
 #[cfg(test)]
 /// Everything besides the damage that must be unchanged for a region repaint to be
 /// equivalent to a full one.
@@ -108,6 +119,63 @@ pub(crate) fn pixel_region(rect: Rect, viewport: (u32, u32)) -> Option<PixelRegi
         width: (x1 - x0) as u32,
         height: (y1 - y0) as u32,
     })
+}
+
+/// Exact device rects for latched Expose damage, clipped to the viewport. `SurfaceDamage::merge`
+/// already unions overlapping or touching rects, so the result is disjoint and the painter's
+/// overlap guard is never triggered by Expose input.
+pub(crate) fn expose_regions(damage: SurfaceDamage, viewport: (u32, u32)) -> Vec<PixelRegion> {
+    match damage {
+        SurfaceDamage::None => Vec::new(),
+        SurfaceDamage::Region(rect) => pixel_region(rect, viewport).into_iter().collect(),
+        SurfaceDamage::Regions(regions) => regions
+            .as_slice()
+            .iter()
+            .filter_map(|rect| pixel_region(*rect, viewport))
+            .collect(),
+        // The event loop never latches a Full expose; there are no exact rects to paint.
+        SurfaceDamage::Full => Vec::new(),
+    }
+}
+
+/// Smallest region covering every rect, for the `RedrawPlan::Region` bounds of an Expose paint.
+pub(crate) fn bounding_region(regions: &[PixelRegion]) -> Option<PixelRegion> {
+    regions
+        .iter()
+        .copied()
+        .reduce(|union, region| merge_region(Some(union), region))
+}
+
+/// Chooses the Expose repaint. `scene_identical` is true only when the rebuilt command list is
+/// known equal to the backbuffer (a retained-paint cache hit); `base_valid` is the planning base
+/// latch and `region_enabled` the surface's region-paint opt-in. Anything not provably exact is
+/// `Full`: an Expose rect is repainted by replaying every content command over the restored
+/// backdrop, which equals a Full paint of that rect only when the rest of the frame is current.
+pub(crate) fn plan_expose_paint(
+    damage: SurfaceDamage,
+    viewport: (u32, u32),
+    base_valid: bool,
+    full_latched: bool,
+    scene_identical: bool,
+    region_enabled: bool,
+) -> ExposePlan {
+    if damage.is_empty() {
+        return ExposePlan::Absent;
+    }
+    if matches!(damage, SurfaceDamage::Full)
+        || !base_valid
+        || full_latched
+        || !scene_identical
+        || !region_enabled
+    {
+        return ExposePlan::Full;
+    }
+    let regions = expose_regions(damage, viewport);
+    if regions.is_empty() {
+        // Clipped away entirely: nothing visible to repaint.
+        return ExposePlan::Absent;
+    }
+    ExposePlan::Regions(regions)
 }
 
 /// Per-redraw counters: the cost model for the Full and Region paths.

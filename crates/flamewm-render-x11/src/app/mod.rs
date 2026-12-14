@@ -9,8 +9,8 @@ use flamewm_api::graphics::{
     DisplayProtocol, GraphicsProvider, choose_provider, provider_request, provider_request_variable,
 };
 use flamewm_render_core::{
-    ActionEvent, ActionPhase, Color, CursorKind, InteractionState, LayoutEngine, LayoutResult,
-    PaintCommand, PointerButton, Rect, RuntimeDocument, SurfaceDamage,
+    ActionEvent, ActionPhase, ChangeMark, Color, CursorKind, InteractionState, LayoutEngine,
+    LayoutResult, PaintCommand, PointerButton, Rect, RuntimeDocument, SurfaceDamage,
     build_paint_commands_with_scroll,
 };
 
@@ -93,17 +93,17 @@ struct CachedImage {
     bytes: usize,
 }
 
-/// Retained paint cache entry: commands rendered once per layout
-/// revision; frames borrow without cloning.
-/// Inputs that determine retained layout geometry. Paint-only edits (colors) keep
-/// `layout_revision` and the font stamp unchanged, so they reuse layout; size, scale, fonts
-/// or any layout edit do not. The font stamp covers the family setters, which bump neither
-/// revision (`set_ui_font_family` bumps nothing, `set_text_family` is paint-only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Retained paint cache entry: commands rendered once per document mark;
+/// frames borrow without cloning.
+/// Inputs that determine retained layout geometry. The canonical document `ChangeMark`
+/// classifies since-capture mutations through `RuntimeDocument::change_since`: paint-only
+/// edits (colors) stay layout-equal, isolated geometry moves only advance geometry, and
+/// layout or font changes force a full compute. The font stamp covers the family setters,
+/// which bump neither revision (`set_ui_font_family` bumps nothing, `set_text_family` is
+/// paint-only).
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct LayoutKey {
-    pub(crate) layout_revision: u64,
-    /// Isolated geometry moves: the retained layout is patched in place, not recomputed.
-    pub(crate) geometry_revision: u64,
+    pub(crate) mark: ChangeMark,
     pub(crate) viewport: (u32, u32),
     pub(crate) scale_bits: u32,
     /// `RuntimeDocument::font_layout_stamp` over the live font inputs at capture time.
@@ -115,7 +115,7 @@ pub(crate) struct CachedPaint {
     pub(crate) commands: Vec<PaintCommand>,
     /// Contiguous node output ranges; equal generations with equal shapes emit identical commands.
     pub(crate) spans: Vec<super::scroll::Span>,
-    pub(crate) revision: u64,
+    pub(crate) mark: ChangeMark,
     pub(crate) interaction: InteractionState,
     pub(crate) scroll_fingerprint: u64,
 }
@@ -372,8 +372,8 @@ pub(crate) struct X11App {
     pub(crate) gc_clip: Option<Option<(i16, i16, u16, u16)>>,
     pub(crate) range_drag: Option<(u32, f32, f32, f32, f32)>,
     pub(crate) interaction: InteractionState,
-    /// Retained layout+paint cache: reuse while (revision, viewport,
-    /// interaction, scroll fingerprint) is unchanged. No frame clones.
+    /// Retained layout+paint cache: reuse while the document mark, viewport,
+    /// interaction and scroll fingerprint are unchanged. No frame clones.
     pub(crate) layout: Option<LayoutResult>,
     pub(crate) cached_paint: Option<CachedPaint>,
     /// Per-node paint memo behind `cached_paint`; re-emits only nodes whose inputs changed.
@@ -395,6 +395,10 @@ pub(crate) struct X11App {
     /// command list but rarely its geometry, so the spans and XShape request are kept.
     pub(crate) coverage_mask: RefCell<CoverageMaskCache>,
     pub(crate) pending_damage: SurfaceDamage,
+    /// Expose rectangles latched since the last redraw, merged like damage. Consumed once by
+    /// `redraw`: painted as exact rects over the restored backdrop when the planning base is
+    /// valid, otherwise folded into a Full repaint.
+    pub(crate) pending_expose: Option<SurfaceDamage>,
     /// Region painting for the opaque subset. **Opt-in** (`FLAMEWM_RENDER_REGION=1`): the live path
     /// paints Full, plus `RedrawPlan::Skip` when nothing changed. The incremental path is not safe
     /// for real content yet — Xft has no XRender clip, so text is cropped by hand, and a stale region
@@ -947,6 +951,7 @@ impl X11App {
             static_shape_applied: std::cell::Cell::new(None),
             coverage_mask: RefCell::new(CoverageMaskCache::default()),
             pending_damage: SurfaceDamage::Full,
+            pending_expose: None,
             // Region paint: opt-in through `FLAMEWM_RENDER_REGION` (see `region_paint_enabled`),
             // and on by default for the desktop (a moving marquee otherwise repaints the whole
             // wallpaper), menus (a hover change touches one row) and the dock (a hover-scale write

@@ -32,7 +32,7 @@ use super::damage_plan::{
     tile_damage_enabled, tile_damage_env_override, tile_damage_strips_into,
 };
 
-use flamewm_render_core::{ImageTreatment, PaintCommand};
+use flamewm_render_core::{ImageTreatment, LayoutChange, PaintCommand};
 
 fn desktop_tile_damage_enabled(role: X11WindowRole, override_value: Option<&str>) -> bool {
     role == X11WindowRole::Desktop && tile_damage_enabled(true, override_value)
@@ -234,8 +234,7 @@ impl X11App {
         let scale = document.ui_scale();
         document.set_live_viewport((self.width as f32 / scale, self.height as f32 / scale));
         let layout_key = LayoutKey {
-            layout_revision: document.layout_revision(),
-            geometry_revision: document.geometry_revision(),
+            mark: document.change_mark(),
             viewport: (self.width, self.height),
             scale_bits: scale.to_bits(),
             font_stamp: document.font_layout_stamp(),
@@ -245,22 +244,29 @@ impl X11App {
         // relayout here: the retained layout would otherwise keep the old hover geometry.
         let hover_relayout = self.cached_layout_hover != self.interaction.hover
             && document.hover_moves_layout(self.cached_layout_hover, self.interaction.hover);
-        let reuse_layout =
-            self.layout.is_some() && self.cached_layout_key == Some(layout_key) && !hover_relayout;
+        // A viewport, scale or font-stamp change invalidates the retained layout even when the
+        // document counters did not move, so fold it into the canonical classification.
+        let layout_change = previous_key.map_or(LayoutChange::Structure, |key| {
+            if key.viewport != layout_key.viewport
+                || key.scale_bits != layout_key.scale_bits
+                || key.font_stamp != layout_key.font_stamp
+            {
+                LayoutChange::Structure
+            } else {
+                document.change_since(key.mark)
+            }
+        });
+        let reuse_layout = self.layout.is_some()
+            && matches!(layout_change, LayoutChange::Paint | LayoutChange::Unchanged)
+            && !hover_relayout;
         if !reuse_layout {
-            // Same viewport, scale and layout revision: only isolated geometry moved since the
+            // Same viewport, scale and font stamp: only isolated geometry moved since the
             // retained layout, so patch its boxes in place. Otherwise recompute and fit scrolls.
             // A hover relayout never patches: `patch_layout` with no pending geometry reports
             // success and would keep the stale hover boxes.
             // A font change goes straight to a full compute: patching would refuse on the exact
             // snapshot check, but the stamp says so here without the refused-patch side effects.
-            let same_base = !hover_relayout
-                && previous_key.is_some_and(|key| {
-                    key.layout_revision == layout_key.layout_revision
-                        && key.viewport == layout_key.viewport
-                        && key.scale_bits == layout_key.scale_bits
-                        && key.font_stamp == layout_key.font_stamp
-                });
+            let same_base = !hover_relayout && layout_change == LayoutChange::Geometry;
             // Layout widths are measured by this surface's Xft backend (same measure as paint).
             self.ensure_xft();
             let interaction = self.interaction;
@@ -297,7 +303,7 @@ impl X11App {
         let paint_guard = flamewm_profiler::start("render.paint");
         let scroll_fp = scroll_fingerprint(document);
         let cache_valid = self.cached_paint.as_ref().is_some_and(|cached| {
-            cached.revision == document.revision()
+            document.change_since(cached.mark) == LayoutChange::Unchanged
                 && cached.interaction == self.interaction
                 && cached.scroll_fingerprint == scroll_fp
                 && reuse_layout
@@ -315,10 +321,14 @@ impl X11App {
             self.interaction.active,
         );
         let force_full = std::mem::take(&mut self.region_force_full) || gesture_ended;
-        // The Expose latch (`region_base_valid`) is consumed here and rewritten at finish, exactly as
-        // before. Planning reads its own latch, which stays valid across Region frames.
+        // The Expose fast-path latch (`region_base_valid`) is consumed here and rewritten at finish,
+        // exactly as before. Planning reads its own latch, which stays valid across Region frames.
         std::mem::take(&mut self.region_base_valid);
         let base_valid = std::mem::take(&mut self.region_plan_base_valid);
+        // Expose rectangles latched since the last redraw. They are not document damage: the
+        // scene is unchanged, so they are consumed once and either repainted exactly or folded
+        // into the Full path below.
+        let expose = self.pending_expose.take().unwrap_or(SurfaceDamage::None);
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
         // Scratch buffers from the previous redraw: taken here, cleared by the `_into` fills, and handed
@@ -590,10 +600,32 @@ impl X11App {
             self.cached_paint = Some(CachedPaint {
                 commands: fresh,
                 spans,
-                revision: document.revision(),
+                mark: document.change_mark(),
                 interaction: self.interaction,
                 scroll_fingerprint: scroll_fp,
             });
+        }
+        // Expose has no document change of its own: when the retained scene is still the backbuffer
+        // (cache hit) and the planning base is valid, repaint exactly the exposed rects over the
+        // restored backdrop. Anything less certain keeps the Full path, which repaints every pixel.
+        let mut expose_exact = false;
+        match super::damage_plan::plan_expose_paint(
+            expose,
+            (self.width, self.height),
+            base_valid,
+            force_full,
+            cache_valid,
+            self.region_paint,
+        ) {
+            super::damage_plan::ExposePlan::Absent => {}
+            super::damage_plan::ExposePlan::Full => plan = RedrawPlan::Full,
+            super::damage_plan::ExposePlan::Regions(regions) => {
+                if let Some(bounds) = super::damage_plan::bounding_region(&regions) {
+                    plan = RedrawPlan::Region(bounds);
+                    strips = regions;
+                    expose_exact = true;
+                }
+            }
         }
         drop(paint_guard);
         // The rebuilt scene is identical to the one already in the backbuffer, so there is nothing to
@@ -615,7 +647,11 @@ impl X11App {
         if let RedrawPlan::Region(region) = plan {
             // Real base freshness, real command count and the frame role feed the §8.6 cost model;
             // it keeps precise rings, merges them, or sends the frame to the full painter.
-            let paint_plan = if interaction_only {
+            let paint_plan = if expose_exact {
+                // The Expose planner proved the base current and the scene identical: these are
+                // the exact exposed rects, each restored and replayed in full by the painter.
+                DamagePaintPlan::Regions(strips)
+            } else if interaction_only {
                 // `plan_region_paint` (or the gated span path above) proved this frame safe for
                 // region paint: viewport/backdrops unchanged, not full-latched, base valid and
                 // the diff local. Re-running the cost model here only second-guesses that proof,
