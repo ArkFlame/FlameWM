@@ -26,7 +26,7 @@ use flamewm_explorer::jobs::{
     self, CancellationToken, Conflict, JobId, JobState, TransferSink, Undo,
 };
 use flamewm_explorer::progress::{self, Snapshot};
-use flamewm_explorer::remote::{self, CopyEvent};
+use flamewm_explorer::remote::{self, CopyEvent, RemoteOps};
 use flamewm_explorer::scroll::{self, Resize, ResizeGate, RowGlide};
 use flamewm_explorer::thumbs::{self, Lookup, THUMB_SIZE, ThumbKey, Thumbnails};
 use flamewm_explorer::view::{self, Column, ColumnSort};
@@ -454,21 +454,26 @@ enum WorkerResult {
 }
 /// Runs one remote operation on the file worker and reports it through the same result paths as local work.
 fn remote_job(fs: &RemoteFs, op: RemoteOp, wake: &mut UnixStream, result: &Sender<WorkerResult>) {
+    // One cancellable wrapper per job: the token starts fresh (and is renewed explicitly,
+    // since a cancelled wrapper stays cancelled until renewed) so every blocking call below
+    // goes through the cancel-aware remote entry points.
+    let ops = remote::CancellableRemoteOps::new(fs.clone());
+    ops.renew_cancel();
     match op {
         RemoteOp::NewFolder { parent } => {
-            let done = remote::new_folder(fs, &parent)
+            let done = remote::new_folder(&ops, &parent)
                 .map(|name| format!("Created {name}"))
                 .map_err(|e| remote::describe(&e));
             send_wake(wake, result, WorkerResult::Completed(done));
         }
         RemoteOp::Rename { from, to } => {
-            let done = remote::rename_item(fs, &from, &to)
+            let done = remote::rename_item(&ops, &from, &to)
                 .map(|()| "Renamed".to_owned())
                 .map_err(|e| remote::describe(&e));
             send_wake(wake, result, WorkerResult::Completed(done));
         }
         RemoteOp::Delete { urls } => {
-            let report = remote::delete_items(fs, &urls);
+            let report = remote::delete_items(&ops, &urls);
             send_wake(
                 wake,
                 result,
@@ -491,7 +496,7 @@ fn remote_job(fs: &RemoteFs, op: RemoteOp, wake: &mut UnixStream, result: &Sende
             );
             let report = run_transfer(&mut reporter, &cancel, |reporter| {
                 remote::copy_items(
-                    fs,
+                    &ops,
                     &sources,
                     &directory,
                     &cancel,
