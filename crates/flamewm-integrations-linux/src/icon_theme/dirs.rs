@@ -69,7 +69,18 @@ impl IconDir {
                     req.saturating_sub(hi)
                 }
             }
-            IconDirType::Threshold => prefer_at_least(req, nominal),
+            IconDirType::Threshold => {
+                // Freedesktop spec: within +/-Threshold (scaled to physical
+                // pixels) of the nominal size the distance is 0 (exact).
+                // Outside the band, keep the prefer-at-least tiers above and
+                // charge only the excess beyond the band.
+                let band = u64::from(self.threshold) * u64::from(self.scale.max(1));
+                if nominal.abs_diff(req) <= band {
+                    0
+                } else {
+                    prefer_at_least(req, nominal).saturating_sub(band)
+                }
+            }
         }
     }
 }
