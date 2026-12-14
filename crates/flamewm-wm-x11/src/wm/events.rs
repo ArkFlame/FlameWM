@@ -7,6 +7,12 @@ thread_local! {
     /// One publish writes both `_NET_NUMBER_OF_DESKTOPS` and `_NET_DESKTOP_NAMES`,
     /// so the pair reconciles once at the batch boundary.
     static WORKSPACE_METADATA_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Last `_NET_WM_WINDOW_TYPE` list observed per managed client, seeded at map
+    /// time; a `PropertyNotify` whose fresh read equals it skips the snapshot
+    /// invalidation. Entries are dropped on `DestroyNotify` in this file.
+    static NET_WM_WINDOW_TYPE_CACHE: std::cell::RefCell<
+        std::collections::HashMap<Window, Vec<Atom>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
@@ -36,6 +42,9 @@ impl<C: Connection> Wm<'_, C> {
             Event::MapRequest(event) => self.handle_map_request(event)?,
             Event::ConfigureRequest(event) => self.handle_configure_request(event)?,
             Event::DestroyNotify(event) => {
+                NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
+                    cache.borrow_mut().remove(&event.window);
+                });
                 self.popup_windows.remove(&event.window);
                 if self.dock_struts.remove(&event.window).is_some() {
                     self.changes.panels = true;
@@ -524,6 +533,9 @@ impl<C: Connection> Wm<'_, C> {
             .value32()
             .map_or_else(Vec::new, Iterator::collect);
         let geometry = geometry_cookie.reply()?;
+        NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
+            cache.borrow_mut().insert(event.window, types.clone());
+        });
         let kind = classify(&self.atoms, &types, override_redirect);
         match kind {
             WindowKind::Popup => {
@@ -662,18 +674,23 @@ impl<C: Connection> Wm<'_, C> {
             // ignored by the hook; the source's typed read stays authoritative.
             if atom == self.atoms.session_locked {
                 let locked_now = self.read_typed_root_cardinal(window, atom) == Some(1);
-                // Cached for resource facts so snapshot emits never round-trip to the server.
-                self.session_locked = Some(locked_now);
-                self.switcher_thumbs.on_root_lock_property(
-                    window,
-                    atom,
-                    window,
-                    self.atoms.session_locked,
-                    || locked_now,
-                );
-                // The lock engaged: an open switcher closes without a target.
-                if locked_now && self.switcher.is_open() {
-                    self.switcher_cancel()?;
+                // The fresh read stays authoritative, but an unchanged value is
+                // not a transition: skip the thumbnail hook and the switcher
+                // cancel. Seeding at manage time counts as already observed.
+                if self.session_locked != Some(locked_now) {
+                    // Cached for resource facts so snapshot emits never round-trip.
+                    self.session_locked = Some(locked_now);
+                    self.switcher_thumbs.on_root_lock_property(
+                        window,
+                        atom,
+                        window,
+                        self.atoms.session_locked,
+                        || locked_now,
+                    );
+                    // The lock engaged: an open switcher closes without a target.
+                    if locked_now && self.switcher.is_open() {
+                        self.switcher_cancel()?;
+                    }
                 }
             }
             if atom == self.atoms.net_current_desktop {
@@ -719,11 +736,35 @@ impl<C: Connection> Wm<'_, C> {
         {
             return self.refresh_decoration(window);
         }
-        if (atom == self.atoms.net_wm_state || atom == self.atoms.net_wm_window_type)
-            && self.clients.contains_key(&window)
-        {
-            // The snapshot reads skip-taskbar and attention from these properties.
-            self.mark_windows();
+        if atom == self.atoms.net_wm_state && self.clients.contains_key(&window) {
+            // The fresh read stays authoritative (an external write updates the
+            // WM copy below); the snapshot reads skip-taskbar and attention
+            // from this property, so only an actual change invalidates it.
+            let fresh = self.read_net_wm_state(window)?;
+            let unchanged = self
+                .net_wm_state_cache
+                .borrow()
+                .get(&window)
+                .is_some_and(|cached| cached == &fresh);
+            if !unchanged {
+                self.store_net_wm_state(window, fresh);
+                self.mark_windows();
+            }
+        }
+        if atom == self.atoms.net_wm_window_type && self.clients.contains_key(&window) {
+            let fresh = self.window_types(window)?;
+            let unchanged = NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .get(&window)
+                    .is_some_and(|cached| cached == &fresh)
+            });
+            if !unchanged {
+                NET_WM_WINDOW_TYPE_CACHE.with(|cache| {
+                    cache.borrow_mut().insert(window, fresh);
+                });
+                self.mark_windows();
+            }
         }
         let Some(client_id) = self.client_for(window) else {
             return Ok(());
