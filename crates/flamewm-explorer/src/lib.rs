@@ -280,6 +280,10 @@ pub struct Tab {
     /// True while a load started from an empty listing paints streamed batches. A live refresh keeps
     /// the rows on screen and applies one diff when the complete listing lands.
     pub streaming: bool,
+    /// True when `entries` is known to be in the current display order. A streamed chunk clears it
+    /// (the UI restores it when the chunk provably continues the order) and one full sort at the end
+    /// of the listing sets it again.
+    pub sorted: bool,
     /// Bumped by every entries mutation; with the query it keys `filter_cache`.
     revision: u64,
     filter_cache: RefCell<Option<FilterIndex>>,
@@ -290,15 +294,15 @@ pub struct Tab {
     pub band_epoch: u64,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
         Self { history:self.history.clone(), cursor:self.cursor, ..Self::new(self.path().to_path_buf()) }
     }
     /// Replaces the listing; the filtered-count cache is invalidated.
-    pub fn set_entries(&mut self, items: Vec<Entry>) { self.entries=items; self.revision+=1; }
-    pub fn extend_entries(&mut self, items: Vec<Entry>) { self.entries.extend(items); self.revision+=1; }
+    pub fn set_entries(&mut self, items: Vec<Entry>) { self.entries=items; self.sorted=false; self.revision+=1; }
+    pub fn extend_entries(&mut self, items: Vec<Entry>) { self.entries.extend(items); self.sorted=false; self.revision+=1; }
     /// Installs facts the worker filled for rows of this listing. A `(index, row)` lands on its index
     /// when the path still matches; rows that moved since the batch was cut are found by path in one pass.
     pub fn apply_facts(&mut self, facts: Vec<(usize, Entry)>) -> bool {
@@ -337,13 +341,16 @@ impl Tab {
             }
         }
         if applied {
+            if sort_key_changed {
+                self.sorted=false;
+            }
             self.revision+=1;
         }
         sort_key_changed
     }
-    pub fn clear_entries(&mut self) { self.entries.clear(); self.revision+=1; }
+    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.revision+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
-    pub fn release_entries(&mut self) { self.entries=Vec::new(); self.revision+=1; }
+    pub fn release_entries(&mut self) { self.entries=Vec::new(); self.sorted=true; self.revision+=1; }
     /// Applies a complete, already sorted listing onto the rows a tab already shows. Rows are matched
     /// by path (their stable id), so the common watcher event — nothing changed — keeps every `Entry`,
     /// the revision and the projection caches keyed on it (row labels, thumbnail pass). Only added,
@@ -697,6 +704,7 @@ impl Tab {
     /// and every cached index (filter and path) is rebuilt on its next use.
     pub fn sort_entries(&mut self, sort: view::ColumnSort) {
         view::sort_entries(&mut self.entries, sort);
+        self.sorted=true;
         self.revision+=1;
     }
 }

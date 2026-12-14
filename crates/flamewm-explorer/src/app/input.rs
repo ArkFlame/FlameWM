@@ -1186,8 +1186,12 @@ impl ExplorerApp {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
                     let tab = self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries, self.column_sort) {
-                        tab.sort_entries(self.column_sort);
+                    if !tab.sorted {
+                        if view::is_sorted_by(&tab.entries, self.column_sort) {
+                            tab.sorted = true;
+                        } else {
+                            tab.sort_entries(self.column_sort);
+                        }
                     }
                 }
                 if let Some(kind) = refused
@@ -1226,13 +1230,27 @@ impl ExplorerApp {
                 if !self.model.hidden {
                     rows.retain(|entry| !entry.name.starts_with('.'));
                 }
+                // A chunk only needs a sort when it can break the display order: the existing rows
+                // are known sorted, the chunk is sorted itself, and its first row does not precede
+                // the last existing row under the same comparator `is_sorted_by` uses. Otherwise the
+                // listing is marked dirty and gets exactly one full sort when it ends, instead of an
+                // O(n) scan plus a possible O(n log n) sort for every chunk.
+                let compatible = {
+                    let tab = self.model.tab();
+                    tab.sorted
+                        && view::is_sorted_by(&rows, self.column_sort)
+                        && match (tab.entries.last(), rows.first()) {
+                            (Some(last), Some(first)) => {
+                                view::column_order(last, first, self.column_sort)
+                                    != std::cmp::Ordering::Greater
+                            }
+                            _ => true,
+                        }
+                };
                 if self.model.append_listing(generation, &path, rows) {
-                    // Servers usually return rows already in order: the sortedness scan is O(n) where
-                    // the unconditional sort was O(n log n) and ran again for every appended chunk.
-                    let tab = self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries, self.column_sort) {
-                        tab.sort_entries(self.column_sort);
-                    }
+                    // `extend_entries` conservatively clears the flag; an order-compatible chunk
+                    // continues the sorted prefix, so it stays set.
+                    self.model.tab_mut().sorted = compatible;
                 }
             }
             WorkerResult::RemoteDone {
@@ -1241,6 +1259,11 @@ impl ExplorerApp {
                 failure,
             } => {
                 if self.model.finish_listing(generation, &path) {
+                    // One full sort for the whole listing if any streamed chunk broke the order.
+                    let tab = self.model.tab_mut();
+                    if !tab.sorted {
+                        tab.sort_entries(self.column_sort);
+                    }
                     match failure {
                         Some(message) => self.model.status = message,
                         None => {
@@ -1258,6 +1281,10 @@ impl ExplorerApp {
                 error,
             } => {
                 if self.model.finish_listing(generation, &path) {
+                    let tab = self.model.tab_mut();
+                    if !tab.sorted {
+                        tab.sort_entries(self.column_sort);
+                    }
                     self.remote_blocked(path, error);
                 }
             }
