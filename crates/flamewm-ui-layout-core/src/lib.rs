@@ -188,6 +188,12 @@ pub struct LayoutCacheKey {
 pub struct RetainedLayout {
     key: Option<LayoutCacheKey>,
     results: Vec<LayoutResult>,
+    /// Last stack solve's `(horizontal, bounds, options)` plus one fingerprint
+    /// per item, in item order. `None` after a grid solve or invalidation, so
+    /// prefix reuse never crosses layout kinds. The bounds/options half makes
+    /// any container change invalidate every retained prefix rect.
+    stack_state: Option<(bool, Rect, LayoutOptions)>,
+    item_fingerprints: Vec<u64>,
 }
 
 impl RetainedLayout {
@@ -196,6 +202,8 @@ impl RetainedLayout {
         Self {
             key: None,
             results: Vec::new(),
+            stack_state: None,
+            item_fingerprints: Vec::new(),
         }
     }
 
@@ -208,6 +216,8 @@ impl RetainedLayout {
     pub fn invalidate(&mut self) {
         self.key = None;
         self.results.clear();
+        self.stack_state = None;
+        self.item_fingerprints.clear();
     }
 
     /// Solves `stack` unless a retained result already matches `generation`
@@ -224,8 +234,126 @@ impl RetainedLayout {
         if self.key != Some(key) {
             self.results = solve_stack(stack, bounds, options);
             self.key = Some(key);
+            self.retain_stack_state(stack, bounds, options);
         }
         &self.results
+    }
+
+    /// Incremental counterpart of [`Self::solve_stack`]: `changed_from` is the
+    /// caller's earliest changed item index. Retained rects for
+    /// `items[..changed_from]` are reused in place (no id allocation for them)
+    /// and only the suffix is re-placed, when every condition that could move
+    /// a prefix rect is proven unchanged: same direction, bounds and options
+    /// (so any container resize or option change forces a full solve), equal
+    /// per-item fingerprints across the whole prefix (so a wrong
+    /// `changed_from` falls back instead of reusing stale rects), main-axis
+    /// alignment `Start`/`Stretch` (otherwise the content extent, hence the
+    /// starting cursor, depends on the suffix), and no visible main-axis flex
+    /// item in the prefix (otherwise the shared flex pool, which the suffix
+    /// also feeds, would resize prefix items). Suffix flex distribution still
+    /// uses whole-stack totals, exactly as a full solve. Any failed condition
+    /// is a full solve, never a partial guess.
+    pub fn solve_stack_from(
+        &mut self,
+        generation: u64,
+        stack: &Stack,
+        bounds: Rect,
+        options: LayoutOptions,
+        changed_from: usize,
+    ) -> &[LayoutResult] {
+        let key = LayoutCacheKey::stack(generation, stack, bounds, options);
+        if self.key == Some(key) {
+            return &self.results;
+        }
+        let horizontal = matches!(stack.direction, StackDirection::Horizontal);
+        if !self.prefix_reusable(stack, bounds, options, changed_from) {
+            self.results = solve_stack(stack, bounds, options);
+            self.key = Some(key);
+            self.retain_stack_state(stack, bounds, options);
+            return &self.results;
+        }
+        let cursor = self.prefix_cursor(bounds, options, horizontal, changed_from);
+        let suffix = solve_linear_from(
+            &stack.items,
+            bounds,
+            horizontal,
+            options,
+            changed_from,
+            cursor,
+        );
+        self.results.truncate(changed_from);
+        self.results.extend(suffix);
+        self.item_fingerprints.truncate(changed_from);
+        self.item_fingerprints
+            .extend(stack.items[changed_from..].iter().map(item_fingerprint));
+        self.stack_state = Some((horizontal, bounds, options));
+        self.key = Some(key);
+        &self.results
+    }
+
+    fn retain_stack_state(&mut self, stack: &Stack, bounds: Rect, options: LayoutOptions) {
+        let horizontal = matches!(stack.direction, StackDirection::Horizontal);
+        self.stack_state = Some((horizontal, bounds, options));
+        self.item_fingerprints = stack.items.iter().map(item_fingerprint).collect();
+    }
+
+    fn prefix_reusable(
+        &self,
+        stack: &Stack,
+        bounds: Rect,
+        options: LayoutOptions,
+        changed_from: usize,
+    ) -> bool {
+        let horizontal = matches!(stack.direction, StackDirection::Horizontal);
+        if self.stack_state != Some((horizontal, bounds, options)) {
+            return false;
+        }
+        if changed_from > stack.items.len()
+            || changed_from > self.results.len()
+            || self.item_fingerprints.len() != self.results.len()
+        {
+            return false;
+        }
+        let main_alignment = pick(horizontal, options.horizontal, options.vertical);
+        if !matches!(main_alignment, Alignment::Start | Alignment::Stretch) {
+            return false;
+        }
+        stack.items[..changed_from]
+            .iter()
+            .enumerate()
+            .all(|(index, item)| {
+                let measure = pick(horizontal, item.spec.width, item.spec.height);
+                item_fingerprint(item) == self.item_fingerprints[index]
+                    && !(item.spec.visible && measure.mode == MeasureMode::Flex)
+            })
+    }
+
+    /// Main-axis cursor just past the last visible prefix rect, or the padded
+    /// origin when the prefix has no visible item. Matches the full solver:
+    /// hidden items never advance the cursor and every visible item adds one
+    /// trailing gap. Only called after [`Self::prefix_reusable`], so stack
+    /// origins here need no main-alignment offset.
+    fn prefix_cursor(
+        &self,
+        bounds: Rect,
+        options: LayoutOptions,
+        horizontal: bool,
+        changed_from: usize,
+    ) -> i32 {
+        let origin = pick(
+            horizontal,
+            bounds.x.saturating_add(options.padding.left),
+            bounds.y.saturating_add(options.padding.top),
+        );
+        self.results[..changed_from]
+            .iter()
+            .filter(|result| result.visible)
+            .last()
+            .map_or(origin, |result| {
+                let at = pick(horizontal, result.rect.x, result.rect.y);
+                let extent = pick(horizontal, result.rect.width, result.rect.height);
+                at.saturating_add(extent).saturating_add(options.gap)
+            })
     }
 
     /// Grid counterpart of [`Self::solve_stack`].
@@ -242,6 +370,8 @@ impl RetainedLayout {
             self.results = solve_grid(grid, bounds, columns, options);
             self.key = Some(key);
         }
+        self.stack_state = None;
+        self.item_fingerprints.clear();
         &self.results
     }
 }
@@ -306,6 +436,23 @@ fn hash_items(hasher: &mut DefaultHasher, items: &[LayoutItem]) {
         spec.visible.hash(hasher);
         spec.content.hash(hasher);
     }
+}
+
+/// Standalone fingerprint of one item's semantic inputs, mirroring
+/// [`hash_items`] field-for-field so prefix equality means the same thing in
+/// both places.
+fn item_fingerprint(item: &LayoutItem) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    item.id.hash(&mut hasher);
+    item.span.hash(&mut hasher);
+    let spec = &item.spec;
+    hash_measure(&mut hasher, spec.width);
+    hash_measure(&mut hasher, spec.height);
+    align_tag(spec.horizontal).hash(&mut hasher);
+    align_tag(spec.vertical).hash(&mut hasher);
+    spec.visible.hash(&mut hasher);
+    spec.content.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn hash_measure(hasher: &mut DefaultHasher, measure: Measure) {
@@ -485,6 +632,22 @@ fn solve_linear(
     horizontal: bool,
     options: LayoutOptions,
 ) -> Vec<LayoutResult> {
+    solve_linear_from(items, bounds, horizontal, options, 0, None)
+}
+
+/// `solve_linear` restricted to placing `items[from..]`: whole-stack totals
+/// (flex pool, used extent) are still computed over every item, so suffix
+/// flex sizes match a full solve, while `items[..from]` produce no results
+/// and the placement cursor starts at `cursor_override` (the retained prefix
+/// end) instead of the aligned origin.
+fn solve_linear_from(
+    items: &[LayoutItem],
+    bounds: Rect,
+    horizontal: bool,
+    options: LayoutOptions,
+    from: usize,
+    cursor_override: Option<i32>,
+) -> Vec<LayoutResult> {
     let origin = pick(
         horizontal,
         bounds.x.saturating_add(options.padding.left),
@@ -553,11 +716,12 @@ fn solve_linear(
         used
     };
     let main_alignment = pick(horizontal, options.horizontal, options.vertical);
-    let mut cursor =
-        origin.saturating_add(aligned_offset(available, content_extent, main_alignment));
-    let mut result = Vec::with_capacity(items.len());
+    let mut cursor = cursor_override.unwrap_or_else(|| {
+        origin.saturating_add(aligned_offset(available, content_extent, main_alignment))
+    });
+    let mut result = Vec::with_capacity(items.len() - from);
 
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in items.iter().enumerate().skip(from) {
         if !item.spec.visible {
             result.push(LayoutResult {
                 id: item.id.clone(),
