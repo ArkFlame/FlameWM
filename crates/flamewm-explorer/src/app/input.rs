@@ -642,6 +642,17 @@ impl ExplorerApp {
         // listing/probe token in the same slot, which the cancel intent covers.
         if let Some(remote) = self.remote_cancel.as_ref() {
             remote.cancel();
+            // A cancelled remote listing never sends a terminal event (`forward_listing`
+            // returns on `Failed(Cancelled)`): end it here. Bump the generation so queued
+            // chunks are stale, clear `loading`, and finish the partial rows in display order.
+            if self.model.tab().loading && remote::url_of(self.model.tab().path()).is_some() {
+                self.model.generation = self.model.generation.wrapping_add(1);
+                let tab = self.model.tab_mut();
+                tab.loading = false;
+                if !tab.sorted {
+                    tab.sort_entries(self.column_sort);
+                }
+            }
         }
         self.remote_download = None;
         self.remote_download_gen = self.remote_download_gen.wrapping_add(1);

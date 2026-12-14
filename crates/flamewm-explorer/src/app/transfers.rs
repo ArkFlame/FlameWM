@@ -570,10 +570,15 @@ impl ExplorerApp {
             // this job's fresh slot token. Bump the generation so those
             // completions are stale, and clear `loading`, which the
             // cancelled listing will now never finish.
-            let tab = self.model.tab();
-            if tab.loading && remote::url_of(tab.path()).is_some() {
+            if self.model.tab().loading && remote::url_of(self.model.tab().path()).is_some() {
                 self.model.generation = self.model.generation.wrapping_add(1);
-                self.model.tab_mut().loading = false;
+                let tab = self.model.tab_mut();
+                tab.loading = false;
+                // Cancellation is terminal for this listing: no `RemoteDone` follows a
+                // `Failed(Cancelled)`, so finish the streamed partial rows in display order here.
+                if !tab.sorted {
+                    tab.sort_entries(self.column_sort);
+                }
             }
         }
         // `RemoteCancel` exposes no token-identity comparison, so this cannot
