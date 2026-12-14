@@ -272,6 +272,18 @@ impl RetainedLayout {
             self.retain_stack_state(stack, bounds, options);
             return &self.results;
         }
+        // Re-clip the retained prefix under the current bounds. The guard in
+        // `prefix_reusable` already requires identical bounds, so this is
+        // idempotent for well-formed retained results; it keeps suffix reuse
+        // consistent with a full solve by construction instead of trusting
+        // clips computed by an earlier solve path.
+        for result in self.results[..changed_from].iter_mut() {
+            result.clip = if result.visible {
+                clipped(result.rect, bounds)
+            } else {
+                Rect::default()
+            };
+        }
         let cursor = self.prefix_cursor(bounds, options, horizontal, changed_from);
         let suffix = solve_linear_from(
             &stack.items,
@@ -477,8 +489,36 @@ fn align_tag(alignment: Alignment) -> u8 {
 }
 
 /// Rect clipped to `bounds`, or an empty rect when there is no overlap.
+///
+/// Saturated locally rather than delegating to `Rect::intersection`: that
+/// helper computes `x + width` unchecked, which panics (debug) or wraps
+/// (release) for a rect/bounds pair near `i32::MAX`, turning a visible
+/// far-edge overflow into a panic or a wrongly empty clip. Degenerate
+/// inputs — a negative or zero extent on either rect (zero-size container,
+/// negative size reaching the solver) — have no area to show, so they clip
+/// empty instead of yielding a non-positive or inverted extent. All inputs
+/// here are `i32`, so no NaN case exists at this boundary.
 fn clipped(rect: Rect, bounds: Rect) -> Rect {
-    rect.intersection(bounds).unwrap_or_default()
+    if rect.width <= 0 || rect.height <= 0 || bounds.width <= 0 || bounds.height <= 0 {
+        return Rect::default();
+    }
+    let x = rect.x.max(bounds.x);
+    let y = rect.y.max(bounds.y);
+    let right = rect
+        .x
+        .saturating_add(rect.width)
+        .min(bounds.x.saturating_add(bounds.width));
+    let bottom = rect
+        .y
+        .saturating_add(rect.height)
+        .min(bounds.y.saturating_add(bounds.height));
+    let width = right.saturating_sub(x);
+    let height = bottom.saturating_sub(y);
+    if width <= 0 || height <= 0 {
+        Rect::default()
+    } else {
+        Rect::new(x, y, width, height)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
