@@ -249,6 +249,91 @@ pub fn hide_unavailable_actions(view: &mut CenterView, active: &[NotificationVie
     }
 }
 
+/// Live controls of one active notification: its id, action keys in client order, and whether it
+/// offers a `default` action. Availability is derived from these at projection time; the history
+/// model keeps every client action, so an active-set change never has to rebuild row text.
+pub type ActiveControls = (u32, Vec<String>, bool);
+
+/// Which of one row's client actions can be answered, compacted into template slot order. The
+/// full action list stays on [`CenterItem`]; this only records the projection decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActionState {
+    enabled: [bool; MAX_ITEM_ACTION_SLOTS],
+    len: usize,
+    default: bool,
+}
+
+impl ActionState {
+    /// Number of enabled actions, i.e. how many fixed action slots are shown.
+    #[must_use]
+    pub const fn action_count(&self) -> usize {
+        self.len
+    }
+
+    /// True when the row's `default` action is still offered by the live notification.
+    #[must_use]
+    pub const fn default_enabled(&self) -> bool {
+        self.default
+    }
+}
+
+/// Availability of `item` under `controls`: a row whose notification is no longer active has no
+/// actions, and an action or default survives only while the live notification still offers it.
+#[must_use]
+pub fn action_state(item: &CenterItem, controls: &[ActiveControls]) -> ActionState {
+    let Some((_, keys, default)) = controls
+        .iter()
+        .find(|(id, _, _)| *id == item.notification_id)
+    else {
+        return ActionState::default();
+    };
+    let mut state = ActionState {
+        default: item.default_action && *default,
+        ..ActionState::default()
+    };
+    for (slot, action) in item.actions.iter().take(MAX_ITEM_ACTION_SLOTS).enumerate() {
+        if keys.contains(&action.key) {
+            state.enabled[slot] = true;
+            state.len += 1;
+        }
+    }
+    state
+}
+
+/// Every action enabled: the plain projection used when no live set is involved.
+fn all_actions(item: &CenterItem) -> ActionState {
+    let mut state = ActionState {
+        default: item.default_action,
+        ..ActionState::default()
+    };
+    let shown = item.actions.len().min(MAX_ITEM_ACTION_SLOTS);
+    for enabled in state.enabled.iter_mut().take(shown) {
+        *enabled = true;
+    }
+    state.len = shown;
+    state
+}
+
+/// The enabled action at template `slot`, in the same order the slots are filled.
+#[must_use]
+pub fn visible_action(
+    item: &CenterItem,
+    actions: ActionState,
+    slot: usize,
+) -> Option<&NotificationAction> {
+    let mut remaining = slot;
+    for (index, action) in item.actions.iter().take(MAX_ITEM_ACTION_SLOTS).enumerate() {
+        if !actions.enabled[index] {
+            continue;
+        }
+        if remaining == 0 {
+            return Some(action);
+        }
+        remaining -= 1;
+    }
+    None
+}
+
 /// One template write. Ids are the fixed slot ids in `notification-center.html`, so they are
 /// borrowed from [`center_ids`] instead of allocated per projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +434,7 @@ fn center_ids() -> &'static CenterIds {
 /// Exact node count for `view`: the projection buffer is sized to what it pushes instead of the
 /// worst-case centre. An empty centre pushes 28 nodes but the fixed bound reserves 213, and the
 /// buffer is allocated and freed on every event.
-fn node_capacity(view: &CenterView) -> usize {
+fn node_capacity(view: &CenterView, actions: impl Fn(&CenterItem) -> ActionState) -> usize {
     // DND state, clear, empty.
     let mut count = 3;
     for slot in 0..MAX_GROUP_SLOTS {
@@ -368,7 +453,7 @@ fn node_capacity(view: &CenterView) -> usize {
             };
             // Summary and body.
             count += 2;
-            count += item.actions.len().min(MAX_ITEM_ACTION_SLOTS);
+            count += actions(item).action_count().min(MAX_ITEM_ACTION_SLOTS);
         }
         // Overflow row, plus its label when entries are hidden.
         count += 1;
@@ -380,11 +465,15 @@ fn node_capacity(view: &CenterView) -> usize {
 }
 
 /// Every template write needed to show `view`; `focus` indexes rows in Tab order (see
-/// [`item_at`]). Unused slots are hidden.
-#[must_use]
-pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
+/// [`item_at`]). Unused slots are hidden. `actions` decides which client actions fill the fixed
+/// action slots, so the same row text projection serves both the all-enabled and live-set cases.
+fn project(
+    view: &CenterView,
+    focus: Option<usize>,
+    actions: impl Fn(&CenterItem) -> ActionState,
+) -> Vec<Node> {
     let ids = center_ids();
-    let mut out = Vec::with_capacity(node_capacity(view));
+    let mut out = Vec::with_capacity(node_capacity(view, &actions));
     out.push(text(ids.dnd_state, if view.dnd { "On" } else { "Off" }));
     out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
@@ -431,10 +520,10 @@ pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
             }
             // The row wrapper is toggled as a whole: a leaf button hidden under a visible row
             // is not repainted by the document, so the wrapper carries the transition.
-            let has_actions = item.is_some_and(|item| !item.actions.is_empty());
-            out.push(visible(item_ids.actions.as_str(), has_actions));
+            let state = item.map_or_else(ActionState::default, |item| actions(item));
+            out.push(visible(item_ids.actions.as_str(), state.action_count() > 0));
             for (action_slot, action_id) in item_ids.action.iter().enumerate() {
-                let action = item.and_then(|item| item.actions.get(action_slot));
+                let action = item.and_then(|item| visible_action(item, state, action_slot));
                 out.push(visible(action_id.as_str(), action.is_some()));
                 if let Some(action) = action {
                     out.push(text(action_id.as_str(), clip(&action.label)));
@@ -452,9 +541,67 @@ pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
     }
     debug_assert_eq!(
         out.len(),
-        node_capacity(view),
+        node_capacity(view, &actions),
         "node_capacity must match the pushed nodes"
     );
+    out
+}
+
+/// Projection with every client action enabled: the model as recorded.
+#[must_use]
+pub fn nodes_with_focus(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
+    project(view, focus, all_actions)
+}
+
+/// Projection against the live active set. The history model keeps every action; only the
+/// fixed slots are filled from the enabled ones, so no element is removed from `view`.
+#[must_use]
+pub fn nodes_with_actions(
+    view: &CenterView,
+    focus: Option<usize>,
+    controls: &[ActiveControls],
+) -> Vec<Node> {
+    project(view, focus, |item| action_state(item, controls))
+}
+
+/// Action-row nodes only, for rows whose availability differs between `old` and `new`. The
+/// wrapper and fixed action slots are written exactly as the full projection writes them, and a
+/// label is re-clipped only when the visible action at that slot actually changed, so an
+/// active-set event patches just these nodes and leaves row text, ids and focus accounting
+/// untouched.
+#[must_use]
+pub fn action_nodes(
+    view: &CenterView,
+    old: &[ActiveControls],
+    new: &[ActiveControls],
+) -> Vec<Node> {
+    let ids = center_ids();
+    let mut out =
+        Vec::with_capacity(MAX_GROUP_SLOTS * MAX_ITEM_SLOTS * (1 + MAX_ITEM_ACTION_SLOTS));
+    for (group_slot, group) in view.groups.iter().take(MAX_GROUP_SLOTS).enumerate() {
+        for (item_slot, item) in group.items.iter().take(MAX_ITEM_SLOTS).enumerate() {
+            let before = action_state(item, old);
+            let after = action_state(item, new);
+            if before == after {
+                continue;
+            }
+            let item_ids = &ids.items[group_slot][item_slot];
+            out.push(visible(item_ids.actions.as_str(), after.action_count() > 0));
+            for (action_slot, action_id) in item_ids.action.iter().enumerate() {
+                let previous = visible_action(item, before, action_slot);
+                let action = visible_action(item, after, action_slot);
+                out.push(visible(action_id.as_str(), action.is_some()));
+                if let Some(action) = action {
+                    let unchanged = previous.is_some_and(|previous| {
+                        previous.key == action.key && previous.label == action.label
+                    });
+                    if !unchanged {
+                        out.push(text(action_id.as_str(), clip(&action.label)));
+                    }
+                }
+            }
+        }
+    }
     out
 }
 

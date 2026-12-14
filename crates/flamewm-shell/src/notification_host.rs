@@ -68,7 +68,7 @@ pub(super) struct NotificationHost {
     /// Active notification ids the center was last projected with; toast expiry changes them.
     center_active: Vec<u32>,
     /// Live action keys/default state, since an in-place replacement keeps its notification id.
-    center_active_controls: Vec<(u32, Vec<String>, bool)>,
+    center_active_controls: Vec<notification_center::ActiveControls>,
     /// Tab-order row with keyboard focus; `None` when no row is focused.
     center_focus: Option<usize>,
     /// True when the provider queued a view change since the last projection. Only then is
@@ -800,8 +800,9 @@ impl NotificationHost {
                     .get(group)
                     .and_then(|group| group.items.get(item))
                     .and_then(|item| {
-                        item.actions
-                            .get(action)
+                        let state =
+                            notification_center::action_state(item, &self.center_active_controls);
+                        notification_center::visible_action(item, state, action)
                             .map(|action| (item.seq, item.notification_id, action.key.clone()))
                     });
                 if let Some((seq, id, key)) = target {
@@ -814,7 +815,10 @@ impl NotificationHost {
                     .groups
                     .get(group)
                     .and_then(|group| group.items.get(item))
-                    .filter(|item| item.default_action)
+                    .filter(|item| {
+                        notification_center::action_state(item, &self.center_active_controls)
+                            .default_enabled()
+                    })
                     .map(|item| (item.seq, item.notification_id));
                 if let Some((seq, id)) = target {
                     self.invoke_center_item(seq, id, notifications::DEFAULT_ACTION_KEY, runtime);
@@ -887,6 +891,18 @@ impl NotificationHost {
                 self.apply_center_command(command, runtime);
             }
             notification_center::KeyAction::InvokeDefault { group, item } => {
+                let available = self
+                    .center_view
+                    .groups
+                    .get(group)
+                    .and_then(|group| group.items.get(item))
+                    .is_some_and(|item| {
+                        notification_center::action_state(item, &self.center_active_controls)
+                            .default_enabled()
+                    });
+                if !available {
+                    return false;
+                }
                 self.center_focus = None;
                 let command = notification_center::Command::InvokeItemDefault { group, item };
                 self.apply_center_command(command, runtime);
@@ -930,41 +946,37 @@ impl NotificationHost {
             return Ok(());
         };
         let revision = self.provider.history().revision();
-        // Compare the live ids without materializing a `Vec` first: an unchanged open centre
-        // reprojects on every wake, and cloning its id list there allocated needlessly.
+        // Compare the live set without materializing it first: an unchanged open centre
+        // reprojects on every wake, and cloning its ids and action keys there allocated
+        // needlessly.
         if self.center_revision == Some(revision) {
-            match active {
-                Some(views) => {
-                    if views.len() == self.center_active.len()
-                        && views.len() == self.center_active_controls.len()
-                        && views
-                            .iter()
-                            .zip(&self.center_active)
-                            .all(|(view, id)| view.id == *id)
-                        && views.iter().zip(&self.center_active_controls).all(
-                            |(view, (id, actions, default_action))| {
-                                view.id == *id
-                                    && view.default_action == *default_action
-                                    && view.actions.len() == actions.len()
-                                    && view
-                                        .actions
-                                        .iter()
-                                        .zip(actions)
-                                        .all(|(action, key)| action.key == *key)
-                            },
-                        )
-                    {
-                        return Ok(());
-                    }
-                }
-                None => return Ok(()),
+            let Some(views) = active else {
+                return Ok(());
+            };
+            if views.len() == self.center_active.len()
+                && views.len() == self.center_active_controls.len()
+                && views
+                    .iter()
+                    .zip(&self.center_active)
+                    .all(|(view, id)| view.id == *id)
+                && views.iter().zip(&self.center_active_controls).all(
+                    |(view, (id, actions, default_action))| {
+                        view.id == *id
+                            && view.default_action == *default_action
+                            && view.actions.len() == actions.len()
+                            && view
+                                .actions
+                                .iter()
+                                .zip(actions)
+                                .all(|(action, key)| action.key == *key)
+                    },
+                )
+            {
+                return Ok(());
             }
-        }
-        // Reuse the stored ids when no fresh set was given: no clone of the id list per projection.
-        let fresh_ids: Option<Vec<u32>> =
-            active.map(|views| views.iter().map(|view| view.id).collect());
-        let fresh_controls: Option<Vec<(u32, Vec<String>, bool)>> = active.map(|views| {
-            views
+            // The history model did not change, only which actions the active set answers.
+            // Patch the affected action rows from the cached view instead of rebuilding it.
+            let controls: Vec<notification_center::ActiveControls> = views
                 .iter()
                 .map(|view| {
                     (
@@ -976,23 +988,65 @@ impl NotificationHost {
                         view.default_action,
                     )
                 })
-                .collect()
-        });
-        let active_ids: &[u32] = fresh_ids.as_deref().unwrap_or(&self.center_active);
-        let mut view = notification_center::view(self.provider.history());
-        if let Some(active_views) = active {
-            notification_center::hide_unavailable_actions(&mut view, active_views);
-        } else {
-            notification_center::hide_inactive_actions(&mut view, |id| active_ids.contains(&id));
+                .collect();
+            let nodes = notification_center::action_nodes(
+                &self.center_view,
+                &self.center_active_controls,
+                &controls,
+            );
+            Self::write_center_nodes(runtime, center, &nodes)?;
+            self.center_active = views.iter().map(|view| view.id).collect();
+            self.center_active_controls = controls;
+            return Ok(());
         }
-        let nodes = notification_center::nodes_with_focus(&view, self.center_focus);
+        let fresh_ids: Option<Vec<u32>> =
+            active.map(|views| views.iter().map(|view| view.id).collect());
+        let fresh_controls: Option<Vec<notification_center::ActiveControls>> =
+            active.map(|views| {
+                views
+                    .iter()
+                    .map(|view| {
+                        (
+                            view.id,
+                            view.actions
+                                .iter()
+                                .map(|action| action.key.clone())
+                                .collect(),
+                            view.default_action,
+                        )
+                    })
+                    .collect()
+            });
+        // Reuse the stored controls when no fresh set was given: no clone per projection.
+        let controls: &[notification_center::ActiveControls] = fresh_controls
+            .as_deref()
+            .unwrap_or(&self.center_active_controls);
+        let view = notification_center::view(self.provider.history());
+        let nodes = notification_center::nodes_with_actions(&view, self.center_focus, controls);
+        Self::write_center_nodes(runtime, center, &nodes)?;
+        self.center_view = view;
+        self.center_revision = Some(revision);
+        if let Some(ids) = fresh_ids {
+            self.center_active = ids;
+        }
+        if let Some(controls) = fresh_controls {
+            self.center_active_controls = controls;
+        }
+        Ok(())
+    }
+
+    /// Writes centre nodes to the open surface. Text uses the borrowed form, so an unchanged
+    /// value allocates nothing and marks no damage.
+    fn write_center_nodes(
+        runtime: &mut SurfaceRuntime,
+        center: SurfaceHandle,
+        nodes: &[notification_center::Node],
+    ) -> Result<(), String> {
         runtime
             .with_document(center, |document| {
-                for node in &nodes {
+                for node in nodes {
                     match node {
                         notification_center::Node::Text { id, value } => {
-                            // Borrowed write: an unchanged value allocates nothing and marks no
-                            // damage, so a focus-only reprojection repaints nothing.
                             document.text_ref(id, value)?;
                         }
                         notification_center::Node::Visible { id, shown } => {
@@ -1012,16 +1066,7 @@ impl NotificationHost {
                 }
                 Ok(())
             })
-            .map_err(|error| format!("project notification center: {error:?}"))?;
-        self.center_view = view;
-        self.center_revision = Some(revision);
-        if let Some(ids) = fresh_ids {
-            self.center_active = ids;
-        }
-        if let Some(controls) = fresh_controls {
-            self.center_active_controls = controls;
-        }
-        Ok(())
+            .map_err(|error| format!("project notification center: {error:?}"))
     }
 
     /// Shows the toast icon for a newly visible notification: `image-data` pixels are already
