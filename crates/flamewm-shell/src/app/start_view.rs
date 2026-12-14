@@ -726,7 +726,12 @@ impl ShellLoop {
     /// The session row currently holding hover or keyboard identity, if any.
     /// Activation keys read the row; the projection paint reads the kind too.
     pub(crate) fn start_session_row(&self) -> Option<SessionRow> {
-        self.start_session_highlight.map(|highlight| highlight.row)
+        let row = self.start_session_highlight?.row;
+        // A capability change can hide the highlighted row without a
+        // reprojection running first; activation must not dispatch it.
+        self.visible_start_session_rows()
+            .contains(&row)
+            .then_some(row)
     }
 
     /// Sets the session-row identity without touching the app-slot selection. Returns
@@ -931,6 +936,16 @@ impl ShellLoop {
                 highlighted_kind,
             )
         })?;
+        // A capability change (or a view/category/query change) can hide the
+        // highlighted row in the flyout rewrite above: drop its identity here
+        // so the delta clears the painted row instead of repainting the now
+        // hidden node, and no later activation can target it.
+        if self
+            .start_session_highlight
+            .is_some_and(|highlight| !self.visible_start_session_rows().contains(&highlight.row))
+        {
+            self.start_session_highlight = None;
+        }
         // Session rows share the one-highlight rule: paint only the delta from the
         // last painted session row, on the flyout surface the rows live in. The
         // kind rides along, so a hover/keyboard swap on the same row repaints it.
