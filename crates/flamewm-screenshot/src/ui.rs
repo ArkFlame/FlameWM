@@ -339,12 +339,16 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
         conn.copy_area(backdrop, work, gc, 0, 0, 0, 0, width, height)
             .map_err(err)?;
         let x = if center {
-            ((i32::from(root.width_in_pixels) - i32::from(width)) / 2).max(0) as i16
+            clamp_i16(i64::from(
+                ((i32::from(root.width_in_pixels) - i32::from(width)) / 2).max(0),
+            ))
         } else {
             0
         };
         let y = if center {
-            ((i32::from(root.height_in_pixels) - i32::from(height)) / 2).max(0) as i16
+            clamp_i16(i64::from(
+                ((i32::from(root.height_in_pixels) - i32::from(height)) / 2).max(0),
+            ))
         } else {
             0
         };
@@ -429,6 +433,14 @@ fn request_geometry(r: Rect) -> Option<(i16, i16, u16, u16)> {
         u16::try_from(r.w).ok()?,
         u16::try_from(r.h).ok()?,
     ))
+}
+
+/// X11 core-protocol coordinates are signed 16-bit. Clamp a computed coordinate into that
+/// range instead of letting `as` wrap it: saturation matches Rust's float-to-int casts and
+/// leaves representable values (every normal root) bit-for-bit unchanged.
+#[must_use]
+fn clamp_i16(value: i64) -> i16 {
+    value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
 }
 
 impl<'a, C: Connection> Overlay<'a, C> {
@@ -656,7 +668,7 @@ fn label_origin(r: Rect, label_width: u32, screen_w: u32) -> (i16, i16) {
     } else {
         r.y + 4
     };
-    (x as i16, y as i16)
+    (clamp_i16(x), clamp_i16(i64::from(y)))
 }
 
 /// Border geometry for a selection: the X11 rectangle is inclusive, so the last row and column
