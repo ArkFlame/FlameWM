@@ -1114,11 +1114,18 @@ pub fn run() -> Result<(), String> {
                                 }
                                 // The death/trigger byte is spent and no
                                 // sampler lives to send the next one: arm the
-                                // retry wake for one interval from this
-                                // attempt (the gate just stamped above).
+                                // retry wake for the remaining interval to
+                                // this attempt's gate deadline (the stamp
+                                // just above), not a full interval slept from
+                                // here, so the spawn attempt's own duration
+                                // cannot drift the retry later each cycle.
+                                let remaining =
+                                    state.last_spawn_attempt.map_or(Duration::ZERO, |last| {
+                                        SAMPLE_INTERVAL.saturating_sub(last.elapsed())
+                                    });
                                 let _ = schedule_retry_wake(
                                     &state.writer,
-                                    SAMPLE_INTERVAL,
+                                    remaining,
                                     &state.retry_sleepers,
                                 );
                                 *sampler_spawn_wake.borrow_mut() = Some(state);
