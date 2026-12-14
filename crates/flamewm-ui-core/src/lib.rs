@@ -145,6 +145,12 @@ pub enum IconRole {
     About,
     NetworkOffline,
     NetworkWired,
+    /// Wireless strength tiers and their themed signal names:
+    /// `Wifi0` is `network-wireless-signal-none`, `Wifi25` is
+    /// `-signal-weak`, `Wifi50` is `-signal-fair`, `Wifi75` is
+    /// `-signal-good` and `Wifi100` is `-signal-excellent`. Shipped
+    /// bundle glyphs (`assets/web/breeze/`) provide the weak, fair,
+    /// good and excellent names; there is no none glyph in the bundle.
     Wifi0,
     Wifi25,
     Wifi50,
