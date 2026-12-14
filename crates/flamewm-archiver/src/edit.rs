@@ -98,8 +98,35 @@ fn rewrite(
         &mut summary,
     ) {
         Ok(()) => {
-            fs::rename(&partial, archive)?;
-            Ok(summary)
+            // `write_rewrite` returns only after `Writer::finish` consumed the
+            // writer (trailer written, inner file dropped/closed), but no
+            // finish path `sync_all`s, so a crash could zero-fill a renamed
+            // archive. Sync the closed `.partial` before rename (fatal, with
+            // the same `.partial` removal as the `Err` arm below), then sync
+            // the parent directory after rename so the rename itself is
+            // durable (best-effort). Mirrors `create_inner` in `create.rs`.
+            match File::open(&partial)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| fs::rename(&partial, archive))
+            {
+                Ok(()) => {
+                    if let Some(parent) = archive.parent() {
+                        let parent = if parent.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            parent
+                        };
+                        if let Ok(directory) = File::open(parent) {
+                            let _ = directory.sync_all();
+                        }
+                    }
+                    Ok(summary)
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&partial);
+                    Err(err.into())
+                }
+            }
         }
         Err(err) => {
             let _ = fs::remove_file(&partial);
