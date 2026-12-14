@@ -14,6 +14,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
@@ -117,8 +119,9 @@ struct App {
     /// Images of the folder, in browse order. The opened file is always present.
     images: Vec<PathBuf>,
     index: usize,
-    /// Bumped on every image change so late replies for an older image are ignored.
-    generation: u64,
+    /// Bumped on every image change so late replies for an older image are ignored, and shared
+    /// with the decode worker so a superseded load stops instead of decoding to completion.
+    generation: Arc<AtomicU64>,
     /// Pixel size of the active image once decoded.
     size: Option<(u32, u32)>,
     /// True once a frame of the active image is on screen.
@@ -143,6 +146,15 @@ struct App {
 
 impl App {
     fn new(theme: SettingsSnapshot, jobs: Sender<Job>, path: Option<&Path>) -> Self {
+        Self::with_generation(theme, jobs, path, Arc::new(AtomicU64::new(0)))
+    }
+
+    fn with_generation(
+        theme: SettingsSnapshot,
+        jobs: Sender<Job>,
+        path: Option<&Path>,
+        generation: Arc<AtomicU64>,
+    ) -> Self {
         let palette = Palette::for_theme(&theme);
         let mut app = Self {
             theme,
@@ -150,7 +162,7 @@ impl App {
             jobs,
             images: Vec::new(),
             index: 0,
-            generation: 0,
+            generation,
             size: None,
             framed: false,
             fit: true,
@@ -180,9 +192,14 @@ impl App {
         let _ = self.jobs.send(job);
     }
 
+    /// The generation of the active image, as the worker sees it.
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Starts decoding the active image and prefetches its neighbours. Resets the view to fit.
     fn load(&mut self) {
-        self.generation += 1;
+        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.size = None;
         self.framed = false;
         self.fit = true;
@@ -192,10 +209,7 @@ impl App {
         self.drag = None;
         self.message = "Loading…".into();
         let path = self.images[self.index].clone();
-        self.send(Job::Load {
-            generation: self.generation,
-            path,
-        });
+        self.send(Job::Load { generation, path });
         self.prefetch_neighbours();
     }
 
@@ -269,7 +283,7 @@ impl App {
         };
         // Same image, size, visible part and place as the last request: the frame already shown or in
         // flight is still right, so no decode, crop, texture upload or repaint is needed.
-        let key = (self.generation, display, rect, placement.at);
+        let key = (self.current_generation(), display, rect, placement.at);
         if self.last_request == Some(key) {
             return Ok(());
         }
@@ -331,7 +345,7 @@ impl App {
         // A prefetch, a superseded load or a frame for an older viewport changes nothing on screen;
         // repainting it rewrote every label and re-formatted the metadata text for no visible gain.
         let changed = match reply {
-            Reply::Loaded { generation, size } if generation == self.generation => {
+            Reply::Loaded { generation, size } if generation == self.current_generation() => {
                 self.size = Some(size);
                 self.message.clear();
                 self.refit();
@@ -341,7 +355,7 @@ impl App {
             Reply::Failed {
                 generation,
                 message,
-            } if generation == self.generation => {
+            } if generation == self.current_generation() => {
                 self.size = None;
                 self.framed = false;
                 self.message = message;
@@ -549,6 +563,8 @@ pub fn run() -> Result<(), String> {
     let backdrop = window_backdrop(&theme);
     let mut document = decode_document(UI)?.with_window_backdrop(backdrop);
     let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let generation = Arc::new(AtomicU64::new(0));
+    let worker_generation = Arc::clone(&generation);
     let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
     let (mut reader, mut writer) = UnixStream::pair().map_err(|error| error.to_string())?;
     reader
@@ -571,10 +587,12 @@ pub fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     std::thread::Builder::new()
         .name("flamewm-imageviewer-decode".into())
-        .spawn(move || decode::run(&job_rx, &reply_tx, &mut writer))
+        .spawn(move || {
+            decode::run_with_generation(&job_rx, &reply_tx, &mut writer, worker_generation)
+        })
         .map_err(|error| error.to_string())?;
 
-    let app = App::new(theme, job_tx, path.as_deref());
+    let app = App::with_generation(theme, job_tx, path.as_deref(), generation);
     let initial = app;
     initial.paint(&mut document)?;
     let window = Rc::new(RefCell::new(initial));

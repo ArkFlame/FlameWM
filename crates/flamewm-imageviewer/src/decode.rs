@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
@@ -690,6 +691,20 @@ impl Worker {
     }
 
     fn image(&mut self, path: &Path) -> Result<Arc<RgbaImage>, String> {
+        self.image_until(path, &|| false)
+    }
+
+    /// [`Self::image`] with a cooperative cancel poll. A superseded load stops at the next check
+    /// (before the read, after it or before the codec) instead of decoding to completion; the
+    /// reply gate on the UI side drops the resulting `Failed` for the old generation.
+    fn image_until(
+        &mut self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<RgbaImage>, String> {
+        if cancelled() {
+            return Err("decode cancelled".into());
+        }
         // Captured before any decode: a file replaced while decoding gets the old stamp, so
         // the next lookup sees the mismatch and re-decodes instead of serving stale pixels.
         let stamp = file_stamp(path);
@@ -703,7 +718,13 @@ impl Worker {
             return Ok(image);
         }
         drop(state);
-        let image = Arc::new((self.decode)(path, &|| false)?);
+        let image = Arc::new((self.decode)(path, cancelled)?);
+        // The codec itself cannot be interrupted: this check keeps a decode that finished after
+        // the user moved on out of the cache and turns it into the same `Failed` reply a cancelled
+        // decode produces, which the UI generation gate drops.
+        if cancelled() {
+            return Err("decode cancelled".into());
+        }
         lock(&self.shared.0).insert(path, stamp, Arc::clone(&image));
         Ok(image)
     }
@@ -820,6 +841,26 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
 
 /// Worker loop. Returns when the UI side drops its sender.
 pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream) {
+    run_until(jobs, replies, wake, None);
+}
+
+/// [`run`] with the UI-owned generation counter. A `Load` for an older generation stops at its
+/// next cooperative check, so rapid browsing does not decode every superseded selection.
+pub fn run_with_generation(
+    jobs: &Receiver<Job>,
+    replies: &Sender<Reply>,
+    wake: &mut UnixStream,
+    generation: Arc<AtomicU64>,
+) {
+    run_until(jobs, replies, wake, Some(generation));
+}
+
+fn run_until(
+    jobs: &Receiver<Job>,
+    replies: &Sender<Reply>,
+    wake: &mut UnixStream,
+    generation: Option<Arc<AtomicU64>>,
+) {
     let mut worker = Worker::with_preview(decode_file_until, Some(decode_file_preview_until));
     let mut load: Option<Job> = None;
     let mut view: Option<Job> = None;
@@ -859,14 +900,24 @@ pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream)
                 Job::Prefetch { path } => worker.prefetch(path),
             }
         }
-        if let Some(Job::Load { generation, path }) = load.take() {
-            let reply = match worker.image(&path) {
+        if let Some(Job::Load {
+            generation: load_generation,
+            path,
+        }) = load.take()
+        {
+            let decode = match &generation {
+                Some(generation) => worker.image_until(&path, &|| {
+                    generation.load(Ordering::Acquire) != load_generation
+                }),
+                None => worker.image(&path),
+            };
+            let reply = match decode {
                 Ok(image) => Reply::Loaded {
-                    generation,
+                    generation: load_generation,
                     size: (image.width, image.height),
                 },
                 Err(message) => Reply::Failed {
-                    generation,
+                    generation: load_generation,
                     message,
                 },
             };
