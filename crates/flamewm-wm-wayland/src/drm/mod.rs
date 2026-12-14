@@ -2630,7 +2630,17 @@ fn arm_fence_repaint(
         TimeoutAction::Drop
     }) {
         Ok(token) => out.fence_repaint = Some(token),
-        Err(error) => eprintln!("flamewm-wayland: fence repaint timer unavailable: {error}"),
+        Err(error) => {
+            // No timer and no watch remain, and `wake_keep_flips` left no retry debt, so the owed
+            // repaint would be stranded: a later scene-skipped paint could clear `dirty` with
+            // nothing left to re-plan it. Hand the repaint to the bounded retry instead, as the
+            // fence-watch arm does when its source cannot be inserted.
+            eprintln!(
+                "flamewm-wayland: fence repaint timer unavailable on {}: {error}; bounded retry owes the repaint",
+                out.output.name()
+            );
+            out.frames.defer_sync(0, &out.flips);
+        }
     }
 }
 
