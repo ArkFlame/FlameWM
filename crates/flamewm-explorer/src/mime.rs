@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_applications::{ApplicationCatalog, DesktopEntry};
 use flamewm_integrations_linux::icons::{IconResolver, IconSize};
-use flamewm_settings_core::xdg_applications::ApplicationSettings;
+use flamewm_settings_core::xdg_applications::{ApplicationSettings, detect_mime};
 
 pub const CHOICE_ROWS: usize = 6;
 
@@ -347,19 +346,6 @@ fn associated_ids(
     accepted
 }
 
-fn xdg_query(args: &[&std::ffi::OsStr]) -> Result<String, String> {
-    let output = Command::new("xdg-mime")
-        .args(args)
-        .output()
-        .map_err(|error| format!("xdg-mime unavailable: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("xdg-mime returned {}", output.status));
-    }
-    String::from_utf8(output.stdout)
-        .map(|text| text.trim().to_owned())
-        .map_err(|error| format!("invalid xdg-mime output: {error}"))
-}
-
 /// True when at least one pixel of a straight RGBA8 raster would be painted. The theme resolver
 /// answers a miss with a transparent slot; binding that raster would leave an empty square in the
 /// chooser row, so a blank raster is treated exactly like a missing icon.
@@ -415,12 +401,7 @@ fn take_lookup(slot: &Mutex<Option<FileLookup>>, path: &Path) -> Option<FileLook
 }
 
 fn query_file(path: &Path) -> Result<FileLookup, String> {
-    use std::ffi::OsStr;
-    let mime = xdg_query(&[
-        OsStr::new("query"),
-        OsStr::new("filetype"),
-        path.as_os_str(),
-    ])?;
+    let mime = detect_mime(path).map_err(|error| error.to_string())?;
     let default = if mime.is_empty() {
         String::new()
     } else {
@@ -737,15 +718,10 @@ pub fn revalidate_target(
     mime: &str,
     desktop_id: &str,
 ) -> Result<DesktopEntry, String> {
-    use std::ffi::OsStr;
     if !path.exists() {
         return Err("the file no longer exists".into());
     }
-    let current = xdg_query(&[
-        OsStr::new("query"),
-        OsStr::new("filetype"),
-        path.as_os_str(),
-    ])?;
+    let current = detect_mime(path).map_err(|error| error.to_string())?;
     if !current.eq_ignore_ascii_case(mime) {
         return Err(format!("the file is now {current}, not {mime}"));
     }

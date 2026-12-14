@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use flamewm_applications::ApplicationCatalog;
@@ -995,6 +997,106 @@ fn list_names_flamewm(names: &[&str]) -> bool {
     names
         .iter()
         .any(|name| name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
+}
+
+/// Upper bound on `xdg-mime` stdout; a real MIME type is a few dozen bytes.
+const MAX_MIME_OUTPUT: usize = 4096;
+/// Cache entries kept before the whole map is dropped. MIME strings are tiny;
+/// this only bounds memory for very long sessions.
+const MIME_CACHE_LIMIT: usize = 128;
+
+/// Identity of a file's cached MIME answer: length, modification time and
+/// inode-change time. A replacement or edit changes at least one field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedMime {
+    stamp: FileStamp,
+    mime: String,
+}
+
+static MIME_CACHE: Mutex<BTreeMap<PathBuf, CachedMime>> = Mutex::new(BTreeMap::new());
+
+/// Detect one file's MIME type through the single `xdg-mime` owner.
+///
+/// The answer is cached under the file's stamp (path, length, mtime, ctime),
+/// so an unchanged file costs no subprocess, while an external edit or
+/// replacement changes the stamp and forces a fresh query. The argument is
+/// passed as an argument vector, never through a shell, and stdout is bounded.
+/// This may spawn a process and block: UI callers must dispatch it to a worker.
+pub fn detect_mime(path: &Path) -> io::Result<String> {
+    // A path we cannot stat still gets the plain query: the subprocess owns the
+    // error message, and there is no stamp to cache it under.
+    let stamp = fs::metadata(path)
+        .ok()
+        .map(|metadata| FileStamp::of(&metadata));
+    if let Some(stamp) = stamp {
+        let cache = MIME_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(path)
+            && cached.stamp == stamp
+        {
+            return Ok(cached.mime.clone());
+        }
+    }
+    let mime = query_filetype(path)?;
+    if let Some(stamp) = stamp {
+        let mut cache = MIME_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MIME_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedMime {
+                stamp,
+                mime: mime.clone(),
+            },
+        );
+    }
+    Ok(mime)
+}
+
+fn query_filetype(path: &Path) -> io::Result<String> {
+    let output = Command::new("xdg-mime")
+        .args(["query", "filetype"])
+        .arg(path)
+        .output()
+        .map_err(|error| io::Error::other(format!("xdg-mime unavailable: {error}")))?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "xdg-mime returned {}",
+            output.status
+        )));
+    }
+    if output.stdout.len() > MAX_MIME_OUTPUT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "xdg-mime output too large",
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map(|text| text.trim().to_owned())
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid xdg-mime output: {error}"),
+            )
+        })
 }
 
 #[cfg(test)]
