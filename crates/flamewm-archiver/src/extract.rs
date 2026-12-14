@@ -285,6 +285,22 @@ fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
+/// Removes the `.flamepart` temp on drop while armed, so a panic unwinding
+/// through the copy (e.g. the caller's progress sink) cannot orphan it beside
+/// the target; disarmed after the successful rename onto the target.
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn write_file(
     dest: &Path,
     rel: &Path,
@@ -313,6 +329,14 @@ fn write_file(
     // The entry is written to a private temporary file and renamed over the target only once it
     // is complete. A cancel or failure therefore leaves an existing file of that name untouched.
     let (temp, mut out) = create_temp(&target)?;
+    // Armed before the copy: a panic in `copy_tracked` (e.g. the progress
+    // sink) unwinds past the manual removal below, so the guard removes the
+    // orphaned temp on drop instead. Disarmed only after the rename, when
+    // the temp path no longer belongs to this call.
+    let mut temp_guard = TempGuard {
+        path: temp.clone(),
+        armed: true,
+    };
     let copied = {
         let mut sink = BudgetWriter {
             inner: &mut out,
@@ -326,6 +350,7 @@ fn write_file(
             out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;
         }
         fs::rename(&temp, &target)?;
+        temp_guard.armed = false;
         Ok(n)
     });
     if finished.is_err() {

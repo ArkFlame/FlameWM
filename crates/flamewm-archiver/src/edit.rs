@@ -84,6 +84,14 @@ fn rewrite(
 
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
     let partial = unique_partial_path(archive);
+    // Armed before the writer creates `.partial` (mirrors `create_inner`): a
+    // panic in `write_rewrite` (e.g. the progress sink) unwinds past the
+    // manual removal in the `Err` arm below, so the guard removes the
+    // orphaned partial on drop. Disarmed only after the successful rename.
+    let mut partial_guard = PartialGuard {
+        path: partial.clone(),
+        armed: true,
+    };
     // Unique per invocation: removal only clears a pid/sequence collision with a leftover
     // from a dead process, never a live peer's partial (mirrors `sevenz`).
     let _ = fs::remove_file(&partial);
@@ -113,6 +121,9 @@ fn rewrite(
                 .and_then(|()| fs::rename(&partial, archive))
             {
                 Ok(()) => {
+                    // Sync and rename both succeeded above; the partial path
+                    // is now the archive, so the guard must not remove it.
+                    partial_guard.armed = false;
                     if let Some(parent) = archive.parent() {
                         let parent = if parent.as_os_str().is_empty() {
                             Path::new(".")
@@ -134,6 +145,21 @@ fn rewrite(
         Err(err) => {
             let _ = fs::remove_file(&partial);
             Err(err)
+        }
+    }
+}
+
+/// Removes the `.partial` archive on drop while armed; disarmed after the
+/// successful rename in [`rewrite`]. Mirrors `create::PartialGuard`.
+struct PartialGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }

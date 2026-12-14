@@ -935,6 +935,10 @@ pub(crate) fn extract_with(
     safe_path::reject_symlinks(dest, Path::new(""))?;
     fs::create_dir_all(dest)?;
     let stage = dest.join(format!(".flamewm-7z-stage-{}", std::process::id()));
+    // Removes the staging tree on drop, including a panic unwinding through
+    // `stage_and_move` (e.g. the progress sink in its move loop), which would
+    // otherwise skip the explicit removal below and orphan the stage in dest.
+    let _stage_guard = StageGuard(stage.clone());
     let result = stage_and_move(tool, archive, dest, &stage, &roots, progress, cancel, sink);
     let _ = fs::remove_dir_all(&stage);
     match result {
@@ -944,6 +948,31 @@ pub(crate) fn extract_with(
                 let _ = fs::remove_dir_all(dest);
             }
             Err(err)
+        }
+    }
+}
+
+/// Removes the 7z staging directory on drop (success is a no-op: it is
+/// already removed and moved items are gone).
+struct StageGuard(PathBuf);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Removes the `.partial` archive on drop while armed; disarmed after the
+/// successful rename in [`create_with`]. Mirrors `create::PartialGuard`.
+struct PartialGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -1126,6 +1155,13 @@ fn create_with(
     let out_abs = std::path::absolute(out)?;
     let partial = unique_partial_path(&out_abs);
     let _ = fs::remove_file(&partial);
+    // Armed before the tool creates `.partial`: a panic unwinding through
+    // `run`/the sync/rename below would skip the manual removals and orphan
+    // it (mirrors `create_inner`). Disarmed only after the successful rename.
+    let mut partial_guard = PartialGuard {
+        path: partial.clone(),
+        armed: true,
+    };
     let mut args = vec![
         OsString::from("a"),
         OsString::from("-t7z"),
@@ -1154,6 +1190,7 @@ fn create_with(
         let _ = fs::remove_file(&partial);
         return Err(err.into());
     }
+    partial_guard.armed = false;
     if let Some(parent) = out_abs.parent() {
         if let Ok(directory) = fs::File::open(parent) {
             let _ = directory.sync_all();
