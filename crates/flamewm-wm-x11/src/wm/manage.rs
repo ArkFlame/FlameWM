@@ -54,6 +54,16 @@ impl<C: Connection> Wm<'_, C> {
             };
             kinds.push((window, classify(&self.atoms, &types, override_redirect)));
         }
+        // Docks each read `_NET_WM_STRUT_PARTIAL`/`_NET_WM_STRUT` during adoption. When the
+        // scan can adopt two or more docks, queue those property requests in the same
+        // pre-adoption sweep instead of paying two serialized round trips per dock. With
+        // zero or one dock the adoption path is unchanged.
+        let dock_count = kinds
+            .iter()
+            .filter(|(_, kind)| matches!(*kind, WindowKind::Dock))
+            .count();
+        let pipeline_struts = dock_count >= 2;
+        let mut strut_cookies = Vec::with_capacity(if pipeline_struts { dock_count } else { 0 });
         let mut geometry_cookies = Vec::with_capacity(kinds.len());
         for (window, kind) in &kinds {
             // Only full management places a frame or reads the client size, so popups,
@@ -63,6 +73,34 @@ impl<C: Connection> Wm<'_, C> {
             } else {
                 None
             };
+            if pipeline_struts && matches!(*kind, WindowKind::Dock) {
+                // Mirror `read_strut`'s send order and short circuit: the legacy request is
+                // only sent when the partial request was accepted, and a send error is kept
+                // per window so adoption still applies the destroyed-window race handling.
+                match self.conn.get_property(
+                    false,
+                    *window,
+                    self.atoms.net_wm_strut_partial,
+                    AtomEnum::CARDINAL,
+                    0,
+                    12,
+                ) {
+                    Ok(partial_cookie) => match self.conn.get_property(
+                        false,
+                        *window,
+                        self.atoms.net_wm_strut,
+                        AtomEnum::CARDINAL,
+                        0,
+                        4,
+                    ) {
+                        Ok(legacy_cookie) => {
+                            strut_cookies.push((*window, Ok((partial_cookie, legacy_cookie))));
+                        }
+                        Err(error) => strut_cookies.push((*window, Err(error))),
+                    },
+                    Err(error) => strut_cookies.push((*window, Err(error))),
+                }
+            }
             geometry_cookies.push((*window, *kind, geometry));
         }
         // Consume the pipelined geometry replies before adoption so no connection borrow
@@ -75,6 +113,30 @@ impl<C: Connection> Wm<'_, C> {
                 geometry.and_then(|cookie| cookie.reply().ok()),
             ));
         }
+        // Drain strut replies in the same order as `read_strut`: partial first, then legacy,
+        // keeping the first error per window exactly as the serialized version would.
+        let mut strut_results = Vec::with_capacity(strut_cookies.len());
+        for (window, queued) in strut_cookies {
+            let result = match queued {
+                Ok((partial_cookie, legacy_cookie)) => match partial_cookie.reply() {
+                    Ok(partial) => match legacy_cookie.reply() {
+                        Ok(legacy) => Ok(resolve_strut(
+                            partial.value32(),
+                            legacy.value32(),
+                            (
+                                self.screen_rect.height.saturating_sub(1),
+                                self.screen_rect.width.saturating_sub(1),
+                            ),
+                        )),
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            strut_results.push((window, result));
+        }
+        let mut struts = strut_results.into_iter();
         for (window, kind, geometry) in ready {
             let outcome = match kind {
                 WindowKind::Popup => {
@@ -87,7 +149,17 @@ impl<C: Connection> Wm<'_, C> {
                 WindowKind::Desktop => self
                     .map_unframed(window, StackMode::BELOW)
                     .map_err(ReplyOrIdError::from),
-                WindowKind::Dock => self.map_dock(window),
+                WindowKind::Dock => match struts.next() {
+                    Some((queued, Ok(strut))) => {
+                        debug_assert_eq!(queued, window);
+                        self.map_dock_with_strut(window, strut)
+                    }
+                    Some((queued, Err(error))) => {
+                        debug_assert_eq!(queued, window);
+                        Err(error.into())
+                    }
+                    None => self.map_dock(window),
+                },
                 WindowKind::Normal | WindowKind::Utility => {
                     let Some(geometry) = geometry else {
                         continue;
@@ -213,7 +285,17 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn map_dock(&mut self, window: Window) -> Result<(), ReplyOrIdError> {
-        self.dock_struts.insert(window, self.read_strut(window)?);
+        let strut = self.read_strut(window)?;
+        self.map_dock_with_strut(window, strut)
+    }
+
+    /// Adoption half of `map_dock` for the startup scan, which already holds the strut.
+    fn map_dock_with_strut(
+        &mut self,
+        window: Window,
+        strut: [u32; 12],
+    ) -> Result<(), ReplyOrIdError> {
+        self.dock_struts.insert(window, strut);
         self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new()
