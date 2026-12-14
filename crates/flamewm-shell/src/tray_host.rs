@@ -19,7 +19,7 @@ use flamewm_tray::{
 };
 use flamewm_ui_x11::{
     ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceHandle, SurfaceRuntime,
-    UiDocumentAccess,
+    UiDocumentAccess, UiDocumentView,
 };
 
 use crate::async_projection::schedule_visible_reporting_cache;
@@ -86,10 +86,15 @@ pub fn tray_window(total: usize, page: usize) -> TrayWindow {
     }
 }
 
-/// Device-px edge of a tray icon request (`ICON_CSS_PX` scaled by the taskbar factor).
+/// Device-px edge of a tray icon request (`ICON_CSS_PX` scaled by `scale`).
+///
+/// Panel projections pass the owning document's UI scale, so a tray icon
+/// raster matches the device pixels its fixed CSS box occupies on that output.
+/// The scale is already validated by the document (`set_ui_scale` clamps it),
+/// so this only guards the raster edge against a degenerate result.
 #[must_use]
-pub fn icon_device_px() -> u32 {
-    (ICON_CSS_PX * taskbar_scale::factor()).round().max(1.0) as u32
+pub fn icon_device_px(scale: f32) -> u32 {
+    (ICON_CSS_PX * scale).round().max(1.0) as u32
 }
 
 /// Key of the pixmap closest to the target edge from above, else the largest one.
@@ -692,7 +697,12 @@ impl TrayHost {
         document: &mut impl UiDocumentAccess,
         loader: Option<&mut IconLoader>,
     ) -> Result<(), String> {
-        self.project_into(&mut PanelTrayPaint::default(), document, loader)
+        self.project_into(
+            &mut PanelTrayPaint::default(),
+            document,
+            loader,
+            icon_device_px(taskbar_scale::factor()),
+        )
     }
 
     /// Projects into one panel document, writing only the slots and chevron whose applied state
@@ -701,19 +711,22 @@ impl TrayHost {
     pub fn project_panel(
         &self,
         panel: SurfaceHandle,
-        document: &mut impl UiDocumentAccess,
+        document: &mut UiDocumentView<'_>,
         loader: Option<&mut IconLoader>,
     ) -> Result<(), String> {
-        let scale = taskbar_scale::factor().to_bits();
+        // The panel document owns its output's UI scale (applied at surface
+        // creation and re-synced on every scale change), so this is the
+        // per-panel scale, not one process-global factor.
+        let scale = document.runtime_document().ui_scale();
         let mut paints = self.paints.borrow_mut();
         let paint = paints.entry(panel).or_default();
-        if paint.scale != Some(scale) {
+        if paint.scale != Some(scale.to_bits()) {
             *paint = PanelTrayPaint {
-                scale: Some(scale),
+                scale: Some(scale.to_bits()),
                 ..PanelTrayPaint::default()
             };
         }
-        self.project_into(paint, document, loader)
+        self.project_into(paint, document, loader, icon_device_px(scale))
     }
 
     /// Drops every panel's applied-state record. Call when panel documents are rebuilt from the
@@ -757,9 +770,9 @@ impl TrayHost {
         paint: &mut PanelTrayPaint,
         document: &mut impl UiDocumentAccess,
         loader: Option<&mut IconLoader>,
+        edge: u32,
     ) -> Result<(), String> {
         let mut loader = loader;
-        let edge = icon_device_px();
         // One window for the whole projection: the slots, the chevron flag and the
         // capsule visibility all read the same paging state.
         let window = self.window();
