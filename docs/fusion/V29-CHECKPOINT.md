@@ -44,7 +44,10 @@
 - Builder fix `46aef8c37`: `packaging/debian/builder.Dockerfile` pinned Rust 1.88 while `Cargo.toml` declares `rust-version = "1.89"`; the pinned image now installs 1.89.
 - `scripts/build-deb` gained an opt-in `FLAMEWM_DEB_DOCKER_NETWORK` (applied to `build` and the inner run) because this host's Docker bridge has no DNS; the default is unchanged. Built with `FLAMEWM_DEB_DOCKER_NETWORK=host CARGO_BUILD_JOBS=2`.
 - Artifact: `.target/dist/flamewm_0.2.49_amd64.deb` (24.6 MiB), `INNER_EXIT:0`, script reported "checksums=verified, X11 session=present, terminal=present".
-- SHA256: deb `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`, source tar `34d036d97be337c3d4e1ae1c1d311f0bbefdf2b6fc86df06b24f909d145faa85`, linux tar `e9e579e1bbf12d5e040e2bb7cd373aacb7d2c46be1dcba48425cb3c112347113`; all three listed in `SHA256SUMS` and verified.
+- Rebuilt from the clean commit `2973c3501` (the first build ran with the packaging script
+  edit uncommitted, which would have entered the source tarball). The rebuilt `.deb` is
+  byte-identical to the first build: `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`.
+- SHA256 (clean-source rebuild): deb `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`, source tar `dc4cb3719a3adbfe42d36ec6655d32de7f6f8c08a1141f3bf28694c8cb92acf4`, linux tar `e9e579e1bbf12d5e040e2bb7cd373aacb7d2c46be1dcba48425cb3c112347113`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
 - Metadata: Package `flamewm`, Version `0.2.49`, Architecture `amd64`, Section `x11`, Installed-Size `186156`, `Depends: libc6 (>= 2.35), ...`.
 - ABI: max symbol requirement `GLIBC_2.35` (flamewm-wayland, flamewm-shell, flamewm-apps), `GLIBC_2.34` for session/render-x11 - the jammy baseline.
 - Contents/permissions: 12,418 entries; `/usr/bin/flamewm*` 0755 (multi-call app hard links), `/usr/share/xsessions/flamewm.desktop` and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present 0644; no setuid/setgid/world-writable files; no font binaries beyond the licensed bundled fallback.
