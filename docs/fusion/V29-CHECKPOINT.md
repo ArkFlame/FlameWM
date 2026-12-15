@@ -91,7 +91,8 @@ with private Xvfb displays and isolated HOME/XDG; the host session is never touc
 | `scoped-scenarios --scenario window-move` (outline drag) | **drag ran, phases absent** | The branch now launches the managed terminal (calibration: `880x540+60+91`) and drags its titlebar at `500,76 -> 700,76` with 60 steps. Compositor log: `SCRIPT_DRAG steps=60 planned_ms=1000 elapsed_ms=981 frames=11`, run `INNER_EXIT:0` with a selected tick. Two findings: (a) the compositor presented **11 frames in ~1 s during the drag**, not 60, worth investigating as a nested-pacing signal; (b) `input_dispatch`/`dispatch_scene` remain **0 samples** because the scripted drag path bypasses `on_motion_resolved` where the phase probes are armed (`input/pointer.rs:456-462`), so this scenario cannot feed the phase metric without instrumenting the scripted input path. |
 | `scoped-scenarios --scenario window-move` (earlier) | **diagnostic** | Run to test the reviewer's alternative: profiler ticks land inside the harness window (1035, 969, 1022, 1032, 990, 968 ms), so the tick gate is satisfiable on this host for a scene-changing workload. But without `DRAG_FROM`/`DRAG_TO` over a mapped titlebar the scenario performs no drag and the compositor records only `scene_flip count=1`, far below the 30 samples per phase the harness requires; `PRESENT_INTERVAL` is absent for the nested-winit path. Grading this needs titlebar coordinates plus a scenario passthrough in matched-latency. |
 | `matched-latency --scenario window-move` | **PASS, n=4 pairs: no regression detected** (`wm-abba7`) | Baseline built from `bac1497a3` (`flamewm` + `flamewm-wayland` + `flamewm-terminal`) against the 0.2.49 release set, undisturbed host: `pairs=4 dropped=1`, `phase_sum_p99` mean **-1.29 ms** with 95% CI -7.71 .. +5.13 ms and sign 2/2. Full breakdown in the matched phase latency section below. `present_p99` stays NA (nested winit emits no `PRESENT_INTERVAL`). The earlier engine work that made this possible: scenario passthrough plus marquee-only gate scoping (`38d0cbf5e`), best-phase-block selection (`378c38916`), the desktop-sha gate limited to marquee (`ce2b5edd9`) and the nearest-tick `NO_TICK` fallback (`4a6493d4b`). |
-| `scripts/perf/matched-latency` (historical attempt 4, superseded) | **NO-DATA** (host timing) | Used the `--presentation-only` mode (present_p99 as PRIMARY, since the desktop client paints the marquee so compositor scene probes legitimately record nothing). All 3 pairs were still rejected by host-timing gates: `bracket-not-contained` and `tick-spacing`. Measured evidence: consecutive profiler ticks in a rejected run were 1310, 732, 1321 ms with load average 5.3 on 12 CPUs, i.e. the 1 s sampling window cannot be trusted on a loaded desktop. Superseded by the n=4 result above. |
+| `scripts/perf/matched-latency` (marquee attempt 4, still NO-DATA) | **NO-DATA** | Used the `--presentation-only` mode (present_p99 as PRIMARY, since the desktop client paints the marquee so compositor scene probes legitimately record nothing). All 3 pairs were still rejected by host-timing gates: `bracket-not-contained` and `tick-spacing`. Measured evidence: consecutive profiler ticks in a rejected run were 1310, 732, 1321 ms with load average 5.3 on 12 CPUs, i.e. the 1 s sampling window cannot be trusted on a loaded desktop. Its real blocker turned out to be a missing present probe, see the marquee subsection below. |
+| Desktop marquee latency (probe added, still NO-DATA) | **NO-DATA** (harness/workload, not product) | `record_present()` added to the app render path (`cfb19b606`) and mirrored into the baseline arm, so `present-interval` now exists for the desktop client. `mq-abba2` (`--presentation-only --pairs 5`) returned `pairs=0 dropped=5`: 7 `bracket-not-contained`, 2 `present-p99-na`, 1 `tick-spacing`. The sweep must be contained in the sampled second, and the desktop only advertises 1-4 presents per idle second against the 30 a percentile needs. |
 | `scripts/perf/matched-latency` (historical attempts 1-3, superseded) | **NO-DATA** | Attempt 1/2: `dirty-tree` (user untracked files cannot be removed) then `tick-spacing` in a clean detached worktree. Attempt 3 (clean worktree at `c02503101`, pairs=2): `phase-counts-zero` + `bracket-not-contained` — the release binary's profiler emits `input_dispatch`/`scene_flip` spans but the harness's `dispatch_scene` phase counter stayed zero in an arm, and the injected drag fell outside the sampled second. The run did capture composition shares (`wmwayland.dispatch.render 2.1%`, `dispatch.input 0.1%`). Superseded by the n=4 result above. |
 | `scripts/fullscreen-frames` | **PASS** (`--mode fullscreen --size 640x480 --screen 1280x720 --aspect stretch`, `INNER_EXIT:0`) | Missing client supplied as a test-only example (`crates/flamewm-x11-canary/examples/fullscreen_grid.rs`: marker window, `--mode`, `--size`, `_NET_WM_PID`, EWMH fullscreen). Checks: corner markers on frames 01 and 04, no letterbox bars, work-area coverage 0.9609, Alt+Tab switcher indicator (AE 25122) and non-uniform title box, other window visible, return to game. Two harness defects fixed en route: frame 02 raced the switcher map (0.8 s settle) and geometry now uses `_NET_WORKAREA` because the X11 WM deliberately re-homes fullscreen into the work area so a bottom taskbar stays visible (`--mode or` is informational: an override-redirect 640x480 window cannot fit that model). |
 | Start-menu hover (`scripts/break/start_hover_proof.py`) | **PASS** (`EXIT:0`) | Super+Space opens Start; one hovered row changes `584x40`; the second row also `584x40`; leaving the first row restores it exactly (`changed_px=0 of 23360`); re-hovering reproduces the same rectangle `(348,205,932,245)` and pixels (`changed_px=0`). Single hover owner proven; the earlier "two rows lit" reading was the fixture parking the pointer inside the menu before the baseline shot. |
@@ -168,6 +169,33 @@ Rejection history on this live desktop, arm level: before the `NO_TICK` selector
 `tick-spacing`, 3 sub-second brackets and **0 harness exits**. The 900-1100 ms profiler-tick window
 and the 900 ms sample-bracket floor are host-timing validity gates and were not relaxed; an
 undisturbed window is what finally produced valid pairs.
+
+### Desktop marquee latency: unmeasurable until the present probe, still NO-DATA
+The marquee workload had **no metric at all**, and the reason was structural rather than host timing:
+the desktop client paints the band through `crates/flamewm-render-x11/src/app/render.rs`, which
+opened the `render.present` span but never called `flamewm_profiler::record_present()`
+(`surface_controller/present.rs` did, for the WM shell surfaces only). `PRESENT_INTERVAL` therefore
+could not exist for the desktop in either arm, and the compositor legitimately owes no scene work
+because the client paints the grid.
+
+| run | command | result |
+|---|---|---|
+| `mq-abba1` | `--scenario marquee --pairs 5` (no probe) | `pairs=0 dropped=5`: 5 `bracket-not-contained`, 3 `phase-counts-zero` (`phase_ok=0` with `motions=124`, `bracket=ok`, `elapsed_ms=1003`), 1 `motions-out-of-range`, 1 `tick-spacing` |
+| `mq-abba2` | `--scenario marquee --presentation-only --pairs 5` (probe in both arms) | `pairs=0 dropped=5`: 7 `bracket-not-contained`, 2 `present-p99-na`, 1 `tick-spacing` |
+
+Fix committed: `cfb19b606` adds one `record_present()` per presented frame in the app render path
+(after the region/full present match; the `Skip` path returns earlier and paint errors propagate), a
+no-op when profiling is off. Build 0 errors, `cargo test -p flamewm-render-x11 -p flamewm-desktop`
+975 passed / 8 ignored, clippy `-D warnings` clean. A profiled marquee run then emitted
+`present-interval count=4 p50=4.25ms p95=137.86ms` in `profiles/flamewm-desktop.profile.log`,
+previously zero.
+
+The baseline arm carries the same probe (`git cherry-pick -n cfb19b606` into `/tmp/opencode/v29-base`
+auto-merged, rebuild `Finished release in 1m 28s`), so both arms are instrument-identical and differ
+only by product code. What still blocks a number: the marquee XTest sweep is not contained in the
+sampled second (7 of 10 arms), and the desktop advertises very few present intervals per idle second
+(observed 1, 2 and 4, against the 30 the percentile needs). Both are harness/workload questions, not
+a product verdict.
 
 ### RSS attribution (why the candidate is ~0.9 MB heavier)
 `scripts/measure-idle-smaps` (new diagnostic; private Xvfb, isolated HOME, one smaps sample after
