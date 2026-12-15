@@ -53,6 +53,14 @@
 - Contents/permissions: 12,418 entries; `/usr/bin/flamewm*` 0755 (multi-call app hard links), `/usr/share/xsessions/flamewm.desktop` and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present 0644; no setuid/setgid/world-writable files; no font binaries beyond the licensed bundled fallback.
 - Rollback preserved: `.target/dist/flamewm_0.2.48_amd64.deb` unchanged, SHA256 `5a2e2436fafa7b59c8bcc2390850658572b175464080e92f6e5373ae3bf23e08` (plus its source/linux tarballs).
 
+### Final-SHA gate evidence
+- `scripts/lint` at HEAD (version 0.2.49): **10,149 passed, 0 failed, 44 ignored**, `INNER_EXIT:0`
+  (`.agents/runtime/v29/gate-c/lint-final.log`), covering the architecture guard, `cargo fmt --check`,
+  `cargo check --workspace --all-targets`, `cargo clippy --all-targets --all-features -D warnings` and
+  `cargo test --workspace --all-features --all-targets`.
+- `scripts/check` at 0.2.48 source: `INNER_EXIT:0` (`.agents/runtime/v29/gate-c/check-script-8.log`).
+- `scripts/build-deb` at clean commit `2973c3501` (HEAD `09ff7f7c` adds only this ledger): `INNER_EXIT:0`.
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
