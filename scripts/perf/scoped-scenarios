@@ -165,8 +165,10 @@ case "$SCENARIO" in
   window-move) : ;; # DRAG spec below needs a mapped window with a titlebar at DRAG_FROM
 esac
 DRAGFROM=''
-if [[ "$SCENARIO" == window-move && -n ${DRAG_FROM:-} ]]; then
-  DRAGFROM="$DRAG_FROM,${DRAG_TO:-},60,3000,1000"
+if [[ "$SCENARIO" == window-move ]]; then
+  # Calibrated default: the managed terminal maps at 880x540+60+91 on XWayland, so its titlebar
+  # sits just above y=91; drag it 200 px across. Overridable for a different placement.
+  DRAGFROM="${DRAG_FROM:-500,76},${DRAG_TO:-700,76},60,3000,1000"
 fi
 
 # FLAMEWM_WAYLAND_AUTOSTART entries are program names only (split on ':'), so clients that need
@@ -229,7 +231,7 @@ echo "command=FLAMEWM_WAYLAND_BACKEND=winit ${PROFILE_ENV[*]:-no-profile} $COMP"
 # X11 app content stand-in: one terminal whose PTY receives repeated whole-line bursts.
 CLIENT_LOG="$OUT/client.log"
 case "$SCENARIO" in
-  x11-content|glass-on|glass-off)
+  x11-content|glass-on|glass-off|window-move)
     [[ -x "$TERM_BIN" ]] || { echo "terminal not executable: $TERM_BIN" >&2; exit 2; }
     FEED='while :; do yes | head -n 2000; done'
     env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$SOCK" DISPLAY="$xwayland_display" \
