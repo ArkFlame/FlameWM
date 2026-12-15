@@ -14,20 +14,23 @@ Calendar popup: month navigation rewrites only changed day cells; today marker m
 - Reference scan: `.vendor/plasma-desktop` contains no calendar applet source matching the search; only an unrelated emojier README matched. No upstream behavior was used.
 
 ## Status
-partial — no production source changed because all live Rust owners needed to implement the mission are outside this unit's allowed paths. Leave `V21-OPEN` unchanged.
+partial — no production source changed because all live Rust owners needed to implement the mission are outside this unit's allowed paths. Added the exact ownership/API request in `L130-calendar-popup-rows.hub.md`. Leave `V21-OPEN` unchanged.
 
 ### Files changed
 - `docs/fusion/v21-units/L130-calendar-popup-rows.md` — records source evidence, ownership blocker, and deferred acceptance observations.
+- `docs/fusion/v21-units/L130-calendar-popup-rows.hub.md` — exact request to extend ownership to the live state/projection and, if required, host caller paths.
 
 ### Blockers
-- Parent must reassign ownership to include `crates/flamewm-shell/src/calendar.rs` and `crates/flamewm-shell/src/projection/calendar.rs` (and coordinate the host caller if signatures change) before a cached/differential projection can be implemented without violating scope.
+- Parent must reassign ownership to include `crates/flamewm-shell/src/calendar.rs` and `crates/flamewm-shell/src/projection/calendar.rs` (and `quick_controls/host/projection.rs` plus `host/snapshot.rs` if needed for lifecycle-owned cache wiring) before a cached/differential projection can be implemented without violating scope.
 
 ### Next worst source-confirmed problems
-- `projection/calendar.rs:63-105` unconditionally rewrites unchanged month/year headings, tile labels, and styling on each projection. A per-surface prior-projection cache or equivalent owned mutable projection state is needed to skip unchanged day cells and update the today marker only when the local date changes.
+- `projection/calendar.rs:46-115` unconditionally writes visibility/tab state, headings, all 42 day labels/styles and all 12 month/year labels/styles on each projection. A per-surface prior-projection cache or equivalent owned mutable projection state is needed to skip unchanged day cells and update the today marker only when the local date changes.
 - Existing month/year tile projection also allocates formatted IDs/text for every tile; consider stable reusable IDs/buffers alongside the differential update when ownership is reassigned.
+- `quick_controls/host/projection.rs:125-129` calls the projection with snapshot calendar state and a fresh local date; `quick_controls/host/run.rs:28-87` already schedules the date rollover while the calendar is open. The differential owner must preserve this wake path and discard cached state on popup lifecycle changes.
 
 ### Future acceptance observations (not tests)
 - Repeated projection for an unchanged month and date produces no document mutations.
 - Month navigation changes only cells whose displayed day, month-kind style, or date identity differs, while preserving the selected date behavior.
 - A date rollover moves exactly the old/new today marker in the visible day grid; month/year views update only their relevant today tile.
 - Switching views and reopening the popup cannot reuse stale projection state or leave stale markers.
+- A failed partial document update is not recorded as a completed cache state; a subsequent projection repairs all differences.

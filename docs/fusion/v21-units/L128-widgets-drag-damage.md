@@ -9,12 +9,19 @@ Widget drag/resize: damage only old+new card rects per move; coalesce moves to o
 
 ## Evidence
 
-### Completion (partial; source-only)
+### Completion (source-only)
 
-- Status: partial. No production files changed; `V21-OPEN` remains.
+- Status: blocked; no production files changed, so `V21-OPEN` remains. The only
+  scoped production path inspected confirms motion already coalesces and does not
+  move/project the card before release. Exact old/new card damage would require
+  changing renderer/document ownership outside this unit's permitted paths.
 - Skills/routes loaded: `flamewm-source-first`, `flamewm-parallel-execution`,
   `flamewm-rust-systems`, `flamewm-reference-mining`, `lean-code`,
   `no-adhoc-scripts`.
+- Route evidence: required `flamewm-source-first`; optional parallel-execution,
+  rust-systems and reference-mining; loaded source-first, parallel-execution,
+  rust-systems, reference-mining, lean-code and no-adhoc-scripts. Version script
+  inspection found it invokes Python, so it was not run under the ban.
 - Commands/checks: none. Source inspection only; builds, tests, formatting, runtime
   checks and Git inspection were excluded by this assignment.
 - Scoped anchors: `crates/flamewm-desktop/src/widgets/gesture.rs:130-142`
@@ -38,3 +45,11 @@ Widget drag/resize: damage only old+new card rects per move; coalesce moves to o
   `paint_test.rs:144-150`, outside the owned production API. No owned caller/API
   evidence permits delivering exact old/new damage per motion without expanding
   scope.
+- Reference: `.vendor` was inspected for Plasma paths, but no applicable widget
+  drag-damage implementation/revision/license was verified; no precedent claimed.
+- Next worst scoped issue: movement old/new rectangle damage boundaries, pending
+  renderer-owned damage propagation. Future acceptance: move and resize with
+  separated cards; verify both old and new rectangles are damaged, unrelated cards
+  remain untouched, and multiple motions before flush project only final state.
+- Blocker/next action: parent must coordinate a renderer-owned damage contract and
+  explicitly expand ownership before an implementation can be wired end-to-end.

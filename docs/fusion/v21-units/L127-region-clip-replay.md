@@ -10,13 +10,13 @@ Region painter replays the whole command list per clip (see L117 note): cull com
 ## Evidence
 
 - Route: `flamewm-source-first`, `flamewm-reference-mining`, `flamewm-rust-systems`, `lean-code`, and `no-adhoc-scripts` loaded. Source-first and Rust systems apply; reference mining was checked but no relevant precedent was needed because the assigned behavior already exists in active source.
-- Current source: `crates/flamewm-render-x11/src/app/render/paint_region.rs:235-300` bounds-checks commands against each region before replay, skips non-intersecting commands, and always replays no-pixel clip commands so clip-stack ordering remains intact. Unsupported bounds fail rather than being silently skipped. `region_ops` preserves region order and cleanup behavior (`:35-70`).
-- No implementation change: the mission is already present in the assigned source; making an additional edit would duplicate or risk weakening it. No reference corpus precedent was incorporated.
+- Current source: `crates/flamewm-render-x11/src/app/render/paint_region.rs:245-314` bounds-checks each pixel-producing command against the active region before replay, skips non-intersections, and always replays no-pixel commands to preserve command order and clip-stack pairing. Unsupported bounds fail closed. `region_ops` preserves region order and cleanup behavior (`:35-70`).
+- No implementation change: the mission is already present in the assigned source; no additional source defect was confirmed that could be safely fixed within this unit. No reference corpus precedent was incorporated.
 - Constraints: brief forbids build/check/test/clippy/run/bench, tests, app/session launch, profiling, Python, sleep polling, Git, and installs. Workspace version was not executed because `scripts/version` invokes prohibited Python; no runtime or build claim is made.
 
 ## Status
 
-partial — requested culling behavior is already implemented, but this worker landed no production code; retain `V21-OPEN`.
+UNVERIFIED — requested culling behavior is implemented; no permitted verification was run, and the unit remains `V21-OPEN`.
 
 ## Files changed
 

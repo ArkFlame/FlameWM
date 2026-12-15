@@ -51,3 +51,70 @@ Wayland, prove alpha/text/backdrop/cursor pixels against Full, and observe that
 the final stopped-pointer state is presented after motion batching. Current
 worst unresolved point is which gate or transport dominates the reported
 latency; source inspection cannot identify that runtime cause.
+
+## Current-source recheck
+
+Loaded `flamewm-source-first`, `flamewm-rust-systems`,
+`flamewm-x11-window-manager`, `flamewm-semantic-modularization`,
+`flamewm-reference-mining`, `flamewm-performance-proof`, `lean-code`, and
+`no-adhoc-scripts`. Route mapping is `.opencode/ROUTES.md:7–16`. The `.vendor`
+search for the relevant Plasma taskbar references found no `MouseHandler.qml`
+or `Task.qml`; no upstream precedent was used. `scripts/version` was read but
+not run because it invokes Python; git status was not inspected because this
+worker is prohibited from using git.
+
+Re-read the live path:
+
+- `app/events/event_loop.rs:618–728` hit-tests motion, updates the retained hover
+  target and marks input repaint only when the target changes. `window.rs:42–56`
+  flushes a pending hover trailing state before the reactor can block; it does
+  not throttle pointer input or drop that final state.
+- `render/frame.rs:91–137` marks only input-only frames as interaction-only,
+  then redraws and re-tests the last pointer after layout changes. `render.rs:
+  229–290, 335–378` retains layout where valid and rebuilds cached paint commands
+  for changed interaction state. `scroll.rs:613–650` memoizes per-node paint
+  output but still walks the visible tree.
+- `app/mod.rs:897–906` enables region painting by default for Dock, and
+  `damage_plan.rs:780–795` confirms that role. `render.rs:407–489, 547–611`
+  computes old/new interaction regions, submits separate clips to
+  `paint_regions`, and uses full paint only when planning or region painting
+  rejects/fails. `render/paint_region.rs:77–242` clips, clears, restores any
+  backdrop, replays intersecting commands, copies each requested rectangle, and
+  falls back before presenting a partial paint on error.
+- The post-paint path still refreshes the surface shape
+  (`render.rs:626–639`; `render/shape.rs:165–213`) and iterates cached commands
+  to replay region contents (`paint_region.rs:245–315`). These are source-visible
+  work on the hover path, but source alone does not establish that either causes
+  the reported one-second delay or dominates it. X `XCopyArea` requests are
+  per-region in `paint_region.rs:210–223`; full-window copying is in
+  `render/present.rs:238–254` and is not called by the successful region branch.
+- Inspected `event_loop_with_reactor`, `redraw_if_dirty`, `X11App::redraw`,
+  `plan_region_paint`, `paint_regions`, `paint_region_commands`,
+  `bind_presented_backbuffer_as_window_background`, and
+  `refresh_shape_mask_from_coverage_scaled`. No source-confirmed gate failure,
+  full-surface upload, or repeated full redraw specific to Dock hover was found.
+  The L50 shell route claim remains consistent with searched shell sources; no
+  new shell repaint submission owner was located.
+
+## Delivery
+
+Status: partial (left `V21-OPEN`; no source-confirmed root cause justified a
+production edit).
+
+Files changed:
+- `docs/fusion/v21-units/L59-x11-hover-region-path.md` — recorded the current
+  hot-path trace and limits of source-only diagnosis.
+
+Blockers: the exact runtime gate, transport behavior, or other component
+responsible for the reported delay remains unobserved. No runtime measurement or
+pixel-equivalence proof was permitted.
+
+Next worst source-confirmed problem: none established. The visible-tree walk,
+shape-mask refresh, and region command scan are candidates only, not proven
+defects or causes.
+
+Future acceptance observations: record real Dock hover plans, region/full
+counts, shape refreshes, and X copy/upload areas on XWayland and Wayland; prove
+alpha, text, backdrop, and cursor equivalence with a full paint; verify the
+stopped-pointer trailing state is presented and quantify per-motion work against
+a matched baseline. No tests or runtime checks were authored or run.

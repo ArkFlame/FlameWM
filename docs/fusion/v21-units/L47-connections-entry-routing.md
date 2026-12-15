@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L47-connections-entry-routing
 
 ## Ownership
@@ -15,36 +15,42 @@ APPLY the request in L12-network-bt-tray-entry.hub.md and L23-connections-popup-
 - Loaded routes: `flamewm-source-first`, `flamewm-rust-systems`,
   `flamewm-reference-mining`, `lean-code`, `no-adhoc-scripts`; read workspace
   governance, V21 handoff sections 3–12, architecture, and both shared hub specs.
-- `.vendor/**`: no local reference checkout; no revision/license evidence
-  available. No external reference fetched.
-- Scan -> land cycle 1: inspected `decode_line`/`encode_command`; extended OPEN
-  with `wifi|bluetooth|last`, retained `network` kind/wire value, accepted legacy
-  14-field payloads as Wi-Fi and scoped/unscoped 15-field payloads explicitly.
-- Scan -> land cycle 2: traced the helper key route and popup projection; added
-  left/right tab switching and fixed-height Wi-Fi/Bluetooth content containers
-  with separate tab selection indicators.
-- Implemented shared Network popup dispatch, explicit tray-origin tab override,
-  and the common `"network"` dismissal latch. Generic opens encode `last` and
-  host state retains the selected tab; explicit requests change the host state.
-- Added a status projection based only on `SystemSnapshot.bluetooth.available`
-  and powered state.
-- Reverted out-of-scope edits to `app/control.rs`, `runtime/dispatch.rs`,
-  `taskbar/intent.rs`, and `taskbar/status/mod.rs`; their exact parent contract
-  is captured in the L47 hub.
-- Remaining ownership blocker: the tray node visibility/action projection is
-  owned by `crates/flamewm-shell/src/projection/panel.rs`, not in this unit's
-  authorized paths. Exact parent integration is recorded in
-  `L47-connections-entry-routing.hub.md`.
-- The attempted tray button edits were removed because without the authorized
-  `TrayState` writer they would render unconditionally; panel button/anchor and
-  visibility integration are explicitly handed to the parent in the L47 hub.
-- No source formatter or build/check/test was run. Source changes remain
-  unverified.
-- Next-worst: parent integrates Bluetooth tray visibility and retained anchor
-  through the panel status writer; then independently review the complete diff
-  and perform authorized verification later.
-- Future acceptance: legacy OPEN decodes as Wi-Fi, explicit origins override,
-  generic open retains tab, both entry points share the Network popup lease and
-  network dismissal latch, unknown/unavailable Bluetooth remains hidden; verify
-  arrow switching and stable content geometry in the authorized verification
-  phase.
+- `scripts/version` was read but not run because it invokes prohibited Python.
+  Git state was not inspected because the brief forbids Git commands.
+- `.vendor/**`: searched for `plasma-nm` and `bluedevil`; neither reference was
+  present. No upstream code copied or external reference fetched.
+- Entry-routing source scan confirmed the live tree already has tab-aware OPEN
+  wire compatibility, shared Network popup lease, retained `tray-bluetooth`
+  anchor, shared dismissal group, authoritative Bluetooth visibility, and both
+  panel template buttons. Those changes were present before this unit's edit.
+- Scan -> land cycle 1: read the network key route and the tab model; found
+  arrow navigation only switched Wi-Fi -> Bluetooth on Right and
+  Bluetooth -> Wi-Fi on Left, so reverse-direction wrapping was missing.
+  Updated `helper_events` so Left/Right both cycle between the two tabs while
+  retaining existing text-field focus exclusions and reprojection behavior.
+- Scan -> land cycle 2: traced tab projection and popup stylesheet. Both tab
+  content panes have the same fixed 350px height and the popup itself has fixed
+  height, so content geometry remains stable. No additional source defect was
+  confirmed; no speculative change made.
+- Current source status projection uses only `SystemSnapshot.bluetooth.available`
+  for visibility and its `powered` field for state.
+- Source-only verification: no formatter, build, check, test, or runtime command
+  was run, as required.
+- Next-worst problems: Bluetooth pane currently provides only fixed device rows
+  and lacks richer discovery/pairing workflows; assess against the dedicated
+  Bluetooth subsystem units before changing this routing slice.
+- Future acceptance observations: legacy OPEN defaults to Wi-Fi; explicit
+  network/Bluetooth origins select the corresponding tab; generic opens retain
+  the last selection; all entry points share one popup lease and dismissal
+  group; unavailable Bluetooth is hidden; Left/Right wrap between tabs;
+  switching tabs preserves the popup's content geometry.
+
+## Completion
+
+- Status: landed.
+- Files changed:
+  - `crates/flamewm-shell/src/quick_controls/host/helper_events.rs` — wrap
+    Left/Right tab navigation in either direction.
+  - `docs/fusion/v21-units/L47-connections-entry-routing.md` — record current
+    source evidence, cycles, limitations, and future acceptance observations.
+- Blockers: no source blocker; verification is prohibited by the task brief.

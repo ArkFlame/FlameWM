@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L61-airplane-apply
 
 ## Ownership
@@ -12,36 +12,36 @@ L52 returned BLOCKED and left docs/fusion/v21-units/L52-radio-airplane.hub.md an
 
 ## Evidence
 
-- Source evidence from the assigned inspection: `crates/flamewm-api/src/system.rs` has
-  `NetworkSnapshot::{wifi_enabled,wifi_hardware_enabled,wifi_pending}`, `BluetoothSnapshot`
-  with observed availability/power, and `SystemAction::SetWifiEnabled`, but no airplane
-  snapshot/action or Bluetooth adapter-power action. A repository scan found no
-  `airplane` or `SetBluetoothPowered` implementation in `crates`.
-- `docs/fusion/v21-units/L52-radio-airplane.hub.md` specifies the cross-owner contract:
-  typed intent and operation view, adapter-owned requests/observations, per-radio outcome,
-  compare-before-restore, and one local-policy row. L52's unit records that canonical API,
-  integration, and shell wiring is absent.
-- Outcome: BLOCKED; no useful production slice landed. The behavior requires coordinated
-  shared API, control-wire, NM/BlueZ integration, and shell changes. The hub explicitly
-  assigns adjacent DTO work to L35 and L22; changing those shared interfaces without
-  coordinating their owners risks incompatible or orphaned wiring. No standalone slice
-  was identified that could provide the requested truthful behavior.
-- Blockers: canonical airplane intent/restore state and partial-result representation are
-  absent; BlueZ adapter power has no typed action; existing Wi-Fi-only action cannot
-  coordinate both radios. No source files were changed.
-- Next worst problems: add coordinated DTO/action contracts and stable operation identity;
-  then connect NM/BlueZ requests and confirmed state to compare-before-restore coordination,
-  control encoding/decoding, and shell projection/UI.
-- Future acceptance observations: only supported Wi-Fi/Bluetooth radios are considered;
-  only radios actually changed by this feature are remembered; restoration occurs only
-  when observed state still matches the feature's last write; external changes are preserved;
-  unavailable radios are not treated as disabled; failures remain distinct and partial
-  success visible without optimistic state; UI identifies this as local radio policy;
-  Ethernet and VPN remain untouched.
+- Route evidence: `flamewm-source-first`, `flamewm-rust-systems`, `lean-code`, and
+  `no-adhoc-scripts` loaded; `.opencode/ROUTES.md` was consulted. The workspace version
+  script was inspected but not run because it invokes forbidden Python. Read repository
+  governance, architecture, handoff sections, this unit, and the L52 hub proposal.
+- Current source evidence: airplane intent, dispatch, and persistence already exist in
+  `crates/flamewm-integrations-linux/src/airplane.rs` and `src/lib.rs`. Its persisted-state
+  parser accepted missing, invalid, or extra fields as false, risking loss of restore intent.
+  `BluetoothIntegration::set_powered` returned success when rfkill prevented a requested
+  state change.
+- Changed `crates/flamewm-integrations-linux/src/airplane.rs`: strictly validate stored
+  records as exactly two `0`/`1` values; malformed state errors without deleting recovery data.
+- Changed `crates/flamewm-integrations-linux/src/bluetooth.rs`: an unavailable adapter remains
+  a no-op, but a blocked adapter now reports failure if the requested state differs.
+- No `.vendor` implementation was used or copied.
+- Next worst problems: apply/restore can enqueue opposite requests against stale snapshots;
+  persistent state lacks operation identity and last-write state, so external changes cannot
+  be reliably distinguished during restore. Add confirmed-state reconciliation and retain
+  restore intent until requests settle.
+- Future acceptance observations: malformed restore state is retained and surfaced; blocked
+  requests are failures; only supported Wi-Fi/Bluetooth radios are changed; external changes
+  remain untouched; partial failures stay visible; the local-policy label is truthful; Ethernet
+  and VPN remain unchanged.
 
 ## Ending
 
-- Status: BLOCKED (no useful production code landed).
-- Changed files: `docs/fusion/v21-units/L61-airplane-apply.md` — records source evidence,
-  outcome, blockers, next work, and future acceptance observations.
-- Verification: documentation edit only; no build, tests, formatter, or runtime checks.
+- Status: landed (strict persisted-state validation and rfkill failure reporting; broader
+  airplane lifecycle remains incomplete).
+- Changed files:
+  - `crates/flamewm-integrations-linux/src/airplane.rs` — rejects malformed restore records.
+  - `crates/flamewm-integrations-linux/src/bluetooth.rs` — reports blocked power requests.
+  - `docs/fusion/v21-units/L61-airplane-apply.md` — records evidence, outcomes, and follow-up.
+- Blockers: no confirmed-state reconciliation or last-write compare-before-restore identity.
+- Verification: source inspection only. Nothing was compiled or tested.

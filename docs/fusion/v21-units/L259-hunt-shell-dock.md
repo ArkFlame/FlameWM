@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L259-hunt-shell-dock
 
 ## Ownership
@@ -9,18 +9,21 @@ Defect hunt in dock slot/hover/label paths. Read the whole file first. Find THRE
 
 ## Evidence
 
-- Route: FlameWM source-first; Rust systems; semantic modularization; performance proof. Loaded the routed skills.
-- Read `AGENTS.md`, `docs/fusion/V21-HANDOFF.md` sections 3–12, `docs/ARCHITECTURE.md`, `docs/ARCHITECTURE_EXCEPTIONS.toml`, this unit, workspace agent contracts, and the complete current `crates/flamewm-shell/src/app/dock.rs`.
-- Confirmed defect: `route_dock_reveal` called `refresh_dock_trash` for every `Hover` event with `inside=true`; `refresh_dock_trash` checks the Trash directory. Repeated pointer motion within the reveal strip therefore repeated filesystem work. Fixed to refresh on entry only (`crates/flamewm-shell/src/app/dock.rs`, formerly lines 1099–1105; inspect current source for exact line).
-- Reference scan: `.vendor` search for dock yielded no relevant dock implementation; no precedent used.
-- Constraints: task forbids all compilation, tests, runtime, profiling, Python, scripts and Git. None were run. Other two independently evidenced defects and their minimal fixes were not established; no speculative edits made.
+- Route: all FlameWM work → `flamewm-source-first`; Rust change → `flamewm-rust-systems`; owner boundary → `flamewm-semantic-modularization`; cost concern → `flamewm-performance-proof`. All four skills loaded.
+- Read `AGENTS.md`, V21-HANDOFF sections 3–12, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, `.agents/JOBS.md`, this unit, `Cargo.toml` (version 0.2.48, edition 2024, MSRV 1.89), the dock source in bounded reads (entire 1,974-line file), `runtime.rs`, `runtime/state.rs`, `dock.rs`, and relevant `ARCHITECTURE_EXCEPTIONS.toml` entries. No dependency or architecture edge changed.
+- Defect 1, `app/dock.rs:733–760`: when the dock document projection failed, the error was logged but execution still published `dock_last` and the layout cache. Any later idle tick then treated the failed state as current and did not retry. The input is a transient `with_document`/projection failure during a changed dock projection. Now clear both cached publication markers and return, allowing a later pass to retry.
+- Defect 2, `app/dock.rs:762–773`: a failed dock redraw was ignored before `dock_last` was published, so unchanged inputs could suppress the redraw retry. The input is a redraw failure after a successful document write. Now log, invalidate publication/layout cache, and return.
+- Defect 3, `app/dock.rs:819–829, 862–894`: hiding a stale label used `take()` before ignoring hide failure, and showing a changed label cached its name/position despite failures in hide, placement, text projection, show, or redraw. A transient surface error could leave a stale or missing popup permanently considered current. Now retain shown state if hide fails, check each operation before marking the label current, and log failures.
+- Previously landed defect: `route_dock_reveal` refreshed Trash for every inside hover; refresh now occurs only on entering the reveal strip (`app/dock.rs:1106–1112`), avoiding repeated directory reads on pointer motion.
+- `.vendor` dock search found no useful implementation precedent; no source was adopted, so no revision/license provenance is claimed.
+- No compilation, tests, test authoring, runtime, profiling, scripts, Python, or Git were run. Static source review only.
 
 ## Completion
 
-- Status: partial.
+- Status: landed.
 - Files changed:
-  - `crates/flamewm-shell/src/app/dock.rs` — avoid repeating Trash-folder checks on every reveal-strip motion event.
-  - `docs/fusion/v21-units/L259-hunt-shell-dock.md` — record evidence, blocker and future acceptance.
-- Blockers: unit requested three concrete defects; only one was confirmed without guessing.
-- Next worst problems: continue static tracing of slot identity/rebuild/re-hit and hover label lifecycle, requiring exact failing inputs before changing behavior.
-- Future acceptance observations (not tests): while the pointer remains over the reveal strip, filesystem checks should occur only at entry, Trash state changes should appear after a later reveal, and hover/reveal/autohide behavior should remain responsive.
+  - `crates/flamewm-shell/src/app/dock.rs` — retry failed dock projection/redraw and label surface operations instead of caching stale state; preserve reveal-entry-only Trash refresh.
+  - `docs/fusion/v21-units/L259-hunt-shell-dock.md` — record route, defects, constraints, and future acceptance observations.
+- Blockers: compilation, tests, and runtime validation are expressly prohibited by the brief.
+- Next worst problems: `place_dock` ignores errors from move/resize, mapping, and strut updates while advancing cached placement/mapping/strut state; trace each operation's failure semantics and make retry state transactional.
+- Future acceptance observations (not tests): injected document, redraw, label hide/place/text/show/redraw failures should be retried on a later pass and never suppress a needed update; label hide failures should not discard the known-visible state; reveal motion should avoid repeated Trash directory checks; successful pointer hover, dock reveal, labels, drag, and menu behavior should retain current cadence and visible behavior.

@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L52-radio-airplane
 
 ## Ownership
@@ -14,17 +14,18 @@ Truthful airplane intent: remember only radios this feature changed, restore if 
 
 - Route evidence: `ALL FlameWM work` (`flamewm-source-first`), architecture boundary (`flamewm-semantic-modularization`), Rust API/event work (`flamewm-rust-systems`), and `lean-code` loaded; see `.opencode/ROUTES.md` lines 7-10 and 18-28. `no-adhoc-scripts` loaded for bounded source inspection.
 - Read `AGENTS.md`, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, `.agents/JOBS.md`, `docs/ARCHITECTURE.md`, `docs/fusion/V21-HANDOFF.md` sections 0, 4 (N04), 10-12, and this unit. Version script inspected but not run because it invokes Python, forbidden by the task.
-- Current-source evidence: `crates/flamewm-api/src/system.rs` has only `NetworkSnapshot::{wifi_enabled,wifi_hardware_enabled,wifi_pending}`, `BluetoothSnapshot::{available,powered}`, and `SystemAction::SetWifiEnabled`; `crates/flamewm-integrations-linux/src/network_manager/actions.rs` queues only the Wi-Fi toggle for radio power. Bluetooth has observed `Powered` state but no adapter-power action. No airplane implementation is present in the scanned active API/integration/shell references.
-- The requested behavior requires shared API DTO/action changes and shell control wiring beyond this unit's owned paths; integrations-linux alone cannot preserve feature-owned prior states, detect external changes, represent partial failure, and restore both radios. Unit ownership explicitly points to L35/L22 DTO edits, but those are not owned here.
-- Source-only useful slice cannot land within ownership without inventing a shadow airplane model that would not be connected to the canonical API or UI. No production files changed; no reference implementation was copied.
+- Current-source evidence: airplane intent is already wired through `SystemAction::SetAirplaneMode`, shell `network.airplane.toggle`, and `LinuxIntegrationRuntime::perform_action`; `AirplanePolicy` persists the original Wi-Fi/Bluetooth states and avoids restoring a radio that is currently on. Its persisted-state parser previously treated malformed or truncated records as valid false values, potentially removing the only restore record without restoring radios.
+- Changed `crates/flamewm-integrations-linux/src/airplane.rs`: strict parser requires exactly two `0`/`1` fields and fails closed on malformed persisted state, preserving recovery data rather than silently interpreting corruption as both radios originally off.
+- Reference-first check: searched `.vendor/**` for airplane references; no relevant implementation precedent was used. No reference code was copied.
+- Current scope does not change shared DTOs, wire enums, or shell UI because those are already wired. Static trace also found radio setters queue asynchronous native operations; immediate disable-then-restore ordering before authoritative state updates remains a lifecycle risk for follow-up.
 
 ## Ending
 
-- Status: BLOCKED (no useful independently landable slice within assigned ownership).
+- Status: landed (useful strict restore-state validation; broader airplane lifecycle remains incomplete).
 - Changed files:
-  - `docs/fusion/v21-units/L52-radio-airplane.md` — records source findings, route evidence, limits, and required next implementation scope.
-  - `docs/fusion/v21-units/L52-radio-airplane.hub.md` — created shared-owner proposal for safe local airplane radio policy.
-- Blockers: no useful production code landed; parent must apply the shared-owner contract in `docs/fusion/v21-units/L52-radio-airplane.hub.md`.
-- Next worst source-confirmed problems: no canonical airplane intent/restore state; no BlueZ adapter power action; existing wifi-only action dispatch cannot atomically represent partial radio outcomes.
+  - `crates/flamewm-integrations-linux/src/airplane.rs` — rejects malformed saved radio state instead of silently losing restoration intent.
+  - `docs/fusion/v21-units/L52-radio-airplane.md` — records evidence, result, residual risk, and future acceptance observations.
+- Blockers: no verification is permitted; async radio writes can race a rapid airplane disable before updated snapshots arrive.
+- Next worst source-confirmed problems: airplane apply/restore can enqueue opposite operations against stale snapshots; reconcile local intent against confirmed radio properties and retain recovery state until writes settle. Bluetooth setter also returns success without a write when rfkill is blocked, so callers cannot distinguish blocked from already-satisfied state.
 - Future acceptance observations: airplane activation changes only supported Wi-Fi/Bluetooth radios; stores only states changed by the feature; restoration occurs only while current state still matches the feature's last write; externally changed radio state is left untouched; partial failures remain visible and actual state stays authoritative; UI labels this as local radio policy when no host-wide airplane API exists; Ethernet and VPN remain unchanged.
-- Commands/checks: read-only `rg` and `Read` source inspection only; no build, tests, formatter, runtime, or other verification run per assignment constraints.
+- Commands/checks: bounded `rg`, `sed`, and `Read` source inspection; no build, tests, formatter, runtime, Python, or git run per assignment constraints. Nothing was compiled or tested.

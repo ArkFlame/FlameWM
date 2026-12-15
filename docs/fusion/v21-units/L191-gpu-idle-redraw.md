@@ -35,3 +35,14 @@ Partial — mission inspected; no useful production code could be landed because
 
 - In an explicitly authorized runtime phase, observe a truly idle X11 renderer with no pending damage, animation, backdrop deadline, resize, or XDND timeout and confirm the reactor remains blocked without periodic wakeups.
 - Trigger damage, expose, resize, backdrop deadline, and XDND stall expiry independently; confirm each wakes at its required deadline and paints/reconciles once.
+
+## Source-only completion review
+
+- Re-read the live call path: `crates/flamewm-render-x11/src/app/events/window.rs:60-85` combines queued X input/deferred reactor callbacks, visible pending damage/resize, and the earliest live-backdrop/XDND deadline; when none apply, it passes no timeout to `reactor.dispatch`. `src/app/events.rs:22-35` makes queued work immediate and returns `None` when there is no work or deadline. `window.rs:86-103` refreshes only a due, visible backdrop and latches full damage only when its generation changes. `window.rs:124-138` gates redraw after reactor callback/geometry and checks for queued X events first. No fixed-interval redraw timer or source-confirmed defect was found in the live path.
+- Route evidence: loaded `flamewm-source-first`, `flamewm-rust-systems`, and `no-adhoc-scripts`; followed the source-only V21 contract. Read repository `AGENTS.md`, `docs/fusion/V21-HANDOFF.md` sections 3-12, `docs/ARCHITECTURE.md`, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`, `.agents/README.md`, `.agents/CONTRACTS.md`, `.agents/JOBS.md`, this unit, and `docs/ARCHITECTURE_EXCEPTIONS.toml` (the latter exceeded the allowed Read limit, so its content was not inspected).
+- Workspace version remains unverified: `scripts/version` invokes `python3`, which is expressly forbidden. No vendor reference was needed because source inspection did not warrant a production change.
+- Status remains partial; the `V21-OPEN` marker remains unchanged because no useful production code could be landed within the unit's owned paths.
+- Files changed: `docs/fusion/v21-units/L191-gpu-idle-redraw.md` — records the final source-only review and outstanding evidence limit.
+- Blockers: the live implementation is under `crates/flamewm-render-x11/src/app/events/**`, outside the unit's named source ownership (`crates/flamewm-render-x11/src/events/**`); no source-confirmed defect requiring a change was identified. The configured version command cannot be run under the task's Python prohibition.
+- Next worst problems found: none source-confirmed in the permitted scope. Verify the scheduling source upstream of this callback only if a periodic idle wake is directly observed.
+- Future acceptance observations remain as recorded above; no checks or runtime observations were performed.

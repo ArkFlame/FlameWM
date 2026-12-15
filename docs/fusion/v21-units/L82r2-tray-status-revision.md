@@ -63,3 +63,30 @@ Tray and status icons: derive a semantic revision per status source and skip pro
   was read but not executed because it invokes Python; no Git commands were run as required.
 - Route evidence: loaded `flamewm-source-first`, `flamewm-reference-mining`, `flamewm-rust-systems`,
   and `lean-code`; `.vendor` filename search found no matching tray/status references.
+
+## Current execution
+
+- Status: landed useful source code; `V21-DONE` applies.
+- Files changed:
+  - `crates/flamewm-shell/src/projection/panel.rs` — compute `TrayState` once during full panel
+    projection, reuse it for tray writes and panel background visibility instead of rebuilding
+    status views through a second `tray_any_visible` call.
+  - `docs/fusion/v21-units/L82r2-tray-status-revision.md` — record current execution and future
+    acceptance observations.
+- Source evidence: `project_panel` previously called `project_status_tray` (which calls
+  `tray_state` -> `status::views`) and then `tray_any_visible` (which independently calls
+  `status::views`) against the same `SystemSnapshot` and `TaskbarItems`. It now derives one tray
+  state and uses the exact projected media/audio/network/Bluetooth/battery visibility to update
+  panel backgrounds. `project_panel_geometry` still independently computes visibility, as it has a
+  separate update scope.
+- Blockers: none for this localized deduplication. There remains duplicate view derivation between
+  independent asynchronous geometry and tray scopes; eliminating it requires lifecycle-owned
+  retained status data rather than a local helper.
+- Next worst source-confirmed problem: async geometry computes `tray_any_visible` while async tray
+  projection computes `tray_state`; when both scopes run for one snapshot, status views are
+  derived twice.
+- Future acceptance observations (not tests): full panel content projects status views once for
+  tray nodes and backgrounds; identical retained async tray state causes no document writes;
+  geometry and content remain consistent for battery/media/audio/network visibility.
+- Checks: none, per source-only prohibition. No code was compiled or tested; no Git command,
+  runtime, test authoring, profiling, or formatter was run.

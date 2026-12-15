@@ -13,13 +13,13 @@ Route evidence: `flamewm-source-first`, `flamewm-rust-systems`, and `flamewm-x11
 
 ## Outcome
 
-**Status: partial.** No production code change. `runtime/mod.rs:196-199` selects kernel power-supply uevents when available and explicitly retains polling when unavailable; `runtime/mod.rs:577-580` performs the fallback poll and `runtime/mod.rs:798-804` arms its next deadline. Removing that timer without a replacement event source would leave battery/AC state stale. The replacement source/API is outside this owned runtime subtree, so there is no safe production fix within scope.
+**Status: partial.** No production code change. Fresh source review confirms `runtime/mod.rs:196-230` selects kernel power-supply uevents when registration succeeds, disables event-driven mode on readiness failure, and retains polling otherwise; `runtime/mod.rs:577-580` performs the fallback poll and `runtime/mod.rs:798-804` arms its next deadline. `flamewm-integrations-linux/src/lib.rs:254-284` owns the fallback interval/deadline and exposes the event-driven switch; changing or replacing that source is outside the owned runtime subtree. Removing the timer here without a replacement event source would leave battery/AC state stale.
 
 ### Required closeout
 
 - Changed files and purpose: `docs/fusion/v21-units/L133-wm-x11-idle-wake.md` — documented source-based timer inventory and the fallback limitation; no production files changed.
-- Blockers: no event source available in the owned runtime code to replace polling when kernel uevents are unavailable.
-- Next worst issue: the conditional recurring battery sysfs fallback (`runtime/mod.rs:798-804`), retained to reconcile battery/AC state.
+- Blockers: no replacement event source exists within the owned runtime subtree when kernel uevents are unavailable. An implementation would need a cross-owner change to the integrations provider, so no safe production fix can be completed within this assignment's paths.
+- Next worst issue: conditional recurring battery sysfs fallback (`runtime/mod.rs:798-804`), necessary when the uevent source is unavailable. The exact poll cadence belongs to `flamewm-integrations-linux` (`next_power_poll_in`); do not assume an interval from the WM comments.
 - Future acceptance observations: with uevents registered, no fallback power-poll deadline is armed; without uevents, bounded fallback polling still reconciles battery changes. With profiling disabled and no pending WM work, observe the loop return no deadline and block without timeout. These observations require a later authorized runtime-validation phase.
 
 ### Timer inventory

@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L43-gaming-compositor
 
 ## Ownership
@@ -19,47 +19,52 @@ Find actual per-frame copies/backdrop work with a fullscreen/side-by-side game; 
 - Current source inspected: `crates/flamewm-wm-wayland/src/render/mod.rs`,
   `render/dock_backdrop.rs`, `render/blur/pass.rs`, `render/blur/pyramid.rs`,
   `colour_pass.rs`, and `colour_filter.rs`.
-- `render/dock_backdrop.rs` documents a cheap per-frame scene stamp intended to avoid rendering,
-  readback, and blur on a static scene. `render/blur/pass.rs` documents held blur validity using
-  source commit, size, and schedule. `render/mod.rs` identifies the compositor's colour-filter
-  offscreen composite path. These establish possible investigation points, not proven redundant
-  work in fullscreen or side-by-side gaming.
-- Reference material recorded in source: `.vendor/vela-main/compositor/src/color.c` and KDE
-  KWin colour-blindness effect, described by `colour_pass.rs` as precedent only. Exact revisions
-  and license were not established in this task; no implementation was taken from either.
+- `refresh_dock_backdrops` unconditionally collected `scene::front_to_back` whenever glass was not
+  flat, even when there were no Dock sites and no visible translucent Wayland windows. This built
+  the full output scene on otherwise opaque frames without any backdrop consumer.
+- The function now checks for a visible window backdrop consumer and skips both the full scene
+  collection and the follow-up managed-window traversal when neither window nor Dock needs one.
+  Existing scene order and capture behavior remain enabled when there is a consumer.
+- Reference: `.vendor/gamescope/src/steamcompmgr.cpp`, color-management serial change near
+  `paint_all` (line 3249 in the inspected checkout), preserves a fresh composite when its LUT
+  changes even absent ordinary damage. No code was adapted; exact checkout revision is unknown.
+  `.vendor/gamescope/LICENSE` identifies BSD 2-Clause (with a separately noted OpenColorIO section).
 
 ## Status
 
-Partial; no production code was safely landed. The allowed source-only inspection established
-candidate paths but did not prove an avoidable per-frame copy or backdrop operation for either
-gaming layout. The backdrop implementation is too large to inspect in one read; this environment
-denied full-file reads and the brief forbids the prescribed `ctx_execute` workaround. No
-source-level cause was demonstrated strongly enough to justify an optimization.
+Partial: useful production source change landed, but no runtime cost or gaming-layout effect is
+verified. Source review identified and removed scene collection when no backdrop consumer exists.
+Nothing was compiled or tested. `V21-DONE` marks landed code, not performance proof.
 
 ### Files changed
 
-- `docs/fusion/v21-units/L43-gaming-compositor.md` — records route, inspected source, evidence,
-  limitation, and future observations.
+- `crates/flamewm-wm-wayland/src/render/dock_backdrop.rs` — bypass full scene collection and the
+  managed backdrop scan when no Dock or visible translucent window can consume it.
+- `docs/fusion/v21-units/L43-gaming-compositor.md` — records implementation evidence, limits, and
+  future observations.
+- `.agents/runtime/L43-gaming-compositor.route.json` — records the routed skills, paths, and
+  prohibited verification blockers.
 
 ### Blockers
 
-- No source-confirmed redundant game composition work yet; fullscreen and side-by-side call paths
-  were not traced end-to-end.
-- No executed runtime/profiling evidence is allowed by the handoff; static inspection cannot make a
-  performance claim.
-- `.vendor` precedent revision/license were not verified.
+- Exact CPU/copy reduction is unmeasured; source shape alone is not a performance claim.
+- Full fullscreen and side-by-side presentation paths were not traced end-to-end. Builds, tests,
+  runtime and profiling are forbidden in this phase.
+- Gamescope checkout revision is unavailable under the no-git constraint.
 
 ### Next worst problems found
 
-- Trace the actual fullscreen and side-by-side frame paths through backdrop capture, blur rerun
-  decisions, and final composition; compare their source commits and texture/copy operations.
-- Inspect blur capture invalidation and cache teardown with bounded source windows before proposing
-  changes.
+- When Dock sites exist, `front_to_back` is still collected each refresh before cheap backdrop
+  stamps; determine whether that traversal can safely be reused or avoided without stale scene order.
+- Continue tracing fullscreen/side-by-side frame paths, blur invalidation, and cache teardown; do not
+  infer savings from this no-consumer fast path alone.
 
 ### Future acceptance observations (not tests)
 
 - Under identical visible cadence, compare fullscreen and side-by-side gaming paths for redundant
   offscreen captures, blur passes, texture copies, and scene rebuilds.
+- With no Dock and only opaque windows, observe that backdrop refresh performs no full scene
+  collection; with a translucent window or Dock, verify the required capture and invalidation remain.
 - Verify that a static lower scene reuses its backdrop, while real lower-scene changes refresh it;
   overlays, widgets, alpha, output changes, and teardown remain correct.
 - Keep frame pacing and default feature flags unchanged; make no gain claim without matched runtime

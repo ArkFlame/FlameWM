@@ -28,6 +28,8 @@ Bluetooth tab device list: paired vs nearby sections, battery %%, connect/discon
 - Reference-first lookup found no BlueZ/Bluedevil/plasma-nm implementation in the available
   `.vendor` file listing. No upstream mechanism or code was used; reference revision/license is
   therefore not applicable.
+- Read `docs/fusion/v21-units/L166-bt-device-list.hub.md`; it specifies the exact API, BlueZ,
+  projection, template, and action-routing changes needed beyond this unit's ownership.
 - Blocker: the missing data/action contracts and template/projection owners are shared hubs
   outside this unit's ownership. Exact parent request is in
   `docs/fusion/v21-units/L166-bt-device-list.hub.md`. No production code change was safe or
@@ -68,3 +70,13 @@ edit made.
 
 No source test, build, runtime, or reference implementation was run or authored under this task's
 source-only restrictions.
+
+## Delivery
+
+- Blockers: shared API/BlueZ contracts, device-list projection, and template/action routing are
+  outside the owned paths; no safe complete owned-path implementation is available.
+- Next issue: parent should coordinate the shared-hub request with API, BlueZ, projection, and
+  template owners, then reopen this unit to integrate keyed rows and action routing.
+- Future acceptance: the observations above require authorized runtime evidence for adapters,
+  battery, actions, deduplication, and unchanged-snapshot projection behavior.
+- No owned production code landed, so this unit remains `V21-OPEN`.

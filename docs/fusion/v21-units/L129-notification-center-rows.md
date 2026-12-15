@@ -34,3 +34,34 @@ Resolve a typed dynamic row identity/projection contract within the assigned sou
 - No additional safe host/template-only production fix was source-confirmed. Changing fixed slots or action attributes alone would mismatch `notification_center::nodes_with_focus` and positional command parsing, leaving stale or misrouted actions.
 - No source-format/build/test/run was permitted; no commands were used for validation.
 - No revision/license precedent was located; the local `.vendor/**/*notification*` search returned no paths.
+
+## Follow-up source pass
+
+- Route evidence: loaded `flamewm-source-first`, `flamewm-semantic-modularization`, `flamewm-rust-systems`, `flamewm-reference-mining`, `lean-code`, and `no-adhoc-scripts`. Read `AGENTS.md`, V21-HANDOFF sections 3–12, `docs/ARCHITECTURE.md`, architecture exceptions, `.opencode/HARNESS.md`, `.opencode/ROUTES.md`, and `.agents/{README,CONTRACTS,JOBS}.md`. `scripts/version` was read but not executed because it invokes prohibited Python.
+- Current source review: `notification_host.rs:741-809` maps positional group/item commands through the latest `center_view`, mutates provider state, then refreshes; `:843-983` projects only when open/revision or active IDs/actions change and writes nodes through the document. Existing active-action filtering and stale-action refresh paths are coherent for the fixed positional contract.
+- Ownership blocker remains source-confirmed: row identity/projection and positional command interpretation are in `notification_center.rs`, outside this unit's owned paths. Altering only the host or HTML would not produce stable notification-ID rows or safe ID-routed actions. No independent host/template-only fix is safe to land.
+- No additional source-confirmed notification-host issue was found that can be corrected wholly within assigned paths without changing row/projection ownership. The next useful step remains the shared owner contract in `L129-notification-center-rows.hub.md`; the parent must apply it before host/template implementation.
+- No reference precedent was newly inspected in this pass; prior evidence reports no local `.vendor` notification match. No build, test, format, runtime action, or git command was run.
+
+## Status
+
+Partial: no production code changed; fixed-slot notification rows prevent a safe host/template-only implementation.
+
+## Files changed
+
+- `docs/fusion/v21-units/L129-notification-center-rows.md` — appended this source-pass evidence and completion state.
+
+## Blockers
+
+- Requires parent-owned `notification_center.rs` projection/command contract change; see `L129-notification-center-rows.hub.md`.
+
+## Next worst problems found
+
+- Stable notification-ID keyed rows, row-local projection, and ID-safe action routing remain the unresolved highest-value issue. Fixed positional slots can shift unrelated row contents after insertion/removal.
+
+## Future acceptance observations
+
+- New notification insertion leaves unrelated row identities/content/actions unchanged.
+- Dismissal affects only the addressed notification and retains unaffected row identities/actions.
+- Dismiss-all produces one center projection and an empty state.
+- Group overflow and recycled rows never route actions to stale notification targets.

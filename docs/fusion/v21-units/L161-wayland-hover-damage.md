@@ -49,3 +49,32 @@ Future acceptance observations (not tests): on Wayland, move hover between title
 confirm only the departed and entered control rectangles are damaged, intervening pixels remain
 unchanged, alpha/text edges have no ghosts, and stationary pointer re-hit after geometry changes
 produces the correct final highlight.
+
+## Current worker pass
+
+Status: partial; no useful production change could be safely landed. `V21-OPEN` remains.
+
+Re-read the V21 handoff contract (sections 3–12), architecture, unit, and current
+`titlebar.rs` before deciding. The relevant implementation still has separate control-state
+repainting at `titlebar.rs:133-198`, but submits a single buffer damage span at `titlebar.rs:223-230`
+and creates a whole-titlebar memory element at `titlebar.rs:659-669`. The assigned render owner
+does not expose an evidenced contract for preserving distinct output-space damage rectangles, so
+changing this code would not establish the mission's exact compositor damage and could leave stale
+pixels. No relevant vendor implementation was available; `.vendor/cosmic-epoch/README.md` alone
+does not document this mechanism.
+
+Files changed:
+- `docs/fusion/v21-units/L161-wayland-hover-damage.md` — records the current source-only
+  reassessment and implementation blocker.
+
+Blockers: output-space damage behavior remains unproven from the current assigned source. The
+task forbids compilation and all testing, so no runtime or build claim is made.
+
+Next worst source-confirmed problem: hover still submits a whole-titlebar element despite repainting
+only changed control columns (`titlebar.rs:169-198`, `titlebar.rs:659-669`). First establish the
+renderer’s partial-element damage contract within the assigned owner, then change submission only
+if it can preserve exact old/new damage and unaffected alpha/text pixels.
+
+Future acceptance observations (not tests): use an actual Wayland session to verify rapid control
+hover transitions damage only departed/entered rectangles, preserve intervening pixels and alpha
+edges, and correctly re-hit a stationary pointer after titlebar geometry changes.

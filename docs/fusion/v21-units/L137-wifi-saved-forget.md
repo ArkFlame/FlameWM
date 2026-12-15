@@ -35,4 +35,24 @@ Wi-Fi Saved section: list saved profiles with a Forget action (NM Connection.Del
 - Forget removes only the selected profile; autoconnect reflects the confirmed setting and preserves unrelated profile settings.
 - A stale profile action after NetworkManager restart is rejected; no credentials or secret settings appear in the shell snapshot.
 
+### Continuation source review
+
+- Reconfirmed `crates/flamewm-api/src/system.rs:63-107,439-485`: `NetworkSnapshot` has no
+  wireless saved-profile collection and `SystemAction` has neither Forget nor autoconnect action.
+- Reconfirmed `crates/flamewm-integrations-linux/src/network_manager/mod.rs:249-259,371-428`
+  and `reply.rs:1054-1078`: provider state reconciles VPN profiles only; wireless profile metadata
+  is not held in a publishable collection.
+- Reconfirmed `crates/flamewm-shell/src/projection/network.rs:144-285` and
+  `ui/shell/network.html:51-70`: projection and template expose connected/available APs only.
+  Current parsers in `app/control.rs`, `quick_controls/host/helper_events.rs`, and
+  `quick_controls/host/audio_input.rs` route AP-slot actions; they cannot dispatch profile identity.
+- No production code was landed in this continuation. The shared API snapshot contract and shell
+  action routes remain outside this unit's ownership; implementing only NM operations would create
+  unreachable operations, while template controls without profile identity and action routing would
+  be dead controls. `L137-wifi-saved-forget.hub.md` remains the exact handoff needed by the parent.
+- Source route skills loaded: `flamewm-source-first`, `flamewm-rust-systems`, `no-adhoc-scripts`.
+- Verification constrained by the brief: no build, tests, runtime, git, or dependency commands.
+- The vendor corpus search timed out; no new upstream precedent is claimed. The existing Evidence
+  section's earlier reference check remains the only completed vendor note.
+
 V21-OPEN

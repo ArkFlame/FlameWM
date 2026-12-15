@@ -13,49 +13,52 @@ Devices|Applications mixer with default marker, mute, route/profile, stable stre
 ## Evidence
 
 - Source path: `crates/flamewm-shell/src/taskbar/status/audio.rs` builds a fresh
-  endpoint vector and sorts it on every popup projection; `visible_rows` then
-  skips/takes the viewport. `project_audio_full` calls it on each helper
-  snapshot, including audio state changes that do not change the displayed
-  endpoint order. This is the first confirmed redundant work in the owned
-  surface.
+  ordered endpoint iteration; `ordered_endpoints` uses three stable filtered
+  passes, and `visible_rows` creates only visible `RowSource`s. It caches the
+  result keyed by `VisibleRowsKey` and scroll offset.
 - Flow: helper event snapshot -> `quick_controls/host/projection.rs`
   `project_snapshot` -> `projection/audio.rs` `project_audio_full` ->
-  `taskbar/status/audio.rs` `visible_rows`. The UI remains a projection only;
-  routing consumes the same stable row IDs.
+  `taskbar/status/audio.rs` `visible_rows`. Event routing is through
+  `host/helper_events.rs`; `audio_input.rs` resolves keys, pointers, and slot
+  commands through the same row projection and stable IDs. UI remains a
+  projection only.
 - Reference check: `.vendor` had no local `plasma-pa` reference path. No
   upstream behavior was inferred or copied.
-- Source-only observation: `visible_rows` allocates and sorts the entire
-  endpoint pointer vector for every projection. However, changing the model or
-  introducing a cache requires a revision owner not exposed by this function;
-  do not add cache invalidation guesses here. The next clear source-confirmed
-  problem is that audio UI lacks route/profile choice and level-meter/test
-  actions, and the current audio snapshot exposes no such data in these owned
-  files. This must be traced through the canonical audio API/provider before
-  adding controls.
+- Functions examined: `ordered_endpoints`, `tab_row_count`, `tab_rows`,
+  `visible_rows`, `project_audio_full`, `scroll_audio_rows`,
+  `audio_key_request`, `audio_pointer_request`, `helper_control_request`,
+  `select_audio_tab`, `tick_host`, `system_reprojection_needed`, and
+  `VirtualListModel::visible_range`.
+- The previously alleged full-vector sort/allocation is not present in current
+  source. On audio snapshot changes, open-popup reprojection is guarded by
+  `system_reprojection_needed`; application rows slice the streams and device
+  rows scan provider order in rank passes. `VirtualListModel::visible_range`
+  clamps stale offsets when row counts shrink.
+- Next worst observations are absent route/profile selection and meter/test
+  actions; the reviewed projection uses the currently available snapshot
+  fields, so no active source-confirmed defect was found to safely implement.
 
 ## Status
 
-Partial. No production code landed: in-scope candidate requires a verified
-model revision/cache owner; expanding route, profile, meter, or test support
-requires source/API discovery beyond this unit's established projection
-contract. The current UI already projects stable row identity, default marker,
-mute, volume slider, Devices/Applications tabs, and final drag flush.
+OPEN. Broader source scan found no confirmed production defect within the
+available audio projection and host contracts. No speculative backend/API
+extension was made.
 
 ## Files changed
 
-- `docs/fusion/v21-units/L25-audio-mixer-r2.md`: recorded source path, findings,
-  bounded next work, status, and deferred acceptance observations.
+- `docs/fusion/v21-units/L25-audio-mixer-r2.md`: updated source evidence,
+  examined functions, status, blockers, and future acceptance observations.
 
 ## Blockers
 
 - `L06-audio-base-r2.md` named by this unit is absent.
-- No confirmed production defect in the fully wired slider path was found
-  within the reviewed source; no speculative API/UI extension made.
+- Route/profile, meter, and test actions require canonical provider/API
+  discovery; no relevant local `.vendor` precedent was found.
 
 ## Future acceptance observations (not tests)
 
-- Repeated audio projections with unchanged visible rows should not sort or
-  allocate an endpoint pointer vector each time.
+- Repeated audio projections should retain bounded visible-row materialization
+  and stable row identity without sorting or allocating the full endpoint set.
 - Device and application sliders should preserve stable target identity and
   flush exactly the latest value on release.
 - Devices should expose real default/input/output and route/profile data only

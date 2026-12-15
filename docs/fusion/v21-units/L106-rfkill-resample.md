@@ -36,3 +36,33 @@ Future acceptance observations (not tests):
 - Missing or unreadable `/dev/rfkill` remains nonfatal and does not fabricate unblocked/blocked transitions; close/reopen and device disappearance do not leave stale state.
 
 Verification: source inspection only; no build, test, runtime, or Git commands were run.
+
+## Current pass findings
+
+- Re-read the assigned files and current integration call path. `LinuxIntegrationSource` currently
+  has only D-Bus-backed sources; `LinuxIntegrationRuntime::watch` and `on_ready` dispatch those
+  providers. The WM registers those watches with the reactor in
+  `crates/flamewm-wm-x11/src/runtime/mod.rs`.
+- `BluetoothDeviceControl` captures `adapter_rfkill_blocked(DEFAULT_ADAPTER)` once during
+  construction. Its published revision tracks BlueZ state only, and its snapshot overlays the
+  cached data with the captured flag. Wi-Fi state is published by the NetworkManager provider.
+- The WM already owns an event-driven kernel uevent registration for battery changes, but it is
+  explicitly wired to power-supply messages and `refresh_power_sysfs_uevent`; it is not a
+  documented rfkill event contract or safe to appropriate here.
+- No `.vendor` rfkill source was inspected in this pass; the Bluetooth module's existing comments
+  mention `.vendor/vela-main/bluetooth/src/rfkill.c`, but do not establish its revision or license.
+- Route evidence: `flamewm-source-first`, `flamewm-rust-systems`, and `lean-code` loaded;
+  source-first and Rust event-ownership routes apply; no X11 route applies. The existing
+  `L106-rfkill-resample.hub.md` captures the exact integration/reactor API and registration request.
+- Blocker remains architectural, not lack of permission or API exploration: implementing
+  `/dev/rfkill` readiness needs the parent-owned `flamewm-reactor` source registration and
+  `flamewm-wm-x11` dispatch. An integration-local timer, blocking read, private event loop, or
+  unrelated battery-uevent reuse would violate the task contract and could not meet its event
+  semantics. No production code can be safely landed within this unit's allowed paths until that
+  hub change is applied.
+- No files changed in this pass. No commands beyond permitted source reads/searches; no build,
+  test, formatter, runtime, or Git operation was performed.
+
+Next worst problems: Bluetooth rfkill is still sampled only at construction; Wi-Fi hardware block
+state remains sourced from NetworkManager properties and cannot be reconciled from rfkill events
+until the reactor-owned readiness source exists.

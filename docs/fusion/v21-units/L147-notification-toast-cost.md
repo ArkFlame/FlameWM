@@ -35,3 +35,18 @@ Notification toasts: animation only while visible, expiry via a single deadline,
 - Future acceptance observations (not tests): verify toast entrance/exit animation runs only while
   visible, expiry is scheduled from one earliest deadline with no idle wake, and the fallback-icon
   path does not poll when a worker wake source is available; observe both supported backends.
+
+## Assignment recheck
+
+- Status: partial; no production code landed, so `V21-OPEN` remains.
+- Files changed: this unit file only — recorded the source-only ownership blocker and observed
+  scheduling behavior.
+- Blockers: the unit permits edits only under `crates/flamewm-shell/src/notifications/**`, which
+  does not exist. Current toast scheduling is in `crates/flamewm-shell/src/notification_host.rs`
+  (`tick` / `tick_toasts`, lines 1103-1153), outside this unit's ownership. Do not edit it absent
+  an ownership change.
+- Next worst problems found: none source-confirmed within the owned path; the icon-loader fallback
+  without a registered wake fd remains an out-of-scope follow-up.
+- Future acceptance observations: visible toast animation only; expiry uses the earliest deadline
+  without idle polling; icon completion is reactor-woken when registered; confirm behavior on both
+  supported backends with future runtime observation.

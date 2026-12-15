@@ -28,3 +28,10 @@ Only the rename refresh: while the workspace OSD card is visible (`workspace_car
 - Rename the currently displayed workspace and observe text refresh on the same surface with the original hide deadline intact.
 - Rename a non-displayed workspace and observe no OSD document mutation or redraw.
 - Confirm an unchanged workspace name causes no document mutation; observe the card still hides at its existing deadline.
+
+## Source-only re-review
+
+- `crates/flamewm-shell/src/osd.rs` — confirmed `workspace_renamed` guards on visible card and workspace identity, skips unchanged labels, updates only `osd-workspace`, redraws the existing surface, and does not alter the deadline.
+- `crates/flamewm-shell/src/app/timers.rs` — confirmed workspace-domain changes route the current active index/name through that guard.
+- Existing implementation already satisfies this unit; no production source edit was needed. Fade-opacity remains dropped because no per-surface opacity API is present in the inspected OSD path.
+- Route evidence: `flamewm-source-first`, `no-adhoc-scripts`, `lean-code`; source-only restrictions honored. No tests authored or run; nothing compiled or tested.

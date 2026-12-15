@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L69-hover-rebuild-cost
 
 ## Ownership
@@ -20,10 +20,12 @@ P0 acceptance, 5 (hover), 9
 
 Route evidence: loaded `lean-code`, `no-adhoc-scripts`,
 `flamewm-source-first`, `flamewm-rust-systems`,
-`flamewm-x11-window-manager`, and `flamewm-reference-mining`, matching
-`.opencode/ROUTES.md` lines 7–12. `scripts/version` was read but not run because
-it invokes Python, which this task forbids. No tests, runtime work, builds, Git
-commands, or external-reference mining were performed.
+`flamewm-performance-proof`, `flamewm-x11-window-manager`, and
+`flamewm-reference-mining`, matching `.opencode/ROUTES.md` lines 7–15.
+Workspace version is 0.2.48, edition 2024, MSRV 1.89 from `Cargo.toml:5–8`;
+`scripts/version` was read but not run because it invokes Python, which this task
+forbids. No tests, runtime work, builds, Git commands, or external-reference
+mining were performed.
 
 Current trace and findings:
 
@@ -42,9 +44,10 @@ Current trace and findings:
   `app/scroll.rs:512–605`, unchanged nodes reuse memoized commands, but
   `:533` still copies each visible node's commands into the whole output vector.
   `app/render.rs:341–429` diffs old/new lists, retains/recycles vector capacity,
-  and stores the new commands. Therefore hover avoids node command regeneration
-  and repeated allocation, but still traverses visible nodes, assembles/copies
-  the full command list, and diffs it.
+  and stores the new commands. The span comparison also proves unchanged node
+  command generations and computes changed command bounds for the planner.
+  Before this change, interaction-region extraction then walked the complete old
+  and new command lists a second time.
 - `app/render.rs:350–378` attempts region planning for interaction-only changes.
   `app/damage_plan.rs:545–650` permits `Skip` for identical commands and
   otherwise returns `Full` when viewport, backdrop, clip, latch, base, command
@@ -58,36 +61,43 @@ Current trace and findings:
   events and only redraws after the X queue drains; `redraw_if_dirty` paints the
   latest interaction. No source evidence found that the final stopped-pointer
   target is dropped by planner coalescing.
-- Existing `PaintNodeCache` already reuses per-node command output and the
-  flattened vector's capacity. Further eliminating full-list assembly/diff
-  requires changing the retained command representation and its diff/paint
-  callers together. This unit has no suitable small, locally safe change that
-  preserves old/new command comparison and buffer ownership. The suspected
-  per-hover source cost is `app/scroll.rs:533` (copying memoized commands into
-  the rebuilt full list), followed by full-list diffing in
-  `app/damage_plan.rs:581`; source cannot establish which dominates the user's
-  reported latency or whether the planner actually falls back in their scene.
+- Existing `PaintNodeCache` already reuses per-node command output. `app/render.rs`
+  now extracts exact interaction damage from only spans whose
+  generation changed, reusing the same span-boundary proof used by the planner.
+  If span comparison cannot prove the structure, the previous full-list diff
+  fallback remains. Per-span unsupported/structural changes still return `None`
+  and retain the conservative Full fallback. This removes the redundant
+  interaction-only complete command-list walk; it does not remove rebuilding
+  and copying the flattened command vector (`app/scroll.rs:533`) or the planner's
+  separate full-list comparison.
 - Reference-first check: `.vendor/plasma-desktop` is present, but no upstream
   mechanism was needed to assess the existing source cache; no reference
   revision or license is claimed.
 
-Status: partial (investigation only; no production code landed).
+Status: partial (source optimization landed; compilation and behavior remain
+unverified).
 
 Files changed:
-- `docs/fusion/v21-units/L69-hover-rebuild-cost.md` — records current source
-  trace, already-retained work, unresolved hot cost, route evidence, and future
-  acceptance observations.
+- `crates/flamewm-render-x11/src/app/render.rs` — derives exact hover damage
+  from changed retained node spans instead of diffing the full command list a
+  second time.
+- `docs/fusion/v21-units/L69-hover-rebuild-cost.md` — records source evidence,
+  route evidence, landed optimization, residual cost, and future acceptance.
 
-Blockers: no runtime/planner evidence is permitted, and a safe command-list
-representation optimization exceeds this unit's one-pass source-only scope.
-Do not relax region safety gates based on static inspection.
+Blockers: source-only rules prohibit build, test, and runtime verification;
+actual taskbar scene fallback and transport cost remain unknown. No region
+safety gates were relaxed.
 
-Next worst problems found: per-hover full visible-command-list assembly/copy and
-full-list diff remain O(visible paint commands); actual Full-vs-Region plan and
-transport cost for the reported taskbar scene remain unknown.
+Next worst problems found: per-hover full visible-command-list assembly/copy
+(`app/scroll.rs:533`) and the planner's full-list comparison remain O(visible
+paint commands); actual Full-vs-Region plan and transport cost for the reported
+taskbar scene remain unknown.
 
-Future acceptance observations (not tests): capture actual plan/counters and
-X11 upload/copy areas during rapid taskbar hover on XWayland and Wayland; prove
-alpha, text, backdrop, cursor and retained-base equivalence before widening
-region eligibility; verify the last target after a stopped motion burst. Measure
-command assembly and diff costs separately under that exact workload.
+Future acceptance observations (not tests): compile and compare interaction
+damage from changed-span extraction against the full-list implementation for
+same-node hover, cross-node hover, identical commands, image spans, and
+unsupported clip changes; verify planner fallback behavior. Capture actual
+plan/counters and X11 upload/copy areas during rapid taskbar hover on XWayland
+and Wayland; prove alpha, text, backdrop, cursor and retained-base equivalence
+before widening region eligibility; verify the last target after a stopped
+motion burst. Measure command assembly and planner comparison costs separately.

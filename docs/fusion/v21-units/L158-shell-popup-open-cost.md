@@ -32,7 +32,9 @@ Quick-control popup open: avoid rebuilding the whole template per open; reuse re
 
 Partial: no production code changed because the named template-rebuild cost is
 already avoided, and the remaining open-time projection/full repaint cannot safely
-be removed using an unproven freshness key or retained-pixel assumption.
+be removed using an unproven freshness key or retained-pixel assumption. Current
+source also confirms system-event projection is already gated by the open popup kind
+and relevant domain comparisons; no safe additional production change is established.
 
 Files changed:
 
@@ -46,6 +48,12 @@ Next worst source-confirmed problem: `project_snapshot` rebuilds a minimal
 `ShellSnapshot` and reprojects the complete popup document on every open, including
 all network/audio rows. Determine whether typed snapshot revisions can safely gate
 per-surface projection before changing that path.
+
+Additional source evidence: `crates/flamewm-shell/src/quick_controls/host/tick.rs:176-219`
+compares only fields consumed by the open surface before system-event reprojection and
+uses `SystemSnapshot::revision` to avoid deep equality on normal revision changes.
+This optimization does not cover reopen, where freshness still requires projecting
+the current snapshot.
 
 Future acceptance observations (not tests): reopen each popup after backend changes
 while closed and confirm displayed state is current; first-open and reopen paint

@@ -25,3 +25,13 @@ Desktop widgets: no timers when a widget is hidden/covered or its data is unchan
 - Blockers: no source-confirmed defect in the assigned mission was found. The existing implementation already gates deadlines by live widget needs, shares one wake deadline, suspends while obscured, and avoids sync writes for unchanged content. The brief forbids verification, so build/runtime behavior remains unverified.
 - Next worst source-confirmed problem found: none within the owned widget paths. The four-second procfs sampling and history advancement are required to keep visible live statistics/graphs current; reducing that cadence would violate the visible-cadence constraint.
 - Future acceptance observations (not tests): confirm by direct runtime evidence that widgets cease scheduling while covered/game-mode obscured, resume with one fresh sample, and keep visible clock/stat/graph updates at their configured cadence; unchanged sampled values should not cause a document repaint, while changed graph history should.
+
+## Source-only recheck
+
+- Status: partial; no useful production change was justified, so `V21-OPEN` remains.
+- Files changed: `docs/fusion/v21-units/L146-widgets-idle.md` — records this source-only recheck.
+- Current source reconfirmed the shared minimum-deadline wake in `sampling.rs:46-140`, visibility suspension/resume and due-only poll in `lifecycle.rs:50-119`, and unchanged-key short-circuit in `render.rs:139-190`. Sampling is derived from actual widget kinds/placeholders; history remains updated at the needed cadence.
+- Scope review found no source-confirmed worse idle-cost defect in `crates/flamewm-desktop/src/widgets/**`. The procfs sampling cadence and visible graph history must not be reduced. The local DigitalClock reference was inspected at `.vendor/LingmoOS-main/core32/applets/digital-clock/package/contents/ui/DigitalClock.qml`; it supplies no applicable Rust sampling mechanism. Revision/license provenance is unresolved; no reference code was used.
+- Blockers: runtime/build verification is forbidden by this brief. `scripts/version` is a Python wrapper, so it was read but not run.
+- Next worst problem found: none source-confirmed within owned paths.
+- Future acceptance observations (not tests): fresh runtime evidence should confirm no widget wake while covered, a single fresh resume sample, visible cadence preservation, and no document write for unchanged rendered values.

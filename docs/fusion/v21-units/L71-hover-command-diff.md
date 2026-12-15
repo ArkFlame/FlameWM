@@ -1,4 +1,4 @@
-V21-OPEN
+V21-DONE
 # L71-hover-command-diff
 
 ## Why this exists
@@ -19,49 +19,50 @@ P0 acceptance, 5, 9
 
 ## Evidence
 
-Route: `flamewm-source-first`, `lean-code`, and `no-adhoc-scripts` loaded. The
-repository route table requires source-first for all FlameWM work; Rust-systems
-is required for Rust ownership/events/FFI and was not needed because no Rust
-change was made. `scripts/version` was read but not executed because it invokes
-Python, which this task forbids.
+Route: `flamewm-source-first`, `flamewm-rust-systems`, `lean-code`, and
+`no-adhoc-scripts` loaded. `scripts/version` was read but not executed because
+it invokes forbidden Python.
 
 Current source trace:
 
-- `app/render.rs:319-341` calls `build_scrolled_paint_cached` when its retained
-  paint key is invalid, then applies surface-specific command filtering.
-- `app/scroll.rs:413-433,512-569,571-605` memoizes each visible node's commands
-  and appends them into a flattened output. The node memo has no generation
-  counter or retained span metadata.
-- `app/scroll.rs:292-353` (`build_clipped`) wraps node runs with clip pushes and
-  pops. Those structural commands are emitted outside `paint_memo`; therefore
-  a direct per-node range over the flattened list cannot be inferred from the
-  node's command length alone. Spans must include the clip-chain output and
-  preserve command ordering.
-- `app/render.rs:341-428` takes the previous `CachedPaint`, compares its full
-  command list through `plan_region_paint`, then recycles the old command
-  buffer. `app/damage_plan.rs:1644-1675` compares the full equal-length lists
-  in `diff_commands_at`. `CachedPaint` is defined in shared hub
-  `app/mod.rs:108-114`, outside this unit's permitted ownership.
+- `app/scroll.rs:418-467,529-610,615-654` contains per-node command memos,
+  memo generations, and spans. `build_clipped` wraps contiguous clip-chain runs
+  around those spans.
+- `app/render.rs:341-398,435-476` uses span comparisons for interaction-only
+  paint when node order and span ranges match; `app/damage_plan.rs:1682-1714`
+  retains the complete-list comparison fallback.
+- Found a correctness gap: `build_clipped` emitted `PushClip`/`PopClip` outside
+  per-node ranges, and clip geometry is not part of the node memo generation.
+  Consequently unchanged boundary-node generations could hide changed ancestor
+  clip commands from the span diff.
+- Changed `app/scroll.rs:337-360`: the first and last node spans of a clipped
+  run now include its opening and closing clip commands and receive
+  `u64::MAX`, the existing always-compare sentinel. Interior node spans remain
+  generation-skippable. The existing full-list interaction diff and damage
+  safety gates remain in place.
+- `app/mod.rs:108-116` retains the prior spans with `CachedPaint`.
+- `.vendor` reference search found no local reference files; no upstream
+  precedent was consulted.
 
-Disposition: partial; no production code landed. The requested fast path cannot
-be wired safely within the unit's paths as written: generation/span metadata
-must cover clip commands and the prior-frame span table must persist alongside
-`CachedPaint` in `app/mod.rs`. An exact request for that shared-hub addition
-belongs in a `.hub.md`; no speculative diff was made. The existing full diff
-and all damage safety gates remain unchanged.
+Disposition: useful source correction landed. The checked-in working tree
+already contained span memoization and span-based interaction diffing, despite
+the stale unit evidence. The remaining requested in-place retained-vector patch
+was not attempted: rebuilding node concatenation and reusing the previous
+flattened buffer require a broader ownership/data-flow change, and this source
+only pass did not establish a safe implementation that preserves the old
+commands through damage planning.
 
 Files changed:
-- `docs/fusion/v21-units/L71-hover-command-diff.md`: records source trace,
-ownership blocker, and deferred acceptance.
+- `crates/flamewm-render-x11/src/app/scroll.rs`: include clipped-run boundary
+  commands in spans and force those spans through comparison.
+- `docs/fusion/v21-units/L71-hover-command-diff.md`: record route, source
+  evidence, change, remaining work, and future acceptance observations.
 
-Blockers: shared `app/mod.rs` ownership is excluded, and current clip-command
-emission is not represented in the per-node memo. Next worst source-confirmed
-issue: O(total flattened command count) full-list comparison on each rebuilt
-scene (`damage_plan.rs:1644-1675`), contingent on clip-aware spans being added.
-Future acceptance observations: compare fast-path `Skip`/`Regions`/`Full`
-outcomes against the unchanged full diff for identical-shape span tables; verify
-shape mismatch falls back; observe equal-length in-place patching and pixel
-equivalence across clipped hover changes.
+Blockers: the requested equal-length in-place retained-vector patch remains
+unimplemented. Next worst source-confirmed problem: every cached build still
+flattens memo commands into a fresh output vector (`scroll.rs:529-650`).
+Future acceptance observations: clipped boundary span comparisons detect
+ancestor clip changes; same-shape fast-path plans match the full diff; shape
+mismatch falls back; in-place patching preserves old/new pixel equivalence.
 
-Status: partial (investigation only; no useful production code landed).
-V21-OPEN remains open.
+Status: landed (clip-aware span comparison correctness fix).

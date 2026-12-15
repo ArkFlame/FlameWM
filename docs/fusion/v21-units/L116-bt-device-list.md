@@ -64,3 +64,24 @@ transitions without duplicate rows; deterministic name-then-address ordering
 with connected devices first; actual battery present/absent/out-of-range
 behavior; exact-device connect/disconnect and confirmed forget; adapter
 removal, BlueZ restart, and no stale row actions.
+
+## Follow-up source review
+Re-read the assigned live files and confirmed the blocker remains: `network.rs`
+only projects a single Bluetooth summary/trust row (`project_bluetooth_row`,
+1055-1076); its device operations select a primary device rather than an
+identity-bound row (953-979). `network.html:72` remains one status row. The
+integration's `DeviceEntry` at `bluetooth.rs:273-293` tracks alias/name and
+paired/trusted/connected only, and `perform_action` at 749-755 routes through
+the default adapter. The shared model, operation enum/wire dispatch and
+per-device UI action registry are outside this unit's ownership. Adding UI
+controls in the assigned files now would create dead or mis-targeted controls;
+no production code was changed.
+
+Route evidence for this pass: source-first, semantic modularization, Rust
+systems, reference mining, and no-adhoc-scripts skills loaded. Read the required
+V21 handoff sections 3-12, architecture document, assigned unit, and repository
+agent contracts. Inspected current projection, template, BlueZ integration and
+available Bluetooth references with bounded reads and `rg`. No applicable
+vendor precedent was identified; revision/license therefore remain unresolved.
+No builds, tests, test authoring, apps, Python, or Git commands were run, per
+the source-only task brief.

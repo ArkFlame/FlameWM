@@ -14,6 +14,12 @@ Terminal find-in-scrollback: Ctrl+Shift+F bar, incremental match highlight, next
 - The assigned feature is already present and wired in current source, including next/previous navigation and visible-row match painting. No source edits were justified; no relevant terminal reference was found by searching `.vendor` for terminal-named paths.
 - Scope constraint: search results are recomputed only during find-bar query edits (`app/keyboard.rs:235-247`). `App::apply_session_event` applies PTY output at `app.rs:447-464`, outside this unit's permitted `app/**` ownership. Results may therefore go stale while new output arrives with the find bar open; owner expansion is required to repair this.
 - No tests, builds, applications, or runtime checks were run, as required.
+- Route skills loaded this session: `flamewm-source-first`, `flamewm-semantic-modularization`,
+  `flamewm-rust-systems`, `lean-code`, and `no-adhoc-scripts`.
+- Current-source recheck confirmed `find` walks screen absolute lines into reusable buffers and
+  the find bar's key path recomputes only after query edits. PTY output is applied in
+  `app.rs::apply_session_event`, outside permitted ownership. Requested parent change is captured
+  in `L184-terminal-scrollback-search.hub.md`.
 
 ## Status
 
@@ -22,6 +28,7 @@ partial — useful feature implementation already exists, but this unit landed n
 ### Files changed
 
 - `docs/fusion/v21-units/L184-terminal-scrollback-search.md` — records source evidence, route skills, remaining stale-result issue, and verification boundary.
+- `docs/fusion/v21-units/L184-terminal-scrollback-search.hub.md` — exact parent-owned change request for refreshing open search after PTY output.
 
 ### Blockers
 
@@ -30,6 +37,7 @@ partial — useful feature implementation already exists, but this unit landed n
 ### Next worst problems found
 
 - Refresh an open pane's search results when `SessionEvent::Output` changes its screen; preserve/clamp current match and keep the active match visible. Coordinate ownership of `app.rs` before implementation.
+- No additional in-scope source change was justified: the existing matcher already reuses decoded/folded buffers across lines, and all search behavior is wired to the find bar and visible-row projection.
 
 ### Future acceptance observations (not tests)
 

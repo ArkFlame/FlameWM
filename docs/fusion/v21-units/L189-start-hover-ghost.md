@@ -15,13 +15,16 @@ Start hover: single semantic fill, clear previous hover on query/category/scroll
 - `crates/flamewm-shell/src/event_router/route.rs:522-568`: each typed query edit, backspace, or query clear resets selection/scroll before reprojection.
 - `crates/flamewm-shell/src/app/control.rs:272-286`: category selection resets selection/scroll before projecting the new category.
 - `ui/shell/flamewm.css:117-118`: keyboard `:focus-visible` outline is independent of the projected row fill. Session rows have their own hover fill at `ui/shell/flamewm.css:119-121`.
-- No production edit was warranted: the listed transitions already clear the old fill and preserve separate keyboard focus styling.
+- Current-source confirmation: `crates/flamewm-shell/src/app/start_view.rs:473-511` returns immediately for a repeated same-slot hover, validates slot bounds, and updates only on a changed semantic selection. `:514-589` clears the prior highlighted surface when switching rail/flyout and suppresses category fill while an app row is highlighted.
+- Current-source confirmation: scrolling clears selection before slot identities are rebound (`start_view.rs:376-449`); query edits/backspace/clear reset selection and scroll (`event_router/route.rs:522-569`); the category transition begins in `app/control.rs:272-299`. CSS keeps focus-visible separate from projected fill (`ui/shell/flamewm.css:116-121`).
+- Route evidence: loaded `flamewm-source-first` and `lean-code`; no reference mining was needed because no implementation was proposed. Workspace version was not executed because `scripts/version` invokes Python, forbidden by this task.
+- No production edit was warranted: current source already provides same-target no-op, transition clearing, and separate keyboard focus styling.
 
 ## Status
 
-- Status: partial; no useful code was landed because the behavior is already implemented.
-- Files changed: none.
-- Useful behavior is already implemented in owned paths; no source files changed.
-- Blockers: none for this source-only review.
+- Status: partial; no useful production code was landed because the assigned behavior is already implemented in inspected current source.
+- Files changed: `docs/fusion/v21-units/L189-start-hover-ghost.md` — refreshed evidence and recorded source-only status.
+- Blockers: no source-confirmed defect to fix; dynamic pointer transitions cannot be validated under the source-only ban.
+- Next worst problem found: none established from this scoped source review; determine any real residual ghost via the permitted future interaction observations rather than infer one from static code.
 - Future acceptance: rapid pointer crossings, stationary leave/enter, query/category/scroll transitions, keyboard navigation, and no ghost fill on X11 and Wayland; execute only after explicit authorization lifts the source-only ban.
-- Checks: source inspection only. No compile, test, run, git, cargo, Python, sleep, or install command was performed.
+- Checks: bounded source reads only. No compile, test, run, git, cargo, Python, sleep, or install command was performed.
