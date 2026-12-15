@@ -771,6 +771,11 @@ impl X11App {
             Some(Err(error)) => eprintln!("FLAMEWM_PARANOID readback failed reason={error}"),
             None => {}
         }
+        // One present interval per presented frame. Both the region and the full path only reach
+        // this point after the X server took the frame, and the Skip path returned above, so the
+        // distribution is of real presents. No-op when profiling is off;
+        // `surface_controller/present.rs` does the same for the WM shell surfaces.
+        flamewm_profiler::record_present();
         unsafe { self.bind_presented_backbuffer_as_window_background()? };
         self.presented_size = Some((self.width, self.height));
         if self.role == X11WindowRole::Desktop {
