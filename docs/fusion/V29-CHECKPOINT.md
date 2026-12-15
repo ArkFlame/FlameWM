@@ -154,8 +154,12 @@ dragging enabled), ABBA order, `--scenario window-move --pairs 3`.
 | scene_flip_p99 | -1,210,000 (-1.21 ms) |
 | PSS (diagnostic) | +2,942 kB |
 
-Only **one** pair survived the harness gates (`pairs=1 dropped=2`: three `tick-spacing`, one
-`sample-window-short`, one harness exit), so the CI is undefined and the sign test is 1/0.
+Only **one** pair survived the harness gates in the first attempt (`pairs=1 dropped=2`). A longer
+`--pairs 5` rerun produced **`pairs=0 dropped=5`** with this rejection distribution: 6
+`tick-spacing`, 3 harness exits, 1 `sample-window-short`. The tick-spacing gate (900-1100 ms
+between profiler ticks) fails on this live desktop regardless of workload, so that is the binding
+limit for a statistically usable p99 here, not the harness parser (which now selects the drag
+block correctly).
 This is the first real matched p99, not a release verdict: it needs more surviving pairs on a
 quieter host before any regression or gain claim. `present_p99_ns` stayed NA (nested winit prints
 no PRESENT_INTERVAL).
