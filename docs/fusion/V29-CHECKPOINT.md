@@ -50,9 +50,12 @@
 - **Final artifact rebuilt again after the Open With fix** (`b6a2a1ab9`: the six
   `openwith-sub-N` text children and the regenerated explorer-only layout golden), from a clean
   tree at that commit. The audit-era build (`39e43fc4…40fc`) is superseded.
-- SHA256 (final): deb `293d0eb293f70f6400970e45f66e40bf49473eb6f55584524e87ad05f9d55527`, source tar `2d1c406d66d5141fc934dcfd6b23c1a17ad39347a1a5cb2a8e5aec95bbb0380d`, linux tar `492bd9f736b3eb61f105fedee71a0f41922d7d0aa60b682953cbd4f0b3252b1a`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
+- Rebuilt once more from `eda310db7` (test-only grid client, harness fixes, Start-hover proof) so the
+  source tarball matches the delivered tree; the installed binaries are byte-identical to the
+  `b6a2a1ab9` build (verified per binary), only packaging metadata changed.
+- SHA256 (final): deb `b46ee5c30c2b3b18a870cf4889d105435db4eae1df11e25e12e600df62a4286e`, source tar `0a1894318c4721cb1822a9d91e32bd6f9fec6b95ae1eb2b2cb84b68672ef7c01`, linux tar `492bd9f736b3eb61f105fedee71a0f41922d7d0aa60b682953cbd4f0b3252b1a`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
 - Re-verified on the final artifact: `Version: 0.2.49`, `Architecture: amd64`,
-  `Installed-Size: 186160`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
+  `Installed-Size: 186148`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
   (wayland/shell/apps) and `GLIBC_2.34` (session); 12,418 package entries / 12,183 files;
   `/usr/bin/flamewm*` 0755; both session desktop files present; 0 setuid/setgid/world-writable
   entries.
