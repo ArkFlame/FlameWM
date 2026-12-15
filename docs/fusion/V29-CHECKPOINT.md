@@ -140,39 +140,31 @@ and not the Coradir target - a real preliminary signal to investigate, not a rel
 Limits: this is a paired host-local number, not the matched Coradir protocol; shell/desktop/XWayland
 and gaming loads are not included; `matched-latency` remains NO-DATA here (harness timing gates).
 
-### Matched phase latency, window-move (preliminary, n=1 pair)
+### Matched phase latency, window-move (n=4 valid pairs)
 Baseline arm built from tag `v0.2.48` (`bac1497a3`): `flamewm` + `flamewm-wayland` + `flamewm-terminal`
 in an isolated target dir; candidate arm is the 0.2.49 release set. Both arms ran
 `scoped-scenarios --scenario window-move` (managed terminal, 120-step titlebar drag, content
-dragging enabled), ABBA order, `--scenario window-move --pairs 3`.
+dragging enabled) in ABBA order through `matched-latency --scenario window-move`.
 
-| attempt | pairs | phase_sum_p99 mean (95% CI, ns) | sign (B faster / C faster / tie) |
-|---|---|---|---|
-| 1 (wm-abba3) | 1 | -1,800,000 | 1/0/0 |
-| 2 (wm-abba7, undisturbed) | **4** | **-1,291,250 (CI -7,708,940 .. +5,126,440)** | **2/2/0** |
+| attempt | host state | pairs | phase_sum_p99 mean (95% CI, ns) | sign (B faster / C faster / tie) |
+|---|---|---|---|---|
+| wm-abba3 | loaded | 1 | -1,800,000 (n=1, CI undefined) | 1/0/0 |
+| wm-abba7 | undisturbed | **4** | **-1,291,250 (CI -7,708,940 .. +5,126,440)** | **2/2/0** |
 
 Undisturbed run detail (n=4): `input_dispatch_p99` -21,250 ns (sign 2/1/1),
-`dispatch_scene_p99` -91,250 ns (3/1/0), `scene_flip_p99` -1,178,750 ns (2/2/0),
-`present_p99` NA. Rejection distribution: 4 `tick-spacing`, 1 `sample-window-short`.
+`dispatch_scene_p99` -91,250 ns (3/1/0), `scene_flip_p99` -1,178,750 ns (2/2/0). `present_p99` is
+NA because the nested winit path emits no `PRESENT_INTERVAL` at all.
 
-Reading: on this host the candidate shows **no measurable phase-latency regression** against
-0.2.48; the confidence interval spans zero in both directions, so this is "no regression detected",
-not a proven improvement. `present_p99` remains unavailable because nested winit emits no
-`PRESENT_INTERVAL`, and the Coradir protocol is still required for the real FPS/frametime/CPU/PSS
-comparison. A longer
-`--pairs 5` rerun produced **`pairs=0 dropped=5`** with this rejection distribution: 6
-`tick-spacing`, 3 harness exits, 1 `sample-window-short`. A second `--pairs 5` run returned
-`pairs=0 dropped=5` dominated by harness exits (6) with 3 `tick-spacing` and 1
-`sample-window-short`. After fixing the `NO_TICK` selector (nearest eligible tick on drift, commit
-`4a6493d4b`) a third `--pairs 5` run returned `pairs=0 dropped=5` with **8 `tick-spacing`, 2
-`sample-window-short` and no harness exits**: the selector defect is gone, and what remains is
-host-timing validity (the 900-1100 ms profiler-tick window plus two short sample brackets). The tick-spacing gate (900-1100 ms between profiler
-ticks) and the resulting `NO_TICK` selection are the binding limit on this live desktop, not the
-phase parser (which now selects the drag block correctly, 68/55 samples). A statistically usable
-p99 needs a quiet host; the `NO_TICK` rate itself is a harness-robustness follow-up.
-This is the first real matched p99, not a release verdict: it needs more surviving pairs on a
-quieter host before any regression or gain claim. `present_p99_ns` stayed NA (nested winit prints
-no PRESENT_INTERVAL).
+Reading: the candidate shows **no measurable phase-latency regression** against 0.2.48, but the
+95% interval spans zero in both directions, so this is "no regression detected", not a proven
+improvement. The FPS, frametime, CPU core-second, PSS, wakeup and copy comparison still requires
+the Coradir protocol.
+
+Rejection history on this live desktop, arm level: before the `NO_TICK` selector fix (commit
+`4a6493d4b`) 9 `tick-spacing`, 9 harness exits and 2 sub-second brackets; after the fix 12
+`tick-spacing`, 3 sub-second brackets and **0 harness exits**. The 900-1100 ms profiler-tick window
+and the 900 ms sample-bracket floor are host-timing validity gates and were not relaxed; an
+undisturbed window is what finally produced valid pairs.
 
 ### RSS attribution (why the candidate is ~0.9 MB heavier)
 `scripts/measure-idle-smaps` (new diagnostic; private Xvfb, isolated HOME, one smaps sample after
