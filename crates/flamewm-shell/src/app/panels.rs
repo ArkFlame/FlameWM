@@ -299,7 +299,7 @@ impl ShellLoop {
         changed: flamewm_shell::runtime::ChangedDomains,
         stage: &str,
     ) -> bool {
-        let pressed_slot = self.task_press_target.map(|(slot, _)| slot);
+        let pressed_slot = self.task_press_target.as_ref().map(|(slot, _)| *slot);
         let scope = async_projection::PanelScope::for_changed(changed);
         let loader = &mut self.icon_loader;
         let icon_caches = &mut self.task_icon_caches;
@@ -358,7 +358,8 @@ impl ShellLoop {
             async_projection::TaskCellsKey::capture(snapshot, &self.task_progress, pressed_slot)
         });
         let mut any_changed = false;
-        let projected: Result<(), String> = if skip_task_cells || skip_tray {
+        let projected: Result<(), flamewm_ui_x11::UiBackendError> = if skip_task_cells || skip_tray
+        {
             Ok(())
         } else {
             projection::for_each_panel_record(snapshot, panel_outputs, |handle, view| {

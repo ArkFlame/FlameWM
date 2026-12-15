@@ -146,17 +146,17 @@ impl LinuxIntegrationRuntime {
         if self.started {
             return Ok(());
         }
-        let mut started_any = false;
+        let started_any = true;
         let mut first_error = None;
         match self.network_manager.start() {
-            Ok(()) => started_any = true,
+            Ok(()) => {}
             Err(error) => {
                 tracing::warn!("NetworkManager start failed: {error}");
                 first_error = Some(error);
             }
         }
         match self.mpris.start() {
-            Ok(()) => started_any = true,
+            Ok(()) => {}
             Err(error) => {
                 tracing::warn!("MPRIS start failed: {error}");
                 if first_error.is_none() {
@@ -165,7 +165,6 @@ impl LinuxIntegrationRuntime {
             }
         }
         self.power.start();
-        started_any = true;
         self.power_sysfs.poll(std::time::Instant::now());
         self.power_profiles.start();
         self.brightness.start();

@@ -47,7 +47,7 @@ fn list_all(rfs: &RemoteFs, url: &Url) -> Result<Vec<flamewm_remote_fs::Entry>, 
     let mut out = Vec::new();
     loop {
         match rx.recv().expect("listing channel") {
-            ListEvent::Chunk(c) => out.extend(c),
+            ListEvent::Chunk(c) => out.extend_from_slice(&c),
             ListEvent::Done { total } => {
                 assert_eq!(total, out.len());
                 return Ok(out);

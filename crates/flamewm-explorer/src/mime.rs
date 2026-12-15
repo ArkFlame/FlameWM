@@ -709,7 +709,11 @@ fn program_available(program: &str, path_cache: &mut HashMap<String, bool>) -> b
     })
 }
 
-pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, String> {
+pub fn discover(
+    path: PathBuf,
+    packaged_root: &Path,
+    theme_generation: u64,
+) -> Result<OpenWithChooser, String> {
     let mut lookup = match take_lookup(&LAST_LOOKUP, &path) {
         Some(lookup) => lookup,
         None => query_file(&path)?,
@@ -792,7 +796,7 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
     let selected = apps.iter().position(|app| app.associated);
     let show_all = selected.is_none();
     let selected = selected.or_else(|| (!apps.is_empty()).then_some(0));
-    Ok(OpenWithChooser {
+    let chooser = OpenWithChooser {
         path,
         mime: lookup.mime,
         generation: DISCOVERY_GENERATION
@@ -805,7 +809,11 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
         page: 0,
         selected,
         pending: None,
-    })
+    };
+    // The cache starts at the generation that built this chooser, so a theme
+    // switch while discovery ran can never serve a raster from the old theme.
+    chooser.set_icon_theme_generation(theme_generation);
+    Ok(chooser)
 }
 
 /// Convert an absolute local pathname to an RFC 8089 file URI for %u/%U.

@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -416,10 +416,7 @@ fn hangup_then_reap_with_master(
         if let Some(master) = master {
             if let Ok(fg) = rustix::termios::tcgetpgrp(master) {
                 let own_group = rustix::process::getpgrp().as_raw_nonzero();
-                if fg.as_raw_nonzero().is_some()
-                    && fg.as_raw_nonzero() != pid.as_raw_nonzero()
-                    && own_group != fg.as_raw_nonzero()
-                {
+                if fg.as_raw_nonzero() != pid.as_raw_nonzero() && own_group != fg.as_raw_nonzero() {
                     let _ = rustix::process::kill_process_group(fg, rustix::process::Signal::HUP);
                 }
             }
@@ -443,16 +440,14 @@ fn hangup_then_reap_with_master(
                     // Never signal our own group: without `setsid` the shell
                     // shares it, and killpg would hit FlameWM itself. The
                     // direct-spawn slave is never acquired as a controlling
-                    // terminal, so its foreground group is unset: pinned
-                    // rustix maps that 0 to an error above, and the nonzero
-                    // check keeps a 0 from ever reaching killpg, where it
-                    // would mean the caller's own group.
+                    // terminal, so its foreground group is unset: rustix
+                    // maps that 0 to an error above, and `as_raw_nonzero`
+                    // cannot represent it, so a 0 never reaches killpg.
                     let own_group = rustix::process::getpgrp().as_raw_nonzero();
                     // Kill-time identity re-check: fresh `tcgetpgrp` plus
                     // `fg_in_child_session` pin this pgid to our child's
                     // session; failing closed leaves master-close hangup.
-                    if fg.as_raw_nonzero().is_some()
-                        && fg.as_raw_nonzero() != pid.as_raw_nonzero()
+                    if fg.as_raw_nonzero() != pid.as_raw_nonzero()
                         && own_group != fg.as_raw_nonzero()
                         && fg_in_child_session(fg, pid)
                     {
@@ -482,7 +477,7 @@ fn hangup_then_reap_with_master(
 /// `(ppid, pgrp, session)` from `/proc/<pid>/stat` fields 4-6, read after the
 /// last `)` (comm may contain `)`); truncated lines yield `None` (fail closed).
 fn stat_group_fields(pid: rustix::process::Pid) -> Option<(u32, u32, u32)> {
-    let raw = pid.as_raw_nonzero()?.get();
+    let raw = pid.as_raw_nonzero().get();
     let stat = std::fs::read_to_string(format!("/proc/{raw}/stat")).ok()?;
     crate::session::stat_ppid_pgrp_session(&stat)
 }
@@ -491,7 +486,8 @@ fn stat_group_fields(pid: rustix::process::Pid) -> Option<(u32, u32, u32)> {
 /// `setsid` forks only if already a group leader, which a fresh child sharing our
 /// group is not, so the leader is our child; unreaped zombies keep their stat.
 fn stat_leader_is_our_child(pid: rustix::process::Pid) -> bool {
-    let Some(raw) = pid.as_raw_nonzero().map(|pid| pid.get()) else {
+    // `/proc` stat fields are unsigned; a live pid is positive so the conversion is exact.
+    let Ok(raw) = u32::try_from(pid.as_raw_nonzero().get()) else {
         return false;
     };
     stat_group_fields(pid).is_some_and(|(ppid, pgrp, session)| {
@@ -502,10 +498,11 @@ fn stat_leader_is_our_child(pid: rustix::process::Pid) -> bool {
 /// Group `fg` still in `leader`'s session. Resolve a live member of the group:
 /// the pgid itself is not necessarily a live PID after its leader exits.
 fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -> bool {
-    let (Some(fg_raw), Some(leader_raw)) = (
-        fg.as_raw_nonzero().map(|pid| pid.get()),
-        leader.as_raw_nonzero().map(|pid| pid.get()),
-    ) else {
+    // `/proc` stat fields are unsigned; live pids are positive so the conversion is exact.
+    let Ok(fg_raw) = u32::try_from(fg.as_raw_nonzero().get()) else {
+        return false;
+    };
+    let Ok(leader_raw) = u32::try_from(leader.as_raw_nonzero().get()) else {
         return false;
     };
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -516,7 +513,8 @@ fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -
         // parsed as the `Pid` raw type so an out-of-range name fails
         // closed instead of wrapping through a truncating cast, and
         // `0` (not a live pid) never reaches `Pid::from_raw`.
-        let Some(name) = entry.file_name().to_str() else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             return false;
         };
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -525,10 +523,10 @@ fn fg_in_child_session(fg: rustix::process::Pid, leader: rustix::process::Pid) -
         let Ok(raw) = name.parse::<i32>() else {
             return false;
         };
-        if raw == 0 {
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
             return false;
-        }
-        stat_group_fields(rustix::process::Pid::from_raw(raw))
+        };
+        stat_group_fields(pid)
             .is_some_and(|(_, pgrp, session)| pgrp == fg_raw && session == leader_raw)
     })
 }

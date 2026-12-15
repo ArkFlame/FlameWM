@@ -1,6 +1,7 @@
 //! Split from `lib.rs` (`app_impl_1`); see crate docs.
 
 use super::*;
+use crate::default_apps_page::EffectiveHandler;
 
 /// Fixed inline slots of the Default Applications markup: MIME rows per group and handler
 /// choices projected for the selected MIME. Bounded so the template needs no dynamic nodes.

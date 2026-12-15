@@ -547,10 +547,13 @@ pub(crate) fn open_item_inner(
             let entry = DesktopEntry::from_file_with_id(path, id.clone())
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or_else(|| format!("desktop entry is not launchable: {}", path.display()))?;
-            // Same process-wide in-flight owner as the other launch paths, keyed by
-            // the canonical desktop id, so a duplicate activation is coalesced.
+            // Same process-wide in-flight owner as the other launch paths, keyed by the
+            // canonical desktop id and this entry's path, so a duplicate activation of the
+            // same entry is coalesced while a different entry stays independent.
             flamewm_applications::shared_application_catalog()
-                .launch_coalesced(&id, || entry.launch(&ApplicationLaunchOptions::default()))
+                .launch_coalesced_target(&id, path, || {
+                    entry.launch(&ApplicationLaunchOptions::default())
+                })
                 .unwrap_or(Ok(()))
                 .map_err(|error| format!("{error:?}"))
         }

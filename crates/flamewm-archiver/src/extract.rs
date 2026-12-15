@@ -611,6 +611,8 @@ fn write_file(
         copy_tracked(data, &mut sink, rep)
     };
     let finished = copied.and_then(|n| -> Result<u64> {
+        // A cancel that arrived after the last read must not publish the target.
+        rep.check()?;
         // Permission bits only: setuid/setgid/sticky are never restored from an archive.
         if let Some(bits) = mode {
             out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;

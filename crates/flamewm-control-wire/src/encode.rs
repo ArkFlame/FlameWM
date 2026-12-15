@@ -204,6 +204,13 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         WireValue::Bool(snapshot.network.wifi_enabled),
     );
     out.insert(
+        "wifiHardwareEnabled".to_owned(),
+        WireValue::Bool(snapshot.network.wifi_hardware_enabled),
+    );
+    if let Some(pending) = snapshot.network.wifi_pending {
+        out.insert("wifiPending".to_owned(), WireValue::Bool(pending));
+    }
+    out.insert(
         "networkingEnabled".to_owned(),
         WireValue::Bool(snapshot.network.networking_enabled),
     );
@@ -214,6 +221,10 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
     out.insert(
         "networkActiveAccessPointPath".to_owned(),
         WireValue::String(snapshot.network.active_access_point_path.clone()),
+    );
+    out.insert(
+        "networkInterface".to_owned(),
+        WireValue::String(snapshot.network.interface.clone()),
     );
     out.insert(
         "accessPoints".to_owned(),
@@ -329,6 +340,12 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
     if let Some(milliwatts) = snapshot.power.power_rate_mw {
         out.insert("powerRateMilliwatts".to_owned(), WireValue::U32(milliwatts));
     }
+    if let Some(secs) = snapshot.power.time_to_empty_secs {
+        out.insert("powerTimeToEmptySecs".to_owned(), WireValue::U32(secs));
+    }
+    if let Some(secs) = snapshot.power.time_to_full_secs {
+        out.insert("powerTimeToFullSecs".to_owned(), WireValue::U32(secs));
+    }
     out.insert(
         "powerProfilesAvailable".to_owned(),
         WireValue::Bool(snapshot.power_profiles.available),
@@ -356,6 +373,10 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         ),
     );
     out.insert(
+        "bluetoothAdapterPath".to_owned(),
+        WireValue::String(snapshot.bluetooth.adapter_path.clone()),
+    );
+    out.insert(
         "bluetoothAvailable".to_owned(),
         WireValue::Bool(snapshot.bluetooth.available),
     );
@@ -367,19 +388,24 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         "bluetoothBlocked".to_owned(),
         WireValue::Bool(snapshot.bluetooth.blocked),
     );
+    out.insert(
+        "bluetoothDiscovering".to_owned(),
+        WireValue::Bool(snapshot.bluetooth.discovering),
+    );
     let device_records: Vec<String> = snapshot
         .bluetooth
         .devices
         .iter()
         .map(|device| {
             format!(
-                "{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 device.path,
                 device.address,
                 device.name.replace(['\t', '\n'], " "),
                 u8::from(device.paired),
                 u8::from(device.trusted),
                 u8::from(device.connected),
+                device.adapter.replace(['\t', '\n'], " "),
             )
         })
         .collect();

@@ -363,9 +363,8 @@ impl PulseAdapter {
         }
         let name = endpoint.name.clone();
         self.with_ready_context(|context| {
-            let mut introspector = context.introspect();
             let hub = self.hub.clone();
-            let _operation = introspector.set_default_sink(&name, move |succeeded| {
+            let _operation = context.set_default_sink(&name, move |succeeded| {
                 if !succeeded {
                     eprintln!(
                         "flamewm-integrations-linux: PulseAudio default output write rejected"
@@ -380,11 +379,11 @@ impl PulseAdapter {
     /// Runs one queued write against a ready context while holding the mainloop lock.
     fn with_ready_context(
         &self,
-        write: impl FnOnce(&Context) -> FlameResult<()>,
+        write: impl FnOnce(&mut Context) -> FlameResult<()>,
     ) -> FlameResult<()> {
         let mut mainloop = self.mainloop.borrow_mut();
         mainloop.lock();
-        let result = match self.context.borrow().as_ref() {
+        let result = match self.context.borrow_mut().as_mut() {
             None => Err(FlameError::unavailable("PulseAudio context is unavailable")),
             Some(context) if context.get_state() != ContextState::Ready => {
                 Err(FlameError::unavailable("PulseAudio context is not ready"))

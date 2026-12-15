@@ -1349,7 +1349,7 @@ impl Runner {
                         &mut self.pending,
                         Op::ReadUnit {
                             access: ReadAccess,
-                            unit: id.clone(),
+                            unit: scope.unit().clone(),
                         },
                         Pending::RestoreRead { unit: id.clone() },
                     );
@@ -1380,16 +1380,17 @@ impl Runner {
             .collect();
         let mut actions = Vec::new();
         for unit in due {
-            if owned_for(&self.owned, &unit).is_none() {
+            let Some(scope) = owned_for(&self.owned, &unit).map(|scope| scope.unit().clone())
+            else {
                 actions.extend(self.finish_quota(&unit, now_ms));
                 continue;
-            }
+            };
             submit(
                 self.backend.as_mut(),
                 &mut self.pending,
                 Op::ReadUnit {
                     access: ReadAccess,
-                    unit: unit.clone(),
+                    unit: scope,
                 },
                 Pending::QuotaRestoreRead { unit },
             );

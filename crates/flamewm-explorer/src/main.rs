@@ -306,6 +306,16 @@ enum ChooserJob {
     Discover {
         request: u64,
         path: PathBuf,
+        /// Flame `iconTheme` and the generation that fences the chooser's icon
+        /// cache and the worker's resolver, captured when the dialog opened.
+        icon_theme: Option<String>,
+        generation: u64,
+    },
+    /// The open chooser's theme changed without a new discovery; the worker
+    /// updates the bounded theme pair so later icon requests use it.
+    Theme {
+        generation: u64,
+        icon_theme: Option<String>,
     },
     /// One visible chooser row's icon. The worker rebuilds the resolver from
     /// the captured input instead of borrowing the chooser on the UI thread.
@@ -355,8 +365,17 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
     // One resolver per theme generation: the index build is a directory scan,
     // so it is paid once per generation, never once per row.
     let mut icons: Option<(u64, flamewm_integrations_linux::icons::IconResolver)> = None;
+    // The latest discovery's theme, keyed by generation: icon requests carry only
+    // the generation, so this bounded pair tells the resolver which theme it means.
+    let mut icon_theme: Option<(u64, Option<String>)> = None;
     for job in rx {
         match job {
+            ChooserJob::Theme {
+                generation,
+                icon_theme: theme,
+            } => {
+                icon_theme = Some((generation, theme));
+            }
             ChooserJob::Icon {
                 request_id,
                 desktop_id,
@@ -365,6 +384,13 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
                 generation,
                 packaged_root,
             } => {
+                // A discovery that was already in flight when the theme changed
+                // carries the older generation; the newer theme is still the right
+                // one for its rows, and the request id fences any stale result.
+                let preferred = icon_theme
+                    .as_ref()
+                    .filter(|(cached, _)| *cached >= generation)
+                    .and_then(|(_, theme)| theme.as_deref());
                 if icons
                     .as_ref()
                     .is_none_or(|(cached, _)| *cached != generation)
@@ -374,7 +400,7 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
                         flamewm_integrations_linux::icons::IconResolver::from_environment_with_theme(
                             &packaged_root,
                             generation,
-                            None,
+                            preferred,
                         ),
                     ));
                 }
@@ -393,8 +419,18 @@ fn chooser_worker(rx: Receiver<ChooserJob>, result: Sender<WorkerResult>, mut wa
                     },
                 );
             }
-            ChooserJob::Discover { request, path } => {
-                let chooser = mime::discover(path, &flamewm_api::paths::workspace_packaged_root());
+            ChooserJob::Discover {
+                request,
+                path,
+                icon_theme: theme,
+                generation,
+            } => {
+                icon_theme = Some((generation, theme));
+                let chooser = mime::discover(
+                    path,
+                    &flamewm_api::paths::workspace_packaged_root(),
+                    generation,
+                );
                 send_wake(
                     &mut wake,
                     &result,
@@ -842,6 +878,10 @@ struct ExplorerApp {
     /// Folder or file of the last local create/rename, so a refusal can open its popup.
     op_path: Option<(PathBuf, flamewm_explorer::access::Operation)>,
     theme: ExplorerTheme,
+    /// Flame `iconTheme` from the last settings snapshot and the generation that
+    /// advances only when it changes, fencing chooser icon caches and resolvers.
+    icon_theme: Option<String>,
+    icon_theme_generation: u64,
     window: (f32, f32),
     last_click: Option<(PathBuf, Instant)>,
     progress: Option<progress::Snapshot>,
@@ -1337,6 +1377,7 @@ fn run() -> Result<(), String> {
             let mut snapshot_changed = match settings_rx.try_recv() {
                 Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
                     app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                    app.apply_icon_theme(&snapshot);
                     document
                         .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
                     true
@@ -1346,6 +1387,7 @@ fn run() -> Result<(), String> {
             if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
                 wake_live_seen.set(true);
                 app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                app.apply_icon_theme(&snapshot);
                 document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
                 snapshot_changed = true;
             }

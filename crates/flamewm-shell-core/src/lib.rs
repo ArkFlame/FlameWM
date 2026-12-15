@@ -702,7 +702,8 @@ mod tests {
 
     #[test]
     fn battery_popover_matches_html_root() {
-        assert_eq!(BATTERY_POPOVER_SIZE, Size::new(300, 132));
+        // Matches ui/shell/battery.html:10 (width:300px height:184px).
+        assert_eq!(BATTERY_POPOVER_SIZE, Size::new(300, 184));
     }
 
     #[test]

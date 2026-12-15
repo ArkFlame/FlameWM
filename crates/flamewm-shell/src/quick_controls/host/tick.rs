@@ -5,6 +5,8 @@ fn flush_audio_drag(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
     let mut guard = state.borrow_mut();
     let guard = &mut *guard;
     audio_drag_flush(&mut guard.snapshot, guard.dispatcher.as_ref());
+    guard.snapshot.audio_drag_slot = None;
+    reset_audio_drag_projection();
 }
 
 /// Stops Bluetooth discovery before the popup state that started it ends, so a
@@ -138,6 +140,17 @@ pub(crate) fn tick_host(
             guard.system_reprojection_pending = true;
         }
     }
+    // A drag value is not in the confirmed snapshot yet: reproject when the pending
+    // percent changes so the thumb follows the pointer instead of the backend ack.
+    {
+        let guard = state.borrow();
+        if guard.surfaces.open == Some(QuickControlKind::Audio)
+            && audio_drag_reprojection_needed(&guard.snapshot)
+        {
+            drop(guard);
+            state.borrow_mut().system_reprojection_pending = true;
+        }
+    }
     let pending = {
         let mut guard = state.borrow_mut();
         if guard.system_reprojection_pending {
@@ -238,6 +251,8 @@ pub(crate) fn apply_system_snapshot(
             || snapshot.system.audio.server_generation != system.audio.server_generation
         {
             snapshot.audio_drag_pending = None;
+            snapshot.audio_drag_slot = None;
+            reset_audio_drag_projection();
         }
         if system.bluetooth.discovering {
             snapshot.bluetooth_discovery_requested = false;
@@ -256,6 +271,8 @@ pub(crate) fn apply_system_snapshot(
         || snapshot.system.audio.server_generation != system.audio.server_generation
     {
         snapshot.audio_drag_pending = None;
+        snapshot.audio_drag_slot = None;
+        reset_audio_drag_projection();
     }
     if system.bluetooth.discovering {
         snapshot.bluetooth_discovery_requested = false;

@@ -114,7 +114,7 @@ pub(crate) struct LayoutKey {
 pub(crate) struct CachedPaint {
     pub(crate) commands: Vec<PaintCommand>,
     /// Contiguous node output ranges; equal generations with equal shapes emit identical commands.
-    pub(crate) spans: Vec<super::scroll::Span>,
+    pub(crate) spans: Vec<scroll::Span>,
     pub(crate) mark: ChangeMark,
     pub(crate) interaction: InteractionState,
     pub(crate) scroll_fingerprint: u64,

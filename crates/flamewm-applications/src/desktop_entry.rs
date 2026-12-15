@@ -1060,6 +1060,7 @@ mod bom_tests {
     }
 }
 
+#[cfg(test)]
 mod details_tests {
     use super::*;
 

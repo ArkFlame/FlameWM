@@ -94,7 +94,8 @@ pub fn entry_batch(
     if let Err(error) = &scanned
         && matches!(error, ArchiveError::Unsupported(text) if text == BATCH_COMPLETE)
     {
-        return Ok((entries, skip + entries.len()));
+        let total = skip + entries.len();
+        return Ok((entries, total));
     }
     scanned?;
     let total = if count_total {

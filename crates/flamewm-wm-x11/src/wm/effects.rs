@@ -167,7 +167,7 @@ impl<C: Connection> Wm<'_, C> {
                             if result.is_ok() {
                                 self.note_frame_payload(client, Some(frame_payload), None);
                             }
-                            result
+                            result.map(|_| ())
                         };
                         if !unchanged
                             && let Some(probe) = self.resize_probe.as_mut()

@@ -251,7 +251,7 @@ fn send_snapshot_latest(
 /// into. `WouldBlock` (EAGAIN on this `set_nonblocking` socket) means the
 /// buffer is already wake-readable, and `Interrupted` is retried in place
 /// rather than dropping the byte; both return `false`.
-fn write_wake_byte(writer: &UnixStream) -> bool {
+fn write_wake_byte(mut writer: &UnixStream) -> bool {
     loop {
         match writer.write(&[1]) {
             Ok(_) => return false,
@@ -619,6 +619,8 @@ pub fn run() -> Result<(), String> {
     // gated retry timer) and would wait for an unrelated wake. `None` on
     // clone failure keeps refusal exactly as promptless-but-safe as before.
     let sampler_spawn_wake_initial = writer.try_clone().ok();
+    // Cloned before `writer` moves into the sampler spawn state below.
+    let settings_poll_writer = writer.try_clone().ok();
     let spawn_state = SamplerSpawn {
         sender,
         snapshot_rx: Arc::clone(&snapshot_rx),
@@ -971,7 +973,7 @@ pub fn run() -> Result<(), String> {
     let event_window = Rc::clone(&window);
     let visibility_gate = Arc::clone(&gate);
     let wake_window = Rc::clone(&window);
-    let wake_queue = Rc::clone(&queue);
+    let wake_queue = Arc::clone(&queue);
     let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let settings_incoming = Rc::clone(&incoming);
     // Store time of the watcher snapshot in `incoming`, stamped by the
@@ -1000,7 +1002,6 @@ pub fn run() -> Result<(), String> {
         last: Cell::new(None),
     });
     let (settings_poll_tx, settings_poll_rx) = mpsc::sync_channel::<(Instant, SettingsSnapshot)>(1);
-    let settings_poll_writer = writer.try_clone().ok();
     // No watcher retry is possible from either failure path below and neither
     // may fail silently: the reactor polls the fd handed over here, and a
     // callback cannot swap in the different fd a reconnect would produce.

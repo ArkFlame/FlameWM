@@ -182,7 +182,7 @@ pub fn selector_with(settings: &ApplicationSettings, slot: usize) -> Result<Grou
     let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
     let mut mimes = Vec::with_capacity(group.mimes.len());
     for &mime in group.mimes {
-        let choices = match settings.installed_handlers(mime) {
+        let choices: Vec<HandlerChoice> = match settings.installed_handlers(mime) {
             Ok(handlers) => handlers
                 .into_iter()
                 .map(|handler| HandlerChoice {

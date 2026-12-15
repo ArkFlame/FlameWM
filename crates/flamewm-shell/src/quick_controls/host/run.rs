@@ -365,7 +365,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
             // Disjoint field borrows through one &mut HostState: route gets
             // &mut surfaces and &mut snapshot in place, no snapshot clone.
             let state = &mut *guard;
-            let calendar_before = state.snapshot.calendar;
+            let calendar_before = state.snapshot.calendar.clone();
             let open_before = state.surfaces.open;
             let r2_probe = host_debug_enabled()
                 && event.action.phase != ActionPhase::Motion

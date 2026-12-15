@@ -17,10 +17,12 @@ pub(super) type FlexBase<'a> = (
     std::borrow::Cow<'a, Style>,
 );
 
-pub(super) struct Engine<'a> {
+pub(super) struct Engine<'a, 'b> {
     pub(super) document: &'a RuntimeDocument,
     pub(super) interaction: InteractionState,
-    pub(super) boxes: &'a mut [LayoutBox],
+    /// Caller-owned output rows. Independent of the document lifetime: the engine writes them
+    /// during the walk and releases them on drop, so callers may read them again right after.
+    pub(super) boxes: &'b mut [LayoutBox],
     /// `measure_node` results for this pass, keyed by node and the exact available size bits.
     /// Measuring reads only the document, so a node measured twice under one constraint (by its
     /// parent's measure and again by its own layout) returns the stored size.
@@ -33,7 +35,7 @@ pub(super) struct Engine<'a> {
     pub(super) flex_depth: usize,
 }
 
-impl<'a> Engine<'a> {
+impl<'a, 'b> Engine<'a, 'b> {
     pub(super) fn style(&self, index: u32) -> std::borrow::Cow<'a, Style> {
         self.document.runtime_style_cow(index, self.interaction)
     }

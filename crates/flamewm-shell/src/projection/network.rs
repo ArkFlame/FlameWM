@@ -177,6 +177,7 @@ pub fn project_network(
         snapshot,
         &flamewm_shell_core::status::NetworkQuery::default(),
         0,
+        None,
     )
 }
 
@@ -189,6 +190,7 @@ pub fn project_network_full(
     snapshot: &ShellSnapshot,
     query: &flamewm_shell_core::status::NetworkQuery,
     scroll_offset: u32,
+    forget_confirmation: Option<&(String, u64)>,
 ) -> Result<(), String> {
     // Rows keep model order and AP path identity; the page window maps into the
     // `network-slot-N` rows. The secret value is never projected.
@@ -354,9 +356,9 @@ pub fn project_network_full(
                 )?;
                 document.text_ref(
                     &forget_id,
-                    if snapshot.network_forget_confirmation.as_ref()
-                        == Some(&(profile.path.clone(), network.generation))
-                    {
+                    if forget_confirmation.is_some_and(|(path, revision)| {
+                        path == &profile.path && *revision == network.generation
+                    }) {
                         "Confirm"
                     } else {
                         "Forget"
@@ -799,7 +801,7 @@ mod network_template_tests {
             filter: "stub".to_owned(),
         };
         let mut recorder = NetworkRecorder::new(&mut document);
-        project_network_full(&mut recorder, &snapshot, &query, 0)
+        project_network_full(&mut recorder, &snapshot, &query, 0, None)
             .expect("network projection must succeed");
         assert_eq!(recorder.visible.get("network-connected-row"), Some(&false));
         assert_eq!(recorder.texts["network-slot-1-name"], "StubNeighbor");
@@ -820,7 +822,7 @@ mod network_template_tests {
         let typed = flamewm_shell_core::status::NetworkQuery {
             filter: "stub".to_owned(),
         };
-        project_network_full(&mut recorder, &snapshot, &typed, 0)
+        project_network_full(&mut recorder, &snapshot, &typed, 0, None)
             .expect("network projection must succeed");
         assert_eq!(recorder.texts["network-filter-value"], "stub");
         assert_eq!(
@@ -1246,7 +1248,7 @@ pub fn project_bluetooth_devices(
         .devices
         .iter()
         .filter(|device| device.paired)
-        .map(|device| device.adapter_path.as_str())
+        .map(|device| device.adapter.as_str())
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     let mut paired = bluetooth.devices.iter().filter(|device| device.paired);
@@ -1281,7 +1283,7 @@ pub fn project_bluetooth_devices(
             }
         });
         if adapter_count > 1 {
-            let adapter = device.map_or("", |device| device.adapter_path.as_str());
+            let adapter = device.map_or("", |device| device.adapter.as_str());
             document.text_ref(&status_id, &format!("{status} · {adapter}"))?;
         } else {
             document.text_ref(&status_id, status)?;
@@ -1398,9 +1400,11 @@ mod bluetooth_row_tests {
 
     fn snapshot(powered: bool, devices: Vec<BluetoothDevice>) -> BluetoothSnapshot {
         BluetoothSnapshot {
+            adapter_path: String::new(),
             available: true,
             powered,
             blocked: false,
+            discovering: false,
             devices,
         }
     }

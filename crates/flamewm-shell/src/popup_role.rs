@@ -162,7 +162,6 @@ mod popup_contract_tests {
             // ui/shell/calendar.html:9 `#clock-popup` width:580px height:476px.
             PopupRole::Calendar => Size::new(580, 476),
             // ui/shell/battery.html:10 `.battery-popup` width:300px height:184px.
-            // `BATTERY_POPOVER_SIZE` (300x132) is stale and owns its own fix.
             PopupRole::Battery => Size::new(300, 184),
             PopupRole::Weather => flamewm_shell_core::WEATHER_POPOVER_SIZE,
             PopupRole::Usage => flamewm_shell_core::USAGE_POPOVER_SIZE,
@@ -306,9 +305,10 @@ mod tests {
 
     #[test]
     fn battery_role_is_sized_and_anchored_to_the_tray_battery_node() {
+        // Matches ui/shell/battery.html:10 root (300x184); the old 132 height was stale.
         assert_eq!(
             flamewm_shell_core::BATTERY_POPOVER_SIZE,
-            flamewm_api::Size::new(300, 132)
+            flamewm_api::Size::new(300, 184)
         );
         assert_eq!(PopupRole::Battery.source_node_id(), "tray-battery");
         assert_eq!(PopupRole::Battery.semantic_name(), "battery");

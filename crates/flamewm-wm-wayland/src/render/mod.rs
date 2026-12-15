@@ -147,7 +147,7 @@ const LOCK_COVER: [f32; 4] = CLEAR;
 
 /// Which logical solid a stable element stands for. The key decides element identity across scene
 /// builds: the same key keeps the same smithay `Id`, so an unchanged rect is not fully damaged.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum SolidKey {
     /// The frame body painted under one decorated window.
     Backdrop(WindowId),
@@ -205,7 +205,7 @@ fn stable_solid(
             let slots = &mut cache.slots;
             let mut ordered: Vec<_> = slots
                 .iter()
-                .map(|(key, slot)| (*key, slot.last_used))
+                .map(|(key, slot)| (key.clone(), slot.last_used))
                 .collect();
             ordered.sort_unstable_by_key(|(_, stamp)| *stamp);
             for (stamp, (key, _)) in ordered.into_iter().enumerate() {
@@ -238,7 +238,7 @@ fn stable_solid(
             let lru = slots
                 .iter()
                 .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
                 .expect("a map past the bound has a slot");
             slots.remove(&lru);
         }
@@ -509,8 +509,8 @@ mod solid_slot_cache_tests {
     fn an_evicted_lock_cover_keeps_its_opaque_pixels_and_reuse_signal() {
         reset();
         let key = SolidKey::LockCover("DP-1".into(), 640, 480);
-        let first = stable_solid(key, rect(), LOCK_COVER);
-        let reused = stable_solid(key, rect(), LOCK_COVER);
+        let first = stable_solid(key.clone(), rect(), LOCK_COVER);
+        let reused = stable_solid(key.clone(), rect(), LOCK_COVER);
         let (id, commit) = SOLID_SLOTS.with(|cache| {
             let cache = cache.borrow();
             let slot = &cache.slots[&key];
@@ -530,8 +530,8 @@ mod solid_slot_cache_tests {
         for n in 0..(MAX_SOLID_SLOTS as u64) {
             let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
         }
-        assert!(!holds(key), "the cover slot was reclaimed");
-        let recreated = stable_solid(key, rect(), LOCK_COVER);
+        assert!(!holds(key.clone()), "the cover slot was reclaimed");
+        let recreated = stable_solid(key.clone(), rect(), LOCK_COVER);
         let (geometry, color) = SOLID_SLOTS.with(|cache| {
             let cache = cache.borrow();
             let slot = &cache.slots[&key];
@@ -2172,7 +2172,7 @@ fn scene_elements_with(
                 // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
                 let size = state.physical_output_size();
                 out.push(Elem::Solid(stable_solid(
-                    SolidKey::BlueLight(output.name(), size.w, size.h),
+                    SolidKey::BlueLight(state.output.name(), size.w, size.h),
                     Rectangle::new((0, 0).into(), (size.w, size.h).into()),
                     flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
                 )));
@@ -2316,7 +2316,13 @@ fn render_into(
                 surface_elements(backend.renderer(), surface.wl_surface(), 0, 0, scene_scale),
                 None,
             ),
-            Screen::Blank => (vec![solid_lock_cover(Rectangle::from_size(size))], None),
+            Screen::Blank => (
+                vec![solid_lock_cover(
+                    &state.output.name(),
+                    Rectangle::from_size(size),
+                )],
+                None,
+            ),
             Screen::Desktop => {
                 // The host window draws a named pointer itself (see `State::sync_host_cursor`).
                 // Cursor elements stay first (topmost) and are rebuilt on every paint, exactly as

@@ -516,7 +516,7 @@ pub fn run_with_controller_events_role_with_presses_and_reactor_geometry<F, P, R
     geometry: WindowGeometrySlot,
     press_watch: RawPressWatch,
     mut on_press: P,
-    mut on_event: F,
+    on_event: F,
     mut on_reactor: R,
 ) -> Result<(), String>
 where

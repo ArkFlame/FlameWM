@@ -826,12 +826,87 @@ struct LaunchInFlight {
     next_generation: std::sync::atomic::AtomicU64,
 }
 
+/// Canonical identity of one launch target. A `file://` URI that decodes to a local path and
+/// re-encodes to the exact same string is keyed by that path, so a WM URI launch and a
+/// filesystem-path open of the same file coalesce. Every other URI keeps its exact string and a
+/// path is used byte-for-byte: no lossy conversion and no shell interpretation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LaunchTarget {
+    Path(PathBuf),
+    Uri(String),
+}
+
+impl LaunchTarget {
+    fn from_path(path: &Path) -> Self {
+        Self::Path(path.to_path_buf())
+    }
+
+    fn from_uri(uri: &str) -> Self {
+        decode_file_uri(uri).map_or_else(|| Self::Uri(uri.to_owned()), Self::Path)
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(decoded)
+}
+
+/// URI-encodes a path: unreserved bytes and `/` stay literal, everything else is `%XX`.
+fn percent_encode_path(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+/// The local path named by `uri`, only for an unambiguous empty-host `file://` URI whose decoded
+/// bytes re-encode to exactly `uri`. Anything else returns `None` and keeps the URI verbatim.
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = uri.strip_prefix("file://")?.strip_prefix('/')?;
+    let encoded = format!("/{path}");
+    let bytes = percent_decode(encoded.as_bytes())?;
+    if bytes.contains(&0) || percent_encode_path(&bytes) != encoded {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
 /// Identity of one launch: the application plus the target it opens. `None` is an
 /// application-level activation (no file target) and keeps the one-per-application behavior.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LaunchKey {
     app: DesktopAppId,
-    target: Option<PathBuf>,
+    target: Option<LaunchTarget>,
 }
 
 impl LaunchKey {
@@ -842,10 +917,10 @@ impl LaunchKey {
         }
     }
 
-    fn target(app: &DesktopAppId, target: &Path) -> Self {
+    fn target(app: &DesktopAppId, target: LaunchTarget) -> Self {
         Self {
             app: app.clone(),
-            target: Some(target.to_path_buf()),
+            target: Some(target),
         }
     }
 }
@@ -924,8 +999,23 @@ impl SharedApplicationCatalog {
 
     /// Starts one launch for `app` opening `target`, or returns `None` when that exact
     /// application-and-target pair is already launching. A different target is independent.
-    fn begin_launch_target(&self, app: &DesktopAppId, target: &Path) -> Option<LaunchPermit<'_>> {
+    fn begin_launch_target(
+        &self,
+        app: &DesktopAppId,
+        target: LaunchTarget,
+    ) -> Option<LaunchPermit<'_>> {
         self.launch_in_flight.begin(LaunchKey::target(app, target))
+    }
+
+    /// Target-keyed launch where the caller already holds a canonical [`LaunchTarget`].
+    fn launch_coalesced_target_key<T>(
+        &self,
+        app: &DesktopAppId,
+        target: LaunchTarget,
+        launch: impl FnOnce() -> FlameResult<T>,
+    ) -> Option<FlameResult<T>> {
+        let _permit = self.begin_launch_target(app, target)?;
+        Some(launch())
     }
 
     /// Runs `launch` while holding the one-per-application in-flight permit, or returns
@@ -951,8 +1041,7 @@ impl SharedApplicationCatalog {
         target: &Path,
         launch: impl FnOnce() -> FlameResult<T>,
     ) -> Option<FlameResult<T>> {
-        let _permit = self.begin_launch_target(app, target)?;
-        Some(launch())
+        self.launch_coalesced_target_key(app, LaunchTarget::from_path(target), launch)
     }
 
     #[must_use]
@@ -1189,10 +1278,11 @@ pub fn launch_application_resolved(
     };
     // One process per activation: a duplicate activation for the same app and target while
     // the first launch is still in flight (double click, Enter repeat, queued request) is
-    // coalesced. A single URI names the exact target, so opening the same app on a different
-    // file is independent; without a target the key stays application-wide.
+    // coalesced. A single URI names the exact target after canonicalization (a round-tripping
+    // `file://` URI becomes its local path), so opening the same app on a different file is
+    // independent; without a target the key stays application-wide.
     let outcome = match options.uris.as_slice() {
-        [uri] => shared.launch_coalesced_target(app, Path::new(uri.as_str()), launch),
+        [uri] => shared.launch_coalesced_target_key(app, LaunchTarget::from_uri(uri), launch),
         _ => shared.launch_coalesced(app, launch),
     };
     outcome.unwrap_or(Ok(()))

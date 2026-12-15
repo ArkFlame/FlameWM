@@ -131,6 +131,9 @@ fn audio_drag_write(
     let Some(request) = request else {
         return;
     };
+    // Record before the write gate can clear `audio_drag_pending`, so the optimistic
+    // thumb follows both held and just-sent values.
+    record_audio_drag(snapshot, &request);
     let due = snapshot
         .audio_drag_sent_at
         .is_none_or(|sent| sent.elapsed() >= AUDIO_DRAG_WRITE_INTERVAL);
@@ -173,6 +176,8 @@ pub fn route_helper_event(
         snapshot.audio_focus_slot = None;
         snapshot.audio_key_base = None;
         audio_drag_flush(snapshot, dispatcher);
+        snapshot.audio_drag_slot = None;
+        reset_audio_drag_projection();
     }
     if surfaces.open != Some(QuickControlKind::Battery) {
         snapshot.power_focus = None;
@@ -210,6 +215,7 @@ pub fn route_helper_event(
                 // Escape ends the popup mid-drag too: send the held value now, not on some later event.
                 audio_drag_flush(snapshot, dispatcher);
                 snapshot.audio_drag_slot = None;
+                reset_audio_drag_projection();
                 cancel_network_secret(snapshot, dispatcher);
                 stop_bluetooth_discovery(snapshot, dispatcher);
                 surfaces.close(runtime);
@@ -312,6 +318,7 @@ pub fn route_helper_event(
     if outside {
         audio_drag_flush(snapshot, dispatcher);
         snapshot.audio_drag_slot = None;
+        reset_audio_drag_projection();
         cancel_network_secret(snapshot, dispatcher);
         stop_bluetooth_discovery(snapshot, dispatcher);
         surfaces.close(runtime);
@@ -451,6 +458,7 @@ pub fn route_helper_event(
                 }
             }
             "audio.back" => {
+                reset_audio_drag_projection();
                 cancel_network_secret(snapshot, dispatcher);
                 surfaces.close(runtime);
             }
@@ -574,7 +582,7 @@ pub fn route_helper_event(
                 *reprojection = true;
             }
             value if value.starts_with("calendar.") => {
-                let before = snapshot.calendar;
+                let before = snapshot.calendar.clone();
                 snapshot
                     .calendar
                     .apply(value, crate::projection::local_date());

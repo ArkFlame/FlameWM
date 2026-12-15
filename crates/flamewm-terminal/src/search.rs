@@ -320,6 +320,7 @@ mod tests {
             }],
             current: 0,
             match_case: false,
+            cache: None,
         };
         assert_eq!(
             state.current_match(),

@@ -164,10 +164,10 @@ impl Index {
                 }
                 recent
             };
+            slot.insert(pos);
             if let Some(key) = recent {
                 index.offer_recent(key);
             }
-            slot.insert(pos);
             pos += 1;
         }
         index.publish();
@@ -257,13 +257,16 @@ impl Index {
         let mut changed = false;
         // All indexed aliases share the last observed values. Inspect one before walking aliases.
         if let Some(id) = entry.file_id() {
-            let aliases = self.aliases.range((id, 0)..=(id, usize::MAX));
+            let aliases: Vec<(FileId, usize)> = self
+                .aliases
+                .range((id, 0)..=(id, usize::MAX))
+                .copied()
+                .collect();
             if aliases
-                .clone()
-                .next()
+                .first()
                 .is_some_and(|&(_, alias)| self.entries[alias].file_values() != entry.file_values())
             {
-                for &(_, alias) in aliases {
+                for &(_, alias) in &aliases {
                     if alias == pos {
                         continue;
                     }

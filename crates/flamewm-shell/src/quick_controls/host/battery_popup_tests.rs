@@ -13,11 +13,13 @@ fn power(cpu_percent: Option<u8>) -> PowerSnapshot {
         state: PowerState::Discharging,
         cpu_percent,
         power_rate_mw: None,
+        time_to_empty_secs: None,
+        time_to_full_secs: None,
     }
 }
 
 fn project_battery(doc: &mut RecordingUiDoc, cpu_percent: Option<u8>) {
-    crate::projection::project_battery_menu(doc, &power(cpu_percent), 268.0)
+    crate::projection::project_battery_menu(doc, &power(cpu_percent), 260.0)
         .expect("battery menu projects");
 }
 
@@ -222,6 +224,6 @@ fn battery_artifact_decodes_and_projects_on_the_real_document() {
     document
         .visible("battery-popup", true)
         .expect("battery root must resolve");
-    crate::projection::project_battery_menu(&mut document, &power(Some(12)), 268.0)
+    crate::projection::project_battery_menu(&mut document, &power(Some(12)), 260.0)
         .expect("battery menu projects on the compiled document");
 }

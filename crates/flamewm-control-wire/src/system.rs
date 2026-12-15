@@ -44,6 +44,14 @@ pub(crate) fn wifi_profile_snapshot(
 pub(crate) fn access_point_wire_value(point: &NetworkAccessPointSnapshot) -> WireValue {
     let mut item = WireDict::new();
     item.insert("path".to_owned(), WireValue::String(point.path.clone()));
+    item.insert(
+        "devicePath".to_owned(),
+        WireValue::String(point.device_path.clone()),
+    );
+    item.insert(
+        "interface".to_owned(),
+        WireValue::String(point.interface.clone()),
+    );
     item.insert("ssid".to_owned(), WireValue::String(point.ssid.clone()));
     item.insert(
         "strength".to_owned(),
@@ -127,12 +135,18 @@ pub(crate) fn access_point_snapshot(
 ) -> Result<NetworkAccessPointSnapshot, ControlError> {
     let dict = required_dict(value, "accessPoint")?;
     let strength = dict_u32(dict, "strength")?;
+    let ssid = dict_string(dict, "ssid")?.to_owned();
+    let ssid_bytes = ssid.as_bytes().to_vec();
     Ok(NetworkAccessPointSnapshot {
         path: dict_string(dict, "path")?.to_owned(),
-        ssid: dict_string(dict, "ssid")?.to_owned(),
+        device_path: optional_string(dict, "devicePath")?.unwrap_or_default(),
+        interface: optional_string(dict, "interface")?.unwrap_or_default(),
+        ssid,
+        ssid_bytes,
         strength_percent: u8::try_from(strength)
             .map_err(|_| invalid("access point strength exceeds u8"))?,
         secured: dict_bool(dict, "secured")?,
+        security: flamewm_api::system::NetworkSecurity::default(),
         known: dict_bool(dict, "known")?,
     })
 }
@@ -167,6 +181,14 @@ pub(crate) fn power_snapshot(dict: &WireDict) -> Result<PowerSnapshot, ControlEr
         .get("powerRateMilliwatts")
         .map(|_| dict_u32(dict, "powerRateMilliwatts"))
         .transpose()?;
+    let time_to_empty_secs = dict
+        .get("powerTimeToEmptySecs")
+        .map(|_| dict_u32(dict, "powerTimeToEmptySecs"))
+        .transpose()?;
+    let time_to_full_secs = dict
+        .get("powerTimeToFullSecs")
+        .map(|_| dict_u32(dict, "powerTimeToFullSecs"))
+        .transpose()?;
     Ok(PowerSnapshot {
         available: parse_availability(dict_string(dict, "powerAvailability")?)?,
         present: dict_bool(dict, "powerPresent")?,
@@ -174,6 +196,8 @@ pub(crate) fn power_snapshot(dict: &WireDict) -> Result<PowerSnapshot, ControlEr
         state: parse_power_state(dict_string(dict, "powerState")?)?,
         cpu_percent,
         power_rate_mw,
+        time_to_empty_secs,
+        time_to_full_secs,
     })
 }
 
@@ -217,24 +241,40 @@ pub(crate) fn bluetooth_snapshot(
         .filter(|record| !record.is_empty())
         .map(|record| {
             let fields: Vec<&str> = record.split('\t').collect();
-            let [path, address, name, paired, trusted, connected] = fields.as_slice() else {
-                return Err(invalid("bluetooth device record"));
+            let (path, address, name, paired, trusted, connected, adapter) = match fields.as_slice()
+            {
+                [path, address, name, paired, trusted, connected] => {
+                    (*path, *address, *name, *paired, *trusted, *connected, "")
+                }
+                [path, address, name, paired, trusted, connected, adapter] => (
+                    *path, *address, *name, *paired, *trusted, *connected, *adapter,
+                ),
+                _ => return Err(invalid("bluetooth device record")),
             };
             Ok(BluetoothDevice {
-                path: (*path).to_owned(),
-                address: (*address).to_owned(),
-                name: (*name).to_owned(),
-                paired: *paired == "1",
-                trusted: *trusted == "1",
-                connected: *connected == "1",
+                path: path.to_owned(),
+                adapter: adapter.to_owned(),
+                address: address.to_owned(),
+                name: name.to_owned(),
+                paired: paired == "1",
+                trusted: trusted == "1",
+                connected: connected == "1",
             })
         })
         .collect::<Result<Vec<_>, ControlError>>()?;
     Ok(flamewm_api::system::BluetoothSnapshot {
+        adapter_path: match dict.get("bluetoothAdapterPath") {
+            Some(value) => required_string(value, "bluetoothAdapterPath")?.to_owned(),
+            None => String::new(),
+        },
         available: dict_bool(dict, "bluetoothAvailable")?,
         powered: dict_bool(dict, "bluetoothPowered")?,
         blocked: match dict.get("bluetoothBlocked") {
             Some(value) => required_bool(value, "bluetoothBlocked")?,
+            None => false,
+        },
+        discovering: match dict.get("bluetoothDiscovering") {
+            Some(value) => required_bool(value, "bluetoothDiscovering")?,
             None => false,
         },
         devices,
@@ -254,11 +294,26 @@ pub(crate) fn system_snapshot(dict: &WireDict) -> Result<SystemSnapshot, Control
             strength_percent: u8::try_from(strength)
                 .map_err(|_| invalid("network strength exceeds u8"))?,
             wifi_enabled: dict_bool(dict, "wifiEnabled")?,
+            // Optional for older peers: unknown hardware state is not a fabricated block.
+            wifi_hardware_enabled: match dict.get("wifiHardwareEnabled") {
+                Some(value) => required_bool(value, "wifiHardwareEnabled")?,
+                None => true,
+            },
+            // Optional for older peers: absent means no unconfirmed Wi-Fi write.
+            wifi_pending: match dict.get("wifiPending") {
+                Some(value) => Some(required_bool(value, "wifiPending")?),
+                None => None,
+            },
             networking_enabled: dict_bool(dict, "networkingEnabled")?,
             active_path: dict_string(dict, "networkActivePath")?.to_owned(),
             // Optional for older peers that predate this key: absent means no connected AP.
             active_access_point_path: match dict.get("networkActiveAccessPointPath") {
                 Some(value) => required_string(value, "networkActiveAccessPointPath")?.to_owned(),
+                None => String::new(),
+            },
+            // Optional for older peers: absent means the wireless interface is unknown.
+            interface: match dict.get("networkInterface") {
+                Some(value) => required_string(value, "networkInterface")?.to_owned(),
                 None => String::new(),
             },
             access_points: dict_value(dict, "accessPoints").and_then(|value| {

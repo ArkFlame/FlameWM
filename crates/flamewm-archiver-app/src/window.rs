@@ -185,7 +185,7 @@ fn listing_state_for(archive: Option<&Path>) -> Option<(usize, bool)> {
     LISTING_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .filter(|state| state.archive.as_deref() == archive)
+            .filter(|state| archive == Some(state.archive.as_path()))
             .map(|state| (state.total, state.loading))
     })
 }
@@ -204,7 +204,7 @@ fn listing_failed_for(archive: Option<&Path>) -> bool {
     LISTING_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|state| state.archive.as_deref() == archive && state.failed)
+            .is_some_and(|state| archive == Some(state.archive.as_path()) && state.failed)
     })
 }
 

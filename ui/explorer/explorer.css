@@ -119,18 +119,18 @@ button:active { background:var(--pressed-fill); }
 .openwith-header { height:92px; padding:14px 16px; display:flex; flex-direction:column; gap:5px; }
 .openwith-title { font-size:16px; color:var(--text); }
 .openwith-hint { font-size:11px; color:var(--muted); }
-.openwith-section { font-size:10px; letter-spacing:0.04em; text-transform:uppercase; color:var(--muted); }
+.openwith-section { font-size:10px; color:var(--muted); }
 .openwith-apps { height:314px; padding:8px 12px; display:flex; flex-direction:column; gap:2px; overflow:hidden; }
 .openwith-choice { justify-content:flex-start; width:100%; height:40px; padding-left:12px; padding-right:10px; gap:10px; display:flex; align-items:center; white-space:nowrap; overflow:hidden; border-radius:5px; }
 .openwith-choice:hover { background:var(--hover-fill); }
-.openwith-choice:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-.openwith-icon { width:24px; height:24px; flex-grow:0; flex-shrink:0; }
+.openwith-choice:focus-visible { border:2px solid var(--accent); }
+.openwith-icon { width:24px; height:24px; min-width:24px; min-height:24px; flex-grow:0; }
 .openwith-text { flex-grow:1; min-width:0; overflow:hidden; display:flex; flex-direction:column; gap:1px; }
 .openwith-label { min-width:0; overflow:hidden; color:var(--text); }
 .openwith-sub { min-width:0; overflow:hidden; font-size:11px; color:var(--muted); }
-.openwith-badge { flex-grow:0; flex-shrink:0; font-size:10px; color:var(--text); background:var(--accent); padding:2px 7px; border-radius:999px; }
+.openwith-badge { flex-grow:0; white-space:nowrap; font-size:10px; color:var(--text); background:var(--accent); padding:2px 7px; border-radius:999px; }
 .openwith-pages { height:35px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding:0 14px; }
-.openwith-actions { height:85px; margin-top:auto; padding:9px 12px; display:flex; flex-direction:row; align-items:center; justify-content:flex-end; gap:6px; background:var(--menu); border-top:1px solid var(--line); }
+.openwith-actions { height:85px; padding:9px 12px; display:flex; flex-direction:row; align-items:center; justify-content:flex-end; gap:6px; background:var(--menu); }
 .openwith-small { height:31px; padding:0 11px; border-radius:6px; }
 .openwith-secondary { height:31px; padding:0 12px; border-radius:6px; color:var(--text); background:var(--hover-fill); border:1px solid var(--line); }
 .convert-dialog { position:absolute; left:0; top:0; width:300px; background:var(--menu); border:1px solid var(--line); border-radius:10px; display:flex; flex-direction:column; overflow:hidden; }

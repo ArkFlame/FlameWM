@@ -166,6 +166,8 @@ fn power_snapshot(
         state,
         cpu_percent: None,
         power_rate_mw: None,
+        time_to_empty_secs: None,
+        time_to_full_secs: None,
     }
 }
 
@@ -535,9 +537,9 @@ fn battery_menu_shows_exactly_one_glyph_on_real_artifact() {
         let power = power_snapshot(ServiceAvailability::Available, true, percent, state);
         let mut document = flamewm_ui_x11::decode_document(BATTERY_ARTIFACT)
             .expect("battery artifact must decode");
-        project_battery_menu(&mut document, &power, 268.0).expect("battery menu projects");
+        project_battery_menu(&mut document, &power, 260.0).expect("battery menu projects");
         assert_eq!(
-            lit_ids(&document, &ids, (300.0, 132.0)),
+            lit_ids(&document, &ids, (300.0, 184.0)),
             vec![expected],
             "{percent}% {state:?}"
         );

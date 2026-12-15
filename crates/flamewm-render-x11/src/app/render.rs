@@ -432,7 +432,7 @@ impl X11App {
                 {
                     return None;
                 }
-                let mut region = None;
+                let mut region: Option<PixelRegion> = None;
                 // Exact old/new bounds from the changed spans only, collected in the same walk
                 // as the bounding region: the caller must not re-diff both full command lists
                 // on every hover just to recover these strips. `exact` falls back to that

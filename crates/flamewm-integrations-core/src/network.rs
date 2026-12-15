@@ -13,6 +13,8 @@ pub struct AccessPoint {
     pub path: String,
     /// Object path of the wireless device that reported this access point.
     pub device_path: String,
+    /// Interface name of the reporting device; empty when unknown.
+    pub interface: String,
     pub ssid: String,
     /// Raw SSID bytes: identity, never rendered directly.
     pub ssid_bytes: Vec<u8>,
@@ -174,6 +176,7 @@ impl NetworkController {
             .map(|ap| NetworkAccessPointSnapshot {
                 path: ap.path.clone(),
                 device_path: ap.device_path.clone(),
+                interface: ap.interface.clone(),
                 ssid: ap.ssid.clone(),
                 ssid_bytes: ap.ssid_bytes.clone(),
                 strength_percent: ap.strength_percent.min(100),
@@ -471,6 +474,7 @@ mod tests {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/secure".to_owned(),
                     device_path: "/nm/dev/0".to_owned(),
+                    interface: "wlan0".to_owned(),
                     ssid: "Secure".to_owned(),
                     ssid_bytes: b"Secure".to_vec(),
                     strength_percent: 80,
@@ -512,6 +516,7 @@ mod tests {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/1".to_owned(),
                     device_path: "/nm/dev/0".to_owned(),
+                    interface: "wlan0".to_owned(),
                     ssid: "FlameNet".to_owned(),
                     ssid_bytes: b"FlameNet".to_vec(),
                     strength_percent: 140,
@@ -547,6 +552,7 @@ mod tests {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/open".to_owned(),
                     device_path: "/nm/dev/0".to_owned(),
+                    interface: "wlan0".to_owned(),
                     ssid: "Open".to_owned(),
                     ssid_bytes: b"Open".to_vec(),
                     strength_percent: 50,
@@ -576,6 +582,7 @@ mod tests {
                 visible_access_points: vec![AccessPoint {
                     path: "/ap/secure".to_owned(),
                     device_path: "/nm/dev/0".to_owned(),
+                    interface: "wlan0".to_owned(),
                     ssid: "Secure".to_owned(),
                     ssid_bytes: b"Secure".to_vec(),
                     strength_percent: 80,

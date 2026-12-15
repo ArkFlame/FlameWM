@@ -329,7 +329,7 @@ pub fn visible_rows(
         scroll_offset,
     );
     let shown = last.saturating_sub(first).min(AUDIO_POPUP_ROWS);
-    let rows = match tab {
+    let rows: Vec<RowSource> = match tab {
         AudioTab::Applications => snapshot
             .streams()
             .iter()
@@ -453,6 +453,61 @@ pub fn system_action_for_row(
         AudioTarget::Stream { id }
     };
     volume_action(snapshot, target, percent, muted)
+}
+
+/// Volume target and percent carried by a held drag write, if it is one.
+#[must_use]
+pub fn pending_volume(request: &ControlRequest) -> Option<(AudioTarget, u8)> {
+    match request {
+        ControlRequest::SystemAction {
+            action: SystemAction::SetVolume(action),
+            ..
+        } => Some((action.target, action.percent)),
+        _ => None,
+    }
+}
+
+/// Confirmed volume percent for `target`, if that row is present in `audio`.
+#[must_use]
+pub fn target_volume(audio: &AudioSnapshot, target: AudioTarget) -> Option<u8> {
+    match target {
+        AudioTarget::Endpoint { id, kind } => audio
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id && endpoint.kind == kind)
+            .map(|endpoint| endpoint.volume_percent),
+        AudioTarget::Stream { id } => audio
+            .streams
+            .iter()
+            .find(|stream| stream.id == id)
+            .map(|stream| stream.volume_percent),
+    }
+}
+
+/// Copy of `audio` with only `target`'s volume replaced by `percent`: the drag's
+/// optimistic projection. Mute and every other field stay confirmed, and the result is
+/// `None` when the target is no longer in the snapshot, so no row is invented.
+#[must_use]
+pub fn optimistic_volume(
+    audio: &AudioSnapshot,
+    target: AudioTarget,
+    percent: u8,
+) -> Option<AudioSnapshot> {
+    let mut audio = audio.clone();
+    match target {
+        AudioTarget::Endpoint { id, kind } => {
+            let endpoint = audio
+                .endpoints
+                .iter_mut()
+                .find(|endpoint| endpoint.id == id && endpoint.kind == kind)?;
+            endpoint.volume_percent = percent;
+        }
+        AudioTarget::Stream { id } => {
+            let stream = audio.streams.iter_mut().find(|stream| stream.id == id)?;
+            stream.volume_percent = percent;
+        }
+    }
+    Some(audio)
 }
 
 /// Revision- and generation-fenced volume/mute request for a resolved target.

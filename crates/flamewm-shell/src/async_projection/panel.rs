@@ -118,11 +118,11 @@ fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>)
 /// panel are skipped by that walk too). `retained` maps a record key to its
 /// document's retained tray state, if any. This lets a tray-only tick skip
 /// the document walk entirely; a missing or unequal state forces the walk.
-pub(crate) fn tray_scope_unchanged<K>(
+pub(crate) fn tray_scope_unchanged<'a, K>(
     snapshot: &ShellSnapshot,
     records: &[(K, flamewm_api::OutputId)],
     items: TaskbarItems,
-    retained: impl Fn(&K) -> Option<&crate::projection::TrayState>,
+    retained: impl Fn(&K) -> Option<&'a crate::projection::TrayState>,
 ) -> bool {
     records.iter().all(|(key, output_id)| {
         let Some(output) = snapshot
@@ -855,6 +855,8 @@ mod tests {
             state: PowerState::Discharging,
             cpu_percent: None,
             power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
         };
         let changed = ChangedDomains {
             system: true,
@@ -1026,6 +1028,8 @@ mod tests {
             state: PowerState::Discharging,
             cpu_percent: None,
             power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
         };
         let items = TaskbarItems::default();
         let mut doc = FakeDoc::default();

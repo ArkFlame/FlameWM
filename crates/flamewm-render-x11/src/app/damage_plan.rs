@@ -7,7 +7,6 @@
 //! Xft has no XRender clip, so region text is cropped by hand, and a stale region leaves partial
 //! windows and leftover overlays. Turning it on by default regressed terminal updates.
 
-#[cfg(test)]
 use flamewm_render_core::SurfaceDamage;
 use flamewm_render_core::lower::{intersect, node_backdrop_clip, scale_rect, stack_bounds};
 use flamewm_render_core::{
@@ -2268,6 +2267,7 @@ mod region_tests {
             translucent: true,
             interaction_only: true,
             full_latched: true,
+            cache_valid: false,
             base_valid: true,
         };
         assert_eq!(plan_region_paint(input), RedrawPlan::Full);
@@ -2520,6 +2520,7 @@ mod region_tests {
             translucent: region_translucent(false, false, true, true),
             interaction_only: true,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         let RedrawPlan::Region(region) = plan_region_paint(input) else {
@@ -2547,6 +2548,7 @@ mod region_tests {
             translucent: region_translucent(false, false, true, false),
             interaction_only: true,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         assert_eq!(plan_region_paint(input), RedrawPlan::Full);
@@ -2581,6 +2583,7 @@ mod region_tests {
             translucent: true,
             interaction_only: true,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         assert_eq!(plan_region_paint(input), RedrawPlan::Skip);
@@ -2620,6 +2623,7 @@ mod region_tests {
             translucent: true,
             interaction_only: false,
             full_latched: false,
+            cache_valid: false,
             base_valid,
         }
     }
@@ -2863,6 +2867,7 @@ mod region_tests {
                 translucent: true,
                 interaction_only: true,
                 full_latched: false,
+                cache_valid: false,
                 base_valid: true,
             }),
             RedrawPlan::Region(command_bounds(&new[1], VIEW).expect("added command bounds"))
@@ -3060,6 +3065,7 @@ mod region_tests {
             translucent,
             interaction_only: false,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         assert!(
@@ -3950,6 +3956,7 @@ mod tests {
             translucent: true,
             interaction_only: false,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         assert!(
@@ -3978,6 +3985,7 @@ mod tests {
             translucent: true,
             interaction_only: false,
             full_latched: false,
+            cache_valid: false,
             base_valid: true,
         };
         assert!(matches!(plan_region_paint(base), RedrawPlan::Region(_)));

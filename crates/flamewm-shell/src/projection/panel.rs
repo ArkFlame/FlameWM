@@ -1038,7 +1038,7 @@ pub(crate) fn task_slot_capacity_for_panel(
 /// Cells for a bar of `length_px` device px; the output's shell scale maps it to CSS px first.
 pub(crate) fn task_slot_capacity_for_length(length_px: i32, scale_percent: u16) -> usize {
     let effective_percent = u32::from(effective_scale_percent(scale_percent));
-    let css = length_px as f32 * 100.0 / f32::from(effective_percent);
+    let css = length_px as f32 * 100.0 / effective_percent as f32;
     let cells = (css - scaled(TASK_CHROME_RESERVED_PX)) / scaled(TASK_SLOT_WIDTH);
     (cells.max(0.0) as usize).min(TASK_CELL_CAPACITY_MAX)
 }
@@ -1541,7 +1541,7 @@ fn apply_wifi_tray_image(
     // is the needed edge clamped by that cap, so `target.clamp(64, 256)`
     // recovers it (64 whenever the needed edge is at most 64).
     let cap = target.clamp(64, 256);
-    let raster = WIFI_TRAY_CACHE.with(|cache| {
+    let raster: Result<_, String> = WIFI_TRAY_CACHE.with(|cache| {
         let hit = match cache.borrow().as_ref() {
             Some((cached, cached_target, width, height, pixels))
                 if *cached == source && *cached_target == target =>
@@ -1557,9 +1557,9 @@ fn apply_wifi_tray_image(
             .map_err(|error| format!("wifi tray icon {source}: {error}"))?;
         // Fit the natural aspect inside the square target so the longest edge
         // lands exactly on it, as the square tray rect expects.
-        let longest = f32::from(natural_width.max(natural_height).max(1));
+        let longest = natural_width.max(natural_height).max(1) as f32;
         let fit = |natural: u32| {
-            ((f32::from(natural) * f32::from(target) / longest).round() as u32).clamp(1, cap)
+            ((natural as f32 * target as f32 / longest).round() as u32).clamp(1, cap)
         };
         let (width, height) = (fit(natural_width), fit(natural_height));
         let rendered = if flamewm_image_core::svg::uses_current_color_scheme(bytes) {

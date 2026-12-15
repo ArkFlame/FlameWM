@@ -58,8 +58,7 @@ impl Recents {
             return Self::default();
         };
         let mut bytes = Vec::new();
-        if file
-            .by_ref()
+        if Read::by_ref(&mut file)
             .take(MAX_RECENTS_BYTES + 1)
             .read_to_end(&mut bytes)
             .is_err()

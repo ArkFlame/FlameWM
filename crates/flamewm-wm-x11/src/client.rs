@@ -243,7 +243,7 @@ mod tests {
             minimized: false,
             sticky: false,
             ignore_unmap: 0,
-            frame_mapped: false,
+            frame_map: FrameMap::Unmapped,
             kind: WindowKind::Normal,
             hover_control: None,
             decoration: Decoration::Server,

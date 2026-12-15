@@ -18,14 +18,17 @@ pub fn project_bluetooth(
             Shown::Failed(reason) => (reason.as_str(), "OK"),
             _ => unreachable!(),
         };
-        document.text("bluetooth-message", message)?;
-        document.text("bluetooth-status", "")?;
-        document.text("bluetooth-details", "")?;
-        document.text("bluetooth-label", "")?;
-        document.text("bluetooth-entry", "")?;
-        document.text("bluetooth-error", dialog.error().unwrap_or_default())?;
-        document.text("bluetooth-accept", accept)?;
-        document.text("bluetooth-reject", "Cancel")?;
+        document.text("bluetooth-message", message.to_owned())?;
+        document.text("bluetooth-status", String::new())?;
+        document.text("bluetooth-details", String::new())?;
+        document.text("bluetooth-label", String::new())?;
+        document.text("bluetooth-entry", String::new())?;
+        document.text(
+            "bluetooth-error",
+            dialog.error().unwrap_or_default().to_owned(),
+        )?;
+        document.text("bluetooth-accept", accept.to_owned())?;
+        document.text("bluetooth-reject", "Cancel".to_owned())?;
         for id in BUTTON_IDS {
             document.border_clear(id)?;
         }
@@ -48,7 +51,8 @@ pub fn project_bluetooth(
             PairingState::EnterPin => "Enter PIN or passkey",
             PairingState::Failed(_) => "Failed",
             PairingState::Cancelled => "Cancelled",
-        },
+        }
+        .to_owned(),
     )?;
     document.text("bluetooth-details", card.details)?;
     document.text("bluetooth-label", card.entry.to_owned())?;

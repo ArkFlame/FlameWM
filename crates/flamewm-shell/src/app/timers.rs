@@ -486,9 +486,6 @@ impl ShellLoop {
                     let clock = self.clock_display_cached();
                     let date = (now.year(), now.month() as u8, now.day() as u8);
                     let date_changed = self.date_tracker.date_changed(date);
-                    if date_changed {
-                        self.local_date = date;
-                    }
                     // The date text changes at midnight, and a forced tick re-applies the
                     // configured date visibility; every other tick writes only the time, so
                     // seconds mode does not format the unchanged date string once per second.

@@ -201,7 +201,7 @@ impl Watcher {
                 }
                 true
             }
-            Err(error) if error.raw_os_error() == Some(28) => {
+            Err(error) if error.raw_os_error() == 28 => {
                 // ENOSPC (`max_user_watches`): resync instead of silently
                 // freezing this subtree until an unrelated rebuild.
                 if !self.watch_warned {
@@ -303,7 +303,7 @@ impl Watcher {
                     }
                 }
                 Err(error) => {
-                    if error.raw_os_error() == Some(28) {
+                    if error.raw_os_error() == 28 {
                         self.schedule_rebuild();
                     }
                 }
@@ -467,7 +467,7 @@ impl Watcher {
                 self.schedule_rebuild();
                 continue;
             };
-            if beneath(path, &trees, false) {
+            if beneath(&path, &trees, false) {
                 continue;
             }
             let Some(depth) = depth(&path, roots).filter(|&depth| depth <= index::MAX_DEPTH) else {
@@ -491,7 +491,11 @@ impl Watcher {
         let mut room = if scans.is_empty() {
             0
         } else {
-            shared.read().scan_room(&removals, &upserts)
+            let removal_refs: Vec<(&str, bool)> = removals
+                .iter()
+                .map(|(path, tree)| (path.as_str(), *tree))
+                .collect();
+            shared.read().scan_room(&removal_refs, &upserts)
         };
         for (path, depth) in scans {
             let (entries, limited) = index::walk_entries(&[path], room, depth, deadline, |dir| {
@@ -509,9 +513,9 @@ impl Watcher {
         index.truncated |= truncated;
         for (path, tree) in removals {
             changed |= if tree {
-                index.remove_tree(path)
+                index.remove_tree(&path)
             } else {
-                index.remove(path)
+                index.remove(&path)
             };
         }
         for entry in upserts {
@@ -805,7 +809,7 @@ mod tests {
 
     #[test]
     fn subtree_check_matches_whole_components_only() {
-        let roots: HashSet<&str> = ["/home/a/proj"].into_iter().collect();
+        let roots: HashSet<PathBuf> = [PathBuf::from("/home/a/proj")].into_iter().collect();
         assert!(beneath(Path::new("/home/a/proj"), &roots, true));
         assert!(!beneath(Path::new("/home/a/proj"), &roots, false));
         assert!(beneath(

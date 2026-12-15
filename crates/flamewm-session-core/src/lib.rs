@@ -190,11 +190,11 @@ pub(crate) struct ProbeEntry<K, V> {
     checked_at: Instant,
 }
 
-pub(crate) fn probe_fresh<K: PartialEq, V>(
-    entry: &Option<ProbeEntry<K, V>>,
+pub(crate) fn probe_fresh<'a, K: PartialEq, V>(
+    entry: &'a Option<ProbeEntry<K, V>>,
     key: &K,
     now: Instant,
-) -> Option<&V> {
+) -> Option<&'a V> {
     entry
         .as_ref()
         .filter(|entry| {

@@ -74,7 +74,7 @@ pub(crate) fn open_request(
         let rolled_back = match runtime.hide_now(surface) {
             Ok(()) => true,
             Err(close_error) => {
-                eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");
+                eprintln!("flamewm-quick-control: popup rollback close failed: {close_error:?}");
                 false
             }
         };
@@ -110,7 +110,7 @@ pub(crate) fn open_request(
             Ok(()) => match runtime.hide_now(surface) {
                 Ok(()) => true,
                 Err(close_error) => {
-                    eprintln!("flamewm-quick-control: popup rollback hide failed: {close_error}");
+                    eprintln!("flamewm-quick-control: popup rollback hide failed: {close_error:?}");
                     false
                 }
             },

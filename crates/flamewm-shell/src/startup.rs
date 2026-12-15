@@ -2,6 +2,7 @@ use super::notification_host::{
     bus_retry_delay, NotificationHost, BUS_RETRY_INTERVAL, STARTUP_HEAP_TRIM_DELAY,
 };
 use super::*;
+use std::cell::Cell;
 
 /// Reconnect policy for the launch-feedback X observer. A lost or refused connection is retried
 /// with doubling delays. The observer stops for the rest of the session only after
@@ -810,7 +811,7 @@ pub(super) fn execute() -> Result<(), String> {
     let mut volume_tooltip_projected = None;
     let mut battery_tooltip_projected = None;
     let mut bluetooth_tooltip_projected = None;
-    let mut network_tooltip_projected = None;
+    let mut network_tooltip_projected: Option<(flamewm_api::system::NetworkKind, String)> = None;
     let run_result = run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
@@ -1348,7 +1349,7 @@ mod bus_retry_link_tests {
 fn arm_bus_retry(
     reactor: &flamewm_reactor::ReactorHandle,
     state: Rc<RefCell<ShellLoop>>,
-    wake_writer: &BusRetryWakeWriter,
+    wake_writer: &Rc<BusRetryWakeWriter>,
     timed_out: bool,
 ) -> Result<(), String> {
     arm_bus_retry_attempt(reactor, state, 0, timed_out, wake_writer)
@@ -1452,7 +1453,7 @@ fn register_bus_retry_wake(
 fn arm_or_spawn_bus_retry_fallback(
     reactor: &flamewm_reactor::ReactorHandle,
     state: Rc<RefCell<ShellLoop>>,
-    wake_writer: &BusRetryWakeWriter,
+    wake_writer: &Rc<BusRetryWakeWriter>,
     attempt: u32,
 ) {
     if let Err(error) = arm_bus_retry_attempt(reactor, state, attempt, false, wake_writer) {
@@ -1497,7 +1498,7 @@ fn arm_bus_retry_attempt(
     state: Rc<RefCell<ShellLoop>>,
     attempt: u32,
     fast: bool,
-    wake_writer: &BusRetryWakeWriter,
+    wake_writer: &Rc<BusRetryWakeWriter>,
 ) -> Result<(), String> {
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(&state);
@@ -1543,7 +1544,7 @@ fn attach_control_bus_async(
     reactor: &flamewm_reactor::ReactorHandle,
     attempt: u32,
     fast: bool,
-    wake_writer: &BusRetryWakeWriter,
+    wake_writer: &Rc<BusRetryWakeWriter>,
 ) -> Result<(), String> {
     let signal_client = ControlSignalClient::connect(BusKind::Session)
         .map_err(|error| format!("subscribe control signals: {error}"))?;
@@ -1659,7 +1660,7 @@ fn register_signal_source(
     reactor: &flamewm_reactor::ReactorHandle,
     state: &Rc<RefCell<ShellLoop>>,
     client: ControlSignalClient,
-    wake_writer: &BusRetryWakeWriter,
+    wake_writer: &Rc<BusRetryWakeWriter>,
 ) -> Result<(), String> {
     // The source's closure owns the client through `slot`. The reactor never owns the fd, so the
     // client must outlive the registration. On failure the client stays in the slot through the

@@ -671,10 +671,10 @@ fn reads_samples_with_needs(widget: &Widget, needs: CustomNeeds) -> bool {
 /// Proof obligation (unbuilt, no pure test yet): the samples-only path redraws exactly these
 /// slots, so every card that `sync_card_content` derives from `Samples` must satisfy
 /// `reads_samples`. Adding a sample-reading kind or placeholder requires updating `reads_samples`.
-fn sample_slots_with_needs(
-    widgets: &[Widget],
-    needs: &[CustomNeedsEntry],
-) -> impl Iterator<Item = usize> + '_ {
+fn sample_slots_with_needs<'a>(
+    widgets: &'a [Widget],
+    needs: &'a [CustomNeedsEntry],
+) -> impl Iterator<Item = usize> + 'a {
     widgets
         .iter()
         .take(MAX_WIDGETS)

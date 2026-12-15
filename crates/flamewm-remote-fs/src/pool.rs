@@ -60,7 +60,7 @@ impl<C: Connector> Pool<C> {
     /// a dead share: queued jobs exit before connecting, and a cancel raised mid-handshake fails
     /// with [`Error::Cancelled`] rather than timing out. One attempt only; no retries here.
     pub fn ensure_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> Result<(), Error> {
-        self.ensure_at(key, cancel, Instant::now())
+        self.ensure_at_cancelled(key, cancel, Instant::now())
     }
 
     fn ensure_at(&self, key: &ConnKey, now: Instant) -> Result<(), Error> {

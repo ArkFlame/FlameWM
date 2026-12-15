@@ -591,7 +591,7 @@ impl ShellLoop {
                 match shared
                     .refresh_if_dirs_changed(flamewm_applications::cached_application_dirs())
                 {
-                    Ok(()) => self.dock_stage.catalog_refresh_error = None,
+                    Ok(_) => self.dock_stage.catalog_refresh_error = None,
                     Err(error) => {
                         // Log once per distinct error (see `catalog_refresh_error`): this
                         // attempt recurs every `CATALOG_REFRESH_INTERVAL` while enabled, unlike

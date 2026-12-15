@@ -294,7 +294,7 @@ fn is_env_assignment(token: &str) -> bool {
 fn read_mimeapps() -> Vec<Option<String>> {
     mimeapps_search_paths()
         .iter()
-        .map(read_mimeapps_file)
+        .map(|path| read_mimeapps_file(path))
         .collect()
 }
 
@@ -356,10 +356,11 @@ impl DirectorySpawner for SystemSpawner {
         options
             .extra_args
             .push(directory.to_string_lossy().into_owned());
-        // Same in-flight owner as the other launch paths: a folder open for an app that is
-        // already launching is coalesced instead of starting a second process.
+        // Same in-flight owner as the other launch paths, keyed by the folder being opened:
+        // a repeat open of this folder for an app already launching is coalesced, while a
+        // different folder is an independent user action.
         super::shared_application_catalog()
-            .launch_coalesced(&app, || catalog.launch(&app, &options))
+            .launch_coalesced_target(&app, directory, || catalog.launch(&app, &options))
             .unwrap_or(Ok(()))
     }
 }

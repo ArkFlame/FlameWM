@@ -85,6 +85,7 @@ impl ShellLoop {
             flamewm_ui_x11::SurfaceHandle,
             u32,
             [u32; crate::projection::PanelView::TASK_SLOT_IDS.len()],
+            u32,
         )> = {
             let snapshot = self.shell.snapshot();
             self.surfaces
@@ -97,6 +98,11 @@ impl ShellLoop {
                         .iter()
                         .find(|output| output.id == output_id);
                     let fallback = projection::task_icon_device_px(output);
+                    let tray_edge = flamewm_shell::tray_host::icon_device_px(
+                        flamewm_shell::runtime::panel_ui_scale(
+                            output.map_or(100, |output| output.shell_scale_percent),
+                        ),
+                    );
                     let mut edges = self.task_icon_caches.get(&handle).map_or(
                         [0; crate::projection::PanelView::TASK_SLOT_IDS.len()],
                         |cache| cache.icon_edges,
@@ -120,7 +126,7 @@ impl ShellLoop {
                     if let Some(cache) = self.task_icon_caches.get_mut(&handle) {
                         cache.icon_edges = edges;
                     }
-                    (handle, fallback, edges)
+                    (handle, fallback, edges, tray_edge)
                 })
                 .collect()
         };
@@ -149,7 +155,7 @@ impl ShellLoop {
             };
             match surface {
                 DependentSurface::Panel => {
-                    for (handle, task_edge, slot_edges) in &panel_edges {
+                    for (handle, task_edge, slot_edges, tray_edge) in &panel_edges {
                         // Tray slots project at the tray edge, not the task-slot edge.
                         // Task slots gate on their own snapped per-slot edge.
                         // The `_` arm is unreachable: `dependent_surface` routes only
@@ -158,7 +164,7 @@ impl ShellLoop {
                         // It keeps the task edge only as a safe fallback if a new
                         // panel target is ever added without its own edge.
                         let edge = match res.target {
-                            IconTarget::TraySlot(_) => flamewm_shell::tray_host::icon_device_px(),
+                            IconTarget::TraySlot(_) => *tray_edge,
                             IconTarget::TaskSlot(slot) => slot_edges
                                 .get(usize::from(slot))
                                 .copied()

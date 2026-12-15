@@ -147,7 +147,7 @@ fn create_inner(
 ///
 /// Kept for callers that need the slice (`edit`, `sevenz`); `create_inner` streams instead.
 pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
-    let walk = Walk::new(inputs)?;
+    let mut walk = Walk::new(inputs)?;
     let sources = walk.by_ref().collect::<Result<Vec<_>>>()?;
     Ok((sources, walk.skipped))
 }
@@ -170,7 +170,7 @@ pub(crate) struct InputTotals {
 /// declaration order, depth-first, children ascending, symlinks and special nodes counted as
 /// skipped and never followed.
 pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
-    let walk = Walk::new(inputs)?;
+    let mut walk = Walk::new(inputs)?;
     let mut totals = InputTotals {
         bytes: 0,
         entries: 0,

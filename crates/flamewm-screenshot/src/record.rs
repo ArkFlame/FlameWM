@@ -664,6 +664,9 @@ impl FrameSource for ScreencopyFrames {
         Ok(self
             .session
             .capture_region_until(stop, self.rect, self.size)?
+            // The session reports a per-frame failure inside the option: surface it as the
+            // frame error instead of treating it as "no frame".
+            .transpose()?
             .map(|mut image| {
                 image.captured_at = Instant::now();
                 image

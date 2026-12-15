@@ -57,7 +57,7 @@ pub(super) fn show_slot_overlay(
         let col = (index % WIDGET_OVERLAY_COLS) as i32;
         let row = (index / WIDGET_OVERLAY_COLS) as i32;
         if col < metrics.cols && row < metrics.rows {
-            let rect = metrics.rect_of(Placement::left(col, row, Span::SINGLE));
+            let rect = metrics.rect_of(Placement::left(col, row, widget_grid::Span::SINGLE));
             document.position(id, rect.x as f32, rect.y as f32)?;
             document.size(id, rect.width as f32, rect.height as f32)?;
             document.visible(id, true)?;

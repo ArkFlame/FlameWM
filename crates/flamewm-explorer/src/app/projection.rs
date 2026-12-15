@@ -1917,7 +1917,7 @@ impl ExplorerApp {
     fn dispatch_chooser_icon(
         &self,
         chooser: &OpenWithChooser,
-        request: crate::mime::ChoiceIconRequest,
+        request: crate::entry::mime::ChoiceIconRequest,
     ) {
         let sent = self
             .chooser_tx
@@ -2055,9 +2055,9 @@ impl ExplorerApp {
                         doc.text(&slot_ids.sub, sub.to_owned())?;
                     }
                     let badge = match choice.group() {
-                        crate::mime::ChoiceGroup::Default => Some("Default"),
-                        crate::mime::ChoiceGroup::Suggested => None,
-                        crate::mime::ChoiceGroup::More => Some("More apps"),
+                        crate::entry::mime::ChoiceGroup::Default => Some("Default"),
+                        crate::entry::mime::ChoiceGroup::Suggested => None,
+                        crate::entry::mime::ChoiceGroup::More => Some("More apps"),
                     };
                     doc.visible(&slot_ids.badge, badge.is_some())?;
                     if let Some(badge) = badge {
@@ -2068,7 +2068,7 @@ impl ExplorerApp {
                     // thread: a cold row is queued on the existing chooser worker
                     // and hidden until its generation-fenced result arrives.
                     match chooser.icon_state(*index) {
-                        crate::mime::ChoiceIconState::Ready(Some(icon)) => {
+                        crate::entry::mime::ChoiceIconState::Ready(Some(icon)) => {
                             // Rows bind their icon by application id, so a slot reused for another app rebinds on change.
                             // A rejected raster hides the slot instead of aborting the projection: a failed bind must
                             // never leave the dialog (or the rows below it) unprojected.
@@ -2085,11 +2085,11 @@ impl ExplorerApp {
                                 .is_ok();
                             doc.visible(icon_id, bound)?;
                         }
-                        crate::mime::ChoiceIconState::Ready(None)
-                        | crate::mime::ChoiceIconState::Pending => {
+                        crate::entry::mime::ChoiceIconState::Ready(None)
+                        | crate::entry::mime::ChoiceIconState::Pending => {
                             doc.visible(icon_id, false)?;
                         }
-                        crate::mime::ChoiceIconState::Request(request) => {
+                        crate::entry::mime::ChoiceIconState::Request(request) => {
                             self.dispatch_chooser_icon(chooser, request);
                             doc.visible(icon_id, false)?;
                         }
@@ -2108,7 +2108,7 @@ impl ExplorerApp {
             }
             // One overscan row only: the next page's first row is warmed, never the whole catalog.
             if let Some(index) = overscan
-                && let crate::mime::ChoiceIconState::Request(request) = chooser.icon_state(index)
+                && let crate::entry::mime::ChoiceIconState::Request(request) = chooser.icon_state(index)
             {
                 self.dispatch_chooser_icon(chooser, request);
             }

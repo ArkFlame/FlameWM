@@ -1730,13 +1730,13 @@ impl ExplorerApp {
                     // the same URL, superseded by a newer dialog for that
                     // URL, must not close the newer dialog either.
                     let open_for_url = matches!(
-                        self.dialog,
+                        self.dialog.as_ref(),
                         Some(Dialog::HostKey {
                             url: open,
                             probe_generation: open_generation,
                             ..
                         }) if open.to_string() == url.to_string()
-                            && open_generation == generation
+                            && *open_generation == generation
                     );
                     if open_for_url {
                         self.dialog = None;

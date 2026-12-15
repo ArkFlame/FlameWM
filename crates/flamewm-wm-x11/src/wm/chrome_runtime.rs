@@ -107,7 +107,7 @@ fn control_only_affected(old: ChromeState, new: ChromeState) -> Option<Vec<Frame
 /// What the last successful paint put on the frame, for the hover-only fast
 /// path: a partial repaint is only sound when every other input (identity,
 /// fill key, ring inputs) still matches what is already on screen.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct PaintedChrome {
     identity: Option<ChromeIdentity>,
     state: ChromeState,

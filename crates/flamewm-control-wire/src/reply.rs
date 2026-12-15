@@ -176,6 +176,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             IFACE_SYSTEM,
             "SetWifiEnabled"
             | "SetBluetoothPowered"
+            | "SetBluetoothDiscovering"
             | "SetAirplaneMode"
             | "ConnectKnown"
             | "ConnectWifi"

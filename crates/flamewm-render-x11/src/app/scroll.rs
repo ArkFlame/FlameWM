@@ -664,17 +664,21 @@ pub(crate) fn build_scrolled_paint_cached(
     }
     let mut scratch = std::mem::take(&mut cache.scratch);
     let spare = std::mem::take(&mut cache.spare);
+    // The span row is filled during the walk: take it out so the callback can borrow the
+    // rest of the cache mutably, then hand it back.
+    let mut spans = std::mem::take(&mut cache.spans);
     let out = build_clipped(
         document,
         layout,
         interaction,
         &mut scratch,
         spare,
-        Some(&mut cache.spans),
+        Some(&mut spans),
         |layout, nodes, out| {
             paint_memo(document, cache, interaction, layout, nodes, out);
         },
     );
+    cache.spans = spans;
     // Spans are finalized after clipping so each node owns its complete emitted range.
     for (slot, &shown) in cache.nodes.iter_mut().zip(&scratch.visible) {
         if !shown {

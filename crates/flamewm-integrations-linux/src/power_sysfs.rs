@@ -268,6 +268,8 @@ fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
         state,
         cpu_percent: None,
         power_rate_mw: power_rate,
+        time_to_empty_secs: None,
+        time_to_full_secs: None,
     }
 }
 
@@ -876,6 +878,8 @@ mod tests {
             state: PowerState::Charging,
             cpu_percent: None,
             power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
         };
         let upower_battery = PowerSnapshot {
             percent: 41,

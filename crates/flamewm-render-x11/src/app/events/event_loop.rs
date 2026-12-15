@@ -738,7 +738,7 @@ impl X11App {
                         // force a renderer redraw; actual document mutations carry damage.
                         if let Some(index) = hover.filter(|index| {
                             let owner_tracks_position = hover_owner_tracks_position(
-                                &document.compiled().nodes[index as usize].action,
+                                &document.compiled().nodes[*index as usize].action,
                             );
                             hover_dispatch_needed(changed, owner_tracks_position)
                         }) {

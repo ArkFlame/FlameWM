@@ -87,7 +87,12 @@ impl ExplorerApp {
         let request = self.chooser_request;
         if self
             .chooser_tx
-            .send(ChooserJob::Discover { request, path })
+            .send(ChooserJob::Discover {
+                request,
+                path,
+                icon_theme: self.icon_theme.clone(),
+                generation: self.icon_theme_generation,
+            })
             .is_err()
         {
             self.chooser_loading = false;

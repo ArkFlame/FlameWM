@@ -484,6 +484,7 @@ fn identity_catalog() -> ApplicationCatalog {
                 categories: Vec::new(),
             },
             path: PathBuf::from(format!("/tmp/{id}")),
+            working_dir: None,
             exec: exec.into(),
             startup_notify: None,
             terminal: false,

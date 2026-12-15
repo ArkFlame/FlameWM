@@ -511,14 +511,21 @@ fn system_fixture() -> SystemSnapshot {
             label: "ArkNet 5G".to_owned(),
             strength_percent: 82,
             wifi_enabled: true,
+            wifi_hardware_enabled: true,
+            wifi_pending: None,
             networking_enabled: true,
             active_path: "/nm/ap/1".to_owned(),
             active_access_point_path: "/nm/ap/1".to_owned(),
+            interface: "wlan0".to_owned(),
             access_points: vec![NetworkAccessPointSnapshot {
                 path: "/nm/ap/1".to_owned(),
+                device_path: "/nm/dev/0".to_owned(),
+                interface: "wlan0".to_owned(),
                 ssid: "ArkNet 5G".to_owned(),
+                ssid_bytes: b"ArkNet 5G".to_vec(),
                 strength_percent: 82,
                 secured: true,
+                security: flamewm_api::system::NetworkSecurity::Unknown,
                 known: true,
             }],
             pending_secret: None,
@@ -581,6 +588,8 @@ fn system_fixture() -> SystemSnapshot {
             state: PowerState::Discharging,
             cpu_percent: Some(13),
             power_rate_mw: Some(12340),
+            time_to_empty_secs: Some(7200),
+            time_to_full_secs: None,
         },
         brightness: BrightnessSnapshot {
             availability: ServiceAvailability::Available,
@@ -1532,11 +1541,14 @@ fn power_profiles_snapshot_round_trips_including_absent_defaults() {
 fn bluetooth_snapshot_round_trips_and_absent_keys_decode_to_default() {
     use flamewm_api::system::{BluetoothDevice, BluetoothSnapshot};
     let bluetooth = BluetoothSnapshot {
+        adapter_path: "/org/bluez/hci0".to_owned(),
         available: true,
         powered: true,
         blocked: false,
+        discovering: true,
         devices: vec![BluetoothDevice {
             path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01".to_owned(),
+            adapter: "hci0".to_owned(),
             address: "AA:BB:CC:DD:EE:01".to_owned(),
             name: "Head\tset".to_owned(),
             paired: true,

@@ -513,7 +513,7 @@ impl NetworkManagerProvider {
                 active: self
                     .wifi_devices
                     .values()
-                    .any(|device| device.active_connection == path),
+                    .any(|device| device.active_connection == *path),
             })
             .collect();
         self.status

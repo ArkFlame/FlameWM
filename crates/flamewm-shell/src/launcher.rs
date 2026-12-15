@@ -852,10 +852,8 @@ mod tests {
 
     #[test]
     fn home_end_jump_and_follow_the_window() {
-        let mut state = LauncherState {
-            count: 20,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 20;
         state.move_to(usize::MAX);
         assert_eq!(state.selected(), 19, "End clamps to the last result");
         assert_eq!(state.window(), 12..20);
@@ -878,10 +876,8 @@ mod tests {
 
     #[test]
     fn window_follows_selection_and_stays_clamped() {
-        let mut state = LauncherState {
-            count: 20,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 20;
         state.move_by(-1);
         assert_eq!(state.selected(), 0, "clamped at the top");
         state.move_by(LAUNCHER_ROWS as isize);
@@ -894,10 +890,8 @@ mod tests {
 
     #[test]
     fn hover_moves_the_single_selection_and_arrows_continue_from_it() {
-        let mut state = LauncherState {
-            count: 20,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 20;
         assert!(
             state.select_slot(3),
             "hovering another row changes selection"
@@ -916,10 +910,8 @@ mod tests {
 
     #[test]
     fn hover_keeps_the_window_and_ignores_empty_slots() {
-        let mut state = LauncherState {
-            count: 3,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 3;
         assert!(
             !state.select_slot(5),
             "slot past the result count is ignored"
@@ -935,10 +927,8 @@ mod tests {
 
     #[test]
     fn hover_on_a_scrolled_window_maps_slot_to_absolute_index() {
-        let mut state = LauncherState {
-            count: 20,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 20;
         // First arrow from no selection lands on row 0; the next step scrolls by one row.
         state.move_by(1);
         state.move_by(LAUNCHER_ROWS as isize);
@@ -950,10 +940,8 @@ mod tests {
 
     #[test]
     fn pointer_leave_clears_hover_and_next_arrow_starts_at_top() {
-        let mut state = LauncherState {
-            count: 20,
-            ..LauncherState::default()
-        };
+        let mut state = LauncherState::default();
+        state.count = 20;
         state.select_slot(3);
         assert!(state.leave(), "leave drops the hover highlight");
         assert!(!state.leave(), "second leave is a no-op");

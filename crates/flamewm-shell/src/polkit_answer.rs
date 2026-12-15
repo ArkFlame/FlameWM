@@ -172,7 +172,7 @@ pub fn start_with_spawn<F, S>(
     submission: Submission,
     answer_timeout: Duration,
     conversation_limit: Duration,
-    settle: F,
+    mut settle: F,
     spawn: S,
 ) -> io::Result<()>
 where

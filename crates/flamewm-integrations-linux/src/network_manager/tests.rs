@@ -114,6 +114,7 @@ fn header_label_never_claims_connection_when_disconnected() {
     let connected = AccessPoint {
         path: "/nm/ap/1".to_owned(),
         device_path: "/nm/dev/0".to_owned(),
+        interface: "wlan0".to_owned(),
         ssid: "FlameNet".to_owned(),
         ssid_bytes: b"FlameNet".to_vec(),
         strength_percent: 80,
@@ -133,6 +134,7 @@ fn header_label_follows_active_path_when_it_arrives_after_scan() {
     let scan = vec![AccessPoint {
         path: "/nm/ap/7".to_owned(),
         device_path: "/nm/dev/0".to_owned(),
+        interface: "wlan0".to_owned(),
         ssid: "LinsaFTW Guest".to_owned(),
         ssid_bytes: b"LinsaFTW Guest".to_vec(),
         strength_percent: 97,
@@ -210,6 +212,7 @@ fn secret_agent_parser_marks_hintless_get_secrets_as_empty_key() {
 #[test]
 fn device_signal_requests_ap_refresh_only_for_changed_ap_or_scan() {
     let cached = WifiDevice {
+        interface: String::new(),
         active_connection: "/c/3".to_owned(),
         active_access_point: "/ap/7".to_owned(),
         last_scan: Some(10),

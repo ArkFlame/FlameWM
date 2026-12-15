@@ -57,6 +57,7 @@ fn test_app() -> App {
         scroll: crate::scroll::ScrollGlide::default(),
         scroll_timer: None,
         scroll_ticking: false,
+        drag_scroll: None,
         active: 0,
         next_id: 1,
         cols: 80,

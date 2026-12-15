@@ -1058,6 +1058,7 @@ mod tests {
         let request = WallpaperRequest {
             generation: 2,
             path: PathBuf::from("new.ppm"),
+            modified: None,
             fit: WallpaperFit::Fill,
             monitors: Vec::new(),
             share: true,

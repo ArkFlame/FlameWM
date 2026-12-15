@@ -3,6 +3,39 @@ use super::scroll::spawn_hidden_grace;
 use flamewm_explorer::{places, places_quick};
 
 impl ExplorerApp {
+    /// Applies the snapshot's `iconTheme`. The generation advances only when the
+    /// effective theme name changes, so unrelated settings never purge caches or
+    /// rebuild the mime worker's icon index; an open chooser is purged immediately.
+    pub(crate) fn apply_icon_theme(&mut self, snapshot: &SettingsSnapshot) -> bool {
+        let theme = snapshot
+            .values
+            .get("iconTheme")
+            .and_then(|value| match value {
+                flamewm_api::settings::SettingValue::Text(name) => {
+                    let name = name.trim();
+                    (!name.is_empty()).then(|| name.to_owned())
+                }
+                _ => None,
+            });
+        if theme == self.icon_theme {
+            return false;
+        }
+        self.icon_theme = theme;
+        self.icon_theme_generation = self.icon_theme_generation.wrapping_add(1);
+        if let Some(chooser) = self.chooser.as_ref() {
+            chooser.set_icon_theme_generation(self.icon_theme_generation);
+        }
+        // The worker also needs the new theme when discovery is still in flight:
+        // its queued Discover carries the generation captured before this change.
+        if self.chooser.is_some() || self.chooser_loading {
+            let _ = self.chooser_tx.send(ChooserJob::Theme {
+                generation: self.icon_theme_generation,
+                icon_theme: self.icon_theme.clone(),
+            });
+        }
+        true
+    }
+
     pub(crate) fn new(
         initial: PathBuf,
         tx: Sender<WorkerJob>,
@@ -40,6 +73,8 @@ impl ExplorerApp {
             rename_target: None,
             op_path: None,
             theme: ExplorerTheme::default(),
+            icon_theme: None,
+            icon_theme_generation: 0,
             window: (WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
             last_click: None,
             progress: None,

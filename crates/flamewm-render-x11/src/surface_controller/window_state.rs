@@ -175,6 +175,7 @@ impl SurfaceController {
         let instance = self.instance_mut(id)?;
         crate::app::apply_pager_cells(instance.app.display, instance.app.window, cells);
         flush_checked(display)?;
+        Ok(())
     }
 
     /// Sets `_NET_WM_ICON_GEOMETRY` on a client window (not a surface this

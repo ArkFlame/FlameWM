@@ -16,10 +16,10 @@ use flamewm_ui_core::style::UiLayer;
 use flamewm_ui_x11::{
     PointerButton, RuntimeImage, UiActionEvent, UiActionPhase, UiColor, UiDocumentAccess,
 };
-use flamewm_widgets_core::widget_grid::{self, Edges, GridMetrics, Placement, Span};
+use flamewm_widgets_core::widget_grid::{self, Edges, GridMetrics, Placement};
 use flamewm_widgets_core::widget_text::{
     CpuTimes, MAX_LINE_SPANS, MAX_TEMPLATE_CHARS, MAX_TEMPLATE_LINES, MemoryUsage, Placeholders,
-    SpanStyle, WallTime, count_cpus, cpu_percent, display_text, estimate_text_width,
+    Span, SpanStyle, WallTime, count_cpus, cpu_percent, display_text, estimate_text_width,
     expand_placeholders, fit_lines, format_date, format_gib, format_time, format_uptime,
     parse_cpu_times, parse_markup, parse_meminfo,
 };

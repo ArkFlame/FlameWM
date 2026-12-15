@@ -545,9 +545,9 @@ impl PowerProfilesProvider {
 
     /// Drains one bounded reactor turn and applies replies and property changes.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
-        let Some(pump) = self.pump.as_ref() else {
+        if self.pump.is_none() {
             return Ok(0);
-        };
+        }
         // A GetAll reply that never arrives must not wedge later refreshes:
         // abandon the stale attempt and let flush_refresh re-read below.
         if let RequestState::Pending { since, .. } = self.request
@@ -562,6 +562,9 @@ impl PowerProfilesProvider {
             let queued = self.write.settle();
             self.send_queued(queued);
         }
+        let Some(pump) = self.pump.as_ref() else {
+            return Ok(0);
+        };
         let mut events = Vec::new();
         let count = pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
@@ -872,8 +875,9 @@ mod tests {
             pump: None,
             dormant: DormantWatch::new().expect("pair"),
             service: 0,
-            pending_get_all: None,
-            pending_set: None,
+            request: RequestState::Idle,
+            generation: 0,
+            write: WriteState::Idle,
             snapshot: PowerProfilesSnapshot::default(),
             revision: 0,
             started: false,

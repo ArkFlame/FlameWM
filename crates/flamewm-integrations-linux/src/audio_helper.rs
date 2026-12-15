@@ -132,13 +132,10 @@ impl RequestQueue {
                     return false;
                 }
                 state.next_version = state.next_version.wrapping_add(1);
-                state.latest.insert(
-                    key,
-                    VersionedRequest {
-                        version: state.next_version,
-                        request,
-                    },
-                );
+                let version = state.next_version;
+                state
+                    .latest
+                    .insert(key, VersionedRequest { version, request });
             }
             None => {
                 while state.ordered.len() >= ORDERED_CAP && !state.closed {

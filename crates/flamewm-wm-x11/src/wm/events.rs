@@ -592,7 +592,7 @@ impl<C: Connection> Wm<'_, C> {
                             runtime.invalidate();
                         }
                     }
-                    Self::record_chrome_paint_error(error);
+                    Self::record_chrome_paint_error(error.to_string());
                 }
             }
         }

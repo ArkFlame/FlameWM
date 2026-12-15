@@ -543,8 +543,14 @@ fn network_open_projects_unavailable_backend_without_refusal() {
     std::rc::Rc::make_mut(&mut shell.system)
         .network
         .availability = flamewm_api::system::ServiceAvailability::Unavailable;
-    crate::projection::project_network_full(&mut document, &shell, &NetworkQuery::default(), 0)
-        .expect("unavailable network projects");
+    crate::projection::project_network_full(
+        &mut document,
+        &shell,
+        &NetworkQuery::default(),
+        0,
+        None,
+    )
+    .expect("unavailable network projects");
     crate::projection::project_network_secret(&mut document, "").expect("secret prompt projects");
     document
         .text("network-secret-error", String::new())

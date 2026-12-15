@@ -63,6 +63,9 @@ impl From<Readiness> for FdReadiness {
 /// are weak, so handles captured by those closures cannot keep the loop alive past exit.
 pub struct Reactor {
     event_loop: EventLoop<'static, ()>,
+    /// Strong owner of the loop handle that [`ReactorHandle`]s point at weakly. `calloop` does
+    /// not export its `WeakLoopHandle`, so the weak reference is taken through this `Rc`.
+    handle_owner: Rc<calloop::LoopHandle<'static, ()>>,
     wake: WakeDeadline,
     owned_wakes: Vec<WakeDeadline>,
     /// Shared dirty flag for every deadline slot this reactor handed out. A slot sets it on
@@ -182,8 +185,11 @@ impl Reactor {
     /// Creates an empty reactor.
     pub fn new() -> calloop::Result<Self> {
         let wake_dirty = Rc::new(Cell::new(false));
+        let event_loop = EventLoop::try_new()?;
+        let handle_owner = Rc::new(event_loop.handle());
         Ok(Self {
-            event_loop: EventLoop::try_new()?,
+            event_loop,
+            handle_owner,
             wake: WakeDeadline::with_dirty(Rc::clone(&wake_dirty)),
             owned_wakes: Vec::new(),
             wake_dirty,
@@ -315,7 +321,7 @@ impl Reactor {
     /// `&mut Reactor` is not reachable (for example a bus attached after startup).
     #[must_use]
     pub fn handle(&self) -> ReactorHandle {
-        ReactorHandle(self.event_loop.handle().downgrade())
+        ReactorHandle(Rc::downgrade(&self.handle_owner))
     }
 
     /// Registers a descriptor without taking ownership. The caller must keep it open until the
@@ -389,17 +395,20 @@ impl Reactor {
 /// even when a retired callback still holds a handle. Registering through an expired
 /// handle returns [`calloop::Error::InvalidToken`] and drops the passed source.
 #[derive(Clone)]
-pub struct ReactorHandle(calloop::WeakLoopHandle<'static, ()>);
+pub struct ReactorHandle(std::rc::Weak<calloop::LoopHandle<'static, ()>>);
 
 impl ReactorHandle {
     /// Whether the owning [`Reactor`] has been dropped and this handle can no longer register.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.0.expired()
+        self.0.strong_count() == 0
     }
 
     fn loop_handle(&self) -> calloop::Result<calloop::LoopHandle<'static, ()>> {
-        self.0.upgrade().ok_or(calloop::Error::InvalidToken)
+        self.0
+            .upgrade()
+            .map(|handle| (*handle).clone())
+            .ok_or(calloop::Error::InvalidToken)
     }
 
     /// Same contract as [`Reactor::register_raw_fd_with_action`].

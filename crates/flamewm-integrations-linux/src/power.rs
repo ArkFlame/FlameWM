@@ -399,6 +399,7 @@ impl PowerProvider {
                         }
                     }
                 }
+                Event::OwnerChanged { .. } => {}
             }
         }
         self.flush_refresh()?;
@@ -535,7 +536,7 @@ impl PowerProvider {
             }
         }
         if !snapshot.present {
-            snapshot.percent = None;
+            snapshot.percent = 0;
             snapshot.state = PowerState::Unknown;
             snapshot.time_to_empty_secs = None;
             snapshot.time_to_full_secs = None;
@@ -752,13 +753,13 @@ mod tests {
         PowerProvider {
             pump: None,
             dormant: DormantWatch::new().expect("pair"),
-            pending_get_all: None,
-            refresh_needed: false,
+            request: RequestState::Idle,
             snapshot: PowerSnapshot::default(),
             cpu: CpuSampler::default(),
             menu_open: false,
             started: false,
             revision: 0,
+            generation: 0,
         }
     }
 
@@ -790,20 +791,31 @@ mod tests {
         };
         provider.apply_change(&change("IconName"));
         assert_eq!(provider.snapshot().percent, 70);
-        assert!(!provider.refresh_needed);
+        assert_eq!(provider.request, RequestState::Idle);
 
-        provider.pending_get_all = Some(1);
+        provider.request = RequestState::Pending {
+            serial: 1,
+            generation: 0,
+            since: std::time::Instant::now(),
+            refresh_after: false,
+        };
         provider.apply_change(&change("EnergyRate"));
         provider.apply_change(&change("State"));
-        provider.flush_refresh().expect("wait for the pending read");
-        assert_eq!(provider.pending_get_all, Some(1));
-        assert!(provider.refresh_needed);
-
-        provider.pending_get_all = None;
+        // Both invalidations coalesce into one queued refresh behind the in-flight read.
+        assert!(matches!(
+            provider.request,
+            RequestState::Pending {
+                serial: 1,
+                refresh_after: true,
+                ..
+            }
+        ));
+        provider.request.settle();
+        assert_eq!(provider.request, RequestState::Ready);
         provider
             .flush_refresh()
-            .expect("consume the refresh intent");
-        assert!(!provider.refresh_needed);
+            .expect("retain the refresh intent without a bus pump");
+        assert_eq!(provider.request, RequestState::Ready);
     }
 
     fn rate_after(state: u32, rate: Option<f64>) -> Option<u32> {

@@ -559,7 +559,7 @@ fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::Path
     type FallbackQuery = (char, Option<String>);
     thread_local! {
         static FALLBACK_FONT_FILE_CACHE: RefCell<HashMap<FallbackQuery, Option<std::path::PathBuf>>> =
-            const { RefCell::new(HashMap::new()) };
+            RefCell::new(HashMap::new());
     }
     let key = (c, language.map(str::to_owned));
     if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
@@ -599,7 +599,7 @@ const FAMILY_RESOLVE_CACHE_CAP: usize = 64;
 
 thread_local! {
     static FAMILY_RESOLVE_CACHE: std::cell::RefCell<HashMap<String, Option<Arc<str>>>> =
-        const { std::cell::RefCell::new(HashMap::new()) };
+        std::cell::RefCell::new(HashMap::new());
 }
 
 impl FamilyId {

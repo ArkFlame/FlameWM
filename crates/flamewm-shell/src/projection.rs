@@ -93,7 +93,6 @@ pub use network::{
     project_network_details, project_network_focus, project_network_full, project_network_secret,
     project_network_status, project_vpn_rows, vpn_toggle_action,
 };
-#[cfg(test)]
 pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
@@ -117,9 +116,9 @@ pub use polkit::project_polkit;
 pub use start::{
     next_selectable_slot, project_start, project_start_error, start_application_for_slot,
     start_application_name_for_slot, start_category_visible, start_program_row_at,
-    start_program_row_count, start_program_rows, start_scroll_max, start_scroll_step,
-    start_selectable_window, start_visible_categories, start_visible_results, view_after_back,
-    ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
+    start_program_row_count, start_program_rows, start_row_fill, start_row_ring, start_scroll_max,
+    start_scroll_step, start_selectable_window, start_visible_categories, start_visible_results,
+    view_after_back, ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
 };
 pub use usage::{project_usage, project_usage_focus, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};

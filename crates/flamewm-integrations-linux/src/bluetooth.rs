@@ -578,7 +578,7 @@ impl BluetoothState {
                                 return true;
                             };
                             let before = entry.clone();
-                            for item in invalidated {
+                            for item in invalidated.iter() {
                                 let MessageItem::Str(name) = item else {
                                     continue;
                                 };
@@ -667,7 +667,8 @@ impl BluetoothState {
                         let powered = named_values(props).iter().any(|(key, value)| {
                             *key == "Powered" && matches!(value, MessageItem::Bool(true))
                         });
-                        adapters.push((path.as_str(), powered));
+                        let path: &str = path;
+                        adapters.push((path, powered));
                     }
                 }
             }
@@ -691,15 +692,17 @@ impl BluetoothState {
         if message.msg_type() == MessageType::Signal {
             return Ok(self.apply_signal(message));
         }
-        if let Some((adapter, want)) = self.discovery_pending.remove(&message.get_reply_serial()) {
-            // Only a success reply starts/stops a session; the `Discovering` property
-            // signal remains the final authority. An error leaves state untouched.
-            if message.msg_type() == MessageType::MethodReturn {
-                if self.discovering.insert(adapter, want) != Some(want) {
-                    self.bump();
+        if let Some(serial) = message.get_reply_serial() {
+            if let Some((adapter, want)) = self.discovery_pending.remove(&serial) {
+                // Only a success reply starts/stops a session; the `Discovering` property
+                // signal remains the final authority. An error leaves state untouched.
+                if message.msg_type() == MessageType::MethodReturn {
+                    if self.discovering.insert(adapter, want) != Some(want) {
+                        self.bump();
+                    }
                 }
+                return Ok(true);
             }
-            return Ok(true);
         }
         if self.pending.is_none() || message.get_reply_serial() != self.pending {
             return Ok(false);
@@ -1277,6 +1280,7 @@ mod tests {
             vec![
                 Device {
                     path: DEV_KEYBOARD.to_owned(),
+                    adapter: DEFAULT_ADAPTER.to_owned(),
                     address: "AA:BB:CC:DD:EE:01".to_owned(),
                     name: "Keyboard".to_owned(),
                     paired: true,
@@ -1285,6 +1289,7 @@ mod tests {
                 },
                 Device {
                     path: DEV_SPEAKER.to_owned(),
+                    adapter: DEFAULT_ADAPTER.to_owned(),
                     address: "AA:BB:CC:DD:EE:02".to_owned(),
                     name: "Speaker".to_owned(),
                     paired: false,

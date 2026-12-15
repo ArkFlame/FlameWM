@@ -27,7 +27,7 @@ pub(crate) struct GridKey {
 
 /// Popup state kept by the quick-control host. Benign system snapshots never
 /// touch it; only calendar actions change it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CalendarState {
     pub view: CalendarView,
     pub year: i32,
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn unknown_or_malformed_actions_leave_state_unchanged() {
         let before = CalendarState::for_today(TODAY);
-        let mut state = before;
+        let mut state = before.clone();
         state.apply("calendar.day.99", TODAY);
         state.apply("calendar.day.x", TODAY);
         state.apply("calendar.pick.month.13", TODAY);

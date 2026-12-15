@@ -688,14 +688,24 @@ impl SurfaceRuntime {
         surface: SurfaceHandle,
     ) -> Result<&mut RuntimeDocument, UiBackendError> {
         // A missing instance proves the surface dead (ids are never reused),
-        // so its mirrors can be dropped on this error path too.
-        match self.controller.document_mut(surface.0) {
+        // so its mirrors can be dropped on this error path too. The returned
+        // document borrows the controller for the whole function, so borrow the
+        // mirror fields separately instead of calling a `&mut self` helper.
+        let Self {
+            controller,
+            requested_geometry,
+            layout_memos,
+            mirror_prune_dirty,
+            ..
+        } = self;
+        match controller.document_mut(surface.0) {
             Ok(document) => Ok(document),
             Err(error) => {
                 // Same batch-death concern as `retained_device_size`:
                 // force the next creation prune to sweep siblings.
-                self.mirror_prune_dirty = true;
-                self.prune_mirrors(surface);
+                *mirror_prune_dirty = true;
+                requested_geometry.remove(&surface);
+                layout_memos.remove(&surface);
                 Err(UiBackendError::Document(error))
             }
         }

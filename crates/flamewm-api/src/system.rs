@@ -649,6 +649,9 @@ impl core::fmt::Debug for SystemAction {
                 .finish(),
             Self::SetVolume(action) => f.debug_tuple("SetVolume").field(action).finish(),
             Self::SetMute(action) => f.debug_tuple("SetMute").field(action).finish(),
+            Self::SetDefaultOutput(action) => {
+                f.debug_tuple("SetDefaultOutput").field(action).finish()
+            }
             Self::SetBrightness(action) => f.debug_tuple("SetBrightness").field(action).finish(),
             Self::SetPowerProfile(profile) => {
                 f.debug_tuple("SetPowerProfile").field(profile).finish()
@@ -657,6 +660,24 @@ impl core::fmt::Debug for SystemAction {
                 f.debug_tuple("BluetoothDevice").field(action).finish()
             }
             Self::VpnConnection(action) => f.debug_tuple("VpnConnection").field(action).finish(),
+            Self::ForgetWifiProfile {
+                profile_path,
+                generation,
+            } => f
+                .debug_struct("ForgetWifiProfile")
+                .field("profile_path", profile_path)
+                .field("generation", generation)
+                .finish(),
+            Self::SetWifiProfileAutoconnect {
+                profile_path,
+                autoconnect,
+                generation,
+            } => f
+                .debug_struct("SetWifiProfileAutoconnect")
+                .field("profile_path", profile_path)
+                .field("autoconnect", autoconnect)
+                .field("generation", generation)
+                .finish(),
             Self::BatteryMenuOpened => f.write_str("BatteryMenuOpened"),
             Self::BatteryMenuClosed => f.write_str("BatteryMenuClosed"),
         }

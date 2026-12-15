@@ -885,10 +885,7 @@ impl NetworkManagerProvider {
                 | PendingRequest::AccessPoints { generation, .. }
                 | PendingRequest::AccessPointProperties { generation, .. }
                 | PendingRequest::Profiles { generation, .. }
-                | PendingRequest::ProfileSettings { generation, .. }
-                | PendingRequest::ForgetProfile { generation, .. }
-                | PendingRequest::ReadAutoconnect { generation, .. }
-                | PendingRequest::UpdateAutoconnect { generation, .. } => {
+                | PendingRequest::ProfileSettings { generation, .. } => {
                     if generation == self.controller.generation() {
                         self.mark_degraded();
                     }

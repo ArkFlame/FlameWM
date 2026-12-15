@@ -586,7 +586,7 @@ fn drop_target_ghost_is_an_outline_without_fill() {
         blue: 9,
     };
     let mut doc = RecordingUiDoc::default();
-    let cell = Placement::left(1, 1, Span::SINGLE);
+    let cell = Placement::left(1, 1, widget_grid::Span::SINGLE);
     sync_ghost(&mut doc, metrics, accent, Some((cell, true))).expect("ghost");
     assert!(doc.borders.contains_key("widget-ghost"));
     assert!(!doc.backgrounds.contains_key("widget-ghost"));

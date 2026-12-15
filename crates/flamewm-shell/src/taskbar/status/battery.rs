@@ -143,6 +143,8 @@ mod tests {
             state,
             cpu_percent: None,
             power_rate_mw: None,
+            time_to_empty_secs: None,
+            time_to_full_secs: None,
         }
     }
 
