@@ -194,7 +194,7 @@ tick_spacing_ok() { # tick-epochs.txt
 
 validate() { # dir label
   local dir="$1" label="$2" f="$1/environment.txt" tmp="$1/metrics.tmp"
-  local line bin xt motions rev sweeps istart iend interval xrc dirty idn dsn cm
+  local line bin xt=NA motions=0 rev=0 sweeps=0 istart=0 iend=0 interval xrc dirty idn dsn cm
   rm -f "$tmp"
   [[ -f "$f" ]] || { fail environment-missing; return 1; }
   [[ -f "$dir/summary.md" && -s "$dir/pid-cpu.txt" && -f "$dir/compositor.log" ]] || { fail artifacts-missing; return 1; }
