@@ -47,9 +47,12 @@
 - **Final artifact rebuilt after the RustSec dependency bumps** (`serde_json 1.0.157`,
   `zstd 0.14.3`, `rustix 1.1.6`, commit `4322009ac`), so the shipped lockfile is the
   audited one. The earlier build (`42440850…73ec`) is superseded and must not be used.
-- SHA256 (audited lockfile): deb `39e43fc40c99832744c76b7f07bc545b3829b49e78ec8054973fd62f520c40fc`, source tar `132c803d60a16d4a9fa8560b4fbf2c875b6523ca82a74bed74c2ef284b951899`, linux tar `a0c3122ae13b9ae1548c2ae69c5f7d19e7717525573e93af7b23a07318232b17`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
-- Re-verified on the audited artifact: `Version: 0.2.49`, `Architecture: amd64`,
-  `Installed-Size: 186144`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
+- **Final artifact rebuilt again after the Open With fix** (`b6a2a1ab9`: the six
+  `openwith-sub-N` text children and the regenerated explorer-only layout golden), from a clean
+  tree at that commit. The audit-era build (`39e43fc4…40fc`) is superseded.
+- SHA256 (final): deb `293d0eb293f70f6400970e45f66e40bf49473eb6f55584524e87ad05f9d55527`, source tar `2d1c406d66d5141fc934dcfd6b23c1a17ad39347a1a5cb2a8e5aec95bbb0380d`, linux tar `492bd9f736b3eb61f105fedee71a0f41922d7d0aa60b682953cbd4f0b3252b1a`; all three listed in `SHA256SUMS` and verified with `sha256sum -c`.
+- Re-verified on the final artifact: `Version: 0.2.49`, `Architecture: amd64`,
+  `Installed-Size: 186160`, `Depends: libc6 (>= 2.35), …`; max symbol `GLIBC_2.35`
   (wayland/shell/apps) and `GLIBC_2.34` (session); 12,418 package entries / 12,183 files;
   `/usr/bin/flamewm*` 0755; both session desktop files present; 0 setuid/setgid/world-writable
   entries.
@@ -76,6 +79,7 @@ with private Xvfb displays and isolated HOME/XDG; the host session is never touc
 | `scripts/break/explorer_keys_proof.py` | **PASS** (14/14, `EXIT:0`) | arrows, type-ahead, Enter/Backspace navigation, F2 rename on disk, Delete confirm, Escape cancel, Tab focus ring and wrap, Return on Cancel keeps the file, Return on the primary trashes it (`.trashinfo` written) |
 | `scripts/flamewm-nested-smoke` | **PASS** | nested compositor survived its 10 s bound under a private Xvfb |
 | `scripts/break/shell_sweep_proof.py` | **PASS** (30/30, `INNER_EXIT:0`) | four managed fake windows; Alt+Tab one step, Right/Left equivalence, Shift+Tab back, Escape keeps focus; task menu `Down`=Pin / `Down,Down`=Close / `Up` wraps to Close / Escape fires nothing; taskbar background menu `Down,Down` fires Task Manager and closes; desktop shows `Note.txt` and F2+Return renames it on disk; lock window appears, password Return sends once, empty password sends nothing, second grab is `AlreadyGrabbed` |
+| `scripts/break/openwith_proof.py` | **PASS** (`EXIT:0`, all checks) | Enter on a file with no default handler opens the chooser through the real XDG path; **Open** launches exactly once and writes no association; **Always open** launches exactly once and persists `text/plain=testopener.desktop;` in `flamewm-mimeapps.list`; a later Enter uses that default without the chooser. The fixture found a real bug (the chooser aborted projection with `node 'openwith-sub-1' has no text child`), fixed by giving the six subtitle spans a zero-width text child. |
 | `scripts/break/media_card_proof.py` | **PASS** (6/6, `INNER_EXIT:0`) | tray media card opens; Tab walks transport stops; `Tab,Tab,Enter` dispatches `PlayPause` exactly once; `Shift+Tab,Space` dispatches `Previous` exactly once; Escape closes it and no transport call follows (fake MPRIS player log) |
 | `scripts/break/clipboard_persist.sh` | **PASS** (`PERSIST_EXIT:0`) | a Wayland clipboard text survives its owner's exit on the nested compositor; an oversize selection (>1 MiB) is dropped and not kept |
 | `scripts/break/clipboard_history_proof.sh` | **PASS** (`HISTORY_EXIT:0`) | three history entries listed newest-first, selection works, clear empties it, and the compositor log never contains the clipboard texts |
