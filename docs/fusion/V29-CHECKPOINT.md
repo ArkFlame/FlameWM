@@ -146,15 +146,20 @@ in an isolated target dir; candidate arm is the 0.2.49 release set. Both arms ra
 `scoped-scenarios --scenario window-move` (managed terminal, 120-step titlebar drag, content
 dragging enabled), ABBA order, `--scenario window-move --pairs 3`.
 
-| metric (candidate - baseline, ns) | value |
-|---|---|
-| phase_sum_p99 (PRIMARY) | **-1,800,000 (-1.8 ms)** |
-| input_dispatch_p99 | +15,000 (+0.015 ms) |
-| dispatch_scene_p99 | -605,000 (-0.605 ms) |
-| scene_flip_p99 | -1,210,000 (-1.21 ms) |
-| PSS (diagnostic) | +2,942 kB |
+| attempt | pairs | phase_sum_p99 mean (95% CI, ns) | sign (B faster / C faster / tie) |
+|---|---|---|---|
+| 1 (wm-abba3) | 1 | -1,800,000 | 1/0/0 |
+| 2 (wm-abba7, undisturbed) | **4** | **-1,291,250 (CI -7,708,940 .. +5,126,440)** | **2/2/0** |
 
-Only **one** pair survived the harness gates in the first attempt (`pairs=1 dropped=2`). A longer
+Undisturbed run detail (n=4): `input_dispatch_p99` -21,250 ns (sign 2/1/1),
+`dispatch_scene_p99` -91,250 ns (3/1/0), `scene_flip_p99` -1,178,750 ns (2/2/0),
+`present_p99` NA. Rejection distribution: 4 `tick-spacing`, 1 `sample-window-short`.
+
+Reading: on this host the candidate shows **no measurable phase-latency regression** against
+0.2.48; the confidence interval spans zero in both directions, so this is "no regression detected",
+not a proven improvement. `present_p99` remains unavailable because nested winit emits no
+`PRESENT_INTERVAL`, and the Coradir protocol is still required for the real FPS/frametime/CPU/PSS
+comparison. A longer
 `--pairs 5` rerun produced **`pairs=0 dropped=5`** with this rejection distribution: 6
 `tick-spacing`, 3 harness exits, 1 `sample-window-short`. A second `--pairs 5` run returned
 `pairs=0 dropped=5` dominated by harness exits (6) with 3 `tick-spacing` and 1
