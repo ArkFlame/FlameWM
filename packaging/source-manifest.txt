@@ -137,6 +137,7 @@ ui/
 @exec scripts/measure-loc
 @exec scripts/measure-idle
 @exec scripts/measure-idle-smaps
+@exec scripts/break/gamemode_proof.sh
 @exec scripts/find-dup-blocks
 @exec scripts/compose-scenario
 @exec scripts/cpu-scenario

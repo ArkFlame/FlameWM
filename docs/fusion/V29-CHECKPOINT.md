@@ -187,6 +187,22 @@ resident executable pages from the stabilization wave's added code paths. A futu
 (LTO/`opt-level=s` or trimming dead paths) is the correct lever, not a stabilization fix; the
 behavior itself is untouched.
 
+### User-run commands for the service-dependent checks
+- **GameMode restore** (real logind/user-systemd session):
+  `scripts/break/gamemode_proof.sh --scope-name flamewm-app-gamemode-proof` — it launches a stand-in
+  game in the same transient scope wrapper FlameWM uses, then verifies `CPUWeight`/`CPUQuota` after
+  enable, focus loss, disable and kill. Authored and syntax-checked here; **execution requires the
+  operator's logind session** (the sandbox refuses rather than faking it).
+- **Connections pairing** (BlueZ hardware): with the adapter present, run
+  `bluetoothctl --timeout 30 scan on`, then in FlameWM open the Bluetooth card, pair, trust and
+  forget the device, and confirm the card lists exactly one row per device and that
+  `bluetoothctl info <MAC>` agrees after each step.
+- **Capture privacy** (PipeWire/portal): in the real session, request a screenshot through the
+  portal, confirm the consent dialog names the requesting app, deny once and confirm no file is
+  written, then allow and confirm the file. For screencast, `pw-dump` must show the stream only
+  while the portal grant is active.
+
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
