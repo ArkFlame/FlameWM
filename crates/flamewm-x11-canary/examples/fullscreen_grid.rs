@@ -1,6 +1,6 @@
 //! Uniform marker-coloured grid client for `scripts/fullscreen-frames`.
 //!
-//! usage: fullscreen_grid --mode windowed|fullscreen|or [--size WxH] [--marker R,G,B]
+//! usage: `fullscreen_grid` --mode windowed|fullscreen|or [--size `WxH`] [--marker R,G,B]
 //!
 //! The window paints one uniform colour so the frame harness can verify content geometry:
 //! the corners inside the content rectangle must match the marker, and the compositor's own
@@ -26,7 +26,7 @@ fn parse_size(text: &str) -> Result<(u16, u16), String> {
 }
 
 fn parse_marker(text: &str) -> Result<u32, String> {
-    let mut channels = text.split(',').map(|value| value.parse::<u32>());
+    let mut channels = text.split(',').map(str::parse::<u32>);
     let (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) =
         (channels.next(), channels.next(), channels.next())
     else {
