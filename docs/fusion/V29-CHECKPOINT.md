@@ -29,7 +29,11 @@
 - Known environment caveat: a leftover foreign `Xvfb :115` from another test process caused a false clipboard failure; it was removed, and the clipboard crate then passed.
 - `tools/verify_rwr_promotion.py` accepted-baseline pins were re-accepted for six renderer/tooling owners after reviewing `a81410ba3..HEAD` and recording the exact commits (guard exits 0).
 - `scripts/check` passes end to end (`INNER_EXIT:0`, run 7): all guard suites, locked workspace check, all-feature tests, release build and the compiled-shell RWR inspection. The font-binary scan now prunes ignored `.agents` evidence and allowlists the one intentional licensed fallback font.
-- No isolated runtime (display/bus/home) checks have been executed yet.
+- Isolated runtime checks executed (no host-session mutation, private Xvfb + isolated HOME/XDG + `dbus-run-session`):
+  - `scripts/flamewm-nested-smoke` with `env -u WAYLAND_DISPLAY DISPLAY=:142`: PASS, nested compositor survived the 10 s bound.
+  - `scripts/break/lib.sh` sandbox with the release binaries: `_NET_SUPPORTING_WM_CHECK` set (WM_READY:yes), 16 root windows, one bottom panel with correct strut geometry (`1280x44` at `y=756`, `panels=1 bad=0`), `flamewm`, `flamewm-shell`, `flamewm-desktop` running, zero panic/"failed to" lines in the session log, clean teardown and no leftover Xvfb.
+  - Release `flamewm-wayland --capabilities` reports `drm_compiled=true`, matching what the package requires.
+- Still not executed: physical Coradir/Bay Trail runs, real KMS/DRM at a VT, BlueZ/audio hardware, suspend/resume, and every measured performance comparison. Protocol: `docs/fusion/V29-HARDWARE-ACCEPTANCE.md`.
 
 ## UI compiler subset decisions (deliberate debt, revisit after hardware acceptance)
 - Unsupported CSS properties were replaced by supported equivalents or removed where they were no-ops: `margin-top:auto`, `border-top`, `letter-spacing`, `text-transform`, `font-variant-numeric`, `text-align`, `flex-shrink:0` (-> `min-width`/`min-height`), `flex:1 1 0` (-> `flex-grow:1`).
