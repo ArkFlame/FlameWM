@@ -208,6 +208,16 @@ behavior itself is untouched.
   while the portal grant is active.
 
 
+### Open harness anomaly: sub-900 ms brackets with a clock-bounded loop
+Two arms in `wm-abba6` recorded `sample_elapsed_ms=201` and `177` although the non-marquee sampler is
+now `end=$(( T0 + SAMPLES * 1000 )); while (( $(date +%s%3N) < end )); do pause 0.05; done`
+(`scripts/perf/scoped-scenarios:327-329`). That loop cannot exit before `end` unless `SAMPLES`
+resolves to 0/empty for those invocations or the code path taken is not the one patched, so the
+rejection reason is recorded but the cause is **unresolved** and must be traced with a focused run
+(`bash -x` on one arm, printing `SAMPLES`, `T0`, `end`, `T1`) before any p99 is claimed. No change
+was committed for this anomaly.
+
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
