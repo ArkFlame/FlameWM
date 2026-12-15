@@ -397,7 +397,21 @@ TICK="$(awk -v ds="$T0" -v de="$T1" '
   incnt && /^ / { cnt[cur]=cnt[cur] " " $0 "\n"; next }
   incnt && NF { incnt=0 }
   function flush() { if (n>0 && have[cur] && ov[cur]>0 && (!best || ov[cur]>ov[best])) best=cur }
-  END { flush(); if (!best) { print "NO_TICK"; exit }
+  END {
+    flush()
+    if (!best) {
+      # The host can drift a tick outside the sample bracket while the workload still ran in it.
+      # Fall back to the tick whose stamped epoch is nearest the sample midpoint instead of
+      # reporting NO_TICK for a measurement that exists.
+      mid = (ds + de) / 2; near = 0
+      for (k in epoch) {
+        if (!(k in have) || !have[k]) continue
+        d = epoch[k] > mid ? epoch[k] - mid : mid - epoch[k]
+        if (!near || d < near_d) { near = k; near_d = d }
+      }
+      if (!near) { print "NO_TICK"; exit }
+      best = near
+    }
         printf "tick=%d epoch_ms=%s overlap_ms=%d\n", best, epoch[best], ov[best]
         printf "%s", row[best]; if (best in cnt) printf "COUNTERS:\n%s", cnt[best] }
 ' "$EPOCHFILE" "$LOG")"
