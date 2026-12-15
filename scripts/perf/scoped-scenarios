@@ -17,6 +17,8 @@ HERE="$(dirname "$SELF")"
 ROOT="$(cd "$HERE/../.." && pwd -P)"
 SCENARIO=pointer
 SAMPLES=3
+# Presented-frame intervals needed before a p99 is reported (matches matched-latency MIN_SAMPLES).
+PRESENT_MIN=30
 NOPROFILE=0
 OUT=""
 STAGE="$ROOT/.target/stage/flamewm-0.2.13/usr/bin"
@@ -67,6 +69,17 @@ printf '# tick epoch stamp file\n' >"$EPOCHFILE"
 
 # One FIFO for the whole run; a pipe (<(:)) hits EOF instantly and measures ~0 s.
 pause() { read -rt "${1:-0.1}" -u 9 2>/dev/null || true; }
+
+# CLOCK_REALTIME milliseconds from bash's own clock read. The host `date` binary here is a
+# uutils coreutils build that intermittently returns values up to ~0.9 s in the PAST
+# (measured: 10 of 599 consecutive calls), which shifted T0 past the sweep start and made
+# every such arm fail the harness bracket gate. A builtin read cannot fork, cache or drift.
+now_ms() {
+  local t=${EPOCHREALTIME/[.,]/}
+  printf '%d' $(( t / 1000 ))
+}
+# EPOCHREALTIME is bash 5+: fail loudly rather than stamping a zero-width bracket.
+[[ -n ${EPOCHREALTIME:-} ]] || { echo 'scoped-scenarios: bash >= 5 needed (EPOCHREALTIME)' >&2; exit 2; }
 mkfifo "$RUN/wait"
 exec 9<>"$RUN/wait"
 
@@ -183,7 +196,7 @@ fi
   echo "client=$([[ $SCENARIO == x11-content || $SCENARIO == glass-on || $SCENARIO == glass-off ]] && echo "$TERM_BIN -e terminal-pty-feed" || echo '<none>')"
 } >>"$ENVFILE"
 
-START_MS=$(date +%s%3N)
+START_MS=$(now_ms)
 env -u WAYLAND_DISPLAY -u XAUTHORITY \
   DISPLAY=":$display_num" HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
   XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
@@ -206,7 +219,7 @@ tick_watch() {
     count=${count:-0}
     while (( seen < count )); do
       seen=$(( seen + 1 ))
-      printf 'tick=%d epoch_ms=%s\n' "$seen" "$(date +%s%3N)" >>"$EPOCHFILE"
+      printf 'tick=%d epoch_ms=%s\n' "$seen" "$(now_ms)" >>"$EPOCHFILE"
     done
     pause 0.05
   done
@@ -291,14 +304,16 @@ snap() {
 # The first profiler report is anchored on the 10 s minimum interval, so the genuine
 # one-second windows start at ~10 s. Wait past it: no startup work enters the sample.
 if [[ -n "$MOVE" || -n "$DRAGFROM" ]]; then target=$(( START_MS + 10900 )); else target=$(( START_MS + 10200 )); fi
-while (( $(date +%s%3N) < target )); do pause 0.05; done
+while (( $(now_ms) < target )); do pause 0.05; done
 
 # Bracket the one-second XTest drag itself with CPU snapshots: no idle seconds after
 # the drag are included in the sample window.
 XT_LOG="$OUT/xtest.log"
+MQ_MARKER=''
 if [[ "$SCENARIO" == marquee ]]; then
   before=$(snap)
-  T0=$(date +%s%3N)
+  # Open the sample window BEFORE the helper exists, so nothing it injects can precede T0.
+  T0=$(now_ms)
   # XTest must inject on the display that hosts the nested winit compositor window
   # (DISPLAY=:$display_num), not the XWayland display used for the desktop client.
   DISPLAY=":$display_num" "$xtest" marquee 160 150 1460 840 1000 8 12 \
@@ -314,19 +329,40 @@ if [[ "$SCENARIO" == marquee ]]; then
     wait "$driver_pid" 2>/dev/null && rc=0 || rc=$?
   done
   driver_pid=''
-  T1=$(date +%s%3N)
+  # Close the window only after the compositor has applied the tail of the motion queue:
+  # the last injected event is already inside [T0,T1] via the helper's own end stamp, and
+  # the short settle keeps its dispatch inside the sampled second too.
+  pause 0.05
+  T1=$(now_ms)
   after=$(snap)
   [[ -s "$XT_LOG" ]] && echo "xtest=$(head -1 "$XT_LOG")" >>"$ENVFILE"
   echo "xtest_rc=$rc" >>"$ENVFILE"
+  # Self-check the bracket from the helper's CLOCK_REALTIME stamps and publish the
+  # machine-readable marker the harness keys on (window-move's SCRIPT_DRAG analogue).
+  mq="$(head -1 "$XT_LOG" 2>/dev/null || true)"
+  mq_steps=$(sed -n 's/.*motions=\([0-9][0-9]*\).*/\1/p' <<<"$mq")
+  mq_plan=$(sed -n 's/.*planned_ms=\([0-9][0-9]*\).*/\1/p' <<<"$mq")
+  mq_elapsed=$(sed -n 's/.*elapsed_ms=\([0-9][0-9]*\).*/\1/p' <<<"$mq")
+  mq_es=$(sed -n 's/.*inject_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' <<<"$mq")
+  mq_ee=$(sed -n 's/.*inject_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' <<<"$mq")
+  mq_bracket=missing
+  if [[ -n "$mq_es" && -n "$mq_ee" ]]; then
+    if (( T0 <= mq_es && mq_ee <= T1 )); then mq_bracket=ok; else mq_bracket=not-contained; fi
+  fi
+  echo "sample_bracket=$mq_bracket inject_start_epoch_ms=${mq_es:-0} inject_end_epoch_ms=${mq_ee:-0}" >>"$ENVFILE"
+  # The compositor writes $LOG through a non-append descriptor, so the marker is emitted
+  # after the compositor stops (below), or its bytes would be overwritten by the next tick.
+  MQ_MARKER=$(printf 'SCRIPT_MARQUEE steps=%s planned_ms=%s elapsed_ms=%s inject_start_epoch_ms=%s inject_end_epoch_ms=%s t0_epoch_ms=%s t1_epoch_ms=%s bracket=%s' \
+    "${mq_steps:-0}" "${mq_plan:-0}" "${mq_elapsed:-0}" "${mq_es:-0}" "${mq_ee:-0}" "$T0" "$T1" "$mq_bracket")
 else
-  T0=$(date +%s%3N)
+  T0=$(now_ms)
   before=$(snap)
   # A single `read -t SAMPLES` returns early whenever a child SIGCHLD interrupts it, which
   # shrank the sample window to ~0.23 s and made the tick selector report NO_TICK. Loop on the
   # clock instead: an interrupted pause is simply retried until the window is really complete.
   end=$(( T0 + SAMPLES * 1000 ))
-  while (( $(date +%s%3N) < end )); do pause 0.05; done
-  T1=$(date +%s%3N)
+  while (( $(now_ms) < end )); do pause 0.05; done
+  T1=$(now_ms)
   after=$(snap)
 fi
 sample_ms=$(( T1 - T0 ))
@@ -347,6 +383,9 @@ awk 'NR==FNR {t[$1]=$4;w[$1]=$5;next} ($1 in t) {
 kill -TERM "$comp_pid" 2>/dev/null || true
 comp_pid=''
 pause 1.2  # flush the last compose tick to the log
+# Safe point for the marquee sweep marker: the compositor no longer writes $LOG, so an
+# append here survives instead of being overwritten by its next report line.
+[[ -n "$MQ_MARKER" ]] && printf '%s\n' "$MQ_MARKER" >>"$LOG"
 if (( ! NOPROFILE )); then
   touch "$RUN/stop_watch" 2>/dev/null || true
   [[ -n "$watch_pid" ]] && kill -TERM "$watch_pid" 2>/dev/null || true
@@ -493,6 +532,25 @@ fi
           v=$2; sub(/^share=/,"",v); sub(/%$/,"",v); if ($1 != "wait") print v, $1 }' "$desk_prof" |
         sort -rn | head -3 | awk '{ printf "%s(%s%%) ", $2, $1 }')"
       echo "TOP3_DESKTOP: ${desk_top3:-none} (${desk_interval}s window; startup icon resolve may dominate)"
+      # Presented-frame samples are the only real evidence for a presentation-only marquee;
+      # report the measured count per window instead of a percentile built from too few frames.
+      present_stats="$(awk '/^PRESENT_INTERVAL:/{want=1;next} want && /^ present-interval / {
+          for (i = 1; i <= NF; i++) if ($i ~ /^count=/) {
+            split($i, a, "="); c = a[2] + 0; s = s (k++ ? "," : "") c; if (c > max) max = c
+          }
+          want=0 }
+        END { printf "%s %d", (k ? s : "none"), max }' "$desk_prof")"
+      read -r present_series present_max <<<"$present_stats"
+      present_max=${present_max:-0}
+      comp_present_windows="$(grep -c '^PRESENT_INTERVAL:' "$LOG" 2>/dev/null || true)"
+      echo "- Desktop present-interval samples per profiler window: ${present_series:-none} (need >= $PRESENT_MIN for a p99)."
+      echo "- Compositor present-interval windows: ${comp_present_windows:-0} (the compositor emits none for this workload)."
+      if (( present_max < PRESENT_MIN )); then
+        echo "- PRESENT-SAMPLES-LOW: present-samples-low (max present samples in one window = $present_max < $PRESENT_MIN); no p99 is claimed."
+      fi
+      if [[ -s "$XT_LOG" ]]; then
+        echo "- Marquee sweep marker in compositor log: $(grep -m1 '^SCRIPT_MARQUEE ' "$LOG" 2>/dev/null || echo missing)"
+      fi
     fi
   fi
   echo ''

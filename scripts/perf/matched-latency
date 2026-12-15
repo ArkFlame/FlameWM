@@ -18,9 +18,12 @@
 #   staged binaries, the harness sample bracket CONTAINS the injected drag
 #   (T0 <= inject_start+2ms and inject_end <= T1+2ms, both CLOCK_REALTIME epoch ms),
 #   consecutive profiler tick spacing 900-1100ms, input_dispatch and dispatch_scene
-#   counts > 0 (both arms), compositor POINTER motion_events_s sum >= 0.9x helper motions.
-# Phase and present p99 are reported only from >= 30 samples; otherwise NA. NA is
-# unavailable, never zero: a pair with NA in either arm contributes NA, not a delta.
+#   counts > 0 (both arms), compositor POINTER motion_events_s sum >= 0.9x helper motions,
+#   the compositor log's SCRIPT_MARQUEE sweep marker reports bracket=ok.
+# Phase and present p99 are reported only from >= 30 samples; otherwise NA. A
+# presentation-only run with fewer than 30 presented-frame intervals is rejected with
+# reason=present-samples-low plus the measured present_count. NA is unavailable, never zero:
+# a pair with NA in either arm contributes NA, not a delta.
 # A pair is attempted twice. A failed attempt is moved under OUT/rejected/ (never
 # deleted) and its stale .valid/.stdout/.stderr siblings go with it. Incomplete
 # pairs are never averaged. CPU coverage gates are unchanged.
@@ -102,12 +105,18 @@ metrics() { # dir outfile
       for (i = 1; i <= NF; i++) if (index($i, key "=") == 1) { split($i, a, "="); return a[2] }
       return ""
     }
-    # Compositor probes come only from the compositor profile, never the desktop client.
-    FNR == 1 { pi_on = 0; ph_on = 0; comp = (FILENAME ~ /flamewm-wayland\.profile\.log$/) }
-    /^PRESENT_INTERVAL:/ { pi_on = comp; next }
-    pi_on && /^ present-interval / {
-      pi = ns(kv("p99")); pi_n = kv("count") + 0; pi_on = 0; next
+    # PHASE probes come only from the compositor profile, never the desktop client.
+    FNR == 1 { pi_open = 0; ph_on = 0; comp = (FILENAME ~ /flamewm-wayland\.profile\.log$/) }
+    # Presentation evidence: keep the window with the most real samples. A 1-2 sample idle
+    # window cannot carry a p99, and for a marquee the presenter is the X11 desktop client.
+    /^PRESENT_INTERVAL:/ { pi_open = 1; next }
+    pi_open && /^ present-interval / {
+      pi_open = 0
+      p = kv("p99"); c = kv("count") + 0
+      if (p != "" && c > best_c) { best_c = c; best_v = ns(p); best_src = (comp ? "compositor" : "desktop") }
+      next
     }
+    pi_open && NF { pi_open = 0 }
     /^ smaps / { pss = kv("pss"); sub(/kB$/, "", pss) }
     # Each profiler tick prints its own PHASE_LATENCY block; the last one is an arbitrary tail
     # second, not the second the workload ran in. Keep the block with the most samples in its
@@ -133,7 +142,8 @@ metrics() { # dir outfile
     END {
       close_phase()
       ok = (idn >= min && dsn >= min && sfn >= min) ? 1 : 0
-      if (pi_n >= min) printf "present_p99_ns=%d\n", pi; else print "present_p99_ns=NA"
+      if (best_c >= min) printf "present_p99_ns=%d\n", best_v; else print "present_p99_ns=NA"
+      printf "present_count=%d\npresent_source=%s\n", best_c, (best_c > 0 ? best_src : "none")
       if (ok) printf "input_dispatch_p99_ns=%d\ndispatch_scene_p99_ns=%d\nscene_flip_p99_ns=%d\nphase_sum_p99_ns=%d\n", id, ds, sf, id + ds + sf
       else print "input_dispatch_p99_ns=NA\ndispatch_scene_p99_ns=NA\nscene_flip_p99_ns=NA\nphase_sum_p99_ns=NA"
       printf "phase_ok=%d\ninput_dispatch_count=%d\ndispatch_scene_count=%d\nscene_flip_count=%d\npss_kb=%d\n", ok, idn + 0, dsn + 0, sfn + 0, pss + 0
@@ -194,7 +204,7 @@ tick_spacing_ok() { # tick-epochs.txt
 
 validate() { # dir label
   local dir="$1" label="$2" f="$1/environment.txt" tmp="$1/metrics.tmp"
-  local line bin xt=NA motions=0 rev=0 sweeps=0 istart=0 iend=0 interval xrc dirty idn dsn cm
+  local line bin xt=NA motions=0 rev=0 sweeps=0 istart=0 iend=0 interval xrc dirty idn dsn cm pcn psrc
   rm -f "$tmp"
   [[ -f "$f" ]] || { fail environment-missing; return 1; }
   [[ -f "$dir/summary.md" && -s "$dir/pid-cpu.txt" && -f "$dir/compositor.log" ]] || { fail artifacts-missing; return 1; }
@@ -245,6 +255,10 @@ validate() { # dir label
   if [[ $SCENARIO == marquee ]]; then
   sha_match "$f" xtest_helper "$HELPER" || { fail sha-mismatch-helper; return 1; }
   bracket_ok "$f" "$line" || return 1
+  # The compositor log carries the harness-emitted sweep marker (window-move's SCRIPT_DRAG
+  # analogue): it must exist and report the same containment the gate above just proved.
+  grep -q '^SCRIPT_MARQUEE steps=' "$dir/compositor.log" 2>/dev/null || { fail script-marquee-missing; return 1; }
+  grep -q '^SCRIPT_MARQUEE .* bracket=ok$' "$dir/compositor.log" 2>/dev/null || { fail script-marquee-not-contained; return 1; }
   fi
   tick_spacing_ok "$dir/tick-epochs.txt" || return 1
   metrics "$dir" "$tmp"
@@ -253,8 +267,14 @@ validate() { # dir label
     # A workload the compositor only presents (the desktop client paints the marquee) arms no
     # scene probes: the phase counters are legitimately zero, so the presented-frame interval is
     # the primary metric and it must have real samples.
-    po=$(gval "$tmp" present_p99_ns)
-    [[ -n $po && $po != NA ]] || { rm -f "$tmp"; fail present-p99-na; return 1; }
+    po=$(gval "$tmp" present_p99_ns); pcn=$(gval "$tmp" present_count); psrc=$(gval "$tmp" present_source)
+    if [[ -z $po || $po == NA ]]; then
+      # Reject on the measured count: a percentile over fewer than MIN_SAMPLES frames is
+      # unavailable, and the reason names the count so the evidence is unambiguous.
+      rm -f "$tmp"
+      fail "present-samples-low present_count=${pcn:-0} present_source=${psrc:-none} min=$MIN_SAMPLES"
+      return 1
+    fi
   elif ! (( ${idn:-0} > 0 && ${dsn:-0} > 0 )); then
     rm -f "$tmp"; fail phase-counts-zero; return 1
   fi
