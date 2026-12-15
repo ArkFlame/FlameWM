@@ -1,3 +1,33 @@
+## 0.2.49 — V29 stabilization: first full compile, test, lint and packaging gate pass
+
+Private candidate from a frozen source SHA. Software gates executed; hardware
+acceptance remains UNVERIFIED until measured on the target machines.
+
+- Compilation: the integrated tree compiles for the first time since the
+  source-only phase. `cargo check --locked --workspace --all-targets` exits 0,
+  and the DRM/multi-GPU configurations compile under `--all-features`.
+- Compile repairs at their owners: API/DTO drift (network access-point
+  `interface`, Bluetooth adapter fields, power time estimates), control-wire
+  encode/decode arms, reactor weak loop handle, render-core layout lifetimes and
+  legacy v6 blur decoding, render-x11 damage-plan/scroll/surface borrowing,
+  ui-document compiled-document replacement, session-core probe lifetimes,
+  remote-fs cancellation path, archiver cancel-before-publish, finder/watch
+  signatures.
+- Tests: `cargo test --workspace --all-targets --all-features` passes
+  (10,148 passed / 0 failed at the pre-lint checkpoint; the final gate reran it
+  after the lint wave). Deferred fixture debt from `202fe8677` (12 items / 30
+  sites) is reconciled.
+- Lint: `scripts/lint` (architecture guard, fmt, check, clippy `-D warnings`,
+  all-features tests) exits 0; `scripts/check` (guards, tests, release build,
+  compiled-shell RWR inspection) exits 0.
+- UI: Explorer/Shell/Task Manager templates were brought inside the render
+  compiler's supported CSS subset (`outline`, `letter-spacing`,
+  `text-transform`, `font-variant-numeric`, `text-align`, `flex-shrink`,
+  multi-value `flex`). Focus rings use borders or projected focus-ring nodes.
+- Known open: no hardware validation of hover latency, gaming cadence/CPU,
+  GameMode restoration, audio final-ack, session/lock or capture privacy;
+  performance claims from before V29 remain unmeasured.
+
 ## 0.2.48 — V20 adaptive resource scheduler (source slices 9-18)
 
 Compiled and gated only at release build time; runtime behaviour UNVERIFIED on hardware.
