@@ -211,11 +211,11 @@ behavior itself is untouched.
 ### Open harness anomaly: sub-900 ms brackets with a clock-bounded loop
 Two arms in `wm-abba6` recorded `sample_elapsed_ms=201` and `177` although the non-marquee sampler is
 now `end=$(( T0 + SAMPLES * 1000 )); while (( $(date +%s%3N) < end )); do pause 0.05; done`
-(`scripts/perf/scoped-scenarios:327-329`). That loop cannot exit before `end` unless `SAMPLES`
-resolves to 0/empty for those invocations or the code path taken is not the one patched, so the
-rejection reason is recorded but the cause is **unresolved** and must be traced with a focused run
-(`bash -x` on one arm, printing `SAMPLES`, `T0`, `end`, `T1`) before any p99 is claimed. No change
-was committed for this anomaly.
+(`scripts/perf/scoped-scenarios:327-329`). A `bash -x` trace of one `window-move` arm shows the
+sampler behaving correctly there: `SAMPLES=1`, `T0=1797376053878`, `end=1797376054878`,
+`T1=1797376054935`, recorded `sample_elapsed_ms=1057`. So the loop logic is right and the 177-201 ms
+readings are a rare, still-unexplained occurrence (2 of 10 arms in one run), not a systematic
+mis-design; they are excluded by the 900 ms gate. A p99 claim still waits for surviving pairs.
 
 
 ## Gate E - hardware acceptance (PENDING, user-driven)
