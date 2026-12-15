@@ -35,7 +35,7 @@ ROOT="$(cd "$HERE/../.." && pwd -P)"
 HARNESS="$ROOT/scripts/perf/scoped-scenarios"
 HELPER="${XTEST_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
 BASE=''; CAND=''; PAIRS=10; OUT=''; AGG_ONLY=0; DROPPED=0
-VALIDATE_ONLY=0; VO_DIR=''; VO_LABEL=''
+VALIDATE_ONLY=0; VO_DIR=''; VO_LABEL=''; PONLY=0
 MIN_SAMPLES=30
 
 usage() {
@@ -46,6 +46,10 @@ Usage: scripts/perf/matched-latency --base DIR --cand DIR --pairs N --out DIR
   --pairs        ABBA pair count (default 10; each pair = 4 one-second runs)
   --out          evidence directory (completed pairs are not rerun; failed attempts go to OUT/rejected)
   --aggregate-only  rebuild pairs.tsv/summary.md from existing evidence
+  --presentation-only  PRIMARY metric is the presented-frame interval p99 (present_p99_ns).
+                 Use it when the compositor performs no scene action for the workload and the
+                 input_dispatch/dispatch_scene probes therefore record no samples; composition
+                 shares stay diagnostic and phase p99 is NA, never zero.
   --validate-only DIR LABEL  apply the per-run gates to one run dir (LABEL B1|B2|C1|C2);
                  prints the result, exit 0 valid, 1 invalid, writes nothing to OUT
   --help         this text
@@ -58,6 +62,7 @@ while (($#)); do
       (($# >= 2)) || { echo "matched-latency: $1 needs a value" >&2; exit 2; }
       case "$1" in --base) BASE=$2;; --cand) CAND=$2;; --pairs) PAIRS=$2;; --out) OUT=$2;; esac
       shift 2 ;;
+    --presentation-only) PONLY=1; shift ;;
     --validate-only)
       (($# >= 3)) || { echo "matched-latency: --validate-only needs DIR LABEL" >&2; exit 2; }
       VALIDATE_ONLY=1; VO_DIR=$2; VO_LABEL=$3; shift 3 ;;
@@ -205,7 +210,15 @@ validate() { # dir label
   tick_spacing_ok "$dir/tick-epochs.txt" || return 1
   metrics "$dir" "$tmp"
   idn=$(gval "$tmp" input_dispatch_count); dsn=$(gval "$tmp" dispatch_scene_count); cm=$(gval "$tmp" compositor_motions)
-  if ! (( ${idn:-0} > 0 && ${dsn:-0} > 0 )); then rm -f "$tmp"; fail phase-counts-zero; return 1; fi
+  if (( PONLY )); then
+    # A workload the compositor only presents (the desktop client paints the marquee) arms no
+    # scene probes: the phase counters are legitimately zero, so the presented-frame interval is
+    # the primary metric and it must have real samples.
+    po=$(gval "$tmp" present_p99_ns)
+    [[ -n $po && $po != NA ]] || { rm -f "$tmp"; fail present-p99-na; return 1; }
+  elif ! (( ${idn:-0} > 0 && ${dsn:-0} > 0 )); then
+    rm -f "$tmp"; fail phase-counts-zero; return 1
+  fi
   if ! (( ${cm:-0} * 10 >= motions * 9 )); then rm -f "$tmp"; fail compositor-motion-low; return 1; fi
   mv "$tmp" "$dir/metrics.txt"
   printf 'elapsed_ms=%s motions=%s reversals=%s sweeps=%s inject=[%s,%s] bracket=ok xtest_rc=0 dirty_commit=0 compositor_motions=%s phase_ok=%s\n' \
@@ -364,13 +377,16 @@ awk -F'\t' -v dropped="$DROPPED" '
   }
   END {
     print "# matched-latency: paired ABBA latency deltas (candidate - baseline)"
-    print "# PRIMARY: phase_sum_p99_ns = input_dispatch + dispatch_scene + scene_flip p99; negative favours candidate."
+    if (ponly)
+      print "# PRIMARY (presentation-only): present_p99_ns = presented-frame interval p99; negative favours candidate."
+    else
+      print "# PRIMARY: phase_sum_p99_ns = input_dispatch + dispatch_scene + scene_flip p99; negative favours candidate."
     print "# Composition shares and /proc/PSS counters are DIAGNOSTIC ONLY, never a gain verdict."
     print "# NA = unavailable (probe missing in either arm, or fewer than 30 samples); NA is excluded, never zero."
     printf "pairs=%d dropped=%d\n", rows, dropped
     if (rows == 0) { print "VERDICT: NO-DATA (no complete valid pair)"; exit }
-    stat(7,  "phase_sum_p99_ns", 1)
-    stat(4,  "present_p99_ns", 0)
+    stat(7,  "phase_sum_p99_ns", ponly ? 0 : 1)
+    stat(4,  "present_p99_ns", ponly ? 1 : 0)
     stat(10, "input_dispatch_p99_ns", 0)
     stat(13, "dispatch_scene_p99_ns", 0)
     stat(16, "scene_flip_p99_ns", 0)
@@ -380,5 +396,5 @@ awk -F'\t' -v dropped="$DROPPED" '
     stat(28, "ctxt_delta", 0)
     stat(31, "pss_kb", 0)
   }
-' "$OUT/pairs.tsv" >"$OUT/summary.md"
+' ponly="$PONLY" "$OUT/pairs.tsv" >"$OUT/summary.md"
 cat "$OUT/summary.md"
