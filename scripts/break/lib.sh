@@ -7,6 +7,10 @@ BREAK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="$(cd "$BREAK_DIR/../.." && pwd -P)"
 BIN_SRC="${BREAK_BIN_SRC:-/run/media/linsaftw/SDD/gate-targets/break-fast/fast}"
 RUN="${BREAK_RUN:-$REPO/.agents/runtime/break/$(date +%Y%m%d-%H%M%S)}"
+# The sandbox tree becomes HOME for the session and desktop, and the product
+# correctly rejects a relative HOME. Fail here instead of misdiagnosing it later
+# as a product failure (a relative HOME makes the desktop exit and trash fail).
+[[ "$RUN" == /* ]] || { printf '[break] BREAK_RUN must be an absolute path: %s\n' "$RUN" >&2; exit 2; }
 RESULTS="$RUN/results.tsv"
 CLK_TCK="$(getconf CLK_TCK)"
 mkdir -p "$RUN" && touch "$RESULTS"

@@ -244,22 +244,24 @@ def run(bin_dir, out):
         menu_open = shot("task-menu-open.png")
         check("right-click on a task button opens its menu", diff_count(menu_closed, menu_open) > 300,
               f"changed={diff_count(menu_closed, menu_open)}")
-        for step in ("Down", "Down"):
-            tap(step)
+        # Row policy (shell-core menu_policy, documented there): the pin row sits above Close
+        # and Close is always last, so Down lands on Pin and Down, Down on Close.
+        tap("Down")
         tap("Return")
         time.sleep(1.0)
         after = names()
-        check("Down, Down, Return fires exactly one row action (Pin: no window closes)", after == before,
+        check("Down, Return fires Pin and closes no window", after == before,
               f"before={before} after={after}")
         reset()
         before = names()
         rclick(*TASK_BUTTON[2])
         tap("Down")
+        tap("Down")
         tap("Return")
         time.sleep(1.5)
         after = names()
         closed = sorted(set(before) - set(after))
-        check("Down, Return on a task menu closes that task's window once", len(closed) == 1 and len(after) == len(before) - 1,
+        check("Down, Down, Return on a task menu closes that task's window once", len(closed) == 1 and len(after) == len(before) - 1,
               f"closed={closed}")
 
         reset()
@@ -274,15 +276,15 @@ def run(bin_dir, out):
         check("Escape returns focus to the window active before the menu", active_name() == active_before,
               f"active={active_name()!r} before={active_before!r}")
 
-        # Up wraps: from the first row of a running task menu, Up lands on Pin (the last row), so focus
-        # stays where it was; a clamped Up would fire Activate and move focus to the task's window.
+        # Up wraps: from the first row (Pin) Up lands on Close (the last row), so focus stays where it
+        # was; a clamped Up would fire Pin instead and leave the task unfocused.
         reset()
         active_before = active_name()
         rclick(*TASK_BUTTON[2])
         tap("Up")
         tap("Return")
         time.sleep(1.2)
-        check("Up from the first task row wraps to Pin (focus does not move to the task)",
+        check("Up from the first task row wraps to Close (focus does not move to the task)",
               active_name() == active_before, f"active={active_name()!r} before={active_before!r}")
 
         # Taskbar background menu has keyboard rows: Down moves to Task Manager (row 2) and Return fires it,
@@ -563,6 +565,11 @@ def run_desktop(bin_dir, out):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    # OUT_DIR becomes each sandbox HOME; the product rejects a relative HOME, which
+    # would surface as a desktop startup failure instead of a usage error.
+    if not os.path.isabs(sys.argv[2]):
+        print("OUT_DIR must be an absolute path", file=sys.stderr)
         sys.exit(2)
     # Every scenario runs even when an earlier one fails, so one run reports all verdicts.
     results = [run(sys.argv[1], sys.argv[2]), run_lock(sys.argv[1], sys.argv[2]), run_desktop(sys.argv[1], sys.argv[2])]

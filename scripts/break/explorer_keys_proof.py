@@ -192,7 +192,11 @@ def run(bin_dir, out):
         key("d", wait=1.0)
         key("Delete", wait=1.5)
         key("Return", wait=2.5)
-        check("Enter on OK moves the file to trash", not exists("delete-me.txt"))
+        # Capture the state the key produced: a dialog still on screen, a status
+        # line, or the listing after the move. Without it a FAIL cannot be diagnosed.
+        shot("after-final-return")
+        check("Enter on OK moves the file to trash", not exists("delete-me.txt"),
+              f"exists={exists('delete-me.txt')}")
         d.flush()
         return all(verdicts)
     finally:
@@ -209,5 +213,10 @@ def run(bin_dir, out):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    # OUT_DIR becomes the sandbox HOME, and the product rejects a relative HOME
+    # (XDG requires an absolute home), which would look like a trash failure.
+    if not os.path.isabs(sys.argv[2]):
+        print("OUT_DIR must be an absolute path", file=sys.stderr)
         sys.exit(2)
     sys.exit(0 if run(sys.argv[1], sys.argv[2]) else 1)

@@ -61,6 +61,32 @@
 - `scripts/check` at 0.2.48 source: `INNER_EXIT:0` (`.agents/runtime/v29/gate-c/check-script-8.log`).
 - `scripts/build-deb` at clean commit `2973c3501` (HEAD `09ff7f7c` adds only this ledger): `INNER_EXIT:0`.
 
+## Gate C2 - isolated P0 fixtures executed (software-side evidence)
+Run on the final SHA from release binaries in `/home/linsaftw/.cache/cargo-target/release`,
+with private Xvfb displays and isolated HOME/XDG; the host session is never touched.
+
+| Fixture | Result | Evidence |
+|---|---|---|
+| `scripts/break/lock-x11.sh` | **PASS** (`INNER_EXIT:0`) | full-screen lock cover; `Super+Space` while locked changed `0.00%` of pixels (launcher blocked); lock respawned 763 ms after SIGKILL with the cover restored; a post-input unsolicited activation was refused with `_NET_WM_STATE_DEMANDS_ATTENTION`; links: `.agents/runtime/v29/p0/lock-x11.log`, `p0/break-run/results.tsv` |
+| `scripts/break/explorer_keys_proof.py` | **PASS** (14/14, `EXIT:0`) | arrows, type-ahead, Enter/Backspace navigation, F2 rename on disk, Delete confirm, Escape cancel, Tab focus ring and wrap, Return on Cancel keeps the file, Return on the primary trashes it (`.trashinfo` written) |
+| `scripts/flamewm-nested-smoke` | **PASS** | nested compositor survived its 10 s bound under a private Xvfb |
+| `scripts/break/shell_sweep_proof.py` | see below | Alt+Tab single-step, task-menu keyboard rows, taskbar menu, desktop rename, lock focus |
+| `scripts/perf/matched-latency` | **NO-DATA** | all three ABBA pairs rejected by the harness's own validity gates: `dirty-tree` in the main worktree (user-provided untracked files cannot be removed), then `tick-spacing` in a clean detached worktree (the host runs a live desktop, so consecutive profiler ticks fall outside 900-1100 ms). No hover/latency number is claimed. |
+| `scripts/fullscreen-frames` | **BLOCKED** | needs a `fullscreen-grid` client (`FULLSCREEN_GRID_BIN`, default `.target/release/fullscreen-grid`); no such binary or source exists in the tree, so the Alt+Enter/Alt+Tab frame sequence cannot run. |
+| `cargo-deny` / `cargo-audit` | **UNAVAILABLE** | neither tool is installed and the repository defines no `deny.toml`/audit step in `.github/workflows`; the security-adjacent repo gates that do exist (architecture guard, UI contract guard, package dependency/install-surface tests, RWR provenance) all pass in `scripts/lint` and `scripts/check`. |
+
+Harness correction made while running these: a **relative** sandbox `OUT_DIR`/`BREAK_RUN`
+produces a relative sandbox `HOME`, which the product correctly rejects ("HOME is not
+set" / "not an absolute path"), and that surfaced as a false trash/desktop failure.
+`scripts/break/lib.sh`, `explorer_keys_proof.py` and `shell_sweep_proof.py` now reject a
+relative sandbox path with a usage error, and the task-menu keyboard checks follow the
+documented row policy (Pin above Close, Close last) instead of the older order.
+
+Not executed (no isolated fixture exists in the repo): GameMode restore, Open With
+transaction/persistence, audio final-ack, Connections radio/pairing, Task Manager
+viewport/PID safety, clipboard/capture privacy beyond the unit tests in the 10,149-test
+suite. These remain unverified claims, not passes.
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
