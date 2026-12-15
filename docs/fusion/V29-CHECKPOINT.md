@@ -118,6 +118,24 @@ Still not executed as an isolated runtime fixture, with the reason:
 
 These remain unverified claims, not passes.
 
+## Gate E1 - matched idle measurement on this host (preliminary, NOT Coradir)
+Baseline built from tag `v0.2.48` (`bac1497a3`) in a detached worktree with an isolated target
+dir; candidate is the release binary from the audited tree. Same host, same script
+(`scripts/measure-idle`), interleaved order B/C/C/B, one Xvfb + WM per run, strace-sampled 5 s
+window after a 6 s warmup.
+
+| arm | idle RSS (kB) | wakeups/s | statx/s |
+|---|---|---|---|
+| B `bac1497a3` | 10372, 10300 | 0.6, 0.4 | 0.6, 0.4 |
+| C `0.2.49` | 11204, 11208 | 0.4, 0.4 | 0.4, 0.4 |
+
+Read-out: wakeups and statx are equal-or-lower in the candidate; **idle WM RSS is ~0.87 MB
+higher (+8.4%)**. Two samples per arm with strace in the loop, WM-only idle (no shell/desktop),
+and not the Coradir target - a real preliminary signal to investigate, not a release verdict.
+
+Limits: this is a paired host-local number, not the matched Coradir protocol; shell/desktop/XWayland
+and gaming loads are not included; `matched-latency` remains NO-DATA here (harness timing gates).
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
