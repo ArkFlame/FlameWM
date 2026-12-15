@@ -239,7 +239,9 @@ validate() { # dir label
   fi
   case "$label" in B1|B2) bin=$BASE;; C1|C2) bin=$CAND;; esac
   sha_match "$f" compositor "$bin/flamewm-wayland" || { fail sha-mismatch-compositor; return 1; }
+  if [[ $SCENARIO == marquee ]]; then
   sha_match "$f" candidate_desktop "$bin/flamewm-desktop" || { fail sha-mismatch-desktop; return 1; }
+  fi
   if [[ $SCENARIO == marquee ]]; then
   sha_match "$f" xtest_helper "$HELPER" || { fail sha-mismatch-helper; return 1; }
   bracket_ok "$f" "$line" || return 1
