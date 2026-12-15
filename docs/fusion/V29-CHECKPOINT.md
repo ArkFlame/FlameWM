@@ -136,6 +136,29 @@ and not the Coradir target - a real preliminary signal to investigate, not a rel
 Limits: this is a paired host-local number, not the matched Coradir protocol; shell/desktop/XWayland
 and gaming loads are not included; `matched-latency` remains NO-DATA here (harness timing gates).
 
+### RSS attribution (why the candidate is ~0.9 MB heavier)
+`scripts/measure-idle-smaps` (new diagnostic; private Xvfb, isolated HOME, one smaps sample after
+an 8 s warmup) groups resident memory by mapping class:
+
+| class | `bac1497a3` (kB) | `0.2.49` (kB) | delta |
+|---|---|---|---|
+| executable mapping | 3852 | 4660 | **+808** |
+| heap | 1688 | 1748 | +60 |
+| shared libs | 4392 | 4472 | +80 |
+| other / stack | 244 | 248 | +4 |
+| **smaps_rollup Rss** | **10176** | **11128** | **+952** |
+| smaps_rollup Pss | 6311 | 7221 | +910 |
+| Anonymous | 2216 | 2292 | +76 |
+
+Section sizes explain the executable growth: `.text` 5010.5 -> 5384.6 kB (+374), `.data.rel.ro`
+113.4 -> 119.0 kB, while `.rodata` is slightly smaller. The candidate binary is *smaller on disk*
+(6.52 vs 7.30 MB) but touches more code pages at idle.
+
+Verdict: **not a leak** - heap and anonymous memory grow by ~76-136 kB combined; the delta is
+resident executable pages from the stabilization wave's added code paths. A future code-size pass
+(LTO/`opt-level=s` or trimming dead paths) is the correct lever, not a stabilization fix; the
+behavior itself is untouched.
+
 ## Gate E - hardware acceptance (PENDING, user-driven)
 - Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
 - Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.

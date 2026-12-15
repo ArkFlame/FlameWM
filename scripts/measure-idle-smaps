@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Idle RSS attribution for one FlameWM build: start a private Xvfb, run BIN against it in an
+# isolated HOME, sample /proc/<pid>/smaps once after a fixed warmup, and print Rss/Pss grouped by
+# mapping class (binary, heap, anonymous, shared libs, stack, other) plus smaps_rollup totals.
+# Diagnostic only; it never touches the host display.
+# usage: scripts/measure-idle-smaps BIN [WARMUP_SECONDS] [DISPLAY_NUM]
+set -Eeuo pipefail
+BIN="${1:?usage: measure-idle-smaps BIN [warmup_s] [display_num]}"
+WARMUP="${2:-8}"
+NUM="${3:-96}"
+[[ -x "$BIN" ]] || { echo "measure-idle-smaps: not executable: $BIN" >&2; exit 2; }
+for tool in Xvfb xprop awk; do
+  command -v "$tool" >/dev/null || { echo "measure-idle-smaps: $tool required" >&2; exit 2; }
+done
+LOG="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-idle-smaps.XXXXXX")"
+mkdir -p "$LOG/home/.config" "$LOG/run"
+export HOME="$LOG/home" XDG_CONFIG_HOME="$LOG/home/.config" XDG_DATA_HOME="$LOG/home/.local/share"
+export XDG_RUNTIME_DIR="$LOG/run" TMPDIR="$LOG/run" FLAMEWM_CONFIG_DIR="$LOG/home/.config/flamewm"
+unset WAYLAND_DISPLAY || true
+xvfb_pid=''
+wm_pid=''
+cleanup() {
+  [[ -n "$wm_pid" ]] && kill -TERM "$wm_pid" 2>/dev/null || true
+  [[ -n "$xvfb_pid" ]] && kill -TERM "$xvfb_pid" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$LOG"
+}
+trap cleanup EXIT
+DISPLAY_NAME=":$NUM"
+Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset >"$LOG/xvfb.log" 2>&1 &
+xvfb_pid=$!
+timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
+  || { echo "measure-idle-smaps: private Xvfb did not start" >&2; exit 1; }
+DISPLAY="$DISPLAY_NAME" setsid "$BIN" >"$LOG/wm.log" 2>&1 &
+wm_pid=$!
+timeout $((WARMUP + 15))s bash -c "until grep -qE 'settings path|wayland|X11' '$LOG/wm.log' 2>/dev/null || ! kill -0 $wm_pid 2>/dev/null; do :; done" || true
+sleep "$WARMUP"
+kill -0 "$wm_pid" 2>/dev/null || { echo "measure-idle-smaps: WM exited early" >&2; tail -5 "$LOG/wm.log" >&2; exit 1; }
+echo "binary=$BIN pid=$wm_pid"
+awk -v bin="$(basename "$BIN")" '
+  /^[0-9a-f]+-[0-9a-f]+/ { name = $0; sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "", name); next }
+  /^Rss:/ { rss[name] += $2 }
+  /^Pss:/ { pss[name] += $2 }
+  END {
+    for (n in rss) {
+      cls = "other"
+      if (index(n, bin) > 0) cls = "binary"
+      else if (n ~ /\[heap\]/) cls = "heap"
+      else if (n ~ /^\[anon/) cls = "anon"
+      else if (n ~ /\[stack\]/) cls = "stack"
+      else if (n ~ /\.so/) cls = "libs"
+      else if (n ~ /^\/dev\//) cls = "dev"
+      r[cls] += rss[n]; p[cls] += pss[n]
+    }
+    printf "%-8s %10s %10s\n", "class", "rss_kb", "pss_kb"
+    for (c in r) printf "%-8s %10d %10d\n", c, r[c], p[c]
+  }
+' "/proc/$wm_pid/smaps" | sort
+echo "--- smaps_rollup"
+grep -E '^(Rss|Pss|Shared_Clean|Private_Dirty|Anonymous):' "/proc/$wm_pid/smaps_rollup"
