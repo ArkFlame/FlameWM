@@ -35,5 +35,20 @@
 - Unsupported CSS properties were replaced by supported equivalents or removed where they were no-ops: `margin-top:auto`, `border-top`, `letter-spacing`, `text-transform`, `font-variant-numeric`, `text-align`, `flex-shrink:0` (-> `min-width`/`min-height`), `flex:1 1 0` (-> `flex-grow:1`).
 - Focus rings that used `outline` became borders or rely on already-projected focus-ring elements.
 
+## Gate D - private candidate package (BUILT, hardware-unverified)
+- Version bump `0.2.48 -> 0.2.49` (`ac22b161b`): `Cargo.toml`, regenerated `Cargo.lock` (62 workspace members), CHANGELOG entry. No tag, no publication.
+- Builder fix `46aef8c37`: `packaging/debian/builder.Dockerfile` pinned Rust 1.88 while `Cargo.toml` declares `rust-version = "1.89"`; the pinned image now installs 1.89.
+- `scripts/build-deb` gained an opt-in `FLAMEWM_DEB_DOCKER_NETWORK` (applied to `build` and the inner run) because this host's Docker bridge has no DNS; the default is unchanged. Built with `FLAMEWM_DEB_DOCKER_NETWORK=host CARGO_BUILD_JOBS=2`.
+- Artifact: `.target/dist/flamewm_0.2.49_amd64.deb` (24.6 MiB), `INNER_EXIT:0`, script reported "checksums=verified, X11 session=present, terminal=present".
+- SHA256: deb `42440850aba659b83839590cda318302dc54d11cbc1f83bb87d1a0fe066c73ec`, source tar `34d036d97be337c3d4e1ae1c1d311f0bbefdf2b6fc86df06b24f909d145faa85`, linux tar `e9e579e1bbf12d5e040e2bb7cd373aacb7d2c46be1dcba48425cb3c112347113`; all three listed in `SHA256SUMS` and verified.
+- Metadata: Package `flamewm`, Version `0.2.49`, Architecture `amd64`, Section `x11`, Installed-Size `186156`, `Depends: libc6 (>= 2.35), ...`.
+- ABI: max symbol requirement `GLIBC_2.35` (flamewm-wayland, flamewm-shell, flamewm-apps), `GLIBC_2.34` for session/render-x11 - the jammy baseline.
+- Contents/permissions: 12,418 entries; `/usr/bin/flamewm*` 0755 (multi-call app hard links), `/usr/share/xsessions/flamewm.desktop` and `/usr/share/wayland-sessions/flamewm-wayland.desktop` present 0644; no setuid/setgid/world-writable files; no font binaries beyond the licensed bundled fallback.
+- Rollback preserved: `.target/dist/flamewm_0.2.48_amd64.deb` unchanged, SHA256 `5a2e2436fafa7b59c8bcc2390850658572b175464080e92f6e5373ae3bf23e08` (plus its source/linux tarballs).
+
+## Gate E - hardware acceptance (PENDING, user-driven)
+- Not executed: no physical Coradir/Bay Trail run, so no FPS/frametime, hover latency, WM CPU core-seconds, PSS, wakeups or GPU-copy measurements exist for 0.2.49, and 0.2.48 was never measured on the same machine under the same conditions.
+- Required before any public stable: matched baseline (0.2.48) vs candidate (0.2.49) runs on the same machine, backend, power state, refresh, driver, resolution, scale, wallpaper and game settings; record presented frames and frame intervals (not the game counter), total and per-process CPU core-seconds, PSS, wakeups, GPU copies, and 1%/p99 tail latency. Physical tests remain manual.
+
 ## Still unproven
 - Full test pass/fail/ignored totals; clippy/lint; architecture and security gates; DRM/multi-GPU feature matrix behavior (not just compilation); isolated runtime UX checks; private `.deb` candidate and hashes; matched performance measurements; all hardware acceptance.

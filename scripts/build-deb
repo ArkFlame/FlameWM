@@ -77,10 +77,17 @@ if (( native == 0 )) && [[ "${FLAMEWM_DEB_IN_CONTAINER:-}" != 1 ]]; then
             "$host_glibc" "$BASELINE_GLIBC" "$BASELINE_IMAGE"
         mkdir -p "$TARGET_DIR" \
             || fail "cannot create CARGO_TARGET_DIR=$TARGET_DIR (fix the path or its permissions; no fallback is used)"
-        "$engine" build --build-arg "DEBIAN_IMAGE=$BASELINE_IMAGE" \
+        # Opt-in engine networking. The default bridge has no DNS on some hosts
+        # (VPN/firewall setups), which makes apt and the crates.io fetch fail inside
+        # the builder; FLAMEWM_DEB_DOCKER_NETWORK=host reuses the host resolver.
+        engine_network=()
+        if [[ -n "${FLAMEWM_DEB_DOCKER_NETWORK:-}" ]]; then
+            engine_network=(--network "$FLAMEWM_DEB_DOCKER_NETWORK")
+        fi
+        "$engine" build "${engine_network[@]}" --build-arg "DEBIAN_IMAGE=$BASELINE_IMAGE" \
             -f "$ROOT/packaging/debian/builder.Dockerfile" -t "$image_tag" "$ROOT/packaging/debian" \
             || fail "cannot build the $image_tag image"
-        exec "$engine" run --rm -u "$(id -u):$(id -g)" \
+        exec "$engine" run --rm "${engine_network[@]}" -u "$(id -u):$(id -g)" \
             -e HOME=/tmp \
             -e "CARGO_TARGET_DIR=$TARGET_DIR" \
             -e FLAMEWM_DEB_IN_CONTAINER=1 \
