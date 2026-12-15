@@ -152,6 +152,9 @@ ALTFIFO="$RUN/alt.fifo"; mkfifo "$ALTFIFO"
   <"$ALTFIFO" >"$RUN/xinject-alt.log" 2>&1 &
 XI=$!; PIDS+=("$XI")
 exec 9>"$ALTFIFO"
+# Fixed paint settle: the switcher is mapped by the WM one loop turn after the Tab tap, and the
+# capture used to race it (frame 02 identical to frame 01 while the switcher window existed).
+sleep 0.8
 cap 02-switcher
 exec 9>&-
 wait "$XI" || fail_run "alt+Tab injector failed (see xinject-alt.log)"
@@ -165,12 +168,20 @@ cap 04-game-return
 read -r W H < <(DISPLAY= $IM identify -format '%w %h\n' "$RUN/01-game.png" | head -1)
 [[ "$W" == "${SCREEN%x*}" && "$H" == "${SCREEN#*x}" ]] || fail_run "frame ${W}x${H} != screen $SCREEN"
 sw=${SIZE%x*}; sh=${SIZE#*x}
-# Expected content rectangle inside the output (fit keeps aspect, stretch fills).
-if [[ "$ASPECT" == stretch ]] || (( sw * H == sh * W )); then cw=$W; ch=$H
-elif (( sw * H > sh * W )); then cw=$W; ch=$(( sh * W / sw ))
-else ch=$H; cw=$(( sw * H / sh )); fi
-ox=$(( (W - cw) / 2 )); oy=$(( (H - ch) / 2 ))
-log "geometry screen=${W}x${H} size=$SIZE aspect=$ASPECT content=${cw}x${ch}+${ox}+${oy}"
+# FlameWM's X11 WM re-homes a fullscreen client into the EWMH work area on purpose
+# ("fullscreen rehomes to the work area so a bottom taskbar stays visible"), so the
+# content rectangle is measured against _NET_WORKAREA when the WM publishes a smaller one.
+AW=$W; AH=$H; AX=0; AY=0
+wa=$(DISPLAY=$DPY xprop -root _NET_WORKAREA 2>/dev/null | sed -n 's/.*= //p' | tr -d ',' | awk '{print $1, $2, $3, $4}')
+if [[ -n "$wa" ]]; then
+  read -r wx wy ww wh <<<"$wa"
+  if (( ww > 0 && wh > 0 && ww <= W && wh <= H )); then AW=$ww; AH=$wh; AX=$wx; AY=$wy; fi
+fi
+if [[ "$ASPECT" == stretch ]] || (( sw * AH == sh * AW )); then cw=$AW; ch=$AH
+elif (( sw * AH > sh * AW )); then cw=$AW; ch=$(( sh * AW / sw ))
+else ch=$AH; cw=$(( sw * AH / sh )); fi
+ox=$(( AX + (AW - cw) / 2 )); oy=$(( AY + (AH - ch) / 2 ))
+log "geometry screen=${W}x${H} work-area=${AW}x${AH}+${AX}+${AY} size=$SIZE aspect=$ASPECT content=${cw}x${ch}+${ox}+${oy}"
 
 px(){ # $1 file $2 x $3 y -> "r g b"
   $IM "$1" -crop 1x1+$2+$3 +repage -format '%[fx:int(255*r)] %[fx:int(255*g)] %[fx:int(255*b)]' info: 2>/dev/null
@@ -201,16 +212,18 @@ game_checks(){ # $1 frame file, $2 label
     local ok=0 c p
     for c in "${corners[@]}"; do p=$(px "$f" $c); near "$p" "$MARK" || ok=1; done
     check "$2.corner-markers" "$ok" "corners at content rect (inset 2px) match marker $MARKER"
-    # Bars only where letterboxed: edge midpoints must be dark exactly on the bar axis.
-    ok=0; local mx=$(( W/2 )) my=$(( H/2 )) dl dr dt db
-    dl=$(px "$f" 1 $my); dr=$(px "$f" $((W-2)) $my); dt=$(px "$f" $mx 1); db=$(px "$f" $mx $((H-2)))
-    local want_lr=0 want_tb=0; (( cw < W )) && want_lr=1; (( ch < H )) && want_tb=1
+    # Bars only where letterboxed: edge midpoints of the work area must be dark exactly on the
+    # bar axis (the panel lives outside the work area and is not a bar).
+    ok=0; local mx=$(( AX + AW/2 )) my=$(( AY + AH/2 )) dl dr dt db
+    dl=$(px "$f" $((AX+1)) $my); dr=$(px "$f" $((AX+AW-2)) $my)
+    dt=$(px "$f" $mx $((AY+1))); db=$(px "$f" $mx $((AY+AH-2)))
+    local want_lr=0 want_tb=0; (( cw < AW )) && want_lr=1; (( ch < AH )) && want_tb=1
     if (( want_lr )); then dark "$dl" && dark "$dr" || ok=1; else ! dark "$dl" && ! dark "$dr" || ok=1; fi
     if (( want_tb )); then dark "$dt" && dark "$db" || ok=1; else ! dark "$dt" && ! dark "$db" || ok=1; fi
     check "$2.bars" "$ok" "letterbox bars lr=$want_lr tb=$want_tb edge-mid L=[$dl] R=[$dr] T=[$dt] B=[$db]"
   fi
   cov=$(coverage "$f")
-  exp_cov=$(awk -v a=$cw -v b=$ch -v w=$W -v h=$H 'BEGIN{printf "%.4f", (a*b)/(w*h)*0.9-0.02}')
+  exp_cov=$(awk -v a=$cw -v b=$ch -v w=$AW -v h=$AH 'BEGIN{printf "%.4f", (a*b)/(w*h)*0.9-0.02}')
   check "$2.coverage" "$(awk -v c=$cov -v e=$exp_cov 'BEGIN{print (c>=e)?0:1}')" "non-black coverage=$cov need>=$exp_cov (small top-left box fails)"
 }
 
