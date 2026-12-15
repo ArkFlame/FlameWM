@@ -83,10 +83,13 @@ for tool in Xvfb dbus-run-session dbus-send python3; do
 done
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RUN="$ROOT/.agents/runtime/break/clipboard-history-$STAMP"
-mkdir -p "$RUN/home/.config" "$RUN/xdg" && chmod 700 "$RUN/xdg"
+RUN="${CLIPBOARD_RUN:-$ROOT/.agents/runtime/break/clipboard-history-$STAMP}"
+mkdir -p "$RUN/home/.config"
+# The Wayland socket lives in XDG_RUNTIME_DIR and must fit sockaddr_un (108 bytes), so it
+# cannot sit under a deep checkout path. Evidence still lands in RUN.
+XDG="${CLIPBOARD_XDG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/flamewm-clip.XXXXXX")}"
+chmod 700 "$XDG"
 XDISP=$((99 + RANDOM % 300))
-XDG="$RUN/xdg"
 Xvfb ":$XDISP" -screen 0 1280x800x24 -nolisten tcp >"$RUN/xvfb.log" 2>&1 &
 XVFB=$!
 sleep 1
