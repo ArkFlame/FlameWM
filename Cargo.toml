@@ -15,8 +15,11 @@ dbus = { version = "=0.9.12", default-features = false }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 calloop = "=0.14.4"
 inotify = { version = "=0.11.4", default-features = false }
-rustix = { version = "=1.1.4", default-features = false, features = ["fs", "process", "std", "time"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+# 1.1.6 fixes RUSTSEC-2026-0486 (xattr zero-length buffer marked initialized).
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std", "time"] }
+# 1.0.157 fixes RUSTSEC-2026-0649/0650/0659 (RawValue validation, Value stack
+# overflow, non-UTF-8 map-key error text).
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 # Pinned to the version already in Cargo.lock and present in the offline registry cache.
 # Used by flamewm-vulkan-sys to dlopen the system Vulkan loader (no ash dependency).
 libloading = "=0.8.9"
