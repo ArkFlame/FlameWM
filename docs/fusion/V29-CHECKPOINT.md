@@ -140,6 +140,26 @@ and not the Coradir target - a real preliminary signal to investigate, not a rel
 Limits: this is a paired host-local number, not the matched Coradir protocol; shell/desktop/XWayland
 and gaming loads are not included; `matched-latency` remains NO-DATA here (harness timing gates).
 
+### Matched phase latency, window-move (preliminary, n=1 pair)
+Baseline arm built from tag `v0.2.48` (`bac1497a3`): `flamewm` + `flamewm-wayland` + `flamewm-terminal`
+in an isolated target dir; candidate arm is the 0.2.49 release set. Both arms ran
+`scoped-scenarios --scenario window-move` (managed terminal, 120-step titlebar drag, content
+dragging enabled), ABBA order, `--scenario window-move --pairs 3`.
+
+| metric (candidate - baseline, ns) | value |
+|---|---|
+| phase_sum_p99 (PRIMARY) | **-1,800,000 (-1.8 ms)** |
+| input_dispatch_p99 | +15,000 (+0.015 ms) |
+| dispatch_scene_p99 | -605,000 (-0.605 ms) |
+| scene_flip_p99 | -1,210,000 (-1.21 ms) |
+| PSS (diagnostic) | +2,942 kB |
+
+Only **one** pair survived the harness gates (`pairs=1 dropped=2`: three `tick-spacing`, one
+`sample-window-short`, one harness exit), so the CI is undefined and the sign test is 1/0.
+This is the first real matched p99, not a release verdict: it needs more surviving pairs on a
+quieter host before any regression or gain claim. `present_p99_ns` stayed NA (nested winit prints
+no PRESENT_INTERVAL).
+
 ### RSS attribution (why the candidate is ~0.9 MB heavier)
 `scripts/measure-idle-smaps` (new diagnostic; private Xvfb, isolated HOME, one smaps sample after
 an 8 s warmup) groups resident memory by mapping class:
